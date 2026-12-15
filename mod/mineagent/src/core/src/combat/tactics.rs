@@ -705,7 +705,8 @@ impl Tactics {
                 && it.durability_left() != Some(0));
         let close = melee_backup && self.draw.is_none() && matches!(style, Bow | Crossbow)
             && (gap < 5.5 || (gap < 9. && (t.blocking || s.tick < self.close_until)));
-        if !perch && !close && matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
+        let max_range = if !t.is_player && t.short_kind() == "ender_dragon" && style == Bow { 48. } else { 32. };
+        if !perch && !close && matches!(style, Trident | Bow | Crossbow) && (4.0..=max_range).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
             if let Some(c) = self.ranged(s, t, w, style, gap) {
                 return Some(c);
             }

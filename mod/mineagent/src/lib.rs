@@ -485,6 +485,18 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             let kind = e.kind(host).map(|k| k.id(host)).unwrap_or_default();
             let mut info = EntityInfo { id: e.id() as i32, kind: kind.clone(), pos: Vec3::from_arr(p), alive: true, ..EntityInfo::default() };
             info.vel = e.velocity(host).map(Vec3::from_arr).unwrap_or_default();
+            // The SDK supplies no reliable velocity for multipart hits.
+            // Derive short-horizon lead from consecutive client positions.
+            if kind == "minecraft:ender_dragon"
+                && let Some(prev) = st.last.as_ref().filter(|p| p.dimension == s.dimension)
+                && let Some(part) = prev.entity(info.id).filter(|p| p.kind == kind)
+                && let Some(dt @ 1..=3) = s.tick.checked_sub(prev.tick)
+            {
+                let v = info.pos.sub(part.pos).scale(1. / dt as f64);
+                if v.is_finite() && v.length() < 2. {
+                    info.vel = v.scale(0.75).add(part.vel.scale(0.25));
+                }
+            }
             if let Some([w, h]) = e.dimensions(host) {
                 info.width = w;
                 info.height = h;

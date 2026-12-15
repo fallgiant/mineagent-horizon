@@ -858,8 +858,7 @@ impl Endgame {
     // Allow one short tracking draw against a close, passing dragon.
     // Back off before it can drag a ground pursuit toward the void.
     fn volley(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
-        if self.sector < 10
-            || s.tick < self.next_volley
+        if s.tick < self.next_volley
             || !s.on_ground
             || s.health < 16.
             || s.food < 14
@@ -874,14 +873,14 @@ impl Endgame {
         }
         let head = s.entity_by_uuid(plan.s("uuid")?)?;
         if head.pos.y < s.pos.y + 11.
-            || head.pos.distance(s.pos) > 28.
-            || head.pos.horizontal_length() > 30.
+            || head.pos.distance(s.pos) > 40.
+            || head.pos.horizontal_length() > 36.
             || !crate::combat::line_of_sight(w, s.eye(), head.aabb().center())
         {
             return None;
         }
         let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
-        self.next_volley = s.tick.saturating_add(100);
+        self.next_volley = s.tick.saturating_add(64);
         Some((tool, args.with("seconds", 2)))
     }
 
@@ -928,14 +927,23 @@ impl Endgame {
         if !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
         }
-        let survey = !perched;
+        // Avoid trading through the dragon's breath when arrows remain.
+        // The head sweeps inward on landing. Keep a wider orbit until takeoff.
+        let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
+        let survey = !perched || ranged;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
         }
         let to = if survey {
             let angle = std::f64::consts::TAU * (self.sector % 10) as f64 / 10.;
-            let orbit = if wide { 24. } else { 12. };
+            let orbit = if wide {
+                24.
+            } else if perched && ranged {
+                18.
+            } else {
+                12.
+            };
             Vec3::new(angle.cos() * orbit, 0., angle.sin() * orbit)
         } else {
             s.pos.horizontal().normalize().scale(7.)
@@ -1889,6 +1897,30 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn circle_wide_during_a_perch_with_sufficient_ammunition() {
+        let mut s = player("the_end");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame {
+            sector: 10,
+            ..Default::default()
+        };
+        s.pos = Vec3::new(12.5, 64., 0.5);
+        s.inventory
+            .extend([Some(Item::new("bow", 1)), Some(Item::new("arrow", 16))]);
+        let mut head = mob("ender_dragon", 175);
+        head.pos = Vec3::new(7.3, 65.4, 2.7);
+        s.entities.push(head);
+        let plan = hint("dragon").with("uuid", "175");
+        w.set(s.feet().down(), "end_stone");
+        w.set(BlockPos::new(18, 63, 0), "end_stone");
+        let (t, a) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(a.i("x"), Some(18));
+        s.inventory.pop();
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "combat.start_entity");
     }
 
     #[test]
