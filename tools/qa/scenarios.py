@@ -4,7 +4,7 @@ python3 scenarios.py [name ...]    (no names: all)
 The arena is a stone floor at y=123 with glass walls; a glass catch floor sits 10 below so a fall
 off the floating platform lands on something instead of the lake at y≈52.
 """
-import json, sys, time
+import json, math, sys, time
 from mq import *
 
 X, Y, Z = -31, 124, 0
@@ -15,23 +15,60 @@ def cmd(c):
     return S('command', c)
 
 
+def server_check(command, expected):
+    reply = cmd(command)
+    if reply.get("chat", [])[-1:] != [expected]:
+        raise RuntimeError(f"server fixture {command!r} expected {expected!r}, got {short(reply, 240)}")
+
+
+def server_food(level):
+    # The integrated server serializes the player's current foodLevel for /execute.
+    server_check(f'execute if entity @s[nbt={{foodLevel:{level}}}]', 'Test passed. Count: 1')
+
+
 def arena():
-    from lab import guard
-    guard(INSTANCE)
-    if S('state').get('screen') == 'dead':
-        S('respawn'); time.sleep(2)
-    call('agent.stop', reason='qa reset'); call('combat.stop')
+    # This module supplies helpers to field.py too. Import at call time to
+    # avoid a circular import when another suite starts with "import field".
+    from field import check, expect, guard, inventory, ticks, until
+    st = guard()
+    if st['screen'] == 'dead':
+        S('respawn')
+        until('respawn', lambda: S('state'), lambda r: r.get('screen') == 'playing')
+    call('agent.stop', reason='qa reset')
+    call('combat.stop')
+    call('combat.self_defense', enabled=False)
+    S('release')
+    if S('state')['screen'] != 'playing':
+        S('close')
+    check(guard()['screen'] == 'playing', 'Cannot reset while a menu owns the cursor')
+    # Both the difficulty and the previous player's gear survive a relaunch.
+    # Peaceful restores food automatically and removes summoned hostiles.
+    cmd('difficulty normal')
+    server_check('difficulty', 'The difficulty is Normal')
+    cmd('gamerule minecraft:spawn_mobs false')
     cmd(f'fill {X-12} {Y-10} {Z-12} {X+12} {Y-10} {Z+12} minecraft:glass')
     cmd(f'fill {X-12} {Y-9} {Z-12} {X+12} {Y-2} {Z+12} minecraft:air')
     cmd(f'fill {X-9} {Y} {Z-9} {X+9} {Y+6} {Z+9} minecraft:air')
     cmd(f'fill {X-9} {Y-1} {Z-9} {X+9} {Y+3} {Z+9} minecraft:glass hollow')
     cmd(f'fill {X-8} {Y-1} {Z-8} {X+8} {Y-1} {Z+8} minecraft:stone')
     cmd(f'fill {X-8} {Y+3} {Z-8} {X+8} {Y+3} {Z+8} minecraft:air')
-    cmd('kill @e[type=!minecraft:player]')
-    cmd('time set 6000'); cmd('effect clear @s'); cmd('gamemode survival @s')
-    cmd('effect give @s minecraft:instant_health 1 10 true'); cmd('effect give @s minecraft:saturation 1 20 true')
+    cmd(f'execute positioned {X} {Y} {Z} run kill @e[type=!minecraft:player,distance=..24]')
+    cmd('time set 6000')
+    cmd('effect clear @s')
+    cmd('gamemode survival @s')
     tp(X, Y, Z)
-    time.sleep(1)
+    cmd('effect give @s minecraft:instant_health 1 10 true')
+    cmd('effect give @s minecraft:saturation 1 20 true')
+    ticks(24)  # death animations, drops and both one-second effects must finish
+    cmd('kill @e[type=minecraft:item,distance=..24]')
+    cmd('clear @s')
+    inventory({})
+    st = guard()
+    player = st['player']
+    check(st['gamemode'] == 'survival' and player['block_pos'] == [X, Y, Z]
+          and player['health'] == 20 and player['food'] == 20, ('unsafe reset', player))
+    server_food(20)
+    expect((X, Y - 1, Z), 'stone')
 
 
 def tp(x, y, z):
@@ -167,51 +204,107 @@ def t_lava():
 
 
 def t_eat():
+    from field import check, hungry, inventory, server_items, supply, until
     arena()
-    give('bread', 4)
-    cmd('effect give @s minecraft:hunger 4 250 true')
-    time.sleep(4.5)
-    f0 = S('state')['player']['food']
+    # Drain saturation first. Wait for an actual hunger deficit and remove
+    # the effect before eating, independent of the client's frame rate.
+    setup = {}
+    hungry(setup)
+    f0 = setup['before']
+    server_food(f0)
+    supply(bread=4)
+    server_items('bread', 4)
+    check(state()['food'] == f0, 'Hunger changed before the eat request')
     r = call('player.eat')
-    time.sleep(3)
-    f1 = S('state')['player']['food']
+    check(r.get('eating') == 'minecraft:bread', r)
+    f1 = until('bread restored food', lambda: S('state')['player']['food'], lambda n: n > f0, 8)
+    inventory(dict(bread=3))
+    server_items('bread', 3)
+    server_food(f1)
     ok = f1 > f0
     report('eat', ok, f"food {f0}->{f1} reply={short(r, 120)} bread={have('bread')}")
 
 
-def t_self_defense():
+def combat_fixture(mob, offset):
+    from field import check, server_items, supply, ticks, until
     arena()
-    give('diamond_sword'); give('iron_chestplate')
-    call('inventory.organize_survival'); time.sleep(1.5)
-    call('combat.self_defense', enabled=True)
     cmd('time set 18000')
-    cmd(f'summon minecraft:zombie {X+4+0.5} {Y} {Z+0.5} {{PersistenceRequired:1b}}')
-    t0 = time.time(); gone = False
-    while time.time() - t0 < 30:
-        time.sleep(0.5)
-        if not [e for e in state()['entities'] if e['type'] == 'minecraft:zombie' and e.get('alive', True) and (e.get('health') or 1) > 0]:
-            gone = True
-            break
-    ev = [e['kind'] for e in call('agent.trace_tail', limit=60)['entries'] if e['kind'] in ('target_defeated', 'combat_started', 'self_defense')]
-    report('self_defense', gone, f"zombieDead={gone} t={time.time() - t0:.1f}s hp={hp()} events={ev[-3:]}")
+    gear = dict(diamond_sword=1)
+    if mob == 'zombie':
+        gear['iron_chestplate'] = 1
+    supply(**gear)
+    call('inventory.organize_survival')
+    ticks(12)
+    server_items('diamond_sword', 1)
+    if mob == 'zombie':
+        server_items('iron_chestplate', 1, slots='armor.chest')
+    profile = call('combat.configure', mode='legit', style='sword')
+    check((profile.get('mode'), profile.get('style')) == ('legit', 'sword'), profile)
+    spawn = [X + offset + 0.5, Y, Z + 0.5]
+    selector = f'@e[type=minecraft:{mob},distance=..18]'
+    server_check(f'execute unless entity {selector}', 'Test passed')
+    before = {e['id'] for e in state()['entities']}
+    cmd(f'summon minecraft:{mob} {spawn[0]} {spawn[1]} {spawn[2]} {{PersistenceRequired:1b}}')
+    server_check(f'execute if entity {selector}', 'Test passed. Count: 1')
+
+    def fresh():
+        return [e for e in state()['entities'] if e['type'] == f'minecraft:{mob}'
+                and e['id'] not in before and e.get('uuid') and not e.get('player')
+                and (e.get('health') or 0) > 0 and math.dist(e['pos'], spawn) < 2.5]
+
+    target, = until(f'one live {mob} near spawn', fresh, lambda rows: len(rows) == 1, 5)
+    return target, call('mineagent.bridge_status')
+
+
+def combat_events(start):
+    from field import check
+    reply = call('agent.wait', after=start['cursor'], all=True, limit=256)
+    check(reply.get('epoch') == start['epoch'], 'Bridge restarted during combat')
+    return [event for event in reply['events'] if event['id'] > start['cursor']]
+
+
+def t_self_defense():
+    from field import check
+    target, start = combat_fixture('zombie', 4)
+    enabled = call('combat.self_defense', enabled=True)
+    check(enabled.get('selfDefense') is True, enabled)
+    t0 = time.monotonic()
+    try:
+        gone = wait_until(lambda: not any(e['type'] == 'minecraft:zombie' and e.get('alive', True)
+                                         and (e.get('health') or 1) > 0 for e in state()['entities']),
+                          timeout=30, step=0.2)
+        events = combat_events(start)
+        attacks = sum(e['type'] == 'combat_technique' and e['data'].get('targetId') == target['id']
+                      and e['data'].get('attack') is True for e in events)
+        if gone:
+            server_check('execute unless entity @e[type=minecraft:zombie,distance=..18]', 'Test passed')
+        health = hp()
+        ok = gone and attacks > 0 and health > 0
+        report('self_defense', ok, f"zombieDead={gone} id={target['id']} attacks={attacks} "
+               f"t={time.monotonic() - t0:.1f}s hp={health}")
+    finally:
+        call('combat.self_defense', enabled=False)
 
 
 def t_creeper():
-    arena()
-    give('diamond_sword'); call('inventory.organize_survival'); time.sleep(1)
-    cmd(f'summon minecraft:creeper {X+5+0.5} {Y} {Z+0.5} {{PersistenceRequired:1b}}'); time.sleep(1.5)
-    cid = str([e for e in state()['entities'] if e['type'] == 'minecraft:creeper'][0]['id'])
-    call('combat.start_entity', uuid=cid)
-    t0 = time.time(); low = 20
-    while time.time() - t0 < 30:
-        time.sleep(0.5)
+    from field import check
+    target, start = combat_fixture('creeper', 5)
+    started = call('combat.start_entity', uuid=target['uuid'], seconds=30)
+    check(started.get('active') and started.get('epoch') == start['epoch'], started)
+    t0 = time.monotonic()
+    low = hp()
+    while time.monotonic() - t0 < 30:
+        time.sleep(0.12)
         low = min(low, hp())
         if not call('combat.get_status').get('active'):
             break
     holes = S('blocks', X - 8, Y - 1, Z - 8, X + 8, Y - 1, Z + 8)['blocks']
-    ev = [e['kind'] for e in call('agent.trace_tail', limit=80)['entries'] if e['kind'] in ('target_defeated', 'combat_ended', 'combat_failed')]
-    ok = 'target_defeated' in ev and low > 10 and len(holes) == 17 * 17
-    report('creeper', ok, f"events={ev[-2:]} lowestHp={low} floor={len(holes)}/289")
+    events = combat_events(start)
+    defeated = any(e['type'] == 'target_defeated' and e['data']['target']['id'] == target['id']
+                   and e['data']['target']['uuid'] == target['uuid']
+                   and e['data']['target'].get('health') == 0 for e in events)
+    ok = defeated and low > 10 and len(holes) == 17 * 17 and all(b[3] == 'minecraft:stone' for b in holes)
+    report('creeper', ok, f"id={target['id']} target_defeated={defeated} lowestHp={low} floor={len(holes)}/289")
 
 
 ALL = {'clear_area': t_clear_area, 'pillar': t_pillar, 'bridge': t_bridge, 'fall_clutch': t_fall_clutch, 'fall_clutch_20': lambda: t_fall_clutch(20),
@@ -224,3 +317,4 @@ if __name__ == '__main__':
         except Exception as e:  # keep going: one broken scenario should not hide the others
             report(n, False, f'exception {type(e).__name__}: {e}')
     print('summary', sum(ok for _, ok in RESULTS), '/', len(RESULTS))
+    sys.exit(int(any(not ok for _, ok in RESULTS)))
