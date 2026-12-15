@@ -1136,6 +1136,14 @@ impl Brain {
             || self.reflexes.active.is_some()
         {
             None
+        } else if !c.awaiting && !c.creative && !c.reclaim.active()
+            && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
+            && let Some(input) = c.endgame.clearance_tick(s, w, &c.stages[c.index])
+        {
+            c.campaign_input = Some(input);
+            c.phase = "nether_clearance";
+            c.next = s.millis;
+            None
         } else if s.integrated && !s.creative && s.dimension == "minecraft:the_end"
             && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
             && let Some(input) = c.endgame.cycle_tick(s, w, &c.stages[c.index])

@@ -1,5 +1,6 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
+mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
@@ -852,6 +853,7 @@ impl Hunt {
 #[derive(Default)]
 pub struct Endgame {
     cycle: cycle::Cycle,
+    clearance: clearance::Clearance,
     orbit_reverse_until: u64,
     return_portal: Option<BlockPos>,
     trail: std::collections::VecDeque<BlockPos>,
@@ -2244,6 +2246,7 @@ impl Endgame {
             return None;
         }
         self.returning = false;
+        if let Some(step) = self.clearance.exit(s,w) { return Some(step); }
         // Approach a distant visible mob on foot, reacquiring its UUID
         // only after a fresh snapshot confirms safe pursuit distance.
         let mut sightings: Vec<_> = s
@@ -2337,6 +2340,7 @@ impl Endgame {
             self.last_survey = Some(p);
             return Some(step);
         }
+        self.clearance.probe(s);
         // No validated way out. Do not fall through to unrestricted XZ
         // exploration, which is unsafe at the edge of a lava ocean.
         Some(observe())
