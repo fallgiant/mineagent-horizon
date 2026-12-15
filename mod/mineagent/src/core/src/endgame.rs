@@ -614,6 +614,7 @@ pub struct Endgame {
     arena_hurt: Option<(u64, BlockPos)>,
     live_dragon: Option<String>,
     witnessed_death: bool,
+    next_volley: u64,
     cage_visits: Vec<(i32, BlockPos)>,
 }
 
@@ -854,6 +855,36 @@ impl Endgame {
         Some(travel(q))
     }
 
+    // Allow one short tracking draw against a close, passing dragon.
+    // Back off before it can drag a ground pursuit toward the void.
+    fn volley(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if self.sector < 10
+            || s.tick < self.next_volley
+            || !s.on_ground
+            || s.health < 16.
+            || s.food < 14
+            || s.count("arrow") <= 12
+            || s.count("bow") == 0
+            || s.pos.horizontal_length() > 22.
+            || s.entities
+                .iter()
+                .any(|e| e.alive && e.short_kind() == "end_crystal")
+        {
+            return None;
+        }
+        let head = s.entity_by_uuid(plan.s("uuid")?)?;
+        if head.pos.y < s.pos.y + 11.
+            || head.pos.distance(s.pos) > 28.
+            || head.pos.horizontal_length() > 30.
+            || !crate::combat::line_of_sight(w, s.eye(), head.aabb().center())
+        {
+            return None;
+        }
+        let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
+        self.next_volley = s.tick.saturating_add(100);
+        Some((tool, args.with("seconds", 2)))
+    }
+
     fn advance_sector(&mut self) {
         self.sector = if self.sector >= 19 {
             10
@@ -892,6 +923,9 @@ impl Endgame {
         // Never idle at the fountain in a breath cloud. After the wide
         // tower survey, orbit close enough to respond to a landing.
         if !perched && let Some(step) = self.cage_vantage(s, w) {
+            return Some(step);
+        }
+        if !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
         }
         let survey = !perched;
@@ -1855,6 +1889,30 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn volley_waits_for_an_open_pass_and_reserves_crystal_ammunition() {
+        let w = GridWorld::flat();
+        let mut s = player("the_end");
+        let mut policy = Endgame {
+            sector: 10,
+            ..Default::default()
+        };
+        let plan = hint("dragon").with("uuid", "269");
+        let mut dragon = mob("ender_dragon", 269);
+        dragon.pos = Vec3::new(15., 80., 0.);
+        s.entities.push(dragon);
+        s.inventory
+            .extend([Some(Item::new("bow", 1)), Some(Item::new("arrow", 12))]);
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.inventory.push(Some(Item::new("arrow", 1)));
+        let (_, a) = policy.volley(&s, &w, &plan).unwrap();
+        assert_eq!(a.i("seconds"), Some(2));
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.tick += 101;
+        s.entities.push(mob("end_crystal", 40));
+        assert!(policy.volley(&s, &w, &plan).is_none());
     }
 
     #[test]

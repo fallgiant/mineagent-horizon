@@ -683,7 +683,11 @@ impl Tactics {
             Bow | Crossbow if ammo || self.draw.is_some() => self.style,
             _ => Auto,
         };
-        if matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
+        // Landing and perched heads present a melee opportunity. The
+        // sitting dragon deflects arrows even with a clear line of sight.
+        let perch = !t.is_player && t.short_kind() == "ender_dragon" && t.pos.horizontal_length() < 12.
+            && t.pos.y < s.pos.y + 9.;
+        if !perch && matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
             if let Some(c) = self.ranged(s, t, w, style, gap) {
                 return Some(c);
             }
@@ -1174,6 +1178,20 @@ mod tests {
         let c = step(&mut b, &sim);
         assert_eq!(c.forward, 0.);
         assert_eq!(b.movement, "avoid_edge");
+    }
+
+    #[test]
+    fn close_on_a_perched_dragon_without_wasting_arrows() {
+        let (mut sim, mut b) = setup(9.);
+        sim.give(0, "bow", 1);
+        sim.give(1, "arrow", 8);
+        let mut t = sim.entities[0].clone();
+        t.kind = "minecraft:ender_dragon".into();
+        t.is_player = false;
+        t.pos = Vec3::new(0.5, 65., 9.5);
+        assert!(b.tactics.special(&sim.snapshot(), &t, &sim.world, false, false, true).is_none());
+        t.pos = Vec3::new(0.5, 80., 9.5);
+        assert!(b.tactics.special(&sim.snapshot(), &t, &sim.world, false, false, true).is_some());
     }
 
     #[test]

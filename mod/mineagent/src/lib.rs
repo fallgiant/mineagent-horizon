@@ -39,8 +39,8 @@ pub mod feed {
     pub struct Feed {
         pub slots: Vec<(u32, String, u32, u32)>,
         pub selected: u32,
-        /// Network id → (health, in its death animation).
-        pub mob_health: HashMap<u32, (f32, bool)>,
+        /// Network id → (health, in its death animation, species-specific flag).
+        pub mob_health: HashMap<u32, (f32, bool, bool)>,
         pub dragon_id: Option<u32>,
         pub breath: Option<Breath>,
         pub crystals: Vec<(u32,[f64;3])>,
@@ -66,10 +66,10 @@ pub mod feed {
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, crystals, players, serial });
+        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial });
     }
 
     pub fn read() -> Option<Feed> {
@@ -501,7 +501,12 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             }
             // `living.health` is a server read for other entities: the feed has the client's copy
             // of every tracked mob's health and death animation, which is how a kill is observed.
-            if let Some((hp, dying)) = fed.as_ref().and_then(|f| f.mob_health.get(&(e.id() as u32)).copied()) {
+            if let Some((hp, dying, flag)) = fed.as_ref().and_then(|f| f.mob_health.get(&(e.id() as u32)).copied()) {
+                // Enderman DATA_CREEPY is the client's visible anger flag.
+                // Do not mistake a neutral bystander for the source of breath damage.
+                if kind == "minecraft:enderman" && matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") {
+                    info.hostile = flag;
+                }
                 if info.health.is_none() {
                     info.health = Some(hp);
                 }
