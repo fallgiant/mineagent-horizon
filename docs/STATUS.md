@@ -40,10 +40,13 @@ Call `agent_campaign_start` with a goal or ordered stages. A campaign is bounded
 }
 ```
 
-For the full survival objective use `{"instance":"horizon-2","goal":"credits"}`. The independent test requires a dedicated QA instance at title, creates a new save and refuses creative mode, starting items, unauthorized input and missing audit evidence. It requires the End, a win screen and persistent dragon and credits records. A timeout or partial milestone is a failure. Saved worlds remain available for debugging. The audit assumes a trusted client and exclusive access to its native socket.
+Choose up to 128 stages from `resource`, `food`, `tools`, `iron`, `portal`, `eyes`, `dragon`, `route` and `credits`. Routes accept up to 64 waypoints. Ordinary stages support `when`, `unless`, `retryLimit` and `failurePolicy` (`recover`, `retry` or `stop`). Credits must be unconditional and last. Use campaign-level `autoShelter` and `autoRespawn` to opt into those behaviors. With respawning enabled, `maxRespawns` accepts 1–5 and defaults to two.
+
+For the full survival objective use `{"instance":"horizon-2","goal":"credits"}`. The independent test creates a new save and refuses creative mode, starting items, unauthorized input and missing audit evidence. It requires the End, a win screen and persistent dragon and credits records. A timeout or partial milestone is a failure. Saved worlds remain available for debugging. The audit assumes a trusted client and exclusive access to its native socket.
 
 ```sh
-MQ_INSTANCE=mineagent-qa python3 -B tools/qa/credits.py --seconds 14400
+V=$(cat ~/.local/state/horizon-mineagent/native-version)
+python3 -B tools/qa/credits_lab.py "$V" --instance mineagent-credits-1 --seconds 14400
 ```
 
 The optional `--seed` reproduces terrain in a fresh save. See [private duel protocol](duel.md) for independent server scoring. All other destructive regression fixtures require solo local FleetLab worlds. Never point them at personal saves.

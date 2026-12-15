@@ -28,13 +28,12 @@ python3 -B tools/qa/duel.py prepare
   Linux procfs before launching any clients. There is no LAN or remote mode.
 * Select two installed native MineAgent builds with remote player names,
   UUIDs and equipment reporting. Use the same build twice for a symmetry
-  check. The example is a locally installed build ID. Its live compatibility
-  has not been verified. Replace it with freshly built IDs as needed.
+  check. The example uses the installed five-profile build.
 
 ## Run with gameplay authorization
 
 ```sh
-A=native-7ec3f5b-3df4cd98e72d
+A=$(cat ~/.local/state/horizon-mineagent/native-version)
 B=$A
 python3 -B tools/qa/duel.py run "$A" "$B" --pairs 1 --seconds 45
 ```
@@ -75,8 +74,7 @@ Only a server kill matched to the other player's death counts as a win.
 Double KOs and timeouts stay separate. Missing scores, a changed roster
 or unattributed deaths abort the run. Inspect zero attacks or movement
 and high start skew before interpreting win rates. Keep incomplete runs
-separate. Live startup, control compatibility, respawn and score parsing
-still need verification on the first authorized run.
+separate. The completed trials below exercised startup, control, respawn and score parsing.
 
 ## Mixed loadouts and starting positions
 

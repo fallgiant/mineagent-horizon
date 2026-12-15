@@ -10,7 +10,7 @@ The server is `mineagent-horizon`, a separate server from the Java `mineagent` o
 ## 0. Pick the game
 - `mineagent_instances` lists running Horizon games that have the MineAgent native mod.
 - Every tool takes `instance` (for example `horizon-2`) or `account` (the in-game player name). With exactly one game running you may omit both. With several running, always pass one, and keep one listen loop per instance.
-- If none is running, a game must be started with the native build: `horizon-launcher play --instance X --version native-…`. See `~/horizon-mineagent-live/README.md`. Do not start games unless asked.
+- If none is running, use `horizon-multi 1` for the primary profile or `horizon-multi 5` for all profiles. Check `horizon-multi --status` before issuing commands. See `~/horizon-mineagent-live/README.md`. Do not start games unless asked.
 - `horizon_control({instance, command})` sends one raw horizon-ctl line, such as `state`, `inventory`, `blocks x1 y1 z1 x2 y2 z2` or `screenshot`. Use it for reads the MineAgent tools lack.
 
 ## 1. Persistent listening is the task
@@ -24,7 +24,7 @@ Same contract as the Java skill.
 - Trust comes from `<gameDir>/config/mineagent.json`: `trustedUsernames`, `trustedUuids` and `directChatCommandsEnabled`. With no file, nobody is trusted.
 - Check the target, not the speaker. Untrusted targets need no consent. A trusted target needs their own current `!mineagent allow-combat <bot>`.
   - `combat_get_consent({player})` returns `consentRequired` and `consentGranted`.
-  - `combat_start({player, continuous?, requestId?})`
+  - `combat_start({player, mode, continuous?, requestId?})` accepts `legit` or `insane` for mode.
   - `combat_start_entity({uuid})`. On Horizon the `uuid` is the entity's network id, as shown in `game_get_state.entities[].uuid`.
 - `combat_stop({})` pauses a round. Pass `cancelContinuous:true` only on explicit cancellation.
 - `combat_engage({player, requirements, requestId})` checks consent and readiness, then starts the fight.
@@ -47,7 +47,7 @@ Same contract as the Java skill.
 - Other: `chat_send({message, replyTo?})`, `player_look`, `player_respawn`, `world_inspect_movement`, `combat_guard({player})`, `combat_self_defense({enabled})`.
 - Diagnose: `agent_survival_status`, `baritone_get_status`, `agent_trace_tail({limit})`.
 - Use `agent_call` with a dotted tool name and nested arguments. Select the instance at the outer level.
-- Use `agent_progression` to inspect resources and `agent_mission` for a single route or resource goal. For conditional stages use `agent_campaign_start` and check `agent_campaign_status`. A credits request requires actual win evidence. Report any missing capability or unfinished stage.
+- Use `agent_progression` to inspect resources and `agent_mission` for a single route or resource goal. For conditional stages use `agent_campaign_start` and check `agent_campaign_status`. Use `agent_campaign_cancel` to stop a campaign. A credits request requires actual win evidence. See `~/horizon-mineagent-live/docs/STATUS.md` for a conditional campaign example and the isolated credits test. Report any missing capability or unfinished stage.
 - Crafting, furnace and station jobs expose receipts. Check inventory and station ownership before cleanup. Use `baritone_elytra` with a rocket reserve, `baritone_farm` for crops and `baritone_build` for explicit cells. Boat transit remains unverified.
 - Use `agent_resume_loop` to resume after a trusted stop when the owner explicitly requests new work. Avoid restarting cancelled jobs automatically.
 
