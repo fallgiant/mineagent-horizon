@@ -172,13 +172,12 @@ fn fight(s: &Snapshot, kind: &str, uuid: Option<&str>, skip: Option<&str>) -> Op
                 .distance_sqr(s.pos)
                 .total_cmp(&b.pos.distance_sqr(s.pos))
         })?;
-    Some((
-        "combat.start_entity".into(),
-        Json::obj()
-            .with("uuid", target.uuid.as_str())
-            .with("continuous", false)
-            .with("seconds", if kind == "ender_dragon" { 45 } else { 24 }),
-    ))
+    let mut args = Json::obj()
+        .with("uuid", target.uuid.as_str())
+        .with("continuous", false)
+        .with("seconds", if kind == "ender_dragon" { 45 } else { 24 });
+    if kind == "ender_dragon" { args.set("allowAerial", false); }
+    Some(("combat.start_entity".into(), args))
 }
 
 /// Conservative geometric visibility for the opt-in stronghold policy.
@@ -1145,6 +1144,18 @@ impl Endgame {
             }
             return Some(step);
         }
+        // With 17 health and 17 hunger neither regeneration nor the
+        // healthy flank policy can start. Eat on a quiet outer perch leg.
+        if matches!(s.dragon_phase, Some(5..=7)) && (16.0..=28.).contains(&radius)
+            && s.health >= 17. && s.food < 18 && s.hurt_time == 0 && !in_cloud
+            && s.on_ground && !s.using_item && dry(w,s.feet()) && s.damage_taken == 0.
+            && !s.entities.iter().any(|e| e.alive && (Self::incoming_fireball(s,e)
+                || (e.hostile || e.short_kind()=="area_effect_cloud") && e.pos.distance_sqr(s.pos)<100.))
+            && s.inventory.iter().take(36).flatten().any(|i| i.count>0
+                && i.short()!="chicken" && crate::inventory::food_value(i.short()).is_some())
+        {
+            return Some(("player.eat".into(),Json::obj()));
+        }
         if s.health >= 17. || (radius > 35. && !in_cloud && self.recovery_until.is_none()) {
             self.recovery_until = None;
             return None;
@@ -1377,6 +1388,50 @@ impl Endgame {
         Some((tool, args.with("seconds", 2)))
     }
 
+    // The wide crystal orbit is usually outside melee range even on the
+    // correct side of the podium. Close the angle by one short chord,
+    // rechecking the moving jaw and clouds at the next decision. Keep a
+    // clear buffer around the podium and never path through the dragon.
+    fn perch_chord(&self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if !matches!(s.dragon_phase, Some(5..=7)) || !s.on_ground || s.health < 18.
+            || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item
+            || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
+            || !s.inventory.iter().flatten().any(|i| i.count > 0 && i.short().ends_with("_sword"))
+            || s.entities.iter().any(|e| e.alive && (e.is_player || e.custom_named || e.tamed
+                || e.short_kind()=="end_crystal" || Self::incoming_fireball(s,e)))
+        { return None; }
+        let h=s.entity_by_uuid(plan.s("uuid")?)?;
+        if !h.alive || !h.hostile || h.short_kind()!="ender_dragon" || !(0.9..=1.1).contains(&h.width)
+            || !(4.0..9.5).contains(&h.pos.horizontal_length()) || (h.pos.y-s.pos.y).abs()>4.5
+            || Self::bow_reserve(s,h.health) || !(9.0..=26.).contains(&s.pos.horizontal_length())
+        { return None; }
+        let here=s.pos.z.atan2(s.pos.x);
+        let delta=h.pos.z.atan2(h.pos.x)-here;
+        let turn=delta.sin().atan2(delta.cos());
+        // Approach from the nearer side. Avoid standing in front of the
+        // mouth when the head rotates to face us during a breath cycle.
+        let side=if turn<0. {-1.} else {1.};
+        let angle=here+(turn-side*0.48).clamp(-0.58,0.58);
+        let radius=(s.pos.horizontal_length()-8.).clamp(11.,18.);
+        let column=Vec3::new(radius*angle.cos(),s.pos.y,radius*angle.sin()).block();
+        for y in [0,1,-1,2,-2,3,-3] {
+            let q=column.offset(0,y,0);
+            if !w.block(q.down()).is_some_and(|b|b.id=="end_stone") || !dry(w,q) { continue; }
+            if !(4..=225).contains(&q.dist_sqr(s.feet())) { return None; }
+            return checked_leg(s,w,q,false,|route| {
+                route.moves.len()<=15 && route.moves.iter().all(|m|{
+                    let at=m.to.bottom_center();
+                    at.horizontal_length()>=9. && at.distance(h.pos)>=4.
+                        && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
+                        && !self.interrupt_for_breath(s,m.to)
+                        && !s.entities.iter().any(|e| e.alive && e.id!=h.id
+                            && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
+                })
+            });
+        }
+        None
+    }
+
     // The sitting head is only a block wide. Approach the side of its
     // jaw on the island surface, outside the fountain and the line of fire.
     // An opportunity buys a short attack, never a prolonged body chase.
@@ -1400,7 +1455,6 @@ impl Endgame {
         let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
         if !head.hostile
             || head.width > 1.1
-            || head.vel.length() > 0.18
             || !(4.0..9.5).contains(&head.pos.horizontal_length())
             || (head.pos.y - s.pos.y).abs() > 3.
             || head.pos.distance(s.pos) > 14.
@@ -1417,15 +1471,23 @@ impl Endgame {
         {
             return None;
         }
-        let hit = head.aabb().clamp(s.eye());
-        if s.eye().distance(hit) < 2.85 && crate::combat::line_of_sight(w, s.eye(), hit) {
+        let perched = matches!(s.dragon_phase, Some(5..=7));
+        let reachable = |e: &crate::snapshot::EntityInfo| {
+            let hit=e.aabb().clamp(s.eye());
+            s.eye().distance(hit)<2.85 && crate::combat::line_of_sight(w,s.eye(),hit)
+        };
+        let neck = perched && head.id.checked_add(1).and_then(|id|s.entity(id)).is_some_and(|e|
+            e.short_kind()=="ender_dragon" && e.alive && !e.hostile && !e.is_player && !e.tamed
+                && !e.custom_named && (2.9..=3.1).contains(&e.width) && e.pos.distance(head.pos)<1.5
+                && reachable(e));
+        if neck || (perched || head.vel.length()<=0.18) && reachable(head) {
             self.next_flank = s.tick.saturating_add(140);
             return Some((tool, args.with("seconds", 1)));
         }
         // Do not cross a breath lane to force a melee hit when the
         // remaining bow supply comfortably covers the observed health.
         let reserve = Self::bow_reserve(s, head.health);
-        if s.tick < self.next_flank || reserve {
+        if s.tick < self.next_flank || reserve || head.vel.length()>0.18 {
             return None;
         }
         let out = head.pos.horizontal().normalize();
@@ -1441,8 +1503,9 @@ impl Endgame {
                 let p = column.offset(0, dy, 0);
                 let eye = p.center().add(Vec3::new(0., 1.12, 0.));
                 let cost = p.dist_sqr(s.feet());
+                // The eye-to-hitbox distance below includes vertical reach.
+                // A seated jaw two blocks above the floor is still hittable.
                 if cost > 144
-                    || (head.pos.y - p.y as f64).abs() > 1.7
                     || best.is_some_and(|(d, _)| d <= cost)
                     || !w.block(p.down()).is_some_and(|b| b.id == "end_stone")
                     || !dry(w, p)
@@ -1455,8 +1518,19 @@ impl Endgame {
             }
         }
         let (_, p) = best?;
-        self.next_flank = s.tick.saturating_add(120);
-        Some(travel(p))
+        let step=if perched {
+            checked_leg(s,w,p,false,|route|route.moves.len()<=14 && route.moves.iter().all(|m|{
+                let at=m.to.bottom_center();
+                at.horizontal_length()>=5. && !self.interrupt_for_breath(s,m.to)
+                    && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
+                    && !s.entities.iter().any(|e|e.alive && e.id!=head.id
+                        && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
+            }))?
+        } else { travel(p) };
+        // A failed approach is not an attack. Recheck the jaw after
+        // a short reposition instead of losing six seconds of the perch.
+        self.next_flank = s.tick.saturating_add(40);
+        Some(step)
     }
 
     fn advance_sector(&mut self) {
@@ -1513,7 +1587,7 @@ impl Endgame {
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
         if !staging && perched
             && ranged
-            && let Some(step) = self.flank(s, w, plan)
+            && let Some(step) = self.flank(s, w, plan).or_else(|| self.perch_chord(s,w,plan))
         {
             return Some(step);
         }
@@ -3417,6 +3491,98 @@ mod tests {
         assert_eq!(a.i("seconds"), Some(1));
         s.health = 15.;
         assert!(policy.flank(&s, &w, &plan).is_none());
+    }
+
+    fn ordinary_perch() -> (Snapshot,GridWorld,Json) {
+        let mut s=player("the_end");
+        s.dragon_phase=Some(5);
+        s.pos=Vec3::new(-17.5,64.,0.5);
+        s.inventory.extend([Some(Item::new("diamond_sword",1)),Some(Item::new("bow",1)),
+            Some(Item::new("arrow",176))]);
+        let mut head=mob("ender_dragon",227);
+        head.pos=Vec3::new(6.5,66.2,0.5);
+        head.width=1.;
+        head.height=1.;
+        head.health=Some(200.);
+        head.hostile=true;
+        s.entities.push(head);
+        let mut w=GridWorld::flat();
+        for x in -20..=20 {
+            for z in -20..=20 { w.set(BlockPos::new(x,63,z),"end_stone"); }
+        }
+        (s,w,hint("dragon").with("uuid","227"))
+    }
+
+    #[test]
+    fn a_turning_jaw_accepts_verified_neck_contact_and_keeps_the_head_order() {
+        let (mut s,w,plan)=ordinary_perch();
+        s.pos=Vec3::new(5.5,64.,4.5);
+        s.entities[0].vel=Vec3::new(0.,0.,0.4);
+        let mut neck=mob("ender_dragon",228);
+        neck.width=3.;
+        neck.height=3.;
+        neck.pos=Vec3::new(5.5,66.2,0.5);
+        let mut policy=Endgame::default();
+        assert!(policy.flank(&s,&w,&plan).is_none());
+        s.entities.push(neck);
+        let (tool,args)=policy.flank(&s,&w,&plan).unwrap();
+        assert_eq!(tool,"combat.start_entity");
+        assert_eq!(args.s("uuid"),Some("227"));
+        assert_eq!(args.b("allowAerial"),Some(false));
+        s.entities[1].id=229;
+        assert!(policy.flank(&s,&w,&plan).is_none());
+    }
+
+    #[test]
+    fn quiet_outer_perch_recovers_before_hunger_prevents_the_next_flank() {
+        let (mut s,w,_)=ordinary_perch();
+        s.health=17.;
+        s.food=17;
+        let mut policy=Endgame::default();
+        assert_eq!(policy.recover_in_arena(&s,&w).unwrap().0,"player.eat");
+        s.pos=Vec3::new(12.5,64.,0.5);
+        assert!(policy.recover_in_arena(&s,&w).is_none());
+    }
+
+    #[test]
+    fn closes_from_wide_orbit_to_a_high_perched_jaw_without_crossing_the_podium() {
+        let (mut s,w,plan)=ordinary_perch();
+        let mut policy=Endgame::default();
+        for _ in 0..9 {
+            let (tool,args)=policy.arena(&s,&w,&plan).unwrap();
+            if tool=="combat.start_entity" {
+                assert_eq!(args.i("seconds"),Some(1));
+                assert!(s.eye().distance(s.entities[0].aabb().clamp(s.eye()))<2.85);
+                return;
+            }
+            assert_eq!(tool,"baritone.goto","{args}");
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert_eq!(args.b("allowPlace"),Some(false));
+            s.pos=Vec3::new(args.f("x").unwrap()+0.5,args.f("y").unwrap(),args.f("z").unwrap()+0.5);
+            assert!(s.pos.horizontal_length()>5.);
+            s.tick+=48;
+        }
+        panic!("never reached the jaw");
+    }
+
+    #[test]
+    fn a_perch_chord_needs_a_clear_lane_and_a_confirmed_perch() {
+        let (mut s,mut w,plan)=ordinary_perch();
+        let policy=Endgame::default();
+        assert!(policy.perch_chord(&s,&w,&plan).is_some());
+        s.dragon_phase=Some(3);
+        assert!(policy.perch_chord(&s,&w,&plan).is_none());
+        s.dragon_phase=Some(5);
+        let mut cloud=mob("area_effect_cloud",123);
+        cloud.pos=s.pos.add(Vec3::new(2.,0.,1.));
+        s.entities.push(cloud);
+        assert!(policy.perch_chord(&s,&w,&plan).is_none());
+        s.entities.pop();
+        s.entities.push(mob("end_crystal",246));
+        assert!(policy.perch_chord(&s,&w,&plan).is_none());
+        s.entities.pop();
+        for z in -20..=20 { w.set(BlockPos::new(-14,63,z),"air"); }
+        assert!(policy.perch_chord(&s,&w,&plan).is_none());
     }
 
     #[test]
