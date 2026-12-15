@@ -1,0 +1,220 @@
+//! A gap between scout retreats can be shorter than the workshop cooldown.
+//! Start food here, but leave the actual use and receipt to Brain::arbitrate.
+use super::*;
+
+impl Brain {
+    pub(super) fn retreat_meal(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let c = self.campaign.as_ref()?;
+        let stage = c.stages.get(c.index)?;
+        // A sustained sprint may have carried us past the normal quiet
+        // interval. Do not turn this into a general-purpose auto-eater.
+        if stage.s("goal") != Some("credits")
+            || stage.b("freshWorld") != Some(true)
+            || c.work_after == 0
+            || s.millis > c.work_after.saturating_add(3000)
+            || c.awaiting
+            || c.evade.active()
+            || c.death.is_some()
+            || c.campaign_input.is_some()
+            || c.gold_pin.is_some()
+            || c.gravel.active()
+            || c.boat.active()
+            || c.reclaim.active()
+            || c.entry.is_some()
+            || self.mission.is_some()
+            || self.nav_task.is_some()
+            || self.clear.is_some()
+            || self.jobs.running().is_some()
+            || self.eating.is_some()
+            || self.eat_job.is_some()
+            || !self.pending_inventory.is_empty()
+            || self.pending_select.is_some()
+            || self.pending_look.is_some()
+            || self.combat.order.is_some()
+            || self.combat.guard.is_some()
+            || self.workshop.busy()
+            || self.extra.paused
+            || self.extra.busy()
+            || !s.integrated
+            || s.entities.iter().any(|e| e.is_player)
+            || !s
+                .players
+                .iter()
+                .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            || !s.on_ground
+            || s.on_fire
+            || s.in_water
+            || s.in_lava
+            || s.eye_in_water
+            || s.using_item
+            || s.blocking
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || !(0.0 < s.health && s.health <= 16.5 && s.health < s.max_health)
+            || s.food > 17
+            || !w.block(s.feet().down()).is_some_and(|b| b.standable())
+            || ![s.feet(), s.feet().up()]
+                .iter()
+                .all(|&p| w.block(p).is_some_and(|b| b.passable()))
+        {
+            return None;
+        }
+        // A corner can hide an approaching mob for a single frame. Count
+        // concealed threats too, and allow more room for fast/ranged mobs.
+        for e in s.entities.iter().filter(|e| e.hostile && e.alive) {
+            let radius = match e.short_kind() {
+                "zombie" | "zombie_villager" | "husk" if e.height >= 1.7 => 9.,
+                "skeleton" | "stray" | "bogged" | "pillager" | "witch" | "drowned" => 21.,
+                _ => 13.,
+            };
+            if !e.pos.is_finite() || e.pos.distance_sqr(s.pos) < radius * radius {
+                return None;
+            }
+        }
+        // Prefer reaching regeneration in one meal, then minimize overflow.
+        // Preserve exceptional foods and never take the shield out of offhand.
+        let slot = (0..36)
+            .filter_map(|i| {
+                let item = s.item(i)?;
+                if item.count == 0
+                    || matches!(
+                        item.short(),
+                        "chicken" | "golden_apple" | "enchanted_golden_apple"
+                    )
+                {
+                    return None;
+                }
+                let (value, saturation) = inventory::food_value(&item.id)?;
+                let after = s.food + value;
+                Some((
+                    (
+                        after.min(18),
+                        std::cmp::Reverse(after.saturating_sub(20)),
+                        (saturation * 10.) as u32,
+                        i < 9,
+                    ),
+                    i,
+                ))
+            })
+            .max_by_key(|(score, _)| *score)?
+            .1;
+        let staging = if slot < 9 {
+            slot as u8
+        } else {
+            // Only stage over non-edibles. A delayed inventory update must
+            // never present raw chicken or an exceptional food to use_hold.
+            (0..9)
+                .rev()
+                .filter(|&i| {
+                    s.item(i).is_none_or(|it| {
+                        !matches!(it.short(), "shield" | "totem_of_undying")
+                            && !inventory::is_weapon(&it.id)
+                            && inventory::food_value(&it.id).is_none()
+                    })
+                })
+                .max_by_key(|&i| s.item(i).is_none())? as u8
+        };
+        let (select, ops) = inventory::hold(s, slot, staging);
+        self.eating = Some((s.millis, s.food, select));
+        self.pending_inventory.extend(ops);
+        self.event(
+            "retreat_meal",
+            Json::obj().with("food", s.food).with("slot", slot as u32),
+        );
+        // Drain the queued swap before selecting, even if the previous
+        // staging slot contained a different edible item.
+        (!self.pending_inventory.is_empty()).then(Controls::idle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::{EntityInfo, Item, OFFHAND};
+
+    fn gap() -> (Brain, Snapshot, GridWorld) {
+        let mut b = Brain::new("qa", "session".into());
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.health = 12.72;
+        s.food = 13;
+        s.millis = 9000;
+        s.inventory[3] = Some(Item::new("cooked_porkchop", 1));
+        s.inventory[OFFHAND] = Some(Item::new("shield", 1));
+        let args = Json::obj().with("goal", "credits").with("freshWorld", true);
+        let result = b.call("agent.campaign_start", &args, &s, &sim.world);
+        assert_eq!(result.b("active"), Some(true), "{result}");
+        b.campaign.as_mut().unwrap().work_after = 11000;
+        (b, s, sim.world)
+    }
+
+    #[test]
+    fn scout_eats_during_quiet_interval_and_yields_to_renewed_pressure() {
+        let (mut b, mut s, w) = gap();
+        let first = b.tick(&s, &w);
+        assert_eq!(first.select, Some(3));
+        s.millis += 50;
+        s.selected = 3;
+        s.pitch = -65.;
+        assert!(b.tick(&s, &w).use_hold);
+        s.millis += 50;
+        s.entities.push(EntityInfo {
+            id: 42,
+            kind: "skeleton".into(),
+            alive: true,
+            hostile: true,
+            pos: Vec3::new(9., 64., 0.5),
+            height: 1.9,
+            ..Default::default()
+        });
+        assert!(!b.tick(&s, &w).use_hold);
+        assert!(b.campaign.as_ref().unwrap().evade.active());
+    }
+
+    #[test]
+    fn no_food_swap_while_threatened_hurt_busy_or_already_regenerating() {
+        for case in 0..7 {
+            let (mut b, mut s, w) = gap();
+            match case {
+                0 | 1 => s.entities.push(EntityInfo {
+                    id: 7,
+                    alive: true,
+                    hostile: true,
+                    kind: if case == 0 { "zombie" } else { "stray" }.into(),
+                    height: 1.9,
+                    pos: Vec3::new(if case == 0 { 9. } else { 20. }, 64., 0.5),
+                    ..Default::default()
+                }),
+                2 => s.hurt_time = 1,
+                3 => s.food = 18,
+                4 => s.millis = 14001,
+                5 => b.pending_select = Some(1),
+                _ => s.inventory[3] = Some(Item::new("chicken", 1)),
+            }
+            assert!(b.retreat_meal(&s, &w).is_none());
+            assert!(
+                b.eating.is_none() && b.pending_inventory.is_empty(),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn conserve_pork_when_smaller_meal_fills_the_bar_and_confirm_receipt() {
+        let (mut b, mut s, w) = gap();
+        s.food = 15;
+        s.inventory[13] = Some(Item::new("bread", 1));
+        let swap = b.tick(&s, &w);
+        assert!(matches!(
+            swap.inventory.as_slice(),
+            [InvOp::Swap { index: 13, .. }]
+        ));
+        assert!(!swap.use_hold && swap.select.is_none());
+        s.food = 20;
+        s.millis += 1700;
+        b.tick(&s, &w);
+        assert!(b.eating.is_none());
+    }
+}
