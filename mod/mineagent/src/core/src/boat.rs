@@ -66,6 +66,13 @@ struct Voyage {
 const RECOVERY_CLICKS: u8 = 10;
 const RECOVERY_TICKS: u64 = 68;
 
+#[derive(Clone, Copy)]
+struct Fetch {
+    started: u64,
+    axis: Vec3,
+    returning: bool,
+}
+
 #[derive(Default)]
 struct Recovery {
     permitted: bool,
@@ -84,7 +91,10 @@ struct Recovery {
     coast_until: Option<u64>,
     pickup_pulses: u8,
     last_pulse: Option<u64>,
-    // Unidentified item telemetry, never a receipt or steering target.
+    // An isolated drop can justify a short surface step, never a receipt.
+    drop_id: Option<i32>,
+    drop_rejected: bool,
+    fetch: Option<Fetch>,
     nearby_item: Option<(i32, Vec3)>,
     settling: bool,
     status: Option<&'static str>,
@@ -604,6 +614,7 @@ impl Boat {
                         .with("hullGone", self.recovery.gone)
                         .with("lastHull", self.recovery.last_hull.map(Vec3::arr))
                         .with("pickupPulses", self.recovery.pickup_pulses)
+                        .with("surfaceFetchTick", self.recovery.fetch.map(|f| f.started))
                         .with("anchor", self.recovery.anchor.arr())
                         .with(
                             "nearbyItem",
@@ -1325,11 +1336,29 @@ impl Boat {
             e.alive && e.short_kind() == "item" && e.pos.is_finite() && e.pos.distance(s.pos) < 3.
         });
         let item = drops.next();
+        let since = *r.gone_tick.get_or_insert(s.tick);
         if drops.next().is_some() {
+            r.drop_rejected = true;
+            r.drop_id = None;
             r.nearby_item = None;
             return;
         }
         r.nearby_item = item.map(|e| (e.id, e.pos));
+        // The attack guard excluded all other entities around the hull.
+        // Never acquire a new target after the removal window, even if the
+        // original disappears. A second item invalidates the approach.
+        if r.drop_id.is_none()
+            && !r.drop_rejected
+            && r.last_click.is_some_and(|t| s.tick.saturating_sub(t) <= 4)
+            && let Some(e) = item
+            && e.id > 0
+            && e.pos.distance(hull) <= 1.15
+        {
+            r.drop_id = Some(e.id);
+        } else if r.drop_id != item.map(|e| e.id) {
+            r.drop_rejected = true;
+            r.drop_id = None;
+        }
         if r.clicks < 8
             || s.sprinting
             || !s.vel.is_finite()
@@ -1342,8 +1371,34 @@ impl Boat {
         if !(0.9..=2.25).contains(&delta.length()) {
             return;
         }
-        let since = *r.gone_tick.get_or_insert(s.tick);
         let yaw = yaw_of(delta);
+        // Give dry pickup the full ten-tick item delay. If the drop moved
+        // offshore, verify a cardinal lane back to the original dry stance.
+        if (10..=18).contains(&s.tick.saturating_sub(since))
+            && let Some(e) = item.filter(|e| Some(e.id) == r.drop_id)
+            && r.permitted
+            && s.held().is_none()
+            && s.food >= 10
+            && s.max_air > 0
+            && s.air >= s.max_air - 10
+            && s.air >= 250
+            && s.health >= 16.
+            && !s.gliding
+        {
+            let axis = view_vector((yaw / 90.).round() * 90., 0.);
+            if offshore(e.pos, r.anchor, axis)
+                && fetch_lane(w, r.anchor, axis)
+                && !hazard(s, r.anchor.add(axis.scale(2.5)))
+            {
+                r.fetch = Some(Fetch {
+                    started: s.tick,
+                    axis,
+                    returning: false,
+                });
+                c.yaw = Some(yaw_of(axis));
+                return;
+            }
+        }
         c.yaw = Some(yaw);
         c.sneak = true;
         // Pulse on ticks 2, 5 and 8 when drag permits. The drop becomes
@@ -1374,13 +1429,124 @@ impl Boat {
         c.forward = 1.;
     }
 
-    // Stay on stable land. Only click the exact empty hull we deployed,
-    // after a fresh dismount. Never follow an item into the water.
+    fn collected(&mut self, s: &Snapshot, id: i32) -> Controls {
+        self.last_recovery = Some(
+            Json::obj()
+                .with("vehicleId", id)
+                .with("item", inventory::normalize(&self.item))
+                .with("before", self.count - 1)
+                .with("after", self.count)
+                .with("tick", s.tick)
+                .with("launchTick", self.started),
+        );
+        self.end_recovery(s, "collected")
+    }
+
+    // Never attack or dive during a fetch. Keep the original line instead
+    // of following item drift. Once we turn back the decision is final.
+    fn fetch_drop(&mut self, s: &Snapshot, w: &dyn BlockView, id: i32, mut f: Fetch) -> Controls {
+        let r = &self.recovery;
+        let home = r.anchor;
+        let delta = s.pos.sub(home);
+        let elapsed = s.tick.saturating_sub(f.started);
+        let count = s.count(&self.item);
+        let ahead = delta.dot(f.axis);
+        let land = s.on_ground && !s.in_water && pickup_support(w, s.pos);
+        let clear = s.vehicle_observed
+            && s.vehicle_id.is_none()
+            && s.vehicle.is_none()
+            && !s.screen_open
+            && s.menu.is_none()
+            && !s.using_item
+            && !s.creative
+            && s.players.len() <= 1
+            && !s.in_lava
+            && !s.on_fire
+            && !s.gliding
+            && s.entity(id).is_none()
+            && s.vel.is_finite()
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.alive && e.short_kind() != "item" && e.pos.distance(s.pos) < 3.);
+        if !clear
+            || elapsed > 72
+            || delta.horizontal_length() > 3.
+            || delta.horizontal().sub(f.axis.scale(ahead)).length() > 0.22
+            || !(-1.75..=1.5).contains(&delta.y)
+            || !fetch_lane(w, home, f.axis)
+            || hazard(s, home)
+            || s.health < 12.
+            || s.damage_taken > 0.
+            || s.hurt_time > 0
+        {
+            self.recovery.status = Some("fetch_interrupted");
+            return self.finish(s, if land { "landed" } else { "swimming" });
+        }
+        let mut items = s
+            .entities
+            .iter()
+            .filter(|e| e.alive && e.short_kind() == "item" && e.pos.distance(home) <= 4.);
+        let item = items
+            .next()
+            .filter(|e| Some(e.id) == r.drop_id && items.next().is_none());
+        let found = count == self.count && r.drop_id.is_some_and(|drop| s.entity(drop).is_none());
+        let valid = item.is_some_and(|e| offshore(e.pos, home, f.axis));
+        f.returning |= found
+            || !valid
+            || elapsed >= 30
+            || s.eye_in_water
+            || s.air < 240
+            || hazard(s, s.pos)
+            || hazard(s, home.add(f.axis.scale(2.5)))
+            || count + 1 != self.count;
+        if f.returning && land && delta.horizontal_length() <= 0.65 {
+            return if found {
+                self.collected(s, id)
+            } else {
+                self.end_recovery(s, "missed_drop")
+            };
+        }
+        self.recovery.fetch = Some(f);
+        self.recovery.nearby_item = item.map(|e| (e.id, e.pos));
+        self.recovery.status = Some(if f.returning {
+            "returning_dry"
+        } else {
+            "surface_pickup"
+        });
+        let yaw = if f.returning {
+            yaw_of(home.sub(s.pos))
+        } else {
+            yaw_of(f.axis)
+        };
+        let mut c = Controls {
+            active: true,
+            yaw: Some(yaw),
+            pitch: Some(0.),
+            jump: s.in_water && (f.returning || delta.y <= -0.8),
+            ..Controls::idle()
+        };
+        if wrap_degrees(s.yaw - yaw).abs() < 10.
+            && (f.returning || ahead + s.vel.dot(f.axis).max(0.) * 4. < 1.95)
+        {
+            c.forward = 1.;
+        }
+        c
+    }
+
+    // Only click the exact empty hull we deployed from verified dry land.
     fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) -> Controls {
         let age = s.tick.saturating_sub(self.phase_tick);
         let Some(id) = self.recovery.deployed.filter(|id| Some(*id) == self.id) else {
+            if self.recovery.fetch.is_some() && (s.in_water || !s.on_ground) {
+                self.recovery.status = Some("identity_lost");
+                return self.finish(s, "swimming");
+            }
             return self.end_recovery(s, "identity_lost");
         };
+        if let Some(fetch) = self.recovery.fetch {
+            return self.fetch_drop(s, w, id, fetch);
+        }
         if age > RECOVERY_TICKS || (age > 42 && self.recovery.clicks == 0) {
             return self.end_recovery(s, "timed_out");
         }
@@ -1427,16 +1593,7 @@ impl Boat {
             self.recovery.gone = true;
             self.recovery.status = Some("awaiting_pickup");
             if count == self.count {
-                self.last_recovery = Some(
-                    Json::obj()
-                        .with("vehicleId", id)
-                        .with("item", inventory::normalize(&self.item))
-                        .with("before", self.count - 1)
-                        .with("after", count)
-                        .with("tick", s.tick)
-                        .with("launchTick", self.started),
-                );
-                return self.end_recovery(s, "collected");
+                return self.collected(s, id);
             }
             if count + 1 != self.count {
                 return self.end_recovery(s, "unexpected_inventory");
@@ -1976,6 +2133,40 @@ impl Boat {
         }
         c
     }
+}
+
+fn offshore(pos: Vec3, home: Vec3, axis: Vec3) -> bool {
+    let delta = pos.sub(home);
+    let along = delta.dot(axis);
+    (1.4..=3.1).contains(&along)
+        && (-1.65..=0.8).contains(&delta.y)
+        && delta.horizontal().sub(axis.scale(along)).length() <= 0.75
+}
+
+// Both sides of a player-width strip must go directly from stable bank
+// to calm, unobstructed water at the same level. Keep room for coast.
+fn fetch_lane(w: &dyn BlockView, home: Vec3, axis: Vec3) -> bool {
+    let side = Vec3::new(-axis.z, 0., axis.x);
+    pickup_support(w, home)
+        && [-0.36, 0., 0.36].into_iter().all(|offset| {
+            let base = home.add(side.scale(offset));
+            let mut wet = false;
+            for i in 0..=13 {
+                let p = base.add(axis.scale(i as f64 * 0.25)).block();
+                if swim_surface(w, p.down())
+                    && (swimmable(w, p.down().down()) || supported(w, p.down().down()))
+                {
+                    wet = true;
+                } else if wet
+                    || i > 4
+                    || !dry(w, p)
+                    || !w.block(p.up().up()).is_some_and(|b| b.is_air())
+                {
+                    return false;
+                }
+            }
+            wet
+        })
 }
 
 fn pickup_support(w: &dyn BlockView, p: Vec3) -> bool {
@@ -2952,6 +3143,133 @@ mod tests {
             s.tick += 1;
             let c = b.tick(&s, &w).unwrap();
             assert!(!c.moving() && !c.attack_click && b.last_recovery.is_some());
+        }
+    }
+
+    fn offshore_fixture() -> (Boat, Snapshot, GridWorld) {
+        let (mut b, mut s, mut w) = landing_fixture(true);
+        let aim = b.tick(&s, &w).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        for _ in 0..8 {
+            s.tick += 5;
+            assert!(b.tick(&s, &w).unwrap().attack_click);
+        }
+        s.air = 300;
+        s.max_air = 300;
+        s.empty_boat_ids.clear();
+        s.crosshair = None;
+        s.entities = vec![EntityInfo {
+            kind: "minecraft:item".into(),
+            id: 48,
+            alive: true,
+            pos: s.pos.sub(Vec3::new(0., 0., 1.4)),
+            ..Default::default()
+        }];
+        for z in 36..=39 {
+            w.set(BlockPos::new(0, 62, z), "water");
+        }
+        s.tick += 1;
+        b.tick(&s, &w).unwrap();
+        assert_eq!(b.recovery.drop_id, Some(48));
+        s.entities[0].pos = s.pos.sub(Vec3::new(0.2, 1.15, 2.3));
+        s.tick += 10;
+        (b, s, w)
+    }
+
+    #[test]
+    fn surface_pickup_requires_dry_return_and_exact_inventory_receipt() {
+        for received in [false, true] {
+            let (mut b, mut s, w) = offshore_fixture();
+            let home = s.pos;
+            s.yaw = b.tick(&s, &w).unwrap().yaw.unwrap();
+            assert!(b.recovery.fetch.is_some());
+            s.tick += 1;
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.forward > 0. && !c.sneak && !c.attack_click && !c.use_click);
+            s.in_water = true;
+            s.on_ground = false;
+            s.pos = home.sub(Vec3::new(0., 0.95, 1.65));
+            s.tick += 12;
+            s.entities.clear();
+            if received {
+                s.inventory[0] = Some(Item::new("oak_boat", 1));
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.jump && !c.attack_click && !c.use_click && b.last_recovery.is_none());
+            s.yaw = c.yaw.unwrap();
+            s.tick += 1;
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.jump && c.forward > 0. && !c.attack_click && !c.use_click);
+            s.tick += 14;
+            s.in_water = false;
+            s.on_ground = true;
+            s.pos = home;
+            let c = b.tick(&s, &w).unwrap();
+            assert!(!c.moving() && !b.active());
+            assert_eq!(b.last_recovery.is_some(), received);
+        }
+    }
+
+    #[test]
+    fn no_surface_fetch_when_drop_or_exit_is_unsafe() {
+        for why in [
+            "ambiguous",
+            "replaced",
+            "deep",
+            "air",
+            "blocked",
+            "current",
+            "low_hp",
+        ] {
+            let (mut b, mut s, mut w) = offshore_fixture();
+            match why {
+                "ambiguous" => s.entities.push(EntityInfo {
+                    id: 49,
+                    ..s.entities[0].clone()
+                }),
+                "replaced" => s.entities[0].id = 49,
+                "deep" => s.entities[0].pos.y = 61.,
+                "air" => s.air = 200,
+                "blocked" => w.set(BlockPos::new(0, 64, 39), "stone"),
+                "current" => w.set(BlockPos::new(0, 63, 38), "bubble_column"),
+                _ => s.health = 13.,
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(
+                !c.attack_click && !c.use_click && b.recovery.fetch.is_none(),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn changed_fetch_lane_or_hull_cancels_without_further_clicks() {
+        for why in ["expired", "blocked", "ownership", "reappeared", "danger"] {
+            let (mut b, mut s, mut w) = offshore_fixture();
+            b.tick(&s, &w).unwrap();
+            assert!(b.recovery.fetch.is_some());
+            s.in_water = true;
+            s.on_ground = false;
+            s.pos = s.pos.sub(Vec3::new(0., 0.95, 1.65));
+            s.tick += 1;
+            match why {
+                "expired" => s.tick += 73,
+                "blocked" => w.set(BlockPos::new(0, 64, 39), "stone"),
+                "ownership" => b.recovery.deployed = None,
+                "reappeared" => s.entities.push(entity(s.pos)),
+                _ => s.entities.push(EntityInfo {
+                    id: 55,
+                    hostile: true,
+                    ..entity(s.pos)
+                }),
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(
+                !c.attack_click && !c.use_click && !c.moving() && !b.active(),
+                "{why}"
+            );
+            assert!(b.last_recovery.is_none() && b.outcome == "swimming");
         }
     }
 
