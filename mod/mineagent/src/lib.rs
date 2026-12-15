@@ -60,6 +60,7 @@ pub mod feed {
 
     #[derive(Clone)]
     pub struct Boat {
+        pub empty: bool,
         pub id: u32,
         pub kind: String,
         pub position: [f64; 3],
@@ -445,6 +446,9 @@ fn observe_ride(s: &mut Snapshot, f: &feed::Feed, serial: &mut u64) {
                 id, uuid: id.to_string(), kind: boat.kind.clone(), pos, vel,
                 width: 1.375, height: 0.5625, alive: true, ..Default::default()
             });
+        }
+        if boat.empty && ride.mounted != Some(boat.id) && s.entity(id).is_some_and(|e| e.alive) {
+            s.empty_boat_ids.push(id);
         }
         if ride.mounted == Some(boat.id) {
             s.vehicle = Some(boat.kind.clone());
@@ -1148,29 +1152,30 @@ mod tests {
     fn ride_observation_requires_new_matching_feed_and_exact_passenger_id() {
         let snapshot = || Snapshot { dimension: "minecraft:overworld".into(), yaw: 13., ..Default::default() };
         let hull = |id, x, yaw| feed::Boat {
-            id, position: [x, 0., 0.], velocity: [0., 0., 0.1], yaw, kind: "minecraft:oak_boat".into(),
+            empty: id != 9, id, position: [x, 0., 0.], velocity: [0., 0., 0.1], yaw, kind: "minecraft:oak_boat".into(),
         };
         let mut f = feed::Feed {
             serial: 1,
             ride: Some(feed::Ride {
                 dimension: "minecraft:overworld".into(), mounted: Some(8),
-                boats: vec![hull(7, 0., 0.), hull(8, 1., -78.), hull(9, 64., 45.)],
+                boats: vec![hull(7, 0., 0.), hull(8, 1., -78.), hull(9, 3., 45.), hull(10, 64., 45.)],
             }),
             ..Default::default()
         };
         let mut serial = 0;
         let mut s = snapshot();
-        s.entities.push(EntityInfo { id: 7, kind: "minecraft:boat".into(), ..Default::default() });
+        s.entities.push(EntityInfo { id: 7, kind: "minecraft:boat".into(), alive: true, ..Default::default() });
         observe_ride(&mut s, &f, &mut serial);
         assert!(s.vehicle_observed);
         assert_eq!(s.vehicle.as_deref(), Some("minecraft:oak_boat"));
         assert_eq!((s.vehicle_id, s.vehicle_yaw), (Some(8), Some(-78.)));
-        assert_eq!(s.entities.len(), 2);
+        assert_eq!(s.entities.len(), 3);
+        assert_eq!(s.empty_boat_ids, vec![7]);
         assert_eq!(s.entity(7).unwrap().kind, "minecraft:oak_boat");
         assert_eq!(s.entity(8).unwrap().width, 1.375);
         let mut s = snapshot();
         observe_ride(&mut s, &f, &mut serial);
-        assert!(!s.vehicle_observed && s.entities.is_empty());
+        assert!(!s.vehicle_observed && s.entities.is_empty() && s.empty_boat_ids.is_empty());
         f.serial += 1;
         f.ride.as_mut().unwrap().mounted = Some(12);
         let mut s = snapshot();
@@ -1185,7 +1190,7 @@ mod tests {
         f.ride.as_mut().unwrap().dimension = "minecraft:the_end".into();
         let mut s = snapshot();
         observe_ride(&mut s, &f, &mut serial);
-        assert!(!s.vehicle_observed && s.entities.is_empty());
+        assert!(!s.vehicle_observed && s.entities.is_empty() && s.empty_boat_ids.is_empty());
     }
 
     #[test]

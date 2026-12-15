@@ -164,6 +164,8 @@ pub struct Snapshot {
     pub attack_delay: f32,
     /// True only for a fresh client observation, including a confirmed dismount.
     pub vehicle_observed: bool,
+    /// Confirmed unoccupied in this frame of the integrated world only.
+    pub empty_boat_ids: Vec<i32>,
     pub vehicle: Option<String>,
     pub vehicle_id: Option<i32>,
     /// Mounted boat yaw in degrees, independent of the player's camera.

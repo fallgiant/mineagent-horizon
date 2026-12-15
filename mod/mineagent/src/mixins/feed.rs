@@ -98,6 +98,12 @@ fn feed(game: &Game<'_>) {
             if dx * dx + dy * dy + dz * dz <= 48.0 * 48.0 || game.riding == Some(b.id) {
                 boats.push(mod_mineagent::feed::Boat {
                     id: b.id,
+                    // Remote servers can have unlisted passenger entities.
+                    // Limit pickup to locally hosted worlds with fresh seat data.
+                    empty: game.integrated.is_some() && game.riding != Some(b.id)
+                        && b.listed_passengers.is_empty()
+                        && game.seated_passengers(b.id).is_empty()
+                        && game.ordered_passenger_slots(b.id).is_empty(),
                     kind: b.entity_type(),
                     position: [b.position.x, b.position.y, b.position.z],
                     velocity: [b.velocity.x, b.velocity.y, b.velocity.z],
