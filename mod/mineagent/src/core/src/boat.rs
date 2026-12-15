@@ -79,6 +79,7 @@ struct Recovery {
     last_gate: Option<&'static str>,
     last_strength: f32,
     gone: bool,
+    settling: bool,
     status: Option<&'static str>,
 }
 
@@ -1348,6 +1349,16 @@ impl Boat {
             }
             return c;
         };
+        if self.recovery.settling {
+            if self
+                .recovery
+                .last_click
+                .is_some_and(|t| s.tick.saturating_sub(t) <= 4)
+            {
+                return c;
+            }
+            return self.end_recovery(s, "ambiguous_hull");
+        }
         let at = hull.pos.add(Vec3::new(0., 0.3, 0.));
         if self.recovery.gone
             || !hull.alive
@@ -1368,6 +1379,28 @@ impl Boat {
                             && (e.pos.distance(hull.pos) < 2.5 || e.pos.distance(s.pos) < 2.5)))
             })
         {
+            // The SDK may still list the hull for one frame after the
+            // drop appears. From this point never send another click.
+            // Only a later frame without the hull and with the exact
+            // inventory increase can produce a receipt.
+            if !self.recovery.gone
+                && self.recovery.clicks >= 8
+                && self
+                    .recovery
+                    .last_click
+                    .is_some_and(|t| s.tick.saturating_sub(t) <= 4)
+                && hull.short_kind() == self.item
+                && !hull.custom_named
+                && !s.entities.iter().any(|e| {
+                    !std::ptr::eq(e, hull)
+                        && (e.id == id
+                            || e.alive && e.short_kind() != "item" && e.pos.distance(s.pos) < 4.)
+                })
+            {
+                self.recovery.settling = true;
+                self.recovery.status = Some("settling");
+                return c;
+            }
             return self.end_recovery(s, "ambiguous_hull");
         }
         let (yaw, pitch) = look_angles(s.eye(), at);
@@ -2463,6 +2496,34 @@ mod tests {
             assert_eq!(trace.i("clicks"), Some(hits));
             assert_eq!(trace.i("lastClickTick"), Some(last.unwrap() as i64));
             assert_eq!(trace.b("hullGone"), Some(true));
+        }
+    }
+
+    #[test]
+    fn late_hull_removal_never_restarts_clicks_or_infers_a_pickup() {
+        for removed in [true, false] {
+            let (mut b, mut s, w) = landing_fixture(true);
+            let aim = b.tick(&s, &w).unwrap();
+            s.yaw = aim.yaw.unwrap();
+            s.pitch = aim.pitch.unwrap();
+            b.recovery.clicks = 8;
+            b.recovery.last_click = Some(s.tick);
+            s.tick += 1;
+            s.empty_boat_ids.clear();
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+            assert!(b.recovery.settling && b.last_recovery.is_none());
+            if removed {
+                s.entities.clear();
+            } else {
+                s.empty_boat_ids.push(17);
+            }
+            s.tick += 1;
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+            assert!(b.last_recovery.is_none());
+            s.tick += 10;
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+            assert_eq!(b.last_recovery.is_some(), removed);
         }
     }
 
