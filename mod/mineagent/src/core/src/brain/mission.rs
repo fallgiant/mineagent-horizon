@@ -483,7 +483,11 @@ impl Brain {
         let mut travel = m.patrol;
         if !m.patrol || urgent {
             let food = Json::obj().with("goal", "food");
-            let args = if urgent { &food } else { &m.args };
+            // Fresh survival has its own hunger gate. Keep its pinned
+            // observations so it can still secure a first log en route.
+            let fresh = m.args.s("goal") == Some("dragon") && m.args.b("freshWorld") == Some(true)
+                && s.food > 10 && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+            let args = if urgent && !fresh { &food } else { &m.args };
             let plan = if let Some(plan) = replanned.filter(|_| !urgent) {
                 plan
             } else if args.b("pinnedGather") == Some(true) {

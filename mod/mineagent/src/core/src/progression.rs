@@ -1365,7 +1365,14 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         let meal = survey.provision();
         // Do not walk away from a reachable vein or a ready craft on a full
         // stomach. Reserve long scouting trips for food until provisioned.
-        if dim == "overworld"
+        if dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
+            && s.health >= 16. && s.food > 10 && survey.tier == 0
+            && survey.count("log") + survey.count("planks") == 0
+            && meal.s("kind") == Some("forage")
+            && !s.entities.iter().any(|e| e.alive && matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken" | "rabbit"))
+        {
+            ("tools", survey.need("log", 1))
+        } else if dim == "overworld"
             && s.food >= 18
             && meal.s("kind") == Some("forage")
             && let Some((stage, step)) = survey.gear()
@@ -1601,6 +1608,21 @@ mod tests {
             panic!("unexpected terrain access")
         }
     }
+    #[test]
+    fn desert_start_secures_one_log_before_resuming_food_search() {
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(2,64,0), "oak_log");
+        let a = args("dragon").with("freshWorld", true).with("pinnedGather", true).with("allowBreak", true);
+        let mut s = snapshot(&[]);
+        s.food = 13;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"), Some("gather"));
+        s.inventory[0] = Some(Item::new("oak_log",1));
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"), Some("forage"));
+        s.inventory[0] = None;
+        s.food = 10;
+        assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
+    }
+
     #[test]
     fn dragon_bootstraps_each_species_and_replans_from_observed_stock() {
         let mut w = GridWorld::flat();

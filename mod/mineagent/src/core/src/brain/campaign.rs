@@ -957,9 +957,6 @@ impl Brain {
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
         let seek_lake = next.b("seekLake") == Some(true);
-        if seek_lake {
-            c.lake_legs = c.lake_legs.saturating_add(1);
-        }
         // In deserts seek unexplored surface routes until an actual trunk
         // enters survey range. Never mine blindly into the side of a dune.
         let barren = ids.iter().any(|id| id.ends_with("_log"))
@@ -1078,6 +1075,10 @@ impl Brain {
             goal = target;
             strategy = action;
         }
+        // Digging back to daylight isn't a failed survey of a lake.
+        if seek_lake && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel") {
+            c.lake_legs = c.lake_legs.saturating_add(1);
+        }
         if strategy == "change_bearing" {
             c.search_origin = Some(origin);
         }
@@ -1144,7 +1145,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && !precision,
                 allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
-                allow_sprint: !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -2227,7 +2228,7 @@ mod tests {
         let mut b = Brain::new("qa", "session".into());
         let stage = goal("credits");
         start(&mut b, &sim.snapshot(), &sim.world, stage.clone());
-        let hint = Json::obj().with("kind", "forage");
+        let hint = Json::obj().with("kind", "forage").with("seekLake", true);
         for i in 0..4 {
             let mut c = b.campaign.take().unwrap();
             c.retries = 9;
@@ -2237,6 +2238,7 @@ mod tests {
             c.last = Json::obj().with("next", hint.clone());
             let old = sim.snapshot().feet();
             b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
+            assert_eq!(c.lake_legs, 0);
             if i < 3 {
                 assert_eq!(
                     c.last.s("strategy"),
