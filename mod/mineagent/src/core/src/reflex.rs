@@ -258,7 +258,8 @@ impl Reflexes {
                     // water reaches us while we continue swimming toward it.
                     if let Some(p) = self.target
                         && s.in_lava && p.y == start.y + 1
-                        && p.bottom_center().sub(s.pos).horizontal_length() <= 1.35
+                        && (p.bottom_center().sub(s.pos).horizontal_length() <= 1.35
+                            || shallow_approach(world, start, p))
                         && s.eye().y > p.y as f64
                         && pour_floor(world, p)
                         && s.eye().distance(p.bottom_center()) <= reach(s)
@@ -557,6 +558,23 @@ fn equip(s: &Snapshot, slot: usize, c: &mut Controls) {
     if slot != s.selected as usize {
         (c.select, c.inventory) = inventory::hold(s, slot, inventory::staging_slot(s));
     }
+}
+
+// Start the flow one cell before reaching the lip. Aiming and waiting for
+// crosshair confirmation also cost ticks. Extend the normal close-range
+// pour only across a straight, open lane over supported shallow lava, so a
+// falling stream, a deeper pool or a low ceiling keeps the close approach.
+fn shallow_approach(w: &dyn BlockView, start: BlockPos, bank: BlockPos) -> bool {
+    let dx = bank.x - start.x;
+    let dz = bank.z - start.z;
+    if bank.y != start.y + 1 || !matches!((dx.abs(), dz.abs()), (2, 0) | (0, 2)) {
+        return false;
+    }
+    [start, start.offset(dx / 2, 0, dz / 2)].into_iter().all(|p| {
+        w.block(p).is_some_and(|b| matches!(b.fluid, Fluid::Lava { source: true }))
+            && solid_support(w, p.down())
+            && [p.up(), p.up().up()].into_iter().all(|q| w.block(q).is_some_and(|b| b.is_air()))
+    })
 }
 
 fn pour_floor(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -863,6 +881,57 @@ mod tests {
             s.on_ground = true;
             s.inventory[0] = Some(crate::snapshot::Item::new("bucket", 1));
             assert!(r.tick(&s, &w).is_none(), "{block}");
+        }
+    }
+
+    #[test]
+    fn shallow_pool_aims_from_center_and_pours_only_after_confirmed_bank_hit() {
+        let (mut s, mut w) = fall_snapshot(-1., "water_bucket");
+        s.vel = Vec3::ZERO;
+        s.fall_distance = 0.;
+        s.in_lava = true;
+        for x in -1..=1 {
+            for z in -1..=1 {
+                w.set(BlockPos::new(x, 63, z), "lava[level=0]");
+            }
+        }
+        let mut r = Reflexes::new();
+        let aim = r.tick(&s, &w).unwrap();
+        let bank = r.target.unwrap();
+        assert_eq!(bank.bottom_center().sub(s.pos).horizontal_length(), 2.);
+        assert!(aim.pitch.unwrap() > 0. && !aim.use_click && aim.jump && aim.sprint);
+        s.crosshair = Some(crate::snapshot::Crosshair::Block { pos: bank.down(), face: [0, 1, 0] });
+        s.tick += 1;
+        s.block_reach = 1.9;
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+        s.block_reach = 4.5;
+        s.tick += 1;
+        let pour = r.tick(&s, &w).unwrap();
+        assert!(pour.use_click && pour.sprint && pour.forward > 0. && pour.jump);
+        assert_eq!(r.placed_water.as_ref().unwrap().pos, bank);
+        s.tick += 1;
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+    }
+
+    #[test]
+    fn early_bank_pour_requires_a_clear_supported_shallow_lane() {
+        let start = BlockPos::new(0, 63, 0);
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let mid = start.offset(dx, 0, dz);
+            let bank = start.offset(2 * dx, 1, 2 * dz);
+            w.set(start, "lava[level=0]");
+            w.set(mid, "lava[level=0]");
+            assert!(shallow_approach(&w, start, bank));
+            assert!(!shallow_approach(&w, start, start.offset(1, 1, 1)));
+            w.set(mid.up().up(), "stone");
+            assert!(!shallow_approach(&w, start, bank));
+            w.set(mid.up().up(), "air");
+            w.set(mid, "lava[level=2]");
+            assert!(!shallow_approach(&w, start, bank));
+            w.set(mid, "lava[level=0]");
+            w.set(mid.down(), "lava[level=0]");
+            assert!(!shallow_approach(&w, start, bank));
         }
     }
 
