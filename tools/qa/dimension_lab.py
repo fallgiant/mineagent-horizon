@@ -7,6 +7,7 @@ Watch only. Barter and bastion score verified trades, including non-pearl rolls.
 Nether cases allow 15..180 seconds. End allows 15..1200 seconds for a full
 encounter. Set the outer deadline at least 300 seconds beyond the case limit.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
+Add --stop-failed-cycle to end failed attempts after collecting window evidence.
 Cycle requires all ten crystals after the win plus persisted fight evidence.
 End requires the supplied encounter's audited win. Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
@@ -138,6 +139,7 @@ def verify_cycle(rows, epoch):
     check(len(rows) >= 6 and [r["event"] for r in rows[-4:]] ==
           ["result", "cycle_trace", "server_check", "restored"], "Missing cycle receipts")
     opening, result, trace, server = rows[0], rows[-4], rows[-3]["trace"], rows[-2]
+    check("cycleFailure" not in result, "Cycle failure was latched")
     check(opening["bedCycle"] is True and opening["inventory"]["white_bed"] == end_arena.BEDS
           and result["campaign"]["respawns"] == 0 and result["campaign"]["creativeSeen"] is False
           and rows[-5]["beds"] == server["beds"] and server["absent"] == ["Test passed"],
@@ -188,12 +190,15 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch):
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False):
+    check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     name, script, options = SUITES[suite]
     env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=name,
                PATH="/usr/bin", LANG="C.UTF-8")
     args = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name(script),
             "--epoch", epoch, "--seconds", str(seconds), *options]
+    if stop_failed_cycle:
+        args.append("--stop-failed-cycle")
     rows = []
     deadline = time.monotonic() + seconds + 240
     # Spool outside the game directory so a verbose runner cannot block on stdout.
@@ -233,7 +238,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite in ("end", "cycle") else 180)
 
 
-def run(version, cancelled, suite, seconds=90):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False):
+    check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     check(valid_duration(suite, seconds), "Invalid trial")
     name = SUITES[suite][0]
     course.private_display()
@@ -260,7 +266,7 @@ def run(version, cancelled, suite, seconds=90):
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
@@ -277,6 +283,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--stop-failed-cycle", action="store_true",
+                        help="Only for --suite cycle. Stop after irreversible failure and telemetry.")
     parser.add_argument("--suite", choices=SUITES, required=True)
     parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for end or cycle")
     args = parser.parse_args()
@@ -289,6 +297,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")

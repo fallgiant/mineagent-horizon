@@ -174,3 +174,77 @@ class Capture(unittest.TestCase):
             with patch.object(arena,'ctl',side_effect=[self.frame(510,3),cells,self.frame(511,3),cells]):
                 return arena.witness(stop,rec)
         self.assertEqual(run(None),run(self.rec))
+
+
+class FailedCycle(unittest.TestCase):
+    def test_only_definitive_failure_latches_and_observer_must_finish(self):
+        rec = Mock(closed=False)
+        gate = arena.CycleStop(rec)
+        for report in [None, {}, dict(status='unsafe', failures=0), dict(status='avoiding_hazard'),
+                       dict(status='window_closed', confirmed=4, bossDamage=195),
+                       dict(status='exhausted', confirmed=4, bossDamage=199),
+                       dict(status='verified_hit', confirmed=1, bossDamage=50)]:
+            self.assertFalse(gate.update(1, set(), report))
+            self.assertIsNone(gate.reason)
+        self.assertFalse(gate.update(2, {7}, None))
+        self.assertFalse(gate.update(32, set(), None))
+        rec.closed = True
+        self.assertTrue(gate.update(33, set(), None))
+        self.assertEqual(gate.reason, 'crystal_clearance')
+
+    def test_terminal_report_fallback_and_window(self):
+        for report in [dict(status='blocked', failures=1),
+                       dict(status='window_closed', confirmed=0),
+                       dict(status='exhausted', confirmed=5, bossDamage=193)]:
+            gate = arena.CycleStop(Mock(closed=False))
+            self.assertFalse(gate.update(3, set(), report))
+            self.assertFalse(gate.update(12.99, set(), None))
+            self.assertTrue(gate.update(13, set(), None))
+            self.assertTrue(arena.CycleStop(Mock(closed=True)).update(3, set(), report))
+
+    def test_failed_cycle_returns_nonzero_even_on_win(self):
+        state = dict(screen='win', dimension=arena.END, gamemode='survival',
+                     player=dict(block_pos=[25,65,0], health=20, on_ground=True))
+        def ctl(op, *args):
+            if op == 'events' and args:
+                return dict(events=[dict(event='screen', to='win', seq=1)], last=1)
+            return dict(last=0, events=[], blocks=[], fight=dict(crystal_list=[]))
+        def call(tool, **kwargs):
+            return dict(active=True, complete=True, visitedEnd=True, creditsSeen=True,
+                        dragonCycle=dict(status='blocked',failures=1))
+        with patch.multiple(arena, verify=Mock(return_value=state), ctl=ctl, counts=Mock(return_value={}),
+                            emit=Mock(), call=call, diagnostics=Mock()):
+            self.assertTrue(arena.score('e', 90, True))
+            self.assertNotIn('cycleFailure', arena.emit.call_args.kwargs)
+            self.assertFalse(arena.score('e', 90, True, arena.CycleStop(Mock(closed=False))))
+            receipt = arena.emit.call_args.kwargs
+            self.assertFalse(receipt['ok'] or receipt['stoppedEarly'])
+            self.assertEqual(receipt['cycleFailure'], 'blocked')
+
+    def test_early_failure_keeps_trace_and_restore(self):
+        observed = arena.threading.Event()
+        def trial(epoch, seconds, cycle, gate):
+            self.assertTrue(observed.wait(2))
+            self.assertTrue(cycle)
+            self.assertTrue(gate.update(10, {4}, None))
+            return False
+        def observe(stop, recorder):
+            recorder.samples.append(dict(requestTick=4))
+            recorder.closed = True
+            observed.set()
+            return [dict(tick=4)]
+        def command(line):
+            return dict(chat=['difficulty peaceful' if line=='difficulty' else 'spawning false'])
+        with patch('sys.argv',['end_arena.py','--epoch','e','--bed-cycle','--stop-failed-cycle']), patch.multiple(
+                arena, verify=Mock(return_value=dict(gamemode='survival',screen='playing')),
+                guard=Mock(return_value=dict(screen='playing',dimension=arena.HOME)),
+                cmd=command, expect=Mock(), setup=Mock(), score=trial, call=Mock(return_value=dict(active=False)),
+                emit=Mock(), until=Mock(), witness=observe, server_tick=Mock(), stopped_hurts=Mock(),
+                verify_crystals=Mock()):
+            self.assertFalse(arena.main())
+            self.assertEqual([c.args[0] for c in arena.emit.call_args_list], ['cycle_trace','restored'])
+            trace = arena.emit.call_args_list[0].kwargs
+            self.assertEqual(trace['trace'], [dict(tick=4)])
+            self.assertEqual(trace['opportunities']['samples'], [dict(requestTick=4)])
+            arena.call.assert_any_call('agent.campaign_cancel')
+            arena.verify_crystals.assert_not_called()

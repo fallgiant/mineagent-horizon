@@ -420,7 +420,38 @@ def diagnostics(status, player, last, cells):
         return None
 
 
-def score(epoch, seconds, cycle=False):
+class CycleStop:
+    """Latch a disqualification, never a provisional success or transient hazard."""
+    def __init__(self, recorder):
+        self.recorder = recorder
+        self.reason = self.terminal_at = None
+
+    def update(self, elapsed, cleared, report):
+        report = report or {}
+        # Native stop() increments failures irreversibly. The other terminal
+        # states can ALSO follow a killing blow. Never treat phase 9, a missing
+        # boss observation or the last spent bed alone as a failed cycle.
+        failures = report.get('failures')
+        terminal = type(failures) is int and failures > 0
+        if report.get('status') in ('window_closed', 'exhausted'):
+            hits, damage = report.get('confirmed'), report.get('bossDamage')
+            # Even allowing classify() its full one-point tolerance per
+            # confirmed blast, a terminal report must support >=199 damage.
+            terminal |= (type(hits) is int and (hits == 0 or
+                         hits > 0 and type(damage) in (int, float) and damage + hits < 199))
+        if cleared:
+            self.reason = self.reason or 'crystal_clearance'
+        if terminal and self.terminal_at is None:
+            self.terminal_at = elapsed
+            self.reason = self.reason or report.get('status') or 'terminal_failure'
+        # A cleared cap alone must not truncate an upcoming landing. A
+        # terminal report can also occur before the dragon ever approaches.
+        return bool(self.reason and (self.recorder.closed or
+                    self.terminal_at is not None and elapsed - self.terminal_at >= 10))
+
+
+def score(epoch, seconds, cycle=False, stop_failed=None):
+    check(stop_failed is None or cycle, '--stop-failed-cycle requires --bed-cycle')
     verify(epoch)
     first_input = inputs = ctl('input-log')['last']
     events = ctl('events')['last']
@@ -505,19 +536,25 @@ def score(epoch, seconds, cycle=False):
              targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
              attackState=combat.get('attackState'),
              observations=diagnostics(status, p, c.get('lastResult'), podium))
+        early = stop_failed is not None and stop_failed.update(elapsed, cleared, c.get('dragonCycle'))
         # Screen and campaign replies are sampled from different ticks.
         # Keep auditing during a bounded handoff between the two.
-        if (win_screen or c.get('complete') or st['screen'] == 'win') and not (
+        if not early and (win_screen or c.get('complete') or st['screen'] == 'win') and not (
                 win_screen and st['screen'] == 'win' and c.get('complete')):
             if settling is None:
                 settling = elapsed + 1.5
             if elapsed < settling:
                 time.sleep(.1)
                 continue
-        if not c['active'] or st['screen'] in ('win', 'dead') or elapsed >= seconds:
+        if early or not c['active'] or st['screen'] in ('win', 'dead') or elapsed >= seconds:
             success = bool(st['screen'] == 'win' and st['dimension'] == END and c.get('complete')
                            and c.get('creditsSeen') and c.get('visitedEnd') and win_screen)
-            emit('result', ok=success, initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
+            failure = {}
+            if stop_failed is not None and stop_failed.reason:
+                success = False
+                failure = dict(cycleFailure=stop_failed.reason, stoppedEarly=early,
+                               terminalAt=stop_failed.terminal_at)
+            emit('result', ok=success, **failure, initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
                  crystalSightings=seen, clearedCaps=sorted(cleared), dragonHpRange=[min(hp),max(hp)] if hp else None,
                  exitSeen=exit_seen, nav=call('baritone.get_status'))
             return success
@@ -527,9 +564,13 @@ def score(epoch, seconds, cycle=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bed-cycle', action='store_true')
+    parser.add_argument('--stop-failed-cycle', action='store_true',
+                        help='Only for --bed-cycle. Collect first-window evidence before stopping a failed attempt.')
     parser.add_argument('--epoch', required=True)
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
+    if args.stop_failed_cycle and not args.bed_cycle:
+        parser.error('--stop-failed-cycle requires --bed-cycle')
     epoch = args.epoch
     check(10 <= args.seconds <= 1800, 'Expected 10..1800 seconds')
     st = verify(epoch)
@@ -554,7 +595,10 @@ def main():
             recorder = OpportunityRecorder(pool)
             observer = pool.submit(witness, stop, recorder)
             try:
-                won = score(epoch, args.seconds, True)
+                if args.stop_failed_cycle:
+                    won = score(epoch, args.seconds, True, CycleStop(recorder))
+                else:
+                    won = score(epoch, args.seconds, True)
             finally:
                 stop.set()
             trace = observer.result()

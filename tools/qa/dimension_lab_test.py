@@ -231,7 +231,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -252,7 +252,8 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(args[3].name, dict(blaze="nether_field.py", barter="barter_lab.py",
                                                bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
             self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
-                                            bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite])
+                                            bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
+                             + (["--stop-failed-cycle"] if quick else []))
             stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
             stdout.flush()
             return runner
@@ -266,7 +267,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
@@ -276,6 +277,26 @@ class DimensionTests(unittest.TestCase):
                 if code or tail or cancel or exit_code:
                     self.assertNotIn('"verdict"', out.getvalue())
         return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_fast_cycle_scope_and_failure_disposal(self):
+        with patch.object(lab.course, "build") as build:
+            for suite in ("end", "blaze", "bastion", "barter"):
+                with self.assertRaisesRegex(RuntimeError, "requires --suite cycle"):
+                    lab.run("version", lambda: False, suite, stop_failed_cycle=True)
+            build.assert_not_called()
+        with patch.object(lab, "saved_cycle", return_value={}) as audit:
+            self.assertEqual(self.simulate("cycle", quick=True)[-1]["outcome"], "one_cycle")
+            audit.reset_mock()
+            rows = cycle_rows()
+            rows[2].update(cycleFailure="blocked", stoppedEarly=True, ok=False)
+            del rows[-2]  # No victory-only server probe when the runner fails.
+            with self.assertRaisesRegex(RuntimeError, "unsuccessful"):
+                self.simulate("cycle", events=rows, quick=True, code=1)
+            self.assertEqual([c.args[1] for c in audit.call_args_list], [False])
+            rows = cycle_rows()
+            rows[2]["cycleFailure"] = "blocked"
+            with self.assertRaisesRegex(RuntimeError, "latched"):
+                self.simulate("cycle", events=rows, quick=True)
 
     def test_cycle_disposal(self):
         with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)) as audit:
