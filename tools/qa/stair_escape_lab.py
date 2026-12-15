@@ -232,7 +232,7 @@ def trial(proc,epoch,cancelled):
     return proof
 
 
-def run(version, cancelled):
+def run(version, cancelled, *, scenario=None):
     check(field.INSTANCE == mq.INSTANCE == NAME, "Wrong control instance")
     lab.private_display()
     folder = lab.build(version)
@@ -254,7 +254,7 @@ def run(version, cancelled):
             try:
                 lab.wait_course(proc, cancelled)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, cancelled)
+                proof = (scenario or trial)(proc, epoch, cancelled)
                 field_lab.session(proc, epoch)
                 mq.call("agent.stop", reason="stair escape complete")
             finally:
