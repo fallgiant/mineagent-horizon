@@ -15,7 +15,7 @@
 use mineagent_core::blocks::{classify, BlockInfo, BlockView};
 use mineagent_core::brain::Brain;
 use mineagent_core::geom::{BlockPos, Vec3};
-use mineagent_core::snapshot::{ChatLine, Controls, EntityInfo, InvOp, Item, Snapshot};
+use mineagent_core::snapshot::{Action, ChatLine, Controls, Crosshair, EntityInfo, InvOp, Item, MenuView, RecipeInfo, Snapshot};
 use mineagent_core::Json;
 use mod_api::{BlockState, ClientChatReceivedEvent, ClientHost, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, ItemStack, LevelRef, MenuClick, MouseButton, ServerboundPlayPacket, SwapWith};
 use std::cell::RefCell;
@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Client reads the mod API answers only on servers, copied in each client tick by the `feed`
@@ -114,6 +114,9 @@ struct State {
     last_controls: String,
     use_clicks: u64,
     click_ys: Vec<f64>,
+    recipe_epoch: Option<mod_api::WorldEpoch>,
+    action_errors: Vec<String>,
+    inv_menu: Option<mod_api::MenuRef>,
     inv_queue: VecDeque<InvOp>,
     /// New inventory requests wait until the feed reaches this publish.
     inv_settle_serial: u64,
@@ -247,6 +250,9 @@ impl State {
             last_controls: String::new(),
             use_clicks: 0,
             click_ys: Vec::new(),
+            recipe_epoch: None,
+            action_errors: Vec::new(),
+            inv_menu: None,
             inv_queue: VecDeque::new(),
             inv_settle_serial: 0,
             opened_inventory: false,
@@ -298,16 +304,68 @@ fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
     item
 }
 
+fn menu_view(host: &dyn ClientHost, kind: Option<String>) -> Option<MenuView> {
+    let menu = host.screen_menu()?;
+    // MenuRef::kind is server-only. ScreenIdentity omits the type for the player's own grid.
+    let kind = kind.unwrap_or_else(|| "inventory".into());
+    let count = menu.slot_count(host)?;
+    let container = if kind == "inventory" { 9 } else { count.checked_sub(36)? };
+    let stack = |item: ItemStack| item_of(host, &item);
+    let mut slots = Vec::with_capacity(count);
+    for i in 0..count {
+        slots.push(menu.slot(host, i)?.map(stack));
+    }
+    Some(MenuView { kind, slots, container, carried: menu.carried(host)?.map(stack) })
+}
+
+fn crafting_recipes(host: &dyn ClientHost) -> Arc<Vec<RecipeInfo>> {
+    let recipes = host.recipes_of_type("minecraft:crafting");
+    Arc::new(recipes.iter().filter_map(|r| {
+        // Dynamic crafting rules have no fixed output. The SDK expands tags and omits
+        // blank pattern cells, so repeated ingredients still consume one item per cell.
+        let result = r.results.first()?;
+        let pattern = r.json.get("pattern").and_then(|p| p.as_array());
+        let height = pattern.map_or(0, |rows| rows.len() as u8);
+        let width = pattern.and_then(|rows| rows.first()).and_then(|row| row.as_str())
+            .map_or(0, |row| row.chars().count() as u8);
+        Some(RecipeInfo {
+            id: r.id.clone(),
+            result: result.item().id(host).to_string(),
+            result_count: result.count(),
+            ingredients: r.ingredients.iter().map(|i| {
+                let mut options: Vec<_> = i.items.iter().cloned().collect();
+                options.sort_unstable();
+                options
+            }).collect(),
+            width,
+            height,
+        })
+    }).collect())
+}
+
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     let mut s = Snapshot { millis: st.wall0 + st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
     s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
-    let screen = host.current_screen().map(|sc| sc.id);
+    s.action_errors = std::mem::take(&mut st.action_errors);
+    let current = host.current_screen();
+    let screen = current.as_ref().map(|sc| sc.id.clone());
     s.screen_open = screen.is_some();
     s.screen = screen.clone();
     let Some(player) = host.local_player() else { return s };
     let me = player.entity();
     let Some(pos) = me.position(host) else { return s };
     s.in_world = true;
+    s.menu = menu_view(host, current.and_then(|sc| sc.menu));
+    s.recipes = st.last.as_ref().filter(|l| st.recipe_epoch == Some(me.epoch()) && !l.recipes.is_empty())
+        .map(|l| Arc::clone(&l.recipes)).unwrap_or_else(|| crafting_recipes(host));
+    st.recipe_epoch = Some(me.epoch());
+    s.crosshair = match host.crosshair_target() {
+        Some(mod_api::CrosshairTarget::Block { pos, hit, .. }) => Some(Crosshair::Block {
+            pos: BlockPos::new(pos.x, pos.y, pos.z), face: hit.face,
+        }),
+        Some(mod_api::CrosshairTarget::Entity { entity, .. }) => Some(Crosshair::Entity { id: entity.id() as i32 }),
+        _ => None,
+    };
     s.pos = Vec3::from_arr(pos);
     s.vel = me.velocity(host).map(Vec3::from_arr).unwrap_or_default();
     if let Some([yaw, pitch]) = me.rotation(host) {
@@ -515,12 +573,16 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     s
 }
 
-fn menu_slot(index: usize) -> usize {
+/// Player inventory indices are stable, but each open menu has its own slot numbering.
+fn menu_slot(view: &MenuView, index: usize) -> Option<usize> {
+    let inventory = view.kind == "inventory";
+    let main = view.container;
     match index {
-        0..=8 => 36 + index,
-        9..=35 => index,
-        36..=39 => 8 - (index - 36),
-        _ => 45,
+        0..=8 => Some(main + 27 + index),
+        9..=35 => Some(main + (index - 9)),
+        36..=39 if inventory => Some(8 - (index - 36)),
+        40 if inventory => Some(45),
+        _ => None,
     }
 }
 
@@ -553,22 +615,53 @@ fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) 
             let _ = host.send_packet(ServerboundPlayPacket::new(id, vec![0]));
         }
     }
+    for action in &c.actions {
+        let result = match action {
+            Action::OpenInventory => {
+                st.opened_inventory = false; // The workshop owns this screen until CloseScreen.
+                host.open_inventory().then_some(()).ok_or_else(|| "open_inventory: refused".to_owned())
+            }
+            Action::CloseScreen => {
+                st.opened_inventory = false;
+                st.inv_queue.clear();
+                host.close_screen().then_some(()).ok_or_else(|| "close_screen: refused".to_owned())
+            }
+            Action::PlaceRecipe { recipe, all } => {
+                // Book numbers are server-specific and can change on any unlock or reload.
+                host.recipe_book_ids(recipe).first().copied()
+                    .ok_or_else(|| format!("place_recipe: {recipe} is absent from the recipe book"))
+                    .and_then(|id| host.place_recipe(id, *all).map_err(|e| format!("place_recipe: {recipe}: {e}")))
+            }
+        };
+        if let Err(e) = result {
+            st.action_errors.push(e);
+        }
+    }
     // Controllers re-request a move every tick until they see it done, and a queued move takes
     // a tick or two (open the screen, click). Taking requests only once the queue is empty and
     // the feed shows the last click keeps a duplicate swap from undoing the first one.
     let settled = feed::serial() >= st.inv_settle_serial;
-    if st.inv_queue.is_empty() && settled {
+    if st.inv_queue.is_empty() && settled && !c.inventory.is_empty() {
+        st.inv_menu = host.screen_menu();
         st.inv_queue.extend(c.inventory.iter().cloned());
     }
     if !st.inv_queue.is_empty() || !c.inventory.is_empty() {
         if !st.inv_queue.is_empty() {
-            run_inventory(st, host);
+            if c.actions.is_empty() {
+                run_inventory(st, host, s.menu.as_ref());
+            } else {
+                // An earlier action may have opened or closed the screen this tick.
+                let view = menu_view(host, host.current_screen().and_then(|sc| sc.menu));
+                run_inventory(st, host, view.as_ref());
+            }
         }
         release_all(st, host);
         return;
     }
     if st.opened_inventory {
-        host.close_screen();
+        if st.inv_menu.is_some() && host.screen_menu() == st.inv_menu {
+            host.close_screen();
+        }
         st.opened_inventory = false;
         release_all(st, host);
         return;
@@ -613,29 +706,60 @@ fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) 
     }
 }
 
-/// Inventory moves go through the player's inventory menu, opened as the E key does.
-fn run_inventory(st: &mut State, host: &mut dyn ClientHost) {
-    let Some(menu) = host.screen_menu() else {
-        if host.current_screen().is_none() && !st.opened_inventory {
-            st.opened_inventory = host.open_inventory();
-        }
+/// Raw menu clicks belong to the original window. Only inventory-index operations
+/// may open the player's screen on demand.
+fn run_inventory(st: &mut State, host: &mut dyn ClientHost, view: Option<&MenuView>) {
+    let current = host.screen_menu();
+    if st.inv_menu.is_some() && st.inv_menu != current {
+        st.inv_queue.clear();
+        st.opened_inventory = false;
+        st.action_errors.push("inventory: menu changed".into());
         return;
-    };
-    let Some(op) = st.inv_queue.pop_front() else { return };
-    let click = match op {
-        InvOp::Swap { index, hotbar } => MenuClick::Swap { slot: menu_slot(index), with: if hotbar == 40 { SwapWith::Offhand } else { SwapWith::Hotbar(hotbar) } },
-        InvOp::QuickMove { index } => MenuClick::QuickMove { slot: menu_slot(index) },
-        InvOp::QuickMoveMenu { slot } => MenuClick::QuickMove { slot },
-        InvOp::ClickMenu { slot, right } => MenuClick::Pickup { slot: Some(slot), button: if right { MouseButton::Right } else { MouseButton::Left } },
-        InvOp::Throw { index, all } => MenuClick::Throw { slot: menu_slot(index), whole_stack: all },
-        InvOp::Close => {
-            host.close_screen();
-            st.opened_inventory = false;
+    }
+    if matches!(st.inv_queue.front(), Some(InvOp::Close)) {
+        st.inv_queue.pop_front();
+        if host.current_screen().is_some() && !host.close_screen() {
+            st.action_errors.push("close_screen: refused".into());
+        }
+        st.opened_inventory = false;
+        st.inv_menu = None;
+        return;
+    }
+    let (Some(menu), Some(view)) = (current, view) else {
+        if !matches!(st.inv_queue.front(), Some(InvOp::QuickMoveMenu { .. } | InvOp::ClickMenu { .. }))
+            && host.current_screen().is_none() && !st.opened_inventory && host.open_inventory()
+        {
+            st.opened_inventory = true;
+            st.inv_menu = host.screen_menu();
             return;
         }
+        st.inv_queue.clear();
+        st.action_errors.push("inventory: no supported menu".into());
+        return;
     };
-    if !menu.click(host, &[click]) {
-        eprintln!("mineagent: inventory click refused");
+    if st.opened_inventory && view.kind != "inventory" {
+        st.opened_inventory = false;
+        st.inv_queue.clear();
+        st.action_errors.push("inventory: expected the player inventory".into());
+        return;
+    }
+    st.inv_menu = Some(menu);
+    let Some(op) = st.inv_queue.pop_front() else { return };
+    let click = match op {
+        InvOp::Swap { index, hotbar } => menu_slot(view, index).map(|slot| MenuClick::Swap {
+            slot, with: if hotbar == 40 { SwapWith::Offhand } else { SwapWith::Hotbar(hotbar) },
+        }),
+        InvOp::QuickMove { index } => menu_slot(view, index).map(|slot| MenuClick::QuickMove { slot }),
+        InvOp::QuickMoveMenu { slot } => Some(MenuClick::QuickMove { slot }),
+        InvOp::ClickMenu { slot, right } => Some(MenuClick::Pickup {
+            slot: Some(slot), button: if right { MouseButton::Right } else { MouseButton::Left },
+        }),
+        InvOp::Throw { index, all } => menu_slot(view, index).map(|slot| MenuClick::Throw { slot, whole_stack: all }),
+        InvOp::Close => unreachable!("handled before requiring a menu"),
+    };
+    if !click.is_some_and(|click| menu.click(host, &[click])) {
+        st.inv_queue.clear();
+        st.action_errors.push("inventory: click refused".into());
     }
     // Without a feed (the mixin did not apply) there is nothing to wait for.
     let serial = feed::serial();
@@ -700,6 +824,10 @@ impl Hooks for Mod {
         });
     }
 
+    fn recipes_received(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::RecipesReceivedEvent<'_>) {
+        self.with_state(|st| st.recipe_epoch = None);
+    }
+
     fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
         let text = event.message.plain();
         let body = event.player_message.map(|m| m.body.clone());
@@ -739,6 +867,30 @@ impl Hooks for Mod {
                 self.with_state(|st| st.pkt_ack = true);
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_indices_follow_the_open_menu() {
+        for (kind, container, main) in [
+            ("inventory", 9, 9),
+            ("minecraft:crafting", 10, 10),
+            ("minecraft:furnace", 3, 3),
+            ("minecraft:generic_9x3", 27, 27),
+        ] {
+            let menu = MenuView { kind: kind.into(), container, ..MenuView::default() };
+            for i in 0..36 {
+                assert_eq!(menu_slot(&menu, (i + 9) % 36), Some(main + i));
+            }
+            for (index, slot) in [(36, 8), (39, 5), (40, 45)] {
+                assert_eq!(menu_slot(&menu, index), (kind == "inventory").then_some(slot));
+            }
+            assert_eq!(menu_slot(&menu, 41), None);
         }
     }
 }
