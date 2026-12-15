@@ -423,7 +423,7 @@ impl Brain {
         };
         for (i, stage) in stages.iter().enumerate() {
             for key in ["endBeds", "suppliedBedCycle"] {
-                if stage.get(key).is_some() && stage.b(key).is_none() {
+                if stage.get(key).is_some_and(|v| !matches!(v, Json::Bool(_))) {
                     return err("invalid_arguments", "Expected boolean endBeds or suppliedBedCycle");
                 }
             }
@@ -731,6 +731,35 @@ impl Brain {
         {
             self.nav.stop();
             self.nav_task = None;
+        }
+        // Check the active path between mission polls. The endgame policy
+        // exempts outward movement through the edge of an existing cloud.
+        if in_end && c.phase == "endgame" && s.in_world && !s.dead && !s.screen_open
+            && !self.extra.paused && self.mission.is_none() && self.combat.order.is_none()
+            && matches!(self.nav_task, Some(NavTask::Goto))
+            && let Some(next) = (match self.nav.goal {
+                Some(Goal::Block(p)) if c.last.s("strategy") == Some("breath_escape") => Some(p),
+                _ => self.nav.moves.iter().skip(self.nav.index).take(3).last()
+                    .map(|m| m.to).or_else(|| match self.nav.goal {
+                        Some(Goal::Block(p)) => Some(p), _ => None,
+                    }),
+            })
+            && c.endgame.interrupt_for_breath(s, next)
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.phase = "replanning";
+            c.next = s.millis;
+            if let Some((tool, args)) = c.endgame.breath_dodge(s, w)
+                && tool == "baritone.goto" && args.b("breathEscape") == Some(true)
+            {
+                let reply = self.call_inner(&tool, &args, s, w);
+                if reply.get("error").is_none() {
+                    c.phase = "endgame";
+                    c.last = Json::obj().with("action", tool).with("reply", reply)
+                        .with("strategy", "breath_escape");
+                }
+            }
         }
         // A long solved leg can hit shore between mission handoffs. Only
         // interrupt XZ travel. An exact tread can be the first excavation
@@ -1217,6 +1246,9 @@ impl Brain {
                         } else { None };
                         let r = self.call_inner(t, &args, s, w);
                         c.last.set("action", t);
+                        if args.b("breathEscape") == Some(true) {
+                            c.last.set("strategy", "breath_escape");
+                        }
                         c.last.set("reply", r.clone());
                         if let Some(error) = r.s("error") {
                             rejected = Some(error.to_string());
@@ -2976,6 +3008,32 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn breath_interrupts_a_crossing_but_preserves_an_outward_end_leg() {
+        for toward in [false, true] {
+            let (mut b, mut s, mut w) = fixture();
+            s.dimension = "minecraft:the_end".into();
+            for x in -12..=12 {
+                for z in -12..=12 { w.set(BlockPos::new(x,63,z), "end_stone"); }
+            }
+            s.entities.push(EntityInfo { id: 77, kind: "minecraft:area_effect_cloud".into(),
+                pos: Vec3::new(3.5,64.,0.5), width: 6., alive: true, ..Default::default() });
+            start(&mut b,&s,&w,goal("credits"));
+            let c = b.campaign.as_mut().unwrap();
+            c.phase = "endgame";
+            c.entered = true;
+            c.next = s.millis + 2000;
+            let target = BlockPos::new(if toward { 8 } else { -8 },64,0);
+            b.nav.start(Goal::Block(target),NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.campaign_tick(&s,&w);
+            assert_eq!(matches!(b.nav.goal, Some(Goal::Block(p)) if p==target), !toward);
+            if toward {
+                assert_eq!(b.campaign.as_ref().unwrap().last.s("strategy"), Some("breath_escape"));
+            }
+        }
+    }
+
     #[test]
     fn reserve_is_bounded_to_long_permitted_trips_with_space() {
         let (mut b, mut s, w) = fixture();

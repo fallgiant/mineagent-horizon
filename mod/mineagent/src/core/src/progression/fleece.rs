@@ -239,6 +239,7 @@ struct Stop {
     moved: bool,
     clicked: Option<(u64, Vec3, u32)>,
     drops: Vec<i32>,
+    first_gain: Option<u64>,
 }
 
 #[derive(Default)]
@@ -327,6 +328,7 @@ impl Fleece {
                 moved: false,
                 clicked: None,
                 drops: Vec::new(),
+                first_gain: None,
             });
         }
         let a = self.stop.as_mut()?;
@@ -337,6 +339,16 @@ impl Fleece {
         if let Some((tick, at, before)) = a.clicked {
             let gained = wool(s).saturating_sub(before);
             if (1..=3).contains(&gained) {
+                // Separate wool entities can reach the player on adjacent
+                // ticks. Keep the original inventory baseline until settled.
+                let first = *a.first_gain.get_or_insert(s.tick);
+                if gained < 3
+                    && s.tick.saturating_sub(first) < 4
+                    && s.tick.saturating_sub(tick) < 24
+                {
+                    self.status = Some("settling_wool");
+                    return Some(c);
+                }
                 self.received += gained;
                 return self.finish(s, "collected");
             }
@@ -500,7 +512,18 @@ mod tests {
         assert_eq!(f.report().i("woolGained"), Some(0));
         s.tick += 10;
         s.entities.truncate(1);
+        s.inventory[2] = Some(Item::new("gray_wool", 1));
+        assert!(
+            f.tick(&s, &w, &a)
+                .is_some_and(|c| !c.moving() && !c.use_click)
+        );
+        s.tick += 1;
         s.inventory[2] = Some(Item::new("gray_wool", 2));
+        assert!(
+            f.tick(&s, &w, &a)
+                .is_some_and(|c| !c.moving() && !c.use_click)
+        );
+        s.tick += 3;
         assert!(f.tick(&s, &w, &a).is_none());
         assert_eq!(f.report().i("woolGained"), Some(2));
         s.tick += 100;
