@@ -1294,7 +1294,7 @@ impl Endgame {
         self.survey.report(
             self.destination.filter(|_| self.triangulated),
             self.flight.as_ref(),
-        )
+        ).with("ocean", self.ocean_report())
     }
 
     pub(crate) fn tracking_stronghold(&self) -> bool {
@@ -2254,7 +2254,11 @@ impl Endgame {
                 if plan.b("allowBreak") != Some(true) {
                     return None;
                 }
-                return self.sea_step(s, w, dest);
+                return self.sea_step(s, w, dest).or_else(|| {
+                    // An empty campaign handoff starts a generic surface
+                    // scout. Stay at the checked tread during a short retry.
+                    (plan.b("freshWorld") == Some(true) && self.ocean_pending(s)).then(observe)
+                });
             } else if delta.length() > 6. && self.room_search == 0 {
                 let p = s.pos.add(delta.normalize().scale(delta.length().min(128.)));
                 return Some((

@@ -16,7 +16,7 @@ pub(super) struct Approach {
     pub(super) surface: i32,
     origin: BlockPos,
     steps: usize,
-    pending_cut: Option<(BlockPos, u64)>,
+    pending_cut: Option<(BlockPos, BlockPos, u64)>,
     interrupted: u8,
     setback: Option<u64>,
     setbacks: u8,
@@ -248,7 +248,7 @@ fn sea(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
 
 // Sand may support a walk, but not a tunnel entrance. Step inland onto
 // reachable stable footing before excavating. No bridges or water crossing.
-fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
+fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3, minimum: i32) -> Option<Step> {
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_break = false;
     ctx.allow_place = false;
@@ -260,7 +260,7 @@ fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
     let dir = s.pos.sub(dest).horizontal().normalize();
     // A long sand spit can hide the stable ground along either flank.
     // Test a bounded fan inland, including raised grass terraces.
-    for r in 2..=18 {
+    for r in minimum..=18 {
         for side in [0., -2., 2., -5., 5., -9., 9.] {
             let q = s
                 .pos
@@ -559,6 +559,39 @@ impl Endgame {
         })
     }
 
+    pub(super) fn ocean_report(&self) -> Json {
+        let a = self.ocean.as_ref();
+        Json::obj()
+            .with(
+                "surface",
+                a.map(|a| a.surface)
+                    .or_else(|| self.landing.as_ref().map(|l| l.surface)),
+            )
+            .with(
+                "bank",
+                self.landing.as_ref().and_then(|l| l.bank).map(|p| p.arr()),
+            )
+            .with("entrance", a.map(|a| a.origin.arr()))
+            .with(
+                "pending",
+                a.and_then(|a| a.pending_cut).map(|(_, q, _)| q.arr()),
+            )
+            .with("setbacks", a.map_or(0, |a| a.setbacks as u32))
+            .with("interruptions", a.map_or(0, |a| a.interrupted as u32))
+            .with("steps", a.map_or(0, |a| a.steps))
+            .with("cuts", self.ocean_cuts)
+            .with("roomSearch", self.room_search)
+    }
+
+    pub(super) fn ocean_pending(&self, s: &Snapshot) -> bool {
+        self.ocean.as_ref().is_some_and(|a| {
+            a.interrupted < 3
+                && a.pending_cut
+                    .is_some_and(|(_, _, t)| s.tick.saturating_sub(t) < 120)
+                || a.setbacks < 3 && a.setback.is_some_and(|t| s.tick.saturating_sub(t) < 120)
+        })
+    }
+
     // The eye solution points at an entrance column, not the only piece
     // of the structure. A shore tunnel may meet a dry side passage well
     // before that column. Require three consecutive visible masonry floors
@@ -650,20 +683,67 @@ impl Endgame {
         // completed tread. Retire only our own outstanding dispatch. Its
         // attempt still counts against MAX_STEPS, and room_cut must recheck
         // every block from the new snapshot before it can issue another.
-        if self.room_steps.last() == Some(&f) {
-            let (from, at) = a.pending_cut?;
-            if from != f
-                || self.ocean_cuts == 0
-                || a.interrupted >= 3
-                || s.tick.saturating_sub(at) < 120
-            {
-                return None;
+        if let Some((from, expected, at)) = a.pending_cut {
+            if f != expected {
+                if self.room_steps.last() != Some(&from)
+                    || self.ocean_cuts == 0
+                    || a.interrupted >= 3
+                {
+                    return None;
+                }
+                // A cancelled navigation or a slipped landing can leave
+                // us on another dry block. Never start a new cut there.
+                // Walk back without edits to the confirmed mouth or the
+                // opened step. The original route is still authoritative.
+                if f != from {
+                    if s.tick.saturating_sub(at) < 12 {
+                        return None;
+                    }
+                    let return_to = if dry(w, expected) && can_return(w, expected, from) {
+                        expected
+                    } else {
+                        from
+                    };
+                    let step = checked_leg(s, w, return_to, false, |route| {
+                        route.moves.len() <= 22
+                            && route.moves.iter().all(|m| {
+                                footing(w, m.to)
+                                    && !s.entities.iter().any(|e| {
+                                        e.alive
+                                            && (e.hostile || e.fuse_lit || e.targeting_me)
+                                            && e.pos.distance_sqr(m.to.center()) < 36.
+                                    })
+                            })
+                    })?;
+                    a.interrupted += 1;
+                    a.pending_cut = Some((from, expected, s.tick));
+                    return Some(step);
+                }
+                if s.tick.saturating_sub(at) < 120 {
+                    return None;
+                }
+                self.room_steps.pop();
+                self.ocean_cuts -= 1;
+                a.interrupted += 1;
             }
-            self.room_steps.pop();
-            self.ocean_cuts -= 1;
-            a.interrupted += 1;
+            a.pending_cut = None;
+        } else if self.room_steps.last() == Some(&f) {
+            return None;
         }
-        a.pending_cut = None;
+        // After swimming ashore the player can still straddle the lip
+        // while on_ground is true. Take a dry setback before the first
+        // cut, instead of opening the edge while drifting over it.
+        if self.ocean_cuts == 0
+            && a.steps == 0
+            && a.setbacks == 0
+            && (s.vel.horizontal_length() > 0.04
+                || s.pos.sub(f.bottom_center()).horizontal_length() > 0.30)
+            && let Some(step) = inland(s, w, dest, 5)
+        {
+            a.setbacks += 1;
+            a.setback = Some(s.tick);
+            return Some(step);
+        }
         if !dry(w, f) {
             // A cancelled walk on sand hasn't reached the tunnel mouth.
             // Retry only at the surface, never inside a cut or after a fall.
@@ -677,7 +757,7 @@ impl Endgame {
             }
             a.setbacks += 1;
             a.setback = Some(s.tick);
-            return inland(s, w, dest);
+            return inland(s, w, dest, 2);
         }
         let depth = a.surface - f.y;
         let remaining = horizontal_work(f, dest.block());
@@ -714,12 +794,17 @@ impl Endgame {
             // A solid one-cell lip can still have water beside every cut.
             // Try a single dry setback rather than walking back to sea.
             self.ocean.as_mut()?.steps += 1;
-            return inland(s, w, dest);
+            return inland(s, w, dest, 2);
         }
         self.ocean.as_mut()?.steps += 1;
-        if step.is_some() {
+        if let Some((_, args)) = &step {
+            let expected = BlockPos::new(
+                args.i("x")? as i32,
+                args.i("y")? as i32,
+                args.i("z")? as i32,
+            );
             self.ocean_cuts += 1;
-            self.ocean.as_mut()?.pending_cut = Some((f, s.tick));
+            self.ocean.as_mut()?.pending_cut = Some((f, expected, s.tick));
         }
         step
     }
@@ -1112,6 +1197,61 @@ mod tests {
         assert!(destination(&walk).z > entry.z);
         assert_eq!(walk.b("allowBreak"), Some(false));
         assert_eq!(policy.ocean_cuts, 1);
+    }
+
+    #[test]
+    fn moving_landfall_takes_a_dry_setback_and_rejoins_after_a_missed_step() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        let plan = plan.with("freshWorld", true);
+        // Grass over three layers of dirt, with the player still moving
+        // inland about 0.38 blocks off center at the first dry observation.
+        for x in -20..=0 {
+            for z in -9..=9 {
+                w.set(BlockPos::new(x, 63, z), "grass_block");
+                for y in 60..=62 {
+                    w.set(BlockPos::new(x, y, z), "dirt");
+                }
+            }
+        }
+        s.pos.x = 0.12;
+        s.vel.x = -0.19;
+        let (_, walk) = policy.locate(&s, &w, &plan).unwrap();
+        let start = destination(&walk);
+        assert!(start.x <= -5);
+        assert_eq!(walk.b("allowBreak"), Some(false));
+        assert_eq!(walk.b("allowWater"), Some(false));
+        s.pos = start.bottom_center();
+        s.vel.x = 0.;
+        s.tick += 35;
+        let (_, down) = policy.locate(&s, &w, &plan).unwrap();
+        let next = destination(&down);
+        assert_eq!(next.y, start.y - 1);
+        assert_eq!(policy.ocean_report().i("cuts"), Some(1));
+        assert_eq!(
+            policy.ocean_report().get("pending"),
+            Some(&Json::from(next.arr()))
+        );
+        s.tick += 10;
+        assert_eq!(policy.locate(&s, &w, &plan).unwrap().0, "game.get_state");
+        // A different dry square does not certify arrival at the cut.
+        s.pos = start.offset(0, 0, 4).bottom_center();
+        s.tick += 12;
+        let (_, back) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&back), start);
+        assert_eq!(back.b("allowBreak"), Some(false));
+        assert_eq!(policy.room_steps, vec![start]);
+        s.pos = start.bottom_center();
+        s.tick += 121;
+        let (_, retry) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&retry), next);
+        assert_eq!(policy.ocean_report().i("cuts"), Some(1));
+        assert_eq!(policy.ocean_report().i("interruptions"), Some(2));
+        w.set(next, "air");
+        s.pos = next.bottom_center();
+        s.tick += 25;
+        let (_, further) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&further).y, next.y - 1);
     }
 
     #[test]
