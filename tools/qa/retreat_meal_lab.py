@@ -26,7 +26,7 @@ from field_lab import NAME, lab
 import mq
 from archer_lab import read_data, server_line
 from emergency_food_lab import emit, require_test
-from end_arena import server_tick, stopped_hurts
+from end_arena import damage_baseline, stopped_hurts
 from rest_lab import audit
 from scenarios import server_food
 
@@ -53,8 +53,14 @@ def prepare():
     field.until("15 food",field.player,lambda p:p["food"]<=15,35)
     field.cmd("effect clear @s")
     server_food(15)
+    # Positive control for the independent damage statistic. The integrated
+    # server awards round(damage * 10) points, including the setup hit.
+    field.cmd("scoreboard objectives add meal_hurt minecraft.custom:minecraft.damage_taken")
+    field.cmd("scoreboard players set @s meal_hurt 0")
+    require_test("if score @s meal_hurt matches 0")
     field.cmd("damage @s 7.28 minecraft:generic")
     field.ticks(25)
+    require_test("if score @s meal_hurt matches 73")
     for dx in (-32,0,8):
         field.expect((X+dx,Y-1,Z),"smooth_stone")
         field.expect((X+dx,Y,Z),"air")
@@ -125,6 +131,7 @@ def verify(rows,page,epoch,damage):
           and math.isclose(start["hp"],HP,abs_tol=.001) and start["food"]==15 and start["pork"]==1
           and not start["eating"],"Missing low-health pursuit")
     check(damage.get("available") is True and damage["scope"]=="setup_to_stop"
+          and damage.get("method")=="paired_drains"
           and not damage["possiblyTruncated"] and not any(h["taken"]>0 for h in damage["records"]),
           "Unverified or damaging pursuit")
     check(page["epoch"]==epoch and page["truncated"] is False and page["cursor"]>=end["cursor"]
@@ -172,12 +179,15 @@ def trial(proc,epoch,cancelled):
     field_lab.session(proc,epoch)
     prepare()
     field_lab.session(proc,epoch)
+    # Verify both observation channels on known setup damage before
+    # admitting the pursuers. No further drain until after cancellation.
+    baseline=damage_baseline(epoch)
+    setup=baseline["setup"]
+    check(baseline["worldTick"] is not None and setup["available"] and not setup["possiblyTruncated"]
+          and setup["records"] and math.isclose(setup["records"][-1]["taken"],7.28,abs_tol=.001)
+          and math.isclose(setup["records"][-1]["health"],HP,abs_tol=.001),
+          "Missing setup damage control")
     spawn()
-    # Pinned Horizon records even a bare "simulation" clock query as an
-    # agent command. Sample it before opening both audits, which cover
-    # every pursuit observation through cancellation without exemptions.
-    baseline=server_tick()
-    check(baseline is not None,"Missing authoritative clock")
     cursors={key:mq.ctl(key)["last"] for key in ("input-log","events")}
     deadline=time.monotonic()+6
     while True:
@@ -206,10 +216,11 @@ def trial(proc,epoch,cancelled):
     field.server_items("shield",1,slots="weapon.offhand")
     server_food(20)
     require_test("if score @s meal_pork matches 1")
+    require_test("if score @s meal_hurt matches 73")
     require_test("unless data entity @s active_effects[0]")
     check(read_data("Health")>=HP-.001 and server_line(f"execute if entity {ZOMBIES}")=="Test passed. Count: 2",
           "Missing live server confirmation")
-    return dict(**proof,serverMeals=1)
+    return dict(**proof,serverMeals=1,setupDamageTenths=73,finalDamageTenths=73)
 
 
 def run(version, cancelled):

@@ -47,11 +47,17 @@ class ServerEvidence(unittest.TestCase):
               dict(t=11,source='dragon_breath',amount=6,taken=0,blocked=6),
               dict(t=12,source='magic',taken=3,health=11,extra='private'),
               dict(t=13,source='magic',taken=3)]
-        with patch.object(arena,'ctl',side_effect=[dict(game_time=12),damage(hits)]) as ctl:
-            data=arena.stopped_hurts(10)
-        self.assertEqual([c.args for c in ctl.call_args_list],[('simulation',),('hurtlog',)])
+        # Saved world age is unrelated to the owner's short damage clock.
+        # The last hit also exercises a reset of that clock in the second drain.
+        hits[-1]['t']=1
+        with patch.object(arena,'ctl',side_effect=[dict(game_time=181871),damage(hits[:1]),
+                                                   dict(game_time=183874),damage(hits[1:])]) as ctl:
+            data=arena.stopped_hurts(arena.damage_baseline('e'),'e')
+        self.assertEqual([c.args for c in ctl.call_args_list],[('simulation',),('hurtlog',)]*2)
+        self.assertEqual(data['method'],'paired_drains')
+        self.assertEqual([h['t'] for h in data['records']],[10,11,12,1])
         self.assertEqual(data['scope'],'setup_to_stop')
-        self.assertEqual(data['takenByType'],dict(dragon_breath=6,magic=3))
+        self.assertEqual(data['takenByType'],dict(dragon_breath=6,magic=6))
         self.assertEqual(data['records'][1]['blocked'],6)
         self.assertNotIn('private',str(data))
 
@@ -59,7 +65,7 @@ class ServerEvidence(unittest.TestCase):
         for case in ('ok','remote','other','multiple','bridge','epoch','instance','offline','extra_body'):
             with self.subTest(case=case):
                 owner = 'PrivateFixture'
-                data = damage([dict(t=9,source='generic',taken=7.28),dict(t=15,source='zombie',taken=3)])
+                data = damage([dict(t=15,source='zombie',taken=3)])
                 data['players'][0]['name'] = owner
                 server = dict(address='local',name=owner,players=[owner])
                 bridge = dict(instance=arena.INSTANCE,epoch='e',player=owner,inWorld=True)
@@ -73,7 +79,7 @@ class ServerEvidence(unittest.TestCase):
                 if case=='extra_body': data['players'].append(dict(name='host',hurts=[]))
                 with patch.object(arena,'ctl',side_effect=[dict(game_time=20),data,dict(server=server)]), \
                         patch.object(arena,'call',return_value=bridge):
-                    result=arena.stopped_hurts(10,'e')
+                    result=arena.stopped_hurts(dict(worldTick=10,epoch='e',setup=dict(available=True)),'e')
                 self.assertNotIn(owner,str(result))
                 self.assertEqual(result['available'],case=='ok')
                 if case=='ok':
@@ -86,17 +92,24 @@ class ServerEvidence(unittest.TestCase):
     def test_missing_clock_and_truncation(self):
         hits=[dict(t=t,source='fall',taken=1) for t in range(64)]
         with patch.object(arena,'ctl',side_effect=[TimeoutError(),damage(hits)]):
-            data=arena.stopped_hurts(None)
+            data=arena.stopped_hurts({},'e')
         self.assertEqual(data['scope'],'unbounded_host_buffer')
         self.assertTrue(data['possiblyTruncated'])
+
+    def test_missing_baseline_or_epoch_can_never_prove_no_damage(self):
+        for start in [dict(available=False), dict(available=True)]:
+            with patch.object(arena,'ctl',side_effect=[dict(game_time=20),damage([])]):
+                data=arena.stopped_hurts(dict(epoch='e',setup=start,worldTick=10),
+                                         'other' if start['available'] else 'e')
+            self.assertEqual(data['scope'],'unbounded_host_buffer')
 
     def test_malformed_logs_are_optional(self):
         for malformed in (TimeoutError(),{},dict(ok=True,players=[dict(name='guest')]),
                           damage([{}]),damage([dict(t=12,source='magic',taken=float('nan'))])):
             with patch.object(arena,'ctl',side_effect=[dict(game_time=20),malformed]):
-                self.assertFalse(arena.stopped_hurts(10)['available'])
+                self.assertFalse(arena.stopped_hurts({},'e')['available'])
 
-    def test_no_drain_before_cancel_or_after_respawn(self):
+    def test_pair_of_drains_surrounds_trial_before_respawn(self):
         order=[]
         def ctl(op,**kw):
             order.append(op)
@@ -115,7 +128,7 @@ class ServerEvidence(unittest.TestCase):
                 ctl=ctl, cmd=cmd, expect=Mock(), setup=Mock(), score=trial, call=call,
                 emit=Mock(), until=Mock()):
             self.assertFalse(arena.main())
-            self.assertEqual(order,['agent.campaign_status','simulation','trial','agent.campaign_cancel',
+            self.assertEqual(order,['agent.campaign_status','simulation','hurtlog','trial','agent.campaign_cancel',
                                     'agent.campaign_status','simulation','hurtlog','respawn'])
             self.assertTrue(arena.emit.call_args.kwargs['serverDamage']['available'])
 
@@ -299,7 +312,7 @@ class FailedCycle(unittest.TestCase):
                 arena, verify=Mock(return_value=dict(gamemode='survival',screen='playing')),
                 guard=Mock(return_value=dict(screen='playing',dimension=arena.HOME)),
                 cmd=command, expect=Mock(), setup=Mock(), score=trial, call=Mock(return_value=dict(active=False)),
-                emit=Mock(), until=Mock(), witness=observe, server_tick=Mock(), stopped_hurts=Mock(),
+                emit=Mock(), until=Mock(), witness=observe, damage_baseline=Mock(), stopped_hurts=Mock(),
                 verify_crystals=Mock()):
             self.assertFalse(arena.main())
             self.assertEqual([c.args[0] for c in arena.emit.call_args_list], ['cycle_trace','restored'])

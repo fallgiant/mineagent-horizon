@@ -331,8 +331,8 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False):
 
 
 def server_tick():
-    # Unlike client ticks and day_time, simulation.game_time is the clock
-    # used by the integrated server's HurtRecord. Do not request a hold.
+    # World age only. HurtRecord.t instead uses Health::advance_clock,
+    # which starts with the player's body and need not match world age.
     try:
         tick = ctl('simulation', timeout=2)['game_time']
         return tick if type(tick) is int else None
@@ -340,10 +340,25 @@ def server_tick():
         return None
 
 
-def stopped_hurts(start, epoch=None):
-    """Read once after cancellation, before the server discards a dead body."""
+def damage_baseline(epoch):
+    """Drain setup hits before handoff. Keep the clock only for diagnostics."""
+    return dict(epoch=epoch, worldTick=server_tick(), setup=_drain_hurts(epoch))
+
+
+def stopped_hurts(baseline, epoch):
+    """Drain once after cancellation. Keep every hit, regardless of body age."""
     end = server_tick()
-    info = dict(afterSetupTick=start, stoppedTick=end, available=False)
+    data = _drain_hurts(epoch)
+    start = baseline.get('worldTick')
+    bounded = (epoch and baseline.get('epoch') == epoch
+               and baseline.get('setup', {}).get('available') is True
+               and type(start) is int and type(end) is int and start <= end)
+    return dict(data, afterSetupTick=start, stoppedTick=end, method='paired_drains',
+                scope='setup_to_stop' if bounded else 'unbounded_host_buffer')
+
+
+def _drain_hurts(epoch):
+    info = dict(available=False)
     try:
         # This command drains the server's hurt and melee history. Never
         # call it from the active loop or for an attached remote client.
@@ -371,7 +386,6 @@ def stopped_hurts(start, epoch=None):
         hurts = players[0]['hurts']
         if not isinstance(hurts, list) or len(hurts) > 64:
             return dict(info, reason='invalid_history')
-        bounded = start is not None and end is not None and start <= end
         totals = {}
         records = []
         for hit in hurts:
@@ -379,16 +393,14 @@ def stopped_hurts(start, epoch=None):
             if (type(t) is not int or not isinstance(source, str) or type(taken) not in (int, float)
                     or not math.isfinite(taken) or taken < 0):
                 return dict(info, reason='invalid_hit')
-            if bounded and not start <= t <= end:
-                continue
             # 'taken' includes absorption. 'source' is a damage type, not
             # the identity of the attacker. Armor values can be cached.
             records.append({k:hit[k] for k in ('t','source','amount','taken','blocked','health','hurt',
                                                'fire_ticks','knockback') if k in hit})
             totals[source] = totals.get(source,0) + taken
         json.dumps(records, allow_nan=False)
-        return dict(info, available=True, scope='setup_to_stop' if bounded else 'unbounded_host_buffer',
-                    possiblyTruncated=len(hurts)==64, takenByType=totals, records=records)
+        return dict(info, available=True, possiblyTruncated=len(hurts)==64,
+                    takenByType=totals, records=records)
     except Exception:
         # Diagnostics must not prevent restoration or create win evidence.
         return dict(info, reason='read_or_schema_error')
@@ -637,7 +649,7 @@ def main():
     started = False
     try:
         setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle)
-        start_tick = server_tick()
+        baseline = damage_baseline(epoch)
         started = True
         if not args.bed_cycle:
             return score(epoch, args.seconds)
@@ -663,7 +675,7 @@ def main():
         st = verify(epoch)
         call('agent.campaign_cancel')
         check(call('agent.campaign_status').get('active') is False, 'campaign still running')
-        damage = stopped_hurts(start_tick, epoch) if started else None
+        damage = stopped_hurts(baseline, epoch) if started else None
         if st['screen'] == 'dead':
             ctl('respawn')
         elif st['screen'] == 'win':

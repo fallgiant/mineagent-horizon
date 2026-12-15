@@ -22,7 +22,7 @@ def fixture():
         dict(id=11,type="campaign_started",data={}),
         dict(id=12,type="retreat_meal",data=dict(slot=0,food=15)),
         dict(id=13,type="ate",data=dict(food=20))])
-    damage=dict(available=True,scope="setup_to_stop",possiblyTruncated=False,records=[])
+    damage=dict(available=True,scope="setup_to_stop",method="paired_drains",possiblyTruncated=False,records=[])
     return rows,page,damage
 
 
@@ -53,7 +53,7 @@ class RetreatMeal(unittest.TestCase):
 
     def test_missing_or_damaging_server_history(self):
         rows,page,damage=fixture()
-        for delta in [dict(available=False),dict(scope="unbounded_host_buffer"),dict(possiblyTruncated=True),
+        for delta in [dict(available=False),dict(method="clock_filter"),dict(scope="unbounded_host_buffer"),dict(possiblyTruncated=True),
                       dict(records=[dict(taken=.01)])]:
             with self.assertRaises(RuntimeError):
                 lab.verify(rows,page,"fresh",dict(damage,**delta))
@@ -84,10 +84,21 @@ class RetreatMeal(unittest.TestCase):
             emit.assert_called_once_with("rejected_input",source=stream,origin=origin,kind=kind,seq=2,tick=42)
             self.assertEqual(cursors,{stream:1})
 
+    def test_failed_damage_control_rejects_before_pursuit(self):
+        for setup in [dict(available=False), dict(available=True,possiblyTruncated=False,records=[]),
+                      dict(available=True,possiblyTruncated=False,records=[dict(taken=1,health=lab.HP)])]:
+            with patch.object(lab.field_lab,"session"),patch.object(lab,"prepare"), \
+                    patch.object(lab,"damage_baseline",return_value=dict(worldTick=1,setup=setup)), \
+                    patch.object(lab,"spawn") as spawn,self.assertRaisesRegex(RuntimeError,"setup damage control"):
+                lab.trial(None,"epoch",lambda:False)
+            spawn.assert_not_called()
+
     def test_no_commands_while_running_and_poststop_receipts(self):
         rows,page,damage=fixture()
         controls=[]
         order=[]
+        baseline=dict(worldTick=182174,setup=dict(available=True,possiblyTruncated=False,
+                                                 records=[dict(taken=7.28,health=lab.HP)]))
         samples=iter(rows)
         def observe(*args):
             order.append("observe")
@@ -101,7 +112,7 @@ class RetreatMeal(unittest.TestCase):
                 return page
             return {"active":tool=="agent.campaign_start"}
         with patch.object(lab.field_lab,"session"),patch.object(lab,"prepare"),patch.object(lab,"spawn"), \
-                patch.object(lab,"observe",side_effect=observe),patch.object(lab,"server_tick",side_effect=lambda:order.append("simulation") or 1), \
+                patch.object(lab,"observe",side_effect=observe),patch.object(lab,"damage_baseline",side_effect=lambda epoch:order.append("drain") or baseline), \
                 patch.object(lab.mq,"ctl",side_effect=ctl),patch.object(lab,"emit"), \
                 patch.object(lab.mq,"call",side_effect=call),patch.object(lab,"audit") as audit, \
                 patch.object(lab,"stopped_hurts",return_value=damage) as hurts,patch.object(lab,"server_food") as food, \
@@ -110,9 +121,10 @@ class RetreatMeal(unittest.TestCase):
                 patch.object(lab,"read_data",return_value=lab.HP):
             proof=lab.trial(None,"fresh",lambda:False)
         self.assertEqual(controls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
-        self.assertEqual(order,["simulation","input-log","events"]+["observe"]*len(rows))
+        self.assertEqual(order,["drain","input-log","events"]+["observe"]*len(rows))
         audit.assert_called_once()
-        hurts.assert_called_once_with(1,"fresh")
+        hurts.assert_called_once_with(baseline,"fresh")
+        receipt.assert_any_call("if score @s meal_hurt matches 73")
         items.assert_any_call("cooked_porkchop",0)
         items.assert_any_call("shield",1,slots="weapon.offhand")
         food.assert_called_once_with(20)
