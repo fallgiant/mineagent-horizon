@@ -273,3 +273,7 @@ On the same build the [valley scouting trial](results/gravel-valley.jsonl) reach
 Series four stopped after 1,634 seconds without credits. It had not advanced beyond step 71 for over nine minutes. Its low-health threshold excluded nearby animals. The [isolated food trial](results/emergency-food.jsonl) on 0fcb8d3d2fb0 started at 5.4 health and 10 hunger on level ground with an axe, shield and one sheep. The server recorded one kill and one meal. Hunger reached 12 in 121 ticks without health loss. This tests one nearby food source. Long-range recovery in rough terrain remains open.
 
 An earlier trial left the animal at 0.368 health after a partially charged hit. The emergency action now waits for stable charge. A short follow-up requires a verified health decrease on the same animal and safe nearby footing. The test allows up to ten ticks for the inventory decrement after hunger increases, and still requires both client and server evidence.
+
+### Crafting through dawn
+
+The [supplied craft-to-dawn trial](results/bed-craft-dawn.jsonl) passed on 608979f83000. Three red wool and 17 oak planks became a placed bed and 14 planks. The borrowed table remained in place. The controller used three clicks across opening the table, placing the bed and sleeping. The lab observed 23 sleeping samples over 93 ticks and confirmed morning at 24002. The test stopped the campaign at wake-up before inspecting inventory and both bed halves. Ordinary use can set the respawn point even if sleep fails. The controller leaves the bed in place.
