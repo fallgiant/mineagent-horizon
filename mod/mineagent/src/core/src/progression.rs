@@ -1030,6 +1030,15 @@ impl<'a> Survey<'a> {
             .with("reason", "Cook carried food before the bank survey or Nether crossing."))
     }
 
+    // Only the gain over the raw food already carried counts toward the
+    // reserve. Reuse the same batch limit when checking a partial fuel load.
+    fn meal_count(&self, raw: &str, cooked: &str) -> Option<u32> {
+        let available = *self.stock.get(&normalize(raw))?;
+        let before = if raw == "chicken" { 0 } else { food_value(raw)?.0 };
+        let gain = food_value(cooked)?.0.checked_sub(before)?.max(1);
+        (available > 0).then_some(FOOD_RESERVE.saturating_sub(self.nutrition).div_ceil(gain).min(available))
+    }
+
     fn provision(&mut self) -> Json {
         let s = self.s;
         if s.food < 18 && self.nutrition > 0 {
@@ -1046,15 +1055,8 @@ impl<'a> Survey<'a> {
         if s.count("wheat") >= 3 || s.count("hay_block") > 0 {
             return self.need("bread", s.count("bread") + 1);
         }
-        // Raw meat already contributes to the reserve. Only the improvement
-        // from cooking counts toward the shortfall. Chicken is unsafe raw.
-        let cook = COOK.iter().copied().find_map(|(raw, cooked)| {
-            let available = self.stock.get(&normalize(raw)).copied().unwrap_or(0);
-            let before = if raw == "chicken" { 0 } else { food_value(raw)?.0 };
-            let gain = food_value(cooked)?.0.checked_sub(before)?;
-            let count = FOOD_RESERVE.saturating_sub(self.nutrition).div_ceil(gain.max(1));
-            (available > 0).then_some((raw, cooked, count.min(available)))
-        });
+        let cook = COOK.iter().copied().find_map(|(raw, cooked)|
+            Some((raw, cooked, self.meal_count(raw, cooked)?)));
         if let Some((raw, cooked, count)) = cook
             && s.count("furnace") > 0
             && workshop::choose_fuel(s, &normalize(raw), 1).is_some()
@@ -1267,6 +1269,96 @@ impl<'a> Survey<'a> {
         let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
         let fuel = 8 * (stock("coal") + stock("charcoal"));
         6 + 2 * u32::from(stock("stick") < 2) + (11u32.saturating_sub(fuel) * 2).div_ceil(3)
+    }
+
+    // Keep these optional preparations local to a healthy first food leg.
+    // A failed verification immediately hands control back to provision().
+    fn kitchen_prep(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_start || !self.can_cast || !s.on_ground || s.creative || s.in_water
+            || s.in_lava || s.on_fire || s.gliding || s.vehicle.is_some() || s.using_item
+            || s.food < 18 || s.health < 18. || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+        { return None; }
+        let recent = events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(), "world_joined" | "world_left") && s.millis.saturating_sub(e.at_ms) < 90_000);
+        if next.s("tool") == Some("furnace.smelt") {
+            // One plank and two handles cannot finish two steaks. Convert
+            // one spare log before deploying the private furnace, once.
+            if recent.filter(|e| e.kind == "mission_step_started").any(|e| e.data.b("mealBoards") == Some(true))
+                || self.count("log") < 2 || s.count("furnace") == 0 { return None; }
+            let args = next.get("arguments")?;
+            let raw = short(args.s("input")?);
+            let cooked = short(args.s("output")?);
+            if !COOK.contains(&(raw, cooked)) { return None; }
+            let need = self.meal_count(raw, cooked)?.min(8);
+            if need < 2 || args.i("count")? >= need as i64 { return None; }
+            for &log in LOGS.iter().filter(|id| id.ends_with("_log")) {
+                let boards = planks(log);
+                if self.stock.get(&normalize(log)).copied().unwrap_or(0) > 0
+                    && let Some(r) = workshop::find_recipe(s, &boards)
+                    && r.fits_2x2() && r.result_count == 4 && r.ingredients.len() == 1
+                    && r.ingredients[0].iter().any(|id| short(id) == log)
+                    && workshop::can_craft(r, &self.stock)
+                    && workshop::burn_ticks(&boards) == Some(300)
+                    && (self.stock.get(&normalize(&boards)).copied().unwrap_or(0) + 4) * 300 >= need * 200
+                {
+                    return Some(self.craft(&boards, false).with("mealBoards", true)
+                        .with("reason", "Convert a spare log to cook the whole meal in one furnace load."));
+                }
+            }
+            return None;
+        }
+
+        // Top up only from faces at our current stance, before a distant
+        // hunt. Never plan a stair, detour or tool replacement for this.
+        let feet = s.feet();
+        if next.s("kind") != Some("forage") || feet.y < 48 || s.count("furnace") > 0
+            || s.count("crafting_table") == 0 || self.count("stone_material") >= 8
+            || workshop::choose_fuel(s, "minecraft:chicken", 1).is_none()
+            || !s.inventory.iter().take(36).flatten().any(|it| it.count > 0 && pick_tier(it.short()) >= 2
+                && it.durability_left().is_some_and(|n| n >= 24))
+        { return None; }
+        let nearest = s.entities.iter().filter(|e| e.alive && e.health != Some(0.)
+            && matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken" | "rabbit"))
+            .map(|e| e.pos.distance_sqr(s.pos)).fold(f64::INFINITY, f64::min);
+        if !(144.0..=1600.0).contains(&nearest) { return None; }
+        let r = workshop::find_recipe(s, "furnace")?;
+        if r.ingredients.len() != 8 || !r.ingredients.iter().all(|opts|
+            opts.iter().any(|id| short(id) == "cobblestone")) { return None; }
+        let mut verified = 0;
+        let mut starts = 0;
+        for e in recent.filter(|e| e.data.b("kitchenStone") == Some(true)) {
+            if e.kind == "mission_step_verified" { verified += 1; }
+            if e.kind == "mission_step_started" {
+                starts += 1;
+                if verified == 0 || starts >= 8 { return None; }
+                verified -= 1;
+            }
+        }
+        let ticks = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s, b);
+        let mut ctx = PathContext::new(self.world, &ticks);
+        ctx.allow_water = false;
+        let stable = |q| self.world.block(q).is_some_and(|b| b.standable() && b.full() && !b.falls
+            && !b.unsafe_floor && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
+        if !stable(feet.down()) { return None; }
+        for dy in [0, -1] {
+            for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                let p = feet.offset(x,dy,z);
+                if !self.world.block(p).is_some_and(|b| b.id == "stone")
+                    || !stable(p.down()) || !ctx.occupiable(p.up()) || !ctx.occupiable(p.up().up())
+                    || (dy < 0 && ((s.pos.x - feet.x as f64 - 0.5).abs() > 0.2
+                        || (s.pos.z - feet.z as f64 - 0.5).abs() > 0.2))
+                    || ctx.clear_cost(p) >= path::cost::INF || interact::exposed_hit(self.world, s.eye(), p).is_none()
+                { continue; }
+                let args = Json::obj().with("blocks", vec![normalize("stone")]).with("quantity", 1);
+                return Some(gain("gather", "Collect adjacent stone for a furnace before leaving to hunt.",
+                    "baritone.mine", args, "cobblestone", s.count("cobblestone") + 1)
+                    .with("observedAt", p.arr()).with("dimension", s.dimension.as_str()).with("kitchenStone", true));
+            }
+        }
+        None
     }
 
     // Only consider a trunk beside an existing food leg. No tree search,
@@ -1984,6 +2076,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && let Some(step) = crate::speedrun::shortcut(s, world, events, args, stage, &next)
     {
         stage = "shortcut";
+        next = step;
+    }
+    if fresh_miner && stage == "food" && let Some(step) = survey.kitchen_prep(&next, events) {
         next = step;
     }
     if fresh_miner && stage == "food" && next.s("kind") == Some("forage")
@@ -2816,6 +2911,76 @@ mod tests {
         assert_eq!(go(&s, &w, mining("dragon")).s("stage"), Some("iron"));
         s.inventory[0].as_mut().unwrap().damage = 130;
         assert_eq!(go(&s, &w, a).s("stage"), Some("tools"));
+    }
+
+    #[test]
+    fn fresh_meal_uses_one_spare_log_to_finish_both_steaks_before_descent() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("stone_axe",1),("crafting_table",1),("furnace",1),
+            ("beef",2),("chicken",1),("birch_log",8),("birch_planks",1),("stick",2)]);
+        s.recipes = vec![recipe("birch_planks",4,&["birch_log"],1,1)].into();
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
+        let r = go(&s,&w,a.clone());
+        let prep = next(&r);
+        assert_eq!(prep.b("mealBoards"),Some(true),"{r}");
+        assert_eq!(prep.get("arguments").unwrap().s("item"),Some("minecraft:birch_planks"));
+        let mut events = EventStore::new("meal".into());
+        events.push("mission_step_started",0,prep.clone());
+        let fallback = plan(&s,&w,&events,&a);
+        assert_eq!(next(&fallback).get("arguments").unwrap().i("count"),Some(1));
+        for flag in ["freshWorld","fastStart","allowPlace","allowBreak"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("mealBoards"),Some(true));
+        }
+        s.inventory[6] = Some(Item::new("birch_log",1));
+        assert_ne!(next(&go(&s,&w,a.clone())).b("mealBoards"),Some(true));
+        s.inventory[6] = Some(Item::new("birch_log",7));
+        s.inventory[7] = Some(Item::new("birch_planks",5));
+        let r = plan(&s,&w,&events,&a);
+        let job = next(&r).get("arguments").unwrap();
+        assert_eq!(job.s("fuel"),Some("minecraft:birch_planks"));
+        assert_eq!(job.i("count"),Some(2));
+    }
+
+    #[test]
+    fn departing_hunt_takes_only_adjacent_verified_stone_and_stops_on_failure() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("stone_axe",1),("crafting_table",1),
+            ("birch_planks",1),("stick",2),("cobblestone",7)]);
+        s.recipes = vec![recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        s.entities.push(EntityInfo { kind:"chicken".into(), alive:true,
+            pos:Vec3::new(24.5,64.,0.5), ..Default::default() });
+        let mut w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
+        let r = go(&s,&w,a.clone());
+        let prep = next(&r);
+        assert_eq!(prep.b("kitchenStone"),Some(true),"{r}");
+        assert_eq!(prep.get("observedAt"),Some(&Json::from([1,63,0])));
+        assert_eq!(prep.get("verify").unwrap().as_array().unwrap()[0].i("count"),Some(8));
+        let mut events = EventStore::new("hunt".into());
+        events.push("mission_step_started",0,prep.clone());
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("forage"));
+        events.push("mission_step_verified",0,prep.clone());
+        assert_eq!(next(&plan(&s,&w,&events,&a)).b("kitchenStone"),Some(true));
+        for flag in ["freshWorld","fastStart","allowBreak","allowPlace","pinnedGather"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("kitchenStone"),Some(true),"{flag}");
+        }
+        s.inventory[5] = Some(Item::new("cobblestone",8));
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        s.inventory[5] = None;
+        s.entities[0].pos.x = 4.5;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        s.entities[0].pos.x = 24.5;
+        s.food = 16;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        s.food = 20;
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            w.set(s.feet().offset(x,-1,z),"dirt");
+        }
+        let p = s.feet().offset(1,0,0);
+        w.set(p,"stone");
+        w.set(p.up(),"water");
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        w.set(p.up(),"air");
+        assert_eq!(next(&go(&s,&w,a)).get("observedAt"),Some(&Json::from(p.arr())));
     }
 
     #[test]
