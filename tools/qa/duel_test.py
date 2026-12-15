@@ -25,6 +25,52 @@ class DuelTest(unittest.TestCase):
                 self.assertNotIn('HORIZON_SESSION_FILE', env)
                 self.assertEqual(Path(env['HOME']), Path(tmp) / name)
 
+    def test_low_memory_workers_and_private_launch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('duel.subprocess.Popen') as spawn, \
+                patch('duel.threading.Thread'):
+            server = duel.Server(Path(tmp), low_memory=True)
+            argv = spawn.call_args.args[0]
+            self.assertIn('-Xmx768M', argv)
+            self.assertIn('-XX:ActiveProcessorCount=2', argv)
+            self.assertNotIn('-Xmx2G', argv)
+            server.lines.put("Can't keep up! Running 2800ms behind")
+            server.lines.put('end')
+            server.until('end')
+            self.assertEqual(server.lag_warnings, 1)
+            for name in duel.NAMES:
+                duel.launch(Path(tmp), name, Path('/fake-build'), low_memory=True)
+                self.assertIn('--headless', spawn.call_args.args[0])
+                env = spawn.call_args.kwargs['env']
+                self.assertEqual(env['MINEAGENT_INSTANCE'], name)
+                self.assertEqual(env['RAYON_NUM_THREADS'], '2')
+                self.assertEqual(env['LP_NUM_THREADS'], '2')
+                self.assertNotIn('DISPLAY', env)
+
+    def test_tick_probe_and_lag_rejection(self):
+        line = '[15:02:38] [Server thread/INFO]: System chat: The game time is 400 tick(s)'
+        server = Mock(lag_warnings=2)
+        server.batch.return_value = line
+        with patch('duel.mq.ctl', return_value={'ticks': 300}), \
+                patch('duel.time.monotonic', return_value=10):
+            before = duel.tick_snapshot(server)
+            server.batch.assert_called_once_with(['time query gametime'])
+            self.assertEqual(before[0]['server'], (400, 10))
+            for invalid in ('', line+'\n'+line):
+                server.batch.return_value = invalid
+                with self.assertRaisesRegex(RuntimeError, 'game time'):
+                    duel.tick_snapshot(server)
+        end = {n: (t+120, now+6) for n, (t, now) in before[0].items()}
+        perf = duel.performance(before, (end, .06, 2), .1)
+        row = dict(seconds=6, start_skew_ms=.1, performance=perf)
+        duel.check_performance(row)
+        for key, value in [('lag_warnings', 1), ('max_sample_gap_s', .6), ('max_probe_s', .3)]:
+            with self.assertRaisesRegex(RuntimeError, 'lag'):
+                duel.check_performance(dict(row, performance=dict(perf, **{key: value})))
+        for name in end:
+            slow = dict(end, **{name: (before[0][name][0]+80, 16)})
+            with self.assertRaisesRegex(RuntimeError, 'lagged'):
+                duel.check_performance(dict(row, performance=duel.performance(before, (slow, .06, 2), .1)))
+
     def test_only_candidate_gets_private_display(self):
         with tempfile.TemporaryDirectory() as tmp, patch('duel.subprocess.Popen') as spawn, \
                 patch('duel.private_display', return_value={'WAYLAND_DISPLAY': '/desk/wayland-4'}) as desk:
@@ -118,8 +164,8 @@ class DuelTest(unittest.TestCase):
 
     def test_offline_comparison_crosses_modes_and_rejects_mismatches(self):
         a, b = duel.NAMES
-        def write(path, modes, locked=False, visible=False):
-            cfg = dict(command='run', a='old', b='new', modes=modes,
+        def write(path, modes, locked=False, visible=False, low_memory=False):
+            cfg = dict(command='run', a='old', b='new', modes=modes, low_memory=low_memory,
                        pairs=1, seconds=15, scenarios=['web-rush'], kits=None, agent_display=visible)
             if locked:
                 digest = duel.lock_plan(path, argparse.Namespace(**cfg), list(duel.schedule(Mock(**cfg))))
@@ -195,6 +241,22 @@ class DuelTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Broken display event audit'):
                 duel.compare(left, right)
 
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rows = write(folder, ['legit', 'insane'], locked=True, low_memory=True)
+            with self.assertRaisesRegex(RuntimeError, 'Missing timing'):
+                duel.read_run(folder)
+            for row in rows:
+                row['performance'] = dict(max_sample_gap_s=.1, max_probe_s=.05, lag_warnings=0,
+                    clocks={n: dict(ticks=120, seconds=6, tps=20) for n in ('server', *duel.NAMES)})
+            results = folder / 'results.jsonl'
+            results.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            duel.read_run(folder)
+            rows[-1]['performance']['lag_warnings'] = 1
+            results.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            with self.assertRaisesRegex(RuntimeError, 'lag'):
+                duel.read_run(folder)
+
     def test_preflight_plan_is_exclusive_and_binds_roles(self):
         cfg = argparse.Namespace(command='run', a='old', b='new', pairs=1, seconds=30,
                                  modes=['insane', 'legit'], scenarios=['crystal-ledge', 'elytra-dive'],
@@ -207,6 +269,9 @@ class DuelTest(unittest.TestCase):
         self.assertEqual({f['arena'] for f in data['fixtures']}, {'obsidian-ledge', 'stone-drop'})
         self.assertEqual(data['fixtures'][0]['players'][duel.NAMES[1]]['spawn'][1], 101)
         self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan[::-1])[1])
+        cfg.low_memory = True
+        self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan)[1])
+        cfg.low_memory = False
         cfg.agent_display = True
         self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan)[1])
         cfg.agent_display = False
@@ -237,13 +302,32 @@ class DuelTest(unittest.TestCase):
             server.assert_not_called()
             self.assertFalse(list(Path(tmp).glob('run-*')))
             cfg.expect_plan = None
-            def inspect(path):
+            def inspect(path, low_memory):
+                self.assertFalse(low_memory)
                 self.assertTrue((path / 'plan.json').is_file())
                 self.assertFalse((path / 'results.jsonl').exists())
                 raise RuntimeError('stop before launch')
             server.side_effect = inspect
             with self.assertRaisesRegex(RuntimeError, 'stop before launch'):
                 duel.run(cfg)
+
+    def test_slow_bout_is_excluded_and_processes_are_closed(self):
+        cfg = argparse.Namespace(command='run', a='old', b='new', pairs=1, seconds=30,
+                                 modes=['insane', 'legit'], scenarios=['web-rush'], kits=None,
+                                 expect_plan=None, low_memory=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(duel, 'ROOT', Path(tmp)), \
+                patch.object(duel.mq, 'RUN'), patch('duel.build'), patch('duel.Server') as server, \
+                patch('duel.launch'), patch('duel.joined'), patch('duel.stop') as stop, \
+                patch('duel.peak_rss_kib', return_value=123), patch('duel.bout', return_value={
+                    'performance': {'lag_warnings': 1, 'clocks': dict.fromkeys(('server', *duel.NAMES))}}):
+            (Path(tmp) / 'eula.txt').write_text('eula=true')
+            with self.assertRaisesRegex(RuntimeError, 'lag'):
+                duel.run(cfg)
+            folder, = Path(tmp).glob('run-*')
+            self.assertEqual((folder / 'results.jsonl').read_text(), '')
+            self.assertEqual(json.loads((folder / 'rejected.json').read_text())['peak_rss_kib']['server'], 123)
+            self.assertEqual(stop.call_count, 2)
+            server.return_value.close.assert_called_once_with()
 
     def test_scores(self):
         a, b = duel.NAMES

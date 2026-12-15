@@ -28,6 +28,11 @@ JAVA = '/usr/lib/jvm/java-25-openjdk/bin/java'
 PORT = 29563
 ADDRESS = f'127.0.0.1:{PORT}'
 NAMES = ('DuelQA_A', 'DuelQA_B')
+LOW_MEMORY = dict(
+    java=['-Xmx768M', '-XX:ActiveProcessorCount=2', '-XX:+UseSerialGC',
+          '-Dio.netty.eventLoopThreads=2'],
+    client_env=dict(RAYON_NUM_THREADS='2', LP_NUM_THREADS='2', MALLOC_ARENA_MAX='2'),
+    min_tps=18, max_tps=22, max_gap_s=.5, max_probe_s=.25, max_start_skew_ms=50)
 PROPERTIES = f"""server-ip=127.0.0.1
 server-port={PORT}
 online-mode=false
@@ -201,14 +206,16 @@ def stop(p):
 
 
 class Server:
-    def __init__(self, path):
+    def __init__(self, path, low_memory=False):
+        self.lag_warnings = 0
+        flags = LOW_MEMORY["java"] if low_memory else ["-Xmx2G"]
         self.lines = queue.Queue()
         self.path = path
         self.needs_rinse = False
         (path / 'server.properties').write_text(PROPERTIES)
         (path / 'whitelist.json').write_text(json.dumps(whitelist()))
         self.proc = subprocess.Popen(
-            [JAVA, '-Djava.net.preferIPv4Stack=true', '-Xmx2G', '-jar', JAR, 'nogui'],
+            [JAVA, '-Djava.net.preferIPv4Stack=true', *flags, '-jar', JAR, 'nogui'],
             cwd=path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, errors='replace',
             env={'HOME': str(path), 'PATH': '/usr/bin', 'LANG': 'C.UTF-8'})
@@ -230,6 +237,8 @@ class Server:
             except queue.Empty:
                 break
             require(line is not None, f'Server exited, see {self.path}/console.log')
+            if "Can't keep up!" in line:
+                self.lag_warnings += 1
             lines.append(line)
             if re.search(pattern, line):
                 return lines
@@ -299,12 +308,14 @@ def parse_scores(out):
     return scores
 
 
-def launch(path, name, folder, agent_display=False):
+def launch(path, name, folder, agent_display=False, low_memory=False):
     home = path / name
     home.mkdir()
     env = dict(HOME=str(home), INST_DIR=str(home), MINEAGENT_INSTANCE=name,
                HORIZON_HOME=str(home), XDG_RUNTIME_DIR=str(mq.RUN.parent),
                LD_LIBRARY_PATH=str(folder), PATH='/usr/bin', LANG='C.UTF-8')
+    if low_memory:
+        env.update(LOW_MEMORY['client_env'])
     graphics = ['--headless']
     if agent_display and name == NAMES[1]:
         env.update(private_display())
@@ -545,7 +556,57 @@ class Motion:
         return {k: round(v, 4) for k, v in self.metrics[index].items()}
 
 
-def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
+def tick_snapshot(server):
+    """Read each clock at the bout boundary only, timestamping replies individually."""
+    start = time.monotonic()
+    out = server.batch(['time query gametime'])
+    matches = re.findall(r'\[Server thread/INFO\]: (?:System chat: )?The game time is '
+                         r'(\d+) tick\(s\)\s*$', out, re.M)
+    require(len(matches) == 1, 'Missing or ambiguous server game time')
+    clocks = {'server': (int(matches[0]), time.monotonic())}
+    for name in NAMES:
+        ticks = mq.ctl('state', instance=name, timeout=3)['ticks']
+        require(type(ticks) is int and ticks >= 0, f'Invalid tick count for {name}')
+        clocks[name] = (ticks, time.monotonic())
+    return clocks, time.monotonic() - start, server.lag_warnings
+
+
+def performance(before, after, gap):
+    rates = {}
+    for name, (ticks, then) in before[0].items():
+        end, now = after[0][name]
+        elapsed = now - then
+        require(elapsed > 0, 'Invalid tick window')
+        rates[name] = dict(ticks=end-ticks, seconds=elapsed, tps=(end-ticks)/elapsed)
+    return dict(clocks=rates, max_sample_gap_s=gap, max_probe_s=max(before[1], after[1]),
+                lag_warnings=after[2]-before[2])
+
+
+def check_performance(row):
+    perf = row.get('performance', {})
+    policy = LOW_MEMORY
+    require(set(perf.get('clocks', {})) == {'server', *NAMES}
+            and perf.get('lag_warnings') == 0
+            and 0 <= perf.get('max_probe_s', math.inf) <= policy['max_probe_s']
+            and 0 < perf.get('max_sample_gap_s', math.inf) <= policy['max_gap_s']
+            and 0 <= row['start_skew_ms'] <= policy['max_start_skew_ms'],
+            f'Missing timing evidence or lag during duel: {perf}')
+    for name, clock in perf['clocks'].items():
+        dt, ticks = clock['seconds'], clock['ticks']
+        # Allow a single tick of endpoint quantization on short bouts.
+        require(type(ticks) is int and ticks > 0 and dt > 0
+                and row['seconds'] - .001 <= dt <= row['seconds'] + 1
+                and clock['tps'] == ticks / dt
+                and policy['min_tps'] * dt - 1 <= ticks <= policy['max_tps'] * dt + 1,
+                f'Invalid or lagged {name} tick window: {clock}')
+
+
+def peak_rss_kib(proc):
+    status = Path(f'/proc/{proc.pid}/status').read_text()
+    return int(re.search(r'^VmHWM:\s+(\d+) kB$', status, re.M)[1])
+
+
+def bout(server, kit, sides, seconds, modes=('legit', 'legit'), low_memory=False):
     trial = mirror(kit) if isinstance(kit, str) else kit
     fixture(server, trial, sides)
     barrier = threading.Barrier(2, timeout=5)
@@ -569,11 +630,16 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     travel = [0., 0.]
     try:
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            if low_memory:
+                before = tick_snapshot(server)
             starts = list(pool.map(engage, NAMES, reversed(NAMES)))
             start = min(t for t, _ in starts)
+            last_sample = max_gap = 0.
             while time.monotonic() - start < seconds:
                 states = list(pool.map(state, NAMES))
                 elapsed = time.monotonic() - start
+                max_gap = max(max_gap, elapsed - last_sample)
+                last_sample = elapsed
                 motion.record(elapsed, states)
                 if elapsed <= 3 and 'mace' in trial.kits:
                     # Diagnostic samples only. Keep hit attribution on the server.
@@ -598,6 +664,10 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     finally:
         for n in NAMES:
             call(n, 'agent.stop')
+    timing = {}
+    if low_memory:
+        timing['performance'] = performance(before, tick_snapshot(server),
+                                            max(max_gap, duration - last_sample))
     time.sleep(.4)
     scores = server.scores()
     check_metrics(trial, scores)
@@ -615,7 +685,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
                    samples=transitions[i], damage_hp=row.pop('dealt') / 10, min_hp=low[i],
                    max_displacement=round(travel[i], 3), spawn_x=sides[i],
                    attacks=final['attacks'] - initial['attacks'], technique_counts=attempts)
-    return dict(kit=trial.scenario, scenario=trial.scenario, gap=trial.gap,
+    return dict(**timing, kit=trial.scenario, scenario=trial.scenario, gap=trial.gap,
                 outcome=result, seconds=round(duration, 3), players=scores, opening=opening,
                 start_skew_ms=round(abs(starts[0][0] - starts[1][0]) * 1000, 2))
 
@@ -734,6 +804,8 @@ def benchmark_plan(cfg, schedule_rows):
                           for k in sorted({k for _, trial, _ in schedule_rows for k in trial.kits})})
     if getattr(cfg, 'agent_display', False):
         data['rendered_client'] = NAMES[1]
+    if getattr(cfg, 'low_memory', False):
+        data['low_memory'] = LOW_MEMORY
     payload = (json.dumps(data, sort_keys=True, allow_nan=False, indent=2) + '\n').encode()
     return payload, hashlib.sha256(payload).hexdigest()
 
@@ -777,6 +849,10 @@ def read_run(path):
     expected = list(schedule(cfg))
     require(len(rows) == len(expected) and rows, 'Incomplete or extra bouts')
     digest = verify_plan(folder, cfg, rows, expected)
+    if getattr(cfg, 'low_memory', False):
+        require(digest, 'Missing low-memory plan')
+        for row in rows:
+            check_performance(row)
     if getattr(cfg, 'agent_display', False):
         require(digest, 'Missing visible duel plan')
         previous = None
@@ -866,19 +942,28 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix='duel-', dir='/tmp') as runtime:
         mq.RUN = Path(runtime) / 'horizon-mineagent'
         mq.RUN.mkdir()
-        server = Server(path)
+        low_memory = getattr(args, 'low_memory', False)
+        server = Server(path, low_memory=low_memory)
         clients = []
         try:
             server.ready()
             for name, folder in zip(NAMES, folders):
-                clients.append(launch(path, name, folder, visible))
+                clients.append(launch(path, name, folder, visible, low_memory))
             joined(clients)
             event_seq = watch_events() if visible else None
             rows = []
             with (path / 'results.jsonl').open('x', buffering=1) as out:
                 for pair, trial, sides in plan:
                     row = dict(pair=pair, plan_sha256=digest, arena=arena(trial),
-                               **bout(server, trial, sides, args.seconds, args.modes))
+                               **bout(server, trial, sides, args.seconds, args.modes, low_memory))
+                    if low_memory:
+                        row['peak_rss_kib'] = {n: peak_rss_kib(p) for n, p in
+                                               zip(('server', *NAMES), (server.proc, *clients))}
+                        try:
+                            check_performance(row)
+                        except RuntimeError:
+                            (path / 'rejected.json').write_text(json.dumps(row, indent=2))
+                            raise
                     if visible:
                         end_seq = watch_events(event_seq)
                         row['display_events'] = [event_seq, end_seq]
@@ -913,6 +998,9 @@ if __name__ == '__main__':
     play = sub.add_parser('run')
     play.add_argument('a')
     play.add_argument('b')
+    play.add_argument('--low-memory', action='store_true',
+                      help='Bound Java and client workers, enforce tick and lag checks. '
+                      'Use with bounded.py --mib 2560 for a headless pair.')
     play.add_argument('--agent-display', action='store_true',
                       help='Watch only candidate B on the private agentdesk. Use for both runs.')
     play.add_argument('--modes', nargs=2, choices=['legit', 'insane'], default=['legit', 'legit'])
