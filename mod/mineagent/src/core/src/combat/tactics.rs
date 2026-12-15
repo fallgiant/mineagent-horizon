@@ -58,6 +58,7 @@ pub(super) struct Tactics {
     pub action: &'static str,
     draw: Option<(Style, u64)>,
     next_place: u64,
+    snare: Option<(BlockPos, u64)>,
     next_shot: u64,
     wind_at: u64,
     wind_flight: Option<(u64, i32)>,
@@ -209,6 +210,7 @@ fn wind_site(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> bool 
 
 impl Tactics {
     pub fn reset(&mut self) {
+        self.snare = None;
         self.draw = None;
         self.wind_flight = None;
         self.wind_retry_until = 0;
@@ -451,7 +453,47 @@ impl Tactics {
         Some(c)
     }
 
-    pub fn special(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, allow_aerial: bool, shield: bool) -> Option<Controls> {
+    pub fn webbed(&self) -> bool {
+        self.snare.is_some()
+    }
+
+    // Only cut a web intersecting our own body, never a trap merely
+    // obstructing the route. Prioritize a web covering the camera.
+    fn snaring_web(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        let lo = s.pos.add(Vec3::new(-0.299, 0.001, -0.299)).block();
+        let hi = s.pos.add(Vec3::new(0.299, 1.799, 0.299)).block();
+        let eye = s.eye().block();
+        if w.block(eye).is_some_and(|b| b.id == "cobweb") {
+            return Some(eye);
+        }
+        for y in (lo.y..=hi.y).rev() {
+            for x in lo.x..=hi.x {
+                for z in lo.z..=hi.z {
+                    let p = BlockPos::new(x, y, z);
+                    if p != eye && w.block(p).is_some_and(|b| b.id == "cobweb") {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn cut_web(&mut self, s: &Snapshot, w: &dyn BlockView, pos: BlockPos) -> Option<Controls> {
+        let slot = best_weapon_for(s, |id| id.ends_with("_sword")).or_else(|| usable(s, "shears"))?;
+        let hit = crate::interact::exposed_hit(w, s.eye(), pos)?;
+        if !clear_entity_ray(s, -1, hit) || !crate::interact::reachable(s, pos) {
+            return None;
+        }
+        let mut c = Controls { active: true, ..Default::default() };
+        self.action = "cut_web";
+        let aligned = self.aim(s, &mut c, hit);
+        c.attack_hold = select(s, &mut c, slot) && aligned && !s.using_item
+            && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos: p, .. }) if p == pos);
+        Some(c)
+    }
+
+    pub fn special(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, allow_aerial: bool, shield: bool, explicit: bool) -> Option<Controls> {
         self.action = "melee";
         self.active = Auto;
         let gap = s.pos.distance(t.pos);
@@ -479,6 +521,26 @@ impl Tactics {
             }
             if let Some(c) = self.recover(s, t, w, gap) {
                 return Some(c);
+            }
+        }
+        let web = (explicit && t.is_player && !s.gliding && !s.creative && !s.screen_open
+            && !s.in_lava && !s.in_water && s.vehicle.is_none() && gap.is_finite() && self.draw.is_none())
+            .then(|| Self::snaring_web(s, w)).flatten();
+        if self.snare.map(|(p, _)| p) != web {
+            self.snare = web.map(|p| (p, s.tick));
+        }
+        if let Some((pos, since)) = self.snare {
+            // When a foot web leaves a clear strike, fight immediately.
+            // Avoid a crit jump or a second placement while immobilized.
+            let reach = if s.entity_reach > 0. { s.entity_reach } else { 3. };
+            let eye = s.eye();
+            if hitbox_contact(&t.aabb(), eye, reach, |p| open(w, eye, p) && clear_entity_ray(s, t.id, p)).is_some() {
+                return None;
+            }
+            // Return to normal combat periodically if the server refuses
+            // block changes. A held input is never a break confirmation.
+            if s.tick.saturating_sub(since) % 60 < 40 {
+                return self.cut_web(s, w, pos);
             }
         }
         if t.fuse_lit || s.health <= 6.0 || !gap.is_finite() {
@@ -879,6 +941,70 @@ mod tests {
 
     fn step(b: &mut Combat, sim: &Sim) -> Controls {
         b.tick(&sim.snapshot(), &sim.world, &TrustAlice).unwrap_or_default()
+    }
+
+    #[test]
+    fn cuts_only_confirmed_snare_then_closes_and_hits_in_both_modes() {
+        for mode in ["legit", "insane"] {
+            for pos in [BlockPos::new(0, 64, 0), BlockPos::new(0, 65, 0), BlockPos::new(1, 64, 0)] {
+                let (mut sim, mut b) = setup(3.8);
+                sim.entities[0].is_player = true;
+                sim.pos.x = 0.77;
+                sim.world.set(pos, "cobweb");
+                sim.give(1, "diamond_sword", 1);
+                sim.give(0, "cobweb", 4);
+                b.configure(Some(mode), Some("cobweb")).unwrap();
+                for _ in 0..12 {
+                    let c = step(&mut b, &sim);
+                    assert_eq!(b.state, "cut_web");
+                    assert!(!c.attack_click && !c.use_click);
+                    if c.attack_hold {
+                        assert_eq!(sim.selected, 1);
+                        // A stale pick must release the button even if the
+                        // same web is still visible in the block view.
+                        let mut stale = sim.snapshot();
+                        stale.crosshair = None;
+                        assert!(!b.tick(&stale, &sim.world, &TrustAlice).unwrap().attack_hold);
+                        for _ in 0..6 {
+                            sim.tick += 1;
+                            assert!(step(&mut b, &sim).attack_hold);
+                        }
+                        sim.apply(&c);
+                        break;
+                    }
+                    sim.apply(&c);
+                }
+                assert_eq!(sim.broken, 1);
+                sim.inventory[0] = None;
+                for _ in 0..35 {
+                    let c = step(&mut b, &sim);
+                    assert!(!c.attack_hold);
+                    sim.apply(&c);
+                    if !sim.attacks.is_empty() { break; }
+                }
+                assert_eq!(sim.attacks.first().and_then(|a| a.1), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn takes_clear_hit_from_foot_web_and_does_not_mine_for_mob_orders() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(2.5);
+            sim.entities[0].is_player = true;
+            sim.give(0, "diamond_sword", 1);
+            sim.world.set(BlockPos::new(0, 64, 0), "cobweb");
+            b.configure(Some(mode), Some("sword")).unwrap();
+            let equip = step(&mut b, &sim);
+            assert!(!equip.attack_hold && !equip.jump);
+            sim.apply(&equip);
+            let c = step(&mut b, &sim);
+            assert!(c.attack_click && !c.jump && !c.attack_hold, "{mode} {} {:?}", b.state, c);
+            sim.entities[0].is_player = false;
+            sim.entities[0].pos.z += 2.;
+            let c = step(&mut b, &sim);
+            assert!(!c.attack_hold && !b.tactics.webbed());
+        }
     }
 
     #[test]

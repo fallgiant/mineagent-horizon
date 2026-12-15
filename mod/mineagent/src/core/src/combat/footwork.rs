@@ -140,6 +140,18 @@ impl Motion {
         let running = t.vel.dot(radial) > 0.13;
         let intercept = !retreat && !descending && !drawing && gap.length() > reach + 0.25
             && (running || press || s.attack_strength >= 0.86);
+        // A 1.36-block sprint probe can reject the last half-block into
+        // reach when the target is surrounded by webs. Approach on foot
+        // with a fresh, shorter swept check, or commit to a safe flank.
+        let web_pressure = !retreat && !descending && !drawing && !c.attack_click
+            && !c.jump && s.on_ground && gap.length() > reach + 0.25 && gap.length() < reach + 2.
+            && front.dot(radial) > 0.9 && [0.6, 1., 1.36, 1.75].into_iter().any(|d| {
+                let p = s.pos.add(radial.scale(d)).block();
+                [p, p.up()].into_iter().any(|q| w.block(q).is_some_and(|b| b.id == "cobweb"))
+            });
+        if web_pressure {
+            self.until = s.tick + 10;
+        }
         let advance = predicted.normalize();
         let travel = if c.use_hold {
             0.39
@@ -182,6 +194,13 @@ impl Motion {
                 let urgency = if running { 5.5 } else { 2.8 };
                 score += dir.dot(advance) * urgency;
             }
+            if web_pressure {
+                if f > 0. {
+                    score += dir.dot(radial) * 3.;
+                } else if f == 0. && l != 0. {
+                    score += if l == self.side { 2.5 } else { 1. };
+                }
+            }
             if charging && closing && f < 0. {
                 score += 0.65;
             }
@@ -200,14 +219,16 @@ impl Motion {
             if score <= best.0 {
                 continue;
             }
-            if (f != 0. || l != 0.) && !lane(w, s, dir) {
+            if (f != 0. || l != 0.) && !lane(w, s, dir)
+                && !(web_pressure && f > 0. && l == 0. && s.vel.horizontal_length() < 0.24
+                    && swept_lane(w, s, dir, [0.25, 0.52, 0.82])) {
                 continue;
             }
             best = (score, f, l);
         }
         c.forward = best.1;
         c.strafe = best.2;
-        c.sprint = c.forward > 0. && !c.jump && s.on_ground && s.food > 6 && !c.use_hold
+        c.sprint = !web_pressure && c.forward > 0. && !c.jump && s.on_ground && s.food > 6 && !c.use_hold
             && (gap.length() > 3.4 || (running || press) && gap.length() > reach - 0.45);
         if c.strafe != 0. && c.strafe != self.side {
             self.side = c.strafe;
@@ -221,6 +242,8 @@ impl Motion {
             "withdrawing"
         } else if drawing {
             "kite"
+        } else if web_pressure {
+            if c.forward > 0. { "web_pressure" } else { "web_flank" }
         } else if c.forward < 0. {
             "spacing"
         } else if t.blocking && c.strafe != 0. {
@@ -254,13 +277,17 @@ const INPUTS: [(f32, f32); 9] = [
 // Check the swept footprint, including the landing when already jumping.
 // Fail closed on unloaded chunks, ledges and snaring blocks.
 fn lane(w: &dyn BlockView, s: &Snapshot, dir: Vec3) -> bool {
+    swept_lane(w, s, dir, [0.34, 0.83, 1.36])
+}
+
+fn swept_lane(w: &dyn BlockView, s: &Snapshot, dir: Vec3, distances: [f64; 3]) -> bool {
     if s.gliding || s.in_water {
         return false;
     }
     let side = Vec3::new(-dir.z, 0., dir.x);
     let mut seen = [BlockPos::default(); 9];
     let mut used = 0;
-    for d in [0.34, 0.83, 1.36] {
+    for d in distances {
         let center = s.pos.add(dir.scale(d));
         for a in [-0.3, 0., 0.3] {
             let p = center.add(side.scale(a)).block();
@@ -400,6 +427,31 @@ mod tests {
             w.set(BlockPos::new(0, 63, 1), "lava");
             let c = choose(&s, &t, &w, mode);
             assert!(c.forward <= 0. || c.strafe != 0.);
+        }
+    }
+
+    #[test]
+    fn walks_up_to_web_edge_then_flanks_without_reversing_or_stepping_into_lava() {
+        for mode in [Mode::Legit, Mode::Insane] {
+            let (mut s, mut t, mut w) = duel(3.8);
+            s.pos.z = 0.8;
+            t.pos.z += 0.3;
+            w.set(BlockPos::new(0, 64, 2), "cobweb");
+            let c = choose(&s, &t, &w, mode);
+            assert!(c.forward > 0. && c.strafe == 0. && !c.sprint);
+            s.pos.z += 0.5;
+            t.pos.z += 0.5;
+            let mut motion = Motion::default();
+            for tick in 0..24 {
+                s.tick = tick;
+                let mut c = Controls::default();
+                assert_eq!(motion.steer(&s, &t, &w, &mut c, mode, false), "web_flank");
+                assert!(c.strafe > 0. && c.forward == 0.);
+            }
+            w.set(BlockPos::new(1, 63, 1), "lava");
+            let mut c = Controls::default();
+            motion.steer(&s, &t, &w, &mut c, mode, false);
+            assert!(c.strafe < 0.);
         }
     }
 

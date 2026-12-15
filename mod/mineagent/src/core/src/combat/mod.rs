@@ -304,7 +304,7 @@ impl Combat {
             || (self.tactics.action != previous
                 && matches!(
                     self.tactics.action,
-                    "glide_intercept" | "open_wings" | "release" | "projectile_dodge" | "recover"
+                    "glide_intercept" | "open_wings" | "release" | "projectile_dodge" | "recover" | "cut_web"
                 ))
         {
             self.events.push((
@@ -376,8 +376,9 @@ impl Combat {
         if !c.inventory.is_empty() {
             return Some(c);
         }
+        let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
-        if let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled) {
+        if let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
                 return Some(Controls::idle());
@@ -393,7 +394,6 @@ impl Combat {
             self.nav.stop();
             return Some(special);
         }
-        let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
         let withdraw = self
             .motion
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some());
@@ -508,6 +508,7 @@ impl Combat {
         // Critical hits: jump when charged and close, strike on the way down.
         let mut attack_now = false;
         let crit_ok = self.tactics.style != Style::Shield
+            && !self.tactics.webbed()
             && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
             && !s.gliding
