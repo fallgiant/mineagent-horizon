@@ -1389,7 +1389,9 @@ impl Endgame {
             && self.trail.back().is_none_or(|q| q.dist_sqr(s.feet()) >= 16)
             && dry(w, s.feet())
         {
-            if let Some(i) = self.trail.iter().rposition(|q| q.dist_sqr(s.feet()) <= 4) {
+            // Two cells apart can mean opposite sides of a thin wall.
+            // Only an observed return to the same stand closes a loop.
+            if let Some(i) = self.trail.iter().rposition(|&q| q == s.feet()) {
                 self.trail.truncate(i + 1);
             } else {
                 if self.trail.len() >= 512 {
@@ -1765,7 +1767,9 @@ impl Endgame {
         }
         // Retrace observed stands even if the way around a lava chasm
         // initially increases Euclidean distance to the portal.
-        if let Some(i) = self.trail.iter().rposition(|q| q.dist_sqr(s.feet()) <= 4) {
+        // As on the outbound leg, a nearby stand may be separated by a
+        // wall. Let the checked route below take any available shortcut.
+        if let Some(i) = self.trail.iter().rposition(|&q| q == s.feet()) {
             self.trail.truncate(i)
         }
         for q in self.trail.iter().rev().take(5).rev() {
@@ -3247,6 +3251,53 @@ mod tests {
         }
         assert_eq!(s.feet(), portal);
         assert_eq!(policy.next(&s, &w, next).unwrap().0, "game.get_state");
+    }
+
+    #[test]
+    fn thin_wall_does_not_erase_the_only_return_detour() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let portal = BlockPos::new(30, 64, 0);
+        w.set(portal, "nether_portal");
+        w.set(portal.up(), "nether_portal");
+        s.pos = portal.bottom_center();
+        policy.observe(&s, &w);
+        for z in -30..=19 {
+            for y in 64..=67 {
+                w.set(BlockPos::new(1, y, z), "netherrack");
+            }
+        }
+        // The far side of the return bend is just two blocks from the
+        // outbound trail, but the only crossing is twenty blocks away.
+        let mut outbound = (0..=6).rev().map(|i| (2 + i * 4, 0)).collect::<Vec<_>>();
+        outbound.extend((1..=6).map(|i| (2, i * 4)));
+        outbound.push((-2, 24));
+        outbound.extend((2..=5).rev().map(|i| (0, i * 4)));
+        outbound.push((0, 0));
+        for (x, z) in outbound {
+            s.pos = BlockPos::new(x, 64, z).bottom_center();
+            s.tick += 20;
+            policy.observe(&s, &w);
+        }
+        assert!(policy.trail.iter().any(|p| p.z == 24));
+        w.limit = 26;
+        // Replanning between two recorded stands must not mistake the
+        // other side of the wall for the current side on the way back.
+        s.pos = BlockPos::new(0, 64, 4).bottom_center();
+        let first = checked_destination(&policy.next(&s, &w, &hint("return")).unwrap().1);
+        assert!(first.z > 4 && first.x <= 0, "{first:?}");
+        assert!(policy.trail.iter().any(|p| p.z == 24));
+        s.pos = first.bottom_center();
+        w.limit = 48;
+        for _ in 0..8 {
+            let step = policy.next(&s, &w, &hint("return")).unwrap();
+            if step.0 == "game.get_state" {
+                break;
+            }
+            s.pos = checked_destination(&step.1).bottom_center();
+        }
+        assert_eq!(s.feet(), portal);
     }
 
     #[test]
