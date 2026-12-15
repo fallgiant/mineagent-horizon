@@ -1,5 +1,6 @@
 //! Cast a frame against a solid mould. Verify every conversion before
 //! fetching another bucket. No diamond pick or pre-existing obsidian needed.
+mod search;
 use crate::{
     Json,
     blocks::{BlockView, Fluid},
@@ -7,6 +8,7 @@ use crate::{
     inventory::{is_throwaway, throwaway_count},
     snapshot::{Crosshair, Snapshot},
 };
+pub(crate) use search::approach_bank;
 type Step = (String, Json);
 const DIR: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 // Each triple gives the frame cell and the column carrying the water.
@@ -242,6 +244,11 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
             }
         }
     }
+    site_from_banks(s, w, banks)
+}
+
+type Bank = (i64, BlockPos, (i32, i32));
+fn site_from_banks(s: &Snapshot, w: &dyn BlockView, mut banks: Vec<Bank>) -> Option<Site> {
     banks.sort_by_key(|v| v.0);
     let mut route_checks = 0;
     'banks: for (_, bank, (a, b)) in banks.into_iter().take(12) {
