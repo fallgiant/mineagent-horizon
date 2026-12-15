@@ -217,7 +217,7 @@ impl Tactics {
     // stationary or moving away must not freeze combat when it sticks in a wall.
     fn projectile(&mut self, s: &Snapshot, w: &dyn BlockView, shield: bool) -> Option<Controls> {
         let body = Aabb::entity(s.pos, 0.92, 1.95);
-        let (threat, _) = s
+        let (threat, eta) = s
             .entities
             .iter()
             .filter_map(|e| {
@@ -247,8 +247,8 @@ impl Tactics {
         self.aim(s, &mut c, threat.pos);
         let yaw = c.yaw.unwrap_or(s.yaw);
         c.use_hold = shield && !s.offhand_cooldown && s.offhand().is_some_and(|v| v.short() == "shield");
-        c.strafe = [1., -1.].into_iter().find(|d| safe_step(w, s, yaw, 0., *d)).unwrap_or(0.);
-        if !c.use_hold && c.strafe == 0. {
+        (c.forward, c.strafe) = footwork::dodge(s, w, yaw, threat, eta);
+        if !c.use_hold && c.strafe == 0. && c.forward == 0. {
             return None;
         }
         self.dodges += 1;
@@ -1171,5 +1171,47 @@ mod tests {
         sim.tick = 2;
         assert!(!step(&mut b, &sim).active);
         assert!(!b.engaged());
+    }
+    #[test]
+    fn strafe_through_draw_and_cancel_if_a_bystander_enters() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(9.);
+            sim.entities[0].is_player = true;
+            sim.entities[0].kind = "minecraft:player".into();
+            sim.give(0, "bow", 1);
+            sim.give(9, "arrow", 12);
+            b.configure(Some(mode), Some("bow")).unwrap();
+            let c = step(&mut b, &sim);
+            assert!(c.use_hold && c.strafe != 0. && !c.sprint && !c.attack_click);
+            assert_eq!(b.movement, "kite");
+            let mut bystander = sim.entities[0].clone();
+            bystander.id = 2;
+            bystander.uuid = "alice-uuid".into();
+            bystander.pos.z = 4.;
+            sim.entities.push(bystander);
+            let c = step(&mut b, &sim);
+            assert!(!c.attack_click && !c.use_hold && c.select.is_some());
+            assert_eq!(b.tactics.action, "cancel_draw");
+        }
+    }
+
+    #[test]
+    fn player_chase_leads_actual_hitbox_and_avoids_jump_when_target_is_fleeing() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(2.5);
+            sim.entities[0].is_player = true;
+            sim.entities[0].kind = "minecraft:player".into();
+            sim.entities[0].vel = Vec3::new(0.2, 0., 0.2);
+            sim.give(0, "diamond_sword", 1);
+            b.configure(Some(mode), Some("sword")).unwrap();
+            assert!(!step(&mut b, &sim).attack_click); // the equip tick
+            sim.tick += 1;
+            sim.entities[0].pos = sim.entities[0].pos.add(sim.entities[0].vel);
+            let c = step(&mut b, &sim);
+            assert!(c.attack_click && !c.jump);
+            assert!(c.yaw.unwrap() < 0.);
+            let ray = view_vector(c.yaw.unwrap(), c.pitch.unwrap());
+            assert!(sim.entities[0].aabb().ray_hit(sim.snapshot().eye(), ray).is_some_and(|d| d <= 3.));
+        }
     }
 }

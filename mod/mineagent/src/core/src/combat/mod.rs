@@ -3,6 +3,7 @@
 //! (direct footwork near the target, the navigator for distance, terrain and caves), totem
 //! hysteresis and in-fight recovery. Trust and consent are checked before any order starts.
 
+mod footwork;
 pub mod policy;
 mod tactics;
 use tactics::{Mode, Style, Tactics, clear_entity_ray, safe_step};
@@ -85,8 +86,7 @@ pub struct Combat {
     pub events: Vec<(String, Json)>,
     nav: Navigator,
     nav_goal_at: Option<(u64, BlockPos)>,
-    strafe_dir: f32,
-    strafe_until: u64,
+    motion: footwork::Motion,
     w_tap: u8,
     tactics: Tactics,
     last_block_tick: Option<u64>,
@@ -118,8 +118,7 @@ impl Default for Combat {
             events: Vec::new(),
             nav: Navigator::default(),
             nav_goal_at: None,
-            strafe_dir: 1.0,
-            strafe_until: 0,
+            motion: Default::default(),
             w_tap: 0,
             tactics: Tactics::default(),
             last_block_tick: None,
@@ -176,6 +175,7 @@ impl Combat {
         self.cadence.reset();
         self.weapons.reset();
         self.tactics.reset();
+        self.motion = Default::default();
         self.was_blocking = false;
         self.w_tap = 0;
         self.crit = Crit::None;
@@ -339,7 +339,7 @@ impl Combat {
             return self.defeated(s, &dead);
         }
         let target = self.choose_target(s, trust).cloned();
-        let Some(target) = target else {
+        let Some(mut target) = target else {
             return self.lost_target(s, world);
         };
         if self.target_id != Some(target.id) {
@@ -348,6 +348,7 @@ impl Combat {
             self.target_min_health = f32::MAX;
             self.cadence.reset();
         }
+        self.motion.observe(s.tick, &mut target);
         self.target_last_seen = Some((s.millis, target.pos));
         if let Some(h) = target.health {
             if h <= 0.0 {
@@ -364,13 +365,18 @@ impl Combat {
             return Some(c);
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
-        if let Some(special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled) {
+        if let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
                 return Some(Controls::idle());
             }
             self.state = self.tactics.action;
             self.movement = if s.gliding { "aerial" } else { "positioning" };
+            if target.is_player && !s.gliding && !s.in_water && special.use_hold && matches!(self.tactics.action, "draw" | "recover") {
+                self.movement = self
+                    .motion
+                    .steer(s, &target, world, &mut special, self.tactics.mode, self.tactics.action == "recover");
+            }
             self.crit = Crit::None;
             self.nav.stop();
             return Some(special);
@@ -382,13 +388,23 @@ impl Combat {
         let contact = hitbox_contact(&bbox, eye, reach, visible);
         let center = bbox.center();
         let distance = eye.distance(bbox.clamp(eye));
-        // Aim: the contact point when we have one, else the box center.
-        let aim = contact.unwrap_or(center);
+        // Lead laterally within the current visible box. Never swing at a
+        // predicted position beyond the server's present reach.
+        let lead = center.add(target.vel.horizontal().scale(0.85));
+        let aim = if target.is_player && (contact.is_none() || (bbox.clamp(lead) == lead && eye.distance(lead) <= reach && visible(lead))) {
+            lead
+        } else {
+            contact.unwrap_or(center)
+        };
         let aligned = self.tactics.aim(s, &mut c, aim);
         if !aligned {
             self.state = "tracking";
             self.movement = "turning";
             c.use_hold = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+            if target.is_player && distance < 5. && !s.gliding && !s.in_water {
+                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, s.health <= 6.);
+                c.sprint = false;
+            }
             return Some(c);
         }
 
@@ -436,6 +452,9 @@ impl Combat {
             self.tactics.action = "lower_shield";
             self.state = "lowering_shield";
             self.movement = "hold_range";
+            if target.is_player && !s.gliding && !s.in_water {
+                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, s.health <= 6.);
+            }
             return Some(c);
         }
 
@@ -453,6 +472,12 @@ impl Combat {
             && !target.blocking
             && s.vehicle.is_none()
             && head_clear(world, s)
+            && !(target.is_player
+                && (self.motion.pressing(s.tick)
+                    || target.vel.dot(target.pos.sub(s.pos).horizontal().normalize()) > 0.09
+                    || s.hurt_time > 0
+                    || target.vel.y < -0.18
+                    || target.health.is_some_and(|hp| hp <= inventory::attack_damage(&held) as f32)))
             && !target.fuse_lit
             && target.short_kind() != "creeper"
             && s.health > 6.0
@@ -541,7 +566,22 @@ impl Combat {
             || (target.short_kind() == "creeper" && separation < 3.25 && !attack_now)
             || (s.health <= 6.0 && separation < 6.0);
         let chase = direct_chase(separation, line_of_sight(world, eye, target.eye()), height);
-        if retreat {
+        if target.is_player && !s.in_water && !s.gliding && (retreat || footwork::diving(s, &target) || (chase && separation < 12.)) {
+            self.nav.stop();
+            if retreat || footwork::diving(s, &target) {
+                c.use_hold = shield_available && !c.attack_click;
+            }
+            self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, retreat);
+            if self.w_tap > 0 {
+                self.w_tap -= 1;
+                c.sprint = false;
+                if c.forward > 0. {
+                    c.forward = 0.;
+                    c.strafe = 0.;
+                }
+            }
+            return Some(c);
+        } else if retreat {
             self.movement = "withdrawing";
             c.forward = -1.0;
             c.use_hold = shield_available && !c.attack_click;
@@ -561,18 +601,6 @@ impl Combat {
             } else {
                 0.0
             };
-            if s.millis > self.strafe_until {
-                self.strafe_dir = -self.strafe_dir;
-                self.strafe_until = s.millis
-                    + if self.tactics.mode == Mode::Insane {
-                        350 + (s.tick % 5) * 50
-                    } else {
-                        900 + (s.tick % 7) * 120
-                    };
-            }
-            if self.movement == "orbiting" && target.is_player {
-                c.strafe = self.strafe_dir * 0.8;
-            }
             if separation > 4.0 && !matches!(self.crit, Crit::Rising { .. }) && s.food > 6 {
                 c.sprint = true;
             }
@@ -649,10 +677,7 @@ impl Combat {
             if (c.forward != 0.0 || c.strafe != 0.0) && !safe_step(world, s, yaw, c.forward, c.strafe) {
                 c.sprint = false;
                 c.forward = 0.;
-                c.strafe = [self.strafe_dir, -self.strafe_dir]
-                    .into_iter()
-                    .find(|d| safe_step(world, s, yaw, 0., *d))
-                    .unwrap_or(0.);
+                c.strafe = [1., -1.].into_iter().find(|d| safe_step(world, s, yaw, 0., *d)).unwrap_or(0.);
                 self.movement = "avoid_edge";
             }
         }
@@ -709,6 +734,7 @@ impl Combat {
         let Some(order) = self.order.clone().filter(|_| !self.paused) else {
             self.state = "idle";
             self.tactics.reset();
+            self.motion = Default::default();
             self.target_id = None;
             return None;
         };
@@ -739,6 +765,7 @@ impl Combat {
             return Some(c);
         }
         self.tactics.reset();
+        self.motion = Default::default();
         self.state = "awaiting_target";
         None
     }
