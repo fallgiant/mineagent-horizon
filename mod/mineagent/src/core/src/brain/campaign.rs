@@ -530,7 +530,7 @@ impl Brain {
         // A newly planned path could include a vertical dig. Stop and
         // resurvey before allowing a replacement route to issue inputs.
         if c.phase == "exploring"
-            && (matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop"))
+            && (matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop" | "leave_canopy"))
                 || c.last.b("surfaceWalk") == Some(true))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
@@ -1545,6 +1545,15 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "change_mining_face";
+        } else if allow_break && stage.b("freshWorld") == Some(true)
+            && next.s("kind") == Some("scout") && ids.contains(&"stone")
+            && self.nav_task.is_none() && self.mission.is_none()
+            && matches!(s.dimension.as_str(),"minecraft:overworld" | "overworld")
+            && let Some(m) = super::canopy::descent(s,w)
+        {
+            goal = Goal::Block(m.to);
+            return_step = Some(m);
+            strategy = "leave_canopy";
         } else if ((ids.contains(&"stone") && c.retries >= 2 && c.retries.is_multiple_of(2))
             || (c.stationary_surveys >= 2 && ids.iter().any(|id| id.ends_with("_ore"))))
             && let Some(p) = change_stair_origin(s, w, c.heading)
@@ -1668,7 +1677,7 @@ impl Brain {
         // Resurvey the goal of this leg while preserving the mission result.
         c.scout_hint = next.clone();
         c.resurvey = s.millis + 800;
-        if strategy == "cut_return_step" && let Some(m) = &return_step {
+        if matches!(strategy, "cut_return_step" | "leave_canopy") && let Some(m) = &return_step {
             // Two hand-mined stone cells can take 15 seconds. Budget
             // this one pinned move once, without renewing stalled swings.
             // The executor still checks every block and tracks progress.
@@ -3835,6 +3844,36 @@ mod tests {
         assert_eq!(c.last.s("strategy"), Some("change_stair_origin"));
         assert!(matches!(b.nav.goal,Some(Goal::Block(q)) if q.dist_sqr(s.feet())>=9));
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+    }
+
+    #[test]
+    fn descending_a_crown_requires_explicit_fresh_mining_authority() {
+        for (fresh, edits) in [(true,true),(true,false),(false,true)] {
+            let (mut b,mut s,mut w) = fixture();
+            s.pos.y = 65.;
+            let f = s.feet().down();
+            let to = f.offset(1,0,0);
+            w.set(f,"red_poplar_leaves[distance=1,persistent=false,waterlogged=false]");
+            w.set(f.offset(-1,0,0),"poplar_log");
+            for z in [-1,1] { w.set(f.offset(0,-1,z),"air"); }
+            w.set(to.down(),"grass_block");
+            for q in [to,to.up(),to.up().up()] {
+                w.set(q,"orange_poplar_leaves[distance=2,persistent=false,waterlogged=false]");
+            }
+            let stage = goal("dragon").with("freshWorld",fresh).with("allowBreak",edits);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let next = Json::obj().with("kind","scout").with("lookFor",vec!["stone"]);
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy")==Some("leave_canopy"),fresh && edits);
+            if fresh && edits {
+                assert_eq!(b.nav.moves.len(),1);
+                assert_eq!(b.nav.moves[0].to,to);
+                assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+                assert!(!b.nav.moves[0].breaks.contains(&f));
+            }
+        }
     }
 
     #[test]

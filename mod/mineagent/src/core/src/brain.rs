@@ -13,6 +13,7 @@ mod packing;
 mod prospect;
 mod reclaim;
 mod shore;
+mod canopy;
 mod campaign;
 mod modules;
 mod extra;
