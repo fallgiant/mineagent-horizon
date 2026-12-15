@@ -19,6 +19,8 @@ pub mod json;
 pub mod path;
 pub mod reflex;
 pub mod sim;
+pub mod speedcast;
+pub mod speedrun;
 pub mod snapshot;
 
 pub use json::Json;

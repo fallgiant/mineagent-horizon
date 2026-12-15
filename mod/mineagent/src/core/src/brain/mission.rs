@@ -400,8 +400,8 @@ impl Brain {
                     self.nav.start(
                         Goal::GetTo(p),
                         NavSettings {
-                            allow_break: m.args.b("allowBreak").unwrap_or(false),
-                            allow_place: m.args.b("allowPlace").unwrap_or(false),
+                            allow_break: m.args.b("allowBreak").unwrap_or(false) && m.next.b("noTerrainEdits") != Some(true),
+                            allow_place: m.args.b("allowPlace").unwrap_or(false) && m.next.b("noTerrainEdits") != Some(true),
                             allow_parkour: false,
                             ..Default::default()
                         },

@@ -37,6 +37,8 @@ pub(super) struct Campaign {
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     casting: crate::portal::Casting,
+    speedcast: crate::speedcast::Speedcast,
+    cast_after: u64,
 }
 impl Campaign {
     fn report(&self, s: &Snapshot) -> Json {
@@ -188,6 +190,8 @@ impl Brain {
             forage: Default::default(),
             endgame: Default::default(),
             casting: Default::default(),
+            speedcast: Default::default(),
+            cast_after: 0,
         };
         let r = c.report(s);
         self.campaign = Some(c);
@@ -380,6 +384,18 @@ impl Brain {
             self.stop_all(reason);
         }
     }
+    fn cast_action(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) {
+        let reply = self.call_inner(tool, args, s, w);
+        c.last.set("action", tool);
+        c.last.set("reply", reply.clone());
+        c.phase = "speedcasting";
+        c.next = s.millis + 50;
+        if let Some(reason) = reply.s("error") {
+            c.speedcast = Default::default();
+            c.cast_after = s.millis + 120_000;
+            self.campaign_failure(c, s, reason, &Json::obj().with("kind", "speedcast"));
+        }
+    }
     fn campaign_plan(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> Option<&'static str> {
         c.next = s.millis + 300;
         let stage = c.stages[c.index].clone();
@@ -406,6 +422,15 @@ impl Brain {
                 }
             }
             c.entered = true;
+        }
+        if c.speedcast.active() {
+            if let Some((tool, args)) = c.speedcast.resume(s, w) {
+                self.cast_action(c, s, w, &tool, &args);
+                return None;
+            }
+            // A completed or abandoned mold must be resurveyed. Never retry an
+            // unsafe site every tick when the ordinary obsidian route is open.
+            c.cast_after = s.millis + 120_000;
         }
         if let Some((tool, args)) = c.casting.resume(s, w) {
             let reply = self.call_inner(&tool, &args, s, w);
@@ -473,6 +498,15 @@ impl Brain {
                 if (boundary || reason == "needs_assistance" || s.food <= 10)
                     && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
                 {
+                    if !forage && next.s("kind") == Some("speedcast") && s.millis >= c.cast_after {
+                        if let Some((tool, args)) = c.speedcast.start(s, w, &next) {
+                            self.cast_action(c, s, w, &tool, &args);
+                        } else {
+                            c.cast_after = s.millis + 120_000;
+                            c.phase = "replanning";
+                        }
+                        return None;
+                    }
                     let action = if forage || before_mining {
                         c.forage.next(s, w)
                     } else if next.s("kind") == Some("cast_obsidian") {
@@ -538,6 +572,9 @@ impl Brain {
         }
         c.attempts += 1;
         let mut args = stage.with("pinnedGather", true);
+        if s.millis < c.cast_after {
+            args.set("speedcast", false);
+        }
         if c.endgame.tracking_stronghold() && (credits || args.s("goal") == Some("dragon")) {
             args.set("eyeReserve", 0);
         }
@@ -695,6 +732,7 @@ impl Brain {
             c.forage = Default::default();
             c.endgame = Default::default();
             c.casting = Default::default();
+            c.speedcast = Default::default();
             self.campaign_failure(c, s, "death", &Json::Null);
             if c.max_respawns == 0 {
                 return Some("death");

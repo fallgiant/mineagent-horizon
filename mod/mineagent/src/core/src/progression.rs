@@ -148,6 +148,7 @@ struct Survey<'a> {
     pinned: bool,
     dig: bool,
     can_cast: bool,
+    speedcast: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -189,6 +190,7 @@ impl<'a> Survey<'a> {
             pinned: false,
             dig: false,
             can_cast: false,
+            speedcast: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -913,6 +915,50 @@ impl<'a> Survey<'a> {
         })
     }
 
+    // Avoid a diamond detour only when the local bank offers enough sources.
+    // Take water opportunistically on the approach, before reaching the lake.
+    fn direct_frame(&mut self) -> Option<Json> {
+        let s = self.s;
+        if !self.speedcast || s.health < 12. || s.food < 10 || s.on_fire || !s.on_ground
+            || s.in_lava || s.in_water || short(&s.dimension) != "overworld"
+        {
+            return None;
+        }
+        let water = s.count("water_bucket") > 0;
+        let buckets = s.count("bucket");
+        if !water && buckets > 0 && let Some(fill) = crate::portal::casting_hint(s, self.world) {
+            return Some(fill);
+        }
+        if let Some(hint) = crate::speedcast::hint(s, self.world) {
+            return Some(hint);
+        }
+        if self.tier >= 4 || self.tier < 2 {
+            return None;
+        }
+        self.scan();
+        let sources = self.sources.get("lava").into_iter().flatten().filter(|&&p| {
+            p.y == s.feet().y - 1 && self.world.block(p).is_some_and(|b|
+                b.fluid == crate::blocks::Fluid::Lava { source: true })
+        }).take(10).count();
+        let needed = if water { 1 } else { 2 };
+        if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3 && self.near("water").is_some()) {
+            return Some(self.need("bucket", buckets + 1));
+        }
+        if sources < 10 {
+            return None;
+        }
+        if s.count("flint_and_steel") == 0 {
+            return Some(self.need("flint_and_steel", 1));
+        }
+        if crate::inventory::throwaway_count(s) < 35 {
+            let blocks = self.gather(&["stone", "cobblestone", "andesite", "granite", "diorite"], "scaffold");
+            if blocks.s("tool").is_some() {
+                return Some(blocks);
+            }
+        }
+        None
+    }
+
     fn portal(&mut self) -> Json {
         if let Some(p) = self.near("nether_portal") {
             return advice(
@@ -941,6 +987,9 @@ impl<'a> Survey<'a> {
         }
         let obsidian = self.stock.get("minecraft:obsidian").copied().unwrap_or(0);
         if !frame && obsidian < 10 {
+            if let Some(step) = self.direct_frame() {
+                return step;
+            }
             // The ordinary acquisition chain handles iron, three diamonds,
             // a recipe-book pick, then one verified pickup at a time.
             let mut step = self.need("obsidian", s.count("obsidian") + (10 - obsidian));
@@ -1076,6 +1125,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.pinned = args.b("pinnedGather") == Some(true);
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
+    survey.speedcast = survey.can_cast && args.b("speedcast") != Some(false);
     let count = count as u32;
     let dim = short(&s.dimension);
     let target = 12 + reserve as u32;
@@ -1296,6 +1346,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             // ordinary exploration when a target is absent or a hunt expires.
             next.set("rangedSupply", true);
         }
+    }
+    if goal == "dragon" && survey.pinned
+        && let Some(step) = crate::speedrun::shortcut(s, world, events, args, stage, &next)
+    {
+        stage = "shortcut";
+        next = step;
     }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
@@ -1702,6 +1758,33 @@ mod tests {
     }
     fn mining(goal: &str) -> Json {
         args(goal).with("pinnedGather", true).with("allowBreak", true)
+    }
+
+    #[test]
+    fn direct_frame_requires_edit_permission_and_preserves_the_conventional_route() {
+        let mut w = GridWorld::flat();
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let mut s = snapshot(&[("iron_pickaxe",1),("water_bucket",1),("bucket",1),
+            ("flint_and_steel",1),("cobblestone",40),("crafting_table",1),("stick",2)]);
+        let kind = |s:&Snapshot, a:Json| next(&go(s,&w,a)).s("kind").unwrap().to_string();
+        assert_eq!(kind(&s,mining("portal")), "speedcast");
+        for flag in ["speedcast","allowPlace","allowBreak","pinnedGather"] {
+            assert_ne!(kind(&s,mining("portal").with(flag,false)), "speedcast", "{flag}");
+        }
+        s.inventory[7] = Some(Item::new("obsidian",10));
+        assert_eq!(kind(&s,mining("portal")), "build_portal");
+    }
+
+    #[test]
+    fn lake_supplies_can_be_collected_without_diamond_tools() {
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(-2,63,0),"water");
+        let s = snapshot(&[("iron_pickaxe",1),("bucket",2),("flint_and_steel",1),("cobblestone",40)]);
+        assert_eq!(next(&go(&s,&w,mining("portal"))).s("operation"),Some("fill_bucket"));
     }
 
     #[test]

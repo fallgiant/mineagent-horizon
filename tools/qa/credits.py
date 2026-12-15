@@ -209,7 +209,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
     deadline = time.monotonic()+seconds
     started = False
     try:
-        native("agent.campaign_start", goal="credits")
+        native("agent.campaign_start", goal="credits", freshWorld=True)
         started = True
         while True:
             state = guard(name, epoch)

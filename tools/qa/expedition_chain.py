@@ -63,13 +63,49 @@ def transit(log):
     """Score entry before post-test cleanup returns the local test player."""
     guard()
     supply(obsidian=10,cobblestone=12,flint_and_steel=1)
+    cross(log, Y, 90)
+
+
+def lake(log, dx, dz, *, depth=1, replenish=False):
+    """A separate elevated, bounded lab plane. No loose obsidian or diamond tools."""
+    guard()
+    y = Y + 32
+    left = (X-17,y-2-depth,Z-17)
+    right = (X+17,y+8,Z+17)
+    # A continuous rim contains runoff on failed attempts.
+    cmd(f"fill {field.xyz(left)} {field.xyz(right)} glass hollow")
+    try:
+        cmd(f"fill {X-16} {y-1-depth} {Z-16} {X+16} {y-1} {Z+16} stone")
+        start = (X+2*dx-2*dz,y-depth,Z+2*dz-2*dx)
+        end = (X+5*dx+2*dz,y-1,Z+5*dz+2*dx)
+        cmd(f"fill {field.xyz(start)} {field.xyz(end)} lava")
+        if replenish:
+            cmd(f"setblock {X-2*dx} {y-1} {Z-2*dz} water")
+        field.tp(X,y,Z)
+        ticks()
+        check(player()["block_pos"]==[X,y,Z],player())
+        expect((X+2*dx,y-1,Z+2*dz),"lava")
+        supply(cobblestone=40,iron_pickaxe=1,flint_and_steel=1,bread=5,
+               **({"bucket":2} if replenish else {"water_bucket":1,"bucket":1}))
+        log["initial"]=counts()
+        cross(log,y,320)
+    finally:
+        guard()
+        field.tp(X,Y,Z)
+        ticks()
+        cmd(f"fill {field.xyz(left)} {field.xyz(right)} air")
+
+
+def cross(log,y,limit):
     epoch=call("mineagent.bridge_status")["epoch"]
     cursor=ctl("events")["last"]
-    start=call("agent.campaign_start",goal="portal",allowBreak=True,allowPlace=True,seconds=90)
+    began=time.monotonic()
+    started_tick=ctl("state")["ticks"]
+    start=call("agent.campaign_start",goal="portal",allowBreak=True,allowPlace=True,seconds=limit)
     check(start.get("active"),start)
     changes=log["changes"]=[]
     try:
-        deadline=time.monotonic()+86
+        deadline=began+limit-2
         while time.monotonic()<deadline:
             c=call("agent.campaign_status")
             st=ctl("state")
@@ -77,7 +113,21 @@ def transit(log):
             mark=[c.get("phase"),last.get("action"),st.get("dimension"),(st.get("player") or {}).get("block_pos")]
             if not changes or changes[-1]!=mark:
                 changes.append(mark)
+            if st.get("dimension")=="minecraft:overworld" and st.get("player") and "ignitionSeconds" not in log:
+                cells=ctl("blocks",X-16,y-1,Z-16,X+16,y+7,Z+16)["blocks"]
+                gate=[p[:3] for p in cells if p[3].startswith("minecraft:nether_portal")]
+                if gate:
+                    log.update(gate=gate,ignitionSeconds=round(time.monotonic()-began,3),
+                               ignitionTicks=st["ticks"]-started_tick)
+                    check(len(gate)==6,gate)
+                    for pos in gate:
+                        expect(pos,"nether_portal")
             if st.get("dimension")=="minecraft:the_nether" and c.get("complete"):
+                log["entrySeconds"]=round(time.monotonic()-began,3)
+                check("ignitionSeconds" in log, "no lit aperture witnessed")
+                if y!=Y:
+                    check(st["player"]["health"]==20,st["player"])
+                    check(any(m[0]=="speedcasting" for m in changes), "direct casting never ran")
                 check(st["gamemode"]=="survival" and st["player"]["health"]>0,st)
                 events=ctl("events","--since",cursor)["events"]
                 log["dimensions"]=[e for e in events if e["event"]=="dimension"]
@@ -98,7 +148,8 @@ def transit(log):
             cmd(f"execute in minecraft:overworld run tp @s {X+.5} {Y} {Z+.5}")
             field.until("return",lambda:ctl("state"),lambda s:s.get("dimension")=="minecraft:overworld",20)
         guard()
-        cmd(f"fill {X-7} {Y} {Z-7} {X+7} {Y+6} {Z+7} air")
+        if y==Y:
+            cmd(f"fill {X-7} {Y} {Z-7} {X+7} {Y+6} {Z+7} air")
 
 
 def frame(log):
@@ -140,4 +191,8 @@ def frame(log):
 
 if __name__=="__main__":
     field.CASES={"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:
+        field.CASES["lake_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz)
+    field.CASES["lake_deep"]=lambda log: lake(log,1,0,depth=3)
+    field.CASES["lake_refill"]=lambda log: lake(log,0,-1,replenish=True)
     raise SystemExit(field.main())
