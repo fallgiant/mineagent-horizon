@@ -102,6 +102,79 @@ class EyeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.audit_result(rows)
 
+    def setup_reach(self, *, final_x=-88, tamper=False):
+        self.data["target"] = [-96, 336]
+        self.record("trial", seed="42", version="unit", kit=lab.KIT, seconds=5, maxError=5, reach=True)
+        self.travel_samples = 0
+        def native(tool, **args):
+            if tool == "game.get_state" and self.frame == 4:
+                self.assertEqual(self.events.count("frozen"), 1)
+                self.assertTrue(self.active)
+                self.assertEqual(args, dict(entities=False))
+                self.travel_samples += 1
+                return dict(instance=lab.NAME, inWorld=True, dimension=lab.OVERWORLD, creative=False,
+                            dead=False, health=18, food=16, navigation="moving",
+                            position=[-87 if self.travel_samples == 1 else -88, 91, 336])
+            if self.travel_samples and tool == "agent.campaign_status":
+                # Later revisions must not replace the first frozen target.
+                return dict(active=self.active, stronghold=dict(target=[0, 0]))
+            return self.native(tool, **args)
+        def control(cmd, *args, **kwargs):
+            if tamper and self.travel_samples and cmd == "events":
+                return dict(last=1, events=[dict(seq=1, event="user-input")])
+            return self.control(cmd, *args, **kwargs)
+        self.trial.native.side_effect = native
+        self.trial.control.side_effect = control
+        self.trial.guard.side_effect = lambda: dict(
+            gamemode="survival", screen="playing",
+            player=dict(position=[-88 if self.active else final_x, 96, 336], health=18, flying=False))
+
+    def test_reach_checks_both_sources_then_cancels_before_reference(self):
+        self.setup_reach()
+        self.assertEqual(self.trial.measure(5, reach=True), 5)
+        self.assertEqual(self.travel_samples, 2)
+        self.assertEqual(self.events[-7:], ["travel", "arrived", "cancel", "stopped",
+                                           "locate", "reference", "score"])
+        self.record("shutdown", exitCode=0)
+        self.record("passed", errorBlocks=5)
+        result = lab.audit_result(self.records)
+        self.assertEqual(result["target"], (-96, 336))
+        self.assertEqual(result["finalDistance"], 8)
+        self.assertGreaterEqual(result["arrivalSeconds"], result["seconds"])
+        for event, changes in (("travel", dict(remaining=8)), ("arrived", dict(elapsed=10)),
+                               ("arrived", dict(player=[0, 0, 0])),
+                               ("arrived", dict(observed=[-87, 96, 336], remaining=9)),
+                               ("stopped", dict(player=[-87, 96, 336], remaining=9)),
+                               ("trial", dict(reach=False))):
+            altered = deepcopy(self.records)
+            next(r for r in altered if r["event"] == event).update(changes)
+            with self.subTest(event=event, change=changes), self.assertRaises(RuntimeError):
+                lab.audit_result(altered)
+        with self.assertRaises(RuntimeError):
+            lab.audit_result([r for r in self.records if r["event"] != "arrived"])
+
+    def test_reach_rejects_lost_final_position_without_lookup(self):
+        self.setup_reach(final_x=-87.99)
+        with self.assertRaisesRegex(RuntimeError, "Left radius"):
+            self.trial.measure(5, reach=True)
+        self.assertNotIn("locate", self.events)
+        self.assertFalse(self.active)
+
+    def test_reach_rejects_intervention_without_lookup(self):
+        self.setup_reach(tamper=True)
+        with self.assertRaisesRegex(RuntimeError, "Interrupted trial"):
+            self.trial.measure(5, reach=True)
+        self.assertNotIn("locate", self.events)
+        self.assertFalse(self.active)
+
+    def test_reach_uses_total_deadline(self):
+        self.setup_reach()
+        with patch.object(lab.time, "monotonic", side_effect=lambda: 6 if "frozen" in self.events else 0):
+            with self.assertRaisesRegex(RuntimeError, "Timed out traveling"):
+                self.trial.measure(5, reach=True)
+        self.assertEqual(self.events[-1], "cancel")
+        self.assertNotIn("locate", self.events)
+
     def test_locate_floors_negative_coordinates_and_distance(self):
         origin = [-103.2, 65, 330.9]
         self.assertEqual(lab.reference([CHAT.replace("347", "5")], origin), (-100, 333))

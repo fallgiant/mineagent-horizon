@@ -5,6 +5,8 @@ python3 -B tools/qa/eye_lab.py VERSION --seed 12345 > trial.jsonl
 For a watch-only private agentdesk, add --agent-display after agentdesk env.
 Run once per seed. Keeps JSONL only. Scores the first native solution against
 the stronghold structure start nearest the first throw, not the portal room.
+Add --reach --seconds 1800 to require physical arrival within eight horizontal
+blocks of the frozen prediction. The time limit includes triangulation and travel.
 An unavailable reference or missing evidence fails the run.
 Offline verification: python3 -B tools/qa/eye_lab.py --audit trial.jsonl
 """
@@ -31,6 +33,7 @@ CACHE = Path.home()/".cache/horizon-mineagent/tmp"
 NAME = "mineagent-eye-lab"
 WORLD = "EyeLab"
 KIT = {"ender_eye": 20, "cooked_beef": 32}
+RADIUS = 8
 
 
 def emit(event, **fields):
@@ -113,6 +116,17 @@ def progress(state, status, origin, prior):
                 displacement=round(distance, 3), sinceLast=round(moved, 3), lateralBaseline=lateral)
 
 
+def remaining(player, target):
+    return math.hypot(player[0]-target[0], player[2]-target[1])
+
+
+def verified_player(state):
+    player = state["player"]
+    check(state["gamemode"] == "survival" and state["screen"] == "playing"
+          and player["health"] > 0 and player["flying"] is False, "Invalid survival arrival")
+    return point(player["position"], 3)
+
+
 class Trial:
     def __init__(self, proc, game, seed):
         self.proc, self.game, self.seed = proc, game, seed
@@ -176,7 +190,42 @@ class Trial:
             check(cursor == batch["last"], "Missing trace")
             cursors[stream] = cursor
 
-    def measure(self, seconds):
+    def reach(self, target, start, seconds, cursors):
+        # No travel command or target hint. The same campaign owns every input.
+        check(all(v % 16 == 0 for v in target), "Expected predicted chunk corner")
+        audit_at = trace_at = start
+        while time.monotonic() - start < seconds:
+            now = time.monotonic()
+            if now >= audit_at:
+                check(self.guard()["gamemode"] == "survival", "Left survival during travel")
+                self.audit(cursors)
+                audit_at = now + 1
+            state = self.native("game.get_state", entities=False)
+            check(state["instance"] == NAME and state["inWorld"] and not state["dead"]
+                  and not state["creative"] and state["dimension"] == OVERWORLD, "Invalid traveler")
+            player = point(state["position"], 3)
+            distance = remaining(player, target)
+            status = self.native("agent.campaign_status")
+            check(status["active"] is True and not status.get("creativeSeen")
+                  and not status.get("respawns"), "Campaign stopped or interrupted during travel")
+            now = time.monotonic()
+            if now >= trace_at:
+                emit("travel", elapsed=now-start, player=player, remaining=distance,
+                     health=state["health"], food=state["food"], navigation=state["navigation"],
+                     phase=status.get("phase"), steps=status.get("steps"), failures=status.get("failureCount"))
+                trace_at = now + 5
+            if distance <= RADIUS:
+                observed = verified_player(self.guard())
+                if remaining(observed, target) <= RADIUS:
+                    elapsed = time.monotonic() - start
+                    check(elapsed <= seconds, "Reached after trial deadline")
+                    emit("arrived", elapsed=elapsed, player=player, observed=observed,
+                         remaining=remaining(observed, target))
+                    return
+            time.sleep(.2)
+        raise RuntimeError("Timed out traveling to frozen prediction")
+
+    def measure(self, seconds, reach=False):
         check(self.native("agent.campaign_status")["active"] is False, "Existing campaign")
         cursors = {s: self.control(s)["last"] for s in ("input-log", "events")}
         start = audit_at = time.monotonic()
@@ -220,6 +269,8 @@ class Trial:
                     check(next(iter(flights)) in moving, "First eye has no flight evidence")
                     origin, _ = next(iter(flights.values()))
                     emit("frozen", elapsed=now-start, origin=origin, movingIds=sorted(moving), **prediction)
+                    if reach:
+                        self.reach(prediction["target"], start, seconds, cursors)
                     break
                 time.sleep(.1)
             else:
@@ -228,9 +279,16 @@ class Trial:
             self.native("agent.campaign_cancel")
         self.audit(cursors)
         verify_save(self.game, self.seed)
-        check(self.guard()["gamemode"] == "survival" and
+        final = self.guard()
+        check(final["gamemode"] == "survival" and
               self.native("agent.campaign_status")["active"] is False, "Campaign still running")
-        emit("stopped", trace=cursors)
+        stopped = {}
+        if reach:
+            player = verified_player(final)
+            check(remaining(player, prediction["target"]) <= RADIUS, "Left radius before stop")
+            self.audit(cursors)
+            stopped = dict(player=player, remaining=remaining(player, prediction["target"]))
+        emit("stopped", trace=cursors, **stopped)
         command = locate_command(origin)
         reply = self.control("command", command, timeout=120)
         emit("reference", command=command, chat=reply["chat"])
@@ -248,7 +306,8 @@ def run(args):
     folder = build(args.version)
     check(json.loads((RESOURCES/"horizon-resources.json").read_text())["minecraft"] == "26.3",
           "Wrong resources")
-    emit("trial", version=args.version, seed=str(args.seed), seconds=args.seconds,
+    reach = getattr(args, "reach", False)
+    emit("trial", version=args.version, seed=str(args.seed), seconds=args.seconds, reach=reach,
          maxError=args.max_error, kit=KIT)
     previous = mq.RUN
     CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -273,7 +332,7 @@ def run(args):
             wait_title(proc, NAME)
             trial = Trial(proc, game, args.seed)
             trial.setup()
-            error = trial.measure(args.seconds)
+            error = trial.measure(args.seconds, reach)
         finally:
             try:
                 shutdown(proc, NAME)
@@ -291,10 +350,17 @@ def audit_result(rows):
     trial = rows[0]
     check(trial["kit"] == KIT and trial["seconds"] > 0 and math.isfinite(trial["maxError"]),
           "Invalid trial policy")
-    frozen, stopped, ref, score, shutdown_row, passed = rows[-6:]
-    check([r["event"] for r in rows[-6:]] ==
-          ["frozen", "stopped", "reference", "score", "shutdown", "passed"],
+    reach = trial.get("reach", False)
+    check(type(reach) is bool, "Invalid reach policy")
+    stopped, ref, score, shutdown_row, passed = rows[-5:]
+    check([r["event"] for r in rows[-5:]] == ["stopped", "reference", "score", "shutdown", "passed"],
           "Incomplete or unordered score evidence")
+    freezes = [i for i, row in enumerate(rows[:-5]) if row["event"] == "frozen"]
+    check(len(freezes) == 1, "Missing or repeated freeze")
+    index = freezes[0]
+    frozen = rows[index]
+    travel = rows[index+1:-5]
+    check(bool(travel) == reach, "Unexpected or missing travel evidence")
     check(type(shutdown_row["exitCode"]) is int and shutdown_row["exitCode"] == 0,
           "Client shutdown failed")
     check(all(type(stopped["trace"].get(k)) is int and stopped["trace"][k] >= 0
@@ -302,7 +368,7 @@ def audit_result(rows):
     flights, moving = {}, set()
     first = None
     elapsed = 0
-    for row in rows[1:-6]:
+    for row in rows[1:index]:
         check(first is None and elapsed <= row["elapsed"] <= trial["seconds"],
               "Late or reordered solution")
         elapsed = row["elapsed"]
@@ -315,6 +381,24 @@ def audit_result(rows):
             point(row["player"], 3)
     check(first is not None and next(iter(flights)) in moving and frozen["movingIds"] == sorted(moving)
           and elapsed == frozen["elapsed"], "Missing frozen solution or moving eyes")
+    extra = {}
+    if reach:
+        target = first["target"]
+        check(all(v % 16 == 0 for v in target) and len(travel) >= 2
+              and travel[-1]["event"] == "arrived", "Missing arrival at predicted chunk")
+        last = elapsed
+        for row in travel[:-1]:
+            check(row["event"] == "travel" and last <= row["elapsed"] <= trial["seconds"]
+                  and row["remaining"] == remaining(point(row["player"], 3), target),
+                  "Invalid travel evidence")
+            last = row["elapsed"]
+        arrival = travel[-1]
+        check(last <= arrival["elapsed"] <= trial["seconds"]
+              and remaining(point(arrival["player"], 3), target) <= RADIUS
+              and remaining(point(arrival["observed"], 3), target) == arrival["remaining"] <= RADIUS
+              and remaining(point(stopped["player"], 3), target) == stopped["remaining"] <= RADIUS,
+              "Invalid arrival or stop position")
+        extra = dict(arrivalSeconds=arrival["elapsed"], finalDistance=stopped["remaining"])
     origin = next(iter(flights.values()))[0]
     check(point(frozen["origin"], 3) == origin and ref["command"] == locate_command(origin),
           "Reference command not at first throw")
@@ -327,7 +411,7 @@ def audit_result(rows):
           and score["errorBlocks"] == passed["errorBlocks"] == error <= trial["maxError"],
           "Incorrect final score or exceeded budget")
     return dict(seed=trial["seed"], version=trial["version"], errorBlocks=error,
-                target=first["target"], reference=actual, seconds=elapsed)
+                target=first["target"], reference=actual, seconds=elapsed, **extra)
 
 
 if __name__ == "__main__":
@@ -345,7 +429,8 @@ if __name__ == "__main__":
     parser.add_argument("version")
     parser.add_argument("--agent-display", action="store_true")
     parser.add_argument("--seed", required=True, type=int)
-    parser.add_argument("--seconds", default=300, type=int)
+    parser.add_argument("--reach", action="store_true", help="Require arrival within 8 horizontal blocks")
+    parser.add_argument("--seconds", default=300, type=int, help="Total time for prediction and optional travel")
     parser.add_argument("--max-error", default=32, type=float, help="Horizontal blocks")
     signal.signal(signal.SIGTERM, interrupt)
     try:
