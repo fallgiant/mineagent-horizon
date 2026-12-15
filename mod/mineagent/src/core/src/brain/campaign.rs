@@ -11,6 +11,8 @@ mod return_path;
 mod revisit;
 #[path = "rest.rs"]
 mod rest;
+#[path = "retreat_meal.rs"]
+mod retreat_meal;
 #[path = "bed_supply.rs"]
 mod bed_supply;
 pub(crate) use bed_supply::craft as bed_craft;
@@ -1560,6 +1562,12 @@ impl Brain {
         if c.melee_runner.is_some_and(|(_,until)| s.millis >= until.saturating_add(4000)) {
             c.melee_runner = None;
         }
+        let meal_gap = s.integrated && stage.s("goal") == Some("credits")
+            && stage.b("freshWorld") == Some(true) && s.health <= 16.5 && s.food <= 17
+            && self.mission.is_none() && self.eating.is_none()
+            && s.inventory.iter().take(36).flatten().any(|i|
+                i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
+        let mut only_walkers = true;
         let mut runner = None;
         let mut visible_shooters = Vec::new();
         let mut threats = Vec::new();
@@ -1589,7 +1597,9 @@ impl Brain {
             if walking && (tracked || d < 25. || s.millis < c.work_after
                 || e.targeting_me || s.attacker == Some(e.id))
             {
-                runner = Some((e.id,e.pos.block(),tracked));
+                if tracked || runner.is_none() {
+                    runner = Some((e.id,e.pos.block(),tracked));
+                }
             }
             // Outside the ordinary melee radius this contact is only a
             // continuation candidate. Do not change shooter decisions.
@@ -1602,6 +1612,7 @@ impl Brain {
             ranged |= shooter;
             close |= !shooter;
             engaged |= e.targeting_me || s.attacker == Some(e.id) || d < 16.;
+            only_walkers &= walking;
             threats.push(e.pos.block());
         }
         // Do not start a furnace or crafting job while wounded and exposed.
@@ -1611,15 +1622,15 @@ impl Brain {
         // After an interrupted job a lone melee mob can already be in
         // striking distance. Do not require a second hit to start moving.
         let recovering = s.millis < c.work_after;
-        let pursuit = if wounded && s.food > 6 && !ranged && !shooter_present
+        let pursuit = if (wounded || meal_gap) && s.food > 6 && !ranged && !shooter_present
             && let Some((id,p,tracked)) = runner
             && (tracked || c.melee_runner.is_none())
-            && (threats.is_empty() || threats.as_slice() == [p])
+            && (threats.is_empty() || threats.as_slice() == [p] || meal_gap && only_walkers)
         {
             if !tracked {
                 c.melee_runner = Some((id, s.millis.saturating_add(10_000)));
             }
-            if threats.is_empty() { threats.push(p); }
+            if !threats.contains(&p) { threats.push(p); }
             true
         } else { false };
         // A lone archer already firing or within ten blocks is sufficient.
@@ -1661,7 +1672,7 @@ impl Brain {
                 c.retry_evade = 0;
             }
             c.evade.stop();
-            return None;
+            return self.retreat_meal(s,w);
         }
         // Refresh only for a materially displaced or new visible threat,
         // preserving the navigator's stall watchdog on a stationary scene.
@@ -3230,6 +3241,27 @@ mod tests {
         assert!(b.campaign_work_unsafe(&s));
         s.millis += 2500;
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn hungry_runner_opens_a_meal_gap_from_a_group_of_zombies() {
+        let (mut b, mut s, w) = fixture();
+        s.integrated = true;
+        start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+        s.health = 12.72;
+        s.food = 15;
+        s.inventory[0] = Some(Item::new("cooked_porkchop", 1));
+        b.note_workshop_damage(&s);
+        s.entities.push(pressure_mob(42,"zombie",6.5,0.5));
+        s.entities.push(pressure_mob(43,"zombie",7.5,1.5));
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
+            Some(Goal::RunAway { from, distance: 16. }) if from.len()==2));
+        s.entities.reverse();
+        s.millis += 1300;
+        s.pos.x -= 5.;
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert_eq!(b.campaign.as_ref().unwrap().melee_runner.unwrap().0, 42);
     }
 
     #[test]
