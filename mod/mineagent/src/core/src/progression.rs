@@ -24,6 +24,7 @@ const LOGS: &[&str] = &[
     "mangrove_log",
     "cherry_log",
     "pale_oak_log",
+    "poplar_log",
     "crimson_stem",
     "warped_stem",
 ];
@@ -485,7 +486,14 @@ impl<'a> Survey<'a> {
     // no usable recipe must not hide a different species we can process.
     fn plank_source<'b>(&self, logs: &[&'b str]) -> Option<&'b str> {
         let mut held = logs.iter().copied().filter(|log| self.s.count(log) > 0);
-        held.clone()
+        // Stripped logs and bark blocks are valid carried ingredients.
+        // Only natural trunk IDs belong in the exploration request.
+        logs.iter().copied()
+            .filter(|log| self.s.inventory.iter().take(36).flatten().any(|i| {
+                let id = i.short().strip_prefix("stripped_").unwrap_or(i.short());
+                id == *log || id.strip_suffix("_wood").is_some_and(|wood| log.strip_suffix("_log") == Some(wood))
+                    || id.strip_suffix("_hyphae").is_some_and(|wood| log.strip_suffix("_stem") == Some(wood))
+            }))
             .find(|log| {
                 workshop::find_recipe(self.s, &planks(log))
                     .is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock))
@@ -779,7 +787,7 @@ impl<'a> Survey<'a> {
             },
             id if id.ends_with("_planks") => {
                 if let Some(log) = LOGS.iter().find(|log| planks(log) == id)
-                    && s.count(log) == 0
+                    && self.plank_source(&[log]).is_none()
                 {
                     return self.need(log, missing.div_ceil(4));
                 }
@@ -1924,6 +1932,23 @@ mod tests {
         w.set(BlockPos::new(2,67,0),"oak_log");
         let plan=go(&s,&w,resource("oak_log",1).with("pinnedGather",true).with("allowBreak",true));
         assert_eq!(next(&plan).s("kind"),Some("scout"));
+    }
+
+    #[test]
+    fn poplar_ridge_uses_held_bark_before_seeking_another_trunk() {
+        let w = GridWorld::flat();
+        let a = args("dragon").with("freshWorld",true).with("pinnedGather",true);
+        let plan = go(&snapshot(&[]), &w, a.clone());
+        let ids = next(&plan).get("lookFor").unwrap().as_array().unwrap();
+        assert!(ids.contains(&Json::from("poplar_log")));
+        assert!(!ids.contains(&Json::from("poplar_wood")));
+        for item in ["poplar_log", "poplar_wood", "stripped_poplar_log", "stripped_poplar_wood"] {
+            let mut s = snapshot(&[(item,1)]);
+            s.recipes = vec![recipe("poplar_planks",4,&[item],0,0)].into();
+            let plan = go(&s,&w,a.clone());
+            assert_eq!(next(&plan).get("arguments").and_then(|a| a.s("item")),
+                Some("minecraft:poplar_planks"),"{item} {plan}");
+        }
     }
 
     #[test]

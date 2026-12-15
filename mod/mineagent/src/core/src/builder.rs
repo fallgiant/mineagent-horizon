@@ -52,7 +52,7 @@ fn material(id: &str) -> Result<String, String> {
         )
         || [
             "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry",
-            "bamboo", "pale_oak", "crimson", "warped",
+            "bamboo", "pale_oak", "poplar", "crimson", "warped",
         ]
         .contains(&name.strip_suffix("_planks").unwrap_or(""))
         || ["_wool", "_concrete", "_terracotta", "_stained_glass"]
