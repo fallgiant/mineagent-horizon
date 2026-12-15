@@ -1,6 +1,8 @@
 """Private 26.3 duels. See docs/duel.md. Only 'run' starts processes."""
 import argparse
 import concurrent.futures
+from dataclasses import dataclass
+from statistics import median
 import hashlib
 import json
 import math
@@ -52,6 +54,64 @@ KITS = {
     'auto': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'diamond_axe',
              'weapon.offhand': 'shield'},
 }
+# The same fixed profiles drive both the setup and the pre-bout audit.
+# Extra stack counts are separate so inventory verification includes ammo.
+KITS.update({
+    'axe': {**ARMOR, 'hotbar.0': 'diamond_axe'},
+    'shield': {**ARMOR, 'hotbar.0': 'diamond_sword', 'weapon.offhand': 'shield'},
+    'bow': {**ARMOR, 'hotbar.0': 'bow', 'hotbar.1': 'iron_sword', 'hotbar.2': 'arrow'},
+    'crossbow': {**ARMOR, 'hotbar.0': 'crossbow', 'hotbar.1': 'iron_sword', 'hotbar.2': 'arrow'},
+    'cobweb': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'cobweb'},
+    'mace': {**ARMOR, 'hotbar.0': 'mace', 'hotbar.1': 'wind_charge'},
+})
+STACKS = {'arrow': 24, 'cobweb': 4, 'wind_charge': 3}
+SLOTS = {'hotbar.0': 0, 'hotbar.1': 1, 'hotbar.2': 2, 'armor.head': 39, 'armor.chest': 38,
+         'armor.legs': 37, 'armor.feet': 36, 'weapon.offhand': 40}
+
+
+@dataclass(frozen=True)
+class Trial:
+    scenario: str
+    kits: tuple[str, str]
+    offsets: tuple[int, int]
+    gap: int
+
+    def yaws(self, sides):
+        return tuple(((-90 if x < 0 else 90) + offset + 180) % 360 - 180
+                     for x, offset in zip(sides, self.offsets))
+
+
+# Profiles describe actual equipment and policy, not assumed human skill.
+SCENARIOS = {t.scenario: t for t in (
+    Trial('close-turn', ('sword', 'sword'), (135, 0), 4),
+    Trial('shield-break', ('axe', 'shield'), (0, 0), 7),
+    Trial('bow-rush', ('bow', 'auto'), (0, 30), 18),
+    Trial('crossbow-flank', ('crossbow', 'sword'), (85, -35), 14),
+    Trial('web-control', ('cobweb', 'axe'), (0, 0), 6),
+    Trial('wind-mace', ('mace', 'auto'), (0, 0), 5),
+    Trial('adaptive', ('auto', 'sword'), (45, -45), 10),
+)}
+
+
+def mirror(kit):
+    require(kit in KITS, 'Invalid kit')
+    return Trial(kit, (kit, kit), (0, 0), 10)
+
+
+def schedule(args):
+    trials = ([SCENARIOS[k] for k in args.scenarios] if args.scenarios else
+              [mirror(k) for k in args.kits or ('sword', 'auto')])
+    for pair in range(args.pairs):
+        for trial in trials:
+            # Cross both role assignments with both physical sides. Builds
+            # and modes remain attached to the client under evaluation.
+            swap = Trial(trial.scenario, trial.kits[::-1], trial.offsets[::-1], trial.gap)
+            for t in dict.fromkeys((trial, swap)):
+                sides = (0.5 - t.gap / 2, 0.5 + t.gap / 2)
+                for positions in (sides, sides[::-1]):
+                    yield pair, t, positions
+
+
 STATS = {'deaths': 'deathCount', 'kills': 'playerKillCount',
          'dealt': 'minecraft.custom:minecraft.damage_dealt'}
 
@@ -167,8 +227,8 @@ class Server:
         out = self.batch([
             *(f'gamerule minecraft:{k} {v}' for k, v in rules.items()),
             *(f'gamerule minecraft:{k}' for k in rules),
-            'fill -15 99 -15 15 104 15 stone hollow',
-            'fill -14 104 -14 14 104 14 air',
+            'fill -15 99 -15 15 116 15 stone hollow',
+            'fill -14 116 -14 14 116 14 air',
             'setworldspawn 0 100 0', 'kill @e[type=!minecraft:player]',
             *(f'scoreboard objectives add {key} {value}' for key, value in STATS.items())
         ], ())
@@ -250,19 +310,21 @@ def joined(clients):
     raise RuntimeError('Join timeout, see client.log')
 
 
-def fixture(server, kit, sides):
+def fixture(server, trial, sides):
     for n in NAMES:
         call(n, 'agent.stop')
         call(n, 'combat.self_defense', enabled=False)
         if state(n)['dead']:
             call(n, 'player.respawn')
     time.sleep(1)
-    commands = []
-    for n, x in zip(NAMES, sides):
-        commands += [f'clear {n}', f'tp {n} {x} 100 0.5 {-90 if x < 0 else 90} 0',
+    # Before each start clear the previous bout's projectiles, webs and
+    # lingering effects. Keep the containment wall above wind-charge height.
+    commands = ['kill @e[type=!minecraft:player]', 'fill -14 100 -14 14 104 14 air']
+    for n, x, yaw, kit in zip(NAMES, sides, trial.yaws(sides), trial.kits):
+        commands += [f'effect clear {n}', f'clear {n}', f'tp {n} {x} 100 0.5 {yaw} 0',
                      f'effect give {n} minecraft:instant_health 1 5 true',
                      f'effect give {n} minecraft:saturation 1 5 true']
-        commands.extend(f'item replace entity {n} {slot} with minecraft:{item}'
+        commands.extend(f'item replace entity {n} {slot} with minecraft:{item} {STACKS.get(item, 1)}'
                         for slot, item in KITS[kit].items())
         commands.extend(f'scoreboard players set {n} {k} 0' for k in STATS)
     server.batch(commands)
@@ -271,12 +333,15 @@ def fixture(server, kit, sides):
     time.sleep(2)
     server.batch([f'effect clear {n}' for n in NAMES])
     require(all(not any(row.values()) for row in server.scores().values()), 'Dirty scores')
-    for n, x, target in zip(NAMES, sides, reversed(NAMES)):
+    for n, x, target, yaw, kit in zip(NAMES, sides, reversed(NAMES), trial.yaws(sides), trial.kits):
         s = state(n)
-        items = sorted(i['item'] for i in s['inventory'])
+        items = sorted((i['slot'], i['item'], i['count']) for i in s['inventory'])
+        expected = sorted((SLOTS[slot], 'minecraft:' + item, STACKS.get(item, 1))
+                          for slot, item in KITS[kit].items())
         require(s['health'] == 20 and s['food'] == 20 and s['onGround'] and s['selected'] == 0
                 and math.dist(s['position'], [x, 100, .5]) < .2
-                and items == sorted('minecraft:' + i for i in KITS[kit].values())
+                and abs((s['yaw'] - yaw + 180) % 360 - 180) < 2 and abs(s['pitch']) < 2
+                and items == expected
                 and any(e['player'] and e.get('name') == target for e in s['entities']),
                 f'Invalid starting state for {n}: {s}')
         require(call(n, 'combat.get_consent', player=target)['permittedByTrust'],
@@ -292,19 +357,24 @@ def outcome(scores):
     return NAMES[int(b['kills'] > 0)]
 
 
-def bout(server, kit, sides, seconds):
-    fixture(server, kit, sides)
+def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
+    trial = mirror(kit) if isinstance(kit, str) else kit
+    fixture(server, trial, sides)
     barrier = threading.Barrier(2, timeout=5)
 
     def engage(n, target):
         barrier.wait()
         sent = time.monotonic()
-        r = call(n, 'combat.start', player=target, mode='legit', style=kit,
+        r = call(n, 'combat.start', player=target, mode=modes[NAMES.index(n)],
+                 style=trial.kits[NAMES.index(n)],
                  continuous=False, seconds=seconds)
         require(r['active'], f'Rejected order {r}')
-        return sent, r['attacks']
+        return sent, r
 
     low = [20, 20]
+    transitions = [[], []]
+    distance = [0., 0.]
+    previous = [None, None]
     travel = [0., 0.]
     try:
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
@@ -313,6 +383,16 @@ def bout(server, kit, sides, seconds):
             while time.monotonic() - start < seconds:
                 states = list(pool.map(state, NAMES))
                 for i, s in enumerate(states):
+                    if previous[i] is not None:
+                        distance[i] += math.dist(previous[i], s['position'])
+                    previous[i] = s['position']
+                    elapsed = time.monotonic() - start
+                    if not transitions[i] or elapsed - transitions[i][-1][0] >= 1.0:
+                        status = call(NAMES[i], 'combat.get_status')
+                        transitions[i].append([
+                            round(elapsed, 2), status.get('attackState') or s.get('combat'),
+                            status.get('attacks'),
+                            round(math.dist(states[0]['position'], states[1]['position']), 2)])
                     low[i] = min(low[i], s['health'])
                     travel[i] = max(travel[i], math.dist(s['position'], [sides[i], 100, .5]))
                 if min(low) <= 0 or any(s['dead'] for s in states):
@@ -327,11 +407,47 @@ def bout(server, kit, sides, seconds):
     result = outcome(scores)
     for i, n in enumerate(NAMES):
         row = scores[n]
-        row.update(damage_hp=row.pop('dealt') / 10, min_hp=low[i],
+        initial = starts[i][1]
+        final = call(n, 'combat.get_status')
+        # Input counters are diagnostic only. Never turn a client click into a win.
+        attempts = {k: final[k] - initial[k] for k in (
+            'crits', 'utilityClicks', 'rangedReleases', 'projectileResponses', 'foodConsumed')
+            if k in initial and k in final}
+        row.update(mode=modes[i], kit=trial.kits[i], spawn_yaw=trial.yaws(sides)[i],
+                   yaw_offset=trial.offsets[i], path_length=round(distance[i], 2),
+                   samples=transitions[i], damage_hp=row.pop('dealt') / 10, min_hp=low[i],
                    max_displacement=round(travel[i], 3), spawn_x=sides[i],
-                   attacks=call(n, 'combat.get_status')['attacks'] - starts[i][1])
-    return dict(kit=kit, outcome=result, seconds=round(duration, 3), players=scores,
+                   attacks=final['attacks'] - initial['attacks'], technique_counts=attempts)
+    return dict(kit=trial.scenario, scenario=trial.scenario, gap=trial.gap,
+                outcome=result, seconds=round(duration, 3), players=scores,
                 start_skew_ms=round(abs(starts[0][0] - starts[1][0]) * 1000, 2))
+
+
+def summarize(rows, planned):
+    """Keep timeouts in the denominator, with double KOs counted separately."""
+    def stats(group):
+        count = len(group)
+        return dict(
+            bouts=count,
+            timeouts=sum(r['outcome'] == 'timeout' for r in group),
+            double_ko=sum(r['outcome'] == 'double_ko' for r in group),
+            median_seconds=round(median(r['seconds'] for r in group), 3),
+            max_start_skew_ms=max(r['start_skew_ms'] for r in group),
+            clients={n: dict(
+                wins=sum(r['outcome'] == n for r in group),
+                win_fraction=round(sum(r['outcome'] == n for r in group) / count, 4),
+                mean_damage_hp=round(sum(r['players'][n]['damage_hp'] for r in group) / count, 2),
+                zero_melee_attempts=sum(r['players'][n]['attacks'] == 0 for r in group)
+            ) for n in NAMES})
+    groups = {}
+    for r in rows:
+        label = r['scenario'] + ' / ' + ' vs '.join(
+            p['mode'] + '-' + p['kit'] + '@' + str(p['yaw_offset'])
+            for p in (r['players'][n] for n in NAMES))
+        groups.setdefault(label, []).append(r)
+    return dict(planned=planned, complete=len(rows) == planned,
+                overall=stats(rows) if rows else None,
+                matchups={name: stats(group) for name, group in groups.items()})
 
 
 def run(args):
@@ -353,14 +469,20 @@ def run(args):
             for name, folder in zip(NAMES, folders):
                 clients.append(launch(path, name, folder))
             joined(clients)
+            plan = list(schedule(args))
+            rows = []
             with (path / 'results.jsonl').open('x', buffering=1) as out:
-                for pair in range(args.pairs):
-                    for kit in KITS:
-                        for sides in ((-4.5, 5.5), (5.5, -4.5)):
-                            row = bout(server, kit, sides, args.seconds)
-                            line = json.dumps(dict(pair=pair, **row))
-                            print(line, flush=True)
-                            print(line, file=out)
+                for pair, trial, sides in plan:
+                    row = dict(pair=pair, **bout(server, trial, sides, args.seconds, args.modes))
+                    line = json.dumps(row)
+                    print(line, file=out)
+                    print(line, flush=True)
+                    rows.append(row)
+                    report = summarize(rows, len(plan))
+                    tmp = path / 'summary.tmp'
+                    tmp.write_text(json.dumps(report, indent=2))
+                    tmp.replace(path / 'summary.json')
+            print(json.dumps({'summary': report['overall']}), flush=True)
         finally:
             for p in clients:
                 stop(p)
@@ -375,6 +497,11 @@ if __name__ == '__main__':
     play = sub.add_parser('run')
     play.add_argument('a')
     play.add_argument('b')
+    play.add_argument('--modes', nargs=2, choices=['legit', 'insane'], default=['legit', 'legit'])
+    suite = play.add_mutually_exclusive_group()
+    suite.add_argument('--kits', nargs='+', choices=list(KITS), help='Mirrors, default sword auto')
+    suite.add_argument('--scenarios', nargs='+', choices=list(SCENARIOS),
+                       help='Counterbalanced role and side swaps, four bouts per scenario')
     play.add_argument('--pairs', type=int, default=1)
     play.add_argument('--seconds', type=int, default=45)
     args = parser.parse_args()
