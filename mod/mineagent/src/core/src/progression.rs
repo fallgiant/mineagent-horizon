@@ -688,6 +688,57 @@ impl<'a> Survey<'a> {
         }
     }
 
+    // Accept only the cheap ingredient sets we budgeted. An unfamiliar
+    // recipe with the same output must not consume equipment or valuables.
+    fn food_recipe(&self, item: &str, count: u32, inputs: &[&str]) -> bool {
+        let Some(r) = workshop::find_recipe(self.s, item) else { return false };
+        if r.result_count != count || r.ingredients.len() != inputs.len() || (item != "cookie" && !r.fits_2x2()) {
+            return false;
+        }
+        let mut remaining = inputs.to_vec();
+        for cell in &r.ingredients {
+            if cell.is_empty() {
+                return false;
+            }
+            let Some(i) = remaining.iter().position(|&id| cell.iter().all(|a| short(a) == id)) else {
+                return false;
+            };
+            remaining.swap_remove(i);
+        }
+        true
+    }
+
+    fn pantry(&mut self) -> Option<Json> {
+        let s = self.s;
+        let held = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
+        // Two wheat and one cocoa yield a full 16-point reserve. Do not
+        // start a separate expedition to make a crafting table for them.
+        if held("wheat") >= 2 && held("cocoa_beans") > 0
+            && self.food_recipe("cookie", 8, &["wheat", "cocoa_beans", "wheat"])
+            && (held("crafting_table") > 0 || interact::nearest_block(s, self.world, "crafting_table", 5).is_some())
+        {
+            return Some(self.craft("cookie", true));
+        }
+        if held("egg") > 0 && self.food_recipe("pumpkin_pie", 1, &["pumpkin", "egg", "sugar"])
+        {
+            if held("pumpkin") > 0 {
+                if held("sugar") > 0 {
+                    return Some(self.craft("pumpkin_pie", false));
+                }
+                if held("sugar_cane") > 0 && self.food_recipe("sugar", 1, &["sugar_cane"])
+                {
+                    return Some(self.craft("sugar", false));
+                }
+            } else if held("sugar") > 0 && self.pinned && self.dig {
+                let step = self.gather(&["pumpkin"], "pumpkin");
+                if step.s("tool").is_some() {
+                    return Some(step);
+                }
+            }
+        }
+        None
+    }
+
     fn provision(&mut self) -> Json {
         let s = self.s;
         if s.food < 18 && self.nutrition > 0 {
@@ -698,6 +749,9 @@ impl<'a> Survey<'a> {
                 .with("verify", vec![Json::obj().with("kind", "food").with("minimum", s.food + 1)]);
         }
         self.note("food_nutrition", self.nutrition, FOOD_RESERVE);
+        if let Some(step) = self.pantry() {
+            return step;
+        }
         if s.count("wheat") >= 3 || s.count("hay_block") > 0 {
             return self.need("bread", s.count("bread") + 1);
         }
@@ -777,6 +831,22 @@ impl<'a> Survey<'a> {
             let step = self.gather(&[crop], drop);
             if step.s("tool").is_some() {
                 return step.with("replant", age > 0);
+            }
+        }
+        // Beach pickups are a last resort. Do not dive for kelp or
+        // bootstrap a furnace, tools or fuel for a one-point food.
+        if self.stock.get("minecraft:dried_kelp_block").copied().unwrap_or(0) > 0
+            && self.food_recipe("dried_kelp", 9, &["dried_kelp_block"])
+        {
+            return self.craft("dried_kelp", false);
+        }
+        let kelp = self.stock.get("minecraft:kelp").copied().unwrap_or(0);
+        if kelp > 0 && self.stock.get("minecraft:furnace").copied().unwrap_or(0) > 0
+            && workshop::choose_fuel(s, "minecraft:kelp", 1).is_some()
+        {
+            let batch = kelp.min(FOOD_RESERVE.saturating_sub(self.nutrition)).min(8);
+            if batch > 0 {
+                return self.smelt("kelp", "dried_kelp", batch);
             }
         }
         if let Some((raw, cooked, count)) = cook {
@@ -2228,6 +2298,59 @@ mod tests {
         assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
         s.inventory[40] = Some(Item::new("netherite_pickaxe", 1));
         assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn cocoa_and_wheat_make_a_full_reserve_only_with_a_verified_recipe_and_table() {
+        let mut s = snapshot(&[("wheat", 2), ("cocoa_beans", 1)]);
+        s.recipes = vec![recipe("cookie", 8, &["wheat", "cocoa_beans", "wheat"], 3, 1)].into();
+        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        s.inventory[2] = Some(Item::new("crafting_table", 1));
+        let plan = go(&s, &Unavailable, args("food"));
+        let a = next(&plan).get("arguments").unwrap();
+        assert_eq!(a.s("item"), Some("minecraft:cookie"));
+        assert_eq!(a.i("count"), Some(8));
+        s.recipes = vec![recipe("cookie", 8, &["wheat", "diamond", "wheat"], 3, 1)].into();
+        s.inventory[3] = Some(Item::new("diamond", 1));
+        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn pumpkin_pie_uses_verified_sugar_then_a_pinned_pumpkin() {
+        let mut s = snapshot(&[("egg", 1), ("sugar_cane", 1), ("pumpkin", 1)]);
+        s.recipes = vec![
+            recipe("sugar", 1, &["sugar_cane"], 1, 1),
+            recipe("pumpkin_pie", 1, &["sugar", "egg", "pumpkin"], 0, 0),
+        ].into();
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(2, 64, 0), "pumpkin");
+        let a = args("food").with("pinnedGather", true).with("allowBreak", true);
+        let item = |s: &Snapshot| next(&go(s, &w, a.clone())).get("arguments").unwrap().s("item").unwrap().to_owned();
+        assert_eq!(item(&s), "minecraft:sugar");
+        s.inventory[1] = Some(Item::new("sugar", 1));
+        assert_eq!(item(&s), "minecraft:pumpkin_pie");
+        s.inventory[2] = None;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("tool"), Some("baritone.mine"));
+        assert_eq!(next(&go(&s, &w, a.with("allowBreak", false))).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn kelp_fallback_is_limited_by_need_and_ready_fuel() {
+        let mut s = snapshot(&[("kelp", 32), ("furnace", 1), ("bread", 2)]);
+        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        for (fuel, n) in [("oak_planks", 1), ("coal", 6)] {
+            s.inventory[3] = Some(Item::new(fuel, 1));
+            let plan = go(&s, &Unavailable, args("food"));
+            let a = next(&plan).get("arguments").unwrap();
+            assert_eq!(a.s("output"), Some("minecraft:dried_kelp"));
+            assert_eq!(a.i("count"), Some(n));
+        }
+        s.inventory[1] = None;
+        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        s.inventory[4] = Some(Item::new("dried_kelp_block", 1));
+        s.recipes = vec![recipe("dried_kelp", 9, &["dried_kelp_block"], 1, 1)].into();
+        let plan = go(&s, &Unavailable, args("food"));
+        assert_eq!(next(&plan).get("arguments").unwrap().i("count"), Some(9));
     }
 
     #[test]
