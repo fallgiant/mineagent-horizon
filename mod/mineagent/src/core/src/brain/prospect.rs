@@ -178,8 +178,8 @@ fn seams(
 
 // A level approach can bring an entire seam just inside the six-block
 // survey, but the gatherer's bounded route can still miss a buried corner.
-// Take one short straight leg to line up with it. Never follow the same ore
-// again after this resurvey, or remove the floor of an earlier tunnel.
+// Line up with it, then permit one perpendicular leg to the lip if it
+// remains buried. Never remove the floor of an earlier tunnel.
 fn iron_corner(
     s: &Snapshot, ctx: &PathContext<'_>, ids: &[&str], recent: &[BlockPos], remaining: u32,
 ) -> Option<BlockPos> {
@@ -199,9 +199,35 @@ fn iron_corner(
             "diorite"|"calcite"|"tuff"|"dirt")) && safe(q));
     let tread = |q: BlockPos| footing(w,q.down()) && !iron(q.down()) && clear(q) && clear(q.up())
         && w.block(q.up().up()).is_some_and(|b|!b.falls && !b.dangerous && !b.is_water());
+    let mineable = |ore: BlockPos| {
+        iron(ore) && footing(w, ore.down()) && safe(ore)
+            && w.block(ore).and_then(|b| inventory::best_tool_for(s, &b))
+                .and_then(|i| s.item(i)).is_some_and(|it| matches!(it.short(),
+                    "stone_pickaxe" | "copper_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe"))
+            && AXES.iter().any(|&(x,z)| iron(ore.offset(x,0,z)))
+            && clear(ore.up()) && clear(ore.up().up())
+    };
     let mut best = None;
     for (dx,dz) in AXES {
         if return_riser(w,f,dx,dz,recent) || return_hall(w,f,dx,dz,recent) { continue; }
+        // A three-cell buried approach can still exceed the gatherer's
+        // search budget after the first turn. Only finish a fresh corner,
+        // never an older rejected vein. Stop beside, not on top of, the ore.
+        if (last.x - f.x) * dx + (last.z - f.z) * dz == 0
+            && recent.iter().any(|&p| p != f && p != last)
+        {
+            for j in 2..=3 {
+                let ore = f.offset(dx*j, -1, dz*j);
+                let lip = f.offset(dx*(j-1), 0, dz*(j-1));
+                if remaining >= (2*j+5) as u32
+                    && !recent.iter().any(|&p| p == lip || p != f && p != last && p.dist_sqr(ore) <= 36)
+                    && mineable(ore) && (1..j).all(|n| tread(f.offset(dx*n,0,dz*n)))
+                    && clear(lip.down()) && footing(w, lip.down().down())
+                {
+                    return Some(lip);
+                }
+            }
+        }
         for i in 2..=4 {
             let end = f.offset(dx*i,0,dz*i);
             if recent.iter().any(|&p|p!=f && p.dist_sqr(end)<=4) { continue; }
@@ -213,14 +239,9 @@ fn iron_corner(
                     // and the three ordinary reserved tool uses.
                     if remaining < (2*(i+j)+5) as u32
                         || recent.iter().any(|&p|p!=f && p.dist_sqr(ore)<=36)
-                        || !iron(ore) || !footing(w,ore.down()) || !safe(ore)
-                        || w.block(ore).and_then(|b| inventory::best_tool_for(s,&b))
-                            .and_then(|i| s.item(i)).is_none_or(|it| !matches!(it.short(),
-                                "stone_pickaxe"|"copper_pickaxe"|"iron_pickaxe"|"diamond_pickaxe"|"netherite_pickaxe"))
-                        || !AXES.iter().any(|&(x,z)| iron(ore.offset(x,0,z)))
+                        || !mineable(ore)
                         || !(1..=i).all(|n| tread(f.offset(dx*n,0,dz*n)))
                         || !(1..j).all(|n| tread(at(n)))
-                        || !clear(ore.up()) || !clear(ore.up().up())
                         || !clear(at(j-1).down()) || !footing(w,at(j-1).down().down())
                     { continue; }
                     let rank = (i+j,j,end);
@@ -797,7 +818,21 @@ mod tests {
             s.pos=end.bottom_center();
             let args = Json::obj().with("goal","resource").with("item","raw_iron")
                 .with("pinnedGather",true).with("allowBreak",true);
-            let plan=crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+            let mut plan=crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+            if plan.get("next").and_then(|n| n.s("kind")) == Some("scout") {
+                let history = [recent[0], f, end];
+                let Some((Goal::Block(lip), "prospect_level")) =
+                    unvisited_route(&s, &sim.world, IRON, true, 0, &history) else {panic!("missed side approach")};
+                assert_eq!(lip.dist_sqr(vein[0]), 2);
+                let delta = ((lip.x-end.x).signum(), (lip.z-end.z).signum());
+                for i in 1..=2 {
+                    let p = end.offset(delta.0*i, 0, delta.1*i);
+                    sim.world.set(p,"air");
+                    sim.world.set(p.up(),"air");
+                }
+                s.pos = lip.bottom_center();
+                plan = crate::progression::plan(&s, &sim.world, &EventStore::new("qa".into()), &args);
+            }
             let next=plan.get("next").unwrap();
             assert_eq!(next.s("tool"),Some("baritone.mine"),"{plan}");
             assert!(vein.iter().any(|p| next.get("observedAt")==Some(&Json::from(p.arr()))));
