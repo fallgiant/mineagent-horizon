@@ -1,6 +1,8 @@
 //! Cast a frame against a solid mould. Verify every conversion before
 //! fetching another bucket. No diamond pick or pre-existing obsidian needed.
+mod scaffold;
 mod search;
+pub(crate) const MIN_BLOCKS: u32 = 20;
 use crate::{
     Json,
     blocks::{BlockView, Fluid},
@@ -98,6 +100,7 @@ struct Site {
     bank: BlockPos,
     pool: Vec<BlockPos>,
     compact: bool,
+    light: Option<scaffold::Layout>,
 }
 impl Site {
     fn p(&self, x: i32, y: i32, z: i32) -> BlockPos {
@@ -113,6 +116,9 @@ impl Site {
         }
     }
     fn mould(&self) -> Vec<BlockPos> {
+        if self.light.is_some() {
+            return self.light_mould();
+        }
         let mut v = Vec::with_capacity(39);
         // Build rear access stairs first, so the builder can see the upper faces.
         for y in 0..3 {
@@ -215,14 +221,18 @@ impl Site {
         })
     }
 }
+#[cfg(test)]
 fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
+    choose_for(s, w, false)
+}
+fn choose_for(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Site> {
     if !safe(s)
         || !s.on_ground
         || s.in_water
         || s.count("bucket") == 0
         || s.count("water_bucket") == 0
         || s.count("flint_and_steel") == 0
-        || throwaway_count(s) < 35
+        || throwaway_count(s) < MIN_BLOCKS - 8
     {
         return None;
     }
@@ -244,11 +254,16 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
             }
         }
     }
-    site_from_banks(s, w, banks)
+    site_from_banks(s, w, banks, allow_break)
 }
 
 type Bank = (i64, BlockPos, (i32, i32));
-fn site_from_banks(s: &Snapshot, w: &dyn BlockView, mut banks: Vec<Bank>) -> Option<Site> {
+fn site_from_banks(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    mut banks: Vec<Bank>,
+    allow_break: bool,
+) -> Option<Site> {
     banks.sort_by_key(|v| v.0);
     let mut route_checks = 0;
     'banks: for (_, bank, (a, b)) in banks.into_iter().take(12) {
@@ -262,6 +277,17 @@ fn site_from_banks(s: &Snapshot, w: &dyn BlockView, mut banks: Vec<Bank>) -> Opt
             }
         }
         if pool.len() < 10 {
+            continue;
+        }
+        if throwaway_count(s) < 35 {
+            if let Some(site) =
+                scaffold::select(s, w, bank, (a, b), &pool, allow_break, &mut route_checks)
+            {
+                return Some(site);
+            }
+            if route_checks >= 6 {
+                return None;
+            }
             continue;
         }
         for distance in [6, 7, 9, 10, 11] {
@@ -285,6 +311,7 @@ fn site_from_banks(s: &Snapshot, w: &dyn BlockView, mut banks: Vec<Bank>) -> Opt
                         bank,
                         pool: pool.clone(),
                         compact,
+                        light: None,
                     };
                     if site.clear_site(w) {
                         route_checks += 1;
@@ -300,18 +327,34 @@ fn site_from_banks(s: &Snapshot, w: &dyn BlockView, mut banks: Vec<Bank>) -> Opt
                 }
             }
         }
+        if let Some(site) =
+            scaffold::select(s, w, bank, (a, b), &pool, allow_break, &mut route_checks)
+        {
+            return Some(site);
+        }
+        if route_checks >= 6 {
+            return None;
+        }
     }
     None
 }
 
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
-    let site = choose(s, w)?;
+    hint_with_break(s, w, false)
+}
+pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Json> {
+    let site = choose_for(s, w, allow_break)?;
     Some(
         Json::obj()
             .with("kind", "speedcast")
             .with("observedAt", site.bank.arr())
             .with("base", site.base.arr())
             .with("compact", site.compact)
+            .with("lightMould", site.light.is_some())
+            .with(
+                "blocksNeeded",
+                site.mould().len() - site.light.as_ref().map_or(0, |l| l.reuse.len()),
+            )
             .with("sources", site.pool.len()),
     )
 }
@@ -335,9 +378,10 @@ impl Speedcast {
         self.run.is_some()
     }
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
-        let site = choose(s, w)?;
+        let site = choose_for(s, w, plan.b("allowBreak") == Some(true))?;
         if plan.s("kind") != Some("speedcast")
             || plan.b("allowPlace") == Some(false)
+            || plan.b("lightMould") != Some(site.light.is_some())
             || plan.get("base") != Some(&Json::from(site.base.arr()))
             || plan.get("observedAt") != Some(&Json::from(site.bank.arr()))
         {
@@ -431,11 +475,12 @@ impl Run {
             return Some(ready(item));
         }
         let (a, b) = self.site.rear;
-        let support = p.offset(a, 0, b);
+        let up = self.site.light.is_some() && p.y < self.site.base.y + 4;
+        let support = if up { p.down() } else { p.offset(a, 0, b) };
         if !solid(w, support) {
             return None;
         }
-        let args = xyz(support).with("face", self.site.face());
+        let args = xyz(support).with("face", if up { "up" } else { self.site.face() });
         let (reply, c) = crate::utility::command("world.use_block", &args, s, w)?;
         if reply.get("error").is_some() {
             return None;
@@ -464,13 +509,29 @@ impl Run {
             .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(39) as usize));
         let mut cells = vec![];
         for p in self.site.mould() {
+            if self
+                .site
+                .light
+                .as_ref()
+                .is_some_and(|l| l.reuse.contains_key(&p))
+            {
+                if !solid(w, p) {
+                    return None;
+                }
+                continue;
+            }
             if solid(w, p) && w.block(p).is_some_and(|b| is_throwaway(&b.id)) {
                 continue;
             }
+            let mut row = xyz(p).with("block", blocks.next()?);
             if !air(w, p) {
-                return None;
+                let id = self.site.light.as_ref()?.trim.get(&p)?;
+                if w.block(p)?.id != *id {
+                    return None;
+                }
+                row.set("replace", id.as_str());
             }
-            cells.push(xyz(p).with("block", blocks.next()?));
+            cells.push(row);
         }
         if cells.is_empty() || self.builds >= 3 {
             return None;
@@ -490,6 +551,13 @@ impl Run {
             || s.vel.horizontal_length() > 0.07
         {
             return Some(pause());
+        }
+        if self.site.light.as_ref().is_some_and(|l| {
+            l.reuse
+                .iter()
+                .any(|(p, id)| w.block(*p).is_none_or(|b| b.id != *id))
+        }) {
+            return None;
         }
         if self.site.mould().iter().any(|&p| !solid(w, p)) {
             return if self.index == 0 && self.water.is_none() {
@@ -683,8 +751,9 @@ mod tests {
 
     #[test]
     fn builder_can_construct_the_mould_from_flat_ground() {
-        for dir in DIR {
+        for (dir, n) in DIR.into_iter().flat_map(|d| [(d, 39), (d, 20)]) {
             let mut sim = fixture(dir);
+            sim.give(0, "cobblestone", n);
             let s = sim.snapshot();
             let mut r = Speedcast::default();
             let (t, a) = r
@@ -719,14 +788,15 @@ mod tests {
                 status.get("target"),
                 status.s("reason")
             );
-            assert_eq!(sim.placed, 39);
+            assert_eq!(sim.placed, n as u64);
         }
     }
 
     #[test]
     fn every_frame_cell_can_be_faced_from_the_dry_work_platform() {
-        for dir in DIR {
+        for (dir, n) in DIR.into_iter().flat_map(|d| [(d, 39), (d, 20)]) {
             let mut sim = fixture(dir);
+            sim.give(0, "cobblestone", n);
             let site = choose(&sim.snapshot(), &sim.world).unwrap();
             for p in site.mould() {
                 sim.world.set(p, "cobblestone")
@@ -938,7 +1008,11 @@ mod tests {
                     }
                 }
                 "world.use_block" => {
-                    let p = pos().offset(-site.rear.0, 0, -site.rear.1);
+                    let p = if args.s("face") == Some("up") {
+                        pos().up()
+                    } else {
+                        pos().offset(-site.rear.0, 0, -site.rear.1)
+                    };
                     match s.held().unwrap().short() {
                         "water_bucket" => {
                             assert!(water.replace(p).is_none());
@@ -986,6 +1060,8 @@ mod tests {
     #[test]
     fn recover_every_source_before_leaving_for_the_next_bucket() {
         assert_eq!(full_sequence(35, 1), (10, 10));
+        assert_eq!(full_sequence(20, 1), (10, 10));
+        assert_eq!(full_sequence(20, 3).0, 4);
     }
 
     #[test]

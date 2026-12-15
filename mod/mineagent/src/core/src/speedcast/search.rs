@@ -229,7 +229,7 @@ pub(crate) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<Block
         if !dry_route(s, w, bank.1) {
             return None;
         }
-        site_from_banks(s, w, vec![bank]).map(|site| site.bank)
+        site_from_banks(s, w, vec![bank], false).map(|site| site.bank)
     })
 }
 
