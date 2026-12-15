@@ -143,6 +143,105 @@ impl Forage {
         self.source_waypoint(s, w, true)
     }
 
+    /// No gravel sighting or remembered deposit. Look for a *survey*
+    /// stance, without turning landscape clues into a mining target.
+    pub(crate) fn gravel_valley(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<Vec<path::Move>> {
+        if !can_survey(s,w,None) || s.creative || s.on_fire || s.gliding
+            || s.vehicle.is_some() || s.screen_open || s.food <= 6 || s.health <= 8.
+            || s.feet().y < 48 || roofed(w,s.feet()) || near_threat(s,s.pos)
+            || s.count("flint") > 0 || s.count("flint_and_steel") > 0
+        {
+            return None;
+        }
+        self.record_survey(s);
+        self.observe_leg(s);
+        let origin = s.feet();
+        let view = frontier::View::new(w);
+        let w = &view;
+        let eye = s.eye();
+        let visible = |p: BlockPos| {
+            eye.y > p.y as f64 + 1. && interact::clear_pick_in_reach(
+                w,eye,p,p.center().add(Vec3::new(0.,0.499,0.)),42.)
+        };
+        let wet = |p: BlockPos| w.block(p).is_some_and(|b|
+            b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }))
+            && w.block(p.up()).is_some_and(|b| b.is_air()) && visible(p);
+        let rock = |id: &str| matches!(id,"stone"|"andesite"|"diorite"|"granite"|"tuff");
+        let mut choices = Vec::new();
+        // Sample the first surface along each ray. Looking just below it
+        // also catches level banks and slopes between the sampled pitches.
+        for i in 0..32 {
+            let (dz,dx) = (i as f64 * std::f64::consts::TAU / 32.).sin_cos();
+            for slope in [0.06,0.17,0.32,0.5,0.75] {
+                let step = Vec3::new(dx,-slope,dz);
+                for r in 1..=32 {
+                    let p = eye.add(step.scale(r as f64)).block();
+                    let Some(cell) = w.block(p) else { break };
+                    if !cell.passable() || cell.fluid != Fluid::None { break; }
+                    if r < 10 { continue; }
+                    let floor = p.down();
+                    let Some(base) = w.block(floor) else { break };
+                    if !base.full() || base.fluid != Fluid::None || base.unsafe_floor
+                        || !(rock(&base.id) || sand(&base.id) || matches!(base.id.as_str(),
+                            "grass_block"|"dirt"|"coarse_dirt"|"mud"|"clay"|"podzol"))
+                        || near_threat(s,p.center())
+                        || self.surveys.iter().any(|q| q.dist_sqr(p) <= 81)
+                        || self.stalled.iter().any(|&(q,_)| q.dist_sqr(p) <= 64)
+                        || self.avoided(p)
+                    { continue; }
+                    // A pair of exposed sources distinguishes a bank from
+                    // a lone bucket spill. Never walk into the water itself.
+                    let water = SIDES.iter().any(|&(x,z)| (1..=3).any(|n| {
+                        let q = floor.offset(x*n,0,z*n);
+                        wet(q) && SIDES.iter().any(|&(a,b)| wet(q.offset(a,0,b)))
+                    }));
+                    let drop = origin.y - p.y;
+                    let priority = if water {
+                        0
+                    } else if drop >= 2 && rock(&base.id) && SIDES.iter().any(|&(x,z)| {
+                        let q = floor.offset(x,0,z);
+                        w.block(q).is_some_and(|b| rock(&b.id)) && visible(q)
+                    }) {
+                        1
+                    } else if drop >= 4 && p.y >= 60 {
+                        2
+                    } else { continue };
+                    if safe(w,p) && !roofed(w,p) && visible(floor) {
+                        choices.push((priority,-drop.min(12),(r-18i32).abs(),p));
+                    }
+                }
+            }
+        }
+        choices.sort_unstable();
+        let mut tried = Vec::new();
+        let mut ctx = dry_context(w);
+        ctx.allow_sprint = false;
+        let walk = |from,to| {
+            let route = path::plan(&ctx,from,&Goal::Block(to),720);
+            (route.end() == Some(to) && route.moves.len() <= 42 && safe_route(s,w,&route)
+                && route.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()
+                    && matches!(m.kind,path::MoveKind::Traverse|path::MoveKind::Diagonal
+                        |path::MoveKind::Descend|path::MoveKind::Ascend)
+                    && m.from.y.abs_diff(m.to.y) <= 1))
+                .then_some(route.moves)
+        };
+        for (_,_,_,p) in choices {
+            if tried.iter().any(|q: &BlockPos| q.dist_sqr(p) <= 16) { continue; }
+            tried.push(p);
+            if let Some(moves) = walk(origin,p) && walk(p,origin).is_some() {
+                self.issue_leg(origin,p)?;
+                self.bearing = Some(p.bottom_center().sub(origin.bottom_center()).horizontal().normalize());
+                return Some(moves);
+            }
+            if tried.len() >= 4 { break; }
+        }
+        None
+    }
+
     fn source_waypoint(
         &mut self,
         s: &Snapshot,
@@ -215,6 +314,80 @@ mod tests {
     fn fixture() -> (Snapshot, GridWorld) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
         (sim.snapshot(), sim.world)
+    }
+
+    #[test]
+    fn visible_river_outranks_an_empty_stone_valley_and_does_not_loop() {
+        let (s,mut w) = fixture();
+        let f = s.feet();
+        for x in 1..=28 {
+            for z in -5..=5 {
+                for d in 1..=x.min(4) {
+                    w.set(f.offset(-x,-d,z),"air");
+                }
+            }
+        }
+        let stone = Forage::default().gravel_valley(&s,&w).unwrap();
+        assert!(stone.last().unwrap().to.x < 0);
+        for x in 18..=19 { w.set(f.offset(x,-1,0),"water"); }
+        let mut scout = Forage::default();
+        let route = scout.gravel_valley(&s,&w).unwrap();
+        let end = route.last().unwrap().to;
+        assert!(end.x >= 15 && end.y == f.y && safe(&w,end));
+        assert!(route.iter().all(|m| m.breaks.is_empty() && m.place.is_none() && !m.sprint));
+        // A refusal to move must not repeatedly target the same shoreline.
+        let alternate = scout.gravel_valley(&s,&w).unwrap();
+        assert!(alternate.last().unwrap().to.x < 0);
+        let mut arrived = s.clone();
+        arrived.pos = end.bottom_center();
+        assert!(scout.gravel_valley(&arrived,&w)
+            .is_none_or(|moves| moves.last().unwrap().to.dist_sqr(end) > 81));
+    }
+
+    #[test]
+    fn valley_needs_real_sight_dry_return_and_an_unfinished_flint_goal() {
+        let (mut s,mut w) = fixture();
+        let f = s.feet();
+        let scout = |s: &Snapshot,w: &GridWorld| Forage::default().gravel_valley(s,w);
+        let a = f.offset(16,-1,0);
+        w.set(a,"water");
+        w.set(a.offset(1,0,0),"water[level=1]");
+        assert!(scout(&s,&w).is_none());
+        w.set(a.offset(1,0,0),"water");
+        assert!(scout(&s,&w).is_some());
+        w.set(f.offset(8,0,0),"stone");
+        w.set(f.offset(8,1,0),"stone");
+        assert!(scout(&s,&w).is_none(), "hidden behind a ridge");
+        w.set(f.offset(8,0,0),"air");
+        w.set(f.offset(8,1,0),"air");
+        s.inventory[0] = Some(Item::new("flint",1));
+        assert!(scout(&s,&w).is_none());
+        s.inventory[0] = None;
+        for z in -40..=40 {
+            w.set(f.offset(8,-1,z),"lava");
+        }
+        assert!(scout(&s,&w).is_none(), "no edit-free dry crossing");
+    }
+
+    #[test]
+    fn valley_rejects_a_cliff_but_follows_a_visible_grassy_slope() {
+        let (s,mut w) = fixture();
+        let f = s.feet();
+        for x in 1..=36 {
+            for z in -36..=36 {
+                for y in -4..=-1 { w.set(f.offset(x,y,z),"air"); }
+                w.set(f.offset(x,-5,z),"grass_block");
+            }
+        }
+        assert!(Forage::default().gravel_valley(&s,&w).is_none());
+        for x in 1..=3 {
+            for z in -1..=1 {
+                for y in -4..=-x-1 { w.set(f.offset(x,y,z),"stone"); }
+            }
+        }
+        let route = Forage::default().gravel_valley(&s,&w).unwrap();
+        assert_eq!(route.last().unwrap().to.y,f.y-4);
+        assert!(route.iter().all(|m| m.to.y.abs_diff(m.from.y) <= 1));
     }
 
     #[test]
