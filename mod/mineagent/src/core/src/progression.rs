@@ -932,6 +932,16 @@ impl<'a> Survey<'a> {
             return Some(fill);
         }
         if let Some(hint) = crate::speedcast::hint(s, self.world) {
+            // Spend only carried surplus on batching, never abandon a
+            // viable bank to search for more iron. Preserve pickup space.
+            if buckets < 3 && s.count("iron_ingot") >= 3 && s.count("crafting_table") > 0
+                && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 4
+                && let batch = self.need("bucket", buckets + 1)
+                && batch.s("kind") == Some("craft")
+                && batch.get("arguments").and_then(|a|a.s("item")) == Some("minecraft:bucket")
+            {
+                return Some(batch.with("reason","Use spare iron to carry multiple lava sources per trip."));
+            }
             return Some(hint);
         }
         if self.tier >= 4 || self.tier < 2 {
@@ -1153,7 +1163,13 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.survey_lakes = survey.speedcast && args.b("surveyLakes") == Some(true);
     let count = count as u32;
     let dim = short(&s.dimension);
-    let target = 12 + reserve as u32;
+    // An explicit standalone eyes request is an inventory total. Never
+    // let a generic count shrink the dragon campaign's frame reserve.
+    let target = if goal == "eyes" && args.get("count").is_some() {
+        count
+    } else {
+        12 + reserve as u32
+    };
     let eyes = s.count("ender_eye");
     let live_dragon = s.entities.iter().find(|e| e.short_kind() == "ender_dragon" && e.alive && e.health != Some(0.0));
     let receipt = defeat(events).filter(|_| dim == "the_end" && live_dragon.is_none());
@@ -1802,6 +1818,12 @@ mod tests {
         for flag in ["speedcast","allowPlace","allowBreak","pinnedGather"] {
             assert_ne!(kind(&s,mining("portal").with(flag,false)), "speedcast", "{flag}");
         }
+        s.recipes = vec![recipe("bucket",1,&["iron_ingot","iron_ingot","iron_ingot"],3,2)].into();
+        s.inventory[7] = Some(Item::new("iron_ingot",6));
+        let plan = go(&s,&w,mining("portal"));
+        assert_eq!(next(&plan).get("arguments").unwrap().s("item"),Some("minecraft:bucket"));
+        s.inventory[2] = Some(Item::new("bucket",3));
+        assert_eq!(kind(&s,mining("portal")), "speedcast");
         s.inventory[7] = Some(Item::new("obsidian",10));
         assert_eq!(kind(&s,mining("portal")), "build_portal");
     }
@@ -2204,6 +2226,18 @@ mod tests {
         }
         w.set(BlockPos::new(1, 64, 0), "nether_portal");
         assert_eq!(next(&go(&s, &w, args("dragon"))).s("kind"), Some("enter_portal"));
+    }
+
+    #[test]
+    fn one_eye_inventory_goal_is_independent_of_the_dragon_budget() {
+        let mut s = snapshot(&[("blaze_rod",1)]);
+        s.dimension = "minecraft:the_nether".into();
+        let one = args("eyes").with("count",1);
+        assert_eq!(next(&go(&s,&Unavailable,one.clone())).s("kind"),Some("pearls"));
+        assert_eq!(next(&go(&s,&Unavailable,args("eyes"))).s("kind"),Some("fortress"));
+        s.inventory[1] = Some(Item::new("ender_eye",1));
+        assert_eq!(go(&s,&Unavailable,one).b("complete"),Some(true));
+        assert_eq!(go(&s,&Unavailable,args("dragon").with("count",1)).get("evidence").unwrap().i("eyeTarget"),Some(14));
     }
 
     #[test]
