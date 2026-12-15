@@ -591,6 +591,32 @@ impl<'a> Survey<'a> {
         Some((tier, uses))
     }
 
+    // Optional timber should never displace a stone survey with an
+    // excavation. An exposed root still needs a reversible pickup step
+    // matching the mining controller's low-timber stance.
+    fn optional_timber(&self, step: &Json) -> bool {
+        let Some([x, y, z]) = step.get("observedAt").and_then(Json::as_array).map(|a| a.as_slice())
+            else { return false };
+        let (Some(x), Some(y), Some(z)) = (x.as_i64(), y.as_i64(), z.as_i64()) else { return false };
+        let p = BlockPos::new(x as i32, y as i32, z as i32);
+        let feet = self.s.feet();
+        let stable = |q| self.world.block(q).is_some_and(|b| {
+            b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None
+        });
+        if !self.s.on_ground || self.s.in_water || self.s.in_lava || !stable(feet.down())
+            || feet.dist_sqr(p) > 16 || p.y < feet.y - 1
+            || interact::exposed_hit(self.world, self.s.eye(), p).is_none()
+        {
+            return false;
+        }
+        if p.y >= feet.y { return true; }
+        (feet.x - p.x).abs() + (feet.z - p.z).abs() == 1 && stable(p.down())
+            && [p.up(), p.up().up(), feet.up().up()].into_iter().all(|q| {
+                self.world.block(q).is_some_and(|b| b.passable() && !b.dangerous
+                    && b.fluid == crate::blocks::Fluid::None)
+            })
+    }
+
     // Only improve the next long descent with supplies already here. Never
     // start a separate survey, manufacture a station or delay a local vein.
     fn departure(&mut self, next: &Json) -> Option<Json> {
@@ -1851,9 +1877,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && survey.count("planks") + survey.count("log")*4
             < if args.b("freshWorld") == Some(true) && s.count("coal") < 3 { 32 } else { 16 }
         && let extra = survey.gather(LOGS,"log")
-        && extra.get("observedAt").and_then(Json::as_array).is_some_and(|p|
-            p.len()==3 && s.feet().dist_sqr(BlockPos::from_arr(std::array::from_fn(|i|
-                p[i].as_i64().unwrap_or_default() as i32)))<=16)
+        && survey.optional_timber(&extra)
     {
         next=extra.with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
     }
@@ -3356,6 +3380,29 @@ mod tests {
         assert_eq!(pick(&s), "return");
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
+    }
+
+    #[test]
+    fn optional_timber_skips_deep_roots_but_keeps_a_reversible_side_step() {
+        let mut w = GridWorld::flat();
+        w.ground = 52;
+        for x in -6..=6 {
+            for z in -6..=6 { w.set(BlockPos::new(x,63,z), "dirt"); }
+        }
+        let s = snapshot(&[("wooden_pickaxe", 1), ("stick", 2), ("poplar_log", 1)]);
+        let a = mining("dragon").with("freshWorld", true);
+        let root = BlockPos::new(1, 63, 0);
+        w.set(root, "air");
+        w.set(root.down(), "poplar_log");
+        w.set(root.down().down(), "dirt");
+        assert!(interact::exposed_hit(&w, s.eye(), root.down()).is_some());
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        w.set(root, "poplar_log");
+        w.set(root.down(), "dirt");
+        let result = go(&s, &w, a.clone());
+        assert_eq!(next(&result).get("observedAt"), Some(&Json::from(root.arr())), "{result}");
+        w.set(s.feet().up().up(), "dirt");
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
     }
 
     #[test]
