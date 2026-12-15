@@ -771,7 +771,7 @@ impl Boat {
                 return supplied
                     && bank_launch(w, s.pos, target).is_some_and(|hit| unoccupied(s, hit));
             }
-            if !supplied && self.preparation >= 10 {
+            if !supplied && self.preparation >= self.preparation_limit() {
                 return false;
             }
             if self.remembered(s, target).is_some() {
@@ -807,7 +807,7 @@ impl Boat {
 
     fn can_prepare_above(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
         !s.in_water
-            && (self.preparation < 10 || self.new_area(s))
+            && (self.preparation < self.preparation_limit() || self.new_area(s))
             && !s
                 .inventory
                 .iter()
@@ -817,11 +817,23 @@ impl Boat {
             && (self.near_lookout(s, target) || high_coast(s, w, target))
     }
 
+    fn preparation_limit(&self) -> u8 {
+        // A third confirmed timber walk may need its own action in addition
+        // to three log pickups, three conversions, a table and a boat.
+        if self.detours == 3 { 11 } else { 10 }
+    }
+
     // Same short dry timber budget on tall cliffs and level beaches.
     // Walking toward a canopy never authorizes mining it: prepare() must
     // independently recheck the trunk and its surroundings after arrival.
     fn timber_step(&mut self, s: &Snapshot, w: &dyn BlockView, origin: BlockPos) -> Option<Step> {
-        if self.detours >= 2 {
+        // Two single-log trunks can leave eight boards, one short of
+        // table plus hull. Extend only a productive trip. A failed walk
+        // or an unconfirmed pickup must not refresh either budget.
+        let final_walk = self.detours == 2 && self.gathered == 2
+            && s.count("crafting_table") == 0
+            && WOOD.iter().map(|wood| board_supply(s, wood)).sum::<u32>() == 8;
+        if self.detours >= 2 && !final_walk {
             return None;
         }
         let logs: Vec<_> = WOOD
@@ -892,7 +904,7 @@ impl Boat {
         self.supply_base.get_or_insert(s.feet());
         if self.remembered(s, target).is_none() && self.can_prepare_above(s, w, target) {
             // Keep the observed crossing through two bounded dry timber
-            // legs. Do not navigate back up to the lookout after crafting.
+            // legs, plus a possible final log. Do not navigate back up to the lookout after crafting.
             if !self.near_lookout(s, target) {
                 self.lookout = Some((s.feet(), target, s.tick + 600));
             }
@@ -1007,7 +1019,7 @@ impl Boat {
                 Some((s.count(item), batch))
             })
             .flatten();
-        if self.preparation >= 10
+        if self.preparation >= self.preparation_limit()
             || self
                 .last_request
                 .as_ref()
@@ -2585,6 +2597,33 @@ mod tests {
             "baritone.goto"
         );
         assert_eq!((b.refusals, b.shore_walks), (0, 1));
+    }
+
+    #[test]
+    fn two_single_log_trips_can_finish_the_table_and_hull_budget() {
+        let (mut s, mut w, _) = shore(66);
+        s.pos.z = -5.5;
+        let origin = s.feet();
+        let trunk = origin.offset(8, 0, 0);
+        for dy in 0..4 {
+            w.set(trunk.offset(0, dy, 0), "oak_log");
+        }
+        w.set(trunk.offset(0, 4, 0), "oak_leaves");
+        let mut b = Boat::default();
+        b.detours = 2;
+        b.gathered = 2;
+        b.preparation = 6;
+        s.inventory = vec![Some(Item::new("oak_planks", 4))];
+        assert!(b.timber_step(&s, &w, origin).is_none());
+        s.inventory = vec![Some(Item::new("oak_planks", 8))];
+        let step = b.timber_step(&s, &w, origin).unwrap();
+        assert_eq!(step.0, "baritone.goto");
+        assert_eq!(step.1.b("allowBreak"), Some(false));
+        assert_eq!(b.preparation_limit(), 11);
+        assert!(b.timber_step(&s, &w, origin).is_none());
+        b.preparation = 10;
+        assert!(b.request(&s, ("crafting.craft".into(), Json::obj())).is_some());
+        assert!(b.request(&s, ("baritone.mine".into(), Json::obj())).is_none());
     }
 
     #[test]
