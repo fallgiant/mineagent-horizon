@@ -22,7 +22,7 @@ from mq import INSTANCE, call, ctl
 END = "minecraft:the_end"
 OVERWORLD = "minecraft:overworld"
 START = time.monotonic()
-ISOLATED = ("mineagent-credits-1", "mineagent-credits-2")
+ISOLATED = tuple(f"mineagent-credits-{n}" for n in range(1, 9))
 LAB_ROOT = Path.home()/".local/state/horizon-mineagent/credits-lab"
 
 
@@ -205,6 +205,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
     check(not native("agent.campaign_status")["active"], "Campaign already active")
     guard(name, epoch)
     previous = None
+    heartbeat = 0.0
     deadline = time.monotonic()+seconds
     started = False
     try:
@@ -216,8 +217,15 @@ def run(seconds, seed=None, *, lab_game_dir=None):
             campaign = native("agent.campaign_status")
             check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
             key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["dimension"], campaign["active"], campaign["complete"])
-            if key != previous:
-                emit("campaign", phase=campaign["phase"], dimension=state["dimension"],
+            if key != previous or time.monotonic() >= heartbeat:
+                heartbeat = time.monotonic() + 10
+                nav = native("baritone.get_status")
+                prior = campaign.get("lastResult") or {}
+                job_id = prior.get("job") if prior.get("phase") == "job_failed" else None
+                job = call("agent.job_get", instance=INSTANCE, id=job_id) if job_id else None
+                emit("campaign", navigation={k: nav.get(k) for k in (
+                         "state", "task", "replans", "lastReason", "next", "blocksBroken", "index", "pathLength")},
+                     jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],
                      health=state["player"]["health"], food=state["player"]["food"],

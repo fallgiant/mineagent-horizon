@@ -214,14 +214,15 @@ impl Brain {
             m.next_check = s.millis + 200;
             return None;
         }
-        if let Some(job) = m.job.take() {
+        if let Some(job) = m.job.as_ref() {
             if self
                 .jobs
-                .get(&job)
+                .get(job)
                 .is_none_or(|j| j.state != JobState::Completed)
             {
                 return Some("job_failed");
             }
+            m.job = None;
         }
         if self.nav_task.is_some() {
             // Let an unfinished route resume once the food bar changes.
@@ -280,6 +281,7 @@ impl Brain {
             && (0..36).any(|i| {
                 s.item(i).is_some_and(|it| {
                     inventory::armor_slot(&it.id).is_some_and(|slot| s.item(slot).is_none())
+                        || (it.short() == "shield" && s.item(crate::snapshot::OFFHAND).is_none())
                 })
             })
         {
@@ -406,5 +408,51 @@ impl Brain {
             };
         self.event("mission_step_started", m.next.clone());
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn pinned_mission_equips_shield_without_replacing_totem() {
+        for totem in [false, true] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(14, "shield", 1);
+            if totem {
+                sim.give(crate::snapshot::OFFHAND, "totem_of_undying", 1);
+            }
+            let s = sim.snapshot();
+            let mut brain = Brain::new("test", "epoch".into());
+            let args = Json::obj()
+                .with("goal", "dragon")
+                .with("pinnedGather", true);
+            brain.mission_start(&args, &s, &sim.world);
+            brain.mission_tick(&s, &sim.world);
+            assert_eq!(
+                brain.pending_inventory.iter().any(|op| matches!(
+                    op,
+                    InvOp::Swap {
+                        index: 14,
+                        hotbar: 40
+                    }
+                )),
+                !totem
+            );
+        }
+    }
+
+    #[test]
+    fn failed_mission_keeps_job_id_for_inspection() {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let s = sim.snapshot();
+        let mut brain = Brain::new("test", "epoch".into());
+        brain.mission_start(&Json::obj().with("goal", "dragon"), &s, &sim.world);
+        brain.mission.as_mut().unwrap().job = Some("missing-job".into());
+        brain.mission_tick(&s, &sim.world);
+        assert_eq!(brain.mission_status().s("phase"), Some("job_failed"));
+        assert_eq!(brain.mission_status().s("job"), Some("missing-job"));
     }
 }
