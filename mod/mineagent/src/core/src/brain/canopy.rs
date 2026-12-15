@@ -1,5 +1,5 @@
 //! One adjacent tread for the authorized stone scout. Reobserve after
-//! every descent; never queue cuts down a column or through the player's feet.
+//! every descent; never cut through the player's feet or the landing.
 use crate::blocks::{BlockInfo, BlockView, Fluid};
 use crate::geom::{Aabb, BlockPos};
 use crate::path::{Move, MoveKind, PathContext, cost};
@@ -100,13 +100,20 @@ impl BlockView for Cleared<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Ordinary,
+    Trunk,
+    SpruceStair,
+}
+
 fn candidate(
     s: &Snapshot,
     w: &dyn BlockView,
     from: BlockPos,
     (dx, dz): (i32, i32),
     level: bool,
-    trunk: bool,
+    route: Route,
 ) -> Option<(bool, Move)> {
     let to = from.offset(dx, if level { 0 } else { -1 }, dz);
     let floor = to.down();
@@ -115,11 +122,11 @@ fn candidate(
         return None;
     }
     let leaf = b.id.ends_with("_leaves");
-    if (level || trunk) && !leaf && !branch(&b) {
+    if (level || route != Route::Ordinary) && !leaf && !branch(&b) {
         return None;
     }
     if !level
-        && !trunk
+        && route == Route::Ordinary
         && !leaf
         && !matches!(
             b.id.as_str(),
@@ -172,7 +179,9 @@ fn candidate(
         if pass(&block) {
             continue;
         }
-        natural(w, p)?;
+        if route != Route::SpruceStair || !upright_spruce(w, p) || !upright_spruce(w, p.down()) {
+            natural(w, p)?;
+        }
         let extra = ctx.clear_cost(p);
         if extra >= cost::INF {
             return None;
@@ -221,7 +230,7 @@ fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
                 }
                 // Keep this fallback inside a proven crown. Bare ground
                 // beyond a damaged edge belongs to the ordinary dry planner.
-                if let Some((true, _)) = candidate(s, &view, at, dir, false, false) {
+                if let Some((true, _)) = candidate(s, &view, at, dir, false, Route::Ordinary) {
                     return Some(step.clone());
                 }
             }
@@ -234,7 +243,7 @@ fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
             if seen.contains(&q) {
                 continue;
             }
-            if let Some((_, step)) = candidate(s, &view, at, dir, true, false) {
+            if let Some((_, step)) = candidate(s, &view, at, dir, true, Route::Ordinary) {
                 let mut next = cuts.clone();
                 next.extend_from_slice(&step.breaks);
                 seen.push(q);
@@ -275,6 +284,10 @@ fn origin(s: &Snapshot, w: &dyn BlockView, centered: bool) -> Option<BlockPos> {
     {
         return None;
     }
+    Some(from)
+}
+
+fn in_crown(w: &dyn BlockView, from: BlockPos) -> Option<()> {
     if branch(&w.block(from.down())?) {
         // A log is only a continuation stance within a natural crown.
         if !SIDES
@@ -286,7 +299,7 @@ fn origin(s: &Snapshot, w: &dyn BlockView, centered: bool) -> Option<BlockPos> {
     } else {
         natural(w, from.down())?;
     }
-    Some(from)
+    Some(())
 }
 
 // A giant spruce can hide every nearby trunk face beneath a cap. Search
@@ -295,6 +308,7 @@ fn origin(s: &Snapshot, w: &dyn BlockView, centered: bool) -> Option<BlockPos> {
 // Leave the actual log selection and all item receipts to the next plan.
 pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Option<Move> {
     let start = origin(s, w, false)?;
+    in_crown(w, start)?;
     if !ids.iter().any(|id| id.ends_with("_log")) {
         return None;
     }
@@ -336,7 +350,7 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
                 if seen.contains(&q) {
                     continue;
                 }
-                let Some((_, m)) = candidate(s, &view, at, dir, level, true) else {
+                let Some((_, m)) = candidate(s, &view, at, dir, level, Route::Trunk) else {
                     continue;
                 };
                 if first.is_none() && m.breaks.iter().any(|&p| heels.intersects(&Aabb::block(p))) {
@@ -352,11 +366,122 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
     None
 }
 
-pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
-    let from = origin(s, w, true)?;
+fn upright_spruce(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| branch(&b) && b.id == "spruce_log" && b.breakable())
+        && w.state_string(p)
+            .is_some_and(|state| state.trim_start_matches("minecraft:") == "spruce_log[axis=y]")
+}
+
+// Keep the other two columns intact, all the way to a live spruce
+// crown. This also distinguishes the way back along our last tread from
+// a turn into the remaining trunk. Never rely on unloaded upper cells.
+fn intact_pair(w: &dyn BlockView, from: BlockPos, to: BlockPos) -> bool {
+    if (!upright_spruce(w, to) && !w.block(to).is_some_and(|b| b.is_air()))
+        || ![from.down(), from.down().down(), to.down()]
+            .into_iter()
+            .all(|p| upright_spruce(w, p))
+    {
+        return false;
+    }
+    let (dx, dz) = (to.x - from.x, to.z - from.z);
+    for sign in [-1, 1] {
+        let (x, z) = (sign * dz, sign * dx);
+        let side = [
+            from.down().down().offset(x, 0, z),
+            to.down().offset(x, 0, z),
+        ];
+        for height in 0..=40 {
+            let pair = side.map(|p| p.offset(0, height, 0));
+            if !pair.into_iter().all(|p| upright_spruce(w, p)) {
+                break;
+            }
+            if height > 0
+                && pair.into_iter().all(|p| {
+                    let q = p.offset(x, 0, z);
+                    w.block(q).is_some_and(|b| b.id == "spruce_leaves") && natural(w, q) == Some(1)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn spruce_step(s: &Snapshot, w: &dyn BlockView, from: BlockPos) -> Option<Move> {
+    if !upright_spruce(w, from.down()) {
+        return None;
+    }
     SIDES
         .into_iter()
-        .filter_map(|dir| candidate(s, w, from, dir, false, false))
+        .filter_map(|dir| {
+            let to = from.offset(dir.0, -1, dir.1);
+            if !intact_pair(w, from, to) {
+                return None;
+            }
+            let (_, m) = candidate(s, w, from, dir, false, Route::SpruceStair)?;
+            let heels = Aabb::entity(s.pos.sub(crate::geom::Vec3::new(0., 0.1, 0.)), 0.6, 0.1);
+            (from != s.feet() || !heels.intersects(&Aabb::block(to))).then_some(m)
+        })
+        .min_by_key(|m| m.breaks.len())
+}
+
+// Work through the crown on level, independently anchored treads. Do
+// not approach a lone exposed branch, or cut any log on the way there.
+fn spruce_approach(s: &Snapshot, w: &dyn BlockView, start: BlockPos) -> Option<Move> {
+    if !w
+        .block(start.down())
+        .is_some_and(|b| b.id == "spruce_leaves")
+    {
+        return None;
+    }
+    let mut seen = vec![start];
+    let mut queue = std::collections::VecDeque::from([(start, None::<Move>, Vec::new(), 0)]);
+    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+        let view = Cleared(w, &cuts);
+        if first.is_some() && spruce_step(s, &view, at).is_some() {
+            return first;
+        }
+        if depth >= 5 || seen.len() >= 40 {
+            continue;
+        }
+        for dir in SIDES {
+            let q = at.offset(dir.0, 0, dir.1);
+            if seen.contains(&q) {
+                continue;
+            }
+            let Some((_, m)) = candidate(s, &view, at, dir, true, Route::Trunk) else {
+                continue;
+            };
+            let mut next = cuts.clone();
+            next.extend_from_slice(&m.breaks);
+            seen.push(q);
+            queue.push_back((q, first.clone().or(Some(m)), next, depth + 1));
+        }
+    }
+    None
+}
+
+pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let from = origin(s, w, false)?;
+    if s.health >= 12.
+        && s.food >= 12
+        && let Some(m) = spruce_step(s, w, from)
+    {
+        return Some(m);
+    }
+    in_crown(w, from)?;
+    if s.health >= 12.
+        && s.food >= 12
+        && let Some(m) = spruce_approach(s, w, from)
+    {
+        return Some(m);
+    }
+    origin(s, w, true)?;
+    SIDES
+        .into_iter()
+        .filter_map(|dir| candidate(s, w, from, dir, false, Route::Ordinary))
         .min_by_key(|(leaf, m)| (*leaf, m.breaks.len()))
         .map(|(_, m)| m)
         .or_else(|| sidestep(s, w))
@@ -370,6 +495,99 @@ mod tests {
 
     const LEAF: &str = "minecraft:red_poplar_leaves[distance=1,persistent=false,waterlogged=false]";
     const ORANGE: &str = "orange_poplar_leaves[distance=2,persistent=false,waterlogged=false]";
+
+    const SPRUCE: &str = "minecraft:spruce_log[axis=y]";
+    const NEEDLE: &str = "spruce_leaves[distance=1,persistent=false,waterlogged=false]";
+
+    fn giant() -> (Snapshot, GridWorld) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 90., 0.5));
+        sim.give(0, "wooden_pickaxe", 1);
+        for x in 0..=1 {
+            for z in 0..=1 {
+                for y in 64..90 {
+                    sim.world.set(BlockPos::new(x, y, z), SPRUCE);
+                }
+            }
+            sim.world.set(BlockPos::new(x, 89, 2), NEEDLE);
+        }
+        (sim.snapshot(), sim.world)
+    }
+
+    #[test]
+    fn giant_spruce_descends_alternating_treads_without_cutting_either_support() {
+        let (mut s, mut w) = giant();
+        for n in 1..=25 {
+            let m = descent(&s, &w).expect("continuous pair up to crown");
+            assert_eq!(m.kind, MoveKind::Descend);
+            assert_eq!(m.to, BlockPos::new(n % 2, 90 - n, 0));
+            assert!(m.place.is_none() && !m.sprint);
+            assert_eq!(m.breaks.last(), Some(&m.to));
+            for p in m.breaks {
+                assert!(upright_spruce(&w, p));
+                assert_eq!(p.z, 0);
+                assert_ne!(p, s.feet().down());
+                w.set(p, "air");
+            }
+            assert!(upright_spruce(&w, m.to.down()));
+            let resumed = descent(&s, &w).expect("resume after confirmed cuts");
+            assert!(resumed.breaks.is_empty());
+            assert_eq!(resumed.to, m.to);
+            s.pos = m.to.bottom_center();
+        }
+        assert!(descent(&s, &w).is_none(), "stop above soil");
+    }
+
+    #[test]
+    fn giant_spruce_requires_verified_trunk_crown_and_dry_footing() {
+        let (mut s, w) = giant();
+        let to = s.feet().offset(1, -1, 0);
+        for (p, block) in [
+            (to.down(), "air"),
+            (to.down(), "lava"),
+            (to.down(), "gravel"),
+            (to.down(), "spruce_log[axis=x]"),
+            (to.offset(0, 0, 1), "air"),
+            (
+                to.offset(0, 0, 2),
+                "spruce_leaves[distance=1,persistent=true]",
+            ),
+            (to.up(), "chest"),
+            (to.up().up(), SPRUCE),
+            (to.offset(1, 0, 0), "water"),
+        ] {
+            let mut test = w.clone();
+            test.set(p, block);
+            assert!(descent(&s, &test).is_none(), "{p:?} {block}");
+        }
+        s.pos.x = 0.8;
+        assert!(descent(&s, &w).is_none(), "heel over next cut");
+    }
+
+    #[test]
+    fn giant_spruce_approach_crosses_anchored_leaves_before_cutting_logs() {
+        let (mut s, mut w) = giant();
+        s.pos.x = -2.5;
+        for d in 1..=3 {
+            let p = BlockPos::new(-d, 89, 0);
+            w.set(
+                p,
+                &format!("spruce_leaves[distance={d},persistent=false,waterlogged=false]"),
+            );
+            if d < 3 {
+                w.set(p.up(), NEEDLE);
+            }
+        }
+        for x in -2..=0 {
+            let m = descent(&s, &w).expect("approach verified staircase");
+            assert_eq!(m.to, BlockPos::new(x, 90, 0));
+            for p in m.breaks {
+                assert!(natural(&w, p).is_some());
+                w.set(p, "air");
+            }
+            s.pos = m.to.bottom_center();
+        }
+        assert_eq!(descent(&s, &w).unwrap().to, BlockPos::new(1, 89, 0));
+    }
 
     fn ridge(dx: i32, dz: i32) -> (Snapshot, GridWorld, BlockPos) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 65., 0.5));
