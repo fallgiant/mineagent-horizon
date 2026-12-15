@@ -14,6 +14,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod bed_stock;
+
 const LOGS: &[&str] = &[
     "oak_log",
     "spruce_log",
@@ -2494,6 +2496,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         stage = "food";
         next = step.with("portalMeal", true);
     }
+    if goal == "dragon" && dim == "overworld" && next.s("kind") == Some("locate")
+        && let Some(step) = bed_stock::next(&survey, args, events)
+    {
+        stage = "end_beds";
+        next = step;
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -2612,6 +2620,98 @@ mod tests {
             height: h,
         }
     }
+    fn bed_departure() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[("ender_eye",14),("cooked_beef",2),("crafting_table",1),
+            ("coal",1),("oak_planks",11),("white_wool",2),("string",7)]);
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.recipes = vec![recipe("white_wool",1,&["string";4],2,2),
+            recipe("oak_planks",4,&["oak_log"],1,1),
+            recipe("white_bed",1,&["white_wool","white_wool","white_wool",
+                "oak_planks","oak_planks","oak_planks"],3,2)].into();
+        let args = mining("dragon").with("freshWorld",true).with("creditsRun",true);
+        (s,GridWorld::flat(),args)
+    }
+
+    #[test]
+    fn bed_chain_verifies_boards_and_string_before_spending_for_the_end() {
+        let (mut s,w,a) = bed_departure();
+        s.inventory[4] = Some(Item::new("oak_planks",7));
+        let insufficient = go(&s,&w,a.clone());
+        assert_eq!(next(&insufficient).s("kind"),Some("locate"),"{insufficient}");
+        s.inventory[7] = Some(Item::new("oak_log",1));
+        for (item, total) in [("oak_planks",11),("white_wool",3),("white_bed",1)] {
+            let p = go(&s,&w,a.clone());
+            let n = next(&p);
+            assert_eq!(n.s("tool"),Some("crafting.craft"),"{p}");
+            assert_eq!(n.get("arguments").unwrap().s("recipeId").map(short),Some(item));
+            assert_eq!(n.get("verify").unwrap().as_array().unwrap()[0].i("count"),Some(total));
+            match item {
+                "oak_planks" => {
+                    s.inventory[4] = Some(Item::new(item,11));
+                    s.inventory[7] = None;
+                }
+                "white_wool" => {
+                    s.inventory[5] = Some(Item::new(item,3));
+                    s.inventory[6] = Some(Item::new("string",3));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn bed_departure_limits_and_failed_jobs_resume_the_original_route() {
+        let (mut s,w,a) = bed_departure();
+        for flag in ["creditsRun","freshWorld","endBeds","allowBreak","allowPlace"] {
+            assert_eq!(next(&go(&s,&w,a.clone().with(flag,false))).s("kind"),Some("locate"),"{flag}");
+        }
+        s.millis = 30_000;
+        let p = go(&s,&w,a.clone());
+        assert_eq!(next(&p).b("endBedSupply"),Some(true),"{p}");
+        for (kind, data) in [("mission_step_started",next(&p).clone()),
+            ("mission_ended",Json::obj().with("next",next(&p).clone()))] {
+            let mut events = EventStore::new("bed".into());
+            events.push(kind,0,data);
+            assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("locate"));
+        }
+        for guard in ["online","player","slots","bow","stock","food"] {
+            let mut t=s.clone();
+            match guard {
+                "online" => t.integrated=false,
+                "player" => t.entities.push(EntityInfo {is_player:true,..Default::default()}),
+                "slots" => t.inventory[7..32].fill(Some(Item::new("stone",64))),
+                "bow" => t.inventory[6]=Some(Item::new("string",6)),
+                "stock" => t.inventory[7..11].fill(Some(Item::new("red_bed",1))),
+                _ => t.food=12,
+            }
+            assert_ne!(next(&go(&t,&w,a.clone())).b("endBedSupply"),Some(true),"{guard}");
+        }
+    }
+
+    #[test]
+    fn bed_wool_needs_one_nearby_eligible_sheep_and_never_chases_after_a_miss() {
+        let (mut s,w,a) = bed_departure();
+        s.inventory[6] = None;
+        s.entities.push(EntityInfo {id:72,uuid:"72".into(),kind:"minecraft:sheep".into(),
+            alive:true,width:0.9,height:1.4,pos:Vec3::new(2.5,64.,0.5),..Default::default()});
+        let p = go(&s,&w,a.clone());
+        assert_eq!(next(&p).s("bedSheep"),Some("72"),"{p}");
+        let mut events = EventStore::new("bed".into());
+        events.push("mission_ended",0,Json::obj().with("next",next(&p).clone()));
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("locate"));
+        for guard in ["named","distance","baby","materials"] {
+            let mut t=s.clone();
+            match guard {
+                "named" => t.entities[0].custom_named=true,
+                "distance" => t.entities[0].pos.x+=2.,
+                "baby" => t.entities[0].height=0.7,
+                _ => t.inventory[4]=None,
+            }
+            assert_eq!(next(&go(&t,&w,a.clone())).s("kind"),Some("locate"),"{guard}");
+        }
+    }
+
     struct Unavailable;
     impl BlockView for Unavailable {
         fn block(&self, _: BlockPos) -> Option<BlockInfo> {
