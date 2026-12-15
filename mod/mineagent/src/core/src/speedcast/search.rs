@@ -13,6 +13,13 @@ use std::{
 const RADIUS: i32 = 32;
 const LIMIT: usize = 12_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    FillBucket,
+    CoolEdge,
+    CastFrame,
+}
+
 // JNI level queries can dwarf path planning. Cache reads for this one
 // decision only, and treat anything beyond the budget as unknown terrain.
 struct Survey<'a> {
@@ -47,6 +54,15 @@ fn surface(w: &dyn BlockView, mut p: BlockPos) -> Option<BlockPos> {
             p = p.down();
             if !w.block(p)?.is_air() {
                 return Some(p);
+            }
+        }
+        // From a hill the river can be well below the six local layers.
+        // One extra probe at the Overworld waterline avoids tracing every
+        // air column to bedrock. A lead still needs a visible, dry route.
+        if (63..=88).contains(&p.y) {
+            let shore = BlockPos::new(p.x, 62, p.z);
+            if source(w, shore, true) && air(w, shore.up()) {
+                return Some(shore);
             }
         }
     } else {
@@ -94,6 +110,30 @@ fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> bo
     })
 }
 
+// A bucket can reach over one strip of beach or down a raised river
+// bank. Keep our feet on stable blocks and let the actual bucket ray
+// verify reach from the proposed stance before dispatch.
+fn water_stance(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    bank: BlockPos,
+    a: i32,
+    b: i32,
+) -> Option<BlockPos> {
+    [bank, bank.up(), bank.down(), bank.offset(a, 0, b)]
+        .into_iter()
+        .find(|&at| {
+            solid(w, at.down())
+                && air(w, at)
+                && air(w, at.up())
+                && (at == s.feet() || !occupied(s, at))
+                && !s
+                    .entities
+                    .iter()
+                    .any(|e| e.alive && e.hostile && e.pos.distance(at.bottom_center()) < 7.)
+        })
+}
+
 fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_place = false;
@@ -137,40 +177,12 @@ impl Speedcast {
         if water && s.count("bucket") == 0 {
             return None;
         }
-        let w = &Survey {
-            world,
-            seen: RefCell::new(HashMap::new()),
+        let purpose = if water {
+            Purpose::FillBucket
+        } else {
+            Purpose::CoolEdge
         };
-        let mut tested = 0;
-        for p in leads(s, w, water) {
-            if !visible(s, w, p) || !water && !solid(w, p.down()) {
-                continue;
-            }
-            for d in DIR {
-                let bank = p.offset(d.0, 1, d.1);
-                let at = if water {
-                    bank
-                } else {
-                    bank.offset(d.0, 0, d.1)
-                };
-                if at == s.feet() || !clean_bank(s, w, bank, d) {
-                    continue;
-                }
-                let Some(leg) = dry_route(s, w, at) else {
-                    continue;
-                };
-                tested += 1;
-                let mut arrival = s.clone();
-                arrival.pos = at.bottom_center();
-                if crate::portal::casting_hint(&arrival, w).is_some() {
-                    return Some(leg);
-                }
-                if tested >= 4 {
-                    return None;
-                }
-            }
-        }
-        None
+        survey(s, world, &VecDeque::new(), purpose).map(|r| r.1)
     }
 
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
@@ -198,7 +210,12 @@ impl Speedcast {
             }
         }
         memory.failed.retain(|(_, until, _)| *until > s.tick);
-        let route = survey(s, w, &memory.failed);
+        let purpose = if water {
+            Purpose::FillBucket
+        } else {
+            Purpose::CastFrame
+        };
+        let route = survey(s, w, &memory.failed, purpose);
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
@@ -253,21 +270,22 @@ fn survey(
     s: &Snapshot,
     world: &dyn BlockView,
     failed: &VecDeque<(BlockPos, u64, bool)>,
+    purpose: Purpose,
 ) -> Option<(BlockPos, BlockPos)> {
-    let water = s.count("water_bucket") == 0;
+    let water = purpose == Purpose::FillBucket;
     let w = &Survey {
         world,
         seen: RefCell::new(HashMap::new()),
     };
     let nearby = leads(s, w, water);
-    if let Some(route) = route(s, w, water, nearby, failed) {
+    if let Some(route) = route(s, w, purpose, nearby, failed) {
         return (route.0 != s.feet()).then_some(route);
     }
     if w.seen.borrow().len() > LIMIT - 4000 {
         return None;
     }
     let distant = horizon(s, w, water);
-    route(s, w, water, distant, failed).filter(|r| r.0 != s.feet())
+    route(s, w, purpose, distant, failed).filter(|r| r.0 != s.feet())
 }
 
 // Sweep square rings in every cardinal direction, leaving at least a
@@ -319,10 +337,11 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, water: bool) -> Vec<BlockPos> {
 fn route(
     s: &Snapshot,
     w: &dyn BlockView,
-    water: bool,
+    purpose: Purpose,
     seeds: Vec<BlockPos>,
     failed: &VecDeque<(BlockPos, u64, bool)>,
 ) -> Option<(BlockPos, BlockPos)> {
+    let water = purpose == Purpose::FillBucket;
     let mut tried = HashSet::new();
     let mut banks: Vec<Bank> = vec![];
     let mut regions = 0;
@@ -341,9 +360,7 @@ fn route(
                 || !tried.insert(p)
                 || !source(w, p, water)
                 || !air(w, p.up())
-                || !air(w, p.offset(0, 2, 0))
-                || !air(w, p.offset(0, 3, 0))
-                || !air(w, p.offset(0, 4, 0))
+                || (purpose == Purpose::CastFrame && !(2..=4).all(|y| air(w, p.offset(0, y, 0))))
             {
                 continue;
             }
@@ -354,14 +371,28 @@ fn route(
                     queue.push_back(q);
                     continue;
                 }
+                // A probe in the middle of a lake is still useful. Walk
+                // the connected surface to its edge, including across deep
+                // sources, but only cool lava with solid backing.
                 let bank = q.up();
-                if clean_bank(s, w, bank, (a, b)) {
-                    let cost = s.feet().dist_sqr(bank) + 4 * i64::from((s.feet().y - bank.y).abs());
-                    candidates.push((cost, bank, (a, b)));
-                }
+                let at = match purpose {
+                    Purpose::FillBucket => {
+                        let Some(at) = water_stance(s, w, bank, a, b) else {
+                            continue;
+                        };
+                        at
+                    }
+                    Purpose::CoolEdge if solid(w, p.down()) && clean_bank(s, w, bank, (a, b)) => {
+                        bank.offset(a, 0, b)
+                    }
+                    Purpose::CastFrame if clean_bank(s, w, bank, (a, b)) => bank,
+                    _ => continue,
+                };
+                let cost = s.feet().dist_sqr(at) + 4 * i64::from((s.feet().y - at.y).abs());
+                candidates.push((cost, at, (a, b)));
             }
         }
-        if water || size >= 10 {
+        if !candidates.is_empty() && (purpose != Purpose::CastFrame || size >= 10) {
             regions += 1;
             // Try at least one bank per pool before more expensive alternate
             // routes. A nearby ravine should not consume the whole search.
@@ -395,18 +426,17 @@ fn route(
             .iter()
             .any(|(p, _, kind)| water == *kind && p.dist_sqr(bank.1) <= 100)
     });
-    if water {
-        return banks
-            .into_iter()
-            .take(5)
-            .map(|v| v.1)
-            .find_map(|p| dry_route(s, w, p).map(|leg| (p, leg)));
-    }
     banks.into_iter().take(6).find_map(|bank| {
         let leg = dry_route(s, w, bank.1)?;
         let mut arrival = s.clone();
         arrival.pos = bank.1.bottom_center();
-        site_from_banks(&arrival, w, vec![bank], false).map(|site| (site.bank, leg))
+        if purpose == Purpose::CastFrame {
+            site_from_banks(&arrival, w, vec![bank], false).map(|site| (site.bank, leg))
+        } else {
+            crate::portal::casting_hint(&arrival, w)
+                .filter(|hint| hint.get("stand") == Some(&Json::from(bank.1.arr())))
+                .map(|_| (bank.1, leg))
+        }
     })
 }
 
@@ -456,6 +486,109 @@ mod tests {
         sim.world.set(p, "water");
         sim.give(0, "bucket", 1);
         assert!(Speedcast::mining_bank(&sim.snapshot(), &sim.world).is_some());
+    }
+
+    #[test]
+    fn mining_survey_follows_interior_probes_to_an_unsampled_shore() {
+        for fluid in ["water", "lava"] {
+            let mut sim = prep();
+            if fluid == "water" {
+                sim.give(1, "bucket", 1);
+            }
+            // Only the middle cell lands on the two-block sampling grid.
+            for x in 15..=17 {
+                for z in -1..=1 {
+                    sim.world.set(BlockPos::new(x, 63, z), fluid);
+                }
+            }
+            sim.world.set(BlockPos::new(16, 62, 0), fluid);
+            let at = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(
+                at,
+                BlockPos::new(if fluid == "water" { 14 } else { 13 }, 64, 0)
+            );
+            sim.pos = at.bottom_center();
+            let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(
+                hint.s("operation"),
+                Some(if fluid == "water" {
+                    "fill_bucket"
+                } else {
+                    "cool_pool"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn conventional_route_rechecks_distant_water_and_shallow_lava() {
+        for fluid in ["water", "lava"] {
+            let mut sim = prep();
+            sim.give(
+                0,
+                if fluid == "water" {
+                    "bucket"
+                } else {
+                    "water_bucket"
+                },
+                1,
+            );
+            sim.give(1, "diamond_pickaxe", 1);
+            pond(&mut sim.world, (1, 0), 52, fluid);
+            let first = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(first, BlockPos::new(32, 64, 0));
+            sim.pos = first.bottom_center();
+            assert!(Speedcast::mining_bank(&sim.snapshot(), &sim.world).is_some());
+            sim.world.blocks.clear();
+            assert!(Speedcast::mining_bank(&sim.snapshot(), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn fill_bucket_from_stable_ground_behind_a_beach() {
+        let mut sim = prep();
+        sim.give(1, "bucket", 1);
+        pond(&mut sim.world, (1, 0), 16, "water");
+        for z in -5..=5 {
+            sim.world.set(BlockPos::new(15, 63, z), "sand");
+        }
+        let at = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(at, BlockPos::new(14, 64, 0));
+        sim.pos = at.bottom_center();
+        let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(hint.get("stand"), Some(&Json::from(at.arr())));
+    }
+
+    #[test]
+    fn waterline_below_hill_requires_sight_and_a_walkable_descent() {
+        let mut sim = prep();
+        sim.give(1, "bucket", 1);
+        sim.pos = Vec3::new(0.5, 73., 0.5);
+        sim.world.ground = 63;
+        for x in 0..10 {
+            for y in 63..73 - x {
+                for z in -2..=2 {
+                    sim.world.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        for x in 16..=20 {
+            for z in -2..=2 {
+                sim.world.set(BlockPos::new(x, 62, z), "water");
+            }
+        }
+        let bank = BlockPos::new(15, 63, 0);
+        assert_eq!(
+            Speedcast::mining_bank(&sim.snapshot(), &sim.world),
+            Some(bank)
+        );
+        assert_eq!(approach_bank(&sim.snapshot(), &sim.world), Some(bank));
+        for z in -4..=4 {
+            for y in 63..=74 {
+                sim.world.set(BlockPos::new(8, y, z), "stone");
+            }
+        }
+        assert_eq!(Speedcast::mining_bank(&sim.snapshot(), &sim.world), None);
     }
 
     #[test]
