@@ -471,6 +471,45 @@ fn sim_jumps_without_descending_into_the_gap() {
 }
 
 #[test]
+fn narrow_parkour_landing_corrects_predicted_drift_while_coasting_or_braking() {
+    use crate::geom::{view_vector, yaw_of};
+    use crate::snapshot::Controls;
+
+    let mut s = Sim::new(GridWorld::flat(), p(0, 0).bottom_center()).snapshot();
+    s.on_ground = false;
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let m = super::Move {
+            from: p(0, 0), to: p(3 * x, 3 * z), kind: MoveKind::Parkour,
+            cost: 0., breaks: Vec::new(), place: None, sprint: true,
+        };
+        let axis = Vec3::new(x as f64, 0., z as f64);
+        s.yaw = yaw_of(axis);
+        for side in [-1., 1.] {
+            let outward = Vec3::new(-axis.z, 0., axis.x).scale(side);
+            let approach = m.to.bottom_center().sub(axis.scale(0.5)).add(Vec3::new(0., 1., 0.));
+            // Four ticks to touchdown. The same offset can be safe or
+            // carry us into the wall depending on transverse velocity.
+            for (speed, forward) in [(0.20, 0.), (0.32, -1.)] {
+                s.pos = approach.add(outward.scale(0.12));
+                for drift in [0.06, -0.06] {
+                    s.vel = axis.scale(speed).add(outward.scale(drift)).add(Vec3::new(0., -0.15, 0.));
+                    let mut c = Controls::idle();
+                    super::precision::jump(&s, &m, &mut c);
+                    assert_eq!(c.forward, forward);
+                    assert!(!c.sprint);
+                    let correction = view_vector(c.yaw.unwrap() - 90., 0.).scale(c.strafe as f64);
+                    if drift > 0. {
+                        assert!(correction.dot(outward) < -0.999);
+                    } else {
+                        assert_eq!(c.strafe, 0.);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ladder_faces_wall_and_replans_on_missing_rung() {
     for dx in [-1, 1] {
         let mut w = GridWorld::flat();

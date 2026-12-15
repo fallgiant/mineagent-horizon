@@ -26,23 +26,31 @@ pub(super) fn jump(s: &Snapshot, m: &Move, c: &mut Controls) {
     // Estimate the landing with no further input using air drag. Release
     // forward early on short landings, then correct if we lose momentum.
     let (mut height, mut vy) = (s.pos.y - end.y, s.vel.y);
-    let mut coast = 0.0;
-    let mut speed = s.vel.dot(axis);
+    let (mut coast_ticks, mut drag) = (0.0, 1.0);
     for _ in 0..14 {
-        coast += speed;
-        speed *= 0.91;
+        coast_ticks += drag;
+        drag *= 0.91;
         height += vy;
         if height <= 0.0 && vy < 0.0 {
             break;
         }
         vy = (vy - 0.08) * 0.98;
     }
-    if remaining <= 0.12 || coast > remaining + 0.15 {
+    let coast = s.vel.scale(coast_ticks);
+    let overshoot = coast.dot(axis) - remaining;
+    if remaining <= 0.12 || overshoot > 0.15 {
         c.sprint = false;
         c.forward = 0.0;
         c.yaw = Some(yaw_of(axis));
-        if coast > remaining + 0.52 && speed > 0.0 {
+        if overshoot > 0.52 && s.vel.dot(axis) > 0.0 {
             c.forward = -1.0;
+        }
+        // With yaw locked to the jump axis, braking alone cannot correct
+        // drift. A 0.6-wide player has 0.2 blocks of clearance on each side.
+        let left = Vec3::new(axis.z, 0.0, -axis.x);
+        let drift = s.pos.add(coast).sub(end).dot(left);
+        if drift.abs() > 0.2 {
+            c.strafe = -drift.signum() as f32;
         }
     }
 }
