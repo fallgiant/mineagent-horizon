@@ -2,7 +2,7 @@
 //! Keep one instance per mission. A tool request is never evidence of success.
 use crate::{
     Json,
-    blocks::BlockView,
+    blocks::{BlockView, Fluid},
     geom::{BlockPos, Vec3},
     snapshot::Snapshot,
 };
@@ -77,13 +77,17 @@ fn enter(s: &Snapshot, w: &dyn BlockView, p: BlockPos, id: &str) -> Option<Step>
     Some(approach(p, 1.75))
 }
 
-fn fight(s: &Snapshot, kind: &str, uuid: Option<&str>) -> Option<Step> {
+fn fight(s: &Snapshot, kind: &str, uuid: Option<&str>, skip: Option<&str>) -> Option<Step> {
     let target = s
         .entities
         .iter()
         .filter(|e| {
             e.short_kind() == kind
+                && skip != Some(e.uuid.as_str())
                 && !e.is_player
+                && !e.tamed
+                && !e.custom_named
+                && e.pos.is_finite()
                 && e.alive
                 && e.health.is_none_or(|h| h > 0.)
                 && !e.uuid.trim().is_empty()
@@ -98,7 +102,8 @@ fn fight(s: &Snapshot, kind: &str, uuid: Option<&str>) -> Option<Step> {
         "combat.start_entity".into(),
         Json::obj()
             .with("uuid", target.uuid.as_str())
-            .with("continuous", false),
+            .with("continuous", false)
+            .with("seconds", if kind == "ender_dragon" { 45 } else { 24 }),
     ))
 }
 
@@ -166,9 +171,105 @@ struct Flight {
     last: Option<Vec3>,
 }
 
+// Item entities do not expose their stack to the native adapter. Follow
+// only new drops at the observed fight, and let inventory decide the result.
+struct Hunt {
+    dimension: String,
+    kind: &'static str,
+    uuid: String,
+    seen: u64,
+    at: Vec3,
+    old_drops: Vec<i32>,
+    stock: u32,
+    pickup_attempts: u8,
+}
+
+fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down())
+        .is_some_and(|b| b.standable() && !b.falls && b.fluid == Fluid::None)
+        && [p, p.up()].into_iter().all(|q| {
+            w.block(q).is_some_and(|b| {
+                b.passable()
+                    && b.fluid == Fluid::None
+                    && !matches!(b.id.as_str(), "nether_portal" | "end_portal")
+            })
+        })
+}
+
+fn travel(p: BlockPos) -> Step {
+    (
+        "baritone.goto".into(),
+        xyz(p)
+            .with("allowPlace", false)
+            .with("allowBreak", false)
+            .with("allowWater", false)
+            .with("allowParkour", false)
+            .with("avoidHostiles", true)
+            .with("maxFall", 1),
+    )
+}
+
+fn ingredient(kind: &str) -> &'static str {
+    if kind == "blaze" {
+        "blaze_rod"
+    } else {
+        "ender_pearl"
+    }
+}
+
+impl Hunt {
+    fn pickup(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let age = s.tick.checked_sub(self.seen)?;
+        if self.dimension != s.dimension
+            || age > 180
+            || self.pickup_attempts >= 3
+            || s.count(ingredient(self.kind)) > self.stock
+            || s.entities
+                .iter()
+                .any(|e| e.uuid == self.uuid && e.alive && e.health != Some(0.))
+        {
+            return None;
+        }
+        let drop = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && e.short_kind() == "item"
+                    && !self.old_drops.contains(&e.id)
+                    && e.pos.is_finite()
+                    && e.pos.sub(self.at).horizontal_length() < 4.
+                    && (e.pos.y - self.at.y).abs() <= 12.
+                    && e.pos.distance(s.pos) < 24.
+                    && dry(w, e.pos.block())
+            })
+            .min_by(|a, b| {
+                a.pos
+                    .distance_sqr(self.at)
+                    .total_cmp(&b.pos.distance_sqr(self.at))
+            });
+        if let Some(item) = drop {
+            self.pickup_attempts += 1;
+            return Some(if s.feet() == item.pos.block() {
+                observe()
+            } else {
+                travel(item.pos.block())
+            });
+        }
+        (age < 15).then(observe)
+    }
+}
+
 #[derive(Default)]
 pub struct Endgame {
     return_portal: Option<BlockPos>,
+    last_portal_scan: Option<u64>,
+    hunt: Option<Hunt>,
+    visited: std::collections::VecDeque<BlockPos>,
+    room_search: usize,
+    // Targets that survived an entire combat budget should not capture
+    // successive mission handoffs forever (e.g. a blaze behind a wall).
+    cooldown: Option<(String, u64)>,
     flight: Option<Flight>,
     bearing: Option<Bearing>,
     destination: Option<Vec3>,
@@ -176,6 +277,122 @@ pub struct Endgame {
 }
 
 impl Endgame {
+    pub(crate) fn tracking_stronghold(&self) -> bool {
+        self.flight.is_some() || self.bearing.is_some()
+    }
+
+    /// The first mission after crossing can be food or recovery, and by
+    /// the next eye-material request the original portal may be unloaded.
+    pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if !s.in_world || s.dead || !s.pos.is_finite() {
+            return;
+        }
+        if let Some(hunt) = self.hunt.as_mut() {
+            if hunt.dimension != s.dimension || s.tick < hunt.seen {
+                self.hunt = None;
+            } else if let Some(target) = s.entities.iter().find(|e| {
+                e.uuid == hunt.uuid
+                    && e.short_kind() == hunt.kind
+                    && e.pos.is_finite()
+                    && e.alive
+                    && e.health != Some(0.)
+            }) {
+                hunt.at = target.pos;
+                hunt.seen = s.tick;
+            }
+        }
+        if s.dimension.trim_start_matches("minecraft:") == "the_nether"
+            && self.return_portal.is_none()
+            && self
+                .last_portal_scan
+                .is_none_or(|tick| tick > s.tick || s.tick - tick >= 20)
+        {
+            self.last_portal_scan = Some(s.tick);
+            self.return_portal = portal_near(s, w, "nether_portal", 4);
+        }
+    }
+
+    fn acquire(&mut self, s: &Snapshot, w: &dyn BlockView, kind: &'static str) -> Option<Step> {
+        if let Some(h) = self.hunt.as_mut().filter(|h| h.kind == kind)
+            && let Some(step) = h.pickup(s, w)
+        {
+            return Some(step);
+        }
+        if let Some(old) = self.hunt.take()
+            && old.kind == kind
+            && old.dimension == s.dimension
+            && s.entity_by_uuid(&old.uuid)
+                .is_some_and(|e| e.alive && e.health != Some(0.))
+        {
+            self.cooldown = Some((old.uuid, s.tick.saturating_add(600)));
+        }
+        let skip = self
+            .cooldown
+            .as_ref()
+            .filter(|(_, t)| s.tick < *t)
+            .map(|(id, _)| id.as_str());
+        if let Some(step) = fight(s, kind, None, skip) {
+            let target = s.entity_by_uuid(step.1.s("uuid")?)?;
+            self.hunt = Some(Hunt {
+                dimension: s.dimension.clone(),
+                kind,
+                uuid: target.uuid.clone(),
+                seen: s.tick,
+                at: target.pos,
+                stock: s.count(ingredient(kind)),
+                pickup_attempts: 0,
+                old_drops: s
+                    .entities
+                    .iter()
+                    .filter(|e| e.short_kind() == "item")
+                    .map(|e| e.id)
+                    .collect(),
+            });
+            return Some(step);
+        }
+        if s.dimension.trim_start_matches("minecraft:") != "the_nether" {
+            return None;
+        }
+        // Sample walking surfaces around the current position. A fortress
+        // bridge or a warped forest is a search cue, never proof of a spawn.
+        let mut best = None;
+        let feet = s.feet();
+        for x in -8..=8 {
+            for z in -8..=8 {
+                if x * x + z * z < 4 {
+                    continue;
+                }
+                for dy in -5..=5 {
+                    let p = feet.offset(x * 3, dy, z * 3);
+                    let Some(floor) = w.block(p.down()) else {
+                        continue;
+                    };
+                    let cue = match kind {
+                        "blaze" => matches!(
+                            floor.id.as_str(),
+                            "nether_bricks" | "nether_brick_stairs" | "nether_brick_slab"
+                        ),
+                        _ => floor.id == "warped_nylium",
+                    };
+                    let cost = feet.dist_sqr(p);
+                    if cue
+                        && best.is_none_or(|(d, _)| cost < d)
+                        && !self.visited.iter().any(|v| p.dist_sqr(*v) <= 25)
+                        && dry(w, p)
+                    {
+                        best = Some((cost, p));
+                    }
+                }
+            }
+        }
+        let (_, p) = best?;
+        if self.visited.len() >= 24 {
+            self.visited.pop_front();
+        }
+        self.visited.push_back(p);
+        Some(travel(p))
+    }
+
     fn track(&mut self, s: &Snapshot) -> Option<Step> {
         let flight = self.flight.as_mut()?;
         let age = s.tick.saturating_sub(flight.tick);
@@ -238,10 +455,72 @@ impl Endgame {
             .map(|e| approach(e.pos.block(), 1.0))
     }
 
-    fn locate(&mut self, s: &Snapshot) -> Option<Step> {
+    // Bearings identify an entrance column, not the portal room. Search
+    // bounded slices of the loaded world for actual dry corridor floors.
+    // A survey hit is only a navigation suggestion; activation still
+    // requires the progression planner to verify all twelve frame states.
+    fn room(&mut self, s: &Snapshot, w: &dyn BlockView, dig: bool) -> Option<Step> {
+        let feet = s.feet();
+        let anchor = self.destination?.block();
+        let mut best = None;
+        let center = if (feet.y - anchor.y).abs() > 6 {
+            feet
+        } else {
+            anchor
+        };
+        let y_top = (center.y + 8).min(w.max_y() - 3);
+        let y_bottom = w.min_y().max(center.y - 112);
+        if y_bottom > y_top {
+            return None;
+        }
+        let depth = (y_top - y_bottom + 1) as usize;
+        for i in 0..9 {
+            let y = y_top - ((self.room_search + i) % depth) as i32;
+            for x in -7..=7 {
+                for z in -7..=7 {
+                    let floor = BlockPos::new(center.x + x * 3, y, center.z + z * 3);
+                    let Some(b) = w.block(floor) else { continue };
+                    let priority = match b.id.as_str() {
+                        "end_portal_frame" | "end_portal" => 0,
+                        "mossy_stone_bricks"
+                        | "cracked_stone_bricks"
+                        | "stone_bricks"
+                        | "stone_brick_stairs" => 1,
+                        _ => continue,
+                    };
+                    let p = floor.up();
+                    if p.dist_sqr(feet) < 9 || self.visited.iter().any(|q| q.dist_sqr(p) < 16) {
+                        continue;
+                    }
+                    let score = (priority, p.dist_sqr(feet));
+                    if best.is_none_or(|(old, _)| score < old) && (priority == 0 || dry(w, p)) {
+                        best = Some((score, p));
+                    }
+                }
+            }
+        }
+        self.room_search += 9;
+        if let Some(((priority, _), p)) = best {
+            if self.visited.len() >= 24 {
+                self.visited.pop_front();
+            }
+            self.visited.push_back(p);
+            let mut step = travel(p);
+            step.1.set("allowBreak", dig);
+            if priority == 0 {
+                step.1.set("radius", 3.);
+            }
+            return Some(step);
+        }
+        // Stay put until the first vertical survey finishes. Then yield to
+        // campaign exploration between scans, including on inaccessible sites.
+        (self.room_search < depth).then(observe)
+    }
+
+    fn locate(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if let Some(dest) = self.destination {
             let delta = dest.sub(s.pos).horizontal();
-            if delta.length() > 6. {
+            if delta.length() > 6. && self.room_search == 0 {
                 let p = s.pos.add(delta.normalize().scale(delta.length().min(128.)));
                 return Some((
                     "baritone.goto".into(),
@@ -251,8 +530,7 @@ impl Endgame {
             // Bearings give a column, never a room or depth. Let exploration
             // survey the area for actual frames before using more eyes.
             if self.triangulated {
-                self.destination = None;
-                return None;
+                return self.room(s, w, plan.b("allowBreak").unwrap_or(false));
             }
         }
         if self.triangulated || s.count("ender_eye") <= 12 {
@@ -303,9 +581,7 @@ impl Endgame {
         ) {
             return None;
         }
-        if dim == "the_nether" && self.return_portal.is_none() {
-            self.return_portal = portal_near(s, w, "nether_portal", 4);
-        }
+        self.observe(s, w);
         match (dim, kind) {
             ("the_end", "done")
                 if !s.entities.iter().any(|e| {
@@ -314,8 +590,8 @@ impl Endgame {
             {
                 enter(s, w, portal_near(s, w, "end_portal", 12)?, "end_portal")
             }
-            ("the_end", "dragon") => fight(s, "ender_dragon", Some(plan.s("uuid")?)),
-            ("the_nether", "fortress") => fight(s, "blaze", None),
+            ("the_end", "dragon") => fight(s, "ender_dragon", Some(plan.s("uuid")?), None),
+            ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
             ("the_nether", "return") => {
                 let p = self
                     .return_portal
@@ -344,13 +620,14 @@ impl Endgame {
                         && s.count("ender_eye") >= 12
                         && plan.get("frameCenter").is_none()) =>
             {
-                self.track(s).or_else(|| self.locate(s))
+                self.track(s).or_else(|| self.locate(s, w, plan))
             }
             ("overworld", "enter_portal") => {
                 self.return_portal = None;
+                self.last_portal_scan = None;
                 enter(s, w, position(plan.get("observedAt")?)?, "nether_portal")
             }
-            ("overworld" | "the_nether", "pearls") => fight(s, "enderman", None),
+            ("overworld" | "the_nether", "pearls") => self.acquire(s, w, "enderman"),
             _ => None,
         }
     }
@@ -509,5 +786,129 @@ mod tests {
         }
         assert!(policy.triangulated);
         assert!(policy.destination.unwrap().distance(target) < 0.001);
+    }
+
+    #[test]
+    fn return_portal_remembered_during_other_missions_when_chunk_unloads() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let portal = BlockPos::new(29, 64, 0);
+        w.set(portal, "nether_portal");
+        s.pos = portal.bottom_center();
+        policy.observe(&s, &w);
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        w.limit = 18;
+        let (tool, args) = policy.next(&s, &w, &hint("return")).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(29));
+        w.limit = 40;
+        w.set(portal, "air");
+        assert!(policy.next(&s, &w, &hint("return")).is_none());
+    }
+
+    #[test]
+    fn pursue_fresh_drops_at_last_seen_mob_in_both_hunts() {
+        for (action, kind) in [("fortress", "blaze"), ("pearls", "enderman")] {
+            let mut s = player("the_nether");
+            let mut w = GridWorld::flat();
+            let mut policy = Endgame::default();
+            let mut enemy = mob(kind, 1);
+            enemy.pos = Vec3::new(3., 64., 0.);
+            let mut stale = mob("item", 2);
+            stale.pos = Vec3::new(12., 64., 0.);
+            s.entities = vec![enemy, stale];
+            let next = hint(action);
+            let attack = policy.next(&s, &w, &next).unwrap();
+            assert_eq!(attack.1.i("seconds"), Some(24));
+            s.tick = 200;
+            s.entities[0].pos = Vec3::new(12., 65., 0.);
+            policy.observe(&s, &w);
+            s.entities.remove(0);
+            s.tick += 2;
+            assert_eq!(policy.next(&s, &w, &next).unwrap().0, "game.get_state");
+            let mut loot = mob("item", 3);
+            loot.pos = Vec3::new(13.5, 64., 0.);
+            w.set(loot.pos.block(), "lava");
+            s.entities.push(loot);
+            assert_eq!(policy.next(&s, &w, &next).unwrap().0, "game.get_state");
+            w.set(s.entities[1].pos.block(), "air");
+            let (tool, args) = policy.next(&s, &w, &next).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("x"), Some(13));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            s.inventory.push(Some(Item::new(ingredient(kind), 1)));
+            assert!(policy.next(&s, &w, &next).is_none());
+        }
+    }
+
+    #[test]
+    fn timed_out_hunt_skips_target_and_prefers_other_live_mob() {
+        let mut s = player("the_nether");
+        let w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        s.entities = vec![mob("blaze", 1), mob("blaze", 2), mob("blaze", 3)];
+        for (i, e) in s.entities.iter_mut().enumerate() {
+            e.pos = Vec3::new(i as f64, 64., 0.);
+        }
+        s.entities[0].custom_named = true;
+        let plan = hint("fortress");
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().1.s("uuid"), Some("2"));
+        s.tick += 480;
+        policy.observe(&s, &w);
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().1.s("uuid"), Some("3"));
+    }
+
+    #[test]
+    fn material_hunt_uses_dry_cues_and_does_not_stick_to_a_single_site() {
+        let s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        for (x, id) in [
+            (6, "nether_bricks"),
+            (12, "nether_bricks"),
+            (18, "nether_bricks"),
+            (-6, "warped_nylium"),
+        ] {
+            w.set(BlockPos::new(x, 63, 0), id);
+        }
+        w.set(BlockPos::new(6, 64, 0), "fire");
+        for (kind, x) in [("fortress", 12), ("fortress", 18), ("pearls", -6)] {
+            let route = policy.next(&s, &w, &hint(kind)).unwrap();
+            assert_eq!(route.0, "baritone.goto");
+            assert_eq!(route.1.i("x"), Some(x));
+            assert_eq!(route.1.b("allowPlace"), Some(false));
+        }
+        assert!(policy.next(&s, &w, &hint("fortress")).is_none());
+    }
+
+    #[test]
+    fn triangulation_surveys_actual_corridor_floor_before_descending() {
+        let s = player("overworld");
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(3, 38, 0), "mossy_stone_bricks");
+        w.set(BlockPos::new(3, 39, 0), "air");
+        w.set(BlockPos::new(3, 40, 0), "air");
+        for dig in [true, false] {
+            let mut policy = Endgame {
+                destination: Some(s.pos),
+                triangulated: true,
+                ..Default::default()
+            };
+            let plan = hint("locate").with("allowBreak", dig);
+            let mut found = false;
+            for _ in 0..5 {
+                let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+                if tool == "game.get_state" {
+                    continue;
+                }
+                assert_eq!(tool, "baritone.goto");
+                assert_eq!(args.i("y"), Some(39));
+                assert_eq!(args.b("allowBreak"), Some(dig));
+                found = true;
+                break;
+            }
+            assert!(found);
+        }
     }
 }

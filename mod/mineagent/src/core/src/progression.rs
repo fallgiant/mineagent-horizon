@@ -547,6 +547,7 @@ impl<'a> Survey<'a> {
             "wooden_pickaxe" => &[("planks", 3), ("stick", 2)],
             "stone_pickaxe" => &[("stone_material", 3), ("stick", 2)],
             "iron_pickaxe" => &[("iron_ingot", 3), ("stick", 2)],
+            "iron_sword" => &[("iron_ingot", 2), ("stick", 1)],
             "diamond_pickaxe" => &[("diamond", 3), ("stick", 2)],
             "stick" => &[("planks", 2)],
             "crafting_table" => &[("planks", 4)],
@@ -791,6 +792,20 @@ impl<'a> Survey<'a> {
             ("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1))
         } else if let Some(piece) = missing_armor {
             ("armor", self.need(piece, s.count(piece) + 1))
+        } else if !s.inventory.iter().take(36).flatten().any(|it| {
+            it.count > 0
+                && it.durability_left().is_none_or(|n| n > 10)
+                && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
+                && crate::inventory::attack_damage(it.short()) >= 6.
+        }) {
+            ("combat", self.need("iron_sword", s.count("iron_sword") + 1))
+        } else if !s
+            .inventory
+            .iter()
+            .flatten()
+            .any(|it| it.short() == "shield" && it.count > 0 && it.durability_left().is_none_or(|n| n > 10))
+        {
+            ("combat", self.need("shield", s.count("shield") + 1))
         } else {
             return None;
         })
@@ -952,11 +967,35 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     let eyes = s.count("ender_eye");
     let live_dragon = s.entities.iter().find(|e| e.short_kind() == "ender_dragon" && e.alive && e.health != Some(0.0));
     let receipt = defeat(events).filter(|_| dim == "the_end" && live_dragon.is_none());
+    // Waiting for the very mob we need to move away makes a melee
+    // encounter stall forever. Yield to combat only for that exact kind,
+    // and only while healthy and without a second close threat.
+    let missing = target.saturating_sub(eyes);
+    let hunt = if s.health <= 10. || s.food <= 14 || !matches!(goal, "dragon" | "eyes") {
+        None
+    } else if dim == "the_end" && goal == "dragon" {
+        Some("ender_dragon")
+    } else if dim == "the_nether" && s.count("blaze_powder") + 2 * s.count("blaze_rod") < missing {
+        Some("blaze")
+    } else if dim == "the_nether" && s.count("ender_pearl") < missing {
+        Some("enderman")
+    } else {
+        None
+    };
+    let mut nearby = s.entities.iter().filter(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 25.0);
+    let contact = nearby.next();
     let danger = s.in_lava
         || s.on_fire
         || (s.eye_in_water && s.air <= s.max_air / 2)
         || (s.fall_distance > 4.0 && !s.on_ground && !s.gliding && !s.in_water)
-        || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 25.0);
+        || contact.is_some_and(|e| {
+            Some(e.short_kind()) != hunt
+                || e.is_player
+                || e.tamed
+                || e.custom_named
+                || e.uuid.is_empty()
+                || nearby.next().is_some()
+        });
     let done = advice("done", "Current observations satisfy the requested milestone.", &[]);
     let (stage, mut next) = if s.dead || s.health <= 0.0 {
         (
@@ -1034,7 +1073,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         }
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
-    } else if goal == "dragon" && (s.food <= 14 || (survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM)) {
+    } else if goal == "dragon"
+        && (s.food <= 14 || (dim == "overworld" && survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM))
+    {
         let meal = survey.provision();
         // Do not walk away from a reachable vein or a ready craft on a full
         // stomach. Reserve long scouting trips for food until provisioned.
@@ -1096,7 +1137,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 "locate",
                 "Track eye bearings from separated positions and recover drops. Recheck the eye budget after every throw.",
                 &["Return to a known stronghold entrance"],
-            ),
+            ).with("allowBreak",args.b("allowBreak").unwrap_or(false)),
         )
     } else if goal == "dragon" && dim == "overworld" {
         survey.gear().unwrap_or_else(|| ("eyes", survey.eyes(target)))
@@ -1761,5 +1802,73 @@ mod tests {
         ev.push("world_left", 4, Json::obj());
         ev.push("world_joined", 5, Json::obj());
         assert!(!check(&s, &ev));
+    }
+
+    #[test]
+    fn dragon_gears_for_melee_before_building_a_portal() {
+        let mut w = GridWorld::flat();
+        let mut s = snapshot(&[
+            ("iron_pickaxe", 1),
+            ("bread", 4),
+            ("iron_helmet", 1),
+            ("iron_chestplate", 1),
+            ("iron_leggings", 1),
+            ("iron_boots", 1),
+            ("iron_ingot", 3),
+            ("stick", 1),
+            ("oak_planks", 6),
+            ("crafting_table", 1),
+        ]);
+        s.recipes = vec![
+            recipe("iron_sword", 1, &["iron_ingot", "iron_ingot", "stick"], 1, 3),
+            recipe(
+                "shield",
+                1,
+                &["oak_planks", "iron_ingot", "oak_planks", "oak_planks", "oak_planks", "oak_planks", "oak_planks"],
+                3,
+                3,
+            ),
+        ]
+        .into();
+        for (slot, item) in [(10, "iron_sword"), (40, "shield")] {
+            let step = go(&s, &w, args("dragon"));
+            assert_eq!(step.s("stage"), Some("combat"), "{step}");
+            assert_eq!(next(&step).get("arguments").unwrap().s("item"), Some(normalize(item).as_str()));
+            s.inventory[slot] = Some(Item::new(item, 1));
+        }
+        w.set(BlockPos::new(1, 64, 0), "nether_portal");
+        assert_eq!(next(&go(&s, &w, args("dragon"))).s("kind"), Some("enter_portal"));
+    }
+
+    #[test]
+    fn a_single_healthy_target_hands_off_to_combat_without_ignoring_other_danger() {
+        let mut s = snapshot(&[("iron_pickaxe", 1)]);
+        s.dimension = "minecraft:the_nether".into();
+        s.entities.push(EntityInfo {
+            uuid: "target".into(),
+            kind: "blaze".into(),
+            alive: true,
+            hostile: true,
+            pos: s.pos,
+            ..Default::default()
+        });
+        let pick = |s: &Snapshot| next(&go(s, &Unavailable, args("dragon"))).s("kind").unwrap().to_string();
+        assert_eq!(pick(&s), "fortress");
+        s.health = 8.;
+        assert_eq!(pick(&s), "escape");
+        s.health = 20.;
+        s.entities.push(s.entities[0].clone());
+        assert_eq!(pick(&s), "escape");
+        s.entities.pop();
+        s.inventory[1] = Some(Item::new("blaze_rod", 7));
+        assert_eq!(pick(&s), "escape");
+        s.entities[0].kind = "enderman".into();
+        assert_eq!(pick(&s), "pearls");
+        s.in_lava = true;
+        assert_eq!(pick(&s), "escape");
+        s.in_lava = false;
+        s.entities.clear();
+        s.inventory[2] = Some(Item::new("ender_eye", 14));
+        assert_eq!(pick(&s), "return");
     }
 }
