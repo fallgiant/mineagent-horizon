@@ -429,9 +429,25 @@ impl Combat {
             self.state = "tracking";
             self.movement = "turning";
             c.use_hold = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
-            if target.is_player && distance < 5. && !s.gliding && !s.in_water {
+            // Keep the bounded camera turn, but begin closing on a checked
+            // diagonal immediately instead of giving away the opening stride.
+            let approach = explicit && distance < 11. && distance >= 5.
+                && direct_chase(distance, line_of_sight(world, eye, target.eye()), target.pos.y - s.pos.y)
+                && !withdraw && s.on_ground;
+            if target.is_player && (distance < 5. || approach) && !s.gliding && !s.in_water {
                 self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, withdraw);
-                c.sprint = false;
+                if approach {
+                    let facing = view_vector(c.yaw.unwrap_or(s.yaw), 0.);
+                    let left = Vec3::new(facing.z, 0., -facing.x);
+                    let input = facing.scale(c.forward as f64).add(left.scale(c.strafe as f64));
+                    if input.dot(target.pos.sub(s.pos)) <= 0. {
+                        c.forward = 0.;
+                        c.strafe = 0.;
+                        c.sprint = false;
+                    }
+                } else {
+                    c.sprint = false;
+                }
             }
             return Some(c);
         }

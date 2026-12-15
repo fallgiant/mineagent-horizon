@@ -479,9 +479,16 @@ impl Tactics {
         None
     }
 
-    fn cut_web(&mut self, s: &Snapshot, w: &dyn BlockView, pos: BlockPos) -> Option<Controls> {
+    fn cut_web(&mut self, s: &Snapshot, w: &dyn BlockView, pos: BlockPos, t: &EntityInfo) -> Option<Controls> {
         let slot = best_weapon_for(s, |id| id.ends_with("_sword")).or_else(|| usable(s, "shears"))?;
-        let hit = crate::interact::exposed_hit(w, s.eye(), pos)?;
+        let exposed = crate::interact::exposed_hit(w, s.eye(), pos)?;
+        let center = pos.center();
+        // Face the opponent while cutting. Aiming straight down at the
+        // block center can require a 180-degree turn to defend the next hit.
+        let ahead = s.eye().add(t.pos.sub(s.pos).horizontal().normalize().scale(0.65));
+        let hit = Vec3::new(ahead.x.clamp(center.x - 0.43, center.x + 0.43),
+            center.y + 0.36, ahead.z.clamp(center.z - 0.43, center.z + 0.43));
+        let hit = if exposed == center { hit } else { exposed };
         if !clear_entity_ray(s, -1, hit) || !crate::interact::reachable(s, pos) {
             return None;
         }
@@ -537,10 +544,19 @@ impl Tactics {
             if hitbox_contact(&t.aabb(), eye, reach, |p| open(w, eye, p) && clear_entity_ray(s, t.id, p)).is_some() {
                 return None;
             }
+            // A foot web leaves our upper body free. Track a rushing player
+            // through the last few ticks instead of looking down just as the
+            // sword comes into reach.
+            let toward = t.pos.sub(s.pos).horizontal().normalize();
+            let closing = -t.vel.dot(toward);
+            if pos.y < eye.block().y && closing > 0.12 && gap < reach + 0.3 + closing * 4.
+                && open(w, eye, t.eye()) && s.attack_strength >= 0.8 {
+                return None;
+            }
             // Return to normal combat periodically if the server refuses
             // block changes. A held input is never a break confirmation.
             if s.tick.saturating_sub(since) % 60 < 40 {
-                return self.cut_web(s, w, pos);
+                return self.cut_web(s, w, pos, t);
             }
         }
         if t.fuse_lit || s.health <= 6.0 || !gap.is_finite() {
@@ -749,6 +765,13 @@ impl Tactics {
             _ => return None,
         };
         let slot = usable(s, item)?;
+        // Switching away from a charged sword throws away the first hit.
+        // In player fights fit the swap into the start of melee recovery,
+        // leaving time to draw the sword again before the next exchange.
+        if self.style == Cobweb && t.is_player && s.attack_strength > 0.42
+            && s.held().is_some_and(|it| inventory::is_weapon(&it.id)) {
+            return None;
+        }
         // A trap already holding the target should not spend another stack.
         if w.block(t.pos.block())
             .is_some_and(|b| matches!((self.style, b.id.as_str()), (Cobweb, "cobweb") | (Fire, "fire" | "soul_fire")))
@@ -763,7 +786,11 @@ impl Tactics {
             (0, step.z.signum() as i32)
         };
         let cells = [cell, cell.offset(dx, 0, dz), cell.offset(-dz, 0, dx), cell.offset(dz, 0, -dx)];
-        for p in cells {
+        // Knockback can move the projected cell out of reach while the
+        // current cell is screened by the player. Cover their return lane.
+        let return_lane = (self.style == Cobweb && t.is_player)
+            .then(|| t.pos.block().offset(dx, 0, dz));
+        for p in cells.into_iter().chain(return_lane) {
             let pos = p.bottom_center();
             if pos.distance(s.pos) < 1.45
                 || pos.distance(s.eye()) > if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 }
@@ -796,7 +823,11 @@ impl Tactics {
             };
             self.active = self.style;
             self.action = "aim_placement";
-            if self.aim(s, &mut c, pos) && select(s, &mut c, slot) {
+            let aligned = self.aim(s, &mut c, pos);
+            if !aligned && self.style != Cobweb {
+                return Some(c);
+            }
+            if select(s, &mut c, slot) && aligned {
                 c.use_click = true;
                 self.uses += 1;
                 self.action = "place";
@@ -1715,6 +1746,94 @@ mod tests {
             sim.tick += 30;
             sim.entities[0].pos.z += 0.2;
             assert!(!step(&mut b, &sim).attack_click);
+        }
+    }
+
+    #[test]
+    fn lone_wounded_opponent_does_not_pin_ordered_fighter_at_six_blocks() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(5.86);
+            sim.health = 4.88;
+            sim.entities[0].is_player = true;
+            sim.entities[0].health = Some(8.66);
+            sim.give(0, "diamond_sword", 1);
+            sim.world.set(sim.entities[0].pos.block(), "cobweb");
+            bot.configure(Some(mode), Some("cobweb")).unwrap();
+            for tick in 0..80 {
+                let c = step(&mut bot, &sim);
+                if tick == 0 {
+                    assert!(c.forward < 0.);
+                }
+                sim.apply(&c);
+                if !sim.attacks.is_empty() { break; }
+            }
+            assert_eq!(sim.attacks.first().and_then(|a| a.1), Some(1), "{mode} {:?}", sim.pos);
+        }
+    }
+
+    #[test]
+    fn legit_closes_during_both_quarter_turns_without_exceeding_aim_limits() {
+        for yaw in [-90., 90.] {
+            let (mut sim, mut bot) = setup(7.);
+            sim.entities[0].is_player = true;
+            sim.give(0, "diamond_sword", 1);
+            sim.yaw = yaw;
+            let c = step(&mut bot, &sim);
+            assert_eq!(bot.state, "tracking");
+            assert!((c.yaw.unwrap() - yaw).abs() <= 34.);
+            assert!(!c.attack_click && c.forward > 0. && c.strafe != 0.);
+            sim.apply(&c);
+            assert!(sim.pos.distance(sim.entities[0].pos) < 7.);
+        }
+    }
+
+    #[test]
+    fn web_user_opens_with_charged_strike_then_places_during_recovery() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(5.);
+            sim.entities[0].is_player = true;
+            sim.entities[0].vel.z = -0.24;
+            sim.give(0, "diamond_sword", 1);
+            sim.give(1, "cobweb", 4);
+            bot.configure(Some(mode), Some("cobweb")).unwrap();
+            let first = step(&mut bot, &sim);
+            assert!(first.forward > 0. && first.select.is_none() && !first.use_click);
+            sim.tick += 1;
+            sim.entities[0].pos.z = 3.6;
+            let hit = step(&mut bot, &sim);
+            assert!(hit.attack_click && !hit.use_click, "{mode}");
+            sim.apply(&hit);
+            sim.entities[0].pos.z = 4.2;
+            sim.entities[0].vel.z = 0.15;
+            let swap = step(&mut bot, &sim);
+            assert_eq!(swap.select, Some(1));
+            sim.apply(&swap);
+            let place = step(&mut bot, &sim);
+            assert!(place.use_click && !place.attack_click, "{mode} {place:?}");
+            sim.apply(&place);
+            assert_eq!(step(&mut bot, &sim).select, Some(0));
+        }
+    }
+
+    #[test]
+    fn foot_web_tracks_incoming_rush_but_cuts_when_opponent_stops() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(3.95);
+            sim.entities[0].is_player = true;
+            sim.entities[0].vel.z = -0.24;
+            sim.give(0, "diamond_sword", 1);
+            sim.world.set(BlockPos::new(0,64,0), "cobweb");
+            bot.configure(Some(mode), Some("sword")).unwrap();
+            let c = step(&mut bot, &sim);
+            assert!(c.pitch.unwrap().abs() < 20. && !c.attack_hold);
+            sim.entities[0].vel.z = 0.;
+            for _ in 0..10 {
+                let c = step(&mut bot, &sim);
+                assert!(c.yaw.unwrap().abs() < 1.);
+                sim.apply(&c);
+                if sim.broken > 0 { break; }
+            }
+            assert_eq!(sim.broken, 1);
         }
     }
 

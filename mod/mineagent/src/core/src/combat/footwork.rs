@@ -76,9 +76,17 @@ impl Motion {
             return true;
         }
         let at = *self.reset_at.get_or_insert(s.tick);
+        let elapsed = s.tick.saturating_sub(at);
         self.close_out = match t.health {
-            Some(hp) => hp <= s.health + s.absorption + 1.5,
-            None => s.tick.saturating_sub(at) >= 18,
+            Some(hp) => {
+                // A modest deficit against an immobilized opponent used to
+                // bounce forever across the six-block retreat threshold.
+                // Reset first, then re-engage a lone target on a full charge.
+                let deficit = hp - (s.health + s.absorption);
+                deficit <= 1.5 || (deficit <= 4.5 && elapsed >= 28
+                    && s.hurt_time == 0 && s.attack_strength >= 0.95)
+            }
+            None => elapsed >= 18,
         };
         !self.close_out
     }
