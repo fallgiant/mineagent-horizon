@@ -79,6 +79,10 @@ struct Recovery {
     last_gate: Option<&'static str>,
     last_strength: f32,
     gone: bool,
+    last_hull: Option<Vec3>,
+    gone_tick: Option<u64>,
+    pickup_pulses: u8,
+    last_pulse: Option<u64>,
     settling: bool,
     status: Option<&'static str>,
 }
@@ -590,6 +594,8 @@ impl Boat {
                         .with("clicks", self.recovery.clicks)
                         .with("lastClickTick", self.recovery.last_click)
                         .with("hullGone", self.recovery.gone)
+                        .with("lastHull", self.recovery.last_hull.map(Vec3::arr))
+                        .with("pickupPulses", self.recovery.pickup_pulses)
                 }),
             )
             .with("lastRecovery", self.last_recovery.clone())
@@ -1280,6 +1286,67 @@ impl Boat {
         self.finish(s, "landed")
     }
 
+    // A hull breaks at the waterline and its drop has random horizontal
+    // motion. Close just the dry part of the gap, never follow arbitrary
+    // item entities. Prime sneak before each short move and let it coast.
+    fn pickup_step(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        let r = &mut self.recovery;
+        let Some(hull) = r.last_hull else { return };
+        if r.clicks < 8
+            || s.sprinting
+            || !s.vel.is_finite()
+            || s.item(crate::snapshot::ARMOR_FEET + 1)
+                .is_some_and(|i| i.enchant("swift_sneak") != 0)
+            || s.entities
+                .iter()
+                .filter(|e| e.alive && e.short_kind() == "item" && e.pos.distance(s.pos) < 3.)
+                .count()
+                > 1
+        {
+            return;
+        }
+        let delta = hull.sub(s.pos).horizontal();
+        if !(0.9..=2.25).contains(&delta.length()) {
+            return;
+        }
+        let since = *r.gone_tick.get_or_insert(s.tick);
+        let yaw = yaw_of(delta);
+        c.yaw = Some(yaw);
+        c.sneak = true;
+        if s.tick.saturating_sub(since) < 2
+            || r.pickup_pulses >= 3
+            || r.last_pulse.is_some_and(|t| s.tick.saturating_sub(t) < 4)
+            || s.vel.horizontal_length() > 0.008
+            || wrap_degrees(yaw - s.yaw).abs() > 2.
+        {
+            return;
+        }
+        // One normal sneak impulse travels about 0.065 blocks including
+        // drag. Allow extra coast and check all corners on the same level.
+        let end = s
+            .pos
+            .add(s.vel.horizontal().scale(3.))
+            .add(delta.normalize().scale(0.105));
+        if end.distance(r.anchor) > 0.25
+            || hazard(s, end)
+            || ![s.pos, end].into_iter().all(|p| {
+                [-0.31, 0.31].into_iter().all(|dx| {
+                    [-0.31, 0.31].into_iter().all(|dz| {
+                        let q = p.add(Vec3::new(dx, 0.001, dz)).block();
+                        dry(w, q)
+                            && w.block(q.down())
+                                .is_some_and(|b| !b.id.ends_with("ice") && b.id != "slime_block")
+                    })
+                })
+            })
+        {
+            return;
+        }
+        r.last_pulse = Some(s.tick);
+        r.pickup_pulses += 1;
+        c.forward = 1.;
+    }
+
     // Stay on stable land. Only click the exact empty hull we deployed,
     // after a fresh dismount. Never follow an item into the water.
     fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) -> Controls {
@@ -1347,6 +1414,7 @@ impl Boat {
             if count + 1 != self.count {
                 return self.end_recovery(s, "unexpected_inventory");
             }
+            self.pickup_step(s, w, &mut c);
             return c;
         };
         if self.recovery.settling {
@@ -1426,6 +1494,7 @@ impl Boat {
         } else {
             c.attack_click = true;
             r.clicks += 1;
+            r.last_hull = Some(hull.pos);
             r.last_click = Some(s.tick);
             "click"
         });
@@ -2496,6 +2565,52 @@ mod tests {
             assert_eq!(trace.i("clicks"), Some(hits));
             assert_eq!(trace.i("lastClickTick"), Some(last.unwrap() as i64));
             assert_eq!(trace.b("hullGone"), Some(true));
+        }
+    }
+
+    #[test]
+    fn drifted_drop_gets_only_short_sneaking_steps_after_the_hull_disappears() {
+        for (edge, slippery, expect_move) in [
+            (0.585, false, true),
+            (0.35, false, false),
+            (0.585, true, false),
+        ] {
+            let (mut b, mut s, mut w) = landing_fixture(true);
+            s.pos.z = 40. + edge;
+            if slippery {
+                w.set(s.feet().down(), "ice");
+            }
+            let anchor = s.pos;
+            let aim = b.tick(&s, &w).unwrap();
+            s.yaw = aim.yaw.unwrap();
+            s.pitch = aim.pitch.unwrap();
+            for _ in 0..8 {
+                s.tick += 5;
+                let c = b.tick(&s, &w).unwrap();
+                assert!(c.attack_click && !c.moving());
+            }
+            s.entities.clear();
+            s.empty_boat_ids.clear();
+            let mut pulses = 0;
+            for i in 0..20 {
+                s.tick += 1;
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!c.attack_click && !c.attack_hold && !c.jump && !c.sprint);
+                if c.moving() {
+                    assert!(i >= 2 && c.sneak && c.forward > 0.);
+                    pulses += 1;
+                }
+                s.vel.z -= 0.03 * c.forward as f64;
+                s.pos.z += s.vel.z;
+                s.vel.z *= 0.546;
+                assert!(s.pos.z >= 40.30 && s.pos.distance(anchor) <= 0.25);
+            }
+            assert_eq!(pulses > 0, expect_move);
+            assert!(pulses <= 3 && b.last_recovery.is_none());
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            s.tick += 1;
+            let c = b.tick(&s, &w).unwrap();
+            assert!(!c.moving() && !c.attack_click && b.last_recovery.is_some());
         }
     }
 
