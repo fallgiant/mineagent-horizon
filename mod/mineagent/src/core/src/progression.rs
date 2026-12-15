@@ -1227,18 +1227,36 @@ impl<'a> Survey<'a> {
         })
     }
 
+    fn lake_scout(water: bool) -> Json {
+        advice("scout", "Survey safe surface banks before committing to a diamond mine.",
+            &["Fall back to a diamond pick after the search budget"])
+            .with("lookFor", vec![if water { "lava" } else { "water" }])
+            .with("seekLake", true)
+    }
+
     // Avoid a diamond detour only when the local bank offers enough sources.
     // Take water opportunistically on the approach, before reaching the lake.
     fn direct_frame(&mut self) -> Option<Json> {
         let s = self.s;
-        if !self.speedcast || s.health < 12. || s.food < 10 || s.on_fire || !s.on_ground
-            || s.in_lava || s.in_water || short(&s.dimension) != "overworld"
+        if !self.speedcast || s.health < 12. || s.food < 10 || s.on_fire
+            || s.in_lava || short(&s.dimension) != "overworld"
         {
             return None;
         }
         let water = s.count("water_bucket") > 0;
         let buckets = s.count("bucket");
+        let needed = if water { 1 } else { 2 };
         let searching = self.lake_route();
+        if !s.on_ground || s.in_water {
+            // A navigation handoff can land between jumping and touching
+            // down. Casting needs dry footing, but a temporary loss of it
+            // must not turn a funded lake survey into a diamond-pick bill.
+            return (searching && !s.gliding && s.vehicle.is_none()
+                && buckets >= needed
+                && s.count("flint_and_steel") > 0
+                && crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS)
+                .then(|| Self::lake_scout(water));
+        }
         if searching && s.count("iron_ingot") < self.lake_iron() {
             // Stay on iron even one ingot short. A water detour or diamond
             // survey would take us away from the mine before ignition is funded.
@@ -1268,7 +1286,6 @@ impl<'a> Survey<'a> {
             p.y == s.feet().y - 1 && self.world.block(p).is_some_and(|b|
                 b.fluid == crate::blocks::Fluid::Lava { source: true })
         }).take(10).count();
-        let needed = if water { 1 } else { 2 };
         if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3
             && (searching || self.near("water").is_some())) {
             return Some(self.need("bucket", buckets + 1));
@@ -1284,10 +1301,7 @@ impl<'a> Survey<'a> {
                 return Some(ignition.with("seekLake", true));
             }
             if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
-                return Some(advice("scout", "Survey safe surface banks before committing to a diamond mine.",
-                    &["Fall back to a diamond pick after the search budget"])
-                    .with("lookFor", vec![if water { "lava" } else { "water" }])
-                    .with("seekLake", true));
+                return Some(Self::lake_scout(water));
             }
         }
         if sources < 10 && !searching {
@@ -2375,6 +2389,51 @@ mod tests {
         assert_eq!(go(&s,&w,a.clone()).s("stage"),Some("combat"));
         s.inventory[3] = None;
         assert_eq!(go(&s,&w,a).s("stage"),Some("armor"));
+    }
+
+    #[test]
+    fn funded_lake_handoffs_do_not_start_an_iron_stair_during_a_jump_or_swim() {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("shield", 1), ("iron_chestplate", 1),
+            ("cooked_porkchop", 1), ("water_bucket", 1), ("bucket", 1),
+            ("flint_and_steel", 1), ("cobblestone", 64), ("crafting_table", 1),
+        ]);
+        s.inventory[0].as_mut().unwrap().damage = 97;
+        let a = mining("dragon").with("freshWorld", true).with("fastStart", true).with("surveyLakes", true);
+        let w = GridWorld::flat();
+        for (ground, wet) in [(true,false), (false,false), (false,true), (true,true)] {
+            s.on_ground = ground;
+            s.in_water = wet;
+            let plan = go(&s, &w, a.clone());
+            let step = next(&plan);
+            assert_eq!(step.b("seekLake"), Some(true), "{plan}");
+            assert_eq!(step.get("lookFor"), Some(&Json::from(vec!["lava"])));
+            assert!(step.get("tool").is_none());
+        }
+        s.in_water = false;
+        s.on_ground = false;
+        assert_eq!(go(&s,&w,a.clone().with("surveyLakes", false)).s("stage"),Some("iron"));
+        s.fall_distance = 6.;
+        assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("escape"));
+    }
+
+    #[test]
+    fn no_bucket_click_before_landing_and_no_shortcut_without_supplies() {
+        let mut s = snapshot(&[("stone_pickaxe",1), ("bucket",2), ("flint_and_steel",1), ("dirt",40)]);
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(-2,63,0),"water");
+        let a = mining("portal").with("surveyLakes",true);
+        s.on_ground = false;
+        let plan = go(&s,&w,a.clone());
+        assert_eq!(next(&plan).get("lookFor"),Some(&Json::from(vec!["water"])));
+        assert!(next(&plan).get("operation").is_none());
+        for slot in 1..=3 {
+            let old = s.inventory[slot].take();
+            assert_ne!(next(&go(&s,&w,a.clone())).b("seekLake"),Some(true));
+            s.inventory[slot] = old;
+        }
+        s.on_ground = true;
+        assert_eq!(next(&go(&s,&w,a)).s("operation"),Some("fill_bucket"));
     }
 
     #[test]
