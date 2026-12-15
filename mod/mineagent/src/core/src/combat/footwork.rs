@@ -59,9 +59,11 @@ impl Motion {
     // A mirrored duel cannot progress if both players back away at the
     // same HP threshold. Only a specific fight order permits recommitting.
     // When the server hides other players' health, take a short reset first.
-    pub fn withdraw(&mut self, s: &Snapshot, t: &EntityInfo, ordered: bool, can_heal: bool) -> bool {
+    pub fn withdraw(&mut self, s: &Snapshot, t: &EntityInfo, ordered: bool, can_heal: bool, meal: bool) -> bool {
         self.close_out = false;
-        if s.health > 6. {
+        // The caller revalidates the short forage order and footing on
+        // every tick and holds still instead of following a fleeing mob.
+        if s.health > 6. || (meal && ordered && !can_heal && !t.is_player && !t.hostile) {
             self.reset_at = None;
             return false;
         }

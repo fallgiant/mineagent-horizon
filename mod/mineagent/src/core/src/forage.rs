@@ -31,6 +31,7 @@ pub struct Forage {
     food_miss: Option<u64>,
     empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
     pub(crate) allow_kitchen: bool,
+    emergency_orders: std::collections::VecDeque<u64>,
     pending_leg: Option<(BlockPos, BlockPos)>,
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
     surveys: std::collections::VecDeque<BlockPos>,
@@ -354,6 +355,87 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool) -> Option<(&'a E
     None
 }
 
+// The campaign enables this only during fresh solo provisioning. Keep
+// both the approach and the pickup on a continuous, level, visible shelf.
+pub(crate) const EMERGENCY_MEAL: &str = "mineagent:emergency_meal:";
+
+fn quiet_shelf(s: &Snapshot, w: &dyn BlockView, at: Vec3) -> bool {
+    if !s.in_world || s.dead || s.creative || !s.on_ground || s.in_water || s.in_lava
+        || s.eye_in_water || s.on_fire || s.gliding || s.vehicle.is_some()
+        || s.screen_open || s.menu.is_some() || s.using_item || s.hurt_time != 0
+        || s.damage_taken > 0. || s.fall_distance > 0. || s.air < 270
+        || !s.pos.is_finite() || !at.is_finite() || at.distance(s.pos) > 7.
+        || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id, &s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player"
+            || e.alive && (e.hostile || e.fuse_lit || e.targeting_me
+                || matches!(e.short_kind(), "arrow" | "spectral_arrow" | "trident" | "small_fireball" | "fireball"))
+                && (!e.pos.is_finite() || e.pos.distance(s.pos).min(e.pos.distance(at)) < 16.))
+    { return false; }
+    let f = s.feet();
+    if at.block().y != f.y || (s.pos.y - f.y as f64).abs() > 0.05 { return false; }
+    let pad = |q: BlockPos| safe(w, q) && w.block(q.down()).is_some_and(|b|
+        b.full() && !b.falls && !b.id.ends_with("_leaves") && !b.id.ends_with("ice")
+            && !matches!(b.id.as_str(), "slime_block" | "honey_block"));
+    let delta = at.sub(s.pos);
+    let steps = (delta.length() * 4.).ceil().max(1.) as i32;
+    let mut prev = None;
+    for i in 0..=steps {
+        let p = s.pos.add(delta.scale(i as f64 / steps as f64)).block();
+        if prev == Some(p) { continue; }
+        if p.y != f.y || ![(0,0),(1,0),(-1,0),(0,1),(0,-1)].iter()
+            .all(|&(x,z)| pad(p.offset(x,0,z))) { return false; }
+        prev = Some(p);
+    }
+    true
+}
+
+fn emergency_prey<'a>(s: &'a Snapshot, w: &dyn BlockView, target: Option<i32>)
+    -> Option<(&'a EntityInfo, &'static str)>
+{
+    if !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !s.pos.is_finite() || !(s.health > 4. && s.health <= 6.) || s.food > 14
+        || s.inventory.iter().flatten().any(|i| i.count > 0 && i.short() != "chicken"
+            && inventory::food_value(&i.id).is_some())
+    { return None; }
+    hunt_candidates(s, w, 0.0..=7., false).into_iter()
+        .filter(|(e, _, _)| target.is_none_or(|id| id == e.id)
+            && matches!(e.short_kind(), "sheep" | "cow" | "pig") && !e.fuse_lit)
+        .take(4)
+        .find(|(e, _, _)| line_of_sight(w, s.eye(), e.eye()) && quiet_shelf(s, w, e.pos))
+        .map(|(e, _, drop)| (e, drop))
+}
+
+pub(crate) fn emergency_in_reach(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    e.pos.distance(s.pos) <= 2.8 && emergency_prey(s, w, Some(e.id))
+        .is_some_and(|(live, _)| live.uuid == e.uuid)
+}
+
+impl Forage {
+    fn emergency_meal(&self, s: &Snapshot, w: &dyn BlockView) -> Option<(&'static str, Action)> {
+        if !self.allow_kitchen
+            || self.emergency_orders.iter().filter(|&&t| t <= s.tick && s.tick-t < 160).count() >= 3
+        { return None; }
+        let (animal, drop) = emergency_prey(s, w, None)?;
+        if animal.pos.distance(s.pos) <= 2.8 {
+            return Some((drop, ("combat.start_entity".into(), Json::obj()
+                .with("uuid", animal.uuid.as_str()).with("continuous", false).with("allowAerial", false)
+                .with("requestId", format!("{EMERGENCY_MEAL}{}", s.millis))
+                .with("seconds", 2).with("mode", "legit").with("style", "sword"))));
+        }
+        let goal = crate::path::Goal::Block(animal.pos.block());
+        let path = crate::path::plan(&dry_context(w), s.feet(), &goal, 96);
+        if !safe_route(s, w, &path) || path.moves.len() > 8 { return None; }
+        for m in path.moves {
+            if !matches!(m.kind, crate::path::MoveKind::Traverse | crate::path::MoveKind::Diagonal)
+                || !quiet_shelf(s, w, m.to.bottom_center()) { return None; }
+            if m.to.bottom_center().distance(animal.pos) <= 2.4 {
+                return Some((drop, walk(m.to, 0.)));
+            }
+        }
+        None
+    }
+}
+
 impl Forage {
     // Dragon provisioning already obtains the furnace ingredients when it
     // sees raw chicken. Only rely on that follow-up in an opted-in campaign
@@ -374,7 +456,10 @@ impl Forage {
     }
 
     pub(crate) fn hunt_available(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
-        if !s.health.is_finite() || s.health < 6. || near_threat(s, s.pos) {
+        if s.health <= 6. {
+            return self.emergency_meal(s, w).is_some();
+        }
+        if !s.health.is_finite() || near_threat(s, s.pos) {
             return false;
         }
         let kitchen = self.can_cook_chicken(s);
@@ -881,6 +966,9 @@ impl Forage {
             })
             .min_by(|a, b| a.pos.distance_sqr(source.at).total_cmp(&b.pos.distance_sqr(source.at)))?;
         let p = item.pos.block();
+        if s.health <= 6. && source.animal.is_some()
+            && (!quiet_shelf(s, w, p.bottom_center()) || !line_of_sight(w, s.eye(), item.pos))
+        { return None; }
         let target = if line_of_sight(w, s.eye(), item.pos) && approach(s, w, p.bottom_center()) {
             p
         } else if w.block(p).is_some_and(|b| b.id == "sweet_berry_bush") {
@@ -938,7 +1026,7 @@ impl Forage {
             .max()
             .unwrap_or(0);
         if edible > 0 { self.empty_ground.clear(); }
-        if s.food < 18 && edible > 0 && (s.food <= 6 || edible >= 4) {
+        if s.food < 18 && edible > 0 && (s.health <= 6. || s.food <= 6 || edible >= 4) {
             return Some(("player.eat".into(), Json::obj()));
         }
         if let Some(action) = self.collect(s, w) {
@@ -961,7 +1049,9 @@ impl Forage {
             .as_ref()
             .filter(|r| r.animal.is_none() && r.uses >= 3)
             .map(|r| r.at.block());
-        if let Some((p, side, fruit)) = berries(s, w, skip) {
+        if let Some((p, side, fruit)) = berries(s, w, skip)
+            && (s.health > 6. || interact::reachable(s, p) && s.feet().dist_sqr(p) <= 4)
+        {
             if !interact::reachable(s, p) || s.feet().dist_sqr(p) > 4 {
                 if s.health < 6. || side == s.feet() {
                     return None;
@@ -983,8 +1073,15 @@ impl Forage {
             }
             return Some(("world.use_block".into(), coords(p)));
         }
-        if s.health < 6. {
-            return None;
+        if s.health <= 6. {
+            let (drop, action) = self.emergency_meal(s, w)?;
+            if let Some(uuid) = action.1.s("uuid") {
+                let animal = s.entities.iter().find(|e| e.uuid == uuid)?;
+                self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
+            }
+            if self.emergency_orders.len() == 3 { self.emergency_orders.pop_front(); }
+            self.emergency_orders.push_back(s.tick);
+            return Some(action);
         }
         let can_cook = self.can_cook_chicken(s);
         let Some((animal, drop)) = hunt(s, w, can_cook) else {
@@ -1038,6 +1135,69 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    #[test]
+    fn wounded_hungry_solo_survivor_can_approach_then_recheck_a_passive_meal() {
+        for animal in ["cow", "pig", "sheep"] {
+            let (mut s, w) = fixture();
+            s.health = 5.41;
+            s.entities = vec![entity(animal, 22, 6)];
+            let mut f = Forage::default();
+            assert!(!f.hunt_available(&s, &w));
+            f.allow_kitchen = true;
+            assert!(f.hunt_available(&s, &w));
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            for key in ["allowBreak", "allowPlace", "allowWater", "allowParkour", "allowSprint"] {
+                assert_eq!(args.b(key), Some(false));
+            }
+            s.pos.x = args.i("x").unwrap() as f64 + 0.5;
+            s.entities[0].custom_named = true;
+            assert!(f.next(&s, &w).is_none());
+            s.entities[0].custom_named = false;
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(args.s("uuid"), Some("22"));
+            assert_eq!(args.i("seconds"), Some(2));
+            assert_eq!(args.b("continuous"), Some(false));
+            assert!(f.next(&s, &w).is_some());
+            assert!(f.next(&s, &w).is_none());
+            s.inventory[0] = Some(Item::new("mutton", 1));
+            assert_eq!(f.next(&s, &w).unwrap().0, "player.eat");
+        }
+    }
+
+    #[test]
+    fn emergency_meal_rejects_drops_threats_protected_animals_and_raw_chicken() {
+        for reason in ["cliff", "wall", "lava", "pet", "baby", "player", "danger",
+                       "airborne", "hurt", "chicken", "fed", "weak", "distant"] {
+            let (mut s, mut w) = fixture();
+            let mut f = Forage::default();
+            f.allow_kitchen = true;
+            s.health = 5.41;
+            s.entities = vec![entity("sheep", 1, 6)];
+            match reason {
+                "cliff" => w.set(s.feet().offset(2, -1, 1), "air"),
+                "wall" => w.set(s.feet().offset(3, 1, 0), "stone"),
+                "lava" => w.set(s.feet().offset(3, -1, 0), "lava"),
+                "pet" => s.entities[0].tamed = true,
+                "baby" => s.entities[0].height = 0.6,
+                "player" => s.entities.push(entity("player", 2, -8)),
+                "danger" => s.entities.push(EntityInfo { hostile: true, ..entity("skeleton", 3, -13) }),
+                "airborne" => s.on_ground = false,
+                "hurt" => s.damage_taken = 0.1,
+                "chicken" => {
+                    s.entities[0] = EntityInfo { width: 0.4, height: 0.7, ..entity("chicken", 4, 2) };
+                    s.inventory[0] = Some(Item::new("chicken", 1));
+                }
+                "fed" => s.food = 18,
+                "weak" => s.health = 4.,
+                _ => s.entities[0].pos.x = 8.5,
+            }
+            assert!(!f.hunt_available(&s, &w), "{reason}");
+            assert!(f.next(&s, &w).is_none(), "{reason}");
+        }
     }
 
     #[test]

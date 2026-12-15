@@ -388,6 +388,20 @@ impl Combat {
             return None;
         }
         let target = self.choose_target(s, trust).cloned();
+        // A hungry, wounded survivor may take a stationary meal opportunity.
+        // Never turn this into a pursuit or use the last known position.
+        let meal = self.order.as_ref().is_some_and(|o|
+            o.request_id.as_deref().is_some_and(|id| id.starts_with(crate::forage::EMERGENCY_MEAL)));
+        if meal && !(self.tactics.style == Style::Sword && self.tactics.mode == Mode::Legit
+            && self.order.as_ref().is_some_and(|o| !self.paused && !o.allow_aerial && !o.continuous
+                && o.request_id == Some(format!("{}{}", crate::forage::EMERGENCY_MEAL, o.started_ms))
+                && o.deadline_ms == o.started_ms.checked_add(2000)
+                && target.as_ref().is_some_and(|e| o.target.matches(e)
+                    && crate::forage::emergency_in_reach(s, world, e))))
+        {
+            self.stop(true, "forage_changed");
+            return None;
+        }
         let Some(mut target) = target else {
             return self.lost_target(s, world);
         };
@@ -458,7 +472,7 @@ impl Combat {
             return Some(c);
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
-        if let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
+        if !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
                 return Some(Controls::idle());
@@ -477,7 +491,7 @@ impl Combat {
         }
         let withdraw = self
             .motion
-            .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some());
+            .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
         let eye = s.eye();
         let reach = if s.entity_reach > 0.0 { s.entity_reach } else { 3.0 };
         let bbox = target.aabb();
@@ -509,7 +523,7 @@ impl Combat {
         if !aligned {
             self.state = "tracking";
             self.movement = "turning";
-            c.use_hold = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+            c.use_hold = !meal && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
             // Keep the bounded camera turn, but begin closing on a checked
             // diagonal immediately instead of giving away the opening stride.
             let approach = explicit && distance < 11. && distance >= 5.
@@ -703,7 +717,7 @@ impl Combat {
             && impact.is_none_or(|at| s.tick > at.saturating_add(1));
         let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
             && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
-        let guard_now = shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
+        let guard_now = !meal && shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
@@ -750,6 +764,11 @@ impl Combat {
             self.nav.stop();
             self.cover.steer(s, &mut c);
             self.movement = "low_cover";
+            return Some(c);
+        }
+        if meal {
+            self.nav.stop();
+            self.movement = "forage_hold";
             return Some(c);
         }
         // Movement: retreat from lit creepers and at low health; direct footwork when close
@@ -1158,6 +1177,39 @@ mod tests {
         let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
         s.entities.push(zombie(7, Vec3::new(2.5, 64., 0.5)));
         (combat, s)
+    }
+
+    #[test]
+    fn emergency_forage_holds_still_and_stops_before_unverified_pursuit() {
+        let (mut combat, mut s) = receipt_fixture(false);
+        let mut w = GridWorld::flat();
+        s.health = 5.41;
+        s.food = 11;
+        s.entities[0] = EntityInfo {
+            id: 7, uuid: "z-7".into(), kind: "minecraft:sheep".into(), alive: true,
+            width: 0.9, height: 1.3, pos: Vec3::new(2.5, 64., 0.5), ..Default::default()
+        };
+        let mut food = crate::forage::Forage::default();
+        food.allow_kitchen = true;
+        let (_, args) = food.next(&s, &w).unwrap();
+        let order = combat.order.as_mut().unwrap();
+        order.request_id = Some(args.s("requestId").unwrap().into());
+        order.deadline_ms = Some(2000);
+        combat.configure(Some("legit"), Some("sword")).unwrap();
+        let mut struck = false;
+        for _ in 0..20 {
+            let c = combat.tick(&s, &w, &NoTrust).unwrap();
+            assert!(!c.moving() && !c.jump && !c.use_hold);
+            s.yaw = c.yaw.unwrap_or(s.yaw);
+            s.pitch = c.pitch.unwrap_or(s.pitch);
+            s.tick += 1;
+            s.millis += 50;
+            if c.attack_click { struck = true; break; }
+        }
+        assert!(struck);
+        w.set(s.feet().offset(1, -1, 0), "air");
+        assert!(combat.tick(&s, &w, &NoTrust).is_none());
+        assert!(combat.order.is_none());
     }
 
     #[test]
