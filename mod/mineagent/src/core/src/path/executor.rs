@@ -212,7 +212,7 @@ impl Navigator {
                 from: m.from, to: m.to, kind: m.kind, until: s.tick.saturating_add(200)
             });
         }
-        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
+        let bt = |b: &BlockInfo| inventory::route_break_ticks(s, b);
         let ctx = self.context(s, world, &bt);
         self.planned_at = s.tick;
         self.planned_danger = if self.settings.avoid_hostiles { Danger::nearby(s) } else { Vec::new() };
@@ -324,7 +324,7 @@ impl Navigator {
             return self.tick(s, world);
         }
         let m = self.moves[self.index].clone();
-        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
+        let bt = |b: &BlockInfo| inventory::route_break_ticks(s, b);
         let ctx = self.context(s, world, &bt);
         // Recheck before a commitment. A mid-air parkour or fall cannot be
         // safely cancelled, but ground movement and digging can be stopped.

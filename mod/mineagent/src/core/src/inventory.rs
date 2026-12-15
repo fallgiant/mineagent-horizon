@@ -231,6 +231,17 @@ pub fn best_tool_for(s: &Snapshot, block: &BlockInfo) -> Option<usize> {
     best.filter(|(_, t)| *t < hand).map(|(i, _)| i)
 }
 
+pub(crate) fn route_break_ticks(s: &Snapshot, block: &BlockInfo) -> Option<f64> {
+    // An incidental shortcut must not breach a dungeon, stronghold or
+    // portal. Explicit mining still uses the ordinary harvest policy.
+    if matches!(block.id.as_str(), "mossy_cobblestone" | "spawner" | "chest" | "trapped_chest"
+        | "end_portal_frame" | "reinforced_deepslate" | "crying_obsidian" | "obsidian")
+    {
+        return None;
+    }
+    best_break_ticks(s,block)
+}
+
 pub fn best_break_ticks(s: &Snapshot, block: &BlockInfo) -> Option<f64> {
     let hand = break_ticks(block, "minecraft:air")?;
     let tool = best_tool_for(s, block).and_then(|i| s.item(i)).and_then(|it| break_ticks(block, &it.id));

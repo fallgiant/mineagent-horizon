@@ -132,6 +132,31 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False, block
         cmd(f"fill {field.xyz(left)} {field.xyz(right)} air")
 
 
+def dungeon_exit(log):
+    """A rising mining route must bypass the intact dungeon floor."""
+    supply(stone_pickaxe=1)
+    field.tp(X+7,Y,Z)
+    ticks()
+    try:
+        cmd(f"fill {X-6} {Y} {Z-6} {X+6} {Y+3} {Z+6} stone")
+        cmd(f"fill {X-2} {Y+2} {Z-2} {X+2} {Y+2} {Z+2} mossy_cobblestone")
+        cmd(f"fill {X} {Y} {Z} {X} {Y+1} {Z} air")
+        for x,z in [(5,0),(-5,0),(0,5),(0,-5)]:
+            cmd(f"setblock {X+x} {Y+4} {Z+z} oak_log")
+        field.tp(X,Y,Z)
+        ticks()
+        stage=dict(goal="resource",item="oak_log",count=1,freshWorld=True,allowBreak=True,allowPlace=False)
+        execute(log,stage,"oak_log",1,90)
+        check(player()["health"]==20,player())
+        floor=ctl("blocks",X-2,Y+2,Z-2,X+2,Y+2,Z+2)["blocks"]
+        check(sum(p[3]=="minecraft:mossy_cobblestone" for p in floor)==25,"damaged floor")
+    finally:
+        guard()
+        field.tp(X+7,Y,Z)
+        ticks()
+        cmd(f"fill {X-6} {Y} {Z-6} {X+6} {Y+4} {Z+6} air")
+
+
 def swim_workshop(log):
     """A submerged start must reach dry land before placing a furnace."""
     supply(furnace=1,coal=1,raw_iron=1,stone_pickaxe=1)
@@ -334,7 +359,7 @@ def frame(log):
 
 
 if __name__=="__main__":
-    field.CASES={"swim_workshop":swim_workshop,"pocket":pocket,"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    field.CASES={"dungeon_exit":dungeon_exit,"swim_workshop":swim_workshop,"pocket":pocket,"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
     for turn in range(1,4):
         field.CASES[f"bootstrap_{turn}"]=lambda log,q=turn: bootstrap(log,q)
     for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:

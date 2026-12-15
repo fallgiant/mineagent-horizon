@@ -263,7 +263,7 @@ impl<'a> Survey<'a> {
         if self.pinned && interact::exposed_hit(self.world, self.s.eye(), p).is_some() {
             return true;
         }
-        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::best_break_ticks(self.s, b);
+        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(self.s, b);
         let mut ctx = PathContext::new(self.world, &hardness);
         ctx.allow_break = self.dig;
         ctx.allow_water = false;
@@ -289,7 +289,7 @@ impl<'a> Survey<'a> {
         if !self.dig || !self.s.on_ground || feet.y - p.y > 2 || !(id == "stone" || LOGS.contains(&id)) {
             return false;
         }
-        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::best_break_ticks(self.s, b);
+        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(self.s, b);
         let mut ctx = PathContext::new(self.world, &hardness);
         ctx.allow_water = false;
         ctx.allow_place = false;
@@ -1621,6 +1621,18 @@ mod tests {
         s.inventory[0] = None;
         s.food = 10;
         assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn gather_planner_does_not_cut_through_dungeon_floor() {
+        let mut w=GridWorld::flat();
+        let s=snapshot(&[("stone_pickaxe",1)]);
+        for x in -6..=6 { for z in -6..=6 {
+            w.set(BlockPos::new(x,66,z),"mossy_cobblestone");
+        }}
+        w.set(BlockPos::new(2,67,0),"oak_log");
+        let plan=go(&s,&w,resource("oak_log",1).with("pinnedGather",true).with("allowBreak",true));
+        assert_eq!(next(&plan).s("kind"),Some("scout"));
     }
 
     #[test]
