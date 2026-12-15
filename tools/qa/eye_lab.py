@@ -128,6 +128,16 @@ def verified_player(state):
 
 
 class Trial:
+    kit = KIT
+    policy = dict(goal="dragon", sightLimitedStronghold=True, allowBreak=False, allowPlace=False)
+    header = {}
+
+    def travel_sample(self, state, status, elapsed):
+        """Optional read-only evidence from a dedicated travel benchmark."""
+
+    def after_stop(self, target):
+        """Optional server validation after cancellation and the final audit."""
+
     def __init__(self, proc, game, seed):
         self.proc, self.game, self.seed = proc, game, seed
         self.epoch = None
@@ -165,7 +175,7 @@ class Trial:
         self.control("save", timeout=120)
         verify_save(self.game, self.seed)
         for command in ("gamemode survival @s", "difficulty normal",
-                        *(f"give @s {item} {n}" for item, n in KIT.items())):
+                        *(f"give @s {item} {n}" for item, n in self.kit.items())):
             self.guard()
             self.control("command", command)
         self.control("wait", 10)
@@ -173,7 +183,7 @@ class Trial:
               "Expected normal difficulty")
         check(self.guard()["gamemode"] == "survival", "Expected survival")
         inventory = self.control("inventory")
-        check({k.removeprefix("minecraft:"): v for k, v in inventory["counts"].items()} == KIT
+        check({k.removeprefix("minecraft:"): v for k, v in inventory["counts"].items()} == self.kit
               and inventory["carried"] is None, "Wrong starting inventory")
 
     def audit(self, cursors):
@@ -218,6 +228,7 @@ class Trial:
             check(status["active"] is True and not status.get("creativeSeen")
                   and not status.get("respawns"), "Campaign stopped or interrupted during travel")
             now = time.monotonic()
+            self.travel_sample(state, status, now-start)
             if now >= trace_at:
                 emit("travel", elapsed=now-start, player=player, remaining=distance, executor=self.executor(),
                      health=state["health"], food=state["food"], navigation=state["navigation"],
@@ -243,8 +254,7 @@ class Trial:
         previous = prior = None
         trace_at = start
         try:
-            self.native("agent.campaign_start", goal="dragon", sightLimitedStronghold=True,
-                        allowBreak=False, allowPlace=False)
+            self.native("agent.campaign_start", **self.policy)
             while time.monotonic() - start < seconds:
                 now = time.monotonic()
                 if now >= audit_at:
@@ -298,6 +308,8 @@ class Trial:
             self.audit(cursors)
             stopped = dict(player=player, remaining=remaining(player, prediction["target"]))
         emit("stopped", trace=cursors, **stopped)
+        if reach:
+            self.after_stop(prediction["target"])
         command = locate_command(origin)
         reply = self.control("command", command, timeout=120)
         emit("reference", command=command, chat=reply["chat"])
@@ -307,7 +319,7 @@ class Trial:
         return error
 
 
-def run(args):
+def run(args, *, trial_type=Trial):
     check(0 < args.seed < 2**63 and args.seconds > 0 and math.isfinite(args.max_error)
           and args.max_error >= 0, "Invalid benchmark parameters")
     display = private_display() if args.agent_display else {}
@@ -317,7 +329,7 @@ def run(args):
           "Wrong resources")
     reach = getattr(args, "reach", False)
     emit("trial", version=args.version, seed=str(args.seed), seconds=args.seconds, reach=reach,
-         maxError=args.max_error, kit=KIT)
+         maxError=args.max_error, kit=trial_type.kit, **trial_type.header)
     previous = mq.RUN
     CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
     check(CACHE.resolve() == CACHE and CACHE.stat().st_uid == os.getuid()
@@ -339,7 +351,7 @@ def run(args):
         mq.RUN = sockets
         try:
             wait_title(proc, NAME)
-            trial = Trial(proc, game, args.seed)
+            trial = trial_type(proc, game, args.seed)
             trial.setup()
             error = trial.measure(args.seconds, reach)
         finally:
@@ -353,11 +365,11 @@ def run(args):
     return error
 
 
-def audit_result(rows):
+def audit_result(rows, *, kit=KIT):
     """Replay scoring from one JSONL file. This checks consistency, not authenticity."""
     check(len(rows) >= 8 and rows[0]["event"] == "trial", "Missing trial header")
     trial = rows[0]
-    check(trial["kit"] == KIT and trial["seconds"] > 0 and math.isfinite(trial["maxError"]),
+    check(trial["kit"] == kit and trial["seconds"] > 0 and math.isfinite(trial["maxError"]),
           "Invalid trial policy")
     reach = trial.get("reach", False)
     check(type(reach) is bool, "Invalid reach policy")
