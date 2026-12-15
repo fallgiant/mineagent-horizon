@@ -107,3 +107,5 @@ The [one-gravel case](results/gravel.jsonl) obtained one verified flint from one
 ### Mirrored combat follow-up
 
 The [paired runs](results/paired-duels.jsonl) include all timeouts. Build f0cf92fcab89 won 13 of 32 bouts against 78429669397c, including none of eight crystal-ledge bouts. Build f1e30b92192c won 10 of 24 on a different set of kits, five per mode. It won six of eight crossbow-flank and four of eight guard-recovery bouts. Guard-volley yielded four losses and four timeouts. These bouts measure performance against the earlier controller only.
+
+Set `lakeSearchLegs` on a fresh-world or credits stage to limit surface searches for gravel, water and lava before conventional mining. It accepts 0–256 and defaults to 48. Setting it to zero disables extended searches. Immediately usable banks remain eligible unless `speedcast` is false. The campaign reports `lakeLegs` and resets it at each checkpoint. A climb out of a mine does not count as surface travel.

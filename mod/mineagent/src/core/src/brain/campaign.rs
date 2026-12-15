@@ -51,6 +51,11 @@ pub(super) struct Campaign {
     dimension: String,
 }
 impl Campaign {
+    fn survey_lakes(&self, args: &Json) -> bool {
+        let budget = args.i("lakeSearchLegs").unwrap_or(48) as u32;
+        args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
+            && self.lake_legs < budget
+    }
     fn reset_trade(&mut self) {
         self.barter = Default::default();
         self.bastion = Default::default();
@@ -80,6 +85,7 @@ impl Campaign {
             .with("complete", false)
             .with("steps", self.steps)
             .with("attempts", self.attempts)
+            .with("lakeLegs", self.lake_legs)
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
             .with("dimension", s.dimension.as_str())
@@ -139,6 +145,11 @@ impl Brain {
             _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
         };
         for (i, stage) in stages.iter().enumerate() {
+            if stage.get("lakeSearchLegs").is_some()
+                && !stage.f("lakeSearchLegs").is_some_and(|n| n.fract() == 0. && (0.0..=256.0).contains(&n))
+            {
+                return err("invalid_arguments", "Expected lakeSearchLegs from 0 through 256");
+            }
             if stage.get("failurePolicy").is_some()
                 && !matches!(stage.s("failurePolicy"), Some("recover" | "retry" | "stop"))
                 || stage.get("retryLimit").is_some()
@@ -703,10 +714,8 @@ impl Brain {
         let mut args = stage.with("pinnedGather", true);
         // Bound surface detours independently of the total campaign budget.
         // Even an unlucky desert must eventually return to conventional mining.
-        if c.lake_legs < 18 && args.b("explore") != Some(false)
-            && (credits || args.b("freshWorld") == Some(true))
-        {
-            args.set("surveyLakes", true);
+        if credits || args.b("freshWorld") == Some(true) {
+            args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
             args.set("speedcast", false);
@@ -814,6 +823,7 @@ impl Brain {
         c.index += 1;
         c.retries = 0;
         c.stage_failures = 0;
+        c.lake_legs = 0;
         c.entered = false;
         c.last_failure.clear();
         c.phase = "planning";
@@ -1058,6 +1068,9 @@ impl Brain {
             } else {
                 // Unknown, enclosed or swimming: do not chase a random XZ
                 // bearing. Reassess after the normal campaign backoff.
+                if seek_lake && c.stationary_surveys >= 2 {
+                    c.lake_legs = c.lake_legs.saturating_add(1);
+                }
                 c.last.set("strategy", "no_dry_forage_route");
                 c.phase = "retrying";
                 return;
@@ -1697,6 +1710,27 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn lake_budget_is_per_stage_and_respects_opt_out() {
+        for (legs, enabled) in [(0,false),(1,true),(256,true)] {
+            let (mut b, s, w) = fixture();
+            let stage = goal("credits").with("lakeSearchLegs",legs);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            assert_eq!(c.survey_lakes(&stage),enabled);
+            assert!(!c.survey_lakes(&stage.clone().with("surveyLakes",false)));
+            c.lake_legs = legs;
+            assert!(!c.survey_lakes(&stage));
+            b.checkpoint(&mut c,&s,Json::obj());
+            assert_eq!(c.lake_legs,0);
+        }
+        for bad in [-1., 1.5, 257.] {
+            let (mut b,s,w) = fixture();
+            let reply = b.call("agent.campaign_start",&goal("credits").with("lakeSearchLegs",bad),&s,&w);
+            assert_eq!(reply.s("error"), Some("invalid_arguments"));
+        }
+    }
+
     #[test]
     fn failed_furnace_relocates_without_excavating_an_unrelated_tunnel() {
         let (mut b, s, w) = fixture();
