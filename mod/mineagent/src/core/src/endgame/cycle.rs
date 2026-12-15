@@ -1,0 +1,812 @@
+//! One bounded window at the sealed End podium. No guessed beds, phase
+//! timers or scripted hits: every click still goes through the client pick.
+use super::*;
+use crate::{
+    geom::{Aabb, look_angles, wrap_degrees},
+    interact, inventory,
+    snapshot::{Controls, Crosshair, EntityInfo, Item},
+};
+
+#[derive(Clone, Copy)]
+struct Site {
+    stand: BlockPos,
+    foot: BlockPos,
+    head: BlockPos,
+    facing: &'static str,
+}
+
+impl Site {
+    fn covered(self, w: &dyn BlockView) -> bool {
+        dry(w, self.stand)
+            && [self.stand.down(), self.foot.down()]
+                .into_iter()
+                .all(|p| w.block(p).is_some_and(|b| b.id == "bedrock"))
+    }
+
+    fn clear(self, w: &dyn BlockView) -> bool {
+        [self.foot, self.head]
+            .into_iter()
+            .all(|p| w.block(p).is_some_and(|b| b.is_air()))
+    }
+
+    fn matches(self, w: &dyn BlockView, id: &str) -> bool {
+        [(self.foot, "foot"), (self.head, "head")]
+            .into_iter()
+            .all(|(p, part)| {
+                let Some(state) = w.state_string(p) else {
+                    return false;
+                };
+                let Some((block, props)) = state.trim_end_matches(']').split_once('[') else {
+                    return false;
+                };
+                let has = |prop: &str| props.split(',').any(|v| v == prop);
+                inventory::normalize(block) == id
+                    && has(&format!("part={part}"))
+                    && has(&format!("facing={}", self.facing))
+                    && !has("occupied=true")
+            })
+    }
+
+    // Pinned Horizon seen_percent_rays, using only permanent bedrock
+    // for cover. Ignore enchantments and absorption in the safety margin.
+    fn survivable(self, s: &Snapshot) -> bool {
+        if s.feet() != self.stand
+            || !s.on_ground
+            || s.vel.horizontal_length() > 0.055
+            || (s.pos.y - self.stand.y as f64).abs() > 0.03
+        {
+            return false;
+        }
+        let center = self.head.center();
+        let cover = Aabb::block(self.foot.down());
+        let mut open = 0;
+        for x in 0..3 {
+            for y in 0..5 {
+                for z in 0..3 {
+                    let axis = |i: i32| -0.3 + 0.6 * i as f64 / 2.2 + (1. - 2. / 2.2) / 2.;
+                    let sample = s.pos.add(Vec3::new(axis(x), 1.8 * y as f64 / 4.6, axis(z)));
+                    let ray = center.sub(sample);
+                    if cover
+                        .ray_hit(sample, ray.normalize())
+                        .is_none_or(|d| d >= ray.length())
+                    {
+                        open += 1;
+                    }
+                }
+            }
+        }
+        let power = (1. - s.pos.distance(center) / 10.) * open as f64 / 45.;
+        let raw =
+            ((power * power + power) * 35. + 1.).ceil() * if s.difficulty >= 3 { 1.5 } else { 1. };
+        let armor = inventory::armor_total(s) as f64;
+        let tough = (36..=39)
+            .filter_map(|i| s.item(i))
+            .map(|i| {
+                if i.short().starts_with("netherite_") {
+                    3.
+                } else if i.short().starts_with("diamond_") {
+                    2.
+                } else {
+                    0.
+                }
+            })
+            .sum::<f64>();
+        let reduced = raw * (1. - (armor - raw / (2. + tough / 4.)).max(armor / 5.) / 25.);
+        open <= 21 && s.health as f64 >= reduced + 5.
+    }
+}
+
+fn bed(s: &Snapshot) -> Option<&Item> {
+    s.inventory.iter().take(36).flatten().find(|i| {
+        i.id.starts_with("minecraft:")
+            && i.count == 1
+            && matches!(
+                i.short().strip_suffix("_bed"),
+                Some(
+                    "white"
+                        | "orange"
+                        | "magenta"
+                        | "light_blue"
+                        | "yellow"
+                        | "lime"
+                        | "pink"
+                        | "gray"
+                        | "light_gray"
+                        | "cyan"
+                        | "purple"
+                        | "blue"
+                        | "brown"
+                        | "green"
+                        | "red"
+                        | "black"
+                )
+            )
+    })
+}
+
+fn solo(s: &Snapshot, lab: bool) -> bool {
+    s.in_world
+        && !s.dead
+        && !s.creative
+        && s.integrated
+        && (!lab || s.fleet_lab)
+        && matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+        && s.pos.is_finite()
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.is_player || e.short_kind() == "player")
+}
+
+fn ready(s: &Snapshot) -> bool {
+    s.health >= 11.
+        && s.food >= 12
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.using_item
+        && !s.in_lava
+        && !s.in_water
+        && !s.on_fire
+        && !s.gliding
+        && s.vehicle_id.is_none()
+        && inventory::armor_total(s) >= 15
+        && (36..=39).all(|n| {
+            s.item(n).is_some_and(|i| {
+                inventory::armor_slot(&i.id) == Some(n)
+                    && i.durability_left().is_none_or(|d| d > 10)
+            })
+        })
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && match e.short_kind() {
+                    "dragon_fireball" => e.pos.distance(s.pos) < 28.,
+                    "area_effect_cloud" => e.pos.distance(s.pos) < 9.,
+                    "ender_dragon" => false,
+                    _ => e.hostile && e.pos.distance(s.pos) < 9.,
+                }
+        })
+}
+
+// Native adapter removes the root and marks only the first part hostile.
+// Validate the companion neck so an untracked root can never supply timing.
+fn parts(s: &Snapshot) -> Option<(&EntityInfo, &EntityInfo)> {
+    let h = s
+        .entities
+        .iter()
+        .find(|e| e.hostile && e.short_kind() == "ender_dragon")?;
+    let n = s.entity(h.id.checked_add(1)?)?;
+    ((0.9..=1.1).contains(&h.width)
+        && n.short_kind() == "ender_dragon"
+        && (0.6..=1.4).contains(&h.pos.distance(n.pos))
+        && [h, n].iter().all(|e| {
+            e.alive
+                && !e.is_player
+                && !e.custom_named
+                && !e.tamed
+                && e.pos.is_finite()
+                && e.vel.is_finite()
+                && e.vel.length() < 2.
+                && e.health.is_some_and(|hp| hp > 0.)
+        }))
+    .then_some((h, n))
+}
+
+fn opportunity(s: &Snapshot, site: Site, place: bool) -> bool {
+    let Some((h, n)) = parts(s) else { return false };
+    let center = site.head.center();
+    let reach = if place { 6.0 } else { 4.2 };
+    let frames = if place { 5. } else { 1. };
+    [h, n].into_iter().any(|e| {
+        let next = e.pos.add(e.vel.scale(frames));
+        let d = e.pos.distance(center);
+        d <= reach + if place { 6. } else { 1. }
+            && next.distance(center) <= reach
+            && (s.dragon_phase != Some(3) || next.distance(center) <= d + 0.1)
+    })
+}
+
+struct Placed {
+    id: String,
+    count: u32,
+    tick: u64,
+    confirmed: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Cycle {
+    lab: bool,
+    armed: Option<u64>,
+    site: Option<Site>,
+    staging_since: Option<u64>,
+    start: Option<u64>,
+    perched: bool,
+    done: bool,
+    walks: u8,
+    centers: u8,
+    placing: Option<Placed>,
+    waiting: bool,
+    use_tick: u64,
+    phase: Option<u8>,
+    boss: Option<i32>,
+    before: Option<f32>,
+    after: Option<f32>,
+    damage: f32,
+    placed: u32,
+    uses: u32,
+    confirmed: u32,
+    pre: u32,
+    first: u32,
+    failures: u32,
+    status: Option<&'static str>,
+}
+
+impl Cycle {
+    pub(super) fn report(&self) -> Json {
+        Json::obj()
+            .with("status", self.status.unwrap_or("idle"))
+            .with("foot", self.site.map(|p| Json::from(p.foot.arr())))
+            .with("head", self.site.map(|p| Json::from(p.head.arr())))
+            .with("phase", self.phase.map(u32::from))
+            .with("useTick", self.use_tick)
+            .with("placed", self.placed)
+            .with("uses", self.uses)
+            .with("confirmed", self.confirmed)
+            .with("beforePerch", self.pre)
+            .with("firstPerch", self.first)
+            .with("bossBefore", self.before.map(f64::from))
+            .with("bossAfter", self.after.map(f64::from))
+            .with("bossDamage", self.damage as f64)
+            .with("failures", self.failures)
+    }
+
+    fn stop(&mut self, reason: &'static str) {
+        self.done = true;
+        self.status = Some(reason);
+        self.armed = None;
+        self.failures += 1;
+    }
+
+    pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if self.done || self.staging_since.is_none() {
+            return;
+        }
+        if !solo(s, self.lab) {
+            self.stop("lost_session");
+            return;
+        }
+        if let Some(site) = self.site {
+            if self.waiting {
+                let hp = self
+                    .boss
+                    .and_then(|id| s.entity(id))
+                    .filter(|e| e.short_kind() == "ender_dragon")
+                    .and_then(|e| e.health);
+                if let (Some(before), Some(after)) = (self.before, hp)
+                    && after >= 0.
+                    && after < before
+                    && [site.foot, site.head]
+                        .into_iter()
+                        .all(|p| w.block(p).is_some_and(|b| b.is_air() || b.id == "fire"))
+                {
+                    self.after = Some(after);
+                    self.damage += before - after;
+                    self.confirmed += 1;
+                    if self.phase == Some(3) {
+                        self.pre += 1;
+                    } else {
+                        self.first += 1;
+                    }
+                    self.waiting = false;
+                    self.status = Some("verified_hit");
+                } else if s.tick.saturating_sub(self.use_tick) > 8 {
+                    self.stop("no_verified_hit");
+                }
+                return;
+            }
+            if let Some(p) = self.placing.as_mut() {
+                let matches = site.matches(w, &p.id) && s.count(&p.id) + 1 == p.count;
+                if p.confirmed.is_none() && matches {
+                    p.confirmed = Some(s.tick);
+                    self.placed += 1;
+                    self.status = Some("placed");
+                } else if !matches && (p.confirmed.is_some() || s.tick.saturating_sub(p.tick) > 12)
+                {
+                    self.stop("lost_bed_receipt");
+                }
+            }
+        }
+        if matches!(s.dragon_phase, Some(5..=7)) {
+            self.perched = true;
+        } else if matches!(s.dragon_phase, Some(4 | 9))
+            || self.perched && matches!(s.dragon_phase, Some(0..=3))
+        {
+            self.done = true;
+            self.status = Some("window_closed");
+        }
+    }
+
+    fn safe_site(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        site.covered(w)
+            && !s.entities.iter().any(|e| {
+                e.alive
+                    && e.pos.distance(site.head.center()) <= 12.
+                    && (e.tamed || e.custom_named || e.is_player || e.short_kind() == "end_crystal")
+            })
+    }
+
+    // Pinned Holding chooses LandingApproach with probability 1/(crystals+3)
+    // after a completed path. Leave time for a natural landing even with
+    // crystals intact, but never hold normal combat hostage to bad luck.
+    pub(super) fn staging(&self, s: &Snapshot) -> bool {
+        !self.done
+            && self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
+            && solo(s, self.lab)
+            && ready(s)
+            && self
+                .staging_since
+                .is_some_and(|t| s.tick.saturating_sub(t) <= 2400 || self.start.is_some())
+            && (self.placing.is_some() || self.waiting || bed(s).is_some())
+    }
+
+    pub(super) fn approach(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if self.done
+            || !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
+            || !solo(s, self.lab)
+            || !ready(s)
+            || !s.on_ground
+            || s.pos.horizontal_length() > 38.
+            || !matches!(s.dragon_phase, Some(2 | 3 | 5..=7))
+            || self.placing.is_some()
+            || self.waiting
+            || bed(s).is_none()
+            || self.walks >= 4
+        {
+            return None;
+        }
+        let y = (s.feet().y - 10..=s.feet().y + 10).find(|&y| {
+            (0..4).all(|d| {
+                w.block(BlockPos::new(0, y + d, 0))
+                    .is_some_and(|b| b.id == "bedrock")
+            }) && w
+                .block(BlockPos::new(0, y + 4, 0))
+                .is_some_and(|b| b.is_air())
+        })?;
+        let at = BlockPos::new(0, y, 0);
+        let mut sites = Vec::new();
+        for (x, z, facing) in [
+            (1, 0, "east"),
+            (-1, 0, "west"),
+            (0, 1, "south"),
+            (0, -1, "north"),
+        ] {
+            let site = Site {
+                stand: at.offset(x * 2, 0, z * 2),
+                foot: at.offset(x * 3, 1, z * 3),
+                head: at.offset(x * 4, 1, z * 4),
+                facing,
+            };
+            if site.clear(w) && Self::safe_site(s, w, site) {
+                sites.push(site);
+            }
+        }
+        sites.sort_by_key(|site| site.stand.dist_sqr(s.feet()));
+        for site in sites {
+            let step = if site.stand == s.feet() {
+                Some(observe())
+            } else {
+                checked_leg(s, w, site.stand, false, |route| route.moves.len() <= 48)
+            };
+            if let Some((tool, args)) = step {
+                self.site = Some(site);
+                self.walks += 1;
+                self.status = Some("approaching");
+                return Some((tool, args.with("allowSprint", true)));
+            }
+        }
+        self.status = Some("no_covered_route");
+        None
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+    ) -> Option<Controls> {
+        self.armed = None;
+        if self.done {
+            return None;
+        }
+        let credits = stage.s("goal") == Some("credits");
+        let supplied = stage.b("suppliedBedCycle") == Some(true);
+        if !matches!(stage.s("goal"), Some("credits" | "dragon"))
+            || !stage.b("allowPlace").unwrap_or(credits)
+            || stage.b("endBeds") == Some(false)
+            || !(supplied || stage.b("freshWorld") == Some(true))
+            || !solo(s, supplied)
+            || self.start.is_some() && self.lab != supplied
+        {
+            if self.start.is_some() {
+                self.stop("permission_lost");
+            }
+            return None;
+        }
+        self.lab = supplied;
+        let hold = || Controls {
+            active: true,
+            ..Controls::idle()
+        };
+        if self.waiting {
+            return Some(hold());
+        }
+        if self.placing.is_none() && bed(s).is_none() {
+            if self.uses > 0 {
+                self.done = true;
+                self.status = Some("exhausted");
+            }
+            return None;
+        }
+        if !ready(s) {
+            self.status = Some("unsafe");
+            return None;
+        }
+        let staging = *self.staging_since.get_or_insert(s.tick);
+        if self.start.is_none() && s.tick.saturating_sub(staging) > 2400 {
+            self.stop("landing_timeout");
+            return None;
+        }
+        self.armed = Some(s.tick);
+        if self.start.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
+            self.stop("budget");
+            return None;
+        }
+        if !matches!(s.dragon_phase, Some(2 | 3 | 5..=7)) {
+            self.status = Some("staging");
+            return None;
+        }
+        self.start.get_or_insert(s.tick);
+        let site = self.site?;
+        if s.feet() != site.stand || !Self::safe_site(s, w, site) {
+            return None;
+        }
+        if !s.on_ground || s.vel.horizontal_length() > 0.055 || s.sneaking {
+            return Some(hold());
+        }
+        // Navigation may stop on the rear edge of this block. Settle
+        // against the rim before assessing cover at the measured position.
+        let target = site.stand.bottom_center().add(
+            site.foot
+                .center()
+                .sub(site.stand.center())
+                .horizontal()
+                .scale(0.11),
+        );
+        if target.sub(s.pos).horizontal_length() > 0.20 && self.centers < 10 {
+            self.centers += 1;
+            let (yaw, _) = look_angles(s.pos, target);
+            return Some(Controls {
+                yaw: Some(yaw),
+                forward: 1.,
+                ..hold()
+            });
+        }
+        if !site.survivable(s) {
+            self.stop("exposure");
+            return None;
+        }
+        if self.uses > 0 && s.tick.saturating_sub(self.use_tick) < 11 {
+            return Some(hold());
+        }
+        if let Some(p) = &self.placing {
+            let Some(t) = p.confirmed else {
+                return Some(hold());
+            };
+            if !site.matches(w, &p.id) || s.count(&p.id) + 1 != p.count {
+                self.stop("changed_bed");
+                return None;
+            }
+            let (yaw, pitch) = look_angles(
+                s.eye(),
+                site.foot.bottom_center().add(Vec3::new(0., 0.30, 0.)),
+            );
+            let mut input = Controls {
+                yaw: Some(yaw),
+                pitch: Some(pitch),
+                ..hold()
+            };
+            if s.tick.saturating_sub(t) >= 3
+                && opportunity(s, site, false)
+                && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
+                && interact::reachable(s, site.foot)
+                && let Some((h, _)) = parts(s)
+            {
+                self.uses += 1;
+                self.waiting = true;
+                self.use_tick = s.tick;
+                self.boss = Some(h.id);
+                self.before = h.health;
+                self.after = None;
+                self.phase = s.dragon_phase;
+                self.placing = None;
+                self.status = Some("verifying");
+                input.use_click = true;
+            }
+            return Some(input);
+        }
+        if !site.clear(w) {
+            self.stop("blocked");
+            return None;
+        }
+        let i = bed(s)?;
+        if let Some(input) = interact::hold_item(s, &i.id).ok()? {
+            return Some(input);
+        }
+        let mut input = interact::place_on_floor(s, site.foot);
+        input.sneak = false;
+        input.use_click &= input
+            .yaw
+            .is_some_and(|yaw| wrap_degrees(yaw - s.yaw).abs() < 4.)
+            && interact::reachable(s, site.foot.down())
+            && opportunity(s, site, true)
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.alive && e.aabb().intersects(&Aabb::block(site.foot)));
+        self.status = Some("tracking");
+        if input.use_click {
+            self.placing = Some(Placed {
+                id: i.id.clone(),
+                count: s.count(&i.id),
+                tick: s.tick,
+                confirmed: None,
+            });
+            self.status = Some("placing");
+        }
+        Some(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::GridWorld;
+
+    fn fixture() -> (Snapshot, GridWorld, Json) {
+        let mut w = GridWorld::flat();
+        for y in 64..68 {
+            w.set(BlockPos::new(0, y, 0), "bedrock");
+        }
+        for x in 1..=2 {
+            w.set(BlockPos::new(x, 63, 0), "bedrock");
+        }
+        w.set(BlockPos::new(3, 64, 0), "bedrock");
+        let mut s = Snapshot {
+            in_world: true,
+            integrated: true,
+            fleet_lab: true,
+            dimension: "minecraft:the_end".into(),
+            tick: 50,
+            health: 20.,
+            food: 20,
+            difficulty: 2,
+            dragon_phase: Some(3),
+            on_ground: true,
+            pos: Vec3::new(2.5, 64., 0.5),
+            yaw: -90.,
+            inventory: vec![None; 41],
+            crosshair: Some(Crosshair::Block {
+                pos: BlockPos::new(3, 64, 0),
+                face: interact::UP,
+            }),
+            ..Default::default()
+        };
+        s.inventory[0] = Some(Item::new("red_bed", 1));
+        s.inventory[1] = Some(Item::new("red_bed", 1));
+        for (i, suffix) in ["boots", "leggings", "chestplate", "helmet"]
+            .iter()
+            .enumerate()
+        {
+            s.inventory[36 + i] = Some(Item::new(&format!("diamond_{suffix}"), 1));
+        }
+        for k in 0..2 {
+            s.entities.push(EntityInfo {
+                id: 100 + k,
+                kind: "minecraft:ender_dragon".into(),
+                alive: true,
+                hostile: k == 0,
+                pos: Vec3::new(7. - k as f64, 67., 0.5),
+                health: Some(200.),
+                width: 1.,
+                height: 1.,
+                ..Default::default()
+            });
+        }
+        let stage = Json::obj()
+            .with("goal", "dragon")
+            .with("allowPlace", true)
+            .with("suppliedBedCycle", true);
+        (s, w, stage)
+    }
+
+    fn place(s: &mut Snapshot, w: &mut GridWorld, stage: &Json) -> Cycle {
+        let mut c = Cycle::default();
+        assert!(c.tick(s, w, stage).is_none());
+        assert!(c.approach(s, w).is_some());
+        assert!(c.tick(s, w, stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.foot, "red_bed[facing=east,part=foot,occupied=false]");
+        w.set(site.head, "red_bed[facing=east,part=head,occupied=false]");
+        s.tick += 1;
+        c.observe(s, w);
+        assert_eq!(c.placed, 0);
+        s.inventory[0] = None;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot,
+            face: [-1, 0, 0],
+        });
+        s.tick += 1;
+        c.observe(s, w);
+        assert_eq!(c.placed, 1);
+        assert!(!c.tick(s, w, stage).unwrap().use_click);
+        s.tick += 3;
+        c
+    }
+
+    #[test]
+    fn cycle_needs_integrated_solo_survival_and_explicit_authority() {
+        let (s, w, stage) = fixture();
+        for case in 0..10 {
+            let mut s = s.clone();
+            let mut stage = stage.clone();
+            match case {
+                0 => s.integrated = false,
+                1 => s.fleet_lab = false,
+                2 => s.creative = true,
+                3 => s.players.push(("other".into(), "other".into())),
+                4 => stage.set("allowPlace", false),
+                5 => stage.set("suppliedBedCycle", false),
+                6 => s.dimension = "minecraft:overworld".into(),
+                7 => s.dragon_phase = None,
+                8 => s.inventory[36] = None,
+                _ => s.inventory[..2].fill(Some(Item::new("straw_bed", 1))),
+            }
+            let mut c = Cycle::default();
+            assert!(c.tick(&s, &w, &stage).is_none());
+            assert!(c.approach(&s, &w).is_none(), "{case}");
+        }
+        let mut c = Cycle::default();
+        let fresh = Json::obj().with("goal", "credits").with("freshWorld", true);
+        c.tick(&s, &w, &fresh);
+        assert!(c.approach(&s, &w).is_some());
+    }
+
+    #[test]
+    fn cycle_receipts_distinguish_inbound_and_perched_hits() {
+        for phase in [3, 6] {
+            let (mut s, mut w, stage) = fixture();
+            let mut c = place(&mut s, &mut w, &stage);
+            s.dragon_phase = Some(phase);
+            c.observe(&s, &w);
+            assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+            assert_eq!(c.confirmed, 0);
+            let site = c.site.unwrap();
+            w.set(site.head, "air");
+            w.set(site.foot, "air");
+            s.tick += 1;
+            c.observe(&s, &w);
+            assert_eq!(c.confirmed, 0);
+            s.entities[0].health = Some(163.);
+            s.tick += 1;
+            c.observe(&s, &w);
+            assert_eq!((c.damage, c.confirmed), (37., 1));
+            assert_eq!(c.first, if phase == 6 { 1 } else { 0 });
+            assert_eq!(c.pre, if phase == 3 { 1 } else { 0 });
+            assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+            s.dragon_phase = Some(4);
+            c.observe(&s, &w);
+            assert!(c.tick(&s, &w, &stage).is_none());
+        }
+    }
+
+    #[test]
+    fn cycle_never_retries_an_unverified_blast_or_a_changed_bed() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 10;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!((c.uses, c.confirmed, c.failures), (1, 0, 1));
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        w.set(c.site.unwrap().head, "red_bed[facing=west,part=head]");
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.uses, 0);
+    }
+
+    #[test]
+    fn cycle_rechecks_the_pick_trajectory_and_cover_before_use() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        let clean = s.clone();
+        s.crosshair = None;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s = clean.clone();
+        for e in &mut s.entities {
+            e.vel = Vec3::new(1., 0., 0.);
+        }
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s = clean.clone();
+        s.entities[0].hostile = false;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s = clean.clone();
+        s.health = 11.;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.uses, 0);
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        w.set(c.site.unwrap().foot.down(), "air");
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.uses, 0);
+    }
+
+    #[test]
+    fn stocked_staging_circles_without_crystal_draws_then_times_out() {
+        let (mut s, mut w, stage) = fixture();
+        s.dragon_phase = Some(0);
+        s.pos = Vec3::new(25.5, 64., 0.5);
+        for x in 5..40 {
+            for z in -15..=15 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        s.inventory[5] = Some(Item::new("bow", 1));
+        s.inventory[6] = Some(Item::new("arrow", 64));
+        s.entities.push(EntityInfo {
+            kind: "minecraft:end_crystal".into(),
+            id: 211,
+            uuid: "211".into(),
+            pos: Vec3::new(45.5, 78., 0.5),
+            alive: true,
+            ..Default::default()
+        });
+        let mut policy = Endgame::default();
+        assert!(policy.cycle_tick(&s, &w, &stage).is_none());
+        let plan = Json::obj().with("kind", "observe");
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(12));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert_eq!(policy.shots.len(), 0);
+        s.tick += 2401;
+        policy.cycle_tick(&s, &w, &stage);
+        assert_eq!(policy.cycle_report().s("status"), Some("landing_timeout"));
+        assert_eq!(
+            policy.arena(&s, &w, &plan).unwrap().0,
+            "inventory.ensure_hotbar"
+        );
+    }
+
+    #[test]
+    fn approach_requires_a_dry_route_over_the_real_rim() {
+        let (mut s, mut w, stage) = fixture();
+        s.dragon_phase = Some(2);
+        s.pos = Vec3::new(9.5, 64., 0.5);
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        let (tool, args) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(2));
+        assert_eq!(args.i("y"), Some(64));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        s.integrated = false;
+        assert!(c.approach(&s, &w).is_none());
+        s.integrated = true;
+        w.set(BlockPos::new(3, 64, 0), "end_stone");
+        assert!(c.approach(&s, &w).is_none());
+    }
+}

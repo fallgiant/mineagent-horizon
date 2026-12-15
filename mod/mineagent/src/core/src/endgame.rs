@@ -1,5 +1,6 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
+mod cycle;
 mod doors;
 mod fortress;
 pub(crate) mod ocean;
@@ -770,6 +771,7 @@ impl Hunt {
 
 #[derive(Default)]
 pub struct Endgame {
+    cycle: cycle::Cycle,
     return_portal: Option<BlockPos>,
     trail: std::collections::VecDeque<BlockPos>,
     returning: bool,
@@ -822,6 +824,14 @@ pub struct Endgame {
 }
 
 impl Endgame {
+    pub(crate) fn cycle_tick(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<crate::snapshot::Controls> {
+        self.cycle.tick(s, w, stage)
+    }
+
+    pub(crate) fn cycle_report(&self) -> Json {
+        self.cycle.report()
+    }
+
     fn crystals(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         use crate::geom::wrap_degrees;
         if s.tick < self.wait_for_arrow {
@@ -1319,9 +1329,11 @@ impl Endgame {
         } else {
             None
         };
+        let staging = self.cycle.staging(s);
         if let Some(step) = island_landing(s, w, plan)
             .or_else(|| self.recover_in_arena(s, w))
-            .or_else(|| self.crystals(s, w))
+            .or_else(|| self.cycle.approach(s, w))
+            .or_else(|| if staging { None } else { self.crystals(s, w) })
         {
             return Some(step);
         }
@@ -1329,6 +1341,9 @@ impl Endgame {
             .block(s.feet().down())
             .is_some_and(|b| b.id == "end_stone")
         {
+            if staging {
+                return Some(observe());
+            }
             return attack;
         }
         let radius = s.pos.horizontal_length();
@@ -1338,29 +1353,31 @@ impl Endgame {
             .is_some_and(|e| e.pos.horizontal_length() < 12. && e.pos.y < s.pos.y + 14.);
         // Never idle at the fountain in a breath cloud. After the wide
         // tower survey, orbit close enough to respond to a landing.
-        if !perched && let Some(step) = self.cage_vantage(s, w) {
+        if !staging && !perched && let Some(step) = self.cage_vantage(s, w) {
             return Some(step);
         }
-        if !perched && let Some(step) = self.volley(s, w, plan) {
+        if !staging && !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
         }
         // Avoid trading through the dragon's breath when arrows remain.
         // The head sweeps inward on landing. Keep a wider orbit until takeoff.
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
-        if perched
+        if !staging && perched
             && ranged
             && let Some(step) = self.flank(s, w, plan)
         {
             return Some(step);
         }
-        let survey = !perched || ranged;
+        let survey = staging || !perched || ranged;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
         }
         let to = if survey {
             let angle = std::f64::consts::TAU * (self.sector % 10) as f64 / 10.;
-            let orbit = if wide {
+            let orbit = if staging {
+                12.
+            } else if wide {
                 24.
             } else if perched && ranged {
                 18.
@@ -1397,7 +1414,7 @@ impl Endgame {
         if survey {
             self.advance_sector();
         }
-        attack
+        if staging { Some(observe()) } else { attack }
     }
 
     #[cfg(test)]
@@ -1431,6 +1448,7 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        self.cycle.observe(s, w);
         if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty() || self.roof_edge.is_some())
             && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
