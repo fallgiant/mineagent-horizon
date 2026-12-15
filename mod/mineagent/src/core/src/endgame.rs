@@ -937,7 +937,8 @@ pub struct Endgame {
     flank_miss: Option<(BlockPos, BlockPos, u64)>,
     outer_turn: Option<(i32, f64, u64)>,
     cage_visits: Vec<(i32, BlockPos)>,
-    cage_shots: Vec<(i32, BlockPos)>,
+    crystal_stances: Vec<(i32, BlockPos)>,
+    last_crystal_request: Option<Json>,
 }
 
 impl Endgame {
@@ -946,7 +947,11 @@ impl Endgame {
     }
 
     pub(crate) fn cycle_report(&self) -> Json {
-        self.cycle.report()
+        let mut report = self.cycle.report();
+        if let Some(request) = &self.last_crystal_request {
+            report.set("crystalRequest", request.clone());
+        }
+        report
     }
 
     pub(crate) fn interrupt_cycle_orbit(&mut self, s:&Snapshot, w:&dyn BlockView) -> bool {
@@ -962,8 +967,23 @@ impl Endgame {
         self.cycle.interrupted();
     }
 
-    fn spent_stance(&self, id:i32, pos:BlockPos) -> bool {
-        self.cage_shots.iter().any(|&(target,at)|target==id && at.dist_sqr(pos)<4)
+    fn spent_stance(&self, id: i32, pos: BlockPos, caged: bool) -> bool {
+        let separation = if caged { 4 } else { 36 };
+        self.crystal_stances.iter().any(|&(target, at)|
+            target == id && at.dist_sqr(pos) < separation)
+    }
+
+    fn crystal_budget(&self, s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
+        let attempts = self.shots.get(&e.uuid).copied().unwrap_or(0);
+        if attempts < 3 { return true; }
+        // A tall spike can survive three nominally clear trajectories and
+        // heal the entire fight. Spend at most two spare arrows on changed
+        // angles after surveying all ten, never ahead of another target.
+        let cap = e.pos.block().down();
+        attempts < 5 && self.shots.len() >= 10 && crate::progression::ammo(s) > 4
+            && cap.y >= 92 && w.block(cap).is_some_and(|b| b.id == "bedrock")
+            && !has_cage(w, cap)
+            && !s.entities.iter().any(|p| p.id != e.id && p.alive && p.short_kind() == "end_crystal")
     }
 
     fn crystals(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
@@ -993,7 +1013,7 @@ impl Endgame {
                     && !s.entities.iter().any(|p| {
                         (p.is_player || p.tamed || p.custom_named) && p.pos.distance(e.pos) < 14.
                     })
-                    && self.shots.get(&e.uuid).is_none_or(|n| *n < 3)
+                    && self.crystal_budget(s, w, e)
             })
             .collect();
         crystals.sort_by_key(|e| {
@@ -1004,7 +1024,9 @@ impl Endgame {
             )
         });
         for e in crystals {
-            if self.spent_stance(e.id,s.feet()) { continue; }
+            let cap = e.pos.block().down();
+            let caged = has_cage(w, cap);
+            if self.spent_stance(e.id, s.feet(), caged) { continue; }
             let Some((yaw, pitch, flight)) = bow_arc(w, s.eye(), e.pos) else {
                 continue;
             };
@@ -1014,7 +1036,6 @@ impl Endgame {
                     Json::obj().with("item", "bow"),
                 ));
             }
-            let caged=has_cage(w,e.pos.block().down());
             let tolerance=if caged {0.04}else{0.2};
             if wrap_degrees(yaw - s.yaw).abs() > tolerance || (pitch - s.pitch).abs() > tolerance {
                 return Some((
@@ -1027,10 +1048,18 @@ impl Endgame {
             if s.using_item || s.vel.horizontal_length() > if caged {0.005}else{0.03} {
                 return Some(observe());
             }
-            if caged {self.cage_shots.push((e.id,s.feet()));}
+            if caged || cap.y >= 92 {
+                self.crystal_stances.push((e.id, s.feet()));
+            }
             self.wait_for_arrow = s.tick + 22 + flight + 4;
             let attempt = self.shots.entry(e.uuid.clone()).or_default();
             *attempt += 1;
+            // A requested draw does not prove release, impact or destruction.
+            self.last_crystal_request = Some(Json::obj()
+                .with("tick", s.tick).with("entityId", e.id).with("cap", cap.arr())
+                .with("from", s.feet().arr()).with("attempt", *attempt)
+                .with("flightTicks", flight).with("stock", crate::progression::ammo(s))
+                .with("caged", caged).with("yaw", yaw).with("pitch", pitch));
             return Some((
                 "player.use_item_for".into(),
                 Json::obj().with("item", "bow").with("ticks", 22),
@@ -1301,7 +1330,7 @@ impl Endgame {
                 || !e.alive
                 || !e.pos.is_finite()
                 || e.pos.distance(s.pos) > 80.
-                || self.shots.get(&e.uuid).is_some_and(|n| *n >= 3)
+                || !self.crystal_budget(s, w, e)
                 || self
                     .cage_visits
                     .iter()
@@ -1350,7 +1379,7 @@ impl Endgame {
                                 || q.bottom_center().horizontal_length() < s.pos.horizontal_length())
                             || best.is_some_and(|(cost, _, _)| cost <= score)
                             || self.cage_visits.contains(&(e.id, q))
-                            || self.spent_stance(e.id,q)
+                            || self.spent_stance(e.id, q, caged)
                             || e.pos.distance(q.bottom_center())<=14.
                             || Self::cloud_blocks(s,s.pos,q.bottom_center())
                             || s.entities.iter().any(|p| {
@@ -1797,7 +1826,14 @@ impl Endgame {
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
-        let attack = if plan.s("kind") == Some("dragon") {
+        // Low descending heads can look perched several ticks before
+        // landing. A generic chase may then draw a bow, bypassing volley's
+        // crystal and ammunition guards. Only explicit flank/volley orders
+        // may engage while the live phase is known and supplies are low.
+        let stock = crate::progression::ammo(s);
+        let guarded = s.dragon_phase.is_some() && stock > 0 && s.count("bow") > 0 && (stock <= 24
+            || s.entities.iter().any(|e| e.alive && e.short_kind() == "end_crystal"));
+        let attack = if !guarded && plan.s("kind") == Some("dragon") {
             // A dragon can fly out of the client snapshot between planning
             // and dispatch. Keep surveying the island in that case.
             Self::dragon_attack(s, plan.s("uuid")?)
@@ -1816,7 +1852,7 @@ impl Endgame {
             .block(s.feet().down())
             .is_some_and(|b| b.id == "end_stone")
         {
-            if staging {
+            if staging || guarded {
                 return Some(observe());
             }
             return attack;
@@ -1853,7 +1889,7 @@ impl Endgame {
         {
             return Some(step);
         }
-        let survey = staging || !perched || ranged || melee;
+        let survey = guarded || staging || !perched || ranged || melee;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
@@ -1918,7 +1954,7 @@ impl Endgame {
                 s.tick.saturating_add(60)
             };
             Some(observe())
-        } else if melee {
+        } else if melee || guarded {
             Some(observe())
         } else { attack }
     }
@@ -3646,7 +3682,7 @@ mod tests {
         s.pitch=args.f("pitch").unwrap() as f32;
         s.vel=Vec3::new(0.02,0.,0.);
         assert_eq!(policy.crystals(&s,&w).unwrap().0,"game.get_state");
-        assert!(policy.cage_shots.is_empty());
+        assert!(policy.crystal_stances.is_empty());
         s.vel=Vec3::ZERO;
         assert_eq!(policy.crystals(&s,&w).unwrap().0,"player.use_item_for");
         s.tick=policy.wait_for_arrow+1;
@@ -3916,6 +3952,68 @@ mod tests {
             for z in -20..=20 { w.set(BlockPos::new(x,63,z),"end_stone"); }
         }
         (s,w,hint("dragon").with("uuid","227"))
+    }
+
+    #[test]
+    fn short_quiver_does_not_chase_a_descending_head_before_axe_contact() {
+        let (mut s, w, plan) = ordinary_perch();
+        s.inventory[2] = Some(Item::new("stone_axe", 1));
+        s.inventory[4] = Some(Item::new("arrow", 12));
+        s.pos = Vec3::new(-2.5,64.,10.5);
+        s.dragon_phase = Some(3);
+        let mut policy = Endgame::default();
+        assert_ne!(policy.arena(&s,&w,&plan).unwrap().0, "combat.start_entity");
+        let mut spike = mob("end_crystal", 146);
+        spike.pos = Vec3::new(-12.5,98.,39.5);
+        policy.shots.insert(spike.uuid.clone(), 3);
+        s.entities.push(spike);
+        assert_ne!(policy.arena(&s,&w,&plan).unwrap().0, "combat.start_entity");
+        s.entities.truncate(1);
+        s.dragon_phase = Some(6);
+        s.pos = Vec3::new(7.5,64.,2.5);
+        let (tool,args) = policy.arena(&s,&w,&plan).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"), Some(1));
+    }
+
+    #[test]
+    fn last_high_spike_retries_require_new_ground_and_keep_four_arrows() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(37.5,64.,0.5);
+        s.inventory = vec![Some(Item::new("bow",1)), Some(Item::new("arrow",11))];
+        let mut spike = mob("end_crystal",146);
+        spike.pos = Vec3::new(0.5,95.,0.5);
+        w.set(spike.pos.block().down(), "bedrock");
+        w.set(s.feet().down(), "end_stone");
+        let mut policy = Endgame::default();
+        policy.shots.insert(spike.uuid.clone(),3);
+        s.entities.push(spike.clone());
+        assert!(policy.crystals(&s,&w).is_none());
+        for id in 0..9 { policy.shots.insert(id.to_string(),1); }
+        s.entities.push(mob("end_crystal",147));
+        assert!(!policy.crystal_budget(&s,&w,&spike));
+        s.entities.pop();
+        let (tool,aim) = policy.crystals(&s,&w).unwrap();
+        assert_eq!(tool, "player.look");
+        s.yaw = aim.f("yaw").unwrap() as f32;
+        s.pitch = aim.f("pitch").unwrap() as f32;
+        assert_eq!(policy.crystals(&s,&w).unwrap().0, "player.use_item_for");
+        let report = policy.cycle_report();
+        let request = report.get("crystalRequest").unwrap();
+        assert_eq!(request.i("entityId"), Some(146));
+        assert_eq!(request.i("attempt"), Some(4));
+        assert_eq!(request.i("stock"), Some(11));
+        s.tick = policy.wait_for_arrow + 1;
+        assert!(policy.crystals(&s,&w).is_none());
+        s.pos = Vec3::new(0.5,64.,37.5);
+        w.set(s.feet().down(), "end_stone");
+        assert_eq!(policy.crystals(&s,&w).unwrap().0, "player.look");
+        s.inventory[1] = Some(Item::new("arrow",4));
+        assert!(policy.crystals(&s,&w).is_none());
+        s.inventory[1] = Some(Item::new("arrow",10));
+        policy.shots.insert(spike.uuid,5);
+        assert!(policy.crystals(&s,&w).is_none());
     }
 
     #[test]
