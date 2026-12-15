@@ -235,6 +235,43 @@ fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     if open.is_empty() { dig } else { open }
 }
 
+// A direct eye ray down a hollow trunk does not prove we can collect
+// the result. Pickup navigation permits only a one-block descent. Keep
+// a dry side exit at item height or verify a reversible step into the cut.
+fn timber_reach(w: &dyn BlockView, t: BlockPos, p: BlockPos) -> bool {
+    let open = |q| w.block(q).is_some_and(|b| {
+        b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None
+    });
+    let stable = |q| w.block(q).is_some_and(|b| {
+        b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None
+    });
+    (p.x - t.x).abs() + (p.z - t.z).abs() == 1
+        && stable(t.down()) && stable(p.down())
+        && (p.y == t.y || (p.y == t.y + 1 && open(t.up()) && open(t.up().up()) && open(p.up().up())))
+}
+
+fn timber_stances(w: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
+    let mut open = stances(w, t, false);
+    open.retain(|g| matches!(g, Goal::Block(p) if timber_reach(w, t, *p)));
+    if !open.is_empty() || !allow_break {
+        return open;
+    }
+    // At a root surrounded by soil, a single authorized side cut can
+    // create the missing tread. Never remove the current support.
+    for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+        let q = t.offset(x,1,z);
+        if timber_reach(w,t,q)
+            && w.block(q).is_some_and(|b| matches!(b.id.as_str(),
+                "dirt" | "grass_block" | "coarse_dirt" | "podzol" | "rooted_dirt" | "stone"))
+            && dry_cut(w,q)
+            && w.block(q.up()).is_some_and(|b| b.passable() && !b.dangerous)
+        {
+            open.push(Goal::Block(q));
+        }
+    }
+    open
+}
+
 pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
     let mut c = Controls {
         active: true,
@@ -291,7 +328,10 @@ impl Brain {
         // A moving eye can see through a one-tick gap in the leaves. Let
         // the chosen stance finish instead of stopping and restarting a path.
         let walking_to_stance = self.nav.active() && matches!(self.nav.goal, Some(Goal::Any(_)));
+        let low_timber = self.mission.is_some() && t.y < s.feet().y
+            && world.block(t).is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"));
         if !walking_to_stance
+            && (!low_timber || timber_reach(world, t, s.feet()))
             && s.on_ground
             && support != t
             && world.block(support).is_some_and(|b| b.standable())
@@ -348,8 +388,14 @@ impl Brain {
             let mut settings = self.nav.settings.clone();
             let mut goals = match self.nav.goal.take() {
                 Some(Goal::Any(previous)) => previous,
+                _ if low_timber => timber_stances(world, t, settings.allow_break),
                 _ => stances(world, t, settings.allow_break),
             };
+            if low_timber {
+                settings.max_fall = 1;
+                settings.allow_place = false;
+                goals.retain(|g| matches!(g, Goal::Block(p) if timber_reach(world, t, *p)));
+            }
             goals.retain(|g| !g.is_in_goal(s.feet()));
             if goals.is_empty() {
                 return self.reject_mine_target(t, "no safe mining stance");
@@ -659,6 +705,61 @@ mod tests {
         let mut b = start(&sim, "oak_log", false);
         run(&mut b, &mut sim, other);
         assert!(b.mining.rejected.contains(&buried));
+    }
+
+    #[test]
+    fn pin_at_the_bottom_of_a_trunk_needs_a_collectable_side_step() {
+        let mut w = GridWorld::flat();
+        let t = BlockPos::new(0, 62, 0);
+        w.set(t, "spruce_log");
+        w.set(t.up(), "air");
+        let mut sim = Sim::new(w, Vec3::new(1.3, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.crosshair = Some(Crosshair::Block { pos:t, face:[0,1,0] });
+        assert!(exposed_hit(&sim.world, s.eye(), t).is_some());
+        assert!(timber_stances(&sim.world,t,false).is_empty());
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(
+            &Json::obj().with("goal","route").with("waypoints",vec![Json::obj().with("pos", t.arr())]),
+            &s, &sim.world,
+        );
+        assert!(b.mission.is_some());
+        b.nav.start(Goal::GetTo(t),NavSettings { allow_break:false, ..Default::default() });
+        assert!(!b.mine_block(&s, &sim.world, t).attack_hold);
+        assert_eq!(sim.world.state(t), "spruce_log");
+
+        // A lower shelf on the opposite side of the trunk makes a real
+        // collection route. Recheck the cut when the player reaches it.
+        let side = t.offset(-1,1,0);
+        sim.world.set(side,"air");
+        let goals = timber_stances(&sim.world,t,false);
+        assert_eq!(goals.len(),1);
+        assert!(goals[0].is_in_goal(side));
+        b.nav.start(Goal::GetTo(t),NavSettings { allow_break:false, ..Default::default() });
+        assert!(!b.mine_block(&s, &sim.world,t).attack_hold);
+        assert!(matches!(&b.nav.goal,Some(Goal::Any(goals)) if goals.iter().any(|g|g.is_in_goal(side))));
+        b.nav.stop();
+        s.pos = side.bottom_center();
+        assert!(b.mine_block(&s,&sim.world,t).attack_hold);
+        sim.world.set(t.offset(0,0,1),"water");
+        assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
+    }
+
+    #[test]
+    fn underfoot_timber_notch_requires_permission_and_a_dry_column() {
+        let mut w = GridWorld::flat();
+        let t = BlockPos::new(0,62,0);
+        w.set(t, "spruce_log");
+        w.set(t.up(),"air");
+        let side = t.offset(1,1,0);
+        w.set(side,"podzol");
+        assert!(timber_stances(&w,t,false).is_empty());
+        assert!(timber_stances(&w,t,true).iter().any(|g|g.is_in_goal(side)));
+        w.set(side.offset(1,0,0),"water");
+        assert!(timber_stances(&w,t,true).iter().all(|g|!g.is_in_goal(side)));
+        w.set(side.offset(1,0,0),"stone");
+        w.set(t.down(),"lava");
+        assert!(timber_stances(&w,t,true).is_empty());
     }
 
     #[test]
