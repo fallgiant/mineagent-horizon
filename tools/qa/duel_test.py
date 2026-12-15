@@ -227,7 +227,8 @@ class DuelTest(unittest.TestCase):
                     patch('duel.time.sleep'), patch('duel.mq.ctl'), \
                     patch('duel.state', side_effect=clients.__getitem__):
                 duel.fixture(server, trial, sides)
-                commands = server.batch.call_args_list[-2].args[0]
+                commands = server.batch.call_args_list[-3].args[0]
+                self.assertEqual(server.batch.call_args_list[-2].args[0], [line for line in commands if line.startswith("tp ")])
                 x = -11 if sides[pilot] < 0 else 11
                 self.assertIn(f'fill {x} 100 0 {x} 102 0 stone', commands)
                 clients[duel.NAMES[pilot]]['position'][1] = 100

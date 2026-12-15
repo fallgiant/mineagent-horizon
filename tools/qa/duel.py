@@ -350,7 +350,13 @@ def fixture(server, trial, sides):
     server.batch(commands)
     for n in NAMES:
         mq.ctl('hotbar', 1, instance=n)
-    time.sleep(2)
+    time.sleep(1.5)
+    # After a role reversal the previous pilot can still be falling as the
+    # ledge disappears. Recenter both after the arena and loadouts settle.
+    # The same position and orientation checks remain mandatory.
+    server.batch([f'tp {n} {x} {spawn_height(kit)} 0.5 {yaw} 0'
+                  for n, x, yaw, kit in zip(NAMES, sides, trial.yaws(sides), trial.kits)])
+    time.sleep(.6)
     server.batch([f'effect clear {n}' for n in NAMES])
     require(all(not any(row.values()) for row in server.scores().values()), 'Dirty scores')
     for n, x, target, yaw, kit in zip(NAMES, sides, reversed(NAMES), trial.yaws(sides), trial.kits):
