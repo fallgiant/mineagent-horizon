@@ -64,6 +64,33 @@ fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
     })
 }
 
+// Forecast only the one cut under consideration. A shooter in an
+// unrelated chamber must not veto an entire mineral layer, but a wall
+// that is about to be removed cannot be counted as cover.
+pub(super) fn cave_exposure(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> bool {
+    struct Opening<'a>(&'a dyn BlockView, BlockPos);
+    impl BlockView for Opening<'_> {
+        fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+            if p.x == self.1.x && p.z == self.1.z && (0..=2).contains(&(p.y - self.1.y)) {
+                Some(crate::blocks::BlockInfo::air())
+            } else {
+                self.0.block(p)
+            }
+        }
+    }
+    let eye = to.bottom_center().add(Vec3::new(0., 1.62, 0.));
+    s.entities.iter().filter(|e| e.alive && e.hostile && !e.is_player
+        && e.pos.is_finite() && e.health.is_none_or(|hp| hp > 0.))
+        .any(|e| {
+            let range = match e.short_kind() {
+                "skeleton" | "stray" | "bogged" | "witch" | "pillager" => 16.,
+                _ => 8.,
+            };
+            e.pos.distance_sqr(to.center()) < range*range
+                && crate::combat::line_of_sight(&Opening(w,to), eye, e.eye())
+        })
+}
+
 // At an open cave or cliff, the local seam probe stops at ten blocks.
 // Look along four straight walkable lanes for a directly visible iron
 // face. Five steps must bring it into the ordinary seam survey. Stop at
@@ -457,7 +484,9 @@ pub(super) fn unvisited_route(
                         true
                     })
                 };
-                if !cut(to) || !cut(to.up()) || descend && !cut(to.up().up()) {
+                if !cut(to) || !cut(to.up()) || descend && !cut(to.up().up())
+                    || descend && cave_exposure(s, w, to)
+                {
                     break;
                 }
                 // Do not direct the next gathering job onto an ore block
@@ -568,6 +597,34 @@ mod tests {
         sim.give(0, "stone_pickaxe", 1);
         sim
     }
+    #[test]
+    fn a_single_stair_cut_must_not_open_a_firing_lane() {
+        for (x,z) in AXES {
+            let mut sim = miner();
+            sim.pos.y = 50.;
+            let origin = sim.snapshot().feet();
+            sim.world.set(origin,"air");
+            sim.world.set(origin.up(),"air");
+            let toe = origin.offset(x,-1,z);
+            let at = |i| toe.offset(x*i,0,z*i);
+            for i in 1..=11 {
+                for y in 0..=2 { sim.world.set(at(i).offset(0,y,0),"air"); }
+            }
+            let mut s = sim.snapshot();
+            s.entities.push(crate::snapshot::EntityInfo {
+                alive:true, hostile:true, kind:"skeleton".into(), height:1.9,
+                pos:at(10).bottom_center(), ..Default::default()
+            });
+            assert!(cave_exposure(&s,&sim.world,toe));
+            let (goal,mode) = route(&s,&sim.world,IRON,true,1).unwrap();
+            assert_eq!(mode,"stone_stair");
+            let Goal::Block(p)=goal else {panic!("expected stair")};
+            assert!((p.x-origin.x)*x+(p.z-origin.z)*z<=0);
+            sim.world.set(at(3).up(),"stone");
+            assert!(!cave_exposure(&s,&sim.world,toe));
+        }
+    }
+
     #[test]
     fn approaches_ore_outside_survey() {
         let mut sim = miner();

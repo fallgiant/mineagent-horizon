@@ -119,6 +119,16 @@ impl ReturnPath {
         self.last_ground = Some(s.tick);
     }
 
+    // During a cave breach use the known stair only. The usual
+    // connectors may dip into the very gallery we are trying to avoid.
+    pub(super) fn retreat(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        if !grounded(s) || s.tick < self.tick || s.dimension != self.dimension
+            || !tread(w,s.feet()) { return None; }
+        std::iter::once(&self.trail).chain(self.stairs.iter().rev())
+            .filter_map(|t| replay(s,w,t,s.feet(),10))
+            .max_by_key(|ms| ms.last().unwrap().to.y)
+    }
+
     // Only the return phase may look for a new connection. Recording
     // never links observations separated by a job, tick gap or detour.
     pub(super) fn route(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
@@ -233,6 +243,11 @@ fn replay(s:&Snapshot,w:&dyn BlockView,trail:&VecDeque<BlockPos>,start:BlockPos,
         from=to;
     }
     (from.y>start.y).then_some(moves)
+}
+
+pub(super) fn still_safe(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    m.breaks.is_empty() && m.place.is_none() && reverse_kind(m.from,m.to)==Some(m.kind)
+        && dry_step(s,w,m.from,m.to,m.kind).is_some()
 }
 
 fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {

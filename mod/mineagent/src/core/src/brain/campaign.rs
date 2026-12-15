@@ -1936,6 +1936,51 @@ impl Brain {
             c.evade.stop();
             return None;
         }
+        // A radius-only escape can meet its target by running farther
+        // down a hostile cave. Keep a checked, uphill mine exit instead.
+        if c.phase == "exploring" && s.on_ground && !c.awaiting && self.mission.is_none()
+            && c.last.s("strategy") == Some("stone_stair")
+            && matches!(self.nav_task, Some(NavTask::Goto))
+            && (super::prospect::cave_exposure(s,w,s.feet())
+                || self.nav.moves.iter().skip(self.nav.index).take(2)
+                    .any(|m| super::prospect::cave_exposure(s,w,m.to)))
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.last.set("interrupted","cave_exposure");
+            c.phase = "replanning";
+            c.next = s.millis.saturating_add(250);
+            c.retry_evade = 0;
+            if let Some(moves) = c.trail.retreat(s,w)
+                && let Some(end) = moves.last().map(|m|m.to)
+            {
+                c.evade.stop();
+                c.evade.start(Goal::Block(end),NavSettings {
+                    allow_break:false, allow_place:false, allow_water:false,
+                    allow_parkour:false, allow_sprint:false, max_fall:1,
+                    avoid_hostiles:true, max_fruitless_replans:1,
+                    ..Default::default()
+                });
+                c.evade.moves = moves;
+                c.evade.segment_complete = true;
+                c.phase = "retreating_mine";
+                c.last.set("retreatLanding",end.arr());
+            }
+        }
+        if c.phase == "retreating_mine" {
+            if c.evade.active() && c.evade.replans==0 && c.evade.index<c.evade.moves.len()
+                && c.evade.moves[c.evade.index..].iter().all(|m|return_path::still_safe(s,w,m))
+            {
+                let controls=c.evade.tick(s,w);
+                // Never execute a newly generated detour, even on the
+                // first frame of an unexpected hole or changed landing.
+                if c.evade.active() && c.evade.replans==0 { return Some(controls); }
+            }
+            c.evade.stop();
+            c.phase="replanning";
+            c.next=s.millis;
+            c.retry_evade=0;
+        }
         // Only identities survive a break in contact. Never steer toward or
         // away from a remembered position after the route has ended.
         c.pursuers.retain(|&(_, until)| s.millis < until);
@@ -3847,6 +3892,48 @@ mod tests {
         EntityInfo {
             id, kind: kind.into(), uuid: id.to_string(), hostile: true, alive: true,
             height: 1.9, width: 0.6, pos: Vec3::new(x, 64., z), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cave_archer_reverses_observed_stair_without_committing_a_downhill_escape() {
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            let bottom=BlockPos::new(0,49,0);
+            let at=|i:i32|bottom.offset(x*i,i.max(0),z*i);
+            for i in -11..=6 {
+                for y in 0..=2 { w.set(at(i).offset(0,y,0),"air"); }
+            }
+            s.pos=at(6).bottom_center();
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            let c=b.campaign.as_mut().unwrap();
+            for i in (0..=6).rev() {
+                s.tick+=1;
+                s.pos=at(i).bottom_center();
+                c.trail.observe(&s,&w,true);
+            }
+            c.phase="exploring";
+            c.last=Json::obj().with("strategy","stone_stair");
+            b.nav_task=Some(NavTask::Goto);
+            b.nav.start(Goal::Block(bottom.offset(-x,-1,-z)),NavSettings::default());
+            let mut skeleton=pressure_mob(31,"skeleton",0.,0.);
+            skeleton.pos=at(-11).bottom_center();
+            s.entities.push(skeleton);
+            let input=b.campaign_escape(&s,&w).unwrap();
+            assert!(!input.attack_hold && !input.use_click);
+            let c=b.campaign.as_ref().unwrap();
+            assert_eq!(c.phase,"retreating_mine");
+            assert!(b.nav_task.is_none() && !b.nav.active());
+            assert_eq!(c.evade.goal,Some(Goal::Block(at(6))));
+            assert!(c.evade.moves.iter().all(|m|m.to.y>m.from.y && m.breaks.is_empty() && m.place.is_none()));
+            // The shooter disappears, but we still finish the retreat
+            // unless a checked tread becomes unsafe.
+            s.entities.clear();
+            s.tick+=1;
+            assert!(b.campaign_escape(&s,&w).is_some());
+            w.set(at(3).down(),"lava");
+            assert!(b.campaign_escape(&s,&w).is_none());
+            assert!(!b.campaign.as_ref().unwrap().evade.active());
         }
     }
 
