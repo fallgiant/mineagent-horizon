@@ -372,11 +372,13 @@ fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64
         crystal.add(near.scale(0.78)).add(Vec3::new(0., 1.76, 0.)),
         crystal.add(near.scale(0.83)).add(Vec3::new(0., 0.16, 0.)),
         crystal.add(near.scale(1.18)).add(Vec3::new(0., 0.1, 0.)),
+        crystal.add(near.scale(1.04)).add(Vec3::new(0., 0.05, 0.)),
+        crystal.add(near.scale(1.30)).add(Vec3::new(0., 0.15, 0.)),
     ]
     .into_iter()
     .enumerate()
     {
-        let corner = index == 3;
+        let corner = index >= 3;
         if corner
             && ((near.x.abs() - near.z.abs()).abs() > 0.1
                 || !w
@@ -608,6 +610,8 @@ pub struct Endgame {
     wait_for_arrow: u64,
     sector: u8,
     recovery_until: Option<u64>,
+    last_arena_health: f32,
+    arena_hurt: Option<(u64, BlockPos)>,
     cage_visits: Vec<(i32, BlockPos)>,
 }
 
@@ -721,7 +725,10 @@ impl Endgame {
             self.recovery_until = None;
             return None;
         }
-        if s.health <= 14. && (self.recovery_until.is_none() || s.hurt_time > 0) {
+        let in_cloud = self
+            .arena_hurt
+            .is_some_and(|(at, p)| s.tick.saturating_sub(at) < 100 && p.dist_sqr(s.feet()) < 36);
+        if s.health <= 14. && (self.recovery_until.is_none() || s.hurt_time > 0 || in_cloud) {
             self.recovery_until = Some(s.tick.saturating_add(360));
         }
         if s.tick >= self.recovery_until? {
@@ -730,7 +737,7 @@ impl Endgame {
         if !s.on_ground {
             return Some(observe());
         }
-        if radius < 17. || s.hurt_time > 0 {
+        if radius < 17. || s.hurt_time > 0 || in_cloud {
             let away = if radius < 1. {
                 Vec3::new(1., 0., 0.)
             } else {
@@ -783,7 +790,7 @@ impl Endgame {
             if e.short_kind() != "end_crystal"
                 || !e.alive
                 || !e.pos.is_finite()
-                || e.pos.distance(s.pos) > 52.
+                || e.pos.distance(s.pos) > 80.
                 || self.shots.get(&e.uuid).is_some_and(|n| *n >= 3)
                 || self
                     .cage_visits
@@ -795,20 +802,28 @@ impl Endgame {
                 continue;
             }
             let cap = e.pos.block().down();
-            if !w.block(cap).is_some_and(|b| b.id == "bedrock")
-                || !w
-                    .block(cap.offset(2, 0, 2))
-                    .is_some_and(|b| b.id == "iron_bars")
-            {
+            if !w.block(cap).is_some_and(|b| b.id == "bedrock") {
                 continue;
             }
+            let caged = w
+                .block(cap.offset(2, 0, 2))
+                .is_some_and(|b| b.id == "iron_bars");
+            let (offset, height) = if caged {
+                (9..=15, 11..=25)
+            } else if cap.y >= 92 {
+                // Tall spikes need a shallow angle. Use the diagonal of
+                // the tracked area for a longer line over the obsidian.
+                (34..=39, 25..=48)
+            } else {
+                continue;
+            };
             for (dx, dz) in [(1, 1), (-1, 1), (-1, -1), (1, -1)] {
-                for d in 9..=15 {
+                for d in offset.clone() {
                     let column = cap.offset(dx * d, 0, dz * d);
                     if column.center().horizontal_length() > 39. {
                         continue;
                     }
-                    for drop in 11..=25 {
+                    for drop in height.clone() {
                         let q = column.offset(0, -drop, 0);
                         if !w.block(q.down()).is_some_and(|b| b.id == "end_stone") || !dry(w, q) {
                             continue;
@@ -927,6 +942,18 @@ impl Endgame {
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !s.in_world || s.dead || !s.pos.is_finite() {
             return;
+        }
+        // The native adapter has no hurt_time on some clients. Catch
+        // health loss even if it happens between mission handoffs.
+        if s.dimension.trim_start_matches("minecraft:") == "the_end" {
+            if s.health + 0.5 < self.last_arena_health {
+                self.arena_hurt = Some((s.tick, s.feet()));
+            }
+            self.last_arena_health = s.health;
+        } else {
+            self.last_arena_health = 0.;
+            self.arena_hurt = None;
+            self.recovery_until = None;
         }
         if let Some(hunt) = self.hunt.as_mut() {
             if hunt.dimension != s.dimension || s.tick < hunt.seen {
@@ -1819,6 +1846,27 @@ mod tests {
             s.pos = Vec3::new(p.x as f64 + 0.5, 64., p.z as f64 + 0.5);
             assert!((11.0..13.0).contains(&s.pos.horizontal_length()));
         }
+    }
+
+    #[test]
+    fn move_after_damage_far_from_the_fountain_without_a_hurt_timer() {
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(-7.52, 65., -22.51);
+        for x in -20..=3 {
+            for z in -30..=-10 {
+                w.set(BlockPos::new(x, 64, z), "end_stone");
+            }
+        }
+        policy.observe(&s, &w);
+        s.tick += 20;
+        s.health = 14.;
+        policy.observe(&s, &w);
+        s.tick += 12;
+        let (t, a) = policy.next(&s, &w, &hint("observe")).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert!(a.i("x").unwrap() > -3);
     }
 
     #[test]

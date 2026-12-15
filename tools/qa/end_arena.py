@@ -5,6 +5,7 @@ The End persists across runs. Loaded crystal IDs are sightings, not a kill count
 """
 import argparse
 import json
+import math
 import time
 
 from field import INSTANCE, X, Y, Z, call, check, cmd, counts, ctl, expect, guard, until
@@ -85,7 +86,8 @@ def score(epoch, seconds):
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
                  allowPlace=True, seconds=seconds, autoRespawn=False)
     check(start.get('active'), start)
-    seen, hp, island, exit_seen = {}, [], False, False
+    seen, burning, cleared = {}, set(), set()
+    hp, island, exit_seen = [], False, False
     while True:
         st = verify(epoch)
         c = call('agent.campaign_status')
@@ -102,6 +104,25 @@ def score(epoch, seconds):
         boss = fight.get('dragon') or {}
         crystals = {e['id']: e['position'] for e in fight['crystal_list']}
         seen.update(crystals)
+        # Crystals can leave the tracking radius. Require a separate change
+        # from fire to air on the same loaded bedrock cap while still close.
+        for identifier, pos in seen.items():
+            cx, cy, cz = map(math.floor, pos)
+            visible = identifier in crystals
+            if visible:
+                cleared.discard(identifier)
+            if visible == (identifier in burning) or identifier in cleared:
+                continue
+            if st['dimension'] != END or (cx-x)**2 + (cz-z)**2 > 46**2:
+                continue
+            cells = ctl('blocks', cx, cy-1, cz, cx, cy, cz)['counts']
+            if cells.get('minecraft:bedrock') != 1:
+                continue
+            if visible and cells.get('minecraft:fire') == 1:
+                burning.add(identifier)
+            if not visible and sum(cells.values()) == 1:
+                cleared.add(identifier)
+                emit('cleared_cap', seconds=elapsed, crystal=identifier, pos=pos)
         if boss.get('health') is not None:
             hp.append(boss['health'])
         if st['dimension'] == END and abs(x) < 20 and abs(z) < 20:
@@ -131,7 +152,7 @@ def score(epoch, seconds):
             success = bool(st['screen'] == 'win' and st['dimension'] == END and c.get('complete')
                            and c.get('creditsSeen') and c.get('visitedEnd') and win_screen)
             emit('result', ok=success, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
-                 crystalSightings=seen, dragonHpRange=[min(hp),max(hp)] if hp else None,
+                 crystalSightings=seen, clearedCaps=sorted(cleared), dragonHpRange=[min(hp),max(hp)] if hp else None,
                  exitSeen=exit_seen, nav=call('baritone.get_status'))
             return success
         time.sleep(.65)
