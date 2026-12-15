@@ -1,5 +1,6 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
+mod doors;
 mod fortress;
 mod ocean;
 mod triangulation;
@@ -780,6 +781,7 @@ pub struct Endgame {
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
     ocean: Option<ocean::Approach>,
+    doors: doors::Doors,
     room_target: Option<BlockPos>,
     sight_survey: bool,
     sight_corridor: bool,
@@ -2028,6 +2030,10 @@ impl Endgame {
             return None;
         }
         self.room_search += 1;
+        if let Some(step) = self.doors.next(s, w) {
+            self.sight_corridor = true;
+            return Some(step);
+        }
         let mut seen = Vec::new();
         for dx in -10..=10 {
             for dz in -10..=10 {
@@ -2054,7 +2060,6 @@ impl Endgame {
                 return Some(step);
             }
         }
-        // Once in a corridor, leave unexplored doors to ordinary scouting.
         // Never resume blind descent through a discovered structure.
         if self.sight_corridor
             || !dig
@@ -2075,6 +2080,9 @@ impl Endgame {
         let anchor = self.destination?.block();
         if !s.on_ground || s.in_lava || s.in_water || s.on_fire || s.vehicle.is_some() {
             return None;
+        }
+        if let Some(step) = self.doors.next(s, w) {
+            return Some(step);
         }
         if let Some(target) = self.room_target.take() {
             let stalled = self.room_steps.last() == Some(&feet);
@@ -2326,6 +2334,7 @@ impl Endgame {
             // A mission may opt in after a previous unrestricted survey.
             // Discard its target and any readings gathered without sight.
             self.sight_survey = true;
+            self.doors = Default::default();
             self.room_target = None;
             self.room_steps.clear();
             self.ocean = None;
