@@ -2,12 +2,14 @@
 MQ_INSTANCE=mineagent-lab-2 python3 -B expedition.py [locate explore wheat ...]
 """
 import json
+import re
+from contextlib import contextmanager
 import sys
 import time
 
 from field import check, cleanup, counts, expect, guard, player, reset, supply, ticks
 from mq import INSTANCE, call, ctl
-from scenarios import X, Y, Z, cmd, tp
+from scenarios import X, Y, Z, cmd
 
 SITE = (X+3, Y, Z)
 CROPS = {
@@ -45,6 +47,35 @@ def drive(log, tool, **args):
     raise RuntimeError("no terminal expedition result")
 
 
+def random_tick_speed():
+    reply = cmd("gamerule minecraft:random_tick_speed")
+    text = reply.get("chat", [""])[-1]
+    values = re.findall(r"\d+", text)
+    check("random_tick_speed" in text and len(values) == 1, ("game rule query", reply))
+    return int(values[0])
+
+
+@contextmanager
+def fixed_crop_ages(log):
+    # Preserve exact age checks for both the young neighbour and replanted
+    # crop. Natural growth between the receipt and the check is otherwise
+    # indistinguishable from damage to the fixture.
+    guard()
+    original = random_tick_speed()
+    log["originalRandomTickSpeed"] = original
+    try:
+        if original:
+            cmd("gamerule minecraft:random_tick_speed 0")
+        check(random_tick_speed() == 0, "could not suspend crop growth")
+        yield
+    finally:
+        guard()
+        if original:
+            cmd(f"gamerule minecraft:random_tick_speed {original}")
+        check(random_tick_speed() == original, "failed to restore random tick speed")
+        log["randomTickSpeedRestored"] = True
+
+
 def test(log, case):
     reset()
     if case == "locate":
@@ -69,6 +100,11 @@ def test(log, case):
         check(result["completed"] and result["visited"] == 4, result)
         check(result["sites"][::-1] == expected, result)
         return
+    with fixed_crop_ages(log):
+        farm(log, case)
+
+
+def farm(log, case):
     species = "wheat" if case in ("immature","seedless","harvest_only") else case
     seed, soil, age = CROPS[species]
     if case != "seedless":
@@ -82,6 +118,7 @@ def test(log, case):
     ticks()
     expect(SITE, f"{species}[age={age if case!='immature' else 1}]")
     result = drive(log,"farm",radius=6,verticalRadius=2,maxCrops=1,replant=case!="harvest_only")
+    log["afterStates"] = [ctl("block", X+3, Y, z).get("state") for z in (Z, Z+1)]
     expect((X+3,Y,Z+1), f"{species}[age=1]")
     if case in ("immature","seedless"):
         reason = "missing_seeds" if case=="seedless" else "no_mature_crops"
