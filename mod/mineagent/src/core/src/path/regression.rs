@@ -805,3 +805,128 @@ fn ascent_cuts_a_tunnel_from_the_wall_edge_without_mining_a_tread() {
     assert!(sim.world.block(start.down()).unwrap().standable());
     assert!(sim.world.block(end.down()).unwrap().standable());
 }
+
+// Express each course in forward/right coordinates so every heading runs at
+// both origins, including negative cells where truncation differs from floor.
+fn movement_courses() -> impl Iterator<Item = impl Fn(i32, i32) -> P> {
+    [p(-17, 11), p(13, -19)].into_iter().flat_map(|origin| {
+        [(1, 0), (0, 1), (-1, 0), (0, -1)].into_iter().map(move |(dx, dz)| {
+            move |forward, right| origin.offset(dx * forward - dz * right, 0, dz * forward + dx * right)
+        })
+    })
+}
+
+fn equipped_walker(start: P, end: P) -> (Sim, Navigator) {
+    let mut sim = Sim::new(GridWorld::flat(), start.bottom_center());
+    // Both edits would be affordable if a replan lost the movement restrictions.
+    sim.give(0, "diamond_pickaxe", 1);
+    sim.give(1, "cobblestone", 32);
+    let mut nav = Navigator::default();
+    nav.start(Goal::Block(end), NavSettings { max_fruitless_replans: 3, ..walk_only() });
+    (sim, nav)
+}
+
+fn walk_without_edits(sim: &Sim, nav: &mut Navigator) -> crate::snapshot::Controls {
+    let c = nav.tick(&sim.snapshot(), &sim.world);
+    assert!(!c.attack_hold && !c.attack_click && !c.use_hold && !c.use_click, "{}", nav.status());
+    assert!(nav.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()), "{}", nav.status());
+    c
+}
+
+#[test]
+fn new_wall_forces_a_walk_only_detour_in_every_heading() {
+    for cell in movement_courses() {
+        let end = cell(7, 0);
+        let (mut sim, mut nav) = equipped_walker(cell(0, 0), end);
+        let first = walk_without_edits(&sim, &mut nav);
+        assert!(nav.segment_complete && nav.moves.iter().any(|m| m.to == cell(3, 0)));
+        sim.apply(&first);
+
+        // Close the planned crossing while the player is already moving.
+        for right in -4..=1 {
+            let b = cell(3, right);
+            sim.world.set(b, "stone");
+            sim.world.set(b.up(), "stone");
+        }
+        let mut crossed = false;
+        for _ in 0..240 {
+            let c = walk_without_edits(&sim, &mut nav);
+            sim.apply(&c);
+            let feet = sim.snapshot().feet();
+            // The perpendicular bisector of these cells is the wall's row.
+            if feet.manhattan(cell(2, 0)) == feet.manhattan(cell(4, 0)) {
+                assert!(!(-4..=1).any(|right| feet == cell(3, right)));
+                crossed = true;
+            }
+            if !nav.active() { break; }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "end={end:?} {}", nav.status());
+        assert_eq!(sim.snapshot().feet(), end);
+        assert!(crossed && nav.replans > 1, "end={end:?} {}", nav.status());
+        assert_eq!((sim.broken, sim.placed), (0, 0));
+    }
+}
+
+#[test]
+fn repeated_movement_rejection_exhausts_the_walk_only_retry_budget() {
+    for cell in movement_courses() {
+        let (mut sim, mut nav) = equipped_walker(cell(0, 0), cell(6, 0));
+        let mut attempted = false;
+        for tick in 0..360 {
+            // The server accepts time updates but rejects every displacement.
+            sim.tick = tick;
+            nav.start(Goal::Block(cell(6, 0)), nav.settings.clone());
+            let c = walk_without_edits(&sim, &mut nav);
+            attempted |= c.forward != 0.0 || c.strafe != 0.0;
+            if !nav.active() { break; }
+        }
+        assert!(attempted && nav.replans > 1, "{}", nav.status());
+        assert_eq!(nav.state, NavState::Failed("no_progress:blocked_move".into()), "{}", nav.status());
+        let idle = walk_without_edits(&sim, &mut nav);
+        assert!(!idle.active);
+    }
+}
+
+#[test]
+fn isolated_walker_cannot_bridge_out_after_the_route_disappears() {
+    for cell in movement_courses() {
+        let start = cell(0, 0);
+        let (mut sim, mut nav) = equipped_walker(start, cell(4, 0));
+        walk_without_edits(&sim, &mut nav);
+        assert!(nav.segment_complete && nav.moves[0].to == cell(1, 0));
+        for forward in -1..=1 {
+            for right in -1..=1 {
+                let b = cell(forward, right);
+                if b != start {
+                    trench(&mut sim.world, b.x..=b.x, b.z..=b.z);
+                }
+            }
+        }
+        sim.tick += 1;
+        for _ in 0..60 {
+            let c = walk_without_edits(&sim, &mut nav);
+            sim.apply(&c);
+            assert_eq!(sim.snapshot().feet(), start);
+            if !nav.active() { break; }
+        }
+        assert!(matches!(nav.state, NavState::Failed(_)), "{}", nav.status());
+        assert_eq!((sim.broken, sim.placed), (0, 0));
+    }
+}
+
+#[test]
+fn alternating_server_corrections_cannot_renew_a_complete_route_forever() {
+    for cell in movement_courses() {
+        let (mut sim, mut nav) = equipped_walker(cell(0, 0), cell(7, 0));
+        // Both supported positions have the same distance to the goal and a
+        // complete route. Each correction lands well outside the other route.
+        for tick in 0..10 {
+            sim.tick = tick;
+            sim.pos = cell(0, if tick % 2 == 0 { -3 } else { 3 }).bottom_center();
+            walk_without_edits(&sim, &mut nav);
+            assert!(nav.segment_complete, "{}", nav.status());
+            if !nav.active() { break; }
+        }
+        assert_eq!(nav.state, NavState::Failed("no_progress:oscillating".into()), "{}", nav.status());
+    }
+}
