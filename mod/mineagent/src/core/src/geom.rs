@@ -150,6 +150,25 @@ impl Aabb {
     pub fn distance_sqr(&self, p: Vec3) -> f64 {
         p.distance_sqr(self.clamp(p))
     }
+    /// Distance along a unit `dir` from `origin` to where the ray enters the box, if it does.
+    pub fn ray_hit(&self, origin: Vec3, dir: Vec3) -> Option<f64> {
+        let (mut near, mut far) = (0.0f64, f64::INFINITY);
+        for (o, d, lo, hi) in [(origin.x, dir.x, self.min.x, self.max.x), (origin.y, dir.y, self.min.y, self.max.y), (origin.z, dir.z, self.min.z, self.max.z)] {
+            if d.abs() < 1e-9 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo - o) / d, (hi - o) / d);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return None;
+            }
+        }
+        Some(near)
+    }
 }
 
 /// Yaw/pitch (degrees) to look from `from` at `to`.
@@ -213,5 +232,21 @@ mod tests {
         let b = Aabb::block(BlockPos::new(0, 0, 0));
         assert_eq!(b.distance_sqr(Vec3::new(0.5, 0.5, 0.5)), 0.0);
         assert!((b.distance_sqr(Vec3::new(3.0, 0.5, 0.5)) - 4.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod ray_tests {
+    use super::*;
+
+    #[test]
+    fn ray_hit_enters_box_or_misses() {
+        let b = Aabb::entity(Vec3::new(3.0, 0.0, 0.5), 0.6, 1.95);
+        let eye = Vec3::new(0.0, 1.62, 0.5);
+        let d = b.ray_hit(eye, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        assert!((d - 2.7).abs() < 1e-9, "{d}");
+        assert!(b.ray_hit(eye, Vec3::new(-1.0, 0.0, 0.0)).is_none());
+        assert!(b.ray_hit(eye, Vec3::new(0.0, 1.0, 0.0)).is_none());
+        assert_eq!(b.ray_hit(Vec3::new(3.0, 1.0, 0.5), Vec3::new(1.0, 0.0, 0.0)), Some(0.0));
     }
 }

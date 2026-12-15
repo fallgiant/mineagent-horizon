@@ -6,7 +6,7 @@
 pub mod policy;
 
 use crate::blocks::BlockView;
-use crate::geom::{look_angles, BlockPos, Vec3};
+use crate::geom::{look_angles, view_vector, BlockPos, Vec3};
 use crate::inventory;
 use crate::json::Json;
 use crate::path::executor::{NavSettings, Navigator};
@@ -419,6 +419,21 @@ impl Combat {
             c.jump |= nc.jump;
             c.sneak = nc.sneak;
             c.sprint = nc.sprint;
+            // A dig aimed through the target lands on the target instead, and each re-press of
+            // the held key is an uncharged hit: hold off and leave the swing to the cadence.
+            let dig_hits_target = nc.attack_hold
+                && nc.yaw.zip(nc.pitch).is_some_and(|(y, p)| bbox.ray_hit(eye, view_vector(y, p)).is_some_and(|d| d <= reach));
+            if dig_hits_target {
+                c.yaw = nc.yaw;
+                c.pitch = nc.pitch;
+                if !c.attack_click && cadence_ok && charged {
+                    c.attack_click = true;
+                    self.cadence.sent(s.millis);
+                    self.attacks += 1;
+                    self.state = "attack";
+                }
+                return Some(c);
+            }
             if nc.attack_hold || nc.use_click || !nc.inventory.is_empty() {
                 // The navigator needs the hands (digging or bridging toward the target).
                 return Some(Controls { active: true, ..nc });
