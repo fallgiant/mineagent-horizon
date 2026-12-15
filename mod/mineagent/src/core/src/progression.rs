@@ -377,7 +377,41 @@ impl<'a> Survey<'a> {
         false
     }
 
+    // Filter *before* ranking. A level match across the wall or a hollow
+    // column must not hide a verified face touching the current stance.
+    fn ignition_face(&self, p: BlockPos) -> bool {
+        let s = self.s;
+        let f = s.feet();
+        if (p.x - f.x).abs() + (p.z - f.z).abs() != 1 || p.y.abs_diff(f.y) > 1
+            || !self.world.block(p).is_some_and(|b| b.id == "gravel" && !b.avoid_break
+                && b.fluid == crate::blocks::Fluid::None)
+            || interact::exposed_hit(self.world, s.eye(), p).is_none()
+            || p.y < f.y && [p.up(), p.up().up(), f.up().up()].into_iter()
+                .any(|q| self.world.block(q).is_none_or(|b| !b.is_air()))
+        { return false; }
+        let solid = |q| self.world.block(q).filter(|b| b.full() && b.standable()
+            && !b.unsafe_floor && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
+        if !solid(f.down()).is_some_and(|b| !b.falls) { return false; }
+        if p.y < f.y {
+            return solid(p.down()).is_some_and(|b| !b.falls) || self.exposed_gravel_cap(p);
+        }
+        // An exposed side face may be the top of a compact seam. Like
+        // quarry memory, require real stone/soil under the entire stack.
+        let mut q = p.down();
+        for _ in 0..=12 {
+            let Some(b) = solid(q) else { return false };
+            if b.id != "gravel" { return !b.falls; }
+            if p.y != f.y { return false; }
+            q = q.down();
+        }
+        false
+    }
+
     fn gather(&mut self, ids: &[&str], drop: &str) -> Json {
+        self.gather_filtered(ids, drop, false)
+    }
+
+    fn gather_filtered(&mut self, ids: &[&str], drop: &str, ignition: bool) -> Json {
         self.scan();
         let feet = self.s.feet();
         let mut candidates = Vec::new();
@@ -386,6 +420,7 @@ impl<'a> Survey<'a> {
             // the nearest match, and must keep the exact observed position.
             if self.pinned {
                 for &p in self.sources.get(id).into_iter().flatten() {
+                    if ignition && !self.ignition_face(p) { continue; }
                     if self.dig || p.y >= feet.y {
                         // Prefer a face in the open over cutting through cover.
                         // Within each group exhaust level sources before descending.
@@ -1593,27 +1628,38 @@ impl<'a> Survey<'a> {
     // gravel. No detours, replacement of a known ore pin, or side cuts.
     fn ignition_reserve(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
         let s = self.s;
-        if self.ore_trip(next).is_none() || !self.reserve_ready(events, "ignitionReserve")
+        let returning = next.b("forFlint") == Some(true) && matches!(next.s("kind"), Some("scout" | "gather"))
+            && s.count("bucket") + s.count("water_bucket") >= 2 && s.count("iron_ingot") >= 1;
+        if (!returning && self.ore_trip(next).is_none()) || !self.reserve_ready(events, "ignitionReserve")
             || ["flint", "flint_and_steel", "fire_charge", "gravel"].iter().any(|id| s.count(id) > 0)
         {
             return None;
         }
-        // ore_trip has already surveyed this local volume. Avoid planning
-        // routes to distant deposits for a pickup-only opportunity.
+        // Both ore and ignition searches have already scanned the local volume.
         let f = s.feet();
         if !self.sources.get("gravel")?.iter().any(|p|
             (p.x - f.x).abs() + (p.z - f.z).abs() == 1 && p.y.abs_diff(f.y) <= 1)
         {
             return None;
         }
-        self.gravel_trial(true)
+        let mut trial = self.gravel_trial(true)?;
+        if returning {
+            // Never divert a return through a tread that could be climbed.
+            let at = trial.get("observedAt")?.as_array()?;
+            let p = BlockPos::new(at[0].as_i64()? as i32, at[1].as_i64()? as i32, at[2].as_i64()? as i32);
+            if p.y != f.y || !self.world.block(p.up()).is_some_and(|b| b.full() && !b.falls) {
+                return None;
+            }
+            trial.set("forFlint", true);
+        }
+        Some(trial)
     }
 
     fn gravel_trial(&mut self, reserve: bool) -> Option<Json> {
         let s = self.s;
         // Gravel may drop itself. Verify that this one trial finished, never
         // assume flint was obtained. Re-read inventory before crafting.
-        let mut trial = self.gather(&["gravel"], "flint");
+        let mut trial = self.gather_filtered(&["gravel"], "flint", reserve);
         let pos = trial.get("observedAt")?.as_array()?;
         let p = BlockPos::new(
             pos.first()?.as_i64()? as i32,
@@ -1621,17 +1667,7 @@ impl<'a> Survey<'a> {
             pos.get(2)?.as_i64()? as i32,
         );
         if reserve {
-            let f = s.feet();
-            if (p.x - f.x).abs() + (p.z - f.z).abs() != 1 || !(f.y - 1..=f.y + 1).contains(&p.y)
-                || trial.b("gravelCap") != Some(true)
-                    && ![p.down(), f.down()].into_iter().all(|q| self.world.block(q).is_some_and(|b|
-                        b.full() && b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None))
-                || interact::exposed_hit(self.world, s.eye(), p).is_none()
-                || p.y < f.y && [p.up(), p.up().up(), f.up().up()].into_iter().any(|q|
-                    self.world.block(q).is_none_or(|b| !b.is_air()))
-            {
-                return None;
-            }
+            if !self.pinned || !self.dig { return None; }
             trial.set("noTerrainEdits", true);
             trial.set("ignitionReserve", true);
         } else if p.dist_sqr(s.feet()) > 16 || p.y < s.feet().y || !crate::clear_area::visible_target(self.world, s.eye(), p) {
@@ -4539,6 +4575,44 @@ mod tests {
         s.inventory[7] = Some(Item::new("shield", 1));
         s.inventory[16] = Some(Item::new("bucket", 2));
         assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("furnace.smelt"));
+    }
+
+    #[test]
+    fn exposed_stair_wall_wins_over_hollow_gravel_and_preserves_the_return() {
+        let mut s = lake_runner();
+        s.block_reach = 4.5;
+        let a = mining("dragon").with("freshWorld", true).with("surveyLakes", true).with("fastStart", true);
+        let mut w = GridWorld::flat();
+        let f = s.feet();
+        let hollow = f.offset(-1,0,0);
+        let wall = f.offset(1,0,0);
+        w.set(hollow, "gravel");
+        w.set(hollow.down(), "air");
+        w.set(wall, "gravel");
+        w.set(wall.down(), "gravel");
+        w.set(wall.up(), "stone");
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).get("observedAt"), Some(&Json::from(wall.arr())), "{plan}");
+        assert_eq!(next(&plan).b("noTerrainEdits"), Some(true));
+        for (q, id) in [(wall.down().down(),"air"), (wall.up(),"sand"), (wall.offset(1,0,0),"water")] {
+            let mut bad = w.clone();
+            bad.set(q,id);
+            assert_ne!(next(&go(&s,&bad,a.clone())).b("ignitionReserve"), Some(true));
+        }
+        s.inventory[12] = Some(Item::new("bucket",2));
+        s.inventory[13] = Some(Item::new("iron_ingot",1));
+        let check = |w: &GridWorld| {
+            let mut survey = Survey::new(&s,w);
+            survey.dig = true;
+            survey.pinned = true;
+            survey.can_cast = true;
+            survey.survey_lakes = true;
+            let original = survey.need("flint",1);
+            survey.ignition_reserve(&original, &EventStore::new("qa".into()))
+        };
+        assert_eq!(check(&w).unwrap().b("forFlint"), Some(true));
+        w.set(wall.up(),"air");
+        assert!(check(&w).is_none());
     }
 
     #[test]
