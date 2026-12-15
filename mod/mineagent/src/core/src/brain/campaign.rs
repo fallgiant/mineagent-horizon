@@ -3,6 +3,8 @@
 use super::*;
 #[path = "stronghold.rs"]
 mod stronghold;
+#[path = "detour.rs"]
+mod detour;
 pub(super) struct Campaign {
     stages: Vec<Json>,
     index: usize,
@@ -51,6 +53,7 @@ pub(super) struct Campaign {
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
+    detour: detour::Memory,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
@@ -67,7 +70,8 @@ impl Campaign {
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
             && self.lake_legs < budget
     }
-    fn reset_trade(&mut self) {
+    fn reset_stage_routes(&mut self) {
+        self.detour = Default::default();
         self.barter = Default::default();
         self.bastion = Default::default();
         self.gold = Default::default();
@@ -271,6 +275,7 @@ impl Brain {
             gravel: Default::default(),
             endgame: Default::default(),
             travel: Default::default(),
+            detour: Default::default(),
             entry: None,
             casting: Default::default(),
             speedcast: Default::default(),
@@ -349,7 +354,7 @@ impl Brain {
             c.evade.stop();
             c.work_after = 0;
             c.retry_evade = 0;
-            c.reset_trade();
+            c.reset_stage_routes();
             c.casting = Default::default();
             c.speedcast = Default::default();
             c.next = s.millis + 250;
@@ -769,6 +774,11 @@ impl Brain {
                         if let Some(error) = r.s("error") {
                             rejected = Some(error.to_string());
                         } else {
+                            if (forage || before_mining) && t == "baritone.goto"
+                                && let Some(p) = c.detour.prepare(s, w, &mut self.nav)
+                            {
+                                c.last.set("detour", p.arr());
+                            }
                             c.phase = if forage || before_mining { "foraging" } else { "endgame" };
                             return None;
                         }
@@ -921,7 +931,7 @@ impl Brain {
             .with("position", s.feet().arr())
             .with("evidence", evidence);
         self.event("campaign_checkpoint", record.clone());
-        c.reset_trade();
+        c.reset_stage_routes();
         c.checkpoints.push(record);
         c.index += 1;
         c.retries = 0;
@@ -986,7 +996,7 @@ impl Brain {
             c.endgame = Default::default();
             c.travel = Default::default();
             c.entry = None;
-            c.reset_trade();
+            c.reset_stage_routes();
             c.casting = Default::default();
             c.speedcast = Default::default();
             self.campaign_failure(c, s, "death", &Json::Null);
@@ -1420,6 +1430,13 @@ impl Brain {
         } else if stair {
             self.nav.moves = stair_moves;
             self.nav.segment_complete = true;
+        } else if matches!(strategy, "surface_forage" | "survey_bank" | "approach_bank"
+            | "approach_gravel" | "tree_waypoint" | "approach_field" | "approach_trunk"
+            | "change_bearing" | "approach_resource")
+            && let Some(p) = c.detour.prepare(s, w, &mut self.nav)
+        {
+            // Preserve the requested goal. The alternate prefix is temporary.
+            c.last.set("detour", p.arr());
         }
         self.nav_task = Some(NavTask::Goto);
         c.phase = "exploring";
@@ -2066,13 +2083,21 @@ mod tests {
     fn solved_leg_progress_outlives_scout_timeout_and_stalls_take_different_dry_routes() {
         let (mut b, mut s, w) = fixture();
         start(&mut b, &s, &w, goal("credits"));
+        // Match campaign_tick's temporary ownership during internal dispatch.
+        // An external goto while the campaign is installed returns campaign_busy.
+        let launch = |b: &mut Brain, s: &Snapshot, args: &Json| {
+            let campaign = b.campaign.take().unwrap();
+            let reply = b.call_inner("baritone.goto", args, s, &w);
+            b.campaign = Some(campaign);
+            assert_eq!(reply.b("started"), Some(true), "{reply}");
+        };
         let report = Json::obj().with("target", vec![900.5, 0.5]);
         let direct = Json::obj().with("x", 128.5).with("z", 0.5);
         let mut args = direct.clone();
         let c = b.campaign.as_mut().unwrap();
         c.phase = "endgame";
         assert!(c.travel.prepare(&s, &w, &report, &mut args));
-        b.call_inner("baritone.goto", &args, &s, &w);
+        launch(&mut b, &s, &args);
         for i in 1..=4 {
             s.millis += 5000;
             s.pos.x += 8.;
@@ -2091,7 +2116,7 @@ mod tests {
         for flag in ["allowBreak", "allowPlace", "allowWater", "allowParkour"] {
             assert_eq!(args.b(flag), Some(false));
         }
-        b.call_inner("baritone.goto", &args, &s, &w);
+        launch(&mut b, &s, &args);
         b.nav.state = NavState::Failed("stalled".into());
         b.nav_task = None;
         b.campaign_tick(&s, &w);
