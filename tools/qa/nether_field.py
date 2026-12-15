@@ -24,8 +24,10 @@ def emit(event, **data):
 
 
 class Trial:
+    allowed_instances = ("mineagent-lab-4",)
+
     def __init__(self, epoch, blaze_only, extra_blaze=False):
-        check(INSTANCE == "mineagent-lab-4", f"refusing {INSTANCE}")
+        check(INSTANCE in self.allowed_instances, f"refusing {INSTANCE}")
         self.epoch = epoch
         self.blaze_only = blaze_only
         self.extra_blaze = extra_blaze

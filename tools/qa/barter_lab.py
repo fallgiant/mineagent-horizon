@@ -66,6 +66,8 @@ def outcome(spent, receipts, complete, dead, routed):
 
 
 class Barter(Trial):
+    allowed_instances = ("mineagent-lab-4", "mineagent-lab-5")
+
     def __init__(self, epoch, case, gold):
         super().__init__(epoch, blaze_only=False)
         self.bastion = case == "bastion"
