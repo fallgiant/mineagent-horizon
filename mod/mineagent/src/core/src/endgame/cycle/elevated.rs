@@ -16,6 +16,7 @@ pub(super) struct Lift {
     collisions: u32,
     fire_replacements: u32,
     fire_picks: u32,
+    wing_holds: u32,
     preload_for: Option<u64>,
     preloads: u32,
     quick_returns: u32,
@@ -53,6 +54,7 @@ impl Lift {
             .with("entityConflicts", self.collisions)
             .with("fireReplacementAttempts", self.fire_replacements)
             .with("fireTopPicks", self.fire_picks)
+            .with("wingHoldFrames", self.wing_holds)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
             .with("displacedAt", self.displaced)
@@ -105,6 +107,29 @@ fn moving_parts(s: &Snapshot, site: Site, reach: f64, lead: f64) -> bool {
         let d = p.pos.distance(center);
         let next = p.pos.add(p.vel.scale(lead)).distance(center);
         d <= reach + lead && next <= reach && (s.dragon_phase != Some(3) || next <= d + 0.1)
+    })
+}
+
+// Horizon dragon_contacts expands each wing four blocks sideways
+// and four down. After a failed return, do not jump through this zone
+// just because the head itself is clear. A short projection may veto
+// a retry, never authorize a click or replace the observed part boxes.
+fn wing_over_jump(s: &Snapshot, head: i32) -> bool {
+    let jump = Aabb::entity(s.pos, 0.6, 1.8 + 1.26);
+    [6, 7].into_iter().any(|offset| {
+        let Some(wing) = head.checked_add(offset).and_then(|id| s.entity(id)) else {
+            return false;
+        };
+        if !wing.alive || wing.short_kind() != "ender_dragon"
+            || !(3.99..=4.01).contains(&wing.width) || !(1.99..=2.01).contains(&wing.height)
+        { return false; }
+        if !wing.pos.is_finite() || !wing.vel.is_finite() { return true; }
+        let bounds = wing.aabb();
+        (0..=4).any(|tick| {
+            let shift = wing.vel.scale(tick as f64);
+            Aabb::new(bounds.min.add(shift).sub(Vec3::new(4.,4.,4.)),
+                bounds.max.add(shift).add(Vec3::new(4.,0.,4.))).intersects(&jump)
+        })
     })
 }
 
@@ -534,6 +559,15 @@ impl Cycle {
             && (returning || moving_parts(s, site, 10., 5.))
             && let Some((head, _)) = parts(s)
         {
+            // Keep the immediate receipt jump. A delayed second try
+            // no longer shares the original pass or its hurt interval.
+            if !returning && self.confirmed > 0 && self.lift.missed > 0
+                && wing_over_jump(s, head.id)
+            {
+                self.lift.last_rejection = Some("wing_sweep");
+                self.lift.wing_holds += 1;
+                return Some(c);
+            }
             if returning {
                 self.lift.quick_returns += 1;
             }

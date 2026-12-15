@@ -2629,6 +2629,41 @@ mod tests {
     }
 
     #[test]
+    fn delayed_cap_retry_waits_under_cover_through_an_observed_wing_sweep() {
+        let (mut c, mut s, mut w, stage) = raised_first_use();
+        let site = c.site.unwrap();
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(142.44);
+        s.selected = 1;
+        s.tick += 2;
+        c.observe(&s,&w);
+        assert!(c.tick(&s,&w,&stage).unwrap().jump);
+        s.on_ground = false;
+        s.pos.y += 1.17;
+        s.tick += 5;
+        s.crosshair = None;
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        s.on_ground = true;
+        s.pos.y = 64.;
+        s.tick += 7;
+        assert!(!c.tick(&s,&w,&stage).unwrap().jump);
+        s.entities.push(EntityInfo {
+            id: s.entities[0].id + 6, kind: "minecraft:ender_dragon".into(),
+            pos: s.pos.add(Vec3::new(7.,6.7,0.)), vel: Vec3::new(-0.4,0.,0.),
+            alive:true, width:4., height:2., ..Default::default()
+        });
+        s.tick += 1;
+        let hold = c.tick(&s,&w,&stage).unwrap();
+        assert!(!hold.jump && !hold.use_click);
+        assert_eq!(c.lift.report().s("lastRejection"),Some("wing_sweep"));
+        assert_eq!(c.lift.report().i("wingHoldFrames"),Some(1));
+        s.entities.last_mut().unwrap().vel.x = 0.4;
+        s.tick += 1;
+        assert!(c.tick(&s,&w,&stage).unwrap().jump);
+    }
+
+    #[test]
     fn trial_23_reuses_a_spent_fire_pick_and_lands_before_the_next_inbound_pass() {
         let (mut c, mut s, mut w, stage) = raised_first_use();
         let site = c.site.unwrap();
