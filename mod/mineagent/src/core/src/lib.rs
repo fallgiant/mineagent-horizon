@@ -3,7 +3,11 @@
 //! Pure Rust with no dependencies, so the native mod links it as a local crate and the MCP
 //! server and the tests use it directly.
 
+pub mod agent;
 pub mod blocks;
+pub mod brain;
+pub mod chat;
+pub mod clear_area;
 pub mod combat;
 pub mod discovery;
 pub mod fleet_policy;

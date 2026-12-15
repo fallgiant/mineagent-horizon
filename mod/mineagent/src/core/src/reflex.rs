@@ -73,7 +73,12 @@ impl Reflexes {
         let low_air = s.max_air > 0 && s.air < s.max_air * 2 / 5;
         // Keep surfacing until air is full, not just above the threshold: a bot bobbing at the
         // threshold never refills (the fleet's air loop).
-        if (s.eye_in_water && low_air) || (self.active == Some(Hazard::Drowning) && (s.in_water || s.eye_in_water) && s.air < s.max_air) {
+        // In Horizon the swimmer briefly rises entirely above the surface.
+        // Releasing jump at that instant makes the player sink again at half air.
+        let recovering = self.active == Some(Hazard::Drowning) && s.air < s.max_air
+            && (s.in_water || s.eye_in_water
+                || (!s.on_ground && world.block(s.feet().down()).is_some_and(|b| b.is_water())));
+        if (s.eye_in_water && low_air) || recovering {
             return Some(Hazard::Drowning);
         }
         if !s.on_ground && !s.in_water && !s.gliding && s.vel.y < -0.6 && s.fall_distance > 4.0 && !s.creative {
@@ -119,11 +124,11 @@ impl Reflexes {
                 self.stalled_reported = false;
                 self.handled += 1;
                 self.target = None;
-                if h == Hazard::Drowning {
-                    self.refills += 1;
-                }
                 self.events.push(("survival_started".into(), Json::obj().with("hazard", h.name()).with("health", s.health).with("air", s.air)));
             } else if let Some(prev) = self.active {
+                if prev == Hazard::Drowning && s.max_air > 0 && s.air >= s.max_air {
+                    self.refills += 1;
+                }
                 self.events.push(("survival_ended".into(), Json::obj().with("hazard", prev.name()).with("health", s.health)));
             }
             self.active = hazard;
@@ -324,12 +329,17 @@ mod tests {
         let mut sim = Sim::new(w, Vec3::new(0.5, 58.0, 0.5));
         sim.air = 60;
         let mut r = Reflexes::new();
-        for _ in 0..300 {
+        let (mut max_air, mut min_air) = (0, i32::MAX);
+        for _ in 0..600 {
             let s = sim.snapshot();
             let c = r.tick(&s, &sim.world);
             sim.apply(&c.unwrap_or_default());
+            max_air = max_air.max(sim.air);
+            min_air = min_air.min(sim.air);
         }
-        assert!(sim.air > 200, "air {} at {:?}", sim.air, sim.pos);
+        // It surfaces, refills completely (not just past the threshold) and never drowns.
+        assert_eq!(max_air, 300, "refilled to full");
+        assert!(min_air > 0 && sim.health == 20.0, "min air {min_air}");
     }
 
     #[test]
@@ -355,4 +365,26 @@ mod tests {
         }
         assert!(sim.broken >= 1, "mined the block at head height");
     }
+
+    #[test]
+    fn surface_bob_keeps_refilling_until_full() {
+        // Recorded in the Horizon 26.3 FleetLab source-water column.
+        let mut w = GridWorld::flat();
+        for y in 124..132 { w.set(BlockPos::new(-37, y, 6), "minecraft:water"); }
+        let mut reflex = Reflexes::new();
+        let mut s = Sim::new(w.clone(), Vec3::new(-36.5, 124.0, 6.5)).snapshot();
+        s.on_ground = false;
+        for (y, air) in [(124.0, 119), (130.3, 80), (132.05, 120), (132.239, 128), (131.93, 140)] {
+            s.pos.y = y;
+            s.in_water = y < 132.0;
+            s.eye_in_water = y < 130.27;
+            s.air = air;
+            assert!(reflex.tick(&s, &w).unwrap().jump);
+            assert_eq!(reflex.refills, 0);
+        }
+        s.air = 300;
+        assert!(reflex.tick(&s, &w).is_none());
+        assert_eq!((reflex.handled, reflex.refills), (1, 1));
+    }
+
 }
