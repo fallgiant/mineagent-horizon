@@ -446,15 +446,19 @@ impl<'a> Survey<'a> {
             .with("ingredients", recipe.ingredients.clone());
         }
         let n = recipe.result_count.max(1);
+        let mut args = Json::obj()
+            .with("item", normalize(item))
+            .with("count", n)
+            .with("autoCraftingTable", true)
+            .with("cleanupPlacedTable", true);
+        if matches!(item, "sugar" | "pumpkin_pie" | "cookie" | "dried_kelp") {
+            args.set("recipeId", recipe.id.as_str());
+        }
         gain(
             "craft",
             "Craft one batch using the active recipe book.",
             "crafting.craft",
-            Json::obj()
-                .with("item", normalize(item))
-                .with("count", n)
-                .with("autoCraftingTable", true)
-                .with("cleanupPlacedTable", true),
+            args,
             item,
             s.count(item) + n,
         )
@@ -700,7 +704,17 @@ impl<'a> Survey<'a> {
             if cell.is_empty() {
                 return false;
             }
-            let Some(i) = remaining.iter().position(|&id| cell.iter().all(|a| short(a) == id)) else {
+            let matches = |id: &str| {
+                if id == "egg" {
+                    // In 26.3 #minecraft:eggs expands to these three variants.
+                    // Reject custom tag additions and require a stocked variant.
+                    cell.iter().all(|a| matches!(short(a), "egg" | "blue_egg" | "brown_egg"))
+                        && cell.iter().any(|a| self.stock.get(&normalize(a)).copied().unwrap_or(0) > 0)
+                } else {
+                    cell.iter().all(|a| short(a) == id)
+                }
+            };
+            let Some(i) = remaining.iter().position(|&id| matches(id)) else {
                 return false;
             };
             remaining.swap_remove(i);
@@ -719,7 +733,8 @@ impl<'a> Survey<'a> {
         {
             return Some(self.craft("cookie", true));
         }
-        if held("egg") > 0 && self.food_recipe("pumpkin_pie", 1, &["pumpkin", "egg", "sugar"])
+        if ["egg", "brown_egg", "blue_egg"].iter().any(|id| held(id) > 0)
+            && self.food_recipe("pumpkin_pie", 1, &["pumpkin", "egg", "sugar"])
         {
             if held("pumpkin") > 0 {
                 if held("sugar") > 0 {
@@ -2304,15 +2319,15 @@ mod tests {
     fn cocoa_and_wheat_make_a_full_reserve_only_with_a_verified_recipe_and_table() {
         let mut s = snapshot(&[("wheat", 2), ("cocoa_beans", 1)]);
         s.recipes = vec![recipe("cookie", 8, &["wheat", "cocoa_beans", "wheat"], 3, 1)].into();
-        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        assert_eq!(next(&go(&s, &GridWorld::flat(), args("food"))).s("kind"), Some("forage"));
         s.inventory[2] = Some(Item::new("crafting_table", 1));
-        let plan = go(&s, &Unavailable, args("food"));
+        let plan = go(&s, &GridWorld::flat(), args("food"));
         let a = next(&plan).get("arguments").unwrap();
         assert_eq!(a.s("item"), Some("minecraft:cookie"));
         assert_eq!(a.i("count"), Some(8));
         s.recipes = vec![recipe("cookie", 8, &["wheat", "diamond", "wheat"], 3, 1)].into();
         s.inventory[3] = Some(Item::new("diamond", 1));
-        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        assert_eq!(next(&go(&s, &GridWorld::flat(), args("food"))).s("kind"), Some("forage"));
     }
 
     #[test]
@@ -2335,21 +2350,43 @@ mod tests {
     }
 
     #[test]
+    fn native_pie_accepts_only_stocked_egg_variants_and_reserves_honey() {
+        for egg in ["egg", "brown_egg", "blue_egg"] {
+            let mut s = snapshot(&[(egg, 1), ("pumpkin", 1), ("honey_bottle", 1), ("sugar_cane", 1)]);
+            let mut pie = recipe("pumpkin_pie", 1, &["pumpkin", "sugar", "egg"], 0, 0);
+            pie.ingredients[2] = ["egg", "brown_egg", "blue_egg"].map(normalize).to_vec();
+            let mut cane = recipe("sugar", 1, &["sugar_cane"], 0, 0);
+            cane.id = normalize("sugar_from_sugar_cane");
+            let mut honey = recipe("sugar", 3, &["honey_bottle"], 0, 0);
+            honey.id = normalize("sugar_from_honey_bottle");
+            s.recipes = vec![pie.clone(), honey, cane].into();
+            let sugar = go(&s, &GridWorld::flat(), args("food"));
+            assert_eq!(next(&sugar).get("arguments").unwrap().s("recipeId"), Some("minecraft:sugar_from_sugar_cane"));
+            s.inventory[3] = Some(Item::new("sugar", 1));
+            let result = go(&s, &GridWorld::flat(), args("food"));
+            assert_eq!(next(&result).get("arguments").unwrap().s("item"), Some("minecraft:pumpkin_pie"));
+            pie.ingredients[2].push(normalize("dragon_egg"));
+            s.recipes = vec![pie].into();
+            assert_eq!(next(&go(&s, &GridWorld::flat(), args("food"))).s("kind"), Some("forage"));
+        }
+    }
+
+    #[test]
     fn kelp_fallback_is_limited_by_need_and_ready_fuel() {
         let mut s = snapshot(&[("kelp", 32), ("furnace", 1), ("bread", 2)]);
-        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        assert_eq!(next(&go(&s, &GridWorld::flat(), args("food"))).s("kind"), Some("forage"));
         for (fuel, n) in [("oak_planks", 1), ("coal", 6)] {
             s.inventory[3] = Some(Item::new(fuel, 1));
-            let plan = go(&s, &Unavailable, args("food"));
+            let plan = go(&s, &GridWorld::flat(), args("food"));
             let a = next(&plan).get("arguments").unwrap();
             assert_eq!(a.s("output"), Some("minecraft:dried_kelp"));
             assert_eq!(a.i("count"), Some(n));
         }
         s.inventory[1] = None;
-        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("forage"));
+        assert_eq!(next(&go(&s, &GridWorld::flat(), args("food"))).s("kind"), Some("forage"));
         s.inventory[4] = Some(Item::new("dried_kelp_block", 1));
         s.recipes = vec![recipe("dried_kelp", 9, &["dried_kelp_block"], 1, 1)].into();
-        let plan = go(&s, &Unavailable, args("food"));
+        let plan = go(&s, &GridWorld::flat(), args("food"));
         assert_eq!(next(&plan).get("arguments").unwrap().i("count"), Some(9));
     }
 

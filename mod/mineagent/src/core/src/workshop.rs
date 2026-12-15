@@ -147,11 +147,16 @@ pub fn can_craft(recipe: &RecipeInfo, have: &BTreeMap<String, u32>) -> bool {
     true
 }
 
-/// The recipe for `item`: craftable ones first, then ones that fit the 2x2 grid.
+/// Prefer craftable recipes, then the 2x2 grid. Preserve edible honey
+/// when a single cane can make the sugar instead.
 pub fn find_recipe<'a>(s: &'a Snapshot, item: &str) -> Option<&'a RecipeInfo> {
     let want = normalize(item);
     let have = available(s);
-    s.recipes.iter().filter(|r| normalize(&r.result) == want).max_by_key(|r| (can_craft(r, &have), r.fits_2x2(), std::cmp::Reverse(r.id.clone())))
+    s.recipes.iter().filter(|r| normalize(&r.result) == want).max_by_key(|r| {
+        let cane = want == "minecraft:sugar" && r.ingredients.len() == 1
+            && r.ingredients[0].len() == 1 && normalize(&r.ingredients[0][0]) == "minecraft:sugar_cane";
+        (can_craft(r, &have), r.fits_2x2(), cane, std::cmp::Reverse(r.id.clone()))
+    })
 }
 
 /// The SDK omits blank cells. Only reconstruct sparse patterns with known layouts.
@@ -1098,6 +1103,7 @@ impl StationJob {
 // ------------------------------------------------------------------ crafting
 
 pub struct CraftJob {
+    pinned_recipe: Option<RecipeInfo>,
     queue: Vec<(String, u32)>,
     index: usize,
     start_count: u32,
@@ -1141,13 +1147,32 @@ impl CraftJob {
                 return Err(("recipe_not_known".into(), format!("No crafting recipe makes {item}")));
             }
         }
+        // A planned ingredient budget applies to exactly one recipe.
+        // Never substitute another source after the player inventory changes.
+        let pinned_recipe = if let Some(id) = a.s("recipeId") {
+            if queue.len() != 1 {
+                return Err(("invalid_arguments".into(), "recipeId requires a single item".into()));
+            }
+            let selected = s.recipes.iter().find(|r| r.id == id && normalize(&r.result) == queue[0].0)
+                .ok_or_else(|| ("recipe_not_known".to_owned(), format!("No matching recipe {id}")))?;
+            if selected.ingredients.is_empty() || !can_craft(selected, &available(s)) {
+                return Err(("missing_ingredients".into(), format!("Missing ingredients for {id}")));
+            }
+            Some(selected.clone())
+        } else {
+            None
+        };
         let auto_table = a.b("autoCraftingTable").unwrap_or(true);
-        let needs_table = queue.iter().any(|(it, _)| find_recipe(s, it).is_some_and(|r| !r.fits_2x2()));
+        let needs_table = pinned_recipe.as_ref().map_or_else(
+            || queue.iter().any(|(it, _)| find_recipe(s, it).is_some_and(|r| !r.fits_2x2())),
+            |r| !r.fits_2x2(),
+        );
         if needs_table && auto_table && interact::nearest_block(s, world, "minecraft:crafting_table", 5).is_none() && s.count("minecraft:crafting_table") == 0 && !s.menu.as_ref().is_some_and(|m| m.kind == "minecraft:crafting") {
             return Err(("missing_table_supplies".into(), "A crafting table is needed: none is within 5 blocks and none is carried".into()));
         }
         let first = queue[0].0.clone();
         let mut j = CraftJob {
+            pinned_recipe,
             queue,
             index: 0,
             start_count: s.count(&first),
@@ -1279,7 +1304,11 @@ impl CraftJob {
             self.enter("preparing_item");
             return Step::Wait;
         }
-        let Some(recipe) = find_recipe(s, &item).cloned() else {
+        let selected = match &self.pinned_recipe {
+            Some(pin) => s.recipes.iter().find(|r| *r == pin),
+            None => find_recipe(s, &item),
+        };
+        let Some(recipe) = selected.cloned() else {
             return self.wrap_up(s, ledger, Some(&format!("recipe_not_known: {item}")));
         };
         let menu = s.menu.clone();
@@ -1303,6 +1332,18 @@ impl CraftJob {
         if !menu.is_crafting() {
             self.enter("closing_unrelated_container");
             return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        }
+        if self.pinned_recipe.is_some() {
+            let cells = if in_table { 9 } else { 4 };
+            let placing = matches!(self.phase.as_str(), "awaiting_recipe_result" | "placing_ingredients" | "awaiting_collection");
+            // An existing preview may have the same output but consume
+            // different ingredients. Never shift-click a prefilled grid.
+            if !placing && (menu.carried.is_some() || (0..=cells).any(|i| menu.slot(i).is_some())) {
+                return self.wrap_up(s, ledger, Some("crafting_grid_occupied"));
+            }
+            if menu.slot(0).is_some_and(|r| normalize(&r.id) == item && r.count != recipe.result_count) {
+                return self.wrap_up(s, ledger, Some("unexpected_recipe_count"));
+            }
         }
         if let Some(e) = s.action_errors.iter().find(|e| e.starts_with("place_recipe")) {
             if self.phase == "awaiting_recipe_result"
@@ -1700,7 +1741,7 @@ mod tests {
                 Some(Screen::Furnace(p)) => {
                     let idx = inv_index(container, slot);
                     let Some(it) = self.sim.inventory[idx].clone() else { return };
-                    let target = if it.id.starts_with("minecraft:raw_") { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
+                    let target = if it.id.starts_with("minecraft:raw_") || it.id == "minecraft:kelp" { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
                     let f = self.furnaces.get_mut(&p).unwrap();
                     match &mut f.0[target] {
                         None => f.0[target] = Some(it),
@@ -1817,7 +1858,11 @@ mod tests {
                         if f.2 >= 200 {
                             f.2 = 0;
                             let input = f.0[0].as_mut().unwrap();
-                            let out = input.id.replace("raw_", "") + "_ingot";
+                            let out = if input.id == "minecraft:kelp" {
+                                "minecraft:dried_kelp".to_owned()
+                            } else {
+                                input.id.replace("raw_", "") + "_ingot"
+                            };
                             input.count -= 1;
                             if input.count == 0 {
                                 f.0[0] = None;
@@ -1946,6 +1991,85 @@ mod tests {
         assert_eq!(s.count("minecraft:oak_planks"), 6);
         assert!(s.menu.is_none(), "closeAfter closes the inventory screen");
         assert_eq!(r.get("completed").and_then(|c| c.as_array()).map(|c| c.len()), Some(2));
+    }
+
+    #[test]
+    fn absent_book_places_native_food_recipes_in_the_right_grid() {
+        let mut pie = recipe("minecraft:pumpkin_pie", "minecraft:pumpkin_pie", 1,
+            &["minecraft:pumpkin", "minecraft:sugar", "minecraft:egg"], 0, 0);
+        pie.ingredients[2] = ["egg", "blue_egg", "brown_egg"].map(normalize).to_vec();
+        for (r, inputs, slots) in [
+            (pie, vec!["pumpkin", "sugar", "blue_egg"], vec![1, 2, 3]),
+            (recipe("minecraft:cookie", "minecraft:cookie", 8,
+                &["wheat", "cocoa_beans", "wheat"], 3, 1), vec!["wheat", "cocoa_beans"], vec![1, 3, 2]),
+            (recipe("minecraft:dried_kelp", "minecraft:dried_kelp", 9,
+                &["dried_kelp_block"], 0, 0), vec!["dried_kelp_block"], vec![1]),
+            (recipe("minecraft:sugar_from_sugar_cane", "minecraft:sugar", 1,
+                &["sugar_cane"], 0, 0), vec!["sugar_cane"], vec![1]),
+        ] {
+            let mut b = Bench::new();
+            b.screen = Some(if r.fits_2x2() { Screen::Inventory } else { Screen::Table });
+            for (index, id) in inputs.iter().enumerate() {
+                b.sim.give(index, &normalize(id), 3);
+            }
+            b.recipes = Arc::new(vec![r.clone()]);
+            let mut ws = Workshop::default();
+            start(&mut b, &mut ws, "crafting.craft", Json::obj()
+                .with("item", r.result.as_str()).with("recipeId", r.id.as_str()).with("count", r.result_count)).unwrap();
+            let first = ws.tick(&b.snapshot(), &b.sim.world).controls.unwrap();
+            assert!(matches!(first.actions.as_slice(), [Action::PlaceRecipe { recipe, .. }] if recipe == &r.id));
+            b.errors.push(format!("place_recipe: {} is absent from the recipe book", r.id));
+            let clicks = ws.tick(&b.snapshot(), &b.sim.world).controls.unwrap().inventory;
+            let placed: Vec<_> = clicks.iter().filter_map(|op| match op {
+                InvOp::ClickMenu { slot, right: true } => Some(*slot),
+                _ => None,
+            }).collect();
+            assert_eq!(placed, slots, "{}", r.id);
+            let mut ready = b.snapshot();
+            ready.menu.as_mut().unwrap().slots[0] = Some(Item::new(&r.result, r.result_count));
+            assert_eq!(ws.tick(&ready, &b.sim.world).controls.unwrap().inventory, [InvOp::QuickMoveMenu { slot: 0 }]);
+        }
+    }
+
+    #[test]
+    fn pinned_cane_rejects_a_prefilled_honey_preview() {
+        let mut b = Bench::new();
+        let cane = "minecraft:sugar_from_sugar_cane";
+        b.recipes = Arc::new(vec![recipe(cane, "minecraft:sugar", 1, &["sugar_cane"], 0, 0)]);
+        b.sim.give(0, "minecraft:sugar_cane", 1);
+        b.screen = Some(Screen::Inventory);
+        b.grid[0] = Some(Item::new("honey_bottle", 1));
+        b.placed = Some(recipe("minecraft:sugar_from_honey_bottle", "minecraft:sugar", 3, &["honey_bottle"], 0, 0));
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::obj().with("item", "sugar").with("recipeId", cane)).unwrap();
+        let (ok, result) = b.run(&mut ws, 30);
+        assert!(!ok, "{result}");
+        assert_eq!(b.snapshot().count("sugar"), 0);
+        assert_eq!(b.snapshot().count("sugar_cane"), 1);
+    }
+
+    #[test]
+    fn pinned_cane_never_switches_to_honey_when_inventory_changes() {
+        let mut b = Bench::new();
+        let cane = "minecraft:sugar_from_sugar_cane";
+        b.recipes = Arc::new(vec![
+            recipe(cane, "minecraft:sugar", 1, &["sugar_cane"], 0, 0),
+            recipe("minecraft:sugar_from_honey_bottle", "minecraft:sugar", 3, &["honey_bottle"], 0, 0),
+        ]);
+        b.sim.give(0, "minecraft:honey_bottle", 1);
+        b.screen = Some(Screen::Inventory);
+        let args = Json::obj().with("item", "sugar").with("recipeId", cane);
+        let mut ws = Workshop::default();
+        assert_eq!(start(&mut b, &mut ws, "crafting.craft", args.clone()).unwrap_err().0, "missing_ingredients");
+        b.sim.give(1, "minecraft:sugar_cane", 1);
+        start(&mut b, &mut ws, "crafting.craft", args).unwrap();
+        b.sim.inventory[1] = None;
+        let tick = ws.tick(&b.snapshot(), &b.sim.world);
+        if let Some(c) = tick.controls {
+            assert!(!c.actions.iter().any(|a| matches!(a, Action::PlaceRecipe { .. })));
+            assert!(c.inventory.is_empty());
+        }
+        assert_eq!(b.snapshot().count("honey_bottle"), 1);
     }
 
     #[test]
@@ -2326,6 +2450,27 @@ mod tests {
             }
         }
         panic!("did not recover the furnace: {}", ws.status(&b.snapshot()));
+    }
+
+    #[test]
+    fn private_furnace_dries_requested_kelp_and_recovers_surplus() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:furnace", 1);
+        b.sim.give(1, "minecraft:kelp", 6);
+        b.sim.give(2, "minecraft:coal", 2);
+        b.sim.give(3, "minecraft:stone_pickaxe", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", Json::obj().with("input", "kelp")
+            .with("output", "dried_kelp").with("fuel", "coal").with("count", 2)
+            .with("privateFurnace", true).with("cleanupAfter", true)).unwrap();
+        let (ok, result) = b.run(&mut ws, 2500);
+        assert!(ok, "{result}");
+        let s = b.snapshot();
+        assert_eq!(s.count("dried_kelp"), 2);
+        assert_eq!(s.count("kelp"), 4);
+        assert_eq!(s.count("coal"), 1);
+        assert_eq!(s.count("furnace"), 1);
+        assert!(b.stations.is_empty());
     }
 
     #[test]
