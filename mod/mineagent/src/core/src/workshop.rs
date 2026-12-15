@@ -1625,6 +1625,10 @@ pub struct Workshop {
     pub active: Option<(String, Work)>,
     /// The last station a job used, for `station.leave`.
     pub last_station: Option<(BlockPos, String)>,
+    work_dimension: String,
+    work_health: f32,
+    closing_menu: Option<String>,
+    close_attempts: u8,
 }
 
 /// One tick's outcome for the brain.
@@ -1656,6 +1660,10 @@ impl Workshop {
             "station.leave" => Work::Station(StationJob::leave(s, args, &self.ledger, self.last_station.clone())?),
             _ => return Err(("unsupported_job".into(), tool.to_string())),
         };
+        self.work_dimension.clone_from(&s.dimension);
+        self.work_health = s.health;
+        self.closing_menu = None;
+        self.close_attempts = 0;
         self.active = Some((job_id.to_string(), work));
         Ok(())
     }
@@ -1677,6 +1685,51 @@ impl Workshop {
         Some((id, r))
     }
 
+    // The client can report a health drop with no attacker, damage event
+    // or hostile entity while a menu is open. Check the previous work
+    // observation, not just the initial health (the player may regenerate).
+    pub(crate) fn emergency(&self, s: &Snapshot) -> bool {
+        self.active.is_some() && (self.closing_menu.is_some()
+            || s.in_world && !s.dead && s.health > 0. && s.dimension == self.work_dimension
+                && (s.health < self.work_health - 0.01 || s.damage_taken > 0. || s.hurt_time > 0))
+    }
+
+    fn interrupt_damage(&mut self, s: &Snapshot) -> Outcome {
+        let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
+        let same_world = s.in_world && !s.dead && s.health > 0. && self.work_dimension == s.dimension;
+        let (_, work) = self.active.as_ref().unwrap();
+        let managed = s.menu.as_ref().filter(|m| same_world && match &self.closing_menu {
+            Some(kind) => *kind == m.kind,
+            None => match work {
+                Work::Craft(_) => m.is_crafting(),
+                Work::Station(st) => m.kind == st.station
+                    || st.station == TABLE && m.kind == "minecraft:crafting"
+                    || st.staging_until > 0 && m.kind == "inventory"
+                    || st.op == Operation::Leave && m.is_furnace(),
+            }
+        });
+        if let Some(menu) = managed && self.close_attempts < 3 {
+            self.closing_menu.get_or_insert_with(|| menu.kind.clone());
+            self.close_attempts += 1;
+            // CloseScreen flushes outstanding adapter clicks immediately.
+            // Do not queue an inventory close behind an in-flight transfer,
+            // clear the crafting cursor ourselves, or extract a burning furnace.
+            out.controls = Some(Controls {
+                actions: vec![Action::CloseScreen], active: true, ..Controls::idle()
+            });
+            return out;
+        }
+        // Bypass normal cleanup, which would reopen the station and keep the
+        // player busy. Retain ownership for subsequent verified recovery.
+        let (id, mut result) = self.cancel(s, "workshop_interrupted_by_damage").unwrap();
+        result.set("cleanupComplete", false);
+        result.set("closeAttempts", self.close_attempts as u32);
+        result.set("closedScreen", self.close_attempts > 0 && same_world && !s.screen_open && s.menu.is_none());
+        out.events.push(("workshop_interrupted".into(), result.clone()));
+        out.finished = Some((id, false, result));
+        out
+    }
+
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Outcome {
         // A replacement at the same coordinates is not our station, even
         // when both updates arrive in one snapshot. Ignore state changes
@@ -1689,6 +1742,10 @@ impl Workshop {
                 }
             }
         }
+        if self.emergency(s) {
+            return self.interrupt_damage(s);
+        }
+        self.work_health = s.health;
         let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
         let Some((id, work)) = &mut self.active else { return out };
         let step = match work {
@@ -2796,6 +2853,103 @@ mod tests {
         let args = Json::obj().with("input", "raw_iron").with("output", "iron_ingot")
             .with("count", 4).with("privateFurnace", true).with("cleanupAfter", true);
         (b, args)
+    }
+
+    #[test]
+    fn incoming_damage_closes_a_loaded_furnace_before_any_pickup_or_cleanup() {
+        let (mut b, args) = mixed_iron_bench();
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", args).unwrap();
+        for _ in 0..200 {
+            let s = b.snapshot();
+            if let Some(Screen::Furnace(p)) = b.screen && b.furnaces[&p].1 > 0 {
+                assert!(ws.ledger.owns(&s.dimension, p));
+                let stored = b.furnaces[&p].0.clone();
+                assert!(stored[0].is_some());
+                b.sim.health = 14.;
+                let hurt = b.snapshot();
+                assert!(hurt.attacker.is_none() && hurt.entities.is_empty());
+                assert!(ws.emergency(&hurt));
+                let out = ws.tick(&hurt, &b.sim.world);
+                assert!(out.finished.is_none());
+                let close = out.controls.unwrap();
+                assert_eq!(close, Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+                b.step(&close);
+                let closed = b.snapshot();
+                assert!(ws.emergency(&closed));
+                let out = ws.tick(&closed, &b.sim.world);
+                assert!(out.controls.is_none());
+                let (_, ok, result) = out.finished.unwrap();
+                assert!(!ok && !ws.busy() && !ws.emergency(&closed));
+                assert_eq!(result.s("failure"), Some("workshop_interrupted_by_damage"));
+                assert_eq!(result.b("closedScreen"), Some(true));
+                assert_eq!(result.b("cleanupComplete"), Some(false));
+                assert!(ws.ledger.owns(&closed.dimension, p));
+                assert_eq!(ws.last_station, Some((p, normalize("furnace"))));
+                assert_eq!(b.furnaces[&p].0, stored);
+                assert!(ws.tick(&closed, &b.sim.world).controls.is_none());
+                return;
+            }
+            let out = ws.tick(&s, &b.sim.world);
+            assert!(out.finished.is_none());
+            b.step(&out.controls.unwrap_or_default());
+        }
+        panic!("expected an active, lit furnace");
+    }
+
+    #[test]
+    fn damage_while_crafting_never_waits_for_the_cursor_or_closes_a_replacement_menu() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_log", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::obj().with("item", "oak_planks")).unwrap();
+        b.screen = Some(Screen::Inventory);
+        let mut s = b.snapshot();
+        s.menu.as_mut().unwrap().carried = Some(Item::new("oak_log", 1));
+        s.hurt_time = 8;
+        let out = ws.tick(&s, &b.sim.world);
+        let close = out.controls.unwrap();
+        assert_eq!(close, Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        s.menu.as_mut().unwrap().kind = "minecraft:generic_9x3".into();
+        s.hurt_time = 0;
+        let out = ws.tick(&s, &b.sim.world);
+        assert!(out.controls.is_none());
+        let (_, ok, result) = out.finished.unwrap();
+        assert!(!ok && !ws.busy());
+        assert_eq!(result.b("closedScreen"), Some(false));
+        assert_eq!(result.b("cleanupComplete"), Some(false));
+    }
+
+    #[test]
+    fn close_refusal_is_bounded_and_next_job_starts_with_fresh_health() {
+        let (mut b, args) = mixed_iron_bench();
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", args.clone()).unwrap();
+        let mut s = b.snapshot();
+        s.menu = Some(MenuView { kind: normalize("furnace"), ..Default::default() });
+        s.screen_open = true;
+        s.damage_taken = 2.;
+        for _ in 0..3 {
+            let out = ws.tick(&s, &b.sim.world);
+            assert_eq!(out.controls.unwrap().actions, vec![Action::CloseScreen]);
+            s.damage_taken = 0.;
+        }
+        let out = ws.tick(&s, &b.sim.world);
+        assert!(out.controls.is_none());
+        let (_, ok, result) = out.finished.unwrap();
+        assert!(!ok && !ws.busy());
+        assert_eq!(result.b("closedScreen"), Some(false));
+        assert_eq!(result.i("closeAttempts"), Some(3));
+        b.sim.health = 12.;
+        start(&mut b, &mut ws, "furnace.smelt", args).unwrap();
+        let mut s = b.snapshot();
+        assert!(!ws.emergency(&s));
+        s.health = 16.;
+        ws.tick(&s, &b.sim.world);
+        s.health = 15.;
+        assert!(ws.emergency(&s));
+        let out = ws.tick(&s, &b.sim.world);
+        assert!(out.controls.is_none() && out.finished.is_some() && !ws.busy());
     }
 
     #[test]
