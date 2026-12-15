@@ -347,6 +347,9 @@ pub(super) struct Cycle {
     descent: Option<u64>,
     perched: bool,
     window_ended: bool,
+    growl_since: Option<u64>,
+    turn_step: Option<(u64, Site, Step)>,
+    turns: u8,
     done: bool,
     walks: u8,
     next_orbit_probe: u64,
@@ -377,6 +380,7 @@ impl Cycle {
             .with("status", self.status.unwrap_or("idle"))
             .with("terminal", self.done)
             .with("perchSeen", self.perched)
+            .with("perchTurns", self.turns)
             .with("elevated", self.lift.report())
             .with("alignmentPulses", self.centers as u32)
             .with("approachWalks", self.walks)
@@ -418,6 +422,11 @@ impl Cycle {
         }
         if matches!(s.dragon_phase, Some(3 | 5..=7)) {
             self.descent.get_or_insert(s.tick);
+        }
+        if s.dragon_phase == Some(7) {
+            self.growl_since.get_or_insert(s.tick);
+        } else {
+            self.growl_since = None;
         }
         // A pending use may straddle the landing or takeoff. Preserve
         // the click phase for attribution, but never reopen the first window.
@@ -700,6 +709,18 @@ impl Cycle {
             self.status = Some("approach_budget");
             return None;
         }
+        if let Some((_, site, step)) = self.turn_step.take().filter(|(at, _, _)| *at == s.tick)
+            && s.dragon_phase == Some(7)
+        {
+            self.site = Some(site);
+            self.spent = None;
+            self.centers = 0;
+            self.fine_prep = None;
+            self.turns += 1;
+            self.walks += 1;
+            self.status = Some("turning_corner");
+            return Some(step);
+        }
         let Some((site, (tool, args))) = self.approach_plan(s, w) else {
             self.status = Some("no_covered_route");
             return None;
@@ -713,6 +734,43 @@ impl Cycle {
             tool,
             args.with("allowSprint", true).with("cycleApproach", true),
         ))
+    }
+
+    // During a scan the jaw turns towards us. The following growl has
+    // fixed facing for 41 ticks. Once per window, use its first few ticks
+    // for a two-step turn around the pillar if the spent lane cannot hit.
+    fn growl_turn(&self, s: &Snapshot, w: &dyn BlockView, old: Site) -> Option<(Site, Step)> {
+        if self.turns != 0 || self.walks >= 4 || self.confirmed == 0 || self.confirmed != self.uses
+            || !old.corner() || !self.can_approach(s) || s.dragon_phase != Some(7)
+            || s.tick.checked_sub(self.growl_since?)? > 10 || s.health < 16. || s.hurt_time > 0
+            || s.damage_taken > 0. || s.vel.horizontal_length() > 0.055 || opportunity(s,old,true)
+        { return None; }
+        let (h, n) = parts(s)?;
+        if h.vel.length() > 0.1 || n.vel.length() > 0.1 || Some(h.id) != self.boss { return None; }
+        let center = old.pillar();
+        for (x, z, facing) in [(1,0,"east"),(-1,0,"west"),(0,1,"south"),(0,-1,"north")] {
+            if x * old.stand.x + z * old.stand.z != 0 { continue; }
+            let stand = center.offset(-x, 0, -z);
+            for sign in [-1, 1] {
+                let foot = center.offset(2*(x-z*sign), 1, 2*(z+x*sign));
+                let site = Site { stand, foot, head: foot.offset(x,0,z), facing };
+                if !site.clear(w) || !Self::safe_site(s,w,site) || !opportunity(s,site,false)
+                    || s.entities.iter().any(|e| e.alive && [site.foot,site.head].into_iter()
+                        .any(|p| e.aabb().intersects(&Aabb::block(p))))
+                { continue; }
+                let (tool, args) = checked_leg(s,w,stand,false,|route| {
+                    route.moves.len() == 2 && route.moves.iter().all(|m|
+                        m.from.manhattan(m.to) == 1 && m.to.y == old.stand.y
+                        && w.block(m.to.down()).is_some_and(|b| b.id == "bedrock")
+                        && !threat_at(s, m.to.bottom_center())
+                        && !Endgame::cloud_blocks(s, m.from.bottom_center(), m.to.bottom_center())
+                        && !s.entities.iter().any(|e| e.alive && e.aabb()
+                            .intersects(&Aabb::entity(m.to.bottom_center(),1.,1.8))))
+                })?;
+                return Some((site,(tool,args.with("cycleApproach",true))));
+            }
+        }
+        None
     }
 
     fn approach_plan(&self, s: &Snapshot, w: &dyn BlockView) -> Option<(Site, Step)> {
@@ -966,6 +1024,10 @@ impl Cycle {
         }
         let site = self.site?;
         if s.feet() != site.stand || !Self::safe_site(s, w, site) {
+            return None;
+        }
+        if let Some((new_site, step)) = self.growl_turn(s, w, site) {
+            self.turn_step = Some((s.tick, new_site, step));
             return None;
         }
         let primed = self
@@ -1997,6 +2059,58 @@ mod tests {
         w.set(other.head, "air");
         w.set(site.foot, "red_bed");
         assert!(c.alternate(&s, &w, site).is_none());
+    }
+
+    #[test]
+    fn first_perch_tracks_the_new_fixed_jaw_after_a_verified_corner_hit() {
+        // Trial 17. A 43 HP hit just before the jaw rotated from west
+        // to southeast. The original corner then faced away for 41 ticks.
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let old = Site {
+            stand: BlockPos::new(1,62,0),
+            foot: BlockPos::new(-2,63,2),
+            head: BlockPos::new(-3,63,2),
+            facing: "west",
+        };
+        s.pos = old.target();
+        s.tick = 1718;
+        s.dragon_phase = Some(7);
+        s.entities[0].pos = Vec3::new(5.5,65.779,-4.3);
+        s.entities[1].pos = Vec3::new(4.79,65.779,-3.60);
+        s.entities[1].width = 3.;
+        s.entities[1].height = 3.;
+        for part in &mut s.entities { part.health = Some(159.); }
+        let mut c = Cycle {
+            lab: true, site: Some(old), spent: Some(old), uses: 1, confirmed: 1,
+            boss: Some(100), use_tick: 1693, staging_since: Some(1200),
+            start: Some(1400), descent: Some(1510), ..Default::default()
+        };
+        c.observe(&s, &w);
+        assert!(!opportunity(&s,old,true));
+        w.set(BlockPos::new(1,62,1),"fire");
+        assert!(c.growl_turn(&s,&w,old).is_none());
+        w.set(BlockPos::new(1,62,1),"air");
+        s.tick += 11;
+        assert!(c.growl_turn(&s,&w,old).is_none());
+        s.tick -= 11;
+        assert!(c.tick(&s,&w,&stage).is_none());
+        let (tool,args) = c.approach(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.b("allowSprint"),Some(false));
+        let new = c.site.unwrap();
+        assert_eq!(new.stand, BlockPos::new(0,62,1));
+        assert!(opportunity(&s,new,false));
+        assert_eq!((c.walks,c.turns,c.uses),(1,1,1));
+        s.tick += 15;
+        s.pos = new.target();
+        s.crosshair = None;
+        let aim = c.tick(&s,&w,&stage).unwrap();
+        assert!(!aim.use_click);
+        pick(&mut s,&w,aim);
+        s.tick += 1;
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!(c.uses,1); // Placement still requires a new receipt.
     }
 
     #[test]
