@@ -1,6 +1,8 @@
 //! Plan one overworld portal step. Builder verifies every placement; only
 //! observed portal blocks in the world constitute a successful ignition.
 mod casting;
+mod alcove;
+pub(crate) use alcove::Alcove;
 pub(crate) use casting::{Casting, hint as casting_hint};
 use crate::{
     blocks::BlockView,
@@ -436,7 +438,10 @@ mod tests {
     }
     #[test]
     fn builder_can_reach_lintel_without_creative_flight() {
-        let mut sim = equipped();
+        exercise_builder(equipped(),19);
+    }
+
+    pub(super) fn exercise_builder(mut sim:Sim,placements:u64) {
         let (tool, a) = next(&sim.snapshot(), &sim.world).unwrap();
         let mut builder = Builder::start(&tool, &a, &sim.snapshot(), &sim.world).unwrap();
         let mut updates = vec![];
@@ -482,7 +487,7 @@ mod tests {
             status.get("target"),
             status.s("reason")
         );
-        assert_eq!(sim.placed, 19);
+        assert_eq!(sim.placed, placements);
         assert_eq!(sim.broken, 0);
         assert_eq!(sim.snapshot().count("obsidian"), 0);
         for _ in 0..12 {

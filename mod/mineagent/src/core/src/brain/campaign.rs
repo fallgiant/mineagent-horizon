@@ -248,6 +248,7 @@ pub(super) struct Campaign {
     shore: Option<BlockPos>,
     gravel: crate::gravel::Gravel,
     gold_pin: Option<(BlockPos, u64)>,
+    portal_alcove: crate::portal::Alcove,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
@@ -450,6 +451,7 @@ impl Campaign {
         self.gravel = Default::default();
         self.shore = None;
         self.gold_pin = None;
+        self.portal_alcove = Default::default();
     }
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         if self.boat.active() {
@@ -469,6 +471,14 @@ impl Campaign {
                 .unwrap_or_else(|| super::shore::swim(s,w,self.shore)));
         }
         if let Some(ctrl) = self.gravel.tick(s,w) { return Some(ctrl); }
+        if self.portal_alcove.active() {
+            if let Some((p, hit)) = self.portal_alcove.target(s, w, &self.stages[self.index]) {
+                self.last.set("roofTarget", p.arr());
+                return Some(mining::aim(s, w, p, hit));
+            }
+            self.next = s.millis + 250;
+            return Some(Controls::idle());
+        }
         // A gold offer authorizes only this vein and this mining stance.
         let (p, until) = self.gold_pin?;
         if s.tick < until && crate::gold::safe_ore(s, w, p)
@@ -715,6 +725,7 @@ impl Brain {
             bastion: Default::default(),
             gold: Default::default(),
             gold_pin: None,
+            portal_alcove: Default::default(),
             shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
@@ -1132,6 +1143,7 @@ impl Brain {
             || s.menu.is_some()
             || !s.pos.is_finite()
             || c.gold_pin.is_some()
+            || c.portal_alcove.active()
             || c.boat.active()
             || c.evade.active()
             || s.millis < c.work_after
@@ -1522,7 +1534,14 @@ impl Brain {
                         }
                         step
                     } else if next.s("kind") == Some("build_portal") {
-                        c.speedcast.can_light(s).then(|| crate::portal::next(s, w)).flatten()
+                        let can_light = c.speedcast.can_light(s);
+                        let build = can_light.then(|| crate::portal::next(s, w)).flatten();
+                        if can_light && build.is_none() && c.portal_alcove.start(s, w, &stage) {
+                            c.phase = "clearing_portal_roof";
+                            c.last.set("strategy", "portal_headroom");
+                            return None;
+                        }
+                        build
                     } else {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
