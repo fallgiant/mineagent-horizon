@@ -106,12 +106,16 @@ impl BlockView for EscapeMargin<'_> {
 // require a real wall near the player, covering both head and torso rays
 // across the player's width. Recheck against the moving pillager each tick.
 fn protected_gap(w: &dyn BlockView, feet: Vec3, shooter: Vec3) -> bool {
+    screened(w, feet, shooter, 6)
+}
+
+fn screened(w: &dyn BlockView, feet: Vec3, shooter: Vec3, half_steps: i32) -> bool {
     let delta = shooter.sub(feet);
     let distance = delta.horizontal_length();
     if !(10.0..=32.0).contains(&distance) || (delta.y - 1.62).abs() > 2. { return false; }
     let side = Vec3::new(-delta.z,0.,delta.x).scale(0.32 / distance);
     [feet, feet.add(side), feet.sub(side)].into_iter().all(|edge| {
-        (2..=6).any(|n| {
+        (2..=half_steps.min((distance * 2.) as i32 - 2)).any(|n| {
             let t = n as f64 * 0.5 / distance;
             [0.5,1.62].into_iter().all(|h| {
                 let start = edge.add(Vec3::new(0.,h,0.));
@@ -121,6 +125,38 @@ fn protected_gap(w: &dyn BlockView, feet: Vec3, shooter: Vec3) -> bool {
             })
         })
     })
+}
+
+// After a meal the next blind survey can immediately expose the player
+// to the same crossbow. Continue past the wall on its sheltered side. The
+// three-block meal check stays local; only the departure can look farther.
+fn sheltered_survey(s: &Snapshot, w: &dyn BlockView, shooter: &crate::snapshot::EntityInfo)
+    -> Option<Vec<crate::path::Move>>
+{
+    if !protected_gap(w, s.pos, shooter.eye()) { return None; }
+    let away = s.pos.sub(shooter.pos).horizontal().normalize();
+    let cost = |_: &crate::blocks::BlockInfo| None;
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = true;
+    let mut p = s.feet();
+    let mut steps = Vec::new();
+    let mut options = Vec::new();
+    for _ in 0..12 {
+        ctx.neighbours(p, &mut options);
+        let advance = |q: BlockPos| q.bottom_center().sub(p.bottom_center()).horizontal().normalize().dot(away);
+        let Some(next) = options.iter().filter(|m| {
+            matches!(m.kind, crate::path::MoveKind::Traverse | crate::path::MoveKind::Diagonal)
+                && m.breaks.is_empty() && m.place.is_none() && advance(m.to) > 0.6
+                && footing(w,m.to) && screened(w, m.to.bottom_center(), shooter.eye(), 34)
+        }).max_by(|a,b| advance(a.to).total_cmp(&advance(b.to))) else { break };
+        p = next.to;
+        steps.push(next.clone());
+    }
+    (steps.len() >= 6).then_some(steps)
 }
 
 // Scout only a short dry flank away from the shooter. A dry, complete
@@ -1944,10 +1980,42 @@ impl Brain {
         // A pillager can track at almost sprint speed. Repeatedly resetting
         // a 28-block endpoint spent an entire food bar in the open. Keep
         // the normal escape for mixed pressure and all explicit orders.
-        let ration = s.integrated && stage.s("goal")==Some("credits")
-            && stage.b("freshWorld")==Some(true) && s.food<=13
+        let solo = s.integrated && stage.s("goal")==Some("credits")
+            && stage.b("freshWorld")==Some(true)
             && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
             && !s.entities.iter().any(|e| e.is_player);
+        let ration = solo && s.food <= 13;
+        // The hunger rise is observed before the eating controller consumes
+        // its receipt. Keep the shooter identity through the mission handoff.
+        if solo && self.eating.is_some_and(|(_,before,_)| before<=13 && s.food>before)
+            && let Some((_,until)) = c.pillager_gap.as_mut()
+            && *until > s.millis
+        {
+            *until = s.millis.saturating_add(2500);
+        }
+        if solo && s.food > 13 && !pressure && !ranged && !close && s.on_ground
+            && !s.on_fire && s.health > 12. && self.eating.is_none() && !c.evade.active()
+            && c.phase == "exploring" && !c.awaiting && self.mission.is_none()
+            && matches!(self.nav_task, Some(NavTask::Goto))
+            && matches!(c.last.s("strategy"), Some("change_bearing" | "surface_forage"))
+            && let Some((id,until)) = c.pillager_gap.take()
+            && until > s.millis
+            && let Some(e) = s.entity(id).filter(|e| e.alive && e.hostile && e.short_kind()=="pillager")
+            && !s.entities.iter().any(|other| other.id!=id && other.alive && other.hostile
+                && other.pos.distance_sqr(s.pos) < 32.*32.)
+            && let Some(steps) = sheltered_survey(s,w,e)
+            && let Some(to) = steps.last().map(|m| m.to)
+        {
+            self.nav.start(Goal::Block(to), NavSettings {
+                allow_break:false, allow_place:false, allow_water:false, allow_parkour:false,
+                allow_sprint:true, max_fall:1, max_nodes:320, max_fruitless_replans:1,
+                ..Default::default()
+            });
+            self.nav.moves = steps;
+            self.nav.segment_complete = true;
+            c.last.set("strategy","sheltered_survey");
+            c.last.set("destination",to.arr());
+        }
         let lone = if ration && !close && pressure && visible_shooters.len()==1 {
             s.entity(visible_shooters[0].0).filter(|e| e.short_kind()=="pillager")
         } else { None };
@@ -3913,6 +3981,51 @@ mod tests {
             let controls=b.campaign_escape(&s,&w).unwrap();
             assert!(!controls.use_hold && b.campaign.as_ref().unwrap().evade.active());
         }
+    }
+
+    #[test]
+    fn fed_scout_leaves_cover_along_the_wall_shadow_instead_of_crossing_fire() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.food=16;
+            let f=s.feet();
+            let at=|a,b| f.offset(dx*a+dz*b,0,dz*a-dx*b);
+            let shooter=at(-13,-1).bottom_center();
+            s.entities.push(pressure_mob(71,"pillager",shooter.x,shooter.z));
+            for a in -2..=-1 {
+                for side in -2..=0 {
+                    for h in 0..=2 { w.set(at(a,side).offset(0,h,0),"stone"); }
+                }
+            }
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            let c=b.campaign.as_mut().unwrap();
+            c.pillager_gap=Some((71,s.millis+600));
+            c.phase="exploring";
+            c.last=Json::obj().with("strategy","change_bearing");
+            b.nav_task=Some(NavTask::Goto);
+            b.nav.start(Goal::Block(at(0,10)),NavSettings::default());
+            assert!(b.campaign_escape(&s,&w).is_none());
+            assert_eq!(b.campaign.as_ref().unwrap().last.s("strategy"),Some("sheltered_survey"));
+            assert!(b.nav.moves.len()>=6);
+            assert!(b.nav.moves.iter().all(|m| m.to==at((m.to.x-f.x)*dx+(m.to.z-f.z)*dz,0)
+                && m.breaks.is_empty() && m.place.is_none() && m.sprint));
+            assert!(b.campaign.as_ref().unwrap().pillager_gap.is_none());
+        }
+    }
+
+    #[test]
+    fn shelter_departure_rejects_water_and_a_missing_wall() {
+        let (_,s,mut w)=fixture();
+        let e=pressure_mob(1,"pillager",13.5,0.5);
+        assert!(sheltered_survey(&s,&w,&e).is_none());
+        let f=s.feet();
+        for z in -8..=8 {
+            w.set(f.offset(1,0,z),"stone");
+            w.set(f.offset(1,1,z),"stone");
+            w.set(f.offset(-3,0,z),"water");
+        }
+        assert!(sheltered_survey(&s,&w,&e).is_none());
     }
 
     #[test]
