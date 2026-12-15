@@ -1099,14 +1099,26 @@ impl Brain {
                 goal = Goal::Block(p);
                 strategy = "surface_forage";
             } else {
-                // Unknown, enclosed or swimming: do not chase a random XZ
-                // bearing. Reassess after the normal campaign backoff.
-                if seek_lake && c.stationary_surveys >= 2 {
-                    c.lake_legs = c.lake_legs.saturating_add(1);
+                // Open sky can fool the underground check in a narrow
+                // pit. After two failed walks, try one supported step.
+                if allow_break && stage.b("freshWorld") == Some(true)
+                    && c.stationary_surveys >= 2 && exit.is_none()
+                    && origin.y >= 48 && !buried(w,origin)
+                    && let Some(m) = upwards_step(s,w,c.heading,None)
+                {
+                    goal = Goal::Block(m.to);
+                    return_step = Some(m);
+                    strategy = "cut_return_step";
+                } else {
+                    // Unknown, enclosed or swimming: do not chase a random XZ
+                    // bearing. Reassess after the normal campaign backoff.
+                    if seek_lake && c.stationary_surveys >= 2 {
+                        c.lake_legs = c.lake_legs.saturating_add(1);
+                    }
+                    c.last.set("strategy", "no_dry_forage_route");
+                    c.phase = "retrying";
+                    return;
                 }
-                c.last.set("strategy", "no_dry_forage_route");
-                c.phase = "retrying";
-                return;
             }
         } else if matches!(next.s("kind"), Some("craft" | "smelt"))
             && let Some(p) = workshop_stance(s, w, c.heading)
@@ -2501,6 +2513,27 @@ mod tests {
             sim.world.set(at.offset(2*x,1,2*z),"water");
         }
         assert!(lateral_escape(&s,&sim.world).is_none());
+    }
+
+    #[test]
+    fn daylight_does_not_trap_a_hungry_player_inside_an_open_pit() {
+        let (mut b,s,mut w)=fixture();
+        let p=s.feet();
+        for x in -6..=6 { for z in -6..=6 {
+            if x==0 && z==0 { continue; }
+            w.set(p.offset(x,0,z),"dirt");
+            w.set(p.offset(x,1,z),"grass_block");
+        }}
+        let stage=goal("credits").with("freshWorld",true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c=b.campaign.take().unwrap();
+        c.last=Json::obj();
+        for _ in 0..3 {
+            b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","forage"));
+        }
+        assert_eq!(c.last.s("strategy"),Some("cut_return_step"));
+        assert_eq!(b.nav.moves[0].to.y,p.y+1);
+        assert_eq!(b.nav.moves[0].breaks.len(),1);
     }
 
     #[test]
