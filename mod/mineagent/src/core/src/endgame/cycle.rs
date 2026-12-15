@@ -1434,6 +1434,7 @@ mod tests {
         c.observe(&s, &w);
         let near = site.stand.offset(-1, 0, 0);
         s.pos = near.bottom_center();
+        w.set(near.down(), "stone");
         assert!(c.tick(&s, &w, &stage).is_none());
         w.set(near.down(), "bedrock");
         s.vel = Vec3::new(-0.23, 0., 0.);
