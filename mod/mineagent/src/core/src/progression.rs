@@ -1439,8 +1439,12 @@ impl<'a> Survey<'a> {
     }
 
     fn reserve_ready(&self, events: &EventStore, flag: &str) -> bool {
+        self.survey_lakes && self.pickup_ready(events, flag)
+    }
+
+    fn pickup_ready(&self, events: &EventStore, flag: &str) -> bool {
         let s = self.s;
-        self.can_cast && self.survey_lakes && s.on_ground && !s.in_water && !s.in_lava
+        self.can_cast && s.on_ground && !s.in_water && !s.in_lava
             && !s.on_fire && s.hurt_time == 0 && s.health >= 16. && s.food >= 16
             && s.vehicle.is_none() && !s.screen_open && s.menu.is_none() && !s.using_item
             && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 2
@@ -1543,6 +1547,31 @@ impl<'a> Survey<'a> {
             }
         }
         None
+    }
+
+    // After the campaign's default expedition runs out of legs, take a
+    // single adjacent face during an unrelated search. Never add a waypoint,
+    // interrupt an active gather, or claim the drop before receipt.
+    fn recover_ignition(&mut self, next:&Json, args:&Json, events:&EventStore) -> Option<Json> {
+        let s = self.s;
+        if args.b("recoverIgnition") != Some(true) || args.b("creditsRun") != Some(true)
+            || !s.integrated || s.dead || s.creative || s.gliding || s.damage_taken > 0.
+            || !self.speedcast || self.survey_lakes || s.food < 16 || s.health < 16.
+            || ["water_bucket","bucket","iron_ingot"].iter().any(|id| s.count(id)==0)
+            || ["fire_charge","obsidian","flint_and_steel"].iter().any(|id| s.count(id)>0)
+        {return None;}
+        if s.count("flint") + s.count("gravel") > 0 {
+            return Some(Json::obj().with("kind","finish_ignition").with("recoverIgnition",true));
+        }
+        if !matches!(next.s("kind"),Some("scout"|"forage"))
+            || !self.pickup_ready(events,"ignitionReserve")
+            || ![(1,0),(-1,0),(0,1),(0,-1)].into_iter().any(|(x,z)|(-1..=1).any(|dy|{
+                let p=s.feet().offset(x,dy,z);
+                self.world.block(p).is_some_and(|b|b.id=="gravel")
+                    && interact::exposed_hit(self.world,s.eye(),p).is_some()
+            }))
+        {return None;}
+        self.gravel_trial(true).map(|step|step.with("recoverIgnition",true))
     }
 
     // Keep one roll for ignition when the iron search passes exposed
@@ -2632,7 +2661,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             }
         }
     }
-    if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events)
+    if fresh_miner && let Some(step) = survey.recover_ignition(&next,args,events)
+        .or_else(|| survey.ignition_reserve(&next, events))
         .or_else(|| survey.coal_reserve(&next, events))
         .or_else(|| survey.armor_fuel(&next, events))
     {
@@ -4193,6 +4223,39 @@ mod tests {
         let ready = go(&s, &w, a);
         assert_eq!(next(&ready).s("tool"), Some("furnace.smelt"), "{ready}");
         assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(7));
+    }
+
+    #[test]
+    fn exhausted_kit_takes_a_local_trial_then_yields_only_on_inventory_receipt() {
+        let mut s=lake_runner();
+        s.integrated=true;
+        s.inventory[12]=Some(Item::new("bucket",1));
+        s.inventory[13]=Some(Item::new("water_bucket",1));
+        s.inventory[14]=Some(Item::new("iron_ingot",1));
+        let mut w=GridWorld::flat();
+        let p=s.feet().offset(1,0,0);
+        w.set(p,"gravel");
+        let mut events=EventStore::new("qa".into());
+        let a=mining("dragon").with("creditsRun",true).with("recoverIgnition",true);
+        let ask=|s:&Snapshot,events:&EventStore,a:&Json,kind:&str|{
+            let mut survey=Survey::new(s,&w);
+            survey.can_cast=true;
+            survey.speedcast=true;
+            survey.pinned=true;
+            survey.dig=true;
+            survey.recover_ignition(&Json::obj().with("kind",kind),a,events)
+        };
+        assert!(ask(&s,&events,&a.clone().with("recoverIgnition",false),"scout").is_none());
+        assert!(ask(&s,&events,&a,"gather").is_none());
+        let trial=ask(&s,&events,&a,"forage").unwrap();
+        assert_eq!(trial.b("noTerrainEdits"),Some(true));
+        assert_eq!(trial.get("observedAt"),Some(&Json::from(p.arr())));
+        events.push("mission_step_started",0,trial);
+        assert!(ask(&s,&events,&a,"scout").is_none());
+        for item in ["flint","gravel"] {
+            s.inventory[15]=Some(Item::new(item,1));
+            assert_eq!(ask(&s,&events,&a,"craft").unwrap().s("kind"),Some("finish_ignition"));
+        }
     }
 
     #[test]
