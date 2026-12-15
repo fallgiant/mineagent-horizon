@@ -15,6 +15,43 @@ use triangulation::{Baseline, Flight, Survey};
 
 type Step = (String, Json);
 
+// Horizon's stare cone is distance - view.dot(delta) < 0.025.
+// Include a small margin for the client eye estimate and one tick of
+// relative motion. Pitch alone leaves ground steering and jumps unchanged.
+pub(crate) fn avoid_traversal_gaze(s: &Snapshot, w: &dyn BlockView, c: &mut crate::snapshot::Controls) {
+    if !matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end")
+        || !c.active || s.dead || s.creative || s.gliding || s.in_water || s.in_lava
+        || s.vehicle.is_some() || s.using_item || s.screen_open
+        || c.attack_click || c.attack_hold || c.use_click || c.use_hold || c.interact_entity.is_some()
+        || !c.inventory.is_empty() || !c.actions.is_empty()
+    { return; }
+    let (Some(yaw), Some(pitch)) = (c.yaw, c.pitch) else { return };
+    let eye = s.eye();
+    let risky = |angle| {
+        let view = crate::geom::view_vector(yaw, angle);
+        s.entities.iter().any(|e| {
+            if e.is_player || !e.alive || e.short_kind() != "enderman"
+                || e.pos.distance_sqr(s.pos) > 68. * 68.
+            { return false; }
+            let head = e.pos.add(Vec3::new(0.,2.55,0.));
+            let d = head.sub(eye);
+            let conflict = |delta: Vec3| {
+                let along = delta.dot(view);
+                along > 0. && delta.length() - along < 0.05
+            };
+            (conflict(d) || conflict(d.add(e.vel.sub(s.vel))))
+                && crate::combat::line_of_sight(w, eye, head)
+        })
+    };
+    if risky(pitch) {
+        // A second mob may be down a slope. Check every candidate before
+        // changing the view instead of unconditionally aiming at the ground.
+        if let Some(clear) = [36., 55., 75., 88., -55.].into_iter().find(|&p| !risky(p)) {
+            c.pitch = Some(clear);
+        }
+    }
+}
+
 fn xyz(p: BlockPos) -> Json {
     Json::obj().with("x", p.x).with("y", p.y).with("z", p.z)
 }
@@ -2960,6 +2997,60 @@ mod tests {
 
     fn hint(kind: &str) -> Json {
         Json::obj().with("kind", kind)
+    }
+
+    #[test]
+    fn descending_turn_avoids_multiple_eye_lines_without_changing_movement() {
+        use crate::snapshot::Controls;
+        let mut w = GridWorld::flat();
+        w.ground = 40;
+        for yaw in [0., 90., -90., 180.] {
+            let mut s = player("the_end");
+            for (id, pitch) in [(100,15.),(101,36.)] {
+                let mut e = mob("enderman",id);
+                e.pos = s.eye().add(crate::geom::view_vector(yaw,pitch).scale(5.))
+                    .sub(Vec3::new(0.,2.55,0.));
+                s.entities.push(e);
+            }
+            let mut c = Controls { active:true, yaw:Some(yaw), pitch:Some(15.),
+                forward:1., strafe:-1., jump:true, sprint:true, ..Controls::default() };
+            avoid_traversal_gaze(&s,&w,&mut c);
+            assert_eq!(c.pitch,Some(55.));
+            assert_eq!((c.yaw,c.forward,c.strafe,c.jump,c.sprint),(Some(yaw),1.,-1.,true,true));
+        }
+    }
+
+    #[test]
+    fn predicted_eye_crossing_preserves_interactions_and_non_end_controls() {
+        use crate::snapshot::Controls;
+        let mut w = GridWorld::flat();
+        w.ground = 40;
+        let mut s = player("the_end");
+        let mut e = mob("enderman",102);
+        e.vel = Vec3::new(-0.65,0.,0.);
+        e.pos = s.eye().add(crate::geom::view_vector(0.,15.).scale(3.))
+            .sub(Vec3::new(0.,2.55,0.)).sub(e.vel);
+        s.entities.push(e);
+        let walk = || Controls { active:true, yaw:Some(0.), pitch:Some(15.), ..Controls::default() };
+        let mut c=walk();
+        avoid_traversal_gaze(&s,&w,&mut c);
+        assert_eq!(c.pitch,Some(36.));
+        for mut input in [Controls{attack_hold:true,..walk()}, Controls{use_click:true,..walk()},
+            Controls{attack_click:true,..walk()}, Controls{use_hold:true,..walk()}] {
+            avoid_traversal_gaze(&s,&w,&mut input);
+            assert_eq!(input.pitch,Some(15.));
+        }
+        for dim in ["minecraft:overworld","minecraft:the_nether"] {
+            s.dimension=dim.into();
+            let mut c=walk();
+            avoid_traversal_gaze(&s,&w,&mut c);
+            assert_eq!(c.pitch,Some(15.));
+        }
+        s.dimension="minecraft:the_end".into();
+        s.entities[0].vel=Vec3::ZERO;
+        let mut c=walk();
+        avoid_traversal_gaze(&s,&w,&mut c);
+        assert_eq!(c.pitch,Some(15.));
     }
 
     #[test]

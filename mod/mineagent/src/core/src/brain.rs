@@ -1097,7 +1097,14 @@ impl Brain {
         match self.nav_task.clone() {
             None => Controls::idle(),
             Some(NavTask::Goto) => {
-                let c = self.nav.tick(s, world);
+                let mut c = self.nav.tick(s, world);
+                // Only pure walking turns. Never alter a mining face, bridge
+                // aim, queued look, combat input or survival reflex.
+                if self.campaign.is_some() && self.pending_look.is_none()
+                    && self.nav.moves.get(self.nav.index).is_some_and(|m| m.place.is_none() && m.breaks.is_empty())
+                {
+                    crate::endgame::avoid_traversal_gaze(s, world, &mut c);
+                }
                 match &self.nav.state {
                     NavState::Arrived => {
                         self.nav_task = None;
