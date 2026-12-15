@@ -62,6 +62,8 @@ KITS.update({
     'bow': {**ARMOR, 'hotbar.0': 'bow', 'hotbar.1': 'iron_sword', 'hotbar.2': 'arrow'},
     'crossbow': {**ARMOR, 'hotbar.0': 'crossbow', 'hotbar.1': 'iron_sword', 'hotbar.2': 'arrow'},
     'cobweb': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'cobweb'},
+    'recovery': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'golden_apple'},
+    'elytra': {**ARMOR, 'armor.chest': 'elytra', 'hotbar.0': 'diamond_sword'},
     'mace': {**ARMOR, 'hotbar.0': 'mace', 'hotbar.1': 'wind_charge'},
 })
 STACKS = {'arrow': 24, 'cobweb': 4, 'wind_charge': 3}
@@ -91,6 +93,10 @@ SCENARIOS = {t.scenario: t for t in (
     # Unshielded opening inside launch range, alongside the shield counter.
     Trial('wind-open', ('mace', 'sword'), (0, 0), 4),
     Trial('wind-mace', ('mace', 'auto'), (0, 0), 5),
+    Trial('strafe-turn', ('sword', 'sword'), (90, -90), 7),
+    Trial('web-rush', ('cobweb', 'sword'), (0, 0), 5),
+    Trial('heal-turn', ('recovery', 'recovery'), (50, -50), 12),
+    Trial('elytra-dive', ('elytra', 'bow'), (0, 0), 22),
     Trial('adaptive', ('auto', 'sword'), (45, -45), 10),
 )}
 
@@ -116,7 +122,10 @@ def schedule(args):
 
 STATS = {'deaths': 'deathCount', 'kills': 'playerKillCount',
          'dealt': 'minecraft.custom:minecraft.damage_dealt',
-         'wind_uses': 'minecraft.used:minecraft.wind_charge'}
+         'wind_uses': 'minecraft.used:minecraft.wind_charge',
+         'web_uses': 'minecraft.used:minecraft.cobweb',
+         'apple_uses': 'minecraft.used:minecraft.golden_apple',
+         'flight_cm': 'minecraft.custom:minecraft.aviate_one_cm'}
 
 
 def require(ok, message):
@@ -313,6 +322,10 @@ def joined(clients):
     raise RuntimeError('Join timeout, see client.log')
 
 
+def spawn_height(kit):
+    return 103 if kit == 'elytra' else 100
+
+
 def fixture(server, trial, sides):
     for n in NAMES:
         call(n, 'agent.stop')
@@ -324,7 +337,11 @@ def fixture(server, trial, sides):
     # lingering effects. Keep the containment wall above wind-charge height.
     commands = ['kill @e[type=!minecraft:player]', 'fill -14 100 -14 14 104 14 air']
     for n, x, yaw, kit in zip(NAMES, sides, trial.yaws(sides), trial.kits):
-        commands += [f'effect clear {n}', f'clear {n}', f'tp {n} {x} 100 0.5 {yaw} 0',
+        if kit == 'elytra':
+            # A three-block drop allows ordinary descent or a glide. No launch
+            # command, velocity effect, mid-bout blocks or forced engagement.
+            commands.append(f'fill {math.floor(x)} 100 0 {math.floor(x)} 102 0 stone')
+        commands += [f'effect clear {n}', f'clear {n}', f'tp {n} {x} {spawn_height(kit)} 0.5 {yaw} 0',
                      f'effect give {n} minecraft:instant_health 1 5 true',
                      f'effect give {n} minecraft:saturation 1 5 true']
         commands.extend(f'item replace entity {n} {slot} with minecraft:{item} {STACKS.get(item, 1)}'
@@ -342,7 +359,7 @@ def fixture(server, trial, sides):
         expected = sorted((SLOTS[slot], 'minecraft:' + item, STACKS.get(item, 1))
                           for slot, item in KITS[kit].items())
         require(s['health'] == 20 and s['food'] == 20 and s['onGround'] and s['selected'] == 0
-                and math.dist(s['position'], [x, 100, .5]) < .2
+                and math.dist(s['position'], [x, spawn_height(kit), .5]) < .2
                 and abs((s['yaw'] - yaw + 180) % 360 - 180) < 2 and abs(s['pitch']) < 2
                 and items == expected
                 and any(e['player'] and e.get('name') == target for e in s['entities']),
@@ -370,6 +387,83 @@ def opening_sample(elapsed, states):
                          for name, s in zip(NAMES, states)})
 
 
+class Motion:
+    """Resolve each fighter's own displacement along and across the prior
+    opponent bearing. Positional estimates, never hit or keypress evidence.
+    Skip air, damage knockback, missing frames and nearly coincident players.
+    """
+
+    def __init__(self):
+        self.previous = None
+        self.hurt_until = [0., 0.]
+        self.side = [0, 0]
+        self.until = [0., 0.]
+        self.metrics = [dict(tracked_s=0., closing_s=0., approach_blocks=0.,
+                             close_s=0., strafe_s=0., lateral_blocks=0., cuts=0,
+                             pressure_s=0., strafe_pressure_s=0.,
+                             strafe_damage_taken_hp=0., strafe_damage_dealt_hp=0.)
+                        for _ in NAMES]
+        self.strafing = [False, False]
+
+    def record(self, now, states):
+        # Snapshots only, so in-place changes to a feed cannot alter history.
+        frame = [(tuple(s['position']), s.get('onGround', False), s['health'],
+                  s.get('yaw')) for s in states]
+        prev, self.previous = self.previous, (now, frame)
+        if prev is None:
+            return
+        then, old = prev
+        dt = now - then
+        damage = [max(0., a[2]-b[2]) for a, b in zip(old, frame)]
+        for i, m in enumerate(self.metrics):
+            # Measure observed HP loss just after a strafe, without counting
+            # the knockback itself as a successful evasive maneuver.
+            if self.strafing[i] and 0 < dt <= .25:
+                m['strafe_damage_taken_hp'] += damage[i]
+                m['strafe_damage_dealt_hp'] += damage[1-i]
+            self.strafing[i] = False
+            if damage[i]:
+                self.hurt_until[i] = now + .35
+            (x, y, z), ground, _, yaw = old[i]
+            (u, _, v), grounded, _, _ = frame[i]
+            tx, ty, tz = old[1-i][0]
+            gap = math.hypot(tx-x, tz-z)
+            if not (0 < dt <= .25 and ground and grounded and now >= self.hurt_until[i]
+                    and gap >= .75 and abs(y-ty) <= 1.5 and math.hypot(u-x, v-z) <= 8*dt):
+                continue
+            m['tracked_s'] += dt
+            nx, nz = (tx-x)/gap, (tz-z)/gap
+            advance = (u-x)*nx + (v-z)*nz
+            across = (u-x)*nz - (v-z)*nx
+            if gap > 3.3:
+                if advance > dt:
+                    m['closing_s'] += dt
+                    m['approach_blocks'] += advance
+                continue
+            m['close_s'] += dt
+            # Facing within 35 degrees at melee distance is a pressure
+            # proxy only. Terrain and the hitbox can still prevent a hit.
+            facing = yaw is not None and (
+                nz*math.cos(math.radians(yaw)) - nx*math.sin(math.radians(yaw))
+                >= math.cos(math.radians(35)))
+            if facing:
+                m['pressure_s'] += dt
+            if abs(across) < 1.5*dt:
+                continue
+            self.strafing[i] = True
+            m['strafe_s'] += dt
+            m['lateral_blocks'] += abs(across)
+            if facing:
+                m['strafe_pressure_s'] += dt
+            sign = 1 if across > 0 else -1
+            if self.side[i] == -sign and now < self.until[i]:
+                m['cuts'] += 1
+            self.side[i], self.until[i] = sign, now + .35
+
+    def report(self, index):
+        return {k: round(v, 4) for k, v in self.metrics[index].items()}
+
+
 def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     trial = mirror(kit) if isinstance(kit, str) else kit
     fixture(server, trial, sides)
@@ -378,8 +472,9 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     def engage(n, target):
         barrier.wait()
         sent = time.monotonic()
+        kit = trial.kits[NAMES.index(n)]
         r = call(n, 'combat.start', player=target, mode=modes[NAMES.index(n)],
-                 style=trial.kits[NAMES.index(n)],
+                 style='sword' if kit == 'recovery' else kit,
                  continuous=False, seconds=seconds)
         require(r['active'], f'Rejected order {r}')
         return sent, r
@@ -387,6 +482,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     low = [20, 20]
     transitions = [[], []]
     opening = []
+    motion = Motion()
     distance = [0., 0.]
     previous = [None, None]
     travel = [0., 0.]
@@ -397,6 +493,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
             while time.monotonic() - start < seconds:
                 states = list(pool.map(state, NAMES))
                 elapsed = time.monotonic() - start
+                motion.record(elapsed, states)
                 if elapsed <= 3 and 'mace' in trial.kits:
                     # Diagnostic samples only. Keep hit attribution on the server.
                     opening.append(opening_sample(elapsed, states))
@@ -412,7 +509,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
                             status.get('attacks'),
                             round(math.dist(states[0]['position'], states[1]['position']), 2)])
                     low[i] = min(low[i], s['health'])
-                    travel[i] = max(travel[i], math.dist(s['position'], [sides[i], 100, .5]))
+                    travel[i] = max(travel[i], math.dist(s['position'], [sides[i], spawn_height(trial.kits[i]), .5]))
                 if min(low) <= 0 or any(s['dead'] for s in states):
                     break
                 time.sleep(.05)
@@ -431,7 +528,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
         attempts = {k: final[k] - initial[k] for k in (
             'crits', 'utilityClicks', 'rangedReleases', 'projectileResponses', 'foodConsumed')
             if k in initial and k in final}
-        row.update(mode=modes[i], kit=trial.kits[i], spawn_yaw=trial.yaws(sides)[i],
+        row.update(mode=modes[i], kit=trial.kits[i], motion=motion.report(i), spawn_yaw=trial.yaws(sides)[i],
                    yaw_offset=trial.offsets[i], path_length=round(distance[i], 2),
                    samples=transitions[i], damage_hp=row.pop('dealt') / 10, min_hp=low[i],
                    max_displacement=round(travel[i], 3), spawn_x=sides[i],
@@ -439,6 +536,32 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     return dict(kit=trial.scenario, scenario=trial.scenario, gap=trial.gap,
                 outcome=result, seconds=round(duration, 3), players=scores, opening=opening,
                 start_skew_ms=round(abs(starts[0][0] - starts[1][0]) * 1000, 2))
+
+
+def movement_stats(players):
+    # Report unavailable metrics as null for historical runs. Total times
+    # provide the denominators, including fights with no melee engagement.
+    frames = [p['motion'] for p in players if 'motion' in p]
+    if not frames:
+        return None
+    total = {k: round(sum(f[k] for f in frames), 4) for k in Motion().metrics[0]}
+    def ratio(k, d):
+        return round(total[k]/total[d], 4) if total[d] else None
+    return dict(bouts=len(frames), **total,
+                close_strafe_fraction=ratio('strafe_s', 'close_s'),
+                pressure_while_strafing=ratio('strafe_pressure_s', 'strafe_s'),
+                pressure_fraction=ratio('pressure_s', 'tracked_s'))
+
+
+def technique_usage(players):
+    result = {}
+    for kit, score in [('mace', 'wind_uses'), ('cobweb', 'web_uses'),
+                       ('recovery', 'apple_uses'), ('elytra', 'flight_cm')]:
+        counts = [p[score] for p in players if p['kit'] == kit and score in p]
+        if counts:
+            result[score] = dict(eligible=len(counts), observed=sum(c > 0 for c in counts),
+                                 total=sum(counts))
+    return result
 
 
 def summarize(rows, planned):
@@ -457,6 +580,8 @@ def summarize(rows, planned):
             median_seconds=round(median(r['seconds'] for r in group), 3),
             max_start_skew_ms=max(r['start_skew_ms'] for r in group),
             clients={n: dict(
+                motion=movement_stats([r['players'][n] for r in group]),
+                usage=technique_usage([r['players'][n] for r in group]),
                 wins=sum(r['outcome'] == n for r in group),
                 win_fraction=round(sum(r['outcome'] == n for r in group) / count, 4),
                 mean_damage_hp=round(sum(r['players'][n]['damage_hp'] for r in group) / count, 2),
@@ -471,6 +596,63 @@ def summarize(rows, planned):
     return dict(planned=planned, complete=len(rows) == planned,
                 overall=stats(rows) if rows else None,
                 matchups={name: stats(group) for name, group in groups.items()})
+
+
+def read_run(path):
+    """Validate every fixture of a finished local results file without launching a game."""
+    folder = Path(path)
+    cfg = argparse.Namespace(**json.loads((folder / 'config.json').read_text()))
+    require(cfg.command == 'run' and 1 <= cfg.pairs <= 100 and 5 <= cfg.seconds <= 180
+            and not (cfg.scenarios and cfg.kits)
+            and all(k in SCENARIOS for k in cfg.scenarios or ())
+            and all(k in KITS for k in cfg.kits or ()), 'Invalid duel configuration')
+    rows = [json.loads(l) for l in (folder / 'results.jsonl').read_text().splitlines()]
+    expected = list(schedule(cfg))
+    require(len(rows) == len(expected) and rows, 'Incomplete or extra bouts')
+    for index, ((pair, trial, sides), row) in enumerate(zip(expected, rows)):
+        players = row['players']
+        require(set(players) == set(NAMES) and row['outcome'] == outcome(players)
+                and row['pair'] == pair and row['scenario'] == trial.scenario
+                and row['gap'] == trial.gap and 0 < row['seconds'] < cfg.seconds + 5,
+                f'Invalid outcome or scenario in bout {index}')
+        for i, name in enumerate(NAMES):
+            p = players[name]
+            require(p['mode'] == cfg.modes[i] and p['spawn_x'] == sides[i]
+                    and p['kit'] == trial.kits[i] and p['yaw_offset'] == trial.offsets[i]
+                    and p['spawn_yaw'] == trial.yaws(sides)[i]
+                    and p['kills'] in (0, 1) and p['deaths'] in (0, 1)
+                    and math.isfinite(p['damage_hp']) and p['damage_hp'] >= 0,
+                    f'Invalid side, loadout, score or mode in bout {index}')
+    return cfg, rows
+
+
+def compare(first, second):
+    """Compare builds on the same roles and sides under opposite mode assignments.
+    This design does not remove a persistent client-identity or order effect.
+    """
+    a, left = read_run(first)
+    b, right = read_run(second)
+    require(a.modes in (['legit', 'insane'], ['insane', 'legit'])
+            and b.modes == a.modes[::-1], 'Swap the two distinct mode assignments')
+    require((a.a, a.b, a.seconds) == (b.a, b.b, b.seconds)
+            and list(schedule(a)) == list(schedule(b)), 'Builds, time limit or schedule differ')
+    all_rows = left + right
+    def results(rows):
+        # A build must win both assignments to sweep a matched pair.
+        return dict(summary=summarize([r for pair in rows for r in pair], 2*len(rows))['overall'],
+                    paired_sweeps={n: sum(r['outcome'] == s['outcome'] == n for r, s in rows)
+                                   for n in NAMES},
+                    split=sum({r['outcome'], s['outcome']} == set(NAMES) for r, s in rows),
+                    with_draw=sum(any(x['outcome'] not in NAMES for x in pair) for pair in rows))
+    pairs = list(zip(left, right))
+    return dict(builds=dict(zip(NAMES, (a.a, a.b))), paired_bouts=len(pairs),
+                overall=results(pairs),
+                by_scenario={label: results([p for p in pairs if p[0]['scenario'] == label])
+                             for label in sorted({r['scenario'] for r in left})},
+                by_mode={mode: {n: summarize([r for r in all_rows if r['players'][n]['mode'] == mode],
+                                             len(pairs))['overall']['clients'][n] for n in NAMES}
+                         for mode in a.modes},
+                caveat='Builds stay on fixed clients. Position and HP samples cannot attribute hits or input.')
 
 
 def run(args):
@@ -520,6 +702,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest='command')
     sub.add_parser('prepare')
+    offline = sub.add_parser('compare', help='Read two complete run folders with reversed modes, offline')
+    offline.add_argument('first')
+    offline.add_argument('second')
     play = sub.add_parser('run')
     play.add_argument('a')
     play.add_argument('b')
@@ -531,6 +716,9 @@ if __name__ == '__main__':
     play.add_argument('--pairs', type=int, default=1)
     play.add_argument('--seconds', type=int, default=45)
     args = parser.parse_args()
+    if args.command == 'compare':
+        print(json.dumps(compare(args.first, args.second), allow_nan=False, indent=2))
+        raise SystemExit(0)
     prepare()
     if args.command == 'run':
         require(1 <= args.pairs <= 100 and 5 <= args.seconds <= 180, 'Invalid run limits')

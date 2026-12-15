@@ -1,4 +1,5 @@
 """Offline checks, no game or server needed."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +40,88 @@ class DuelTest(unittest.TestCase):
         self.assertEqual(row['horizontal_gap'], 5)
         self.assertEqual(row['players'][a], dict(height=5, grounded=False, hp=19))
         self.assertEqual(row['players'][b], dict(height=0, grounded=True, hp=20))
+
+    def test_motion_separates_advance_strafe_and_knockback(self):
+        m = duel.Motion()
+        def move(t, x, z, hp=20, other=20, yaw=0, grounded=True):
+            m.record(t, [dict(position=[x, 100, z], yaw=yaw, onGround=grounded, health=hp),
+                         dict(position=[0, 100, 4], yaw=180, onGround=True, health=other)])
+        move(0, 0, 0)
+        move(.1, 0, .5)
+        move(.2, 0, 1)
+        move(.3, .32, 1)
+        move(.4, 0, 1, other=16)
+        move(.5, -.4, 1, hp=18, other=16)
+        move(.6, -.8, 1, hp=18, other=16)
+        data = m.report(0)
+        self.assertEqual(data['strafe_s'], .2)
+        self.assertEqual(data['cuts'], 1)
+        self.assertEqual(data['strafe_pressure_s'], .2)
+        self.assertEqual(data['strafe_damage_dealt_hp'], 4)
+        self.assertEqual(data['strafe_damage_taken_hp'], 2)
+        self.assertEqual(data['closing_s'], .2)
+        self.assertEqual(data['approach_blocks'], 1)
+        self.assertEqual(m.report(1)['lateral_blocks'], 0)
+        # Long gaps, teleportation and jumping cannot count as strafing.
+        move(1.2, 0, 1, hp=18, other=16)
+        move(1.3, 2, 1, hp=18, other=16)
+        move(1.4, 1.6, 1, hp=18, other=16, grounded=False)
+        self.assertEqual(data, m.report(0))
+
+    def test_movement_stats_distinguish_facing_and_zero_coverage(self):
+        self.assertIsNone(duel.movement_stats([{}]))
+        for yaw, expected in [(-90, 1.), (90, 0.)]:
+            m = duel.Motion()
+            for t, z in [(0, 0), (.1, .3)]:
+                m.record(t, [dict(position=[0, 100, z], yaw=yaw, onGround=True, health=20),
+                             dict(position=[2, 100, 0], yaw=90, onGround=True, health=20)])
+            result = duel.movement_stats([dict(motion=m.report(0))])
+            self.assertEqual(result['close_strafe_fraction'], 1.)
+            self.assertEqual(result['pressure_while_strafing'], expected)
+            self.assertIsNone(duel.movement_stats([dict(motion=m.report(1))])['pressure_while_strafing'])
+
+    def test_technique_score_requires_the_server_metric(self):
+        group = [dict(kit='recovery', apple_uses=0), dict(kit='recovery', apple_uses=1),
+                 dict(kit='elytra', flight_cm=215), dict(kit='cobweb', utilityClicks=3)]
+        self.assertEqual(duel.technique_usage(group),
+                         dict(apple_uses=dict(eligible=2, observed=1, total=1),
+                              flight_cm=dict(eligible=1, observed=1, total=215)))
+
+    def test_offline_comparison_crosses_modes_and_rejects_mismatches(self):
+        a, b = duel.NAMES
+        def write(path, modes):
+            cfg = dict(command='run', a='old', b='new', modes=modes,
+                       pairs=1, seconds=15, scenarios=['web-rush'], kits=None)
+            (path / 'config.json').write_text(json.dumps(cfg))
+            rows = []
+            for pair, trial, sides in duel.schedule(Mock(**cfg)):
+                winner = b if modes[0] == 'legit' else a
+                players = {n: dict(mode=modes[i], kit=trial.kits[i], spawn_x=sides[i],
+                                   yaw_offset=trial.offsets[i], spawn_yaw=trial.yaws(sides)[i],
+                                   deaths=int(winner != n), kills=int(winner == n),
+                                   damage_hp=20, attacks=5) for i, n in enumerate(duel.NAMES)}
+                rows.append(dict(outcome=winner, scenario=trial.scenario, gap=trial.gap,
+                                 players=players, pair=pair, seconds=6, start_skew_ms=.1))
+            (path / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            return rows
+
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second, \
+                patch('duel.subprocess.Popen') as spawn:
+            left, right = Path(first), Path(second)
+            write(left, ['legit', 'insane'])
+            rows = write(right, ['insane', 'legit'])
+            report = duel.compare(left, right)
+            self.assertEqual(report['paired_bouts'], 4)
+            self.assertEqual(report['overall']['split'], 4)
+            self.assertEqual(report['by_mode']['legit'][a]['wins'], 0)
+            self.assertEqual(report['by_mode']['insane'][b]['wins'], 4)
+            with self.assertRaisesRegex(RuntimeError, 'Swap'):
+                duel.compare(left, left)
+            for invalid in [rows[:-1], [rows[1], *rows[1:]], [dict(rows[0], outcome=b), *rows[1:]]]:
+                (right / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in invalid))
+                with self.assertRaises(RuntimeError):
+                    duel.compare(left, right)
+            spawn.assert_not_called()
 
     def test_scores(self):
         a, b = duel.NAMES
@@ -125,6 +208,31 @@ class DuelTest(unittest.TestCase):
             next(item for item in a['inventory'] if item['slot'] == 2)['count'] -= 1
             with self.assertRaisesRegex(RuntimeError, 'Invalid starting state'):
                 duel.fixture(server, trial, sides)
+
+    def test_glide_ledge_moves_with_role_and_spawns_are_verified(self):
+        server = Mock()
+        server.scores.return_value = {n: dict.fromkeys(duel.STATS, 0) for n in duel.NAMES}
+        for _, trial, sides in duel.schedule(Mock(pairs=1, kits=None, scenarios=['elytra-dive'])):
+            clients = {}
+            for i, n in enumerate(duel.NAMES):
+                kit = trial.kits[i]
+                inv = [dict(slot=duel.SLOTS[k], item='minecraft:' + item, count=duel.STACKS.get(item, 1))
+                       for k, item in duel.KITS[kit].items()]
+                clients[n] = dict(dead=False, health=20, food=20, onGround=True,
+                                  selected=0, inventory=inv, position=[sides[i], 103 if kit == 'elytra' else 100, .5],
+                                  yaw=trial.yaws(sides)[i], pitch=0,
+                                  entities=[dict(player=True, name=duel.NAMES[1-i])])
+            pilot = trial.kits.index('elytra')
+            with patch('duel.call', return_value={'permittedByTrust': True}), \
+                    patch('duel.time.sleep'), patch('duel.mq.ctl'), \
+                    patch('duel.state', side_effect=clients.__getitem__):
+                duel.fixture(server, trial, sides)
+                commands = server.batch.call_args_list[-2].args[0]
+                x = -11 if sides[pilot] < 0 else 11
+                self.assertIn(f'fill {x} 100 0 {x} 102 0 stone', commands)
+                clients[duel.NAMES[pilot]]['position'][1] = 100
+                with self.assertRaisesRegex(RuntimeError, 'Invalid starting state'):
+                    duel.fixture(server, trial, sides)
 
     def test_asymmetric_modes_keep_referee_read_only_during_fight(self):
         a, b = duel.NAMES
