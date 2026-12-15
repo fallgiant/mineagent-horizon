@@ -12,6 +12,7 @@ enum Phase {
     Aiming,
     Waiting,
     Sleeping,
+    Waking,
     Morning,
     Refused,
 }
@@ -21,6 +22,7 @@ pub(super) struct Rest {
     phase: Phase,
     head: Option<BlockPos>,
     started: u64,
+    wake_until: u64,
     retry: u64,
     attempts: u32,
     clicks: u32,
@@ -172,6 +174,7 @@ impl Rest {
                     Phase::Aiming => "aiming",
                     Phase::Waiting => "waiting",
                     Phase::Sleeping => "sleeping",
+                    Phase::Waking => "waking",
                     Phase::Morning => "morning",
                     Phase::Refused => "refused",
                 },
@@ -210,15 +213,24 @@ impl Rest {
                     self.refuse(s);
                 }
             }
-            Phase::Sleeping if elapsed > 240 => self.refuse(s),
-            Phase::Sleeping if s.day_time.is_some() => {
+            Phase::Sleeping | Phase::Waking if elapsed > 240 => self.refuse(s),
+            Phase::Waking if s.tick > self.wake_until => self.refuse(s),
+            Phase::Sleeping | Phase::Waking if s.day_time.is_some() => {
                 if s.sleeping_head.is_none()
                     && s.day_time.is_some_and(|t| t < 1000)
                     && s.can_sleep_now == Some(false)
                 {
                     self.phase = Phase::Morning;
                     self.mornings += 1;
-                } else if s.sleeping_head != self.head {
+                } else if s.sleeping_head.is_none() {
+                    // In the integrated world the player frame can wake
+                    // before the level clock advances. Bound that skew from
+                    // the first awake observation, never from the latest.
+                    if self.phase == Phase::Sleeping {
+                        self.phase = Phase::Waking;
+                        self.wake_until = s.tick.saturating_add(8);
+                    }
+                } else if s.sleeping_head != self.head || self.phase == Phase::Waking {
                     self.refuse(s);
                 }
             }
@@ -261,7 +273,7 @@ impl Rest {
             active: true,
             ..Default::default()
         };
-        if self.phase == Phase::Waiting {
+        if matches!(self.phase, Phase::Waiting | Phase::Waking) {
             return (!s.entities.iter().any(|e| {
                 e.alive
                     && (e.targeting_me
@@ -397,6 +409,65 @@ mod tests {
         assert_eq!(r.report().s("status"), Some("morning"));
         assert_eq!((r.clicks, r.sleeps, r.mornings, r.refusals), (1, 1, 1, 0));
         assert!(r.tick(&s, &w).is_none());
+    }
+
+    #[test]
+    fn player_wake_can_precede_the_level_clock_without_reclicking() {
+        let (mut s, w, _, head) = fixture();
+        let mut r = Rest::default();
+        s.tick = 150;
+        click(&mut r, &mut s, &w);
+        s.tick = 153;
+        s.sleeping_head = Some(head);
+        r.observe(&s);
+        s.sleeping_head = None;
+        for tick in 252..256 {
+            s.tick = tick;
+            s.day_time = Some(18126);
+            r.observe(&s);
+            assert_eq!(r.report().s("status"), Some("waking"));
+            assert_eq!(
+                r.tick(&s, &w).unwrap(),
+                Controls {
+                    active: true,
+                    ..Default::default()
+                }
+            );
+        }
+        s.tick = 256;
+        s.day_time = Some(5);
+        s.can_sleep_now = Some(false);
+        r.observe(&s);
+        assert_eq!(r.report().s("status"), Some("morning"));
+        assert_eq!((r.clicks, r.sleeps, r.mornings, r.refusals), (1, 1, 1, 0));
+    }
+
+    #[test]
+    fn persistent_night_or_missing_clock_after_wake_expires_before_late_dawn() {
+        for missing in [false, true] {
+            let (mut s, w, _, head) = fixture();
+            let mut r = Rest::default();
+            click(&mut r, &mut s, &w);
+            s.tick += 2;
+            s.sleeping_head = Some(head);
+            r.observe(&s);
+            s.sleeping_head = None;
+            s.tick += 50;
+            r.observe(&s);
+            if missing {
+                s.day_time = None;
+            }
+            for _ in 0..9 {
+                s.tick += 1;
+                r.observe(&s);
+                assert!(!r.tick(&s, &w).is_some_and(|c| c.use_click));
+            }
+            s.day_time = Some(3);
+            s.can_sleep_now = Some(false);
+            s.tick += 1;
+            r.observe(&s);
+            assert_eq!((r.clicks, r.sleeps, r.mornings, r.refusals), (1, 1, 0, 1));
+        }
     }
 
     #[test]
