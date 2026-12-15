@@ -955,6 +955,13 @@ impl Brain {
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
+        } else if !food_search && !seek_lake && ids.iter().any(|id| id.ends_with("_log"))
+            && origin.y >= 48 && !buried(w, origin)
+            && let Some(p) = c.forage.tree_waypoint(s, w, &ids, span,
+                c.stair_exit.as_ref().filter(|(dim, p)| *dim == s.dimension && p.y > origin.y).map(|(_, p)| *p))
+        {
+            goal = Goal::Block(p);
+            strategy = "tree_waypoint";
         } else if (food_search || barren || seek_lake
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (origin.y < 48 || buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
@@ -985,7 +992,7 @@ impl Brain {
                 goal = Goal::Block(p);
                 strategy = "reach_return_step";
             } else if seek_lake && c.stationary_surveys < 2
-                && let Some(p) = crate::speedcast::approach_bank(s,w)
+                && let Some(p) = c.speedcast.approach_bank(s,w)
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";

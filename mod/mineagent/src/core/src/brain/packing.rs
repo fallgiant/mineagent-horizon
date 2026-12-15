@@ -23,6 +23,7 @@ pub(super) struct Packing {
     craft_after: u64,
     overflow: Option<String>,
     offhand_after: u64,
+    discard_after: u64,
 }
 
 fn regular(i: &Item) -> bool {
@@ -189,6 +190,26 @@ impl Packing {
         None
     }
 
+    // Only explicitly opted-in fresh starts may discard mining spoil.
+    // Keep three full stacks of the same material even after a drop.
+    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
+        if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
+            || free > 2 || s.millis < self.discard_after
+        {
+            return None;
+        }
+        let slot = (9..36).find(|&slot| s.item(slot).is_some_and(|it| {
+            regular(it) && it.count == 64
+                && matches!(it.short(), "cobblestone" | "cobbled_deepslate" | "andesite" | "granite" | "diorite")
+                && s.inventory.iter().take(36).flatten()
+                    .filter(|other| regular(other) && other.id == it.id)
+                    .map(|other| other.count).sum::<u32>() >= 256
+        }))?;
+        // A wall may bounce a dropped stack right back to the player.
+        self.discard_after = s.millis.saturating_add(5000);
+        Some(slot)
+    }
+
     fn overflow(&mut self, s: &Snapshot, free: usize) -> Option<InvOp> {
         // Temporarily carry inert byproducts. No placeable, edible or usable
         // item may occupy the offhand during normal interaction.
@@ -262,6 +283,12 @@ impl Brain {
             self.event("packing_offhand_requested", Json::obj().with("free", free as u32));
             return true;
         }
+        if let Some(index) = self.packing.spoil(args, s, free) {
+            self.pending_inventory.push_back(InvOp::Throw { index, all: true });
+            self.event("packing_discard_requested", Json::obj()
+                .with("item", s.item(index).unwrap().id.as_str()).with("slot", index).with("count", 64));
+            return true;
+        }
         if s.millis < self.packing.craft_after {
             return false;
         }
@@ -296,6 +323,24 @@ mod tests {
         s.on_ground = true;
         s.inventory[..36].fill(Some(Item::new("stone_pickaxe", 1)));
         s
+    }
+
+    #[test]
+    fn surplus_requires_express_fresh_world_opt_in_and_a_large_reserve() {
+        let mut s = full();
+        let args = Json::obj().with("freshWorld", true).with("discardSurplus", true);
+        let mut pack = Packing::default();
+        for id in ["gold_ingot", "obsidian", "cobblestone"] {
+            s.inventory[9..13].fill(Some(Item::new(id, 64)));
+            assert_eq!(pack.spoil(&args.clone().with("discardSurplus", false), &s, 0), None);
+            assert_eq!(pack.spoil(&args.clone().with("freshWorld", false), &s, 0), None);
+            assert_eq!(pack.spoil(&args, &s, 3), None);
+            assert_eq!(pack.spoil(&args, &s, 1), (id == "cobblestone").then_some(9));
+        }
+        assert_eq!(pack.spoil(&args, &s, 1), None);
+        s.millis += 5001;
+        s.inventory[9] = None;
+        assert_eq!(pack.spoil(&args, &s, 1), None);
     }
 
     #[test]
