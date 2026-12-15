@@ -925,15 +925,104 @@ impl Endgame {
 
     // Dragon breath lingers after an initial retreat. Leave the line
     // through the fountain and the old attack position before eating.
-    fn recover_in_arena(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        let radius = s.pos.horizontal_length();
-        if s.health >= 17. || radius > 35. {
-            self.recovery_until = None;
+    // A crystal draw and the subsequent wait for impact together outlast
+    // a dragon fireball's final approach. React before either action.
+    fn breath_dodge(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if !w
+            .block(s.feet().down())
+            .is_some_and(|b| b.id == "end_stone")
+        {
             return None;
         }
+        let incoming = s
+            .entities
+            .iter()
+            .filter(|e| {
+                if !e.alive || !e.pos.is_finite() {
+                    return false;
+                }
+                let d = s.eye().sub(e.pos);
+                match e.short_kind() {
+                    "area_effect_cloud" => d.length_sqr() < 7. * 7.,
+                    "dragon_fireball" if d.length_sqr() <= 32. * 32. => {
+                        if !e.vel.is_finite() || e.vel.length_sqr() < 0.0001 {
+                            // Some client snapshots supply only a position.
+                            return d.length_sqr() <= 16. * 16.;
+                        }
+                        let direction = e.vel.normalize();
+                        let along = d.dot(direction);
+                        along > 0. && d.sub(direction.scale(along)).length_sqr() < 6. * 6.
+                    }
+                    _ => false,
+                }
+            })
+            .min_by(|a, b| {
+                a.pos
+                    .distance_sqr(s.pos)
+                    .total_cmp(&b.pos.distance_sqr(s.pos))
+            });
+        let fresh_hit = self
+            .arena_hurt
+            .is_some_and(|(t, p)| s.tick.saturating_sub(t) < 100 && p.dist_sqr(s.feet()) < 36);
+        if incoming.is_none() && !fresh_hit {
+            return None;
+        }
+        if !s.on_ground {
+            return Some(observe());
+        }
+        let line = incoming.map_or(s.pos.horizontal(), |e| s.pos.sub(e.pos).horizontal());
+        let away = if line.length_sqr() > 0.01 {
+            line.normalize()
+        } else {
+            Vec3::new(1., 0., 0.)
+        };
+        let side = Vec3::new(-away.z, 0., away.x);
+        for direction in [side, side.scale(-1.), away, away.scale(-1.)] {
+            let target = s.pos.add(direction.scale(8.)).block();
+            for rise in [0, 1, -1, 2, -2, 3, -3] {
+                let q = target.offset(0, rise, 0);
+                if !w.block(q.down()).is_some_and(|b| b.id == "end_stone")
+                    || !dry(w, q)
+                    || s.entities.iter().any(|e| {
+                        e.alive
+                            && (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && e.pos.distance_sqr(q.center()) < 49.
+                    })
+                {
+                    continue;
+                }
+                if checked_leg(s, w, q, false, |route| {
+                    route.moves.len() <= 10
+                        && route.moves.iter().all(|m| {
+                            let d = m.to.bottom_center().sub(s.pos).horizontal();
+                            d.dot(direction) >= -0.1 && d.dot(direction) + 1. >= d.length()
+                        })
+                })
+                .is_some()
+                {
+                    return Some(travel(q));
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    fn recover_in_arena(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let radius = s.pos.horizontal_length();
         let in_cloud = self
             .arena_hurt
             .is_some_and(|(at, p)| s.tick.saturating_sub(at) < 100 && p.dist_sqr(s.feet()) < 36);
+        if let Some(step) = self.breath_dodge(s, w) {
+            if s.health < 17. {
+                self.recovery_until = Some(s.tick.saturating_add(360));
+            }
+            return Some(step);
+        }
+        if s.health >= 17. || (radius > 35. && !in_cloud && self.recovery_until.is_none()) {
+            self.recovery_until = None;
+            return None;
+        }
         if (s.health <= 14. || s.food < 18)
             && (self.recovery_until.is_none() || s.hurt_time > 0 || in_cloud)
         {
@@ -3137,6 +3226,72 @@ mod tests {
             s.pos = Vec3::new(p.x as f64 + 0.5, 64., p.z as f64 + 0.5);
             assert!((11.0..13.0).contains(&s.pos.horizontal_length()));
         }
+    }
+
+    #[test]
+    fn incoming_fireball_interrupts_arrow_wait_outside_the_inner_ring() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(35.59, 64., -1.45);
+        for x in 23..=47 {
+            for z in -14..=11 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        let mut policy = Endgame {
+            wait_for_arrow: 100,
+            ..Default::default()
+        };
+        let mut fireball = mob("dragon_fireball", 72);
+        fireball.pos = Vec3::new(30.04, 88.45, 7.83);
+        fireball.vel = Vec3::new(0.17, -0.73, -0.29);
+        s.entities.push(fireball);
+        policy.observe(&s, &w);
+        let plan = hint("observe");
+        let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        let q = BlockPos::new(args.i("x").unwrap() as i32, 64, args.i("z").unwrap() as i32);
+        assert!(q.dist_sqr(s.feet()) >= 49);
+        assert!(
+            q.bottom_center()
+                .sub(s.pos)
+                .dot(s.entities[0].vel.horizontal())
+                .abs()
+                < 0.5
+        );
+        s.entities[0].vel = s.entities[0].vel.scale(-1.);
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.entities[0].pos = Vec3::new(33.49, 73.81, 2.06);
+        s.entities[0].vel = Vec3::ZERO;
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "baritone.goto");
+        s.entities.clear();
+        s.health = 15.;
+        s.tick += 20;
+        policy.observe(&s, &w);
+        let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        s.pos = Vec3::new(args.f("x").unwrap() + 0.5, 64., args.f("z").unwrap() + 0.5);
+        s.food = 17;
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "player.eat");
+    }
+
+    #[test]
+    fn a_fireball_does_not_authorize_an_unreachable_escape_across_void() {
+        let mut w = GridWorld::flat();
+        w.ground = 0;
+        let mut s = player("the_end");
+        s.pos = Vec3::new(44.5, 64., 0.5);
+        for x in [-8, 0, 8] {
+            for z in [-8, 0, 8] {
+                w.set(s.feet().offset(x, -1, z), "end_stone");
+            }
+        }
+        let mut ball = mob("dragon_fireball", 42);
+        ball.pos = s.pos.add(Vec3::new(0., 8., 0.));
+        s.entities.push(ball);
+        assert!(Endgame::default().breath_dodge(&s, &w).is_none());
     }
 
     #[test]
