@@ -12,7 +12,10 @@ impl Brain {
             || stage.b("freshWorld") != Some(true)
             || c.work_after == 0
             || s.millis > c.work_after.saturating_add(3000)
-            || c.awaiting
+            || match &self.mission {
+                Some(m) => !c.awaiting || !m.can_pause_for_meal(s),
+                None => c.awaiting,
+            }
             || c.evade.active()
             || c.death.is_some()
             || c.campaign_input.is_some()
@@ -21,7 +24,6 @@ impl Brain {
             || c.boat.active()
             || c.reclaim.active()
             || c.entry.is_some()
-            || self.mission.is_some()
             || self.nav_task.is_some()
             || self.clear.is_some()
             || self.jobs.running().is_some()
@@ -148,6 +150,68 @@ mod tests {
         assert_eq!(result.b("active"), Some(true), "{result}");
         b.campaign.as_mut().unwrap().work_after = 11000;
         (b, s, sim.world)
+    }
+
+    #[test]
+    fn fresh_credits_child_sprints_before_first_hit_then_eats_without_losing_mission() {
+        let (mut b, mut s, w) = gap();
+        b.campaign.as_mut().unwrap().work_after = 0;
+        s.food = 15;
+        for (id, x, z) in [(41, 4.8, -0.5), (42, 6.3, 1.5)] {
+            s.entities.push(EntityInfo {
+                id,
+                kind: "minecraft:zombie".into(),
+                alive: true,
+                hostile: true,
+                pos: Vec3::new(x, 64., z),
+                height: 1.95,
+                ..Default::default()
+            });
+        }
+        // Run normal arbitration. campaign_tick starts a child mission
+        // before the very first safety decision, unlike direct escape tests.
+        b.tick(&s, &w);
+        assert!(b.mission.is_some());
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("evading_mobs"));
+        assert!(b.campaign.as_ref().unwrap().evade.settings.allow_sprint);
+        for i in 1..=6 {
+            s.millis += 1000;
+            s.pos.x -= 4.;
+            for e in &mut s.entities {
+                e.pos.x -= 2.1;
+            }
+            b.tick(&s, &w);
+            assert!(b.eating.is_none(), "unsafe meal at leg {i}");
+        }
+        s.millis += 1000;
+        s.pos.x -= 4.;
+        for e in &mut s.entities {
+            e.pos.x -= 2.1;
+        }
+        assert_eq!(b.tick(&s, &w).select, Some(3));
+        assert!(b.mission.is_some());
+        s.millis += 50;
+        s.selected = 3;
+        s.pitch = -65.;
+        assert!(b.tick(&s, &w).use_hold);
+        s.food = 20;
+        s.millis += 1650;
+        b.tick(&s, &w);
+        assert!(b.eating.is_none() && b.mission.is_some());
+    }
+
+    #[test]
+    fn unrelated_mission_cannot_receive_a_campaign_meal() {
+        let (mut b, s, w) = gap();
+        b.mission_start(
+            &Json::obj().with("goal", "dragon").with("freshWorld", true),
+            &s,
+            &w,
+        );
+        assert!(b.mission.is_some());
+        b.campaign.as_mut().unwrap().awaiting = true;
+        assert!(b.retreat_meal(&s, &w).is_none());
+        assert!(b.eating.is_none());
     }
 
     #[test]

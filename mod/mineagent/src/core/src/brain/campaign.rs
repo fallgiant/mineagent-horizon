@@ -1565,7 +1565,8 @@ impl Brain {
         }
         let meal_gap = s.integrated && stage.s("goal") == Some("credits")
             && stage.b("freshWorld") == Some(true) && s.health <= 16.5 && s.food <= 17
-            && self.mission.is_none() && self.eating.is_none()
+            && self.mission.as_ref().is_none_or(|m| c.awaiting && m.can_pause_for_meal(s))
+            && self.eating.is_none()
             && s.inventory.iter().take(36).flatten().any(|i|
                 i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
         let mut only_walkers = true;
@@ -1649,7 +1650,9 @@ impl Brain {
                 }
             }
             let quiet = if s.health < 5. { 6000 } else { 2500 };
-            if ranged || close {
+            // Keep the meal handoff available throughout a long sprint,
+            // even after the pursuer drops outside ordinary melee range.
+            if ranged || close || (pursuit && meal_gap) {
                 c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
             }
             // A scouting destination is expendable. Reassess from cover

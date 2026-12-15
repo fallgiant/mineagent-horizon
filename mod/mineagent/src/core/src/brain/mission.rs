@@ -29,6 +29,21 @@ pub(super) struct Mission {
 }
 
 impl Mission {
+    // Only pause a credits campaign's own idle planner. Do not interrupt
+    // explicit missions, timed steps, pickups, or a committed escape.
+    pub(super) fn can_pause_for_meal(&self, s: &Snapshot) -> bool {
+        self.args.b("creditsRun") == Some(true)
+            && self.args.b("freshWorld") == Some(true)
+            && self.dimension == s.dimension
+            && !self.expired(s)
+            && matches!(self.phase, "planning" | "waiting_for_safety")
+            && self.step_deadline == 0
+            && self.job.is_none()
+            && self.alcove.is_none()
+            && self.pickup_until.is_none()
+            && !self.escape.active()
+    }
+
     pub(super) fn expired(&self, s: &Snapshot) -> bool {
         s.millis >= self.deadline || (self.step_deadline > 0 && s.millis >= self.step_deadline)
     }
