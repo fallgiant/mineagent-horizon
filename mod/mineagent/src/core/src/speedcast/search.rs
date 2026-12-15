@@ -164,8 +164,35 @@ fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
 pub(super) struct Memory {
     last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
     failed: VecDeque<(BlockPos, u64, bool)>,
+    mining_frontier: crate::forage::Forage,
 }
 impl Speedcast {
+    // A visible stream or a deep source is not a cooling opportunity.
+    // Keep the current route until a potentially useful edge comes into view.
+    pub(crate) fn mining_source(w: &dyn BlockView, p: BlockPos, water: bool) -> bool {
+        source(w, p, water) && (water || (solid(w, p.down()) && air(w, p.up())))
+    }
+
+    // Use the dry frontier planner's bearing and recent terrain memory
+    // independently of food trips. Herds must not pull a lake search back
+    // to the same pasture. Preserve all threat signals for route checks.
+    pub(crate) fn mining_frontier(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        heading: u32,
+        span: f64,
+        exit: Option<BlockPos>,
+    ) -> Option<BlockPos> {
+        let mut terrain = s.clone();
+        terrain
+            .entities
+            .retain(|e| e.hostile || e.targeting_me || e.fuse_lit || e.is_player);
+        self.survey
+            .mining_frontier
+            .frontier(&terrain, w, heading, span, exit)
+    }
+
     // A diamond pick can harvest a shallow cooled edge even when a
     // lake is too small for a mould. Preview the actual bucket policy
     // from a dry stance before sending the player towards the source.
@@ -284,7 +311,7 @@ fn survey(
     if w.seen.borrow().len() > LIMIT - 4000 {
         return None;
     }
-    let distant = horizon(s, w, water);
+    let distant = horizon(s, w, purpose);
     route(s, w, purpose, distant, failed).filter(|r| r.0 != s.feet())
 }
 
@@ -292,12 +319,16 @@ fn survey(
 // quarter of all reads for route validation. Source observations still
 // need a clear eye ray. At grazing angles only the back of a pool is
 // visible, so include its far edge among the candidate sight lines.
-fn horizon(s: &Snapshot, w: &Survey<'_>, water: bool) -> Vec<BlockPos> {
+fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
+    let water = purpose == Purpose::FillBucket;
+    // Narrow pools between four-block grid lines can yield usable shallow
+    // edges even when they do not have enough sources for a whole frame.
+    let stride = if purpose == Purpose::CoolEdge { 3 } else { 4 };
     let f = s.feet();
     let mut leads = Vec::new();
     let mut seen = HashSet::new();
-    for radius in (24..=80).step_by(4) {
-        for side in (-radius..radius).step_by(4) {
+    for radius in (24..=80).step_by(stride) {
+        for side in (-radius..radius).step_by(stride) {
             for (a, b) in DIR {
                 if w.seen.borrow().len() >= LIMIT - 3000 {
                     return leads;
@@ -518,6 +549,24 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn narrow_distant_cooling_pool_between_four_block_grid_lines() {
+        let mut sim = prep();
+        sim.give(0, "diamond_pickaxe", 1);
+        for x in 48..=56 {
+            for z in 1..=3 {
+                sim.world.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let leg = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+        assert!(leg.x >= 30 && leg.x <= 32);
+        sim.pos = leg.bottom_center();
+        let at = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+        sim.pos = at.bottom_center();
+        let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(hint.s("operation"), Some("cool_pool"));
     }
 
     #[test]

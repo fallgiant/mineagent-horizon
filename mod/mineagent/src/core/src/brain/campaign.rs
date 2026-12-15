@@ -406,6 +406,8 @@ impl Brain {
                 && (c.stationary_surveys < 2 || c.last_survey != Some(crate::path::executor::standing_pos(s, w)))
                 && let Some(ids) = c.scout_hint.get("lookFor").and_then(Json::as_array)
             {
+                let conventional = ids.iter().any(|id| id.as_str().is_some_and(|v|
+                    v.trim_start_matches("minecraft:") == "obsidian"));
                 'scan: for y in -2..=3 {
                     for dx in -3..=3 {
                         for dz in -3..=3 {
@@ -414,6 +416,8 @@ impl Brain {
                                 && ids
                                     .iter()
                                     .any(|id| id.as_str().is_some_and(|v| v.trim_start_matches("minecraft:") == b.id))
+                                && (!conventional || !matches!(b.id.as_str(), "water" | "lava")
+                                    || crate::speedcast::Speedcast::mining_source(w, p, b.id == "water"))
                                 && crate::clear_area::visible_target(w, s.eye(), p)
                             {
                                 found = true;
@@ -656,6 +660,7 @@ impl Brain {
                     } else {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
+                        next.set("sightLimitedStronghold", stage.b("sightLimitedStronghold").unwrap_or(false));
                         next.set("freshWorld", stage.b("freshWorld").unwrap_or(false));
                         let trading = next.s("kind") == Some("pearls")
                             && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether");
@@ -1010,6 +1015,7 @@ impl Brain {
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
         let seek_lake = next.b("seekLake") == Some(true);
+        let seek_bank = ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"));
         // In deserts seek unexplored surface routes until an actual trunk
         // enters survey range. Never mine blindly into the side of a dune.
         let barren = ids.iter().any(|id| id.ends_with("_log"))
@@ -1036,7 +1042,7 @@ impl Brain {
         } else if (food_search || barren || seek_lake
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (origin.y < 48 || buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
-            || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
+            || seek_bank)
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
         {
             // Never let a failed food search become a horizontal strip mine.
@@ -1047,7 +1053,7 @@ impl Brain {
                 .as_ref()
                 .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
                 .map(|(_, p)| *p);
-            if ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))
+            if seek_bank
                 && c.stationary_surveys < 2
                 && let Some(p) = crate::speedcast::Speedcast::mining_bank(s,w)
             {
@@ -1093,13 +1099,17 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
-            } else if let Some(p) = (food_search || barren || seek_lake)
-                .then(|| c.forage.frontier(s, w, c.heading, span, exit))
+            } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
+                .then(|| if seek_bank && !food_search {
+                    c.speedcast.mining_frontier(s, w, c.heading, span, exit)
+                } else {
+                    c.forage.frontier(s, w, c.heading, span, exit)
+                })
                 .flatten()
                 .or_else(|| forage_stance(s, w, c.heading, span, exit))
             {
                 goal = Goal::Block(p);
-                strategy = "surface_forage";
+                strategy = if seek_bank && !food_search { "survey_bank" } else { "surface_forage" };
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.
@@ -2587,6 +2597,59 @@ mod tests {
             c.last.get("destination").unwrap().as_array().unwrap()[1].as_i64(),
             Some(64)
         );
+    }
+
+    #[test]
+    fn conventional_lava_search_holds_a_dry_bearing_past_a_herd() {
+        let (mut b, mut s, w) = fixture();
+        s.inventory[0] = Some(Item::new("water_bucket", 1));
+        s.entities.push(EntityInfo {
+            id: 22, uuid: "22".into(), kind: "minecraft:cow".into(), alive: true,
+            width: 0.9, height: 1.4, pos: Vec3::new(-10.5, 64., 0.5), ..Default::default()
+        });
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["obsidian", "lava"]);
+        let mut bearing = None;
+        for _ in 0..12 {
+            c.last = Json::obj();
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_eq!(c.last.s("strategy"), Some("survey_bank"));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            let Goal::Block(dest) = b.nav.goal.clone().unwrap() else { panic!("expected a dry goal") };
+            let delta = dest.bottom_center().sub(s.pos);
+            let axis = *bearing.get_or_insert_with(|| delta.normalize());
+            assert!(delta.dot(axis) > 10., "lost bearing at {dest:?}");
+            s.pos = dest.bottom_center();
+            s.tick += 100;
+        }
+        assert!(s.feet().x > 120);
+        assert_eq!(c.lake_legs, 0);
+    }
+
+    #[test]
+    fn conventional_scout_ignores_flowing_and_deep_lava_but_stops_for_a_shallow_edge() {
+        let (mut b, mut s, mut w) = fixture();
+        s.inventory[0] = Some(Item::new("water_bucket", 1));
+        let stage = goal("credits");
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["obsidian", "lava"]);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        s.millis = c.resurvey;
+        c.next = s.millis + 4000;
+        b.campaign = Some(c);
+        let p = s.feet().offset(2, -1, 0);
+        for (surface, below, stop) in [("lava[level=3]", "stone", false),
+                                       ("lava", "lava", false), ("lava", "stone", true)] {
+            w.set(p, surface);
+            w.set(p.down(), below);
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_none(), stop, "{surface} over {below}");
+            s.millis += 600;
+        }
     }
 
     #[test]
