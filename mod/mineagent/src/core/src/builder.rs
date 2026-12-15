@@ -125,6 +125,7 @@ pub struct Builder {
     deadline: u64,
     target: Option<usize>,
     pending: Option<Pending>,
+    missed_face: Option<(usize, BlockPos, u8)>,
     nav: Navigator,
     phase: &'static str,
     reason: Option<&'static str>,
@@ -186,7 +187,7 @@ fn aim(w: &dyn BlockView, c: &Cell, feet: Vec3, eye: Vec3, reach: f64) -> Option
         let center = support.center().add(normal.scale(0.5));
         if eye.sub(center).dot(normal) <= 0.
             || eye.distance(center) > reach
-            || !crate::combat::line_of_sight(w, eye, center)
+            || ((eye.y - feet.y) > 1.5 && !crate::combat::line_of_sight(w, eye, center))
         {
             return None;
         }
@@ -312,6 +313,7 @@ impl Builder {
             deadline: s.millis.saturating_add(seconds as u64 * 1000),
             target: None,
             pending: None,
+            missed_face: None,
             nav: Navigator::default(),
             phase: "ready",
             reason: None,
@@ -524,7 +526,12 @@ impl Builder {
         } else {
             4.5
         };
-        let Some(a) = aim(w, c, s.pos, s.eye(), reach) else {
+        // A block shape or a delayed crouch can disagree with the estimated
+        // ray. Relocate instead of repeating an unconfirmed pick indefinitely.
+        let relocate = self
+            .missed_face
+            .is_some_and(|(index, feet, misses)| index == i && feet == s.feet() && misses >= 12);
+        let Some(a) = aim(w, c, s.pos, s.eye(), reach).filter(|_| !relocate) else {
             if matches!(self.nav.state, NavState::Failed(_)) {
                 return self.stop("unreachable");
             }
@@ -574,9 +581,15 @@ impl Builder {
         if matches!(s.crosshair,Some(Crosshair::Block{pos,face}) if pos==a.support && face==a.face)
         {
             input.use_click = true;
+            self.missed_face = None;
             self.pending = Some(Pending::Place(Receipt::begin(s, p, &c.want)));
             self.phase = "confirming";
         } else {
+            let n = match self.missed_face {
+                Some((index, feet, n)) if index == i && feet == s.feet() => n.saturating_add(1),
+                _ => 1,
+            };
+            self.missed_face = Some((i, s.feet(), n));
             let (yaw, pitch) = look_angles(s.eye(), a.at);
             input.yaw = Some(yaw);
             input.pitch = Some(pitch);
@@ -767,5 +780,58 @@ mod tests {
         assert_ne!(a.at, center);
         let dir = a.at.sub(s.eye()).normalize();
         assert!(Aabb::block(neighbor).ray_hit(s.eye(), dir).is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_face_relocates_without_clicking_or_editing_terrain() {
+        let mut sim = sim();
+        sim.give(0, "cobblestone", 4);
+        let mut b = start(&sim, vec![cell(2, 64)]).unwrap();
+        for t in 0..13 {
+            let mut s = sim.snapshot();
+            s.tick = t;
+            s.millis = t * 50;
+            s.crosshair = None;
+            let c = b.tick(&s, &sim.world);
+            assert!(!c.use_click && !c.attack_hold && !c.attack_click);
+        }
+        assert_eq!(b.phase, "navigating");
+        assert!(b.pending.is_none());
+    }
+
+    #[test]
+    fn crouch_can_pick_a_lower_neighbor_from_the_completed_wall() {
+        let mut sim = sim();
+        sim.world.ground = 158;
+        sim.world.set(BlockPos::new(-37, 158, 0), "cobblestone");
+        sim.pos = Vec3::new(-36.76210581870149, 159., 0.7689243725280857);
+        let target = BlockPos::new(-37, 158, -1);
+        let b = start(
+            &sim,
+            vec![
+                Json::obj()
+                    .with("x", target.x)
+                    .with("y", target.y)
+                    .with("z", target.z)
+                    .with("block", "cobblestone"),
+            ],
+        )
+        .unwrap();
+        for height in [1.62, 1.27] {
+            let eye = sim.pos.add(Vec3::new(0., height, 0.));
+            let pick = aim(&sim.world, &b.cells[0], sim.pos, eye, 4.5).unwrap();
+            assert_eq!(pick.support, target.down());
+            assert_eq!(pick.face, [0, 1, 0]);
+            assert!(interact::clear_pick_in_reach(
+                &sim.world,
+                eye,
+                pick.support,
+                pick.at,
+                4.5
+            ));
+            if height < 1.5 {
+                assert!(pick.at.z < target.center().z)
+            }
+        }
     }
 }
