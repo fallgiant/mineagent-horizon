@@ -24,18 +24,27 @@ pub(super) fn route(
         || s.health < 12.
         || s.food < 12
         || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
-        || !s.inventory.iter().take(36).flatten().any(|it| {
+    {
+        return None;
+    }
+    // Progression replaces tools at three remaining uses. Keep shorter cuts
+    // available until then, reserving one use for a newly exposed vein.
+    let remaining = s
+        .inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter_map(|it| {
             let rank = match it.short() {
                 "wooden_pickaxe" => 1,
                 "stone_pickaxe" | "copper_pickaxe" => 2,
                 "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe" => 3,
                 _ => 0,
             };
-            rank >= tier && it.durability_left().is_some_and(|n| n >= 16)
+            (rank >= tier).then(|| it.durability_left()).flatten()
         })
-    {
-        return None;
-    }
+        .max()
+        .filter(|&n| n > 3)?;
 
     let origin = s.feet();
     let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
@@ -82,6 +91,7 @@ pub(super) fn route(
         } else {
             5
         };
+        let depth = depth.min(((remaining - 1) / if descend { 3 } else { 2 }) as i32);
         for i in 1..=depth {
             let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
             if to.y <= w.min_y() + 4
@@ -168,6 +178,25 @@ mod tests {
         let (goal, mode) = route(&sim.snapshot(), &sim.world, &["iron_ore"], true, 1).unwrap();
         assert_eq!(mode, "stone_stair");
         assert!(goal.is_in_goal(BlockPos::new(-4, 60, 0)));
+    }
+    #[test]
+    fn worn_pick_shortens_the_stair_until_replacement() {
+        let sim = miner();
+        for (uses, steps) in [(15, 4), (8, 2), (4, 1), (3, 0)] {
+            let mut s = sim.snapshot();
+            let pick = s.inventory[0].as_mut().unwrap();
+            pick.damage = pick.max_damage - uses;
+            let step = route(&s, &sim.world, &["iron_ore"], true, 1);
+            if steps == 0 {
+                assert!(step.is_none());
+            } else {
+                assert!(
+                    step.unwrap()
+                        .0
+                        .is_in_goal(BlockPos::new(steps, 64 - steps, 0))
+                );
+            }
+        }
     }
     #[test]
     fn no_mining_without_permission_or_equipment() {
