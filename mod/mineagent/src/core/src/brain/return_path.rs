@@ -4,10 +4,13 @@ use crate::blocks::{BlockView, Fluid};
 use crate::geom::BlockPos;
 use crate::path::{Move, MoveKind, cost};
 use crate::snapshot::Snapshot;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const CAPACITY: usize = 128;
 const LEG: usize = 24;
+const SEGMENTS: usize = 4;
+const CONNECT: usize = 10;
+const MAX_CELLS: usize = 80;
 
 #[derive(Default)]
 pub(super) struct ReturnPath {
@@ -15,6 +18,7 @@ pub(super) struct ReturnPath {
     tick: u64,
     last_ground: Option<u64>,
     trail: VecDeque<BlockPos>,
+    stairs: VecDeque<VecDeque<BlockPos>>,
 }
 
 fn grounded(s: &Snapshot) -> bool {
@@ -62,6 +66,7 @@ impl ReturnPath {
             || s.vehicle_id.is_some()
         {
             self.trail.clear();
+            self.stairs.clear();
             self.last_ground = None;
             self.dimension.clone_from(&s.dimension);
         }
@@ -84,7 +89,15 @@ impl ReturnPath {
             if self.last_ground.is_none_or(|t| s.tick.saturating_sub(t) > 20)
                 || self.trail.back().is_none_or(|&old| reverse_kind(p, old).is_none())
             {
-                self.trail.clear();
+                // An ore pocket, workstation or tool change can move the
+                // player off the last tread. Preserve a substantial stair
+                // independently. Never infer an edge across that gap.
+                if self.trail.front().zip(self.trail.back()).is_some_and(|(a,b)| a.y-b.y >= 3) {
+                    if self.stairs.len() == SEGMENTS { self.stairs.pop_front(); }
+                    self.stairs.push_back(std::mem::take(&mut self.trail));
+                } else {
+                    self.trail.clear();
+                }
             }
             if self.trail.len() == CAPACITY { self.trail.pop_front(); }
             self.trail.push_back(p);
@@ -92,36 +105,88 @@ impl ReturnPath {
         self.last_ground = Some(s.tick);
     }
 
-    /// Return a bounded, edit-free prefix that gains elevation. Never skip
-    /// across a missing step or chase a higher but unrelated cave branch.
+    // Only the return phase may look for a new connection. Recording
+    // never links observations separated by a job, tick gap or detour.
     pub(super) fn route(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
-        if !grounded(s) || s.screen_open || s.tick < self.tick || s.dimension != self.dimension {
-            return None;
+        if !grounded(s) || s.screen_open || s.menu.is_some() || s.tick < self.tick
+            || s.dimension != self.dimension || !safe(s, w, s.feet()) { return None; }
+        let start = s.feet();
+        if let Some(moves) = replay(s, w, &self.trail, start, LEG) {
+            return Some(moves);
         }
-        let mut from = s.feet();
-        let end = self.trail.iter().rposition(|&p| p == from)?;
-        if end == 0 || !safe(s, w, from) { return None; }
-        let mut moves = Vec::with_capacity(end.min(LEG));
-        for &to in self.trail.range(..end).rev().take(LEG) {
-            let Some(kind) = reverse_kind(from, to) else { break };
-            if !safe(s, w, to) { break; }
-            let cost = match kind {
-                MoveKind::Ascend => {
-                    if !clear(w, from.up().up()) { break; }
-                    cost::WALK_ONE_BLOCK + cost::jump_one_block()
-                }
-                MoveKind::Diagonal => {
-                    if !tread(w, BlockPos::new(from.x, from.y, to.z))
-                        || !tread(w, BlockPos::new(to.x, from.y, from.z)) { break; }
-                    cost::WALK_ONE_BLOCK * std::f64::consts::SQRT_2
-                }
-                _ => cost::WALK_ONE_BLOCK,
-            };
-            moves.push(Move { from, to, kind, cost, breaks: Vec::new(), place: None, sprint: false });
-            from = to;
+        if self.last_ground.is_some() { return None; }
+        for trail in self.stairs.iter().rev() {
+            if let Some(moves) = replay(s,w,trail,start,LEG) { return Some(moves); }
         }
-        (from.y > s.feet().y).then_some(moves)
+
+        // Bound the search to known nearby stairs. No XZ-only goals,
+        // unobserved elevated endpoints, jumps across holes or new cuts.
+        let trails = std::iter::once(&self.trail).chain(self.stairs.iter().rev())
+            .filter(|trail| trail.front().is_some_and(|top| top.y >= start.y+2)
+                && trail.iter().skip(1).any(|p| p.y >= start.y-1
+                    && (p.x-start.x).abs() + (p.z-start.z).abs() <= CONNECT as i32
+                    && p.y <= start.y+CONNECT as i32))
+            .collect::<Vec<_>>();
+        if trails.is_empty() { return None; }
+        let mut queue = VecDeque::from([(start,Vec::<Move>::new())]);
+        let mut seen = BTreeSet::from([start]);
+        while let Some((from, prefix)) = queue.pop_front() {
+            if from != start {
+                for &trail in &trails {
+                    if let Some(tail) = replay(s,w,trail,from,LEG-prefix.len())
+                        && tail.last().is_some_and(|m| m.to.y >= start.y+2 && m.to.y >= from.y+2)
+                        && !tail.iter().any(|m|prefix.iter().any(|p|p.from==m.to))
+                    {
+                        let mut moves = prefix;
+                        moves.extend(tail);
+                        return Some(moves);
+                    }
+                }
+            }
+            if prefix.len() >= CONNECT || seen.len() >= MAX_CELLS { continue; }
+            for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                for y in [1,0,-1] {
+                    let to = from.offset(x,y,z);
+                    if seen.len() >= MAX_CELLS || seen.contains(&to) || to.y < start.y-1 { continue; }
+                    let kind = if y == -1 { MoveKind::Descend } else if y == 0 { MoveKind::Traverse } else { MoveKind::Ascend };
+                    if let Some(m) = dry_step(s,w,from,to,kind) {
+                        seen.insert(to);
+                        let mut next = prefix.clone();
+                        next.push(m);
+                        queue.push_back((to,next));
+                        break;
+                    }
+                }
+            }
+        }
+        None
     }
+}
+
+fn replay(s:&Snapshot,w:&dyn BlockView,trail:&VecDeque<BlockPos>,start:BlockPos,limit:usize)->Option<Vec<Move>> {
+    let end=trail.iter().rposition(|&p|p==start)?;
+    let mut moves=Vec::with_capacity(end.min(limit));
+    let mut from=start;
+    for &to in trail.range(..end).rev().take(limit) {
+        let Some(kind)=reverse_kind(from,to) else {break};
+        let Some(m)=dry_step(s,w,from,to,kind) else {break};
+        moves.push(m);
+        from=to;
+    }
+    (from.y>start.y).then_some(moves)
+}
+
+fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+    if !safe(s,w,to) {return None;}
+    let cost=match kind {
+        MoveKind::Ascend if clear(w,from.up().up()) => cost::WALK_ONE_BLOCK+cost::jump_one_block(),
+        MoveKind::Descend if clear(w,to.up().up()) => cost::WALK_ONE_BLOCK+cost::fall_ticks(1.),
+        MoveKind::Diagonal if safe(s,w,BlockPos::new(from.x,from.y,to.z))
+            && safe(s,w,BlockPos::new(to.x,from.y,from.z)) => cost::WALK_ONE_BLOCK*std::f64::consts::SQRT_2,
+        MoveKind::Traverse => cost::WALK_ONE_BLOCK,
+        _ => return None,
+    };
+    Some(Move { from,to,kind,cost,breaks:Vec::new(),place:None,sprint:false })
 }
 
 #[cfg(test)]
@@ -244,6 +309,99 @@ mod tests {
             record(&mut path, &mut s, &w, next);
             assert!(path.route(&s, &w).is_none());
         }
+    }
+
+    // A furnace pickup moves one cell. The next stair starts on that
+    // new footing, and the ore pickup at its foot ends in a side alcove.
+    fn interrupted() -> (GridWorld, Snapshot, ReturnPath, Vec<BlockPos>) {
+        let (mut w,mut s,mut path,cells)=mine();
+        let old=s.feet();
+        path.observe(&s,&w,false);
+        s.tick += 1000;
+        for i in 0..=3 {
+            let p=old.offset(1+i,-i,0);
+            for dy in 0..=2 { w.set(p.offset(0,dy,0),"air"); }
+            record(&mut path,&mut s,&w,p);
+        }
+        let bottom=s.feet();
+        path.observe(&s,&w,false);
+        for i in 1..=2 {
+            let p=bottom.offset(0,0,i);
+            w.set(p,"air");
+            w.set(p.up(),"air");
+            record(&mut path,&mut s,&w,p);
+        }
+        path.observe(&s,&w,false);
+        (w,s,path,cells)
+    }
+
+    #[test]
+    fn side_pickup_rejoins_two_confirmed_flights_after_workshop_interruptions() {
+        let (w,mut s,path,cells)=interrupted();
+        assert_eq!(path.stairs.len(),2);
+        let mut prev=s.feet();
+        let mut replayed=Vec::new();
+        for _ in 0..2 {
+            let moves=path.route(&s,&w).expect("reconnect to previous flight");
+            assert!(moves.len()<=LEG);
+            for m in moves {
+                assert_eq!(m.from,prev);
+                assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                assert!(safe(&s,&w,m.to));
+                prev=m.to;
+                replayed.push(prev);
+            }
+            s.pos=prev.bottom_center();
+        }
+        assert_eq!(prev,cells[0]);
+        assert!(replayed.ends_with(&cells.iter().copied().rev().collect::<Vec<_>>()));
+        assert!(path.route(&s,&w).is_none());
+    }
+
+    #[test]
+    fn reconnect_refuses_wet_unloaded_blocked_or_threatened_aisles() {
+        let (w,mut s,path,_)=interrupted();
+        let p=s.feet().offset(0,0,-1);
+        for (at,block) in [(p,"water"),(p.up(),"lava"),(p,"stone"),(p.down(),"air"),
+            (p.down(),"gravel"),(p.down(),"magma_block"),(p.up(),"stone")] {
+            let mut changed=w.clone();
+            changed.set(at,block);
+            // The flat fixture has solid stone below. Removing just the
+            // floor still permits a supported one-block dip and climb.
+            if block == "air" { changed.set(at.down(),"air"); }
+            assert!(path.route(&s,&changed).is_none(),"{at:?} {block}");
+        }
+        let mut dip=w.clone();
+        dip.set(p.down(),"air");
+        let steps=path.route(&s,&dip).expect("supported one-step dip");
+        assert_eq!(steps[0].to,p.down());
+        assert!(steps.iter().all(|m|safe(&s,&dip,m.to)));
+        let mut unloaded=w.clone();
+        unloaded.limit=1;
+        assert!(path.route(&s,&unloaded).is_none());
+        let q=s.feet().offset(-7,2,-2);
+        s.entities.push(EntityInfo{alive:true,hostile:true,pos:q.center(),..Default::default()});
+        assert!(path.route(&s,&w).is_none());
+    }
+
+    #[test]
+    fn a_distant_or_invalidated_archive_never_authorizes_an_unrelated_ascent() {
+        let (mut w,mut s,mut path,_)=interrupted();
+        let start=s.feet();
+        for i in 1..=CONNECT as i32+1 {
+            let p=start.offset(0,0,i);
+            w.set(p,"air");
+            w.set(p.up(),"air");
+            s.pos=p.bottom_center();
+        }
+        assert!(path.route(&s,&w).is_none());
+        s.pos=start.bottom_center();
+        assert!(path.route(&s,&w).is_some());
+        s.dead=true;
+        path.observe(&s,&w,false);
+        s.dead=false;
+        assert!(path.stairs.is_empty());
+        assert!(path.route(&s,&w).is_none());
     }
 
     #[test]
