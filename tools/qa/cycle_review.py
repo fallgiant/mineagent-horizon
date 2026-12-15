@@ -1,0 +1,226 @@
+"""Read supplied End JSONL without contacting Horizon. All times are game ticks.
+
+Only head/neck geometry at an observed outward bed is called an opportunity.
+Neither a click, safe cover nor damage attribution can be proven by these reads.
+Use --samples for individual request brackets and projected distances.
+"""
+import argparse
+from collections import Counter
+import json
+import math
+import statistics
+import sys
+
+
+PERCH = (5, 6, 7)
+
+
+def vector(v, integer=False):
+    return isinstance(v, list) and len(v) == 3 and all(
+        (type(n) is int if integer else type(n) in (int, float) and math.isfinite(n)) for n in v)
+
+
+def site(beds):
+    """Infer orientation only for outward podium placements, including lateral shifts."""
+    if not isinstance(beds, list) or len(beds) != 2 or not all(vector(b, True) for b in beds):
+        return None
+    foot, head = sorted(beds, key=lambda b: max(abs(b[0]), abs(b[2])))
+    dx, dy, dz = (a-b for a, b in zip(head, foot))
+    if (dy or abs(dx)+abs(dz) != 1 or dx*foot[0]+dz*foot[2] != 3
+            or abs(dz*foot[0]-dx*foot[2]) > 2):
+        return None
+    return foot, head
+
+
+def numeric(n):
+    return type(n) in (int, float) and math.isfinite(n)
+
+
+def pair(sample):
+    parts = sample.get('parts') or {}
+    both = [parts.get('head') or {}, parts.get('neck') or {}]
+    for offset, p in enumerate(both, 1):
+        if (p.get('id') != sample['boss']+offset or p.get('alive') is not True
+                or not numeric(p.get('health')) or p['health'] <= 0
+                or not vector(p.get('pos')) or not vector(p.get('velocity'))
+                or math.hypot(*p['velocity']) >= 2):
+            return None
+    if both[0].get('hostile') is True and .6 <= math.dist(*(p['pos'] for p in both)) <= 1.4:
+        return both
+
+
+def distances(parts, head, inbound):
+    center = [x+.5 for x in head]
+    result = {}
+    for name, p in zip(('head', 'neck'), parts):
+        now, one, five = [math.dist(center, [x+t*v for x, v in zip(p['pos'], p['velocity'])])
+                          for t in (0, 1, 5)]
+        result[name] = dict(now=round(now, 3), next=round(one, 3), afterFive=round(five, 3),
+                            use=now <= 5.2 and one <= 4.2 and (not inbound or one <= now+.1),
+                            place=now <= 12 and five <= 6 and (not inbound or five <= now+.1))
+    return result
+
+
+def review(event, details=False):
+    if (event.get('event') != 'cycle_trace' or event.get('supplied') is not True
+            or event.get('creditsEligible') is not False or event.get('suite', 'cycle') != 'cycle'):
+        raise ValueError('Expected a supplied, credits-ineligible cycle trace')
+    trace = event.get('trace')
+    if not isinstance(trace, list) or not trace:
+        raise ValueError('Missing witness timeline')
+    by_tick = {}
+    placements, gaps = [], []
+    first_perch = closed = active = boss = previous = None
+    first = {}
+    for row in trace:
+        tick, phase = row['tick'], row.get('phase')
+        if type(tick) is not int or previous is not None and tick < previous:
+            raise ValueError('Invalid witness clock')
+        if previous is not None and tick-previous > 8:
+            gaps.append([previous, tick])
+        previous = tick
+        if closed is not None:
+            continue
+        if phase in (4, 9) or first_perch is not None and phase is not None and phase not in PERCH:
+            closed = tick
+            continue
+        if phase not in (2, 3, *PERCH):
+            by_tick.setdefault(tick, []).append(row)
+            continue
+        if type(row.get('boss')) is not int:
+            raise ValueError('Missing boss id')
+        if boss is not None and boss != row['boss']:
+            raise ValueError('Boss identity changed')
+        boss = row['boss']
+        group = {2:'approach', 3:'landing'}.get(phase, 'perch')
+        first.setdefault(group, tick)
+        if group == 'perch' and first_perch is None:
+            first_perch = tick
+        by_tick.setdefault(tick, []).append(row)
+        beds = row.get('beds')
+        current = site(beds)
+        if current:
+            foot, head = current
+            if not active or active['head'] != head:
+                active = dict(firstSeen=tick, foot=foot, head=head, window=group)
+                placements.append(active)
+            active.update(lastSeen=tick, lastPhase=phase, lastHp=row.get('hp'))
+        elif beds == [] and active:
+            dt = tick-active['lastSeen']
+            active.update(firstAbsent=tick, absentPhase=phase, absenceLag=dt)
+            if dt <= 8 and numeric(row.get('hp')) and numeric(active['lastHp']):
+                active['hpDelta'] = round(row['hp']-active['lastHp'], 4)
+            active = None
+
+    recorder = event.get('opportunities') or {}
+    samples = recorder.get('samples') or []
+    errors = Counter()
+    lags, observations = [], []
+    groups = {name:Counter() for name in ('approach', 'landing', 'perch')}
+    for s in samples:
+        t, end = s.get('requestTick'), s.get('observedByTick')
+        if type(t) is not int or type(end) is not int or end < t:
+            errors['missingOrInvalidBracket'] += 1
+            continue
+        lags.append(end-t)
+        phase = s.get('phase')
+        if (phase not in (2, 3, *PERCH) or boss is None or s.get('boss') != boss
+                or t not in by_tick or end not in by_tick):
+            errors['outsideWitness'] += 1
+            continue
+        rows = [r for tick, batch in by_tick.items() if t <= tick <= end for r in batch]
+        if (any(r.get('phase') != phase or r.get('boss') != boss for r in rows)
+                or any(t <= a < end for a, b in gaps)):
+            errors['phaseChangeOrGap'] += 1
+            continue
+        group = {2:'approach', 3:'landing'}.get(phase, 'perch')
+        counts = groups[group]
+        counts['bracketed'] += 1
+        parts = pair(s)
+        if not parts:
+            errors['missingOrInvalidParts'] += 1
+            continue
+        counts['parts'] += 1
+        beds = s.get('observedBeds')
+        current = site(beds)
+        if any(r.get('beds') != beds for r in rows):
+            errors['bedChangeOrUnseen'] += 1
+            continue
+        if not current and beds != []:
+            errors['noPodiumScan' if beds is None else 'ambiguousBed'] += 1
+            continue
+        # Before placement, measure against the next witnessed site only as
+        # a retrospective reference, never as proof of availability or aim.
+        ref = next((p for p in placements if p['firstSeen'] > end), None) if not current else None
+        if not current and not ref:
+            errors['noReferenceBed'] += 1
+            continue
+        foot, head = current or (ref['foot'], ref['head'])
+        geom = distances(parts, head, phase == 3)
+        item = dict(window=group, phase=phase, tick=t, by=end, bedHead=head, observed=bool(current),
+                    parts=geom, heldBed=s.get('heldBed'), aimedFoot=s.get('aimedBlock') == foot,
+                    grounded=s.get('grounded'), playerHp=s.get('hp'))
+        if vector(s.get('pos')):
+            item['playerDistance'] = round(math.dist(s['pos'], [x+.5 for x in head]), 3)
+        else:
+            errors['missingPlayer'] += 1
+        if current:
+            counts['bedVisible'] += 1
+            placed = next(p for p in reversed(placements) if p['head'] == head and p['firstSeen'] <= t)
+            item['sinceFirstSeen'] = t-placed['firstSeen']
+            if phase != 2 and any(d['use'] for d in geom.values()):
+                counts['useGeometry'] += 1
+                item['useGeometry'] = True
+                if item['sinceFirstSeen'] >= 3 and item['aimedFoot'] and item['grounded'] is True:
+                    counts['aimedAndSettled'] += 1
+        else:
+            item['untilFirstSeen'] = ref['firstSeen']-t
+            if phase != 2 and any(d['place'] for d in geom.values()):
+                counts['beforePlacementGeometry'] += 1
+        observations.append(item)
+
+    summary = {}
+    for group, counts in groups.items():
+        rows = [r for r in observations if r['window'] == group]
+        hits = [r for r in rows if r.get('useGeometry')]
+        visible = [r for r in rows if r['observed']]
+        closest = min(visible, key=lambda r:min(d['now'] for d in r['parts'].values()), default=None)
+        summary[group] = dict(counts=counts, firstTick=first.get(group), closestObservedBed=closest,
+                              firstUseGeometry=hits[0] if hits else None,
+                              lastUseGeometry=hits[-1]['tick'] if hits else None)
+    result = dict(diagnosticOnly=True, creditsEligible=False, epoch=event.get('epoch'),
+                  firstWindowClosedAt=closed, placements=placements, witnessGaps=gaps,
+                  opportunitiesRecorded='samples' in recorder, samples=len(samples),
+                  readFailures=recorder.get('readFailures'), exclusions=errors,
+                  lagTicks=dict(min=min(lags), median=statistics.median(lags), max=max(lags)) if lags else None,
+                  windows=summary,
+                  limits='Landing is pre-perch. Geometry uses observed part velocities and inferred outward bed heads. '
+                         'Reads are asynchronous. No proof of safety, clicks, damage source, or victory.')
+    if details:
+        result['observations'] = observations
+    return result
+
+
+def load(path):
+    event = None
+    with open(path, encoding='utf-8') as rows:
+        for line in rows:
+            row = json.loads(line)
+            if row.get('event') == 'cycle_trace':
+                if event is not None:
+                    raise ValueError('Multiple cycle traces, provide one trial')
+                event = row
+    if event is None:
+        raise ValueError('No cycle_trace yet, wait for the witness to finish')
+    return event
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('jsonl')
+    parser.add_argument('--samples', action='store_true')
+    args = parser.parse_args()
+    try:
+        print(json.dumps(review(load(args.jsonl), args.samples), allow_nan=False, indent=2))
+    except (ValueError, OSError, TypeError, AttributeError, KeyError) as exc:
+        sys.exit(f'Cannot review trial: {exc}')
