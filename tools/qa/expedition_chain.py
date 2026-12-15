@@ -59,6 +59,85 @@ def iron(log):
     server_items("crafting_table",1)
     server_items("furnace",1)
 
+def transit(log):
+    """Score entry before post-test cleanup returns the local test player."""
+    guard()
+    supply(obsidian=10,cobblestone=12,flint_and_steel=1)
+    epoch=call("mineagent.bridge_status")["epoch"]
+    cursor=ctl("events")["last"]
+    start=call("agent.campaign_start",goal="portal",allowBreak=True,allowPlace=True,seconds=90)
+    check(start.get("active"),start)
+    changes=log["changes"]=[]
+    try:
+        deadline=time.monotonic()+86
+        while time.monotonic()<deadline:
+            c=call("agent.campaign_status")
+            st=ctl("state")
+            last=c.get("lastResult") or {}
+            mark=[c.get("phase"),last.get("action"),st.get("dimension"),(st.get("player") or {}).get("block_pos")]
+            if not changes or changes[-1]!=mark:
+                changes.append(mark)
+            if st.get("dimension")=="minecraft:the_nether" and c.get("complete"):
+                check(st["gamemode"]=="survival" and st["player"]["health"]>0,st)
+                events=ctl("events","--since",cursor)["events"]
+                log["dimensions"]=[e for e in events if e["event"]=="dimension"]
+                check(any(e.get("to")=="minecraft:the_nether" for e in log["dimensions"]),log["dimensions"])
+                return
+            if c.get("active")==False:
+                break
+            time.sleep(.3)
+        log.update(last=c,nav=call("baritone.get_status"))
+        raise RuntimeError("portal transit was not confirmed")
+    finally:
+        st=field.until("dimension settled",lambda:ctl("state"),lambda s:s.get("screen")=="playing",30)
+        srv=ctl("status")["server"]
+        check(st["world"]=="FleetLab" and srv["address"]=="local" and srv["players"]==[srv["name"]]
+              and call("mineagent.bridge_status")["epoch"]==epoch,"changed client")
+        call("agent.campaign_cancel")
+        if st["dimension"]=="minecraft:the_nether":
+            cmd(f"execute in minecraft:overworld run tp @s {X+.5} {Y} {Z+.5}")
+            field.until("return",lambda:ctl("state"),lambda s:s.get("dimension")=="minecraft:overworld",20)
+        guard()
+        cmd(f"fill {X-7} {Y} {Z-7} {X+7} {Y+6} {Z+7} air")
+
+
+def frame(log):
+    # Observe a lit portal before the bot is allowed to travel through it.
+    supply(obsidian=10, cobblestone=12,flint_and_steel=1)
+    staged=dict(goal="portal",allowBreak=True,allowPlace=True)
+    check(call("agent.campaign_start",stages=[staged],seconds=120).get("active"),"start")
+    changes=log["changes"]=[]
+    deadline=time.monotonic()+110
+    try:
+        while time.monotonic()<deadline:
+            st=call("agent.campaign_status")
+            nav=call("baritone.get_status")
+            last=st.get("lastResult") or {}
+            builder=nav.get("builder") or {}
+            mark=[st["phase"],last.get("action"),builder.get("phase"),counts().get("obsidian",0),player()["block_pos"]]
+            if not changes or changes[-1]!=mark:
+                changes.append(mark)
+            cells=ctl("blocks",X-7,Y,Z-7,X+7,Y+6,Z+7)["blocks"]
+            gate=[p[:3] for p in cells if p[3].startswith("minecraft:nether_portal")]
+            if gate:
+                call("agent.campaign_cancel")
+                log["gate"]=gate
+                check(len(gate)==6,gate)
+                for pos in gate:
+                    expect(pos,"nether_portal")
+                server_items("obsidian",0)
+                return
+            if not st["active"]:
+                break
+            time.sleep(.2)
+        log.update(last=st,nav=nav)
+        raise RuntimeError("no verified portal")
+    finally:
+        guard()
+        call("agent.campaign_cancel")
+        cmd(f"fill {X-7} {Y} {Z-7} {X+7} {Y+6} {Z+7} air")
+
+
 if __name__=="__main__":
-    field.CASES={"pool":pool,"iron":iron}
+    field.CASES={"pool":pool,"iron":iron,"frame":frame,"transit":transit}
     raise SystemExit(field.main())

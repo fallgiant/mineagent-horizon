@@ -33,6 +33,7 @@ QUICK = [
 # Pin the inventory independently of observed output. A dropped test must fail.
 CASES = {
     "campaign": "chain floor budget cancel shelter armor pocket",
+    "expedition_chain": "iron pool frame transit",
     "parkour": "walk_gap sprint_two sprint_three double_gap rise_gap ladder_east ladder_west",
     "speedbridge": "diagonal_se diagonal_sw diagonal_nw diagonal_ne straight_e straight_w straight_s straight_n tower",
     "combat_matrix": "sword axe shield mace cobweb fire bow crossbow trident auto",
@@ -50,7 +51,7 @@ CASES = {
 }
 COMBAT = {"combat_matrix": "style", "combat_skills": "test"}
 MODES = ("legit", "insane")
-FIELD = {"campaign", "building", "utility", "field", "underground"}
+FIELD = {"campaign", "expedition_chain", "building", "utility", "field", "underground"}
 
 
 def full_plan():

@@ -803,6 +803,16 @@ impl Mod {
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
+    fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut mod_api::ClientDisconnectingEvent) {
+        self.with_state(|st| {
+            st.brain.stop_all("world_left");
+            st.inv_queue.clear();
+            st.inv_menu = None;
+            st.opened_inventory = false;
+            st.last = None;
+        });
+    }
+
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         self.with_state(|st| {
             let s = snapshot(st, host);
@@ -828,6 +838,19 @@ impl Hooks for Mod {
                         ));
                     }
                     let _ = req.reply.send(r);
+                }
+                // Horizon drops the player during a dimension transfer. Actual disconnects
+                // invalidate st.last synchronously above. Process cancellation even in transit,
+                // but never advance or apply controls against a missing player.
+                if !s.in_world && st.last.as_ref().is_some_and(|prev|
+                    prev.in_world && s.millis.saturating_sub(prev.millis) < 15_000)
+                {
+                    st.inv_queue.clear();
+                    st.inv_menu = None;
+                    st.opened_inventory = false;
+                    st.known.clear();
+                    st.pending.clear();
+                    return;
                 }
                 st.brain.tick(&s, &world)
             };

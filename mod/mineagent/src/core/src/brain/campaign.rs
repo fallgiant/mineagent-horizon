@@ -480,6 +480,8 @@ impl Brain {
                     } else if next.s("kind") == Some("build_portal") {
                         crate::portal::next(s, w)
                     } else {
+                        next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
+                        next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
                         c.endgame.next(s, w, &next)
                     };
                     if let Some((tool, args)) = action {
