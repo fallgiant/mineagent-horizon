@@ -2946,6 +2946,37 @@ mod tests {
     }
 
     #[test]
+    fn departure_projects_stacked_planks_and_only_converts_funded_beds() {
+        let (mut s, w, a) = bed_departure();
+        // One board, no coal, handles or shield. Reserve 14 boards, and
+        // require three more per bed even when the pack is nearly full.
+        s.inventory[3] = Some(Item::new("oak_log", 8));
+        s.inventory[4] = Some(Item::new("oak_planks", 1));
+        s.inventory[5] = Some(Item::new("white_wool", 18));
+        s.inventory[6] = None;
+        std::sync::Arc::make_mut(&mut s.recipes)[1].ingredients[0].push(normalize("stripped_oak_log"));
+        for (free, logs, planned) in [(5, 4, 1), (6, 5, 2), (10, 8, 6)] {
+            let mut pack = s.clone();
+            pack.inventory[6..36-free].fill(Some(Item::new("stone", 64)));
+            let p = go(&pack, &w, a.clone());
+            let boards = next(&p).get("arguments").expect("prepare logs");
+            assert_eq!(boards.s("item"), Some("minecraft:oak_planks"), "{p}");
+            assert_eq!(boards.i("count"), Some(4 * logs), "{p}");
+            pack.inventory[3] = (logs < 8).then(|| Item::new("oak_log", 8 - logs as u32));
+            pack.inventory[4] = Some(Item::new("oak_planks", 1 + 4 * logs as u32));
+            let p = go(&pack, &w, a.clone());
+            let beds = next(&p).get("arguments").expect("craft funded beds");
+            assert_eq!(beds.s("item"), Some("minecraft:white_bed"), "{p}");
+            assert_eq!(beds.i("count"), Some(planned), "{p}");
+        }
+        s.inventory[6] = Some(Item::new("stripped_oak_log", 1));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("locate"));
+        s.inventory[6] = None;
+        s.inventory[3] = Some(Item::new("oak_log", 3));
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("locate"));
+    }
+
+    #[test]
     fn bed_departure_limits_and_failed_jobs_resume_the_original_route() {
         let (mut s,w,a) = bed_departure();
         for flag in ["creditsRun","freshWorld","endBeds","allowBreak","allowPlace"] {

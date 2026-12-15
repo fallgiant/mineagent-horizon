@@ -43,10 +43,25 @@ fn carried(s: &Snapshot, w: &dyn BlockView, args: &Json) -> Option<Json> {
         it.count -= keep;
         reserve -= keep;
     }
-    if let Some(craft) = crate::brain::bed_craft(&ready, w, args) {
-        return job(s, craft);
+    let mut best = crate::brain::bed_craft(&ready, w, args);
+    if best
+        .as_ref()
+        .is_some_and(|a| a.s("item") == Some("minecraft:white_wool"))
+    {
+        return job(s, best?);
     }
+    let mut count = best.as_ref().and_then(|a| a.i("count")).unwrap_or(0);
+    let mut spent = 0;
+    // Do not empty an oversized log stack just to gain a bed slot.
+    let capacity = (s.inventory.iter().take(36).filter(|v| v.is_none()).count() as i64 - 4)
+        .min(i64::from(fleece::TARGET.saturating_sub(fleece::beds(s))));
+    // Six beds, a shield, handles and a furnace batch cost at most 32
+    // planks. Project one species at a time and prefer the fewest logs
+    // that fund the largest verified craft. Actual outputs are rechecked.
     for log in LOGS {
+        if count >= capacity && spent == 0 {
+            break;
+        }
         if s.count(log) == 0 {
             continue;
         }
@@ -55,13 +70,15 @@ fn carried(s: &Snapshot, w: &dyn BlockView, args: &Json) -> Option<Json> {
             r.fits_2x2()
                 && r.result_count == 4
                 && r.ingredients.len() == 1
-                && r.ingredients[0].len() == 1
-                && short(&r.ingredients[0][0]) == *log
+                && r.ingredients[0].iter().any(|id| short(id) == *log)
+                && r.ingredients[0]
+                    .iter()
+                    .all(|id| short(id) == *log || s.count(short(id)) == 0)
         }) else {
             continue;
         };
         let mut view = ready.clone();
-        for _ in 0..2 {
+        for n in 1..=8u32 {
             let Some(slot) = view
                 .inventory
                 .iter_mut()
@@ -75,24 +92,53 @@ fn carried(s: &Snapshot, w: &dyn BlockView, args: &Json) -> Option<Json> {
             if stack.count == 0 {
                 *slot = None;
             }
-            let Some(space) = view.inventory.iter_mut().take(36).find(|v| v.is_none()) else {
-                break;
+            let mut output = 4;
+            for board in view
+                .inventory
+                .iter_mut()
+                .take(36)
+                .flatten()
+                .filter(|i| i.short() == boards)
+            {
+                let add = output.min(64u32.saturating_sub(board.count));
+                board.count += add;
+                output -= add;
+            }
+            if output > 0 {
+                let Some(space) = view.inventory.iter_mut().take(36).find(|v| v.is_none()) else {
+                    break;
+                };
+                *space = Some(Item::new(&boards, output));
+            }
+            let Some(craft) = crate::brain::bed_craft(&view, w, args) else {
+                continue;
             };
-            *space = Some(Item::new(&boards, 4));
-            if crate::brain::bed_craft(&view, w, args).is_some() {
-                return job(
-                    s,
+            // A string conversion prepares one bed, irrespective of the
+            // number of individual wool outputs the job requests.
+            let beds = if craft.s("item") == Some("minecraft:white_wool") {
+                1
+            } else {
+                craft.i("count")?
+            };
+            let beds = beds.min(capacity);
+            if beds > count || (beds == count && n < spent) {
+                count = beds;
+                spent = n;
+                best = Some(
                     Json::obj()
                         .with("item", normalize(&boards))
-                        .with("count", 4)
+                        .with("count", 4 * n)
                         .with("recipeId", r.id.as_str())
                         .with("autoCraftingTable", false)
                         .with("closeAfter", true),
                 );
             }
+            if beds >= capacity {
+                break;
+            }
         }
     }
-    None
+    job(s, best?)
 }
 
 pub(super) fn next(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Option<Json> {
