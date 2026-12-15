@@ -235,7 +235,7 @@ fn cook(s: &Snapshot) -> Option<Action> {
 
 // Horizon reports the live bounding box, not an age flag. Exclude undersized,
 // unknown, custom named, hostile or pet entities before considering distance.
-fn prey(s: &Snapshot, e: &EntityInfo, can_cook: bool) -> Option<(&'static str, u32)> {
+pub(crate) fn prey(s: &Snapshot, e: &EntityInfo, can_cook: bool) -> Option<(&'static str, u32)> {
     let (drop, worth, width, height) = match e.short_kind() {
         "cow" => ("beef", 8, 0.85, 1.32),
         "pig" => ("porkchop", 8, 0.85, 0.85),

@@ -1673,14 +1673,34 @@ impl<'a> Survey<'a> {
         let nearest = s.entities.iter().filter(|e| e.alive && e.health != Some(0.)
             && matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken" | "rabbit"))
             .map(|e| e.pos.distance_sqr(s.pos)).fold(f64::INFINITY, f64::min);
-        if !(144.0..=1600.0).contains(&nearest) { return None; }
+        // A nearby chicken can still cost a second descent. If every
+        // viable local catch requires cooking and is several levels above
+        // us, use the quarry we already occupy before climbing back out.
+        let mut uphill_hunt = false;
+        if nearest < 144. {
+            for e in &s.entities {
+                if e.pos.distance_sqr(s.pos) >= 144. { continue; }
+                let Some((drop, _)) = crate::forage::prey(s, e, true) else { continue };
+                if drop != "chicken" || e.pos.y < s.pos.y + 4. { return None; }
+                uphill_hunt = true;
+            }
+            if !uphill_hunt { return None; }
+        } else if nearest > 1600. {
+            return None;
+        }
         let r = workshop::find_recipe(s, "furnace")?;
         if r.ingredients.len() != 8 || !r.ingredients.iter().all(|opts|
             opts.iter().any(|id| short(id) == "cobblestone")) { return None; }
         let mut verified = 0;
         let mut starts = 0;
+        let mut opened = Vec::new();
         for e in recent.filter(|e| e.data.b("kitchenStone") == Some(true)) {
-            if e.kind == "mission_step_verified" { verified += 1; }
+            if e.kind == "mission_step_verified" {
+                verified += 1;
+                if e.data.b("quarryHead") == Some(true) {
+                    opened.push(e.data.get("observedAt")?.clone());
+                }
+            }
             if e.kind == "mission_step_started" {
                 starts += 1;
                 if verified == 0 || starts >= 8 { return None; }
@@ -1693,6 +1713,41 @@ impl<'a> Survey<'a> {
         let stable = |q| self.world.block(q).is_some_and(|b| b.standable() && b.full() && !b.falls
             && !b.unsafe_floor && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
         if !stable(feet.down()) { return None; }
+        let gather = |p: BlockPos| {
+            let args = Json::obj().with("blocks", vec![normalize("stone")]).with("quantity", 1);
+            gain("gather", "Collect exposed stone for a furnace before leaving to hunt.",
+                "baritone.mine", args, "cobblestone", s.count("cobblestone") + 1)
+                .with("observedAt", p.arr()).with("dimension", s.dimension.as_str()).with("kitchenStone", true)
+        };
+        if uphill_hunt {
+            // Work only into intact side walls. Never remove an existing
+            // stair tread, the floor, or a block supporting a falling roof.
+            // Open the head first, then require its exact receipt before
+            // collecting the lower block. A second pair needs an open lane.
+            for depth in [1, 2] {
+                for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+                    let entry = feet.offset(dx,0,dz);
+                    if depth == 2 && (!ctx.occupiable(entry) || !ctx.occupiable(entry.up())
+                        || !stable(entry.down())) { continue; }
+                    let base = feet.offset(dx*depth,0,dz*depth);
+                    let head = base.up();
+                    if !stable(base.down()) || !stable(head.up())
+                        || !self.world.block(base).is_some_and(|b| b.id == "stone")
+                        || ctx.clear_cost(base) >= path::cost::INF { continue; }
+                    let p = if self.world.block(head).is_some_and(|b| b.id == "stone")
+                        && ctx.clear_cost(head) < path::cost::INF {
+                        head
+                    } else if self.world.block(head).is_some_and(|b| b.is_air())
+                        && opened.contains(&Json::from(head.arr())) {
+                        base
+                    } else { continue };
+                    if interact::exposed_hit(self.world, s.eye(), p).is_some() {
+                        return Some(gather(p).with("quarryHead", p == head));
+                    }
+                }
+            }
+            return None;
+        }
         for dy in [0, -1] {
             for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
                 let p = feet.offset(x,dy,z);
@@ -1702,10 +1757,7 @@ impl<'a> Survey<'a> {
                         || (s.pos.z - feet.z as f64 - 0.5).abs() > 0.2))
                     || ctx.clear_cost(p) >= path::cost::INF || interact::exposed_hit(self.world, s.eye(), p).is_none()
                 { continue; }
-                let args = Json::obj().with("blocks", vec![normalize("stone")]).with("quantity", 1);
-                return Some(gain("gather", "Collect adjacent stone for a furnace before leaving to hunt.",
-                    "baritone.mine", args, "cobblestone", s.count("cobblestone") + 1)
-                    .with("observedAt", p.arr()).with("dimension", s.dimension.as_str()).with("kitchenStone", true));
+                return Some(gather(p));
             }
         }
         None
@@ -3580,6 +3632,77 @@ mod tests {
         let job = next(&r).get("arguments").unwrap();
         assert_eq!(job.s("fuel"),Some("minecraft:birch_planks"));
         assert_eq!(job.i("count"),Some(2));
+    }
+
+    fn uphill_kitchen() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[("stone_pickaxe",1),("stone_axe",1),("crafting_table",1),
+            ("oak_planks",1),("stick",2),("oak_log",5)]);
+        s.recipes = vec![recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        s.entities.push(EntityInfo { kind:"minecraft:chicken".into(), uuid:"bird".into(),
+            width:0.4, height:0.7, health:Some(4.), alive:true, pos:Vec3::new(6.5,70.,0.5),
+            ..Default::default() });
+        let mut w = GridWorld::flat();
+        for (x,z) in [(1,0),(-1,0),(0,1)] {
+            for dy in 0..=2 {
+                w.set(s.feet().offset(x,dy,z),"stone");
+            }
+        }
+        // One existing stair is the way out. Leave a fourth pair behind
+        // the east face so an ordinary quarry can supply the entire load.
+        w.set(s.feet().offset(0,0,-1),"stone");
+        for dy in 0..=2 {
+            w.set(s.feet().offset(2,dy,0),"stone");
+        }
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
+        (s,w,a)
+    }
+
+    #[test]
+    fn uphill_poultry_uses_existing_quarry_without_a_second_descent() {
+        let (mut s,mut w,a) = uphill_kitchen();
+        let mut events = EventStore::new("quarry".into());
+        for (k,(x,z)) in [(1,0),(-1,0),(0,1),(2,0)].into_iter().enumerate() {
+            for dy in [1,0] {
+                let p = s.feet().offset(x,dy,z);
+                let proposal = plan(&s,&w,&events,&a);
+                let step = next(&proposal);
+                assert_eq!(step.b("quarryHead"),Some(dy==1),"{proposal}");
+                assert_eq!(step.get("observedAt"),Some(&Json::from(p.arr())),"{proposal}");
+                events.push("mission_step_started",s.millis,step.clone());
+                w.set(p,"air");
+                let amount = k as u32 * 2 + if dy == 1 { 1 } else { 2 };
+                s.inventory[6] = Some(Item::new("cobblestone",amount));
+                events.push("mission_step_verified",s.millis,step.clone());
+            }
+        }
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("forage"));
+        assert_eq!(w.state(s.feet().offset(0,0,-1)),"stone");
+    }
+
+    #[test]
+    fn uphill_quarry_refuses_stairs_hazards_missing_receipts_and_nearby_edible_alternatives() {
+        let (mut s,mut w,a) = uphill_kitchen();
+        let first = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(first.b("quarryHead"),Some(true));
+        let mut events = EventStore::new("unverified".into());
+        events.push("mission_step_started",0,first);
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("forage"));
+        let mut sheep = s.entities[0].clone();
+        sheep.kind = "minecraft:sheep".into();
+        sheep.uuid = "sheep".into();
+        sheep.width = 0.9;
+        sheep.height = 1.3;
+        sheep.pos = Vec3::new(3.5,64.,0.5);
+        s.entities.push(sheep);
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        s.entities.pop();
+        s.entities[0].custom_named = true;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
+        s.entities[0].custom_named = false;
+        w.set(s.feet().offset(1,2,0),"sand");
+        w.set(s.feet().offset(-1,1,0),"air");
+        w.set(s.feet().offset(0,1,2),"water");
+        assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("forage"));
     }
 
     #[test]
