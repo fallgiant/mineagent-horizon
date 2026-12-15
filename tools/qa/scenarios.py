@@ -130,10 +130,11 @@ def t_bridge():
     report('bridge', ok, f"end={[round(v, 1) for v in p]} placed={st.get('blocksPlaced', st.get('placed'))} hp={hp()}")
 
 
-def t_fall_clutch():
+def t_fall_clutch(height=30):
     arena()
-    give('water_bucket')
-    tp(X, Y + 30, Z)
+    if have('water_bucket') == 0:
+        give('water_bucket')
+    tp(X, Y + height, Z)
     t0 = time.time()
     while time.time() - t0 < 12:
         time.sleep(0.5)
@@ -143,7 +144,7 @@ def t_fall_clutch():
     time.sleep(4)
     h = hp()
     ok = h >= 19.5 and have('water_bucket') == 1
-    report('fall_clutch', ok, f"hp={h} water_bucket={have('water_bucket')} bucket={have('bucket')} water@feet={block(X, Y, Z)}")
+    report(f'fall_clutch_{height}', ok, f"hp={h} water_bucket={have('water_bucket')} bucket={have('bucket')} water@feet={block(X, Y, Z)}")
 
 
 def t_lava():
@@ -210,7 +211,7 @@ def t_creeper():
     report('creeper', ok, f"events={ev[-2:]} lowestHp={low} floor={len(holes)}/289")
 
 
-ALL = {'clear_area': t_clear_area, 'pillar': t_pillar, 'bridge': t_bridge, 'fall_clutch': t_fall_clutch,
+ALL = {'clear_area': t_clear_area, 'pillar': t_pillar, 'bridge': t_bridge, 'fall_clutch': t_fall_clutch, 'fall_clutch_20': lambda: t_fall_clutch(20),
        'lava': t_lava, 'eat': t_eat, 'self_defense': t_self_defense, 'creeper': t_creeper}
 
 if __name__ == '__main__':

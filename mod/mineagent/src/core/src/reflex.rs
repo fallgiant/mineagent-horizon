@@ -214,7 +214,11 @@ impl Reflexes {
                     }
                     c.pitch = Some(90.0);
                     let height = s.pos.y - (g.y as f64 + 1.0);
-                    if height < 2.6 && b == s.selected as usize {
+                    // Click at the first tick the ground is within block reach: the water must
+                    // exist a server tick before landing, and a fast fall covers ~1.8 blocks a
+                    // tick, so a lower threshold often lands in the same tick as the click.
+                    let reach = if s.block_reach > 0.0 { s.block_reach } else { 4.5 };
+                    if height <= reach - s.eye_height - 0.05 && b == s.selected as usize {
                         c.use_click = true;
                         self.placed_water = Some((g.up(), s.millis));
                     }

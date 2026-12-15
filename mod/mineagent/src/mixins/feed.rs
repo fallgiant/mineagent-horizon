@@ -28,6 +28,10 @@ fn feed(game: &Game<'_>) {
         eye_in_water: p.is_eye_in_fluid(horizon_client::motion::WATER),
         in_water: p.fluid_height(horizon_client::motion::WATER) > 0.0,
         fire_ticks: p.fire_ticks,
+        in_lava: p.is_in_lava(),
+        on_ground: p.ground.on_ground,
+        velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
+        fall_distance: p.fall_distance,
     });
     mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath);
 }

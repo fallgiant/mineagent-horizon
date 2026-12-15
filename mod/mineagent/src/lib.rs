@@ -46,13 +46,17 @@ pub mod feed {
         pub serial: u64,
     }
 
-    /// The local player's air and fluid state, which the mod API reads only on servers.
+    /// The local player's air, fluid and motion state, which the mod API reads only on servers.
     #[derive(Clone, Copy, Debug)]
     pub struct Breath {
         pub air: i32,
         pub eye_in_water: bool,
         pub in_water: bool,
         pub fire_ticks: i32,
+        pub in_lava: bool,
+        pub on_ground: bool,
+        pub velocity: [f64; 3],
+        pub fall_distance: f64,
     }
 
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
@@ -108,6 +112,8 @@ struct State {
     /// Keys the mod holds down (released when the brain goes idle).
     held: HashMap<&'static str, bool>,
     last_controls: String,
+    use_clicks: u64,
+    click_ys: Vec<f64>,
     inv_queue: VecDeque<InvOp>,
     /// New inventory requests wait until the feed reaches this publish.
     inv_settle_serial: u64,
@@ -239,6 +245,8 @@ impl State {
             info_cache: RefCell::new(HashMap::new()),
             held: HashMap::new(),
             last_controls: String::new(),
+            use_clicks: 0,
+            click_ys: Vec::new(),
             inv_queue: VecDeque::new(),
             inv_settle_serial: 0,
             opened_inventory: false,
@@ -355,6 +363,9 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             s.eye_in_water = b.eye_in_water;
             s.in_water = b.in_water;
             s.on_fire = b.fire_ticks > 0 && !s.in_water;
+            s.in_lava = b.in_lava;
+            s.on_ground = b.on_ground;
+            s.vel = Vec3::from_arr(b.velocity);
         }
     } else if let Some(slots) = player.inventory_slots(host) {
         for (i, stack) in slots {
@@ -390,6 +401,9 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             *top = s.pos.y;
         }
         s.fall_distance = (*top - s.pos.y).max(0.0) as f32;
+    }
+    if let Some(b) = fed.as_ref().and_then(|f| f.breath) {
+        s.fall_distance = s.fall_distance.max(b.fall_distance as f32);
     }
     // Entities.
     if let Some(level) = player.level(host) {
@@ -636,7 +650,10 @@ impl Hooks for Mod {
                     let mut r = st.brain.call(&req.tool, &req.args, &s, &world);
                     if req.tool == "mineagent.bridge_status" {
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
-                        r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()));
+                        r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
+                            "motion",
+                            format!("velY={:.2} fall={:.1} ground={} lava={} water={} fire={} air={}", s.vel.y, s.fall_distance, s.on_ground, s.in_lava, s.in_water, s.on_fire, s.air),
+                        ));
                     }
                     let _ = req.reply.send(r);
                 }
@@ -649,9 +666,16 @@ impl Hooks for Mod {
             }
             if s.in_world {
                 st.last_controls = format!(
-                    "active={} attack_hold={} attack_click={} select={:?} inv={} fwd={} sneak={}",
-                    controls.active, controls.attack_hold, controls.attack_click, controls.select, controls.inventory.len(), controls.forward, controls.sneak
+                    "active={} attack_hold={} attack_click={} use_click={} pitch={:?} select={:?} inv={} fwd={} sneak={}",
+                    controls.active, controls.attack_hold, controls.attack_click, controls.use_click, controls.pitch, controls.select, controls.inventory.len(), controls.forward, controls.sneak
                 );
+                if controls.use_click {
+                    st.use_clicks += 1;
+                    st.click_ys.push(s.pos.y);
+                    if st.click_ys.len() > 6 {
+                        st.click_ys.remove(0);
+                    }
+                }
                 apply(st, host, &controls, &s);
             }
             st.last = Some(s);
