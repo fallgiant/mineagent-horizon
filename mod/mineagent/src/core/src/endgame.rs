@@ -2131,8 +2131,16 @@ impl Endgame {
                     w.block(q.offset(x,dy,z)).is_some_and(|b| !b.dangerous && b.fluid == Fluid::None
                         && !b.climbable && !matches!(b.id.as_str(), "end_portal" | "end_portal_frame"
                             | "nether_portal" | "spawner" | "lava" | "water"))))
-        }).min_by_key(|m| (m.to.y, m.breaks.len(),
-            m.to.x - f.x != f.x - prev.x || m.to.z - f.z != f.z - prev.z))?;
+        }).min_by_key(|m| {
+            // A straight stair can leave the wall just as the first
+            // masonry face appears beside us. Follow that *visible* face
+            // around the corner before cutting into ordinary rock. Keep
+            // an open dry descent ahead of either kind of excavation.
+            let wall = m.breaks.iter().any(|&p|
+                w.block(p).is_some_and(|b| brick(&b.id)) && stronghold_visible(s,w,p));
+            (m.to.y, !m.breaks.is_empty(), !wall, m.breaks.len(),
+                m.to.x - f.x != f.x - prev.x || m.to.z - f.z != f.z - prev.z)
+        })?;
         let mut step = travel(m.to);
         step.1.set("allowBreak", !m.breaks.is_empty());
         step.1.set("allowSprint", false);
@@ -4147,6 +4155,63 @@ mod tests {
         assert_eq!(walk.b("allowBreak"), Some(false), "{walk}");
         assert!(walk.i("z").unwrap() >= 4);
         assert_eq!(policy.roof_steps,2);
+    }
+
+    #[test]
+    fn roof_stair_turns_along_a_visible_wall_instead_of_leaving_the_gallery() {
+        // Third landing, after descending through a ceiling at the edge
+        // of a gallery. Straight ahead is a tempting deepslate staircase
+        // over timber, while the wall itself can support two more steps.
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 40., 0.5);
+        s.inventory.push(Some(Item::new("diamond_pickaxe", 1)));
+        let f = s.feet();
+        let prev = f.offset(0,1,-1);
+        let mut w = GridWorld::flat();
+        for x in -5..=2 {
+            for z in -3..=2 {
+                for y in -4..=3 {
+                    let id = match (x,y,z) {
+                        (_, -4, -3..=-1) | (_, 0, -3..=-1) => "stone_bricks",
+                        (_, -3..=-1, -3..=-1) => "air",
+                        (0..=1, -3..=-2, 0) => "air",
+                        (_, -3..=0, 0) => "mossy_stone_bricks",
+                        (0, -2, 1) => "oak_planks",
+                        _ => "deepslate",
+                    };
+                    w.set(f.offset(x,y,z),id);
+                }
+            }
+        }
+        for dy in 0..=2 {
+            w.set(f.offset(0,dy,0),"air");
+            w.set(prev.offset(0,dy,0),"air");
+        }
+        let mut policy = sight_policy(&s);
+        policy.room_steps.push(prev);
+        policy.sight_corridor = true;
+        policy.roof_steps = 3;
+        policy.roof_edge = Some((s.tick, crate::path::Move {
+            from: prev, to: f, kind: crate::path::MoveKind::Descend,
+            breaks: vec![], place: None, cost: 1., sprint: false,
+        }));
+        let plan = hint("locate").with("sightLimitedStronghold",true)
+            .with("freshWorld",true).with("allowBreak",true);
+        for i in 1..=2 {
+            let q = f.offset(-i,-i,0);
+            let (_,args) = policy.next(&s,&w,&plan).unwrap();
+            let m = policy.roof_move(&s,q).unwrap_or_else(|| panic!("{args}"));
+            assert!(!m.breaks.contains(&q.down()) && !m.breaks.contains(&s.feet().down()));
+            for p in m.breaks { w.set(p,"air"); }
+            assert!(dry(&w,q) && dry(&w,s.feet()));
+            s.tick += 60;
+            s.pos = q.bottom_center();
+        }
+        let (_,walk) = policy.next(&s,&w,&plan).unwrap();
+        assert_eq!(walk.b("allowBreak"),Some(false),"{walk}");
+        assert_eq!(walk.i("y"),Some((f.y-3) as i64),"{walk}");
+        assert!(walk.i("z").unwrap() < f.z as i64,"{walk}");
+        assert!(policy.roof_steps <= 6);
     }
 
     #[test]
