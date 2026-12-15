@@ -83,6 +83,8 @@ struct Recovery {
     gone_tick: Option<u64>,
     pickup_pulses: u8,
     last_pulse: Option<u64>,
+    // Unidentified item telemetry, never a receipt or steering target.
+    nearby_item: Option<(i32, Vec3)>,
     settling: bool,
     status: Option<&'static str>,
 }
@@ -596,6 +598,13 @@ impl Boat {
                         .with("hullGone", self.recovery.gone)
                         .with("lastHull", self.recovery.last_hull.map(Vec3::arr))
                         .with("pickupPulses", self.recovery.pickup_pulses)
+                        .with("anchor", self.recovery.anchor.arr())
+                        .with(
+                            "nearbyItem",
+                            self.recovery.nearby_item.map(|(id, pos)| {
+                                Json::obj().with("id", id).with("position", pos.arr())
+                            }),
+                        )
                 }),
             )
             .with("lastRecovery", self.last_recovery.clone())
@@ -1292,16 +1301,20 @@ impl Boat {
     fn pickup_step(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
         let r = &mut self.recovery;
         let Some(hull) = r.last_hull else { return };
+        let mut drops = s.entities.iter().filter(|e| {
+            e.alive && e.short_kind() == "item" && e.pos.is_finite() && e.pos.distance(s.pos) < 3.
+        });
+        let item = drops.next();
+        if drops.next().is_some() {
+            r.nearby_item = None;
+            return;
+        }
+        r.nearby_item = item.map(|e| (e.id, e.pos));
         if r.clicks < 8
             || s.sprinting
             || !s.vel.is_finite()
             || s.item(crate::snapshot::ARMOR_FEET + 1)
                 .is_some_and(|i| i.enchant("swift_sneak") != 0)
-            || s.entities
-                .iter()
-                .filter(|e| e.alive && e.short_kind() == "item" && e.pos.distance(s.pos) < 3.)
-                .count()
-                > 1
         {
             return;
         }
@@ -1313,9 +1326,11 @@ impl Boat {
         let yaw = yaw_of(delta);
         c.yaw = Some(yaw);
         c.sneak = true;
+        // Pulse on ticks 2, 5 and 8 when drag permits. The drop becomes
+        // collectible at tick 10, often drifting farther away thereafter.
         if s.tick.saturating_sub(since) < 2
             || r.pickup_pulses >= 3
-            || r.last_pulse.is_some_and(|t| s.tick.saturating_sub(t) < 4)
+            || r.last_pulse.is_some_and(|t| s.tick.saturating_sub(t) < 3)
             || s.vel.horizontal_length() > 0.008
             || wrap_degrees(yaw - s.yaw).abs() > 2.
         {
@@ -1329,16 +1344,8 @@ impl Boat {
             .add(delta.normalize().scale(0.105));
         if end.distance(r.anchor) > 0.25
             || hazard(s, end)
-            || ![s.pos, end].into_iter().all(|p| {
-                [-0.31, 0.31].into_iter().all(|dx| {
-                    [-0.31, 0.31].into_iter().all(|dz| {
-                        let q = p.add(Vec3::new(dx, 0.001, dz)).block();
-                        dry(w, q)
-                            && w.block(q.down())
-                                .is_some_and(|b| !b.id.ends_with("ice") && b.id != "slime_block")
-                    })
-                })
-            })
+            || !pickup_support(w, s.pos)
+            || !pickup_support(w, end)
         {
             return;
         }
@@ -1647,9 +1654,14 @@ impl Boat {
         // The vanilla boat dismount uses rider yaw, independently of the
         // hull's yaw. Check the actual landing vector before pressing sneak.
         let water_y = self.launch.block().y;
+        let recoverable = self.recovery.deployed.is_some()
+            && self.recovery.deployed == self.id
+            && !self.returning;
         if via.is_none()
-            && let Some(landing) =
-                landing_angle(s, w, pos, water_y, desired, near_goal || self.returning)
+            && let Some(landing) = recoverable
+                .then(|| straight_exit(s, w, pos, water_y, desired))
+                .flatten()
+                .or_else(|| landing_angle(s, w, pos, water_y, desired, near_goal || self.returning))
         {
             self.voyage.steering = Some("align_bank");
             c.yaw = Some(landing);
@@ -1775,14 +1787,50 @@ impl Boat {
     }
 }
 
+fn pickup_support(w: &dyn BlockView, p: Vec3) -> bool {
+    [-0.31, 0.31].into_iter().all(|dx| {
+        [-0.31, 0.31].into_iter().all(|dz| {
+            let q = p.add(Vec3::new(dx, 0.001, dz)).block();
+            dry(w, q)
+                && w.block(q.down())
+                    .is_some_and(|b| !b.id.ends_with("ice") && b.id != "slime_block")
+        })
+    })
+}
+
+// The pickup box is axis-aligned. Straight dismounts leave only one
+// horizontal component near its limit. Require a supported step back
+// toward the hull and never turn farther than a normal forward landing.
+fn straight_exit(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    pos: Vec3,
+    water_y: i32,
+    desired: f32,
+) -> Option<f32> {
+    let axis = (desired / 90.).round() * 90.;
+    let at = exit_position(pos, water_y, axis);
+    let step = at.sub(view_vector(axis, 0.).scale(0.2));
+    (safe_exit(s, w, pos, water_y, axis)
+        && pickup_support(w, at)
+        && pickup_support(w, step)
+        && !hazard(s, step))
+    .then_some(axis)
+}
+
 // AbstractBoat uses half the sum of hull diagonal and rider width,
 // projected to the edge of a square. A submerged or blocked landing
 // falls back to the boat itself, so never request one over unverified ground.
-fn safe_exit(s: &Snapshot, w: &dyn BlockView, pos: Vec3, water_y: i32, yaw: f32) -> bool {
+fn exit_position(pos: Vec3, water_y: i32, yaw: f32) -> Vec3 {
     let dir = view_vector(yaw, 0.);
     let distance = (1.375 * std::f64::consts::SQRT_2 + 0.60001) / 2.;
     let mut at = pos.add(dir.scale(distance / dir.x.abs().max(dir.z.abs())));
     at.y = water_y as f64 + 1.;
+    at
+}
+
+fn safe_exit(s: &Snapshot, w: &dyn BlockView, pos: Vec3, water_y: i32, yaw: f32) -> bool {
+    let at = exit_position(pos, water_y, yaw);
     !hazard(s, at)
         && !s
             .entities
@@ -2569,6 +2617,36 @@ mod tests {
     }
 
     #[test]
+    fn prefer_axis_aligned_recovery_with_room_for_the_dry_step() {
+        for yaw in [0., 90., 180., -90.] {
+            let (mut s, _, _) = shore(64);
+            let mut w = GridWorld::flat();
+            let dir = view_vector(yaw, 0.);
+            let center = Vec3::new(0.5, 63.6, 0.5);
+            let pos = center.sub(dir.scale(1.19));
+            let behind = pos.block();
+            w.set(behind, "water");
+            ride(&mut s, pos, yaw);
+            let desired = yaw + 32.;
+            assert!(safe_exit(&s, &w, pos, 63, desired));
+            let straight = straight_exit(&s, &w, pos, 63, desired).unwrap();
+            assert!(wrap_degrees(straight - yaw).abs() < 0.01);
+            assert!(
+                exit_position(pos, 63, straight).distance(pos)
+                    < exit_position(pos, 63, desired).distance(pos)
+            );
+            // An edge just inside the old dry check cannot support the
+            // approach. Retain the ordinary landing search as fallback.
+            let narrow = pos.sub(dir.scale(0.19));
+            assert!(safe_exit(&s, &w, narrow, 63, yaw));
+            assert!(straight_exit(&s, &w, narrow, 63, desired).is_none());
+            assert!(landing_angle(&s, &w, narrow, 63, desired, false).is_some());
+            w.set(center.block().up(), "stone");
+            assert!(straight_exit(&s, &w, pos, 63, desired).is_none());
+        }
+    }
+
+    #[test]
     fn drifted_drop_gets_only_short_sneaking_steps_after_the_hull_disappears() {
         for (edge, slippery, expect_move) in [
             (0.585, false, true),
@@ -2596,6 +2674,9 @@ mod tests {
                 s.tick += 1;
                 let c = b.tick(&s, &w).unwrap();
                 assert!(!c.attack_click && !c.attack_hold && !c.jump && !c.sprint);
+                if i == 9 && expect_move {
+                    assert_eq!(pulses, 3, "close the gap before the pickup delay expires");
+                }
                 if c.moving() {
                     assert!(i >= 2 && c.sneak && c.forward > 0.);
                     pulses += 1;
