@@ -202,6 +202,122 @@ def setup(epoch, cycle=False):
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=counts(), difficulty='normal')
 
 
+def server_tick():
+    # Unlike client ticks and day_time, simulation.game_time is the clock
+    # used by the integrated server's HurtRecord. Do not request a hold.
+    try:
+        tick = ctl('simulation', timeout=2)['game_time']
+        return tick if type(tick) is int else None
+    except Exception:
+        return None
+
+
+def stopped_hurts(start):
+    """Read once after cancellation, before the server discards a dead body."""
+    end = server_tick()
+    info = dict(afterSetupTick=start, stoppedTick=end, available=False)
+    try:
+        # This command drains the server's hurt and melee history. Never
+        # call it from the active loop or for an attached remote client.
+        data = ctl('hurtlog', timeout=2)
+        if data.get('ok') is not True:
+            return info
+        players = data['players']
+        if len(players) != 1 or players[0].get('name') != 'host':
+            return info
+        hurts = players[0]['hurts']
+        if not isinstance(hurts, list) or len(hurts) > 64:
+            return info
+        bounded = start is not None and end is not None and start <= end
+        totals = {}
+        records = []
+        for hit in hurts:
+            t, source, taken = hit['t'], hit['source'], hit['taken']
+            if type(t) is not int or not isinstance(source, str) or not math.isfinite(taken):
+                return info
+            if bounded and not start <= t <= end:
+                continue
+            # 'taken' includes absorption. 'source' is a damage type, not
+            # the identity of the attacker. Armor values can be cached.
+            records.append({k:hit[k] for k in ('t','source','amount','taken','blocked','health','hurt',
+                                               'fire_ticks','knockback') if k in hit})
+            totals[source] = totals.get(source,0) + taken
+        json.dumps(records, allow_nan=False)
+        return dict(info, available=True, scope='setup_to_stop' if bounded else 'unbounded_host_buffer',
+                    possiblyTruncated=len(hurts)==64, takenByType=totals, records=records)
+    except Exception:
+        # Diagnostics must not prevent restoration or create win evidence.
+        return info
+
+
+def podium_sites(cells, pos, pick):
+    """Geometric observations only. No path, safety or visibility claim."""
+    world = {tuple(b[:3]):b[3].split('[')[0] for b in cells}
+    rock = 'minecraft:bedrock'
+    column = [y for (x,y,z),v in world.items() if x==z==0 and v==rock]
+    if not column or not all(world.get((0,max(column)-i,0))==rock for i in range(4)):
+        return None
+    y = max(column)-3
+    sites = {}
+    for dx,dz,name in ((1,0,'east'),(-1,0,'west'),(0,1,'south'),(0,-1,'north')):
+        stand = (2*dx,y,2*dz)
+        support = (3*dx,y,3*dz)
+        foot, head = (3*dx,y+1,3*dz), (4*dx,y+1,4*dz)
+        blocked = [world.get(p) for p in (stand,(stand[0],y+1,stand[2]),foot,head)]
+        if world.get((stand[0],y-1,stand[2])) != rock or world.get(support) != rock:
+            sites[name] = 'missing_support'
+        elif any(blocked[:2]):
+            sites[name] = 'stance_obstructed'
+        elif all(cell == 'minecraft:white_bed' for cell in blocked[2:]):
+            sites[name] = 'bed_observed'
+        elif any(blocked[2:]):
+            sites[name] = 'footprint_obstructed'
+        else:
+            sites[name] = 'clear'
+        # Lower bound from horizontal distance to the nearest block face.
+        # Being inside it does not prove a clear ray or a reachable route.
+        x,z = support[0],support[2]
+        if sites[name] == 'clear':
+            if math.hypot(max(x-pos[0],pos[0]-x-1,0), max(z-pos[2],pos[2]-z-1,0)) > 4.5:
+                sites[name] = 'clear_out_of_reach'
+            elif pick == list(support):
+                sites[name] = 'clear_aimed_at_support'
+    return dict(standY=y, orientations=sites)
+
+
+def diagnostics(status, player, last, cells):
+    """Use only responses already collected by the scorer. No extra polls."""
+    try:
+        p = status['player']
+        pos = p['position']
+        pick = (status.get('target') or {}).get('pos')
+        fireballs = []
+        for shot in status.get('projectiles', []):
+            if shot.get('kind') not in ('DragonFireball','minecraft:dragon_fireball'):
+                continue
+            fireballs.append(dict(id=shot.get('id'), pos=shot['position'], velocity=shot.get('velocity'),
+                                  distance=round(math.dist(pos,shot['position']),2)))
+        # status.projectiles excludes lingering clouds. A cached plan snapshot
+        # can supply extra sightings, but never proves their current locations.
+        cached = None
+        reply = (last or {}).get('reply') or {}
+        if isinstance(reply,dict) and isinstance(reply.get('entities'),list):
+            sightings = [{k:e.get(k) for k in ('type','id','distance','pos','hostile')}
+                         for e in reply['entities'] if e.get('type') in
+                         ('minecraft:enderman','minecraft:dragon_fireball','minecraft:area_effect_cloud')]
+            cached = dict(planTick=(last.get('lastPlanSnapshot') or {}).get('tick'), pos=reply.get('block'),
+                          sightings=sightings[:8])
+        values = dict(clientTick=status.get('ticks'), pos=pos, velocity=p.get('velocity'), grounded=p.get('on_ground'),
+                      hurtTime=player.get('hurt_time'), food=p.get('food'), saturation=player.get('saturation'),
+                      shieldCooldown=player.get('shield_cooldown'), aimedBlock=pick,
+                      dragonFireballs=sorted(fireballs,key=lambda f:f['distance'])[:4],
+                      cachedPlan=cached, podium=podium_sites(cells,pos,pick) if cells else None)
+        json.dumps(values, allow_nan=False)
+        return values
+    except Exception:
+        return None
+
+
 def score(epoch, seconds, cycle=False):
     verify(epoch)
     first_input = inputs = ctl('input-log')['last']
@@ -227,7 +343,8 @@ def score(epoch, seconds, cycle=False):
                        and floor[0][3] == 'minecraft:end_stone')
         # Horizon tracks the multipart boss separately from ordinary mobs.
         # The SDK entity list can contain several entries for its parts.
-        fight = ctl('status')['fight']
+        status = ctl('status')
+        fight = status['fight']
         boss = fight.get('dragon') or {}
         crystals = {e['id']: e['position'] for e in fight['crystal_list']}
         seen.update(crystals)
@@ -252,8 +369,11 @@ def score(epoch, seconds, cycle=False):
                 emit('cleared_cap', seconds=elapsed, crystal=identifier, pos=pos)
         if boss.get('health') is not None:
             hp.append(boss['health'])
+        podium = None
         if st['dimension'] == END and abs(x) < 20 and abs(z) < 20:
-            exit_seen |= 'minecraft:end_portal' in ctl('blocks', -4, y-12, -4, 4, y+12, 4)['counts']
+            scan = ctl('blocks', -4, y-12, -4, 4, y+12, 4)
+            exit_seen |= 'minecraft:end_portal' in scan['counts']
+            podium = scan.get('blocks')
         combat = call('combat.get_status')
         changes = ctl('events', '--since', events)
         for event in changes['events']:
@@ -281,7 +401,8 @@ def score(epoch, seconds, cycle=False):
              dragonCycle=c.get('dragonCycle'), beds=stock.get('white_bed', 0),
              target=(combat.get('order') or {}).get('target'), attacks=combat.get('attacks'),
              targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
-             attackState=combat.get('attackState'))
+             attackState=combat.get('attackState'),
+             observations=diagnostics(status, p, c.get('lastResult'), podium))
         # Screen and campaign replies are sampled from different ticks.
         # Keep auditing during a bounded handoff between the two.
         if (win_screen or c.get('complete') or st['screen'] == 'win') and not (
@@ -319,8 +440,11 @@ def main():
     check(difficulty in ('easy','normal','hard','peaceful') and spawning in ('true','false'),
           'Unknown initial game settings')
     won = False
+    started = False
     try:
         setup(epoch, args.bed_cycle)
+        start_tick = server_tick()
+        started = True
         if not args.bed_cycle:
             return score(epoch, args.seconds)
         stop = threading.Event()
@@ -341,6 +465,7 @@ def main():
         st = verify(epoch)
         call('agent.campaign_cancel')
         check(call('agent.campaign_status').get('active') is False, 'campaign still running')
+        damage = stopped_hurts(start_tick) if started else None
         if st['screen'] == 'dead':
             ctl('respawn')
         elif st['screen'] == 'win':
@@ -363,7 +488,7 @@ def main():
         check(cmd('difficulty')['chat'][-1].lower().endswith(' ' + difficulty)
               and cmd('gamerule minecraft:spawn_mobs')['chat'][-1].endswith(' ' + spawning),
               'Failed to restore game settings')
-        emit('restored', dimension=guard()['dimension'], difficulty=difficulty, spawning=spawning)
+        emit('restored', dimension=guard()['dimension'], difficulty=difficulty, spawning=spawning, serverDamage=damage)
 
 
 if __name__ == '__main__':

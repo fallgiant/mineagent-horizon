@@ -1,0 +1,96 @@
+"""Offline checks for passive supplied-End diagnostics and cleanup ordering."""
+import unittest
+from unittest.mock import Mock, patch
+
+import end_arena as arena
+
+
+def damage(hits):
+    return dict(ok=True,players=[dict(name='host',hurts=hits,attacks=[dict(target='private')])])
+
+
+class ServerEvidence(unittest.TestCase):
+    def test_bounded_poststop_source(self):
+        hits=[dict(t=8,source='fall',taken=5),
+              dict(t=10,source='dragon_breath',amount=6,taken=6,health=14),
+              dict(t=11,source='dragon_breath',amount=6,taken=0,blocked=6),
+              dict(t=12,source='magic',taken=3,health=11,extra='private'),
+              dict(t=13,source='magic',taken=3)]
+        with patch.object(arena,'ctl',side_effect=[dict(game_time=12),damage(hits)]) as ctl:
+            data=arena.stopped_hurts(10)
+        self.assertEqual([c.args for c in ctl.call_args_list],[('simulation',),('hurtlog',)])
+        self.assertEqual(data['scope'],'setup_to_stop')
+        self.assertEqual(data['takenByType'],dict(dragon_breath=6,magic=3))
+        self.assertEqual(data['records'][1]['blocked'],6)
+        self.assertNotIn('private',str(data))
+
+    def test_missing_clock_and_truncation(self):
+        hits=[dict(t=t,source='fall',taken=1) for t in range(64)]
+        with patch.object(arena,'ctl',side_effect=[TimeoutError(),damage(hits)]):
+            data=arena.stopped_hurts(None)
+        self.assertEqual(data['scope'],'unbounded_host_buffer')
+        self.assertTrue(data['possiblyTruncated'])
+
+    def test_malformed_logs_are_optional(self):
+        for malformed in (TimeoutError(),{},dict(ok=True,players=[dict(name='guest')]),
+                          damage([{}]),damage([dict(t=12,source='magic',taken=float('nan'))])):
+            with patch.object(arena,'ctl',side_effect=[dict(game_time=20),malformed]):
+                self.assertFalse(arena.stopped_hurts(10)['available'])
+
+    def test_no_drain_before_cancel_or_after_respawn(self):
+        order=[]
+        def ctl(op,**kw):
+            order.append(op)
+            return damage([]) if op=='hurtlog' else dict(game_time=20)
+        def call(tool):
+            order.append(tool)
+            return dict(active=False)
+        def cmd(line):
+            return dict(chat=['difficulty peaceful' if line=='difficulty' else 'spawning false'])
+        def trial(*args):
+            order.append('trial')
+            return False
+        with patch('sys.argv',['end_arena.py','--epoch','e']), patch.multiple(
+                arena, verify=Mock(return_value=dict(gamemode='survival',screen='dead')),
+                guard=Mock(return_value=dict(screen='playing',dimension=arena.HOME)),
+                ctl=ctl, cmd=cmd, expect=Mock(), setup=Mock(), score=trial, call=call,
+                emit=Mock(), until=Mock()):
+            self.assertFalse(arena.main())
+            self.assertEqual(order,['agent.campaign_status','simulation','trial','agent.campaign_cancel',
+                                    'agent.campaign_status','simulation','hurtlog','respawn'])
+            self.assertTrue(arena.emit.call_args.kwargs['serverDamage']['available'])
+
+
+class ClientEvidence(unittest.TestCase):
+    def test_no_extra_poll_or_identity_leak(self):
+        status=dict(ticks=14, player=dict(position=[0,65,0],velocity=[.5,0,.1],food=10),
+                    projectiles=[dict(kind='DragonFireball',position=[0,68,4],id=9),
+                                 dict(kind='minecraft:end_crystal',position=[0,65,1])])
+        last=dict(lastPlanSnapshot=dict(tick=3),reply=dict(block=[30,64,5],entities=[
+            dict(type='minecraft:enderman',id=42,name='private'),dict(type='minecraft:player')]))
+        with patch.object(arena,'ctl') as ctl, patch.object(arena,'call') as call:
+            info=arena.diagnostics(status,dict(hurt_time=5),last,None)
+            ctl.assert_not_called()
+            call.assert_not_called()
+        self.assertEqual(info['hurtTime'],5)
+        self.assertEqual(info['velocity'],[.5,0,.1])
+        self.assertEqual([p['distance'] for p in info['dragonFireballs']],[5])
+        self.assertEqual(info['cachedPlan']['planTick'],3)
+        self.assertNotIn('private',str(info))
+        self.assertIsNone(arena.diagnostics({}, {}, {}, None))
+
+    def test_podium_geometry_vs_reach(self):
+        rock='minecraft:bedrock'
+        cells=[[0,64+y,0,rock] for y in range(4)]+[[2,63,0,rock],[3,64,0,rock]]
+        def east(pos, pick=None):
+            return arena.podium_sites(cells,pos,pick)['orientations']['east']
+        self.assertIsNone(arena.podium_sites(cells[1:],[0,0,0],None))
+        self.assertEqual(east([-3,64,0]),'clear_out_of_reach')
+        self.assertEqual(east([2,64,0]),'clear')
+        self.assertEqual(east([2,64,0],[3,64,0]),'clear_aimed_at_support')
+        cells.append([4,65,0,'minecraft:white_bed[part=head]'])
+        self.assertEqual(east([2,64,0]),'footprint_obstructed')
+        cells.append([3,65,0,'minecraft:white_bed[part=foot]'])
+        self.assertEqual(east([2,64,0]),'bed_observed')
+        cells.append([2,64,0,'minecraft:end_stone'])
+        self.assertEqual(east([2,64,0]),'stance_obstructed')
