@@ -1,6 +1,10 @@
-"""Run one audited, zero-start, headless single-player credits trial.
+"""Run one audited, zero-start single-player credits trial.
 
 python3 -B tools/qa/credits_lab.py VERSION --instance mineagent-credits-1 --seconds 900 --seed 12345
+
+Default headless. For a visible trial, run eval "$(agentdesk env)" in the
+calling shell and add --agent-display. Watch only. Any manual input during
+the campaign fails the same input audit as a headless run.
 
 To continue a stopped trial, replace --seed with --resume /absolute/path/to/run-xxxxxxxx.
 Use the original instance. The seed and policies are inherited. Resumed
@@ -14,6 +18,7 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -54,7 +59,37 @@ def trial_directory(name):
     return Path(tempfile.mkdtemp(prefix="run-", dir=root/name))
 
 
-def launch(folder, game, name, runtime, evidence, resume):
+USER_RUNTIME = Path("/run/user") / str(os.getuid())
+
+
+def private_display():
+    """Only accept the live, private Sway desk described by agentdesk env."""
+    sway = Path(os.environ.get("SWAYSOCK", ""))
+    desk = sway.parent
+    check(desk.parent == USER_RUNTIME/"agentdesk" and desk.name.isdecimal()
+          and int(desk.name) >= 2 and sway.name == "sway.sock" and desk.resolve() == desk
+          and desk.stat().st_uid == os.getuid() and not desk.stat().st_mode & 0o077,
+          "Expected private agentdesk environment")
+    metadata = desk/"env.json"
+    check(metadata.is_file() and not metadata.is_symlink() and metadata.stat().st_uid == os.getuid(),
+          "Invalid agentdesk metadata")
+    info = json.loads(metadata.read_text())
+    display = os.environ.get("DISPLAY", "")
+    wayland = os.environ.get("WAYLAND_DISPLAY", "")
+    check(info.get("desk") == desk.name and info.get("SWAYSOCK") == str(sway)
+          and re.fullmatch(r":[0-9]+", display) and display == info.get("DISPLAY")
+          and re.fullmatch(r"wayland-[0-9]+", wayland) and wayland == info.get("WAYLAND_DISPLAY"),
+          "Display does not match private agentdesk")
+    for path in (sway, USER_RUNTIME/wayland):
+        check(path.is_socket() and not path.is_symlink() and path.stat().st_uid == os.getuid(),
+              "Missing private agentdesk socket")
+    # An absolute Wayland socket preserves the client's isolated XDG_RUNTIME_DIR.
+    return dict(WAYLAND_DISPLAY=str(USER_RUNTIME/wayland), DISPLAY=display,
+                XDG_SESSION_TYPE="wayland", LP_NUM_THREADS="2", RAYON_NUM_THREADS="2",
+                LIBGL_ALWAYS_SOFTWARE="1")
+
+
+def launch(folder, game, name, runtime, evidence, resume, agent_display=False):
     check(name in credits.ISOLATED and game.parent == credits.LAB_ROOT/name
           and game.resolve() == game and game.name.startswith("run-"), "Invalid credits home")
     if resume is None:
@@ -69,9 +104,13 @@ def launch(folder, game, name, runtime, evidence, resume):
     env = dict(HOME=str(game), INST_DIR=str(game), HORIZON_HOME=str(game),
                XDG_RUNTIME_DIR=str(runtime), MINEAGENT_INSTANCE=name,
                LD_LIBRARY_PATH=str(folder), PATH="/usr/bin", LANG="C.UTF-8")
+    graphics = ["--headless"]
+    if agent_display:
+        env.update(private_display())
+        graphics = ["--width", "854", "--height", "480"]
     with (evidence/"client.log").open("x") as log:
         return subprocess.Popen(
-            [folder/"horizon-client", "--developer-single-player", "--headless", "--no-pause",
+            [folder/"horizon-client", "--developer-single-player", *graphics, "--no-pause",
              "--game-dir", game, "--resources", RESOURCES, "--name", f"CreditsQA{name[-1]}",
              "--render-distance", "5", "--control-socket", control],
             cwd=game, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -127,6 +166,8 @@ def run(args):
     check(args.instance in credits.ISOLATED, "Invalid lab")
     check(args.seconds > 0 and (args.seed is None or 0 < args.seed < 1 << 63),
           "Use positive seconds and an optional positive signed 64-bit seed")
+    if getattr(args, "agent_display", False):
+        private_display()  # Refuse before creating or resuming a trial.
     folder = build(args.version)
     check((RESOURCES/"horizon-resources.json").is_file(), "Missing pinned 26.3 resources")
     if args.resume is not None:
@@ -157,7 +198,8 @@ def attempt(args, folder, game, evidence, resume):
             else:
                 emit("resume_launch", directory=str(game), version=args.version,
                      evidence=str(evidence), attempt=resume["attempt"], previous=resume["previous"])
-            proc = launch(folder, game, args.instance, runtime, evidence, resume)
+            proc = launch(folder, game, args.instance, runtime, evidence, resume,
+                          agent_display=getattr(args, "agent_display", False))
             try:
                 wait_title(proc, args.instance)
                 credits.run(args.seconds, args.seed, lab_game_dir=game, recovery=args.recovery,
@@ -183,6 +225,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="Installed native-7ec3f5b-... build with MineAgent only")
     parser.add_argument("--instance", choices=credits.ISOLATED, required=True)
+    parser.add_argument("--agent-display", action="store_true",
+                        help="Show a watch-only client on the caller's private agentdesk")
     parser.add_argument("--seconds", type=int, default=14400)
     parser.add_argument("--fast-start", action="store_true", help="Try first Nether trip with chestplate, shield and melee weapon")
     parser.add_argument("--recovery", action="store_true", help="Permit up to three native survival respawns")
