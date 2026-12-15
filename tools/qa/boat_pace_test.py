@@ -20,9 +20,9 @@ class Pace(unittest.TestCase):
             dict(item="minecraft:oak_boat", verifiedGain=1)]))
         rows[2]["provision"] = rows[3]["provision"] = dict(events=[event])
         report = summarize(rows)
-        self.assertEqual(report["sampledSeconds"], dict(provision=3, bankWalk=1, mount=1,
+        self.assertEqual(report["sampledSeconds"], dict(unclassifiedMovement=3, bankWalk=1, mount=1,
                                                       ride=2, transition=1, bankAndMount=1))
-        self.assertEqual([m["prepToBoardSpan"] for m in report["observedMounts"]], [4, 2])
+        self.assertEqual([m["bankToBoardSpan"] for m in report["observedMounts"]], [2, 1])
         self.assertEqual([x["gain"] for x in report["craftCompletions"]], [1])
         self.assertEqual(report["arrivalSeconds"], 10)
         self.assertEqual(report["recordedTerminal"], "incomplete")
@@ -31,7 +31,7 @@ class Pace(unittest.TestCase):
         samples = [sample(2, 1), sample(3, 1), sample(7, 1)]
         for ending in [[], [dict(event="failed", reason="timeout")]]:
             report = summarize(samples+ending)
-            self.assertEqual(report["sampledSeconds"], dict(provision=1, gap=4))
+            self.assertEqual(report["sampledSeconds"], dict(unclassifiedMovement=1, gap=4))
             self.assertIsNone(report["arrivalSeconds"])
             self.assertEqual(report["recordedTerminal"], "failed" if ending else "incomplete")
 
@@ -46,6 +46,32 @@ class Pace(unittest.TestCase):
         rows = [sample(t, ident=t+1) for t in range(5)]
         rows[2]["vehicleObserved"] = False
         self.assertEqual(summarize(rows)["sampledSeconds"], dict(transition=2, unknown=2))
+
+    def test_persistent_counter_is_not_a_task_clock(self):
+        rows = []
+        for t in range(16):
+            rows.append(sample(t, 4, outcome="coastal_preparation"))
+            if t % 5 == 0:
+                rows.append(dict(event="travel", elapsed=t,
+                                 phase="boat_supply" if t <= 5 else "endgame"))
+        report = summarize(rows)
+        self.assertEqual(report["sampledSeconds"],
+                         dict(provision=5, unclassifiedMovement=5, travel=5))
+        self.assertEqual(report["supplySampleTimes"], [0, 5])
+        self.assertEqual(len(report["preparationCounterChanges"]), 1)
+        self.assertEqual(report["legs"][-1]["sampledXZ"], 20)
+
+    def test_sparse_phase_samples_do_not_claim_the_intervening_time(self):
+        rows = []
+        for t in range(11):
+            row = sample(t, 4, outcome="supply_unavailable")
+            row["player"] = [0, 64, 0]
+            rows.append(row)
+            if t in (0, 10):
+                rows.append(dict(event="travel", elapsed=t, phase="boat_supply"))
+        report = summarize(rows)
+        self.assertEqual(report["sampledSeconds"], dict(uncertain=10))
+        self.assertIsNone(report["provisionEstimateSeconds"])
 
     def test_reject_reordered_samples(self):
         with self.assertRaises(ValueError):

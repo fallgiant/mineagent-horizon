@@ -1,10 +1,11 @@
 """Read-only timing diagnostics for boat_lab and older eye_lab reach logs.
 
 Run python3 -B tools/qa/boat_pace.py LOG.jsonl [LOG.jsonl ...].
-Durations use sampled wall time, not job ticks. Provision includes timber
-travel, work and waits while preparation is indicated. Craft completions are
-separate observations, never inferred from a mount. A short bank walk and
-launch may fall between samples. This does not audit or score a crossing.
+Provision estimates require two boat_supply travel samples at most seven
+seconds apart. An isolated sample is evidence of activity but has no duration.
+The preparation counter may stay nonzero during ordinary travel. Its changes,
+verified crafts and mounts are separate observations. Ambiguous intervals
+are left unattributed. This does not audit or score a crossing.
 """
 import argparse
 from collections import Counter
@@ -28,7 +29,27 @@ def mounted(row):
     return None
 
 
-def phase(a, b):
+def travel_context(rows):
+    """Match water intervals to consecutive, equal campaign phase samples."""
+    travel = iter(r for r in rows if r["event"] == "travel")
+    left, right = None, next(travel, None)
+    previous = None
+    for row in rows:
+        if row["event"] != "water":
+            continue
+        if previous is not None:
+            while right and seconds(right) <= seconds(previous):
+                left, right = right, next(travel, None)
+            if (left and right and seconds(row) <= seconds(right)
+                    and seconds(right) - seconds(left) <= 7
+                    and left.get("phase") == right.get("phase")):
+                yield left.get("phase")
+            else:
+                yield None
+        previous = row
+
+
+def phase(a, b, context):
     if seconds(b) - seconds(a) > 1.5:
         return "gap"
     if any(r.get("vehicleObserved") is not True for r in (a, b)):
@@ -44,10 +65,14 @@ def phase(a, b):
         return "bankAndMount" if boat.get("outcome") == "approaching_bank" else "transition"
     if boat.get("outcome") == "approaching_bank":
         return "bankWalk"
-    if boat.get("preparation", 0) > 0:
-        return "provision"
     if a.get("inWater") and b.get("inWater") and b.get("vehicle") is None:
         return "inWater"
+    if context == "boat_supply":
+        return "provision"
+    if math.dist(a["player"][::2], b["player"][::2]) >= 0.25:
+        return "travel" if context == "endgame" else "unclassifiedMovement"
+    if boat.get("preparation", 0) > 0:
+        return "uncertain"
     return "other"
 
 
@@ -56,7 +81,10 @@ def summarize(rows):
     totals, legs, crafts, seen = Counter(), [], [], set()
     terminal, reason, last_vehicle = "incomplete", None, None
     samples = 0
-    mounts, pending, bank = [], None, None
+    mounts, bank = [], None
+    counters, supply_samples = [], []
+    rows = list(rows)
+    contexts = travel_context(rows)
     for row in rows:
         event = row["event"]
         if event == "trial":
@@ -72,6 +100,8 @@ def summarize(rows):
                 if frozen is not None:
                     raise ValueError("duplicate frozen target")
                 frozen = t
+            elif event == "travel" and row.get("phase") == "boat_supply":
+                supply_samples.append(round(t, 3))
             elif event == "arrived":
                 arrival = t
             elif event == "water":
@@ -87,28 +117,29 @@ def summarize(rows):
                         if product["verifiedGain"] > 0:
                             crafts.append(dict(at=round(t, 3), item=product["item"],
                                                gain=product["verifiedGain"], eventId=item["id"]))
-                # Measure first indication to boarding separately from sampled
-                # phases. This span can include delays and missing samples.
+                count = row["boat"].get("preparation")
+                old = previous["boat"].get("preparation") if previous else None
+                if count is not None and count != old:
+                    counters.append(dict(at=round(t, 3), previous=old, current=count))
                 if mounted(row) and last_vehicle != mounted(row):
                     mounts.append(dict(at=round(t, 3), vehicle=mounted(row),
-                                       prepToBoardSpan=round(t-pending, 3) if pending is not None else None,
                                        bankToBoardSpan=round(t-bank, 3) if bank is not None else None))
-                    pending, bank = None, None
+                    bank = None
                 elif not mounted(row) and row.get("vehicleObserved") is True:
                     if row["boat"].get("outcome") == "approaching_bank":
                         if bank is None:
                             bank = t
-                    elif row["boat"].get("preparation", 0) > 0 and pending is None:
-                        pending = t
+                    elif row["boat"].get("phase") == "Idle":
+                        bank = None
                 if row.get("vehicleObserved") is True:
                     last_vehicle = mounted(row)
                 if previous:
                     start = seconds(previous)
                     if t <= start:
                         raise ValueError("non-increasing water sample time")
-                    label = phase(previous, row)
+                    label = phase(previous, row, next(contexts))
                     totals[label] += t - start
-                    if label in ("ride", "provision", "bankWalk", "mount", "bankAndMount"):
+                    if label in ("ride", "provision", "bankWalk", "mount", "bankAndMount", "travel"):
                         key = mounted(previous) if label == "ride" else None
                         if not legs or (legs[-1]["phase"], legs[-1]["end"], legs[-1]["vehicle"]) != (label, start, key):
                             legs.append(dict(phase=label, start=start, vehicle=key, sampledXZ=0.))
@@ -126,6 +157,8 @@ def summarize(rows):
                 afterSolveSeconds=round(arrival-frozen, 3) if None not in (arrival, frozen) else None,
                 lastObservedSeconds=round(last, 3) if last is not None else None, waterSamples=samples,
                 sampledSeconds={k: round(v, 3) for k, v in totals.items()} if samples > 1 else None,
+                provisionEstimateSeconds=round(totals["provision"], 3) if "provision" in totals else None,
+                supplySampleTimes=supply_samples, preparationCounterChanges=counters,
                 legs=legs, observedMounts=mounts, craftCompletions=crafts)
 
 
