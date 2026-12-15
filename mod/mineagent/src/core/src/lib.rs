@@ -23,6 +23,7 @@ pub mod speedcast;
 mod barter;
 mod bastion;
 mod gold;
+mod gravel;
 mod fieldcraft;
 pub mod speedrun;
 pub mod snapshot;

@@ -132,12 +132,56 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False, block
         cmd(f"fill {field.xyz(left)} {field.xyz(right)} air")
 
 
-def cross(log,y,limit):
+def recycle(log):
+    """One gravel item and no natural gravel. Verify the actual random drop."""
+    supply(gravel=1)
+    stage = dict(goal="resource", item="flint", count=1, allowBreak=True, allowPlace=True)
+    execute(log, stage, "flint", 1, 150)
+    check(any(mark[0]=="recycling_gravel" for mark,_,_ in log["changes"]), "no recycle phase")
+    check(log["final"] == {"flint":1}, log["final"])
+    server_items("gravel",0)
+
+
+def bootstrap(log):
+    """Empty inventory on a prepared resource field. No ingredient grants."""
+    guard()
+    y = Y+32
+    low = (X-17, y-5, Z-17)
+    high = (X+17, y+8, Z+17)
+    cmd(f"fill {field.xyz(low)} {field.xyz(high)} glass hollow")
+    try:
+        def fill(x1,y1,z1,x2,y2,z2,block):
+            cmd(f"fill {X+x1} {y+y1} {Z+z1} {X+x2} {y+y2} {Z+z2} {block}")
+        fill(-16,-4,-16,16,-1,16,"stone")
+        fill(3,-1,-2,7,-1,2,"lava")
+        fill(0,-1,4,2,-1,6,"water")
+        fill(-4,0,-3,-2,1,-2,"iron_ore")
+        fill(-4,0,-4,-2,1,-4,"coal_ore")
+        fill(-4,0,2,-2,0,3,"oak_log")
+        fill(-4,1,2,-2,1,3,"oak_log")
+        fill(-1,0,-5,4,1,-4,"gravel")
+        fill(-3,0,-1,-1,1,-1,"stone")
+        field.tp(X,y,Z)
+        ticks()
+        check(player()["block_pos"]==[X,y,Z],player())
+        log["initial"]=counts()
+        check(not log["initial"], "expected an empty inventory")
+        cross(log,y,900,fresh=True)
+        log["final"]=counts()
+        server_items("flint_and_steel",1)
+    finally:
+        guard()
+        field.tp(X,Y,Z)
+        ticks()
+        cmd(f"fill {field.xyz(low)} {field.xyz(high)} air")
+
+
+def cross(log,y,limit,*,fresh=False):
     epoch=call("mineagent.bridge_status")["epoch"]
     cursor=ctl("events")["last"]
     began=time.monotonic()
     started_tick=ctl("state")["ticks"]
-    start=call("agent.campaign_start",goal="portal",allowBreak=True,allowPlace=True,seconds=limit)
+    start=call("agent.campaign_start",goal="portal",allowBreak=True,allowPlace=True,seconds=limit,freshWorld=fresh)
     check(start.get("active"),start)
     changes=log["changes"]=[]
     try:
@@ -240,7 +284,7 @@ def frame(log):
 
 
 if __name__=="__main__":
-    field.CASES={"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    field.CASES={"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
     for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:
         field.CASES["lake_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz)
         field.CASES["batch_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz,buckets=3)

@@ -97,3 +97,13 @@ All three bastion runs crossed a dry flank around lava with two sealed brutes an
 [Surface lake sightings](results/lake-scout.jsonl) cover 50-block flat approaches in two legs. Water pickup and a lava handoff each took about 13 seconds. [Four stair cases](results/ground-cover.jsonl) verified downward digs through selectable vegetation with both supports intact.
 
 The isolated credits runner enables emergency shelter and explicitly opts into discarding surplus ordinary mining stone with `freshWorld` and `discardSurplus`. It retains at least 192 of the same block. Pass `--recovery` to allow up to three native survival respawns in that run. Other credits trials end on death. Both modes require an observed win screen and persisted completion evidence.
+
+### Empty inventory and ignition
+
+The `bootstrap` case in [expedition_chain.py](../tools/qa/expedition_chain.py) starts with no items on a prepared stone field with logs, ore, gravel and two pools. Scoring requires an observed ten-block rim, six active portal blocks and confirmed survival transit. It is a controlled progression test. Only the independent fresh-world runner can score a full game.
+
+The [one-gravel case](results/gravel.jsonl) obtained one verified flint from one supplied gravel in 50.08 seconds. The dedicated controller waits for placement and inventory changes, then checks the real drop before another roll.
+
+### Mirrored combat follow-up
+
+The [paired runs](results/paired-duels.jsonl) include all timeouts. Build f0cf92fcab89 won 13 of 32 bouts against 78429669397c, including none of eight crystal-ledge bouts. Build f1e30b92192c won 10 of 24 on a different set of kits, five per mode. It won six of eight crossbow-flank and four of eight guard-recovery bouts. Guard-volley yielded four losses and four timeouts. These bouts measure performance against the earlier controller only.

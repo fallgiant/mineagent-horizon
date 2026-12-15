@@ -37,6 +37,7 @@ pub(super) struct Campaign {
     barter: crate::barter::Barter,
     bastion: crate::bastion::Bastion,
     gold: crate::gold::Gold,
+    gravel: crate::gravel::Gravel,
     gold_pin: Option<(BlockPos, u64)>,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
@@ -54,11 +55,13 @@ impl Campaign {
         self.barter = Default::default();
         self.bastion = Default::default();
         self.gold = Default::default();
+        self.gravel = Default::default();
         self.gold_pin = None;
     }
     // A gold offer never authorizes a search for a second vein or movement
     // to a different mining stance. Revalidate immediately before every hit.
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if let Some(ctrl) = self.gravel.tick(s,w) { return Some(ctrl); }
         let (p, until) = self.gold_pin?;
         if s.tick < until && crate::gold::safe_ore(s, w, p)
             && let Some(hit) = crate::interact::exposed_hit(w, s.eye(), p)
@@ -221,6 +224,7 @@ impl Brain {
             bastion: Default::default(),
             gold: Default::default(),
             gold_pin: None,
+            gravel: Default::default(),
             endgame: Default::default(),
             casting: Default::default(),
             speedcast: Default::default(),
@@ -433,6 +437,7 @@ impl Brain {
             || s.menu.is_some()
             || !s.pos.is_finite()
             || c.gold_pin.is_some()
+            || c.gravel.active()
             || s.millis < c.next
             || self.extra.paused
             || self.extra.busy()
@@ -577,6 +582,13 @@ impl Brain {
                         .any(|i| i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
                 let forage = matches!(next.s("kind"), Some("forage" | "select_food"))
                     || (s.food <= 10 && !matches!(next.s("kind"), Some("done" | "dragon" | "escape")));
+                if !forage && matches!(reason.as_str(), "needs_assistance" | "verification_failed")
+                    && c.gravel.start(s, w, &next, &stage)
+                {
+                    c.phase = "recycling_gravel";
+                    c.next = s.millis + 100;
+                    return None;
+                }
                 if (boundary || reason == "needs_assistance" || s.food <= 10)
                     && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
                 {
@@ -1394,10 +1406,15 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
 // An open cavern may have no immediately adjacent step. Approach the
 // closest reachable wall with a real ascent, then verify it again on arrival.
 fn approach_ascent(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
-    if !s.on_ground || s.health < 6. || !footing(w,s.feet()) {
+    let origin = s.feet();
+    // Gravel collection can leave the player standing on a loose block.
+    // Only walk off it, never start a rising cut from that stance.
+    if !s.on_ground || s.health < 6. || (!footing(w,origin)
+        && !(w.block(origin.down()).is_some_and(|b| b.id == "gravel" && b.standable())
+            && w.block(origin.down().down()).is_some_and(|b| b.full() && b.standable() && !b.falls)))
+    {
         return None;
     }
-    let origin = s.feet();
     let mut preview = s.clone();
     let mut checked = 0;
     for radius in 1..=10 {
@@ -2136,6 +2153,23 @@ mod tests {
         sim.pos.x += 4.;
         b.scout(&mut c,&sim.snapshot(),&sim.world,&stage,&hint);
         assert_eq!(c.stationary_surveys,0);
+    }
+
+    #[test]
+    fn walk_off_supported_gravel_before_cutting_a_return_step() {
+        let mut sim = soil_lane(5);
+        let at = BlockPos::new(0,35,0);
+        sim.pos = at.bottom_center();
+        sim.world.set(at.down(),"gravel");
+        for p in [at,at.offset(1,0,0)] {
+            sim.world.set(p,"air");
+            sim.world.set(p.up(),"air");
+        }
+        let s = sim.snapshot();
+        assert!(upwards_step(&s,&sim.world,1,None).is_none());
+        assert_eq!(approach_ascent(&s,&sim.world,1),Some(at.offset(1,0,0)));
+        sim.world.set(at.down().down(),"air");
+        assert!(approach_ascent(&s,&sim.world,1).is_none());
     }
 
     #[test]
