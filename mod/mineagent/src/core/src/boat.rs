@@ -68,9 +68,6 @@ pub struct Boat {
     shore_walks: u8,
     refusals: u8,
     gathered: u8,
-    // A long walk from the workshop resets coastal retry budgets. Keep
-    // the requested species until use, checking live stock separately.
-    requested_hull: Option<String>,
     last_request: Option<(String, u64)>,
     started: u64,
     best: f64,
@@ -150,21 +147,29 @@ fn surface(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
     Some(Vec3::new(s.pos.x, y, s.pos.z))
 }
 
+// Natural kelp and seagrass can be swum through. A bubble column,
+// waterlogged solid or flowing current is not a safe alternative.
+fn swimmable(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        matches!(
+            b.id.as_str(),
+            "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
+        ) && b.passable()
+            && !b.dangerous
+            && matches!(b.fluid, Fluid::Water { source: true, .. })
+    })
+}
+
+fn swim_surface(w: &dyn BlockView, p: BlockPos) -> bool {
+    swimmable(w, p)
+        && [p.up(), p.up().up()]
+            .into_iter()
+            .all(|r| w.block(r).is_some_and(|b| b.is_air()))
+}
+
 // Dismounting without a bank may put the player on the hull. Only step
 // off over clear, deep source water with enough time to take a breath.
 fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
-    // Natural kelp and seagrass are swimmable source cells. Keep the
-    // airspace and depth requirements; bubble columns are not safe exits.
-    let swimmable = |p| {
-        w.block(p).is_some_and(|b| {
-            matches!(
-                b.id.as_str(),
-                "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
-            ) && b.passable()
-                && !b.dangerous
-                && matches!(b.fluid, Fluid::Water { source: true, .. })
-        })
-    };
     let p = pos.block();
     !hazard(s, pos)
         && !s.eye_in_water
@@ -174,11 +179,7 @@ fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
         && (-1..=1).all(|x| {
             (-1..=1).all(|z| {
                 let q = BlockPos::new(p.x + x, y, p.z + z);
-                swimmable(q)
-                    && swimmable(q.down())
-                    && [q.up(), q.up().up()]
-                        .into_iter()
-                        .all(|r| w.block(r).is_some_and(|b| b.is_air()))
+                swim_surface(w, q) && swimmable(w, q.down())
             })
         })
 }
@@ -553,13 +554,11 @@ impl Boat {
         None
     }
 
-    // A second timber and workshop detour can cost more than a short
-    // swim. Defer to ordinary navigation only for a loaded, clear channel
-    // with a dry exit and ample journey left. This never directs movement.
-    fn save_hull(&self, s: &Snapshot, w: &dyn BlockView, delta: Vec3) -> bool {
-        let Some(id) = self.requested_hull.as_deref() else {
-            return false;
-        };
+    // A lone boat, supplied or crafted, may cost an entire timber and
+    // workshop detour to replace. A ±22.5° launch lane can follow a river
+    // sideways while the pilot aims straight back at a nearby bank.
+    // Evaluate the direct swim before any angled launch or remembered coast.
+    fn save_hull(s: &Snapshot, w: &dyn BlockView, delta: Vec3) -> bool {
         if delta.length() < 128. || s.health < 16. || s.food < 12 || s.air < 220 || s.eye_in_water {
             return false;
         }
@@ -569,11 +568,7 @@ impl Boat {
             .take(36)
             .flatten()
             .filter(|it| it.count > 0 && hull(it.short()));
-        if !stock
-            .next()
-            .is_some_and(|it| it.short() == id && it.count == 1)
-            || stock.next().is_some()
-        {
+        if !stock.next().is_some_and(|it| it.count == 1) || stock.next().is_some() {
             return false;
         }
         let origin = if s.in_water {
@@ -586,12 +581,12 @@ impl Boat {
         // Include banks one block above the water. Probe half-block
         // intervals to avoid skipping narrow diagonal obstructions.
         let front = origin.add(dir.scale(2.)).block().down();
-        let Some(level) = [front, front.down()].into_iter().find(|&p| water(w, p)) else {
+        let Some(level) = [front, front.down()]
+            .into_iter()
+            .find(|&p| swim_surface(w, p))
+        else {
             return false;
         };
-        if enough_wood(s) {
-            return false;
-        }
         let mut wet = false;
         let mut last = None;
         for i in 1..=104 {
@@ -604,10 +599,10 @@ impl Boat {
             if hazard(s, p.up().bottom_center()) {
                 return false;
             }
-            if water(w, p) {
+            if swim_surface(w, p) {
                 wet = true;
             } else if wet {
-                return dry(w, p.up());
+                return dry(w, p.up()) && !enough_wood(s);
             } else if !dry(w, r) {
                 return false;
             }
@@ -642,7 +637,7 @@ impl Boat {
             return false;
         }
         let delta = target.sub(s.pos).horizontal();
-        if delta.length() < 36. || self.save_hull(s, w, delta) {
+        if delta.length() < 36. || Self::save_hull(s, w, delta) {
             return false;
         }
         if s.in_water {
@@ -901,15 +896,6 @@ impl Boat {
         self.preparation += 1;
         if step.0 == "baritone.mine" {
             self.gathered += 1;
-        } else if step.0 == "crafting.craft"
-            && let Some(id) = step
-                .1
-                .s("item")
-                .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
-            && hull(id)
-            && s.count(id) == 0
-        {
-            self.requested_hull = Some(id.to_owned());
         }
         Some(step)
     }
@@ -1043,9 +1029,6 @@ impl Boat {
             }
             Phase::Spawn => {
                 if s.count(&self.item) < self.count {
-                    if self.requested_hull.as_deref() == Some(self.item.as_str()) {
-                        self.requested_hull = None;
-                    }
                     let mut found = s.entities.iter().filter(|e| {
                         e.alive
                             && e.short_kind() == self.item
@@ -2205,7 +2188,7 @@ mod tests {
         assert!(!b.wants(&s, &w, far));
         assert!(b.start(&s, &w, far, true, true).is_none());
         assert!(b.wants(&s, &w, near));
-        assert!(Boat::default().wants(&s, &w, far));
+        assert!(!Boat::default().wants(&s, &w, far));
         assert!(b.wants(&s, &shore(90).1, far));
         s.on_ground = false;
         s.in_water = true;
@@ -2220,18 +2203,49 @@ mod tests {
     }
 
     #[test]
+    fn lone_supplied_boat_skips_a_side_channel_during_long_surface_travel() {
+        let (mut s, mut w, _) = shore(11);
+        s.pos = Vec3::new(0.5, 63.4, 2.5);
+        s.in_water = true;
+        s.on_ground = false;
+        s.air = 300;
+        // A diagonal river continues for 30+ blocks, but a goal-directed
+        // pilot encounters a safe bank just nine blocks after launch.
+        for z in 1..=38 {
+            let center = ((z - 2) as f64 * 0.414).round() as i32;
+            for x in center - 2..=center + 2 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        let far = Vec3::new(0.5, 64., 1000.);
+        let near = Vec3::new(0.5, 64., 55.);
+        let origin = surface(&s, &w).unwrap();
+        let hit = bank_launch(&w, origin, far).unwrap();
+        assert!((hit.x - origin.x).abs() > 0.5);
+        let mut b = Boat::default();
+        assert!(!b.wants(&s, &w, far));
+        assert!(b.start(&s, &w, far, false, true).is_none());
+        assert!(!b.active());
+        assert!(b.wants(&s, &w, near));
+        assert!(b.start(&s, &w, near, false, false).is_none());
+        assert!(b.start(&s, &w, near, false, true).is_some());
+    }
+
+    #[test]
     fn conserve_only_with_safe_exit_and_swim_reserves() {
         let (mut s, mut w, _) = shore(42);
         let far = Vec3::new(0.5, 64., 700.);
-        let b = Boat {
-            requested_hull: Some("oak_boat".into()),
-            ..Default::default()
-        };
+        let b = Boat::default();
         s.air = 300;
         s.food = 10;
         assert!(b.wants(&s, &w, far));
         s.food = 20;
         assert!(!b.wants(&s, &w, far));
+        w.set(BlockPos::new(0, 63, 38), "seagrass");
+        assert!(!b.wants(&s, &w, far));
+        w.set(BlockPos::new(0, 63, 38), "bubble_column");
+        assert!(b.wants(&s, &w, far));
+        w.set(BlockPos::new(0, 63, 38), "water");
         w.set(BlockPos::new(0, 64, 42), "stone");
         assert!(b.wants(&s, &w, far));
     }
