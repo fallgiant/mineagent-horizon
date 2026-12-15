@@ -74,15 +74,24 @@ def run(case, log):
                 log["source"] = result.get("chat", [])[-1:] == ["Test passed"]
             if log["entered"] and p["on_ground"] and abs(y - Y - int(slime)) < 0.05:
                 if slime:
-                    # A bounce also reports on_ground for its first tick.
-                    ticks(4)
-                    if player()["on_ground"]:
+                    # Two contacts four ticks apart can be separate bounces.
+                    for _ in range(5):
+                        ticks(1)
+                        landing = player()
+                        check(landing["health"] == 20, "fall damage")
+                        if (not landing["on_ground"] or abs(landing["position"][1] - Y - 1) >= 0.05
+                                or landing["velocity"][1] > 0):
+                            break
+                    else:
                         break
                 elif log["source"]:
-                    break
+                    # Wait for server-confirmed pickup within the same deadline.
+                    result = cmd(f"execute if block {X} {Y} {Z} minecraft:air")
+                    if result.get("chat", [])[-1:] == ["Test passed"]:
+                        break
         time.sleep(0.025)
     else:
-        raise RuntimeError("Missing entry, server source or safe landing")
+        raise RuntimeError("Missing entry, server source, pickup or stable landing")
     ticks(16)
     guard()
     p = player()

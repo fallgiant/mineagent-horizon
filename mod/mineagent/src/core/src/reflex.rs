@@ -47,6 +47,8 @@ pub struct Reflexes {
     target: Option<BlockPos>,
     /// A water source we placed (clutch / extinguish) to pick back up.
     placed_water: Option<Pour>,
+    /// Keep the landing column while a placed slime block is still bouncing us.
+    slime: Option<(BlockPos, String, u64)>,
     progress: Option<(Vec3, i32)>,
     pub events: Vec<(String, Json)>,
     pub handled: u64,
@@ -112,6 +114,7 @@ impl Reflexes {
         if !self.enabled || s.dead || !s.in_world {
             self.active = None;
             self.target = None;
+            self.slime = None;
             self.placed_water = None;
             return None;
         }
@@ -121,6 +124,11 @@ impl Reflexes {
             .is_some_and(|p| p.dimension != s.dimension || s.tick < p.tick || s.tick - p.tick > 60 || p.pos.dist_sqr(s.feet()) > 36)
         {
             self.placed_water = None;
+        }
+        if self.slime.as_ref().is_some_and(|(pos, dim, tick)| {
+            *dim != s.dimension || s.tick < *tick || s.tick - tick > 200 || pos.x != s.feet().x || pos.z != s.feet().z
+        }) {
+            self.slime = None;
         }
         let hazard = self.detect(s, world);
         if hazard != self.active {
@@ -139,7 +147,9 @@ impl Reflexes {
             }
             self.active = hazard;
         }
-        let Some(hazard) = hazard else { return self.recover_water(s, world) };
+        let Some(hazard) = hazard else {
+            return self.settle_slime(s, world).or_else(|| self.recover_water(s, world));
+        };
         // Refilling, rising or closing on the bank are progress. A fire's normal
         // burn time on dry land isn't a failed escape.
         if self.progress.is_some_and(|(pos, air)| match hazard {
@@ -175,6 +185,8 @@ impl Reflexes {
                     },
                     6,
                 );
+                // Keep sprint held through the transition out of the fluid.
+                c.sprint = bank && c.forward > 0.0;
                 c.jump = true;
                 // Over a shallow pool with no bank, jump clear of the source
                 // before placing a disposable block against the submerged floor.
@@ -269,6 +281,9 @@ impl Reflexes {
                             self.pour(s, slot, pos, &mut c);
                         } else if gap >= 1.0 && slot == s.selected as usize && !s.screen_open {
                             c.use_click = true;
+                            if s.item(slot)?.short() == "slime_block" {
+                                self.slime = Some((pos, s.dimension.clone(), s.tick));
+                            }
                         }
                     }
                     break;
@@ -276,6 +291,22 @@ impl Reflexes {
             }
         }
         Some(c)
+    }
+
+    fn settle_slime(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let (pos, _, _) = self.slime.as_ref()?;
+        // Sneak cancels all impact protection. Wait for a small, slow descent
+        // right above the pad, even if a larger bounce briefly reports ground.
+        let gap = s.pos.y - (pos.y + 1) as f64;
+        if !(0.0..=0.35).contains(&gap) || !(-0.35..=0.0).contains(&s.vel.y)
+            || s.fall_distance > 1.0 || !w.block(*pos).is_some_and(|b| b.id == "slime_block")
+        {
+            return None;
+        }
+        if s.on_ground && gap < 0.001 {
+            self.slime = None;
+        }
+        Some(Controls { active: true, sneak: true, ..Controls::idle() })
     }
 
     fn pour(&mut self, s: &Snapshot, slot: usize, pos: BlockPos, c: &mut Controls) {
@@ -304,8 +335,13 @@ impl Reflexes {
         // Require both halves of the placement, including a real source, not
         // a waterlogged block or flowing water. A missed pickup can be retried.
         let source = w.block(p.pos).is_some_and(|b| b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }));
-        if !source || !s.item(p.slot).is_some_and(|i| i.short() == "bucket") {
-            self.placed_water = None;
+        // Block updates and the inventory feed can arrive on different ticks.
+        // Keep the bounded claim through an incomplete placement snapshot.
+        let held = s.item(p.slot).map(|i| i.short());
+        if !source || held != Some("bucket") {
+            if p.pickup.is_some() && (!source || held == Some("water_bucket")) {
+                self.placed_water = None;
+            }
             return None;
         }
         let point = p.pos.center();
@@ -610,6 +646,32 @@ mod tests {
     }
 
     #[test]
+    fn pickup_waits_for_both_placement_updates_in_either_order() {
+        for source_first in [false, true] {
+            let (mut s, mut w) = fall_snapshot(3.22, "water_bucket");
+            s.eye_height = 1.27;
+            let mut r = Reflexes::new();
+            assert!(r.tick(&s, &w).unwrap().use_click);
+            s.pos.y = 64.0;
+            s.on_ground = true;
+            s.vel.y = -0.01;
+            s.tick += 8;
+            let empty = Some(crate::snapshot::Item::new("bucket", 1));
+            if source_first {
+                w.set(s.feet(), "water[level=0]");
+            } else {
+                s.inventory[0] = empty.clone();
+            }
+            assert!(r.tick(&s, &w).is_none());
+            s.tick += 3;
+            s.in_water = true;
+            w.set(s.feet(), "water[level=0]");
+            s.inventory[0] = empty;
+            assert!(r.tick(&s, &w).unwrap().use_click);
+        }
+    }
+
+    #[test]
     fn no_pickup_of_unowned_or_obstructed_sources() {
         for block in ["air", "water[level=2]", "oak_slab[waterlogged=true]", "lava", "water"] {
             let (mut s, mut w) = fall_snapshot(2.0, "water_bucket");
@@ -637,7 +699,7 @@ mod tests {
         w.set(s.feet(), "lava");
         let mut r = Reflexes::new();
         let c = r.tick(&s, &w).unwrap();
-        assert!(c.jump && c.forward > 0.0 && !c.use_click && c.select == Some(0));
+        assert!(c.jump && c.sprint && c.forward > 0.0 && !c.use_click && c.select == Some(0));
         s.pos.x = 2.5;
         s.selected = 0;
         s.in_lava = false;
@@ -688,6 +750,34 @@ mod tests {
         s.in_lava = false;
         let c = r.tick(&s, &w).unwrap();
         assert!(c.jump && c.use_click && c.pitch == Some(90.0));
+    }
+
+    #[test]
+    fn settle_only_a_low_rebound_over_our_slime_pad() {
+        let (mut s, mut w) = fall_snapshot(2.68, "slime_block");
+        let mut r = Reflexes::new();
+        let c = r.tick(&s, &w).unwrap();
+        assert!(c.use_click && !c.sneak);
+        s.inventory[0] = None;
+        w.set(BlockPos::new(0, 64, 0), "slime_block");
+        s.pos.y = 65.09;
+        assert!(r.tick(&s, &w).is_none());
+        s.pos.y = 65.0;
+        s.on_ground = true;
+        s.vel.y = 1.4;
+        s.fall_distance = 0.0;
+        assert!(r.tick(&s, &w).is_none());
+        s.tick += 100;
+        s.on_ground = false;
+        s.pos.y = 65.09;
+        s.vel.y = -0.17;
+        s.fall_distance = 0.1;
+        assert!(r.tick(&s, &w).unwrap().sneak);
+        s.pos.y = 65.0;
+        s.on_ground = true;
+        s.vel.y = -0.08;
+        assert!(r.tick(&s, &w).unwrap().sneak);
+        assert!(r.tick(&s, &w).is_none());
     }
 
     #[test]
