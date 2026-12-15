@@ -257,3 +257,13 @@ In the [supplied ore trial](results/ignition-reserve.jsonl) on the same build, t
 The [repeat docking trial](results/boat-recovery/column-dock-repeat.jsonl) on 616e967c8801 also passed. It recorded a 236.45-block crossing with a verified boat in inventory and a supported first descending step. Both trials use the same seed and supplied launch deck. Long open-water retrieval still needs separate evidence.
 
 In a [supplied archer retreat](results/archer-retreat.jsonl) on 09a8d717caf6, two pursuing skeletons remained beyond 16 blocks for 67 observed ticks after the retreat. Health stayed at or above 16.64. Two earlier trials failed when the archers closed the gap or the bot doubled back at a wall. This test covers escape only.
+
+### Verified stronghold interior on a supplied approach
+
+On cb9bf5e2993f, the [roof ingress trial](results/stronghold/roof-ingress.jsonl) used an underground casting gallery, a pickaxe, food and eyes on seed 990671. The bot solved the target in 22.58 seconds with zero horizontal error. It found the natural roof at Y−18 and took five roof steps. It reached a walkable corridor at Y−24 in 73.03 seconds. The post-stop audit checked the original roof, held a dry position for 100 ticks and verified structure membership at both feet and head. The test ends inside the stronghold. It does not test End portal activation or dragon defeat.
+
+```sh
+python3 -B tools/qa/roof_lab.py --audit docs/results/stronghold/roof-ingress.jsonl
+```
+
+On the same build the [valley scouting trial](results/gravel-valley.jsonl) reached a dry riverbank four blocks below the starting ridge in 79 ticks, without damage or terrain edits. Gravel was absent from the setup to isolate the fallback route.
