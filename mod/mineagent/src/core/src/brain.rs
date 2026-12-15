@@ -1012,6 +1012,11 @@ impl Brain {
                 self.eating = None;
                 if let Some(id)=self.eat_job.take(){self.finish_work(&id,s.food>food,Json::obj().with("ate",s.food>food).with("food",s.food));}
                 self.event(if s.food > food { "ate" } else { "eat_failed" }, Json::obj().with("food", s.food));
+                // Hunger may update one feed before the consumed stack. Let
+                // the mission recheck its travel reserve on the next frame.
+                if s.food > food && self.mission.is_some() {
+                    return Controls::idle();
+                }
             } else if slot.is_some_and(|i| i != s.selected) {
                 return Controls { select: slot, active: true, ..Controls::idle() };
             } else if !s.item(s.selected as usize).is_some_and(|it| inventory::food_value(&it.id).is_some()) {
@@ -1289,6 +1294,35 @@ mod tests {
         assert!(!aim.use_hold && aim.pitch.is_some());
         sim.apply(&aim);
         assert!(b.tick(&sim.snapshot(), &sim.world).use_hold);
+    }
+
+    #[test]
+    fn mission_rechecks_last_meal_after_hunger_updates_before_inventory() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "cooked_beef", 1);
+        sim.give(1, "stone_pickaxe", 1);
+        sim.give(2, "stick", 2);
+        sim.give(3, "crafting_table", 1);
+        sim.food = 14;
+        let mut b = brain();
+        let args = Json::obj().with("goal", "dragon").with("freshWorld", true)
+            .with("pinnedGather", true).with("allowBreak", true).with("surveyLakes", false);
+        b.call("agent.mission", &args, &sim.snapshot(), &sim.world);
+        b.tick(&sim.snapshot(), &sim.world);
+        assert!(b.eating.is_some());
+
+        // The meal is complete but the inventory still reports one steak.
+        sim.tick += 35;
+        sim.food = 20;
+        assert_eq!(b.tick(&sim.snapshot(), &sim.world), Controls::idle());
+        assert!(b.eating.is_none() && b.mission.is_some() && b.nav_task.is_none());
+
+        sim.tick += 1;
+        sim.inventory[0] = None;
+        b.tick(&sim.snapshot(), &sim.world);
+        let status = b.mission_status();
+        assert_eq!(status.get("next").unwrap().s("kind"), Some("forage"), "{status}");
+        assert_eq!(b.events.events.iter().filter(|e| e.kind == "ate").count(), 1);
     }
 
     #[test]
