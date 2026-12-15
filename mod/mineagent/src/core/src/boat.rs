@@ -95,6 +95,9 @@ pub struct Boat {
     recovery: Recovery,
     last_recovery: Option<Json>,
     voyage: Voyage,
+    // A one-shot extension after surface arrival, never a replacement for the solution.
+    dock: Option<(Vec3, u64)>,
+    dock_checked: bool,
     phase: Phase,
     coast: Option<(BlockPos, Vec3, u64)>,
     lookout: Option<(BlockPos, Vec3, u64)>,
@@ -579,6 +582,7 @@ impl Boat {
                     self.previous.map(|(_, _, p)| remaining(p)),
                 )
                 .with("steering", self.voyage.steering)
+                .with("columnBank", self.dock.map(|(bank, _)| bank.arr()))
                 .with("pickupCoastUntil", self.recovery.coast_until)
                 .with("dismount", dismount)
                 .with("result", self.voyage.result)
@@ -959,6 +963,8 @@ impl Boat {
         self.phase = Phase::Launch;
         self.phase_tick = s.tick;
         self.started = s.tick;
+        self.dock = None;
+        self.dock_checked = false;
         self.voyage = Voyage {
             destination: Some(target),
             ..Default::default()
@@ -1660,6 +1666,69 @@ impl Boat {
         false
     }
 
+    // Evaluate the same shore-entry decision the campaign will make once
+    // the rider is standing on land. Nothing here confirms a real landing.
+    fn bank_check<'a>(
+        &'a self,
+        s: &Snapshot,
+        w: &'a dyn BlockView,
+    ) -> impl FnMut(Vec3) -> bool + 'a {
+        let mut rider = s.clone();
+        rider.vehicle = None;
+        rider.vehicle_id = None;
+        rider.in_water = false;
+        rider.on_ground = true;
+        move |bank| {
+            rider.pos = bank;
+            rider.players.len() <= 1
+                && !rider.creative
+                && rider.hurt_time == 0
+                && rider.damage_taken <= 0.
+                && pickup_support(w, bank)
+                && crate::endgame::ocean::sea(&rider, w, self.target).is_some()
+        }
+    }
+
+    // After reaching the solved column, prefer the nearest direct route
+    // with a verified hull-width approach and a supported pickup step.
+    fn column_bank(&self, s: &Snapshot, w: &dyn BlockView, mut pos: Vec3) -> Option<Vec3> {
+        let y = self.launch.block().y;
+        pos.y = y as f64 + 0.5;
+        let mut candidates = Vec::new();
+        for i in 0..64 {
+            let dir = view_vector(i as f32 * (360. / 64.), 0.);
+            for step in 1..=72 {
+                let p = pos.add(dir.scale(step as f64)).block();
+                if water(w, p) {
+                    continue;
+                }
+                if dry(w, p.up()) {
+                    candidates.push(p.up());
+                }
+                break;
+            }
+        }
+        candidates.sort_by_key(|p| (p.dist_sqr(pos.block()), p.x, p.z));
+        candidates.dedup();
+        let mut usable = self.bank_check(s, w);
+        for p in candidates {
+            let bank = p.bottom_center();
+            let desired = yaw_of(bank.sub(pos));
+            let axis = (desired / 90.).round() * 90.;
+            // Leave 0.72 blocks between the hull center and bank face.
+            // A straight exit lands 0.55 blocks inland with room to step back.
+            let mut berth = bank.sub(view_vector(axis, 0.).scale(1.22));
+            berth.y = pos.y;
+            if straight_exit(s, w, berth, y, desired).is_some()
+                && usable(bank)
+                && self.clear_lane(s, w, pos, berth)
+            {
+                return Some(bank);
+            }
+        }
+        None
+    }
+
     fn pilot(&mut self, s: &Snapshot, w: &dyn BlockView, pos: Vec3, yaw: f32) -> Controls {
         let mut c = Controls {
             active: true,
@@ -1674,13 +1743,31 @@ impl Boat {
                     pos.sub(last).horizontal_length() / (s.tick - t) as f64,
                 )
             });
-        let delta = self.target.sub(pos).horizontal();
+        let water_y = self.launch.block().y;
+        let recoverable = self.recovery.deployed.is_some()
+            && self.recovery.deployed == self.id
+            && !self.returning;
+        if let Some((bank, since)) = self.dock
+            && (!recoverable
+                || s.tick.saturating_sub(since) > 400
+                || s.tick.saturating_sub(self.progress) > 80
+                || !dry(w, bank.block())
+                || hazard(s, bank))
+        {
+            // Return to the original pool once. Never rescan in a loop.
+            self.dock = None;
+            self.best = f64::INFINITY;
+            self.progress = s.tick;
+        }
+        let destination = self.dock.map_or(self.target, |(bank, _)| bank);
+        let delta = destination.sub(pos).horizontal();
         let remaining = delta.length();
         if remaining + 0.75 < self.best {
             self.best = remaining;
             self.progress = s.tick;
         }
         if !self.returning
+            && self.dock.is_none()
             && remaining > 6.
             && !self.afloat
             && (s.tick.saturating_sub(self.progress) > 160
@@ -1692,20 +1779,30 @@ impl Boat {
             self.progress = s.tick;
             self.outcome = "returning";
         }
-        let via = self.island_leg(s, w, pos);
-        let desired = yaw_of(via.unwrap_or(self.target).sub(pos));
+        let via = if self.dock.is_none() {
+            self.island_leg(s, w, pos)
+        } else {
+            None
+        };
+        let aim = if self.returning {
+            self.bank
+        } else {
+            destination
+        };
+        let desired = yaw_of(via.unwrap_or(aim).sub(pos));
         let near_goal = remaining < 16.;
         // The vanilla boat dismount uses rider yaw, independently of the
         // hull's yaw. Check the actual landing vector before pressing sneak.
-        let water_y = self.launch.block().y;
-        let recoverable = self.recovery.deployed.is_some()
-            && self.recovery.deployed == self.id
-            && !self.returning;
         if via.is_none()
             && let Some(landing) = recoverable
                 .then(|| straight_exit(s, w, pos, water_y, desired))
                 .flatten()
                 .or_else(|| landing_angle(s, w, pos, water_y, desired, near_goal || self.returning))
+                .filter(|&yaw| {
+                    self.dock.is_none()
+                        || (remaining < 4.
+                            && self.bank_check(s, w)(exit_position(pos, water_y, yaw)))
+                })
         {
             if recoverable
                 && !near_goal
@@ -1725,6 +1822,8 @@ impl Boat {
             if speed < 0.065
                 && wrap_degrees(s.yaw - landing).abs() < 2.
                 && safe_exit(s, w, pos, water_y, s.yaw)
+                && (self.dock.is_none()
+                    || self.bank_check(s, w)(exit_position(pos, water_y, s.yaw)))
             {
                 c.sneak = true;
                 let reason = if self.returning {
@@ -1743,10 +1842,31 @@ impl Boat {
         let stuck_afloat = self.afloat && s.tick.saturating_sub(self.progress) > 160;
         // Start coasting while there is still a safe pool under the
         // occupied hull. At full speed the hull drifts several more blocks.
-        if !self.returning && (remaining <= 5.5 || stuck_afloat) && clear_pool(s, w, pos, water_y) {
+        if !self.returning
+            && self.dock.is_none()
+            && (remaining <= 5.5 || stuck_afloat)
+            && clear_pool(s, w, pos, water_y)
+        {
             self.voyage.steering = Some("coast_in_pool");
             c.yaw = Some(desired);
             if speed < 0.055 && old.is_some_and(|(t, _, _)| s.tick > t && s.tick - t <= 6) {
+                if remaining <= 5.5
+                    && s.pos.sub(self.target).horizontal_length() <= 5.5
+                    && recoverable
+                    && !self.dock_checked
+                    && s.held().is_none()
+                    && s.count(&self.item) + 1 == self.count
+                {
+                    self.dock_checked = true;
+                    if let Some(bank) = self.column_bank(s, w, pos) {
+                        self.dock = Some((bank, s.tick));
+                        self.best = f64::INFINITY;
+                        self.progress = s.tick;
+                        self.voyage.steering = Some("column_to_bank");
+                        c.yaw = Some(yaw_of(bank.sub(pos)));
+                        return c;
+                    }
+                }
                 self.outcome = if remaining <= 5.5 {
                     "column_dismount"
                 } else {
@@ -1807,7 +1927,9 @@ impl Boat {
             self.voyage.steering = Some("no_clear_heading");
             return c;
         };
-        self.voyage.steering = Some(if via.is_some() {
+        self.voyage.steering = Some(if self.dock.is_some() {
+            "column_to_bank"
+        } else if via.is_some() {
             "island_bypass"
         } else if shore {
             "approach_bank"
@@ -2977,6 +3099,89 @@ mod tests {
         w.set(p.down(), "water");
         w.set(p.up(), "ice");
         assert!(!clear_pool(&s, &w, pos, 63));
+    }
+
+    fn ocean_arrival() -> (Boat, Snapshot, GridWorld, Vec3) {
+        let (mut s, mut w, _) = shore(100);
+        let goal = Vec3::new(0.5, 64., 53.5);
+        for x in -55..=55 {
+            for z in 1..100 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        for x in -5..=5 {
+            for z in 48..=58 {
+                w.set(BlockPos::new(x, 62, z), "water");
+            }
+        }
+        let mut b = Boat::default();
+        b.start(&s, &w, goal, true, true).unwrap();
+        b.id = Some(17);
+        b.recovery.deployed = b.id;
+        b.phase = Phase::Mount;
+        s.inventory = vec![None, Some(Item::new("iron_pickaxe", 1))];
+        s.air = 300;
+        s.max_air = 300;
+        let pos = Vec3::new(0.5, 63.6, 53.5);
+        ride(&mut s, pos, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        ride(&mut s, pos, 0.);
+        (b, s, w, pos)
+    }
+
+    #[test]
+    fn reached_column_continues_to_verified_stair_bank_for_recovery() {
+        let (mut b, mut s, w, pos) = ocean_arrival();
+        let goal = b.target;
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        assert_eq!(b.dock.unwrap().0, Vec3::new(0.5, 64., 100.5));
+        ride(&mut s, pos, 0.);
+        assert_eq!(b.tick(&s, &w).unwrap().forward, 1.);
+        let berth = Vec3::new(0.5, 63.6, 99.28);
+        ride(&mut s, berth, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        ride(&mut s, berth, 0.);
+        assert!(b.tick(&s, &w).unwrap().sneak);
+        assert_eq!(b.voyage.dismount.unwrap().0, "goal_bank");
+        assert_eq!(b.target, goal);
+        assert_eq!(b.voyage.destination, Some(goal));
+        s.pos = exit_position(berth, 63, 0.);
+        s.on_ground = true;
+        s.vehicle = None;
+        s.vehicle_id = None;
+        s.vehicle_yaw = None;
+        s.empty_boat_ids = vec![17];
+        s.entity_reach = 3.;
+        s.tick += 1;
+        assert!(crate::endgame::ocean::sea(&s, &w, goal).is_some());
+        assert!(!b.tick(&s, &w).unwrap().attack_click);
+        assert_eq!(b.phase, Phase::Recover);
+    }
+
+    #[test]
+    fn column_transfer_still_works_without_authority_pick_or_intact_bank() {
+        for reason in ["unowned", "worn", "collapsed", "stalled"] {
+            let (mut b, mut s, mut w, pos) = ocean_arrival();
+            match reason {
+                "unowned" => b.recovery.deployed = None,
+                "worn" => s.inventory[1].as_mut().unwrap().damage = 248,
+                _ => {
+                    assert!(!b.tick(&s, &w).unwrap().sneak);
+                    let bank = b.dock.unwrap().0;
+                    if reason == "collapsed" {
+                        w.set(bank.block().down(), "water");
+                    } else {
+                        s.tick += 81;
+                        ride(&mut s, pos, 0.);
+                        assert!(!b.tick(&s, &w).unwrap().sneak);
+                    }
+                    ride(&mut s, pos, 0.);
+                }
+            }
+            assert!(b.tick(&s, &w).unwrap().sneak, "{reason}");
+            assert!(b.dock.is_none());
+            assert_eq!(b.outcome, "column_dismount");
+        }
     }
 
     #[test]
