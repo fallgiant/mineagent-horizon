@@ -808,7 +808,7 @@ pub struct Endgame {
     recovery_until: Option<u64>,
     last_arena_health: f32,
     arena_hurt: Option<(u64, BlockPos)>,
-    live_dragon: Option<String>,
+    live_dragon_parts: Vec<(i32, String)>,
     witnessed_death: bool,
     next_volley: u64,
     next_flank: u64,
@@ -1313,6 +1313,7 @@ impl Endgame {
             self.ocean_cuts = 0;
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
+            self.live_dragon_parts.clear();
             return;
         }
         // Action handoffs may skip next() for most of a flight.
@@ -1332,32 +1333,48 @@ impl Endgame {
         // The native adapter has no hurt_time on some clients. Catch
         // health loss even if it happens between mission handoffs.
         if s.dimension.trim_start_matches("minecraft:") == "the_end" {
-            // The death flight can outlast a combat order. Track the
-            // transition independently for navigation only. Disappearance,
-            // a different UUID or an unavailable health value are insufficient.
-            if let Some(dragon) = s.entities.iter().find(|e| {
-                e.short_kind() == "ender_dragon"
-                    && !e.is_player
-                    && !e.uuid.is_empty()
-                    && e.alive
-                    && e.health.is_some_and(|h| h.is_finite() && h > 0.)
+            // The feed shares one health pool between the dragon and eight
+            // parts. The head can leave tracking before another observed part
+            // enters its death animation. Keep only the preceding snapshot's
+            // positive-health identities, never infer defeat from disappearance.
+            let mut live = false;
+            let mut count = 0;
+            for e in s.entities.iter().filter(|e| {
+                e.short_kind() == "ender_dragon" && !e.is_player && e.alive
             }) {
-                self.live_dragon = Some(dragon.uuid.clone());
+                live = true;
+                if e.uuid.is_empty() || !e.health.is_some_and(|h| h.is_finite() && h > 0.) {
+                    continue;
+                }
+                if let Some(part) = self.live_dragon_parts.get_mut(count) {
+                    part.0 = e.id;
+                    part.1.clone_from(&e.uuid);
+                } else {
+                    self.live_dragon_parts.push((e.id, e.uuid.clone()));
+                }
+                count += 1;
+                if count == 9 { break; }
+            }
+            if live {
                 self.witnessed_death = false;
-            } else if let Some(id) = self.live_dragon.take() {
-                self.witnessed_death = s.entity_by_uuid(&id).is_some_and(|e| {
+            } else if !self.live_dragon_parts.is_empty() {
+                self.witnessed_death = s.entities.iter().any(|e| {
                     e.short_kind() == "ender_dragon"
                         && !e.is_player
                         && !e.alive
                         && e.health == Some(0.)
+                        && self.live_dragon_parts.iter().any(|(id, uuid)| {
+                            e.id == *id && e.uuid.eq_ignore_ascii_case(uuid)
+                        })
                 });
             }
+            self.live_dragon_parts.truncate(count);
             if s.health + 0.5 < self.last_arena_health {
                 self.arena_hurt = Some((s.tick, s.feet()));
             }
             self.last_arena_health = s.health;
         } else {
-            self.live_dragon = None;
+            self.live_dragon_parts.clear();
             self.witnessed_death = false;
             self.last_arena_health = 0.;
             self.arena_hurt = None;
@@ -2920,6 +2937,42 @@ mod tests {
                 action.map(|(tool, _)| tool).as_deref(),
                 (case == 0).then_some("walk")
             );
+        }
+    }
+
+    #[test]
+    fn death_flight_can_follow_the_same_neck_after_the_head_unloads() {
+        for case in ["neck", "different_id", "new_uuid", "unknown", "live_part", "gap"] {
+            let mut s = player("the_end");
+            let mut w = GridWorld::flat();
+            let mut policy = Endgame::default();
+            s.entities = (226..=233).map(|id| {
+                let mut part = mob("ender_dragon", id);
+                part.health = Some(1.);
+                part
+            }).collect();
+            policy.observe(&s, &w);
+            let mut neck = s.entities[1].clone();
+            s.entities.clear();
+            if case == "gap" {
+                policy.observe(&s, &w);
+            }
+            neck.alive = false;
+            neck.health = Some(0.);
+            match case {
+                "different_id" => neck.id = 777,
+                "new_uuid" => neck.uuid = "replacement".into(),
+                "unknown" => neck.health = None,
+                "live_part" => s.entities.push(mob("ender_dragon", 229)),
+                _ => {}
+            }
+            s.entities.push(neck);
+            policy.observe(&s, &w);
+            s.entities.clear();
+            assert!(policy.next(&s, &w, &hint("observe")).is_none());
+            w.set(s.feet().offset(1, 0, 0), "end_portal");
+            let action = policy.next(&s, &w, &hint("observe"));
+            assert_eq!(action.map(|step| step.0).as_deref(), (case == "neck").then_some("walk"), "{case}");
         }
     }
 
