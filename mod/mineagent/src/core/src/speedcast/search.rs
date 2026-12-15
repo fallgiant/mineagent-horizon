@@ -351,7 +351,29 @@ fn survey(
         world,
         seen: RefCell::new(HashMap::new()),
     };
-    let nearby = leads(s, w, water);
+    let mut nearby = leads(s, w, water);
+    // A single row of shallow sources is useful with a diamond pick.
+    // Even/even sampling misses every odd row or column. Interleave a
+    // sparse offset lattice at floor height only, without consuming the
+    // minimum budget for distant probes and routes on rugged ground.
+    if purpose == Purpose::CoolEdge && nearby.is_empty() {
+        let f = s.feet();
+        'rows: for x in (-RADIUS + 1..RADIUS).step_by(2) {
+            for z in (-RADIUS + 1..RADIUS).step_by(2) {
+                if x * x + z * z > RADIUS * RADIUS || (x + z) % 4 != 0 {
+                    continue;
+                }
+                if w.seen.borrow().len() >= LIMIT - 4000 {
+                    break 'rows;
+                }
+                let p = f.offset(x, -1, z);
+                if source(w, p, false) {
+                    nearby.push(p);
+                }
+            }
+        }
+        nearby.sort_by_key(|p| p.dist_sqr(f));
+    }
     if let Some(route) = route(s, w, purpose, nearby, failed) {
         return (route.0 != s.feet()).then_some(route);
     }
@@ -375,7 +397,16 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
     let mut leads = Vec::new();
     let mut seen = HashSet::new();
     for radius in (24..=80).step_by(stride).chain((!water).then_some(80)) {
+        // Vary the lateral offset across cooling rings. Aligned probes
+        // miss an entire two-wide channel between multiples of three.
+        // Keep the same number of samples and the same radial limits.
+        let stagger = if purpose == Purpose::CoolEdge {
+            (radius / 3) % 3
+        } else {
+            0
+        };
         for side in (-radius..radius).step_by(stride) {
+            let side = side + stagger;
             for (a, b) in DIR {
                 if w.seen.borrow().len() >= LIMIT - 3000 {
                     return leads;
@@ -714,6 +745,45 @@ mod tests {
         sim.pos = at.bottom_center();
         let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
         assert_eq!(hint.s("operation"), Some("cool_pool"));
+    }
+
+    #[test]
+    fn conventional_search_finds_off_grid_cooling_channels_on_all_sides() {
+        for (dx, dz) in DIR {
+            for (start, width) in [(15, 1), (46, 2)] {
+                let mut sim = prep();
+                sim.give(0, "diamond_pickaxe", 1);
+                // No empty bucket or igniter is needed to cool the edge.
+                sim.inventory[3] = None;
+                for r in start..start + 10 {
+                    for side in 1..=width {
+                        sim.world.set(
+                            BlockPos::new(dx * r + dz * side, 63, dz * r - dx * side),
+                            "lava",
+                        );
+                    }
+                }
+                let first = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+                sim.pos = first.bottom_center();
+                if start > 32 {
+                    let next = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+                    sim.pos = next.bottom_center();
+                }
+                let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
+                assert_eq!(hint.s("operation"), Some("cool_pool"));
+                assert_eq!(hint.get("stand"), Some(&Json::from(sim.pos.block().arr())));
+                sim.pos = Vec3::new(0.5, 64., 0.5);
+                for side in -4..=4 {
+                    for y in 64..=67 {
+                        sim.world.set(
+                            BlockPos::new(8 * dx + dz * side, y, 8 * dz - dx * side),
+                            "stone",
+                        );
+                    }
+                }
+                assert!(Speedcast::mining_bank(&sim.snapshot(), &sim.world).is_none());
+            }
+        }
     }
 
     #[test]
