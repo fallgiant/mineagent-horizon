@@ -951,6 +951,13 @@ impl Brain {
 
     fn arbitrate(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
         let now = s.millis;
+        // Death evidence may be visible for just one tick while a reflex or
+        // mission escape owns input. Record it without delaying that controller.
+        if self.combat.observe_outcome(s) {
+            for (kind, data) in std::mem::take(&mut self.combat.events) {
+                self.event(&kind, data);
+            }
+        }
         // 1. Survival reflexes.
         let previous_refills = self.reflexes.refills;
         let reflex = if s.dead { None } else { self.reflexes.tick(s, world) };

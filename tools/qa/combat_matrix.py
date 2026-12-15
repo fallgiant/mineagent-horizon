@@ -26,6 +26,27 @@ KITS = {
 RANGED = {'bow', 'crossbow', 'trident'}
 
 
+def defeat_receipt(target, epoch, cursor):
+    # agent.wait returns at most 128 entries, while verification scans the
+    # whole retained ring. Fetch the matching event directly even in a busy fight.
+    proof = call('agent.verify', conditions=[dict(kind='entity_defeated', uuid=target['uuid'],
+                                                   epoch=epoch, afterEventId=cursor)])
+    if proof.get('passed') is not True:
+        return None
+    observed = proof['evidence'][0]['observed']
+    event_id = observed['id']
+    if event_id <= cursor or observed.get('type') != 'target_defeated':
+        return None
+    page = call('agent.wait', after=event_id - 1, all=True, limit=1)
+    if page.get('epoch') != epoch or page.get('events') != [observed]:
+        return None
+    dead = observed['data']['target']
+    if (dead.get('id') == target['id'] and dead.get('uuid') == target['uuid']
+            and dead.get('type') == target['type'] and dead.get('health') == 0):
+        return event_id
+    return None
+
+
 def run(mode, style, mob, timeout):
     guard(INSTANCE)
     arena()
@@ -65,7 +86,7 @@ def run(mode, style, mob, timeout):
     started = call('combat.start_entity', uuid=uid, seconds=timeout, mode=mode, style=style)
     if not started.get('active') or initial['epoch'] != started['epoch']:
         raise RuntimeError(f'order rejected {started}')
-    cursor = initial['cursor']
+    cursor = max(initial['cursor'], started['afterEventId'])
     start = time.monotonic()
     low = state()['health']
     tactics, styles, held = set(), set(), set()
@@ -84,15 +105,8 @@ def run(mode, style, mob, timeout):
         if not end['active'] or low <= 0:
             break
         time.sleep(.12)
-    events = call('agent.wait', after=cursor, all=True, limit=128)
-    won = events['epoch'] == initial['epoch'] and any(
-        e['type'] == 'target_defeated' and e['id'] > cursor
-        and e['data']['target']['uuid'] == uid and e['data']['target']['id'] == target['id']
-        and e['data']['target'].get('health') == 0
-        for e in events['events'])
-    proof = call('agent.verify', conditions=[dict(kind='entity_defeated', uuid=uid,
-                                                  epoch=initial['epoch'], afterEventId=cursor)])
-    won = won and proof.get('passed') is True
+    receipt = defeat_receipt(target, initial['epoch'], cursor)
+    won = receipt is not None
     if won and sampled[-1] != 0:
         sampled.append(0)
     final_hp = state()['health']
@@ -115,7 +129,7 @@ def run(mode, style, mob, timeout):
         technique = clicks > 0 and spent['cobweb'] > 0
     elif style == 'shield':
         technique = 'block' in tactics and attacks > 0
-    return dict(mode=mode, style=style, mob=mob, id=target['id'], victory=won,
+    return dict(mode=mode, style=style, mob=mob, id=target['id'], victory=won, defeatEvent=receipt,
                 technique=technique, minimumHealth=low, finalHealth=final_hp, targetHealth=sampled,
                 seconds=round(time.monotonic() - start, 2), attacks=attacks,
                 crits=end['crits'] - current['crits'], releases=releases, clicks=clicks,

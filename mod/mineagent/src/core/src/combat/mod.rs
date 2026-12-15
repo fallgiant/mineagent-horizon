@@ -62,6 +62,22 @@ enum Crit {
     Rising { since: u64 },
 }
 
+// A network ID alone can be reused. Keep evidence only for an uninterrupted
+// sighting of one living target during the current order.
+struct Life {
+    id: i32,
+    uuid: String,
+    kind: String,
+    dimension: String,
+    health: f32,
+}
+
+impl Life {
+    fn matches(&self, s: &Snapshot, target: &EntityInfo) -> bool {
+        self.id == target.id && self.uuid == target.uuid && self.kind == target.kind && self.dimension == s.dimension
+    }
+}
+
 pub struct Combat {
     pub order: Option<CombatOrder>,
     /// A paused round (`combat.stop({})`) keeps a continuous order for later.
@@ -81,7 +97,7 @@ pub struct Combat {
     pub crits: u64,
     pub target_id: Option<i32>,
     target_last_seen: Option<(u64, Vec3)>,
-    target_min_health: f32,
+    life: Option<Life>,
     pub state: &'static str,
     pub movement: &'static str,
     pub events: Vec<(String, Json)>,
@@ -114,7 +130,7 @@ impl Default for Combat {
             crits: 0,
             target_id: None,
             target_last_seen: None,
-            target_min_health: f32::MAX,
+            life: None,
             state: "idle",
             movement: "idle",
             events: Vec::new(),
@@ -140,6 +156,7 @@ impl Combat {
     }
 
     pub fn start(&mut self, order: CombatOrder) {
+        self.life = None;
         self.order = Some(order);
         self.paused = false;
         self.reset_round();
@@ -148,6 +165,7 @@ impl Combat {
 
     /// `combat.stop`: pause the round; `cancel_continuous` drops the order entirely.
     pub fn stop(&mut self, cancel_continuous: bool, reason: &str) {
+        self.life = None;
         let continuous = self.order.as_ref().is_some_and(|o| o.continuous);
         if cancel_continuous || !continuous || !continuous_retains(reason) {
             if self.order.take().is_some() {
@@ -185,7 +203,6 @@ impl Combat {
         self.crit = Crit::None;
         self.target_id = None;
         self.target_last_seen = None;
-        self.target_min_health = f32::MAX;
         self.nav.stop();
         self.nav_goal_at = None;
         self.state = "idle";
@@ -322,6 +339,7 @@ impl Combat {
             return None;
         }
         if s.dead || !s.in_world {
+            self.life = None;
             if let Some(o) = &self.order {
                 if !o.continuous {
                     // Single fights never restart after death.
@@ -332,34 +350,24 @@ impl Combat {
             self.reset_round();
             return None;
         }
-        // Target selection skips the dead, so the kill must be seen here, during the death
-        // animation, before the entity is removed and would read as lost.
-        if let Some(dead) = self
-            .target_id
-            .and_then(|id| s.entity(id))
-            .filter(|e| !e.alive || e.health.is_some_and(|h| h <= 0.0))
-            .cloned()
-        {
-            return self.defeated(s, &dead);
+        // Direct simulator users call Combat::tick without Brain arbitration.
+        if self.observe_outcome(s) {
+            return None;
         }
         let target = self.choose_target(s, trust).cloned();
         let Some(mut target) = target else {
             return self.lost_target(s, world);
         };
+        if target.health.is_some_and(|hp| !hp.is_finite() || hp <= 0.0) {
+            return self.lost_target(s, world);
+        }
         if self.target_id != Some(target.id) {
             self.reset_round();
             self.target_id = Some(target.id);
-            self.target_min_health = f32::MAX;
             self.cadence.reset();
         }
         self.motion.observe(s.tick, &mut target);
         self.target_last_seen = Some((s.millis, target.pos));
-        if let Some(h) = target.health {
-            if h <= 0.0 {
-                return self.defeated(s, &target);
-            }
-            self.target_min_health = self.target_min_health.min(h);
-        }
         let mut c = Controls {
             active: true,
             ..Controls::idle()
@@ -738,28 +746,55 @@ impl Combat {
         }
     }
 
-    fn defeated(&mut self, s: &Snapshot, target: &EntityInfo) -> Option<Controls> {
-        let info = Json::obj().with("target", target.to_json(s.pos)).with("attacks", self.attacks);
-        if let Some(o) = self.order.as_mut() {
-            if o.target.matches(target) {
-                o.kills += 1;
-                o.rounds += 1;
-                if o.continuous {
-                    self.events.push(("target_defeated".into(), info.with("continuousRetained", true)));
-                    self.reset_round();
-                    return None;
-                }
-                self.events.push(("target_defeated".into(), info));
-                self.order = None;
-                self.reset_round();
-                return None;
+    /// Observe a terminal health transition even while fire escape or another
+    /// higher-priority controller owns input. Never act on the player here.
+    /// Returns true only when a new receipt was emitted.
+    pub fn observe_outcome(&mut self, s: &Snapshot) -> bool {
+        let Some(order) = self.order.as_mut() else { return false };
+        if self.paused || !s.in_world || s.dead || order.deadline_ms.is_some_and(|d| s.millis >= d) {
+            self.life = None;
+            return false;
+        }
+        let Some(target) = s.entities.iter().find(|e| order.target.matches(e)) else {
+            // A despawn, unload or out-of-range target cannot prove a death.
+            self.life = None;
+            return false;
+        };
+        if self.life.as_ref().is_some_and(|life| !life.matches(s, target)) {
+            self.life = None;
+        }
+        if target.alive && let Some(health) = target.health.filter(|hp| hp.is_finite() && *hp > 0.0) {
+            if let Some(life) = &mut self.life {
+                life.health = health;
+            } else {
+                self.life = Some(Life {
+                    id: target.id,
+                    uuid: target.uuid.clone(),
+                    kind: target.kind.clone(),
+                    dimension: s.dimension.clone(),
+                    health,
+                });
             }
+            return false;
         }
-        if self.defense.is_some_and(|(id, _)| id == target.id) {
-            self.defense = None;
+        // A missing health read or alive=false alone is not a kill signal.
+        // The native feed normalizes a confirmed death animation to zero HP.
+        if target.health != Some(0.0) { return false; }
+        let Some(life) = self.life.take() else { return false };
+        let mut info = Json::obj()
+            .with("target", target.to_json(s.pos))
+            .with("healthBefore", life.health)
+            .with("attacks", self.attacks);
+        order.kills += 1;
+        order.rounds += 1;
+        if order.continuous {
+            info.set("continuousRetained", true);
+        } else {
+            self.order = None;
         }
+        self.events.push(("target_defeated".into(), info));
         self.reset_round();
-        None
+        true
     }
 
     fn lost_target(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<Controls> {
@@ -872,6 +907,112 @@ mod tests {
             targeting_me: true,
             ..Default::default()
         }
+    }
+
+    fn receipt_fixture(continuous: bool) -> (Combat, Snapshot) {
+        let mut combat = Combat::default();
+        combat.start(CombatOrder {
+            request_id: None,
+            target: TargetSpec::Entity("z-7".into()),
+            continuous,
+            started_ms: 0,
+            deadline_ms: Some(30_000),
+            rounds: 0,
+            kills: 0,
+            allow_aerial: false,
+        });
+        let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.entities.push(zombie(7, Vec3::new(2.5, 64., 0.5)));
+        (combat, s)
+    }
+
+    #[test]
+    fn fire_reflex_keeps_input_and_does_not_lose_one_tick_death_evidence() {
+        let (_, mut s) = receipt_fixture(false);
+        let mut brain = crate::brain::Brain::new("qa", "fight-session".into());
+        let world = GridWorld::flat();
+        let started = brain.call("combat.start_entity",
+            &Json::obj().with("uuid", "z-7").with("mode", "insane").with("style", "fire"),
+            &s, &world);
+        assert_eq!(started.b("active"), Some(true));
+        let cursor = started.i("afterEventId").unwrap();
+        brain.tick(&s, &world);
+        s.on_fire = true;
+        s.tick += 1;
+        s.millis += 450;
+        s.entities[0].health = Some(0.884);
+        brain.tick(&s, &world);
+        // A particularly busy frame only exposes the terminal health once.
+        s.tick += 1;
+        s.millis += 850;
+        s.entities[0].alive = false;
+        s.entities[0].health = Some(0.);
+        let controls = brain.tick(&s, &world);
+        assert!(brain.reflexes.active.is_some() && !controls.attack_click);
+        assert!(brain.combat.order.is_none());
+        s.entities.clear();
+        s.tick += 1;
+        s.millis += 400;
+        brain.tick(&s, &world);
+        let receipts: Vec<_> = brain.events.events.iter().filter(|e| e.kind == "target_defeated").collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].data.f("healthBefore"), Some(0.884_f32 as f64));
+        let condition = Json::obj().with("kind", "entity_defeated").with("uuid", "z-7")
+            .with("epoch", "fight-session").with("afterEventId", cursor);
+        let proof = brain.call("agent.verify", &Json::obj().with("conditions", vec![condition]), &s, &world);
+        assert_eq!(proof.b("passed"), Some(true));
+    }
+
+    #[test]
+    fn no_defeat_when_an_entity_despawns_or_identity_changes() {
+        for case in ["missing", "unknown_hp", "positive_hp", "new_id", "new_uuid", "new_kind",
+                     "dimension", "expired", "never_alive", "returned_dead", "cancelled", "bot_dead"] {
+            let (mut combat, mut s) = receipt_fixture(false);
+            let world = GridWorld::flat();
+            if case != "never_alive" {
+                combat.tick(&s, &world, &NoTrust);
+            }
+            s.entities[0].alive = false;
+            s.entities[0].health = Some(0.);
+            match case {
+                "missing" => s.entities.clear(),
+                "unknown_hp" => s.entities[0].health = None,
+                "positive_hp" => s.entities[0].health = Some(10.),
+                "new_id" => s.entities[0].id = 8,
+                "new_uuid" => s.entities[0].uuid = "someone-else".into(),
+                "new_kind" => s.entities[0].kind = "minecraft:pig".into(),
+                "dimension" => s.dimension = "minecraft:the_nether".into(),
+                "expired" => s.millis = 30_000,
+                "returned_dead" => {
+                    let removed = s.entities.pop().unwrap();
+                    combat.tick(&s, &world, &NoTrust);
+                    s.entities.push(removed);
+                }
+                "cancelled" => combat.stop(true, "cancel"),
+                "bot_dead" => s.dead = true,
+                _ => {}
+            }
+            combat.tick(&s, &world, &NoTrust);
+            assert!(!combat.events.iter().any(|(name, _)| name == "target_defeated"), "{case}");
+        }
+    }
+
+    #[test]
+    fn continuous_rounds_count_once_per_positive_to_zero_transition() {
+        let (mut combat, mut s) = receipt_fixture(true);
+        for round in 1..=2 {
+            s.entities[0].alive = true;
+            s.entities[0].health = Some(20.);
+            assert!(!combat.observe_outcome(&s));
+            s.entities[0].alive = false;
+            s.entities[0].health = Some(0.);
+            assert!(combat.observe_outcome(&s));
+            for _ in 0..20 {
+                assert!(!combat.observe_outcome(&s));
+            }
+            assert_eq!(combat.order.as_ref().unwrap().kills, round);
+        }
+        assert_eq!(combat.events.iter().filter(|(name, _)| name == "target_defeated").count(), 2);
     }
 
     #[test]
