@@ -474,6 +474,58 @@ def diagnostics(status, player, last, cells):
         return None
 
 
+class DragonContact:
+    """Passive samples, not a hit ledger. Campaign, combat and boss clocks differ."""
+    def __init__(self):
+        self.previous = None
+
+    def sample(self, boss, last, combat):
+        try:
+            root = boss.get('id')
+            if type(root) is not int or root <= 0:
+                self.previous = None
+                return None
+            order = ((combat.get('order') or {}).get('target') or {}).get('entity')
+            # Do not serialize arbitrary UUIDs or names from non-dragon orders.
+            def part(value):
+                return {str(root+i): name for i,name in enumerate(('root','head','neck'))}.get(str(value))
+            current = part(order)
+            last = last or {}
+            plan = (last.get('lastPlanSnapshot') or {}).get('tick')
+            reference = part((last.get('next') or {}).get('uuid'))
+            contact = combat.get('dragonContact') or {}
+            previous = self.previous if self.previous and self.previous[0] == root else None
+            old = previous[1] if previous else None
+            self.previous = (root, current)
+            if not (current or old or reference or boss.get('phase') in (2,3,*PERCH)):
+                return None
+            # Never project the boss center onto a missing part. Only accept
+            # the matching network ID from the current native snapshot.
+            boxes = {}
+            for key, identifier in [('head',root+1),('neck',root+2)]:
+                rows = [p for p in contact.get('parts',[]) if p.get('id') == identifier]
+                if len(rows) != 1:
+                    continue
+                row = rows[0]
+                distance = row['distance']
+                if len(row['pos']) == 3 and distance >= 0 and row['width'] > 0 and row['height'] > 0:
+                    boxes[key] = dict(id=identifier, pos=[round(x,3) for x in row['pos']],
+                                      size=[row['width'],row['height']], distance=round(distance,4),
+                                      withinReach=distance <= contact['reach'])
+            sample = dict(tick=contact.get('tick'), phase=contact.get('phase'),
+                          planTick=plan, reference=reference, order=current, target=part(combat.get('targetId')),
+                          sampledOrderChange=[old,current] if old != current else None,
+                          movement=combat.get('movementState'), releases=combat.get('rangedReleases'),
+                          picked=part(contact.get('crosshairId')), **boxes)
+            sample.update({k:contact[k] for k in ('eye','reach','crosshairId','held','strength','usingItem')
+                           if k in contact})
+            json.dumps(sample, allow_nan=False)
+            return sample
+        except (TypeError, AttributeError, KeyError, ValueError, OverflowError):
+            self.previous = None
+            return None
+
+
 class CycleStop:
     """Latch a disqualification, never a provisional success or transient hazard."""
     def __init__(self, recorder):
@@ -520,6 +572,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
     check(start.get('active'), start)
     seen, burning, cleared = {}, set(), set()
     hp, island, exit_seen = [], False, False
+    contact = None if cycle else DragonContact()
     while True:
         st = verify(epoch)
         c = call('agent.campaign_status')
@@ -591,7 +644,8 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
              target=(combat.get('order') or {}).get('target'), attacks=combat.get('attacks'),
              targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
              attackState=combat.get('attackState'),
-             observations=diagnostics(status, p, c.get('lastResult'), podium))
+             observations=diagnostics(status, p, c.get('lastResult'), podium),
+             **(dict(dragonContact=contact.sample(boss, c.get('lastResult'), combat)) if contact else {}))
         early = stop_failed is not None and stop_failed.update(elapsed, cleared, c.get('dragonCycle'))
         # Screen and campaign replies are sampled from different ticks.
         # Keep auditing during a bounded handoff between the two.

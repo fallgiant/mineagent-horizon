@@ -653,7 +653,33 @@ impl Brain {
                 self.combat.self_defense = a.b("enabled").unwrap_or(true);
                 Json::obj().with("selfDefense", self.combat.self_defense)
             }
-            "combat.get_status" => self.combat.status_json(),
+            "combat.get_status" => {
+                let mut status = self.combat.status_json();
+                // Passive End diagnostics from the same client snapshot. The
+                // scorer joins multipart IDs to the separately observed boss.
+                if s.integrated && s.dimension == "minecraft:the_end" {
+                    let eye = s.eye();
+                    let parts = s.entities.iter()
+                        .filter(|e| !e.is_player && e.short_kind() == "ender_dragon"
+                            && e.pos.is_finite() && e.width > 0. && e.height > 0.)
+                        .take(9)
+                        .map(|e| Json::obj().with("id", e.id).with("pos", e.pos.arr())
+                            .with("width", e.width).with("height", e.height)
+                            .with("distance", e.aabb().distance_sqr(eye).sqrt()))
+                        .collect::<Vec<_>>();
+                    let picked = match &s.crosshair {
+                        Some(crate::snapshot::Crosshair::Entity { id }) => Some(*id),
+                        _ => None,
+                    };
+                    status.set("dragonContact", Json::obj().with("tick", s.tick)
+                        .with("phase", s.dragon_phase).with("parts", parts)
+                        .with("reach", if s.entity_reach > 0. { s.entity_reach } else { 3. })
+                        .with("eye", eye.arr()).with("crosshairId", picked)
+                        .with("held", s.held().map(|it| it.short()))
+                        .with("strength", s.attack_strength).with("usingItem", s.using_item));
+                }
+                status
+            }
             "inventory.survival_readiness" => readiness(s, &Requirements::from_json(a.get("requirements").unwrap_or(a))),
             "inventory.organize_survival" => {
                 let ops = organize_plan(s);
@@ -1281,6 +1307,36 @@ mod tests {
         let mut b = Brain::new("test", "epoch-1".into());
         b.trust.trusted_usernames = vec!["Owner".into()];
         b
+    }
+
+    #[test]
+    fn combat_status_exposes_observed_dragon_boxes_only_in_local_end() {
+        use crate::snapshot::{Crosshair, EntityInfo};
+        let mut b = brain();
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0., 64., 0.));
+        let mut s = sim.snapshot();
+        s.eye_height = 1.62;
+        s.crosshair = Some(Crosshair::Entity { id: 82 });
+        s.entities = [(81, 1.), (82, 3.)].into_iter().map(|(id, size)| EntityInfo {
+            id, kind: "minecraft:ender_dragon".into(), pos: Vec3::new(4., 65., 0.),
+            width: size, height: size, ..Default::default()
+        }).collect();
+        for (local, dim) in [(true, "minecraft:overworld"), (false, "minecraft:the_end"),
+                             (true, "minecraft:the_end")] {
+            s.integrated = local;
+            s.dimension = dim.into();
+            let status = b.call("combat.get_status", &Json::obj(), &s, &sim.world);
+            let contact = status.get("dragonContact");
+            if !local || dim != "minecraft:the_end" {
+                assert!(contact.is_none());
+                continue;
+            }
+            let observed = contact.unwrap();
+            assert_eq!(observed.i("crosshairId"), Some(82));
+            let parts = observed.get("parts").unwrap().as_array().unwrap();
+            assert_eq!(parts[0].f("distance"), Some(3.5));
+            assert_eq!(parts[1].f("distance"), Some(2.5));
+        }
     }
 
     #[test]

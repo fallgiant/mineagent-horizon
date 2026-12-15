@@ -133,6 +133,46 @@ class ServerEvidence(unittest.TestCase):
             self.assertTrue(arena.emit.call_args.kwargs['serverDamage']['available'])
 
 
+class DragonContactTests(unittest.TestCase):
+    def test_order_and_target_are_independent_of_plan_and_client_phase(self):
+        contact = arena.DragonContact()
+        boss = dict(id=226,phase=3,position=[1,60,1])
+        last = dict(next=dict(uuid='227'),lastPlanSnapshot=dict(tick=150))
+        rows = [dict(id=226+i,pos=[x,65,0],width=size,height=size,distance=d)
+                for i,x,size,d in [(0,1,16,0),(1,3.5,1,3.00001),(2,4,3,2.5),(3,1,5,0)]]
+        combat = dict(order=dict(target=dict(entity='228')),targetId=227, rangedReleases=4,
+                      dragonContact=dict(tick=154,phase=6,parts=rows,crosshairId=228,reach=3))
+        with patch.object(arena,'ctl') as ctl, patch.object(arena,'call') as call, \
+                patch.object(arena.time,'monotonic') as clock:
+            seen = contact.sample(boss,last,combat)
+            self.assertEqual((seen['tick'],seen['planTick'],seen['phase']), (154,150,6))
+            self.assertEqual((seen['order'],seen['target'],seen['reference'],seen['picked']),
+                             ('neck','head','head','neck'))
+            self.assertEqual(seen['head']['id'],227)
+            self.assertFalse(seen['head']['withinReach'])
+            self.assertTrue(seen['neck']['withinReach'])
+            self.assertEqual(seen['neck']['distance'],2.5)
+            self.assertEqual(seen['sampledOrderChange'],[None,'neck'])
+            self.assertIsNone(contact.sample(boss,last,combat)['sampledOrderChange'])
+            self.assertEqual(contact.sample(boss,last,{})['sampledOrderChange'],['neck',None])
+            ctl.assert_not_called()
+            call.assert_not_called()
+            clock.assert_not_called()
+
+    def test_missing_duplicate_wrong_or_malformed_parts_do_not_borrow_boss_geometry(self):
+        contact = arena.DragonContact()
+        boss = dict(id=226,phase=6,position=[0,65,0])
+        row = dict(id=227,pos=[1,65,0],width=1,height=1,distance=0.5)
+        for parts in [[],[row,row],[dict(row,id=226)],[dict(row,id=231)]]:
+            observed = contact.sample(boss,{},dict(dragonContact=dict(parts=parts,reach=3)))
+            self.assertNotIn('head',observed)
+            self.assertNotIn('neck',observed)
+        for parts in [[None],[dict(id=227)],[dict(row,distance=float('inf'))]]:
+            self.assertIsNone(contact.sample(boss,{},dict(dragonContact=dict(parts=parts,reach=3))))
+        self.assertIsNone(contact.sample({},None,{}))
+        self.assertIsNone(contact.sample(dict(id=226,phase=1),{},{}))
+
+
 class ClientEvidence(unittest.TestCase):
     def test_no_extra_poll_or_identity_leak(self):
         status=dict(ticks=14, player=dict(position=[0,65,0],velocity=[.5,0,.1],food=10),
