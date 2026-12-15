@@ -88,6 +88,7 @@ pub(super) struct Campaign {
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
     lake_legs: u32,
+    lava_start: Option<u32>,
     lake_recovery: LakeRecovery,
     ore_surveys: Vec<BlockPos>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
@@ -100,8 +101,32 @@ impl Campaign {
         self.stages.get(self.index).is_some_and(|stage| self.gravel.available(s,w,next,stage))
     }
 
+    const DEFAULT_LAKE_LEGS: u32 = 48;
+
+    // A gravel search and the trip to a river can consume most of the
+    // default survey before the first lava leg. Grant the remaining trip
+    // its own allowance exactly once, based on actual carried supplies.
+    // A refill, interrupted forage, death or dimension change cannot renew it.
+    fn observe_lava_supplies(&mut self, s: &Snapshot, args: &Json) {
+        if self.lava_start.is_some() || self.lake_legs > Self::DEFAULT_LAKE_LEGS
+            || args.get("lakeSearchLegs").is_some() || args.b("surveyLakes") == Some(false)
+            || args.b("explore") == Some(false) || args.b("speedcast") == Some(false)
+            || !matches!(args.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        {
+            return;
+        }
+        let has = |id: &str| s.inventory.iter().take(36).flatten().any(|i|
+            i.short() == id && i.count > 0 && i.durability_left() != Some(0));
+        if has("water_bucket") && has("bucket") && has("flint_and_steel") {
+            self.lava_start = Some(self.lake_legs);
+        }
+    }
+
     fn survey_lakes(&self, args: &Json) -> bool {
-        let budget = args.i("lakeSearchLegs").unwrap_or(48) as u32;
+        // An explicit limit is always an aggregate stage cap, including 0.
+        let budget = args.i("lakeSearchLegs").map(|n| n as u32)
+            .unwrap_or(Self::DEFAULT_LAKE_LEGS + self.lava_start.unwrap_or(0));
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
             && self.lake_legs < budget && self.lake_recovery.retries < LakeRecovery::LIMIT
     }
@@ -372,6 +397,7 @@ impl Brain {
             speedcast: Default::default(),
             cast_after: 0,
             lake_legs: 0,
+            lava_start: None,
             lake_recovery: Default::default(),
             ore_surveys: Vec::new(),
             surface_surveys: VecDeque::new(),
@@ -1011,6 +1037,7 @@ impl Brain {
         // Bound surface detours independently of the total campaign budget.
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {
+            c.observe_lava_supplies(s, &args);
             args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
@@ -1121,6 +1148,7 @@ impl Brain {
         c.retries = 0;
         c.stage_failures = 0;
         c.lake_legs = 0;
+        c.lava_start = None;
         c.entered = false;
         c.last_failure.clear();
         c.phase = "planning";
@@ -1487,7 +1515,7 @@ impl Brain {
                 surface_walk = Some(moves);
                 strategy = if ids[0]=="gravel" { "approach_gravel" } else { "approach_bank" };
             } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
-                .then(|| if (seek_bank || (seek_lake && ids.contains(&"lava"))) && !food_search {
+                .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
                 } else {
                     c.forage.frontier(s, w, c.heading, span, exit)
@@ -3666,6 +3694,37 @@ mod tests {
     }
 
     #[test]
+    fn bucket_survey_keeps_its_course_when_prey_appears() {
+        let route = |herd: bool| {
+            let (mut b, mut s, w) = fixture();
+            s.inventory[0] = Some(Item::new("bucket", 2));
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let hint = Json::obj().with("kind", "scout").with("seekLake", true)
+                .with("lookFor", vec!["minecraft:water"]);
+            let mut path = Vec::new();
+            for i in 0..4 {
+                if herd && i == 1 {
+                    s.entities.push(EntityInfo {
+                        id: 22, uuid: "22".into(), kind: "minecraft:cow".into(), alive: true,
+                        width: 0.9, height: 1.4, pos: s.pos.add(Vec3::new(-19., 0., 0.)), ..Default::default()
+                    });
+                }
+                c.last = Json::obj();
+                b.scout(&mut c, &s, &w, &stage, &hint);
+                let Some(Goal::Block(dest)) = b.nav.goal.clone() else { panic!("expected dry tread") };
+                assert!(!b.nav.settings.allow_water && !b.nav.settings.allow_place);
+                path.push(dest);
+                s.pos = dest.bottom_center();
+                s.tick += 100;
+            }
+            path
+        };
+        assert_eq!(route(false), route(true));
+    }
+
+    #[test]
     fn conventional_lava_search_holds_a_dry_bearing_past_a_herd() {
         let (mut b, mut s, w) = fixture();
         s.inventory[0] = Some(Item::new("water_bucket", 1));
@@ -4186,5 +4245,51 @@ mod tests {
         let old = c.last.get("destination").cloned();
         b.scout(&mut c, &s, &w, &stage, &hint);
         assert_ne!(old, c.last.get("destination").cloned());
+    }
+
+    #[test]
+    fn default_lava_budget_starts_once_after_the_river_and_keeps_explicit_caps() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 24; // seven gravel legs and seventeen water legs
+        s.inventory[0] = Some(Item::new("bucket", 2));
+        s.inventory[1] = Some(Item::new("flint_and_steel", 1));
+        c.observe_lava_supplies(&s, &stage);
+        assert_eq!(c.lava_start, None);
+        s.inventory[0] = Some(Item::new("bucket", 1));
+        s.inventory[2] = Some(Item::new("water_bucket", 1));
+        for cap in [0, 24, 48] {
+            let explicit = stage.clone().with("lakeSearchLegs", cap);
+            c.observe_lava_supplies(&s, &explicit);
+            assert_eq!(c.lava_start, None);
+            assert_eq!(c.survey_lakes(&explicit), cap > 24);
+        }
+        c.observe_lava_supplies(&s, &stage);
+        assert_eq!(c.lava_start, Some(24));
+        c.lake_legs = 48;
+        assert!(c.survey_lakes(&stage));
+        assert!(!c.survey_lakes(&stage.clone().with("lakeSearchLegs", 48)));
+        c.lake_recovery.retries = LakeRecovery::LIMIT;
+        assert!(!c.survey_lakes(&stage));
+        c.reset_stage_routes();
+        c.lake_legs = 71;
+        s.inventory[2] = None;
+        c.observe_lava_supplies(&s, &stage);
+        s.inventory[2] = Some(Item::new("water_bucket", 1));
+        c.observe_lava_supplies(&s, &stage);
+        assert!(c.survey_lakes(&stage));
+        c.lake_legs = 72;
+        assert!(!c.survey_lakes(&stage));
+        b.checkpoint(&mut c, &s, Json::obj());
+        assert_eq!(c.lava_start, None);
+        assert_eq!(c.lake_legs, 0);
+        c.lake_legs = 48;
+        assert!(!c.survey_lakes(&stage));
+        c.observe_lava_supplies(&s, &stage);
+        assert!(c.survey_lakes(&stage));
+        c.lake_legs = 96;
+        assert!(!c.survey_lakes(&stage));
     }
 }
