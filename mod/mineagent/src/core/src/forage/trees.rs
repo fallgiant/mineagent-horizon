@@ -68,7 +68,78 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
     seen
 }
 
+#[derive(Default)]
+pub(super) struct Memory {
+    probe: Option<u64>,
+    logs: Vec<Witness>,
+}
+
+struct Witness {
+    log: BlockPos,
+    id: String,
+    stance: BlockPos,
+    tick: u64,
+    legs: u8,
+    previous: Option<BlockPos>,
+}
+
 impl Forage {
+    /// Keep a handful of actual harvest positions, including the newly exposed
+    /// log above a partially cut trunk. Never infer timber from leaves.
+    pub(crate) fn observe_timber(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        let mem = &mut self.timber;
+        if !s.in_world
+            || s.dead
+            || mem.probe.is_some_and(|t| s.tick < t)
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        {
+            *mem = Memory::default();
+            return;
+        }
+        if mem.probe.is_some_and(|t| s.tick - t < 8) || !s.on_ground || s.vehicle_id.is_some() {
+            return;
+        }
+        mem.probe = Some(s.tick);
+        let stance = s.feet();
+        if stance.y < 48
+            || !can_survey(s, w, None)
+            || near_threat(s, s.pos)
+            || !w
+                .block(stance.down())
+                .is_some_and(|b| !b.id.ends_with("_leaves") && !b.id.ends_with("_log"))
+        {
+            return;
+        }
+        for x in -1..=1 {
+            for z in -1..=1 {
+                for y in 0..=5 {
+                    let log = stance.offset(x, y, z);
+                    let Some(b) = w.block(log) else { continue };
+                    if !b.id.ends_with("_log")
+                        || b.id.starts_with("stripped_")
+                        || interact::exposed_hit(w, s.eye(), log).is_none()
+                    {
+                        continue;
+                    }
+                    mem.logs
+                        .retain(|old| old.log.x != log.x || old.log.z != log.z);
+                    if mem.logs.len() == 6 {
+                        mem.logs.remove(0);
+                    }
+                    mem.logs.push(Witness {
+                        log,
+                        id: b.id,
+                        stance,
+                        tick: s.tick,
+                        legs: 0,
+                        previous: None,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
     /// Return a dry Goal::Block waypoint toward a visible requested tree.
     /// Pass the campaign's normalized lookFor IDs. None leaves exploration
     /// to the caller, including when the only tree is across a river.
@@ -85,6 +156,9 @@ impl Forage {
         }
         let origin = s.feet();
         let ctx = dry_context(w);
+        // Compare full route costs, not straight-line distances. A nearby
+        // canopy on the wrong side of a ravine can be an expensive detour.
+        let mut candidates = Vec::new();
         for p in sightings(s, w, logs) {
             // Search for ground beside the sighting, never for a path onto
             // the trunk itself. Include the downhill side of tall canopies.
@@ -114,7 +188,46 @@ impl Forage {
             if stands.is_empty() {
                 continue;
             }
-            let route = path::plan(&ctx, origin, &Goal::Any(stands), 800);
+            let canopy = w.block(p).is_some_and(|b| b.id.ends_with("_leaves"));
+            candidates.push((p, Goal::Any(stands), canopy, None));
+        }
+        // Recheck only witnessed coordinates. A stale, unloaded or occluded
+        // remnant cannot justify a return trip. At most one extra path search.
+        self.timber.logs.retain(|t| {
+            s.tick >= t.tick
+                && s.tick - t.tick <= 12_000
+                && t.legs < 8
+                && w.block(t.log).is_some_and(|b| b.id == t.id)
+        });
+        let eye = s.eye().sub(s.pos);
+        if let Some((i, t)) = self
+            .timber
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let d = t.stance.dist_sqr(origin);
+                (16..=96 * 96).contains(&d)
+                    && t.previous.is_none_or(|prev| d < t.stance.dist_sqr(prev))
+                    && logs
+                        .iter()
+                        .any(|id| id.trim_start_matches("minecraft:") == t.id)
+                    && safe(w, t.stance)
+                    && !near_threat(s, t.log.center())
+                    && interact::exposed_hit(w, t.stance.bottom_center().add(eye), t.log).is_some()
+            })
+            .min_by_key(|(_, t)| t.stance.dist_sqr(origin))
+        {
+            candidates.push((t.log, Goal::Block(t.stance), false, Some(i)));
+        }
+        let mut best = None;
+        for (p, goal, canopy, remembered) in candidates {
+            let route = path::plan(
+                &ctx,
+                origin,
+                &goal,
+                if remembered.is_some() { 1600 } else { 800 },
+            );
             if !safe_route(s, w, &route) {
                 continue;
             }
@@ -143,12 +256,22 @@ impl Forage {
                             .take(3)
                             .any(|old| old.dist_sqr(q) <= 1)))
             {
-                self.record_survey(s);
-                self.last_choice = Some(q);
-                return Some(q);
+                // Ten blocks' worth of uncertainty for foliage alone, in ticks.
+                let cost = route.cost + if canopy { 36. } else { 0. };
+                if best.is_none_or(|(old, _, _)| cost < old) {
+                    best = Some((cost, q, remembered));
+                }
             }
         }
-        None
+        let (_, q, remembered) = best?;
+        if let Some(i) = remembered {
+            let t = &mut self.timber.logs[i];
+            t.previous = Some(origin);
+            t.legs += 1;
+        }
+        self.record_survey(s);
+        self.last_choice = Some(q);
+        Some(q)
     }
 }
 
@@ -214,5 +337,82 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn a_witnessed_overhead_log_guides_a_dry_return_after_mining() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let p = BlockPos::new(0, 67, 0);
+        sim.world.set(p, "oak_log");
+        let mut s = sim.snapshot();
+        let mut f = Forage::default();
+        f.observe_timber(&s, &sim.world);
+        s.tick += 5300;
+        s.pos = Vec3::new(73.5, 64., 0.5);
+        let route = |f: &mut Forage, s: &Snapshot, w: &GridWorld| {
+            f.tree_waypoint(s, w, &["minecraft:oak_log"], 16., None)
+        };
+        assert_eq!(route(&mut Forage::default(), &s, &sim.world), None);
+        assert_eq!(
+            f.tree_waypoint(&s, &sim.world, &["spruce_log"], 16., None),
+            None
+        );
+        let mut flooded = sim.world.clone();
+        flooded.limit = 80;
+        for z in -80..=80 {
+            flooded.set(BlockPos::new(39, 63, z), "water");
+        }
+        assert_eq!(route(&mut f, &s, &flooded), None);
+        let q = route(&mut f, &s, &sim.world).unwrap();
+        assert!((57..73).contains(&q.x));
+        assert_eq!(route(&mut f, &s, &sim.world), None);
+        s.pos = q.bottom_center();
+        assert!(route(&mut f, &s, &sim.world).is_some_and(|leg| leg.x < q.x));
+    }
+
+    #[test]
+    fn spent_occluded_or_expired_trunks_do_not_pull_the_scout_back() {
+        for case in ["spent", "occluded", "expired", "death", "unloaded"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(70.5, 64., 0.5));
+            let p = BlockPos::new(70, 68, 0);
+            sim.world.set(p, "oak_log");
+            let mut s = sim.snapshot();
+            let mut f = Forage::default();
+            f.observe_timber(&s, &sim.world);
+            assert_eq!(f.timber.logs.len(), 1);
+            s.pos = Vec3::new(0.5, 64., 0.5);
+            match case {
+                "spent" => sim.world.set(p, "air"),
+                "occluded" => sim.world.set(p.down(), "stone"),
+                "expired" => s.tick += 12_001,
+                "death" => {
+                    s.dead = true;
+                    f.observe_timber(&s, &sim.world);
+                    s.dead = false;
+                }
+                _ => sim.world.limit = 60,
+            }
+            assert_eq!(
+                f.tree_waypoint(&s, &sim.world, &["oak_log"], 16., None),
+                None,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn shorter_dry_walk_beats_nearer_trunk_across_a_river_bend() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for y in 64..=67 {
+            sim.world.set(BlockPos::new(9, y, 0), "oak_log");
+            sim.world.set(BlockPos::new(0, y, -14), "oak_log");
+        }
+        for z in -9..=9 {
+            sim.world.set(BlockPos::new(4, 63, z), "water");
+        }
+        let q = Forage::default()
+            .tree_waypoint(&sim.snapshot(), &sim.world, &["oak_log"], 16., None)
+            .unwrap();
+        assert_eq!(q, BlockPos::new(0, 64, -12));
     }
 }
