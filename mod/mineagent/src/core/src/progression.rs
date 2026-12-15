@@ -507,7 +507,18 @@ impl<'a> Survey<'a> {
             return self.need("furnace", 1);
         }
         let mut n = qty.min(s.count(input)).min(8);
-        let Some(fuel) = workshop::choose_fuel(s, &normalize(input), n) else {
+        let fuel = workshop::choose_fuel(s, &normalize(input), n);
+        let ticks = fuel.as_ref().map_or(0, |id| workshop::burn_ticks(id).unwrap_or(0)
+            .saturating_mul(self.stock.get(id).copied().unwrap_or(0)));
+        // Let the workshop choose and replenish stacks only when it can
+        // finish more ingots in this deployment after reserving handles.
+        if input == "raw_iron" && output == "iron_ingot" && ticks / 200 < n {
+            let mixed = n.min(workshop::mixed_fuel_capacity(s, &normalize(input)));
+            if mixed > ticks / 200 {
+                return self.smelt_job(input, output, mixed, None);
+            }
+        }
+        let Some(fuel) = fuel else {
             if self.tier > 0 {
                 let coal = self.gather(&["coal_ore", "deepslate_coal_ore"], "coal");
                 if coal.s("tool").is_some() {
@@ -521,8 +532,6 @@ impl<'a> Survey<'a> {
             }
             return self.gather(&logs, "log");
         };
-        let ticks =
-            workshop::burn_ticks(&fuel).unwrap_or(0).saturating_mul(self.stock.get(&fuel).copied().unwrap_or(0));
         // A private furnace loses its remaining burn time on cleanup.
         // Convert a carried log first if that improves this iron batch.
         if self.survey_lakes && output == "iron_ingot" && ticks / 200 < n
@@ -544,13 +553,20 @@ impl<'a> Survey<'a> {
         if n == 0 {
             return self.need("planks", 1);
         }
-        let args = Json::obj()
+        self.smelt_job(input, output, n, Some(fuel))
+    }
+
+    fn smelt_job(&self, input: &str, output: &str, n: u32, fuel: Option<String>) -> Json {
+        let s = self.s;
+        let mut args = Json::obj()
             .with("input", normalize(input))
             .with("output", normalize(output))
             .with("count", n)
-            .with("fuel", fuel)
             .with("privateFurnace", true)
             .with("cleanupAfter", true);
+        if let Some(id) = fuel {
+            args.set("fuel", id);
+        }
         gain(
             "smelt",
             "Use carried fuel and a private furnace. Check the output and recovered station.",
@@ -602,8 +618,7 @@ impl<'a> Survey<'a> {
             .filter(|it| it.short() == id).map(|it| it.count).sum::<u32>();
         // Budget a meal for each direction on longer flights. Raw food
         // does not count twice, and chicken is never a ready meal.
-        let ready: u32 = self.stock.iter().filter(|(id, _)| !COOK.iter().any(|&(raw, _)| short(id) == raw))
-            .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum();
+        let ready = self.prepared_food();
         let meals = (TRAVEL_MINIMUM + 2 * depth.div_ceil(16)).min(FOOD_RESERVE);
         let fuel = stock("coal") + stock("charcoal");
         if ready < meals && self.can_cast && uses > 12 && stock("furnace") > 0
@@ -911,6 +926,58 @@ impl<'a> Survey<'a> {
             }
         }
         None
+    }
+
+    fn prepared_food(&self) -> u32 {
+        self.stock.iter().filter(|(id, _)| !COOK.iter().any(|&(raw, _)| short(id) == raw))
+            .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum()
+    }
+
+    // Three raw beef pass the ordinary eight-point travel gate. Once the
+    // mining bill is paid, turn them into a real reserve before a long bank
+    // survey or Nether crossing. Never start a food, fuel or station search.
+    fn portal_meal(&mut self, next: &Json) -> Option<Json> {
+        let s = self.s;
+        if !(next.s("kind") == Some("enter_portal")
+            || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
+            || s.using_item || s.health < 16. || s.food <= 14
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+        {
+            return None;
+        }
+        let ready = self.prepared_food();
+        if s.food < 18 && ready >= FOOD_RESERVE {
+            // Even the largest meal leaves the eight-point travel minimum.
+            return Some(self.provision());
+        }
+        let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
+        if ready >= FOOD_RESERVE || !self.can_cast || stock("furnace") == 0 || stock("raw_iron") > 0
+            || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
+        {
+            return None;
+        }
+        // A cold furnace consumes the entire last fuel item. Prefer coal
+        // or charcoal, or use a single stack of spare boards while keeping
+        // two replacement handles. Never burn tools, sticks or the table.
+        let (fuel, capacity) = self.stock.iter().filter_map(|(id, &n)| {
+            let capacity = match short(id) {
+                "coal" | "charcoal" if n > 0 => 8,
+                name if name.ends_with("_planks") && workshop::burn_ticks(id) == Some(300) =>
+                    (n.saturating_sub(2 * u32::from(stock("stick") < 2)) * 3 / 2).min(8),
+                _ => 0,
+            };
+            (capacity > 0).then_some((id.clone(), capacity))
+        }).max_by_key(|(id, n)| (matches!(short(id), "coal" | "charcoal"), *n))?;
+        let (raw, cooked, count, _) = COOK.iter().copied().filter_map(|(raw, cooked)| {
+            let value = food_value(cooked)?.0;
+            let count = stock(raw).min(capacity).min((FOOD_RESERVE - ready).div_ceil(value));
+            (count > 0).then_some((raw, cooked, count, value))
+        }).max_by_key(|&(_, _, n, value)| (n * value, value))?;
+        workshop::station_site(s, self.world, &[])?;
+        Some(self.smelt_job(raw, cooked, count, Some(fuel))
+            .with("reason", "Cook carried food before the bank survey or Nether crossing."))
     }
 
     fn provision(&mut self) -> Json {
@@ -1835,6 +1902,17 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             }
         }
     }
+    if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
+        && stage == "eyes" && !events.events.iter().rev()
+            .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                && s.millis.saturating_sub(e.at_ms) < 90_000)
+            .any(|e| e.kind == "mission_ended"
+                && e.data.get("next").is_some_and(|n| n.b("portalMeal") == Some(true)))
+        && let Some(step) = survey.portal_meal(&next)
+    {
+        stage = "food";
+        next = step.with("portalMeal", true);
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -2350,6 +2428,25 @@ mod tests {
         assert_eq!(go(&s, &Unavailable, args("tools")).b("complete"), Some(true));
     }
     #[test]
+    fn mixed_ridge_planks_pay_for_four_ingots_without_spending_handles() {
+        let mut s = snapshot(&[("raw_iron", 5), ("furnace", 1), ("poplar_planks", 2),
+            ("spruce_planks", 1), ("stick", 2)]);
+        let a = args("iron").with("count", 5);
+        let plan = go(&s, &Unavailable, a.clone());
+        let job = next(&plan).get("arguments").unwrap();
+        assert_eq!(job.i("count"), Some(4), "{plan}");
+        assert!(job.get("fuel").is_none());
+        assert_eq!(job.b("privateFurnace"), Some(true));
+        assert_eq!(job.b("cleanupAfter"), Some(true));
+        assert_eq!(next(&plan).get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(4));
+        s.inventory[3] = None;
+        let single = go(&s, &Unavailable, a);
+        let job = next(&single).get("arguments").unwrap();
+        assert_eq!(job.s("fuel"), Some("minecraft:poplar_planks"));
+        assert_eq!(job.i("count"), Some(3));
+    }
+
+    #[test]
     fn enough_fuel_for_one_ingot_is_not_enough_for_three() {
         let s = snapshot(&[("raw_iron", 4), ("furnace", 1), ("spruce_planks", 1)]);
         let answer = go(&s, &Unavailable, args("iron"));
@@ -2459,6 +2556,63 @@ mod tests {
         let pick = s.inventory[1].as_mut().unwrap();
         pick.damage = pick.max_damage - 3;
         s
+    }
+
+    #[test]
+    fn mine_exit_upgrades_raw_beef_then_yields_to_travel_after_success_or_refusal() {
+        let mut s = lake_runner();
+        s.inventory[2] = Some(Item::new("beef", 3));
+        s.inventory[12] = Some(Item::new("bucket", 2));
+        s.inventory[13] = Some(Item::new("flint_and_steel", 1));
+        s.inventory[14] = Some(Item::new("furnace", 1));
+        s.inventory[15] = Some(Item::new("coal", 1));
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true);
+        let plan1 = go(&s, &w, a.clone());
+        let meal = next(&plan1);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{plan1}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("fuel"), Some("minecraft:coal"));
+        assert_eq!(job.s("output"), Some("minecraft:cooked_beef"));
+        assert_eq!(job.i("count"), Some(2));
+        assert_eq!(meal.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+        let mut events = EventStore::new("qa".into());
+        events.push("mission_ended", 0, Json::obj().with("next", meal.clone()));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).b("seekLake"), Some(true));
+        for (slot, id, n) in [(14, "dirt", 1), (15, "stick", 5), (16, "raw_iron", 1),
+                              (16, "cooked_beef", 2)] {
+            let mut no_meal = s.clone();
+            no_meal.inventory[slot] = Some(Item::new(id, n));
+            assert_eq!(next(&go(&no_meal, &w, a.clone())).b("seekLake"), Some(true), "{id}");
+        }
+        s.inventory[2] = Some(Item::new("beef", 2));
+        s.inventory[16] = Some(Item::new("cooked_beef", 1));
+        let top_up = go(&s, &w, a);
+        assert_eq!(next(&top_up).get("arguments").unwrap().i("count"), Some(1));
+        assert_eq!(next(&top_up).get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+    }
+
+    #[test]
+    fn portal_crossing_preserves_handles_and_a_meal_in_reserve() {
+        let mut s = lake_runner();
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(4, 64, 0), "nether_portal");
+        let a = mining("dragon").with("freshWorld", true);
+        s.inventory[2] = Some(Item::new("beef", 3));
+        s.inventory[11] = None;
+        s.inventory[12] = Some(Item::new("furnace", 1));
+        s.inventory[13] = Some(Item::new("oak_planks", 2));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("enter_portal"));
+        s.inventory[13] = Some(Item::new("oak_planks", 4));
+        let meal = go(&s, &w, a.clone());
+        assert_eq!(next(&meal).s("tool"), Some("furnace.smelt"), "{meal}");
+        assert_eq!(next(&meal).get("arguments").unwrap().s("fuel"), Some("minecraft:oak_planks"));
+        assert_eq!(next(&go(&s, &w, a.clone().with("allowPlace", false))).s("kind"), Some("enter_portal"));
+        s.food = 16;
+        s.inventory[2] = Some(Item::new("cooked_beef", 2));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("tool"), Some("player.eat"));
+        s.inventory[2] = Some(Item::new("cooked_beef", 1));
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("enter_portal"));
     }
 
     #[test]
