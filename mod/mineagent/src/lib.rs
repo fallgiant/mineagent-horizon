@@ -27,6 +27,37 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Client reads the mod API answers only on servers, copied in each client tick by the `feed`
+/// mixin (`src/mixins/feed.rs`, a HEAD mixin on the client tick's window lead): the local
+/// inventory by `Inventory` slot number (0–35 main, 36–39 feet to head, 40 off hand) and the
+/// health of every mob the client tracks, by network id.
+pub mod feed {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default, Clone)]
+    pub struct Feed {
+        pub slots: Vec<(u32, String, u32, u32)>,
+        pub selected: u32,
+        pub mob_health: HashMap<u32, f32>,
+        /// Bumped on every publish, so a reader can tell a live feed from a stale one.
+        pub serial: u64,
+    }
+
+    static FEED: Mutex<Option<Feed>> = Mutex::new(None);
+
+    /// Called by the mixin helper on the game thread.
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32)>) {
+        let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
+        let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
+        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().collect(), serial });
+    }
+
+    pub fn read() -> Option<Feed> {
+        FEED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 const ENTITY_RADIUS: f64 = 48.0;
 /// Cells around the player re-read after an authoritative block packet (reach plus margin).
 const UPDATE_RADIUS: i32 = 5;
@@ -46,6 +77,9 @@ struct State {
     brain: Brain,
     requests: Receiver<Request>,
     started: Instant,
+    /// Wall-clock milliseconds at `started`: snapshot time is monotonic but dated, so event
+    /// and trace timestamps are real times rather than 1970.
+    wall0: u64,
     chat_in: Vec<ChatLine>,
     /// A block_update / section_blocks_update packet arrived since the last tick.
     pkt_update: bool,
@@ -178,6 +212,7 @@ impl State {
             brain,
             requests: rx,
             started: Instant::now(),
+            wall0: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
             chat_in: Vec::new(),
             pkt_update: false,
             pkt_ack: false,
@@ -236,7 +271,7 @@ fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
 }
 
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
-    let mut s = Snapshot { millis: st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
+    let mut s = Snapshot { millis: st.wall0 + st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
     s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
     let screen = host.current_screen().map(|sc| sc.id);
     s.screen_open = screen.is_some();
@@ -281,7 +316,20 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     s.attack_strength = host.local_attack_strength_scale(0.0).unwrap_or(1.0);
     s.attack_delay = host.local_attack_strength_delay().unwrap_or(12.5);
     s.inventory = vec![None; 41];
-    if let Some(slots) = player.inventory_slots(host) {
+    // `inventory_slots` is a server read (None on a client), so the slots come from the feed
+    // mixin; the server read stays as a fallback for a game where the mixin did not apply.
+    let fed = feed::read();
+    if let Some(f) = &fed {
+        for (i, id, count, damage) in &f.slots {
+            if (*i as usize) < 41 {
+                let mut item = Item::new(id, *count);
+                item.damage = *damage;
+                item.max_damage = mineagent_core::inventory::default_max_damage(id);
+                s.inventory[*i as usize] = Some(item);
+            }
+        }
+        s.selected = f.selected as u8;
+    } else if let Some(slots) = player.inventory_slots(host) {
         for (i, stack) in slots {
             if (i as usize) < 41 {
                 s.inventory[i as usize] = Some(item_of(host, &stack));
@@ -339,7 +387,8 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             // Entity UUIDs are a server read in this SDK; the client names entities by network id.
             info.uuid = format!("{}", e.id());
             if let Some(living) = host.living(e) {
-                info.health = living.health(host);
+                // `living.health` is a server read for other entities; the feed has the client's.
+                info.health = living.health(host).or_else(|| fed.as_ref().and_then(|f| f.mob_health.get(&(e.id() as u32)).copied()));
                 info.alive = living.alive(host).unwrap_or(true);
                 info.blocking = living.is_blocking(host).unwrap_or(false);
             }

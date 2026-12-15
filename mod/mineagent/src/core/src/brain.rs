@@ -31,7 +31,16 @@ pub const VERSION: &str = concat!("mineagent-horizon ", env!("CARGO_PKG_VERSION"
 enum NavTask {
     Goto,
     Follow { player: String, distance: f64, last_goal: Option<BlockPos> },
-    Mine { blocks: Vec<String>, quantity: u32, mined: u32, target: Option<BlockPos> },
+    Mine {
+        blocks: Vec<String>,
+        quantity: u32,
+        mined: u32,
+        target: Option<BlockPos>,
+        /// Blocks this task broke whose drops may still lie nearby.
+        mined_at: Vec<BlockPos>,
+        /// Collecting drops since (millis), and the drop's block it is walking to.
+        collecting: Option<(u64, Option<BlockPos>)>,
+    },
 }
 
 pub struct Brain {
@@ -483,7 +492,7 @@ impl Brain {
                 if blocks.is_empty() {
                     return err("invalid_arguments", "blocks: one or more block ids");
                 }
-                self.nav_task = Some(NavTask::Mine { blocks: blocks.clone(), quantity: a.i("quantity").unwrap_or(1).clamp(1, 4096) as u32, mined: 0, target: None });
+                self.nav_task = Some(NavTask::Mine { blocks: blocks.clone(), quantity: a.i("quantity").unwrap_or(1).clamp(1, 4096) as u32, mined: 0, target: None, mined_at: Vec::new(), collecting: None });
                 Json::obj().with("mining", blocks)
             }
             "baritone.clear_area" => err("use_job", "Start area clearing with agent.job_start {tool:\"baritone.clear_area\", arguments:{from,to}, requestId}"),
@@ -940,7 +949,7 @@ impl Brain {
                 }
                 self.nav.tick(s, world)
             }
-            Some(NavTask::Mine { blocks, quantity, mut mined, target }) => {
+            Some(NavTask::Mine { blocks, quantity, mut mined, target, mut mined_at, collecting }) => {
                 if let Some(t) = target {
                     let Some(b) = world.block(t) else {
                         self.nav.stop();
@@ -951,18 +960,16 @@ impl Brain {
                     if !blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) {
                         if !b.is_air() {
                             self.nav.stop();
-                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None });
+                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
                             return Controls::idle();
                         }
                         mined += 1;
-                        self.event("block_mined", Json::obj().with("pos", t.arr()).with("mined", mined));
-                        if mined >= quantity {
-                            self.nav_task = None;
-                            self.nav.stop();
-                            self.event("mine_completed", Json::obj().with("mined", mined));
-                            return Controls::idle();
+                        mined_at.push(t);
+                        if mined_at.len() > 64 {
+                            mined_at.remove(0);
                         }
-                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None });
+                        self.event("block_mined", Json::obj().with("pos", t.arr()).with("mined", mined));
+                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
                         self.nav.stop();
                         return Controls::idle();
                     }
@@ -970,11 +977,50 @@ impl Brain {
                         if let NavState::Failed(why) = &self.nav.state {
                             let why = why.clone();
                             self.trace("mine_target_unreachable", Json::obj().with("pos", t.arr()).with("reason", why));
-                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None });
+                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
                             return Controls::idle();
                         }
                     }
                     return self.mine_block(s, world, t);
+                }
+                // Between targets and before finishing, pick up the drops of the blocks it broke,
+                // as Baritone's mine process does: walk onto each item entity lying within 4
+                // blocks of a mined block. Drops spawn a tick or two after the break, so the last
+                // check waits 600 ms; collecting gives up after 15 s.
+                let finishing = mined >= quantity;
+                let (since, walking_to) = collecting.unwrap_or((now, None));
+                let drop = nearest_drop(s, &mined_at);
+                let gave_up = now.saturating_sub(since) > 15_000;
+                if let Some(d) = drop.filter(|_| !gave_up) {
+                    let goal = d.pos.block();
+                    if walking_to != Some(goal) || !self.nav.active() {
+                        self.nav.start(Goal::Block(goal), NavSettings::default());
+                    }
+                    self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: Some((since, Some(goal))) });
+                    if matches!(self.nav.state, NavState::Failed(_)) {
+                        // Unreachable drop: forget the mined block it lies by.
+                        if let Some(NavTask::Mine { mined_at, .. }) = &mut self.nav_task {
+                            mined_at.retain(|m| m.center().distance(d.pos) > 4.0);
+                        }
+                        self.nav.stop();
+                        return Controls::idle();
+                    }
+                    return self.nav.tick(s, world);
+                }
+                if finishing {
+                    if !gave_up && now.saturating_sub(since) < 600 {
+                        self.nav.stop();
+                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: Some((since, None)) });
+                        return Controls::idle();
+                    }
+                    self.nav_task = None;
+                    self.nav.stop();
+                    let left = s.entities.iter().filter(|e| is_drop_near(e, &mined_at)).count();
+                    self.event("mine_completed", Json::obj().with("mined", mined).with("dropsLeft", left as u64));
+                    return Controls::idle();
+                }
+                if gave_up {
+                    mined_at.clear();
                 }
                 // Find the nearest matching block in a 24-block cube.
                 let f = s.feet();
@@ -997,7 +1043,7 @@ impl Brain {
                 match best {
                     Some((_, p)) => {
                         self.nav.start(Goal::GetTo(p), NavSettings::default());
-                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: Some(p) });
+                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: Some(p), mined_at, collecting: None });
                         self.nav.tick(s, world)
                     }
                     None => {
@@ -1037,6 +1083,19 @@ impl Brain {
         }
         self.nav.tick(s, world)
     }
+}
+
+/// A dropped item entity lying within 4 blocks of one of `mined_at`.
+fn is_drop_near(e: &crate::snapshot::EntityInfo, mined_at: &[BlockPos]) -> bool {
+    e.alive && e.kind == "minecraft:item" && mined_at.iter().any(|m| m.center().distance(e.pos) <= 4.0)
+}
+
+/// The nearest drop of the mined blocks within 24 blocks of the player.
+fn nearest_drop<'a>(s: &'a Snapshot, mined_at: &[BlockPos]) -> Option<&'a crate::snapshot::EntityInfo> {
+    s.entities
+        .iter()
+        .filter(|e| is_drop_near(e, mined_at) && e.pos.distance(s.pos) <= 24.0)
+        .min_by(|a, b| a.pos.distance(s.pos).total_cmp(&b.pos.distance(s.pos)))
 }
 
 #[cfg(test)]

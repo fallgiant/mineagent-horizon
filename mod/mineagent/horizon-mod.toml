@@ -11,3 +11,12 @@ capabilities = ["registries"]
 game = "26.3"
 horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+# Client reads the mod API serves only on servers: the local inventory by slot number and mob
+# health. A HEAD mixin on the client tick's window lead copies them into the mod each tick.
+[[native.mixin]]
+id = "feed"
+target = "horizon_client::game::client_tick::Game<'_>::tick_client_lead"
+kind = "HEAD"
+helper = "src/mixins/feed.rs"
+bindings = [{ name = "game", ty = "&Game<'_>", value = "&*self" }]
