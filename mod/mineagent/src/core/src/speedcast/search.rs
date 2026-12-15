@@ -209,6 +209,21 @@ pub(crate) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<Block
             // Try at least one bank per pool before more expensive alternate
             // routes. A nearby ravine should not consume the whole search.
             candidates.sort_by_key(|v| v.0);
+            // The nearest six cells can all lie on one unusable slope.
+            // Try another side before repeating a failed orientation.
+            if !water {
+                let mut faces = HashSet::new();
+                let mut alternate = vec![];
+                candidates.retain(|&v| {
+                    if faces.insert(v.2) {
+                        true
+                    } else {
+                        alternate.push(v);
+                        false
+                    }
+                });
+                candidates.extend(alternate);
+            }
             for (rank, (cost, p, d)) in candidates.into_iter().take(6).enumerate() {
                 banks.push((cost + rank as i64 * 2048, p, d));
             }

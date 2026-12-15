@@ -130,7 +130,11 @@ pub(super) fn select(
 ) -> Option<Site> {
     let (a, b) = rear;
     for distance in [8, 9, 10] {
-        for y in [0, -1, 1] {
+        // Falling water regains its full horizontal reach. A raised
+        // shelf can drain straight through the bank into the remaining
+        // lava, even when its edge is eight blocks behind the shore.
+        // Prefer another rim or a lower terrace for this open layout.
+        for y in [0, -1] {
             for shift in [-1, -2, 0, -3] {
                 let base = bank.offset(distance * a + shift * b, y, distance * b - shift * a);
                 let mut site = Site {
@@ -236,6 +240,19 @@ mod tests {
             sim.world.set(q, b);
             assert!(site.layout(&sim.world, true).is_none(), "{b}");
         }
+    }
+    #[test]
+    fn avoids_runoff_into_remaining_sources_on_a_raised_shelf() {
+        let mut sim = lake();
+        for x in -12..=-4 {
+            for z in -5..=5 {
+                sim.world.set(BlockPos::new(x, 64, z), "stone");
+            }
+        }
+        sim.world.set(BlockPos::new(-4, 65, 0), "andesite");
+        let site = choose(&sim.snapshot(), &sim.world).unwrap();
+        assert!(site.base.y <= site.bank.y);
+        assert_ne!(site.rear, (-1, 0));
     }
     #[test]
     fn four_banks_with_uneven_ground_and_lean_inventory() {

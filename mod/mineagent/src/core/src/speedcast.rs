@@ -339,6 +339,7 @@ fn site_from_banks(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     hint_with_break(s, w, false)
 }
