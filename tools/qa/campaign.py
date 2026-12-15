@@ -75,6 +75,27 @@ def armor(log):
     finally:
         call('meteor.disable_all',confirm=True)
 
+def pocket(log):
+    """Replay an underground stone pickaxe craft with no free station cell."""
+    supply(wooden_pickaxe=1, cobblestone=3, stick=2, crafting_table=1)
+    server_items("stone_pickaxe",0)
+    try:
+        for dx,dz in [(1,0),(-1,0),(0,-1),(0,1)]:
+            cmd(f"fill {X+dx} {Y} {Z+dz} {X+dx} {Y+1} {Z+dz} stone")
+        cmd(f"fill {X-1} {Y+2} {Z-1} {X+1} {Y+2} {Z+1} stone")
+        ticks(5)
+        result=run(log,[dict(goal="tools",allowBreak=True)],maxAttempts=1)
+        check(result["complete"],result)
+        server_items("stone_pickaxe",1)
+        server_items("crafting_table",1)
+        expect((X,Y-1,Z),"smooth_stone")
+        expect((X,Y+2,Z),"stone")
+        check(player()["health"]==20,player())
+    finally:
+        guard()
+        cmd(f"fill {X-1} {Y} {Z-1} {X+1} {Y+2} {Z+1} air")
+
+
 if __name__=='__main__':
-    field.CASES={f.__name__:f for f in (chain,floor,budget,cancel,shelter,armor)}
+    field.CASES={f.__name__:f for f in (chain,floor,budget,cancel,shelter,armor,pocket)}
     raise SystemExit(field.main())

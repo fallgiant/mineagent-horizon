@@ -1044,7 +1044,7 @@ impl Brain {
             }
         }
         if self.mission.is_some() {
-            self.mission_tick(s,world);
+            if let Some(c) = self.mission_tick(s,world) { return c; }
             if self.eating.is_some() || self.workshop.busy(){return Controls::idle();}
         }
         if self.campaign.is_none() && self.mission.is_none() && self.nav_task.is_none() && self.combat.order.is_none() {

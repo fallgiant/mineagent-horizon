@@ -20,6 +20,7 @@ pub(super) struct Mission {
     job: Option<String>,
     phase: &'static str,
     safe_ticks: u32,
+    alcove: Option<(BlockPos, BlockPos)>,
 }
 
 impl Mission {
@@ -115,6 +116,7 @@ impl Brain {
             job: None,
             phase: "planning",
             safe_ticks: 0,
+            alcove: None,
         };
         let status = mission.status();
         self.mission = Some(mission);
@@ -182,15 +184,41 @@ impl Brain {
         None
     }
 
-    pub(super) fn mission_tick(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        let Some(mut m) = self.mission.take() else {
-            return;
-        };
+    pub(super) fn mission_tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let mut m = self.mission.take()?;
+        if let Some((origin, site)) = m.alcove {
+            if s.feet() != origin || !s.on_ground || m.expired(s) || !safe_cut(s, w, site) {
+                self.mission = Some(m);
+                self.end_mission("worksite_changed", s);
+                return Some(Controls::idle());
+            }
+            if let Some(t) = [site.up(), site]
+                .into_iter()
+                .find(|p| w.block(*p).is_some_and(|b| !b.is_air()))
+            {
+                self.mission = Some(m);
+                if s.screen_open {
+                    return Some(Controls::idle());
+                }
+                let hit = crate::interact::exposed_hit(w, s.eye(), t);
+                return Some(
+                    hit.map_or_else(Controls::idle, |point| super::mining::aim(s, w, t, point)),
+                );
+            }
+            m.alcove = None;
+            m.next = Json::Null;
+            m.step_deadline = 0;
+            self.event(
+                "mission_worksite_cleared",
+                Json::obj().with("position", site.arr()),
+            );
+        }
         let result = self.advance(&mut m, s, w);
         self.mission = Some(m);
         if let Some(reason) = result {
             self.end_mission(reason, s);
         }
+        None
     }
     fn advance(
         &mut self,
@@ -382,6 +410,19 @@ impl Brain {
                     m.phase = "gathering";
                 }
                 "crafting.craft" | "furnace.smelt" | "player.eat" => {
+                    if m.args.b("pinnedGather") == Some(true)
+                        && m.args.b("allowBreak") == Some(true)
+                        && let Some(site) = worksite(s, w, tool, &args)
+                    {
+                        m.alcove = Some((s.feet(), site));
+                        m.phase = "clearing_worksite";
+                        m.next = Json::obj()
+                            .with("kind", "clear_worksite")
+                            .with("position", site.arr());
+                        m.step_deadline = s.millis + 12000;
+                        m.steps += 1;
+                        return None;
+                    }
                     let id = format!("mission-{}-{}-{}", s.tick, self.events.cursor(), m.steps);
                     let r = self.start_work(tool, &args, &id, s, w);
                     if r.get("error").is_some() {
@@ -409,6 +450,78 @@ impl Brain {
         self.event("mission_step_started", m.next.clone());
         None
     }
+}
+
+// An adjacent two-block niche lets the bot place, use and retrieve its station
+// without losing the only dry standing position. Recheck both cells every tick.
+fn safe_cut(s: &Snapshot, w: &dyn BlockView, site: BlockPos) -> bool {
+    let f = s.feet();
+    if f.y != site.y
+        || f.dist_sqr(site) != 1
+        || s.in_lava
+        || s.in_water
+        || s.on_fire
+        || s.health < 10.
+        || s.entities
+            .iter()
+            .any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 36.)
+    {
+        return false;
+    }
+    let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    [f.down(), site.down()].into_iter().all(|p| {
+        w.block(p)
+            .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.unsafe_floor)
+    }) && [site, site.up()].into_iter().all(|p| {
+        w.block(p).is_some_and(|b| {
+            b.is_air()
+                || (!b.avoid_break
+                    && matches!(
+                        b.id.as_str(),
+                        "dirt"
+                            | "stone"
+                            | "granite"
+                            | "andesite"
+                            | "diorite"
+                            | "tuff"
+                            | "deepslate"
+                            | "grass_block"
+                    )
+                    && ctx.clear_cost(p) < crate::path::cost::INF)
+        })
+    })
+}
+
+fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<BlockPos> {
+    let station = match tool {
+        "furnace.smelt" => "furnace",
+        "crafting.craft"
+            if !crate::workshop::find_recipe(s, args.s("item")?)?.fits_2x2()
+                && crate::interact::nearest_block(s, w, "crafting_table", 5).is_none() =>
+        {
+            "crafting_table"
+        }
+        _ => return None,
+    };
+    if !s.on_ground || s.count(station) == 0 || crate::workshop::station_site(s, w, &[]).is_some() {
+        return None;
+    }
+    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .map(|(x, z)| s.feet().offset(x, 0, z))
+        .filter(|p| safe_cut(s, w, *p))
+        .filter_map(|p| {
+            let mut cells = [p.up(), p]
+                .into_iter()
+                .filter(|q| w.block(*q).is_some_and(|b| !b.is_air()));
+            let first = cells.next()?;
+            crate::interact::exposed_hit(w, s.eye(), first)?;
+            Some((cells.count(), p))
+        })
+        .min()
+        .map(|(_, p)| p)
 }
 
 #[cfg(test)]
@@ -454,5 +567,55 @@ mod tests {
         brain.mission_tick(&s, &sim.world);
         assert_eq!(brain.mission_status().s("phase"), Some("job_failed"));
         assert_eq!(brain.mission_status().s("job"), Some("missing-job"));
+    }
+
+    fn pocket() -> Sim {
+        let mut world = GridWorld::flat();
+        world.ground = 70;
+        let feet = BlockPos::new(0, 64, 0);
+        world.set(feet, "air");
+        world.set(feet.up(), "air");
+        let mut sim = Sim::new(world, feet.bottom_center());
+        sim.give(2, "furnace", 1);
+        sim.give(0, "stone_pickaxe", 1);
+        sim
+    }
+
+    #[test]
+    fn clears_only_the_two_station_cells() {
+        let mut sim = pocket();
+        let s = sim.snapshot();
+        let site = worksite(&s, &sim.world, "furnace.smelt", &Json::obj()).unwrap();
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(&Json::obj().with("goal", "dragon"), &s, &sim.world);
+        b.mission.as_mut().unwrap().alcove = Some((s.feet(), site));
+        for _ in 0..130 {
+            let Some(c) = b.mission_tick(&sim.snapshot(), &sim.world) else {
+                break;
+            };
+            sim.apply(&c);
+        }
+        assert_eq!(sim.broken, 2);
+        assert!(crate::workshop::station_site(&sim.snapshot(), &sim.world, &[]).is_some());
+        assert_eq!(sim.snapshot().feet(), s.feet());
+        assert!(sim.world.block(s.feet().down()).unwrap().standable());
+    }
+
+    #[test]
+    fn rejects_flooding_ore_and_falling_roof() {
+        let mut sim = pocket();
+        let s = sim.snapshot();
+        let site = s.feet().offset(1, 0, 0);
+        assert!(safe_cut(&s, &sim.world, site));
+        for (p, id) in [
+            (site.up().up(), "gravel"),
+            (site, "diamond_ore"),
+            (site.offset(1, 0, 0), "lava"),
+            (site.down(), "air"),
+        ] {
+            sim.world.set(p, id);
+            assert!(!safe_cut(&s, &sim.world, site), "{id}");
+            sim.world.set(p, "stone");
+        }
     }
 }

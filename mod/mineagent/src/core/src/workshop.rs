@@ -287,7 +287,7 @@ const MAX_SITES: usize = 3;
 
 // A visible floor alone is insufficient under a canopy. Prefer adjacent sites
 // with room to walk onto the drop, and never plan a pickup across a hole.
-fn station_site(s: &Snapshot, world: &dyn BlockView, rejected: &[BlockPos]) -> Option<BlockPos> {
+pub(crate) fn station_site(s: &Snapshot, world: &dyn BlockView, rejected: &[BlockPos]) -> Option<BlockPos> {
     let seed = s.player_uuid.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     let feet = s.feet();
     let valid = |p: BlockPos| {

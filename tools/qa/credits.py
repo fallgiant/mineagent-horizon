@@ -224,7 +224,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
                 job_id = prior.get("job") if prior.get("phase") == "job_failed" else None
                 job = call("agent.job_get", instance=INSTANCE, id=job_id) if job_id else None
                 emit("campaign", navigation={k: nav.get(k) for k in (
-                         "state", "task", "replans", "lastReason", "next", "blocksBroken", "index", "pathLength")},
+                         "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength")},
                      jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],
