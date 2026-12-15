@@ -804,7 +804,15 @@ impl<'a> Survey<'a> {
             let Some(fuel) = a.s("fuel") else { return };
             let scarce = match short(fuel) {
                 "stick" => sticks < ticks.div_ceil(100) + 2,
-                id if id.ends_with("_planks") => sticks < 2 && self.count("planks") < ticks.div_ceil(300) + 2,
+                id if id.ends_with("_planks") => {
+                    let boards = self.count("planks");
+                    let handles = 2 * u32::from(sticks < 2);
+                    // Don't strand a funded shield for a private iron batch
+                    // when a carried alternative can complete it instead.
+                    let shield = self.fast_start && self.survey_lakes
+                        && s.count("shield") == 0 && boards >= 6;
+                    boards < ticks.div_ceil(300) + handles + 6 * u32::from(shield)
+                },
                 _ => false,
             };
             if !scarce { return; }
@@ -1308,21 +1316,84 @@ impl<'a> Survey<'a> {
         self.gravel_trial(false)
     }
 
+    fn reserve_ready(&self, events: &EventStore, flag: &str) -> bool {
+        let s = self.s;
+        self.can_cast && self.survey_lakes && s.on_ground && !s.in_water && !s.in_lava
+            && !s.on_fire && s.hurt_time == 0 && s.health >= 16. && s.food >= 16
+            && s.vehicle.is_none() && !s.screen_open && s.menu.is_none() && !s.using_item
+            && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 2
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+            && !events.events.iter().rev().take_while(|e| {
+                !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                    && s.millis.saturating_sub(e.at_ms) < 120_000
+            }).any(|e| e.kind == "mission_step_started" && e.data.b(flag) == Some(true))
+    }
+
+    // Check the ore survey's existing observations only. A pick in hand
+    // can take a coal face on a dry tunnel wall without a second stair.
+    fn coal_reserve(&self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let (tier, uses) = self.ore_trip(next)?;
+        if tier != 2 || uses < 8 || !self.fast_start || !self.reserve_ready(events, "coalReserve")
+            || s.count("coal") + s.count("charcoal") > 0
+        {
+            return None;
+        }
+        let protected = 2 * u32::from(s.count("stick") < 2) + 6 * u32::from(s.count("shield") == 0)
+            + 4 * u32::from(s.count("crafting_table") == 0);
+        let mut boards = 0u32;
+        let mut ticks = 0u32;
+        for (id, &count) in &self.stock {
+            if id.ends_with("_log") && workshop::burn_ticks(id) == Some(300) {
+                boards += 4 * count;
+            } else if workshop::automatic_fuel(id, "minecraft:raw_iron") {
+                if id.ends_with("_planks") {
+                    boards += count;
+                } else {
+                    let usable = if short(id) == "stick" { count.saturating_sub(2) } else { count };
+                    ticks += usable * workshop::burn_ticks(id)?;
+                }
+            }
+        }
+        let bill = self.lake_iron() + 8 * u32::from(s.count("iron_chestplate") == 0)
+            + u32::from(s.count("shield") == 0);
+        let load = bill.saturating_sub(s.count("iron_ingot")).min(8);
+        if ticks + 300 * boards.saturating_sub(protected) >= 200 * load {
+            return None;
+        }
+        let f = s.feet();
+        let solid = |q| self.world.block(q).is_some_and(|b| b.full() && b.standable()
+            && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None);
+        if !solid(f.down()) { return None; }
+        for id in ["coal_ore", "deepslate_coal_ore"] {
+            for &p in self.sources.get(id).into_iter().flatten() {
+                if (p.x - f.x).abs() + (p.z - f.z).abs() != 1 || !(f.y..=f.y+1).contains(&p.y)
+                    || !solid(p.down()) || interact::exposed_hit(self.world, s.eye(), p).is_none()
+                    || [p.up(), p.offset(1,0,0), p.offset(-1,0,0), p.offset(0,0,1), p.offset(0,0,-1)]
+                        .into_iter().any(|q| self.world.block(q).is_none_or(|b| b.dangerous
+                            || b.fluid != crate::blocks::Fluid::None || (q == p.up() && b.falls)))
+                { continue; }
+                let Some(block) = self.world.block(p) else { continue };
+                if !block.breakable() || block.dangerous
+                    || crate::inventory::best_tool_for(s, &block).and_then(|slot| s.item(slot))
+                        .is_none_or(|it| pick_tier(it.short()) == 0 || it.enchant("silk_touch") != 0)
+                { continue; }
+                return Some(gain("gather", "Take exposed coal for the next iron load without using reserved timber.",
+                    "baritone.mine", Json::obj().with("blocks", vec![normalize(id)]).with("quantity", 1),
+                    "coal", 1).with("dimension", s.dimension.as_str()).with("observedAt", p.arr())
+                    .with("noTerrainEdits", true).with("coalReserve", true));
+            }
+        }
+        None
+    }
+
     // Keep one roll for ignition when the iron search passes exposed
     // gravel. No detours, replacement of a known ore pin, or side cuts.
     fn ignition_reserve(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
         let s = self.s;
-        if !self.can_cast || !self.survey_lakes || self.ore_trip(next).is_none()
-            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.hurt_time > 0
-            || s.health < 16. || s.food < 16 || s.vehicle.is_some()
-            || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
+        if self.ore_trip(next).is_none() || !self.reserve_ready(events, "ignitionReserve")
             || ["flint", "flint_and_steel", "fire_charge", "gravel"].iter().any(|id| s.count(id) > 0)
-            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
-                && e.pos.distance_sqr(s.pos) < 100.)
-            || events.events.iter().rev().take_while(|e| {
-                !matches!(e.kind.as_str(), "world_left" | "world_joined")
-                    && s.millis.saturating_sub(e.at_ms) < 120_000
-            }).any(|e| e.kind == "mission_step_started" && e.data.b("ignitionReserve") == Some(true))
         {
             return None;
         }
@@ -2325,7 +2396,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             }
         }
     }
-    if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events) {
+    if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events)
+        .or_else(|| survey.coal_reserve(&next, events))
+    {
         next = step;
     }
     if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
@@ -3342,6 +3415,68 @@ mod tests {
                 "acacia_planks","acacia_planks","acacia_planks","iron_ingot"],3,3)].into();
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
         (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn iron_search_pins_one_adjacent_coal_when_timber_is_committed() {
+        let (mut s, mut w, a) = underfunded_lake_departure();
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "coal_ore");
+        let mut events = EventStore::new("coal".into());
+        let step = next(&plan(&s, &w, &events, &a)).clone();
+        assert_eq!(step.b("coalReserve"), Some(true), "{step}");
+        assert_eq!(step.get("observedAt"), Some(&Json::from(p.arr())));
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        let check = &step.get("verify").unwrap().as_array().unwrap()[0];
+        assert_eq!(check.s("item"), Some("minecraft:coal"));
+        assert_eq!(check.i("count"), Some(1));
+        events.push("mission_step_started", 0, step);
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
+        for id in ["coal", "charcoal", "coal_block", "dried_kelp_block"] {
+            s.inventory[10] = Some(Item::new(id, 1));
+            assert_ne!(next(&go(&s, &w, a.clone())).b("coalReserve"), Some(true));
+        }
+        s.inventory[10] = None;
+        for flag in ["freshWorld", "fastStart", "allowPlace", "allowBreak", "pinnedGather", "surveyLakes"] {
+            assert_ne!(next(&go(&s, &w, a.clone().with(flag, false))).b("coalReserve"), Some(true));
+        }
+        w.set(p.offset(-2, 0, 0), "gravel");
+        assert_eq!(next(&go(&s, &w, a.clone())).b("ignitionReserve"), Some(true));
+        w.set(p.offset(-2, 0, 0), "air");
+        s.inventory[7] = Some(Item::new("acacia_log", 4));
+        assert_ne!(next(&go(&s, &w, a)).b("coalReserve"), Some(true));
+    }
+
+    #[test]
+    fn reserve_rejects_wet_buried_falling_or_underfoot_coal() {
+        let (s, mut w, a) = underfunded_lake_departure();
+        let f = s.feet();
+        let p = f.offset(0, 0, -1);
+        w.set(p, "deepslate_coal_ore");
+        assert_eq!(next(&go(&s, &w, a.clone())).b("coalReserve"), Some(true));
+        for (q, id) in [(p.up(), "sand"), (p.down(), "air"), (p.offset(1, 0, 0), "water"),
+                        (p.offset(0, 0, -1), "lava")] {
+            let mut unsafe_world = w.clone();
+            unsafe_world.set(q, id);
+            assert_ne!(next(&go(&s, &unsafe_world, a.clone())).b("coalReserve"), Some(true));
+        }
+        w.set(p, "stone");
+        w.set(f.down(), "coal_ore");
+        w.set(p.offset(0, 0, -1), "coal_ore");
+        assert_ne!(next(&go(&s, &w, a)).b("coalReserve"), Some(true));
+    }
+
+    #[test]
+    fn ready_coal_preserves_shield_boards_on_a_short_iron_load() {
+        let (mut s, w, _) = underfunded_lake_departure();
+        s.inventory[7] = Some(Item::new("coal", 1));
+        s.inventory[8] = Some(Item::new("acacia_planks", 6));
+        let mut survey = Survey::new(&s, &w);
+        survey.fast_start = true;
+        survey.survey_lakes = true;
+        let mut job = survey.smelt_job("raw_iron", "iron_ingot", 1, Some(normalize("acacia_planks")));
+        survey.reserve_handles(&mut job);
+        assert_eq!(job.get("arguments").unwrap().s("fuel"), Some("minecraft:coal"));
     }
 
     #[test]
