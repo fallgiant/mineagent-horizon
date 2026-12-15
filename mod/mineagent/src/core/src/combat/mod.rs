@@ -421,13 +421,11 @@ impl Combat {
             }
             self.state = self.tactics.action;
             self.movement = if s.gliding { "aerial" } else { "positioning" };
+            let recovering = matches!(self.tactics.action, "prepare_food" | "recover");
             if target.is_player && !s.gliding && !s.in_water
-                && ((special.use_hold && matches!(self.tactics.action, "draw" | "recover"))
-                    || self.tactics.action == "loaded_approach")
+                && (recovering || (special.use_hold && self.tactics.action == "draw") || self.tactics.action == "loaded_approach")
             {
-                self.movement = self
-                    .motion
-                    .steer(s, &target, world, &mut special, self.tactics.mode, self.tactics.action == "recover");
+                self.movement = self.motion.steer(s, &target, world, &mut special, self.tactics.mode, recovering);
             }
             self.crit = Crit::None;
             self.nav.stop();
@@ -642,7 +640,15 @@ impl Combat {
         let advance = target.is_player && self.tactics.style == Style::Shield
             && distance > 4. && distance < 12. && !withdraw && s.health >= 10.
             && (reloading || pursuit);
-        let guard_now = shield_available && !advance && !(poised && cadence_ok && !attack_now);
+        // Overlap release latency with the end of sword recharge. Against
+        // visible melee equipment, close at full speed before the first
+        // exchange too. Keep guarding unknown hands and pending impacts.
+        let melee = target.main_hand.as_deref().is_some_and(|id| id.ends_with("_axe") || id.ends_with("_sword"));
+        let approach = target.is_player && melee && !withdraw && distance > reach + 1.2
+            && impact.is_none_or(|at| s.tick > at.saturating_add(1));
+        let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
+            && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
+        let guard_now = shield_available && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;

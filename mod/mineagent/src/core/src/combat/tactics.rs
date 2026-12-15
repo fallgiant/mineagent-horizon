@@ -359,13 +359,18 @@ impl Tactics {
                 return None;
             }
         }
+        // A player crossing the buffer need not waste the last bites of
+        // an apple. Require actual item use, and keep the hard cutoff for
+        // a fresh attempt, other hostiles and environmental hazards.
+        let finishing = t.is_player && s.using_item && !s.blocking && self.meal.as_ref().is_some_and(|m|
+            m.item.ends_with("golden_apple") && (24..=34).contains(&s.tick.saturating_sub(m.started)));
         if s.tick < self.eat_at
             || s.gliding
             || s.in_lava
             || s.in_water
             || t.fuse_lit
-            || gap < 3.75
-            || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance(s.pos) < 3.75)
+            || (gap < 3.75 && !finishing)
+            || s.entities.iter().any(|e| e.alive && e.hostile && e.id != t.id && e.pos.distance(s.pos) < 3.75)
         {
             if self.meal.take().is_some() {
                 self.eat_at = s.tick + 20
@@ -377,12 +382,14 @@ impl Tactics {
             ..Default::default()
         };
         if self.meal.is_none() {
-            if gap < 6. || (s.health > 12. && s.food > 6) || s.using_item {
+            if gap < 6. || (s.health > 12. && s.food > 6) || (s.using_item && !s.blocking) {
                 return None;
             }
             let slot = Self::meal_slot(s)?;
             self.action = "prepare_food";
-            if !select(s, &mut c, slot) {
+            // Release offhand use before asking the client to eat.
+            if !select(s, &mut c, slot) || s.blocking {
+                self.aim(s, &mut c, t.eye());
                 return Some(c);
             }
             let item = s.item(slot)?.id.clone();
@@ -717,20 +724,33 @@ impl Tactics {
         // Repeatedly drawing while backing up at six blocks gives a
         // shield user unlimited time to block. Finish an existing shot,
         // then commit to closing for a melee exchange if equipped.
-        let melee_backup = t.is_player && s.inventory.iter().take(36).flatten().any(|it|
-            it.count > 0 && (it.short().ends_with("_sword") || it.short().ends_with("_axe"))
-                && it.durability_left() != Some(0));
+        let melee_backup = t.is_player && best_weapon_for(s, |id| id.ends_with("_sword") || id.ends_with("_axe")).is_some();
         if let Some((tick, hp)) = self.last_bolt
             && (s.tick.saturating_sub(tick) > 95 || t.hurt_time > 0 || t.health.is_some_and(|h| h < hp))
         {
             self.last_bolt = None;
         }
-        // Avoid starting a second long reload into a sprint. Keep the
-        // sword charging when a failed volley leaves the fight in reach.
-        let rush = style == Crossbow && gap < 9. && self.last_bolt.is_some()
-            && t.vel.dot(t.pos.sub(s.pos).horizontal().normalize()) < -0.12;
+        // Damage feedback clears the missed-bolt probe, but says nothing
+        // about time to contact. Leave enough time to equip and recharge
+        // the sword if a rush starts partway through a long draw.
+        if melee_backup && style == Crossbow {
+            let elapsed = self.draw.filter(|(kind, _)| *kind == Crossbow)
+                .map_or(0, |(_, start)| s.tick.saturating_sub(start));
+            let remaining = CROSSBOW_CHARGE.saturating_sub(elapsed);
+            let closing = -t.vel.dot(t.pos.sub(s.pos).horizontal().normalize());
+            if remaining > 4 && closing > 0.1 && gap < 12.
+                && gap - closing * (remaining + 8) as f64 <= 3.5
+            {
+                self.close_until = s.tick + 40;
+                self.draw = None;
+                // Switching directly to the melee slot cancels use.
+                return None;
+            }
+        }
+        let commit_range = if style == Crossbow { 10.5 } else { 9. };
         let close = melee_backup && self.draw.is_none() && matches!(style, Bow | Crossbow)
-            && (rush || gap < 5.5 || (gap < 9. && (t.blocking || s.tick < self.close_until)));
+            && (gap < 5.5 || (gap < 9. && t.blocking)
+                || (gap < commit_range && s.tick < self.close_until));
         let max_range = if !t.is_player && t.short_kind() == "ender_dragon" && style == Bow { 48. } else { 32. };
         let loaded = style == Crossbow && self.draw.is_some_and(|(kind, start)| kind == Crossbow && s.tick.saturating_sub(start) >= CROSSBOW_CHARGE);
         let minimum = if loaded && t.is_player { 2. } else { 4. };
@@ -836,7 +856,7 @@ impl Tactics {
             if style == Crossbow && t.is_player {
                 self.last_bolt = t.health.map(|hp| (s.tick, hp));
             }
-            if t.is_player && matches!(style, Bow | Crossbow) && (gap < 8. || t.blocking) {
+            if t.is_player && (style == Crossbow || (style == Bow && (gap < 8. || t.blocking))) {
                 self.close_until = s.tick + 50;
             }
         }
@@ -2438,7 +2458,85 @@ mod tests {
     }
 
     #[test]
-    fn rush_after_missed_bolt_keeps_a_charged_sword_in_hand() {
+    fn rush_interrupts_an_early_draw_but_preserves_a_nearly_loaded_bolt() {
+        for mode in ["legit", "insane"] {
+            for tick in [5, 24] {
+                let (mut sim, mut bot) = setup(8.);
+                sim.give(0, "crossbow", 1);
+                sim.give(1, "iron_sword", 1);
+                sim.give(2, "arrow", 8);
+                sim.entities[0].is_player = true;
+                bot.configure(Some(mode), Some("crossbow")).unwrap();
+                assert!(step(&mut bot, &sim).use_hold);
+                sim.tick = tick;
+                sim.entities[0].pos.z -= 1.5;
+                sim.entities[0].vel.z = -0.28;
+                let c = step(&mut bot, &sim);
+                assert_eq!(c.select, (tick == 5).then_some(1));
+                assert_eq!(c.use_hold, tick == 24);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_releases_for_food_and_finishes_only_an_observed_late_bite() {
+        for mode in ["legit", "insane"] {
+            for (elapsed, using, finish) in [(8, true, false), (27, false, false), (27, true, true)] {
+                let (mut sim, mut bot) = setup(7.);
+                sim.health = 10.;
+                sim.give(0, "diamond_sword", 1);
+                sim.give(1, "golden_apple", 1);
+                sim.give(40, "shield", 1);
+                sim.entities[0].is_player = true;
+                bot.configure(Some(mode), Some("shield")).unwrap();
+                let mut s = sim.snapshot();
+                s.using_item = true;
+                s.blocking = true;
+                let c = bot.tick(&s, &sim.world, &TrustAlice).unwrap();
+                assert_eq!(c.select, Some(1));
+                assert!(!c.use_hold && c.forward < 0.);
+                sim.tick = 1;
+                sim.selected = 1;
+                assert!(step(&mut bot, &sim).use_hold);
+                sim.tick += elapsed;
+                sim.entities[0].pos.z = 3.5;
+                let mut s = sim.snapshot();
+                s.using_item = using;
+                let c = bot.tick(&s, &sim.world, &TrustAlice).unwrap();
+                assert_eq!(bot.tactics.action == "recover" && c.use_hold, finish);
+                assert_eq!(bot.tactics.meals, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn shield_closes_against_visible_melee_and_lowers_during_final_recharge() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(7.);
+            sim.give(0, "diamond_sword", 1);
+            sim.give(40, "shield", 1);
+            sim.entities[0].is_player = true;
+            sim.entities[0].main_hand = Some("minecraft:diamond_axe".into());
+            bot.configure(Some(mode), Some("shield")).unwrap();
+            let c = step(&mut bot, &sim);
+            assert!(c.forward > 0. && c.sprint && !c.use_hold);
+            bot.last_swing_tick = Some(0);
+            sim.entities[0].pos.z = 3.3;
+            for (tick, charge, block) in [(8, 0.65, true), (10, 0.82, false), (11, 0.9, false)] {
+                sim.tick = tick;
+                let mut s = sim.snapshot();
+                s.attack_strength = charge;
+                let c = bot.tick(&s, &sim.world, &TrustAlice).unwrap();
+                assert_eq!(c.use_hold, block);
+                assert!(!c.attack_click);
+            }
+            sim.tick = 13;
+            assert!(step(&mut bot, &sim).attack_click);
+        }
+    }
+
+    #[test]
+    fn rush_keeps_a_charged_sword_even_after_confirmed_bolt_damage() {
         for mode in ["legit", "insane"] {
             let (mut sim, mut bot) = setup(8.);
             sim.give(0, "crossbow", 1);
@@ -2457,8 +2555,11 @@ mod tests {
             sim.tick += 1;
             sim.entities[0].pos.z -= 0.2;
             sim.entities[0].health = Some(14.);
-            assert_eq!(step(&mut bot, &sim).select, Some(0));
+            assert!(step(&mut bot, &sim).select.is_none());
             assert!(bot.tactics.last_bolt.is_none());
+            sim.tick += 1;
+            sim.entities[0].pos.z += 0.3;
+            assert!(step(&mut bot, &sim).select.is_none());
         }
     }
 
