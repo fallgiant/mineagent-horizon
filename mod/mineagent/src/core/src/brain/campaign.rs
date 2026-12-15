@@ -90,6 +90,7 @@ pub(super) struct Campaign {
     lake_legs: u32,
     lake_recovery: LakeRecovery,
     ore_surveys: Vec<BlockPos>,
+    surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
     dimension: String,
@@ -104,7 +105,14 @@ impl Campaign {
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
             && self.lake_legs < budget && self.lake_recovery.retries < LakeRecovery::LIMIT
     }
+    fn remember_surface(&mut self, p: BlockPos, tick: u64) {
+        self.surface_surveys.retain(|&(q, t)| tick >= t && tick - t < 600 && q != p);
+        if self.surface_surveys.len() >= 16 { self.surface_surveys.pop_front(); }
+        self.surface_surveys.push_back((p, tick));
+    }
+
     fn reset_stage_routes(&mut self) {
+        self.surface_surveys.clear();
         self.lake_recovery = Default::default();
         self.detour = Default::default();
         self.trail = Default::default();
@@ -366,6 +374,7 @@ impl Brain {
             lake_legs: 0,
             lake_recovery: Default::default(),
             ore_surveys: Vec::new(),
+            surface_surveys: VecDeque::new(),
             last_survey: None,
             stationary_surveys: 0,
             dimension: s.dimension.clone(),
@@ -1030,7 +1039,7 @@ impl Brain {
     }
 }
 
-fn nearest_tree(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+fn nearest_tree(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Option<BlockPos> {
     let origin = s.feet();
     for r in 3i32..=17 {
         for a in -r..r {
@@ -1038,7 +1047,8 @@ fn nearest_tree(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
                 for dy in [0, 3, -3, 6, -6] {
                     let p = origin.offset(dx, dy, dz);
                     if w.block(p).is_some_and(|b| {
-                        b.id.ends_with("_log") || matches!(b.id.as_str(), "warped_stem" | "crimson_stem")
+                        (b.id.ends_with("_log") || matches!(b.id.as_str(), "warped_stem" | "crimson_stem"))
+                            && ids.contains(&b.id.as_str())
                     }) {
                         return Some(p);
                     }
@@ -1377,7 +1387,7 @@ impl Brain {
             && w.block(origin.down()).is_some_and(|b| {
                 matches!(b.id.as_str(), "sand" | "red_sand" | "sandstone" | "red_sandstone")
             })
-            && nearest_tree(s, w).is_none();
+            && nearest_tree(s, w, &ids).is_none();
         let mut surface_walk = None;
         let mut return_step = None;
         if let Some(support) = crate::forage::ledge_support(s,w) {
@@ -1545,7 +1555,7 @@ impl Brain {
             strategy = "change_stair_origin";
         } else if !c.heading.is_multiple_of(3)
             && ids.iter().any(|id| id.ends_with("_log") || id.ends_with("_stem"))
-            && let Some(p) = nearest_tree(s, w)
+            && let Some(p) = nearest_tree(s, w, &ids)
         {
             goal = Goal::GetTo(p);
             strategy = "approach_trunk";
@@ -1558,10 +1568,15 @@ impl Brain {
         if matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
         {
-            if let Some((moves, preferred)) = survey_walk(s, w, &goal, angle, span) {
-                goal = Goal::Block(moves.last().unwrap().to);
+            c.remember_surface(origin, s.tick);
+            if let Some((moves, preferred)) = survey_walk(s, w, &goal, angle, span, &c.surface_surveys) {
+                let end = moves.last().unwrap().to;
+                goal = Goal::Block(end);
                 surface_walk = Some(moves);
-                if !preferred { strategy = "change_bearing"; }
+                if !preferred {
+                    c.remember_surface(end, s.tick);
+                    strategy = "change_bearing";
+                }
             } else if allow_break && stage.b("freshWorld") == Some(true)
                 && ids.iter().any(|id| id.ends_with("_log"))
                 && s.on_ground && !s.in_lava && !s.in_water && !s.on_fire
@@ -2065,6 +2080,7 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
 // silently grant edit permissions or cross a hostile pocket.
 fn survey_walk(
     s: &Snapshot, w: &dyn BlockView, preferred: &Goal, bearing: f64, span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
 ) -> Option<(Vec<crate::path::Move>, bool)> {
     if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
     let start = s.feet();
@@ -2077,28 +2093,47 @@ fn survey_walk(
     ctx.max_fall = 1;
     ctx.max_fall_water = 0;
     let route = |goal: &Goal| {
-        let path = crate::path::plan(&ctx, start, goal, 384);
-        if path.complete && !path.moves.is_empty() && path.moves.iter().all(|m|
-            m.to.y >= start.y - 3 && footing(w, m.to) && m.breaks.is_empty() && m.place.is_none()
+        let mut path = crate::path::plan(&ctx, start, goal, 384);
+        if !path.complete || path.moves.is_empty() || !path.moves.iter().all(|m|
+            footing(w, m.to) && m.breaks.is_empty() && m.place.is_none()
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(m.to.center()) < 36.))
-        { Some(path.moves) } else { None }
+        { return None; }
+        if let Some(stop) = path.moves.iter().position(|m| m.to.y < start.y - 3) {
+            // A complete, open hillside route to an actual trunk can be
+            // walked in stages. Never follow a deep XZ match into a mine.
+            let Goal::GetTo(tree) = goal else { return None; };
+            if stop == 0 || !w.block(*tree).is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"))
+                || path.moves.iter().any(|m| buried(w, m.to))
+                || path.moves[stop - 1].to.dist_sqr(*tree) >= start.dist_sqr(*tree)
+            { return None; }
+            path.moves.truncate(stop);
+        }
+        Some(path.moves)
     };
     if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred) {
         return Some((moves, true));
     }
     for radius in [span.min(24.), (span / 2.).clamp(4., 12.), 3.] {
-        let mut attempts = 0;
+        let mut candidates = Vec::new();
         for turn in [0., 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, std::f64::consts::PI] {
             let (sin, cos) = (bearing + turn).sin_cos();
             let q = start.offset((cos * radius).round() as i32, 0, (sin * radius).round() as i32);
             if let Some(p) = (-3..=5).rev().map(|y| q.offset(0, y, 0))
                 .find(|&p| footing(w, p) && !buried(w, p))
             {
-                if let Some(moves) = route(&Goal::Block(p)) { return Some((moves, false)); }
-                attempts += 1;
-                if attempts == 3 { break; }
+                // Reject the old endpoint even when a newly rounded bearing
+                // misses it by a few blocks. Ignore our current footprint
+                // so a short shoulder remains available on steep ground.
+                let clearance = recent.iter().filter(|(q, _)| q.dist_sqr(start) > 4)
+                    .map(|(q, _)| q.dist_sqr(p)).min().unwrap_or(144).min(144);
+                if clearance > 16 { candidates.push((std::cmp::Reverse(clearance), p)); }
             }
+        }
+        // Keep the original bearing as the tie breaker and the same path budget.
+        candidates.sort_by_key(|entry| entry.0);
+        for (_, p) in candidates.into_iter().take(3) {
+            if let Some(moves) = route(&Goal::Block(p)) { return Some((moves, false)); }
         }
     }
     None
@@ -4032,6 +4067,61 @@ mod tests {
         s.millis += 50;
         b.campaign_tick(&s, &w);
         assert!(b.nav_task.is_none());
+    }
+
+    #[test]
+    fn fallback_survey_avoids_recent_ends_and_expires_history() {
+        let (mut b, mut s, w) = fixture();
+        let stage = resource("oak_log");
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        let first = s.feet();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        let Some(Goal::Block(end)) = b.nav.goal else { panic!("no outbound walk") };
+        assert_eq!(end, first.offset(16, 0, 0));
+        s.pos = end.bottom_center();
+        s.tick += 80;
+        // A reversed bearing would retrace this leg, even if the earlier
+        // landing is a block or two away from the rounded radial sample.
+        for offset in [0, 2] {
+            let (moves, preferred) = survey_walk(&s, &w, &Goal::Xz { x: first.x, z: first.z },
+                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys).unwrap();
+            assert!(!preferred);
+            assert!(moves.last().unwrap().to.dist_sqr(first) >= 100);
+            assert!(moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+        }
+        c.remember_surface(end, s.tick + 600);
+        assert_eq!(c.surface_surveys.len(), 1);
+        for i in 1..=32 { c.remember_surface(first.offset(i, 0, 0), s.tick + 600 + i as u64); }
+        assert_eq!(c.surface_surveys.len(), 16);
+        c.reset_stage_routes();
+        assert!(c.surface_surveys.is_empty());
+    }
+
+    #[test]
+    fn survey_follows_requested_trunk_down_a_dry_hill_in_short_legs() {
+        let (_, mut s, mut w) = fixture();
+        let start = s.feet();
+        w.ground = start.y - 6;
+        for x in 0..6 {
+            for y in -6..-x { w.set(start.offset(x, y, 0), "stone"); }
+        }
+        let tree = start.offset(8, -6, 0);
+        w.set(start.offset(3, 0, 2), "spruce_log");
+        w.set(tree, "oak_log");
+        assert_eq!(nearest_tree(&s, &w, &["oak_log"]), Some(tree));
+        assert!(nearest_tree(&s, &w, &["birch_log"]).is_none());
+        let goal = Goal::GetTo(tree);
+        for _ in 0..2 {
+            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new()).unwrap();
+            assert!(preferred);
+            assert!(moves.iter().all(|m| m.to.y >= s.feet().y - 3
+                && m.to.y >= m.from.y - 1 && m.breaks.is_empty() && m.place.is_none()));
+            s.pos = moves.last().unwrap().to.bottom_center();
+        }
+        assert!(goal.is_in_goal(s.feet()));
     }
 
     #[test]
