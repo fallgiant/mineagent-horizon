@@ -23,7 +23,7 @@ def log():
         row.update(event="ocean", health=20, air=300, hazard=False, onGround=row["vehicle"] is None)
         journey.observe(row)
         rows.append(dict(row, milestones=dict(journey.milestones)))
-    rows += [dict(foot(t,STOP), event="hold", observed=STOP) for t in range(32,38)]
+    rows += [dict(foot(t,STOP), event="hold", observed=STOP, tick=20*t) for t in range(32,38)]
     rows += [dict(base[-6], player=STOP, remaining=ocean.eye.remaining(STOP,[32,0]))]
     rows += [dict(event="membership", command=text, chat=["Test passed"], player=STOP)
              for text in ocean.CHECKS]
@@ -54,7 +54,7 @@ class Tests(unittest.TestCase):
                 (-14,dict(player=[49,63,0])),(-14,dict(masonry=[])),(-14,dict(inWater=True)),
                 (-14,dict(air=5)),(-14,dict(vehicleId=2)),(-13,dict(onGround=False)),
                 (-12,dict(health=0)),(-11,dict(hazard=True)),(-10,dict(observed=[0,0,0])),
-                (-9,dict(elapsed=31)),(-8,dict(vehicleObserved=False)),(-7,dict(remaining=0)),
+                (-9,dict(elapsed=31)),(-11,dict(tick=660)),(-8,dict(vehicleObserved=False)),(-7,dict(remaining=0)),
                 (-6,dict(command="locate structure minecraft:stronghold")),
                 (-6,dict(chat=["Test failed"])),(-5,dict(chat=["Test failed"])),
                 (-5,dict(player=[12,13,14])),(-2,dict(exitCode=1))]:
@@ -67,6 +67,24 @@ class Tests(unittest.TestCase):
             rows.pop(i)
             with self.assertRaises(RuntimeError):
                 ocean.audit_result(rows)
+
+    def test_hold_observes_100_ticks_without_control_wait(self):
+        trial=ocean.Ocean(Mock(),None,1)
+        trial.start,trial.seconds,trial.cursors,trial.entry=0,60,{},STOP
+        trial.control=Mock(side_effect=AssertionError("Unexpected control input"))
+        trial.audit=Mock()
+        trial.sample=Mock(side_effect=lambda active: foot(0, STOP))
+        ticks=iter([100,105,120,140,160,180,200])
+        def guard():
+            self.tick=next(ticks)
+            return dict(gamemode="survival", screen="playing", ticks=self.tick, paused=False,
+                        player=dict(position=STOP,health=20,flying=False))
+        trial.guard=guard
+        with patch.object(ocean.eye,"emit") as emit, patch.object(ocean.time,"sleep"), \
+             patch.object(ocean.time,"monotonic",lambda:self.tick/20):
+            trial.validate_stop([32,0],STOP)
+        self.assertEqual([r.kwargs["tick"] for r in emit.call_args_list],list(range(100,201,20)))
+        self.assertEqual(trial.audit.call_count,6)
 
     def test_server_commands_require_cancelled_campaign(self):
         trial=ocean.Ocean(Mock(),None,1)

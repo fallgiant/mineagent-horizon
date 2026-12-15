@@ -134,14 +134,25 @@ class Ocean(boat.trial_type("supplied")):
         check(same_cell(player, self.entry) and eye.remaining(player, target) <= 128,
               "Moved away from the observed room during cancellation")
         self.stop = player
-        first = None
-        for i in range(6):
-            if i:
-                self.control("wait", 20)
+        first = previous = None
+        # The control socket records "wait" as external input. Poll only
+        # read-only state and require actual unpaused simulation progress.
+        for _ in range(6):
+            while True:
+                state = self.guard()
+                observed = eye.verified_player(state)
+                tick = state["ticks"]
+                check(type(tick) is int and tick >= 0 and state["paused"] is False
+                      and same_cell(observed, player) and time.monotonic()-self.start <= self.seconds,
+                      "Interrupted ocean hold")
+                if previous is None or tick - previous >= 20:
+                    break
+                check(tick >= previous, "Rewound ocean clock")
+                time.sleep(.1)
+            previous = tick
             self.audit(self.cursors)
-            observed = eye.verified_player(self.guard())
             row = self.sample(False)
-            row.update(elapsed=time.monotonic()-self.start, observed=observed)
+            row.update(elapsed=time.monotonic()-self.start, observed=list(observed), tick=tick)
             eye.emit("hold", **row)
             validate_hold(row, self.seconds, player)
             if first is None:
@@ -199,8 +210,12 @@ def audit_result(rows):
           and same_cell(player, rows[-14]["player"]), "Unexpected stronghold")
     hold = rows[-13:-7]
     last = journey.last
+    previous = None
     for row in hold:
-        check(row["event"] == "hold" and last <= row["elapsed"], "Invalid survival evidence")
+        check(row["event"] == "hold" and last <= row["elapsed"] and type(row.get("tick")) is int
+              and row["tick"] >= 0 and (previous is None or row["tick"]-previous >= 20),
+              "Invalid survival evidence")
+        previous = row["tick"]
         validate_hold(row, trial["seconds"], player)
         last = row["elapsed"]
     check(last - hold[0]["elapsed"] >= 4, "Survival interval too short")
