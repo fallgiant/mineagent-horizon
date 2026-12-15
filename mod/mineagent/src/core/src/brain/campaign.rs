@@ -1088,7 +1088,12 @@ impl Brain {
                 found = true;
             }
             // Keep resurveying for exposed ore during the longer walk back.
-            let timeout = if c.last.s("strategy") == Some("revisit_iron") {
+            // A checked gallery can cross a long landing between flights.
+            // Keep the movement watchdog and replan limit active throughout.
+            let long_return = c.last.s("strategy") == Some("leave_stone_stair")
+                && c.last.b("surfaceWalk") == Some(true)
+                && self.nav.moves.len() > 24;
+            let timeout = if long_return || c.last.s("strategy") == Some("revisit_iron") {
                 12000 + 300 * self.nav.moves.len().min(96) as u64
             } else { 12000 };
             let stalled = c.travel.stalled(s, self.nav.replans)
