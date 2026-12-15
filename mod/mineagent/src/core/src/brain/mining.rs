@@ -177,6 +177,57 @@ fn dry_cut(w: &dyn BlockView, p: BlockPos) -> bool {
         })
 }
 
+// A downward ray can reach an ore through a one-block slit. Pickup
+// navigation allows no edits, so open the same head cell that traverse_family
+// needs to step off the ledge and ascend needs to return to it. Keep the ore
+// pinned until the actual world confirms clearance.
+fn ore_step(
+    w: &dyn BlockView,
+    p: BlockPos,
+    t: BlockPos,
+    settings: &NavSettings,
+) -> Result<Option<BlockPos>, &'static str> {
+    if p.y != t.y + 1
+        || (p.x - t.x).abs() + (p.z - t.z).abs() != 1
+        || !w.block(t).is_some_and(|b| b.id.ends_with("_ore"))
+    {
+        return Ok(None);
+    }
+    let open = |q| {
+        w.block(q)
+            .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+    };
+    if !open(t.up())
+        || !w.block(t.down()).is_some_and(|b| {
+            b.standable()
+                && b.collision <= 1.
+                && !b.unsafe_floor
+                && !b.falls
+                && b.fluid == crate::blocks::Fluid::None
+        })
+    {
+        return Err("unsafe ore pickup step");
+    }
+    let head = t.up().up();
+    if open(head) {
+        return Ok(None);
+    }
+    if settings.allow_break
+        && !settings.no_break.iter().any(|r| r.contains(head))
+        && w.block(head).is_some_and(|b| {
+            matches!(
+                b.id.as_str(),
+                "stone" | "andesite" | "granite" | "diorite" | "tuff" | "deepslate" | "netherrack"
+            )
+        })
+        && dry_cut(w, head)
+    {
+        Ok(Some(head))
+    } else {
+        Err("blocked ore pickup step")
+    }
+}
+
 fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     let mut open = Vec::new();
     let mut dig = Vec::new();
@@ -338,7 +389,21 @@ impl Brain {
             && let Some(hit) = exposed_hit(world, s.eye(), t)
         {
             self.nav.stop();
-            let controls = aim(s, world, t, hit);
+            let (face, hit) = if self.mission.is_some() {
+                match ore_step(world, s.feet(), t, &self.nav.settings) {
+                    Ok(Some(head)) => {
+                        let Some(look) = exposed_hit(world, s.eye(), head) else {
+                            return self.reject_mine_target(t, "ore step headroom out of reach");
+                        };
+                        (head, look)
+                    }
+                    Ok(None) => (t, hit),
+                    Err(reason) => return self.reject_mine_target(t, reason),
+                }
+            } else {
+                (t, hit)
+            };
+            let controls = aim(s, world, face, hit);
             if controls.attack_hold || controls.pitch.is_none() {
                 self.mining.missed_pick = None;
             } else {
@@ -346,14 +411,14 @@ impl Brain {
                 // stale block may still disagree with the grid ray. Do not
                 // spend the entire mission deadline staring at a blocked face.
                 let misses = match self.mining.missed_pick {
-                    Some((p, n)) if p == t => n + 1,
+                    Some((p, n)) if p == face => n + 1,
                     _ => 1,
                 };
                 if misses >= 20 {
                     self.mining.missed_pick = None;
                     return self.reject_mine_target(t, "crosshair did not acquire mining target");
                 }
-                self.mining.missed_pick = Some((t, misses));
+                self.mining.missed_pick = Some((face, misses));
             }
             return controls;
         }
@@ -705,6 +770,85 @@ mod tests {
         let mut b = start(&sim, "oak_log", false);
         run(&mut b, &mut sim, other);
         assert!(b.mining.rejected.contains(&buried));
+    }
+
+    #[test]
+    fn pinned_ore_opens_the_pickup_step_before_breaking_the_vein() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.31, 64., 0.5));
+        let t = BlockPos::new(-1, 63, 0);
+        let head = t.up().up();
+        sim.world.set(t, "iron_ore");
+        sim.world.set(head, "stone");
+        sim.world.set(head.up(), "andesite");
+        sim.give(0, "stone_pickaxe", 1);
+        let mut s = sim.snapshot();
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(
+            &Json::obj()
+                .with("goal", "route")
+                .with("waypoints", vec![Json::obj().with("pos", t.arr())]),
+            &s,
+            &sim.world,
+        );
+        assert!(b.mission.is_some());
+        b.nav.start(
+            Goal::GetTo(t),
+            NavSettings {
+                allow_break: true,
+                ..Default::default()
+            },
+        );
+        s.crosshair = Some(Crosshair::Block {
+            pos: t,
+            face: [0, 1, 0],
+        });
+        assert!(exposed_hit(&sim.world, s.eye(), t).is_some());
+        assert!(!b.mine_block(&s, &sim.world, t).attack_hold);
+        s.crosshair = Some(Crosshair::Block {
+            pos: head,
+            face: [1, 0, 0],
+        });
+        assert!(b.mine_block(&s, &sim.world, t).attack_hold);
+        sim.world.set(head, "air");
+        assert!(!b.mine_block(&s, &sim.world, t).attack_hold);
+        s.crosshair = Some(Crosshair::Block {
+            pos: t,
+            face: [0, 1, 0],
+        });
+        assert!(b.mine_block(&s, &sim.world, t).attack_hold);
+    }
+
+    #[test]
+    fn ore_step_respects_protection_and_rechecks_live_hazards() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let p = BlockPos::new(0, 64, 0);
+            let t = p.offset(x, -1, z);
+            let head = t.up().up();
+            w.set(t, "deepslate_iron_ore");
+            w.set(head, "deepslate");
+            let mut settings = NavSettings {
+                allow_break: false,
+                ..Default::default()
+            };
+            assert!(ore_step(&w, p, t, &settings).is_err());
+            settings.allow_break = true;
+            settings.no_break.push(Region::new(head, head));
+            assert!(ore_step(&w, p, t, &settings).is_err());
+            settings.no_break.clear();
+            assert_eq!(ore_step(&w, p, t, &settings), Ok(Some(head)));
+            for hazard in ["water", "gravel", "lava"] {
+                w.set(head.up(), hazard);
+                assert!(ore_step(&w, p, t, &settings).is_err());
+            }
+            w.set(head.up(), "air");
+            w.set(head, "furnace");
+            assert!(ore_step(&w, p, t, &settings).is_err());
+            w.set(head, "air");
+            assert_eq!(ore_step(&w, p, t, &settings), Ok(None));
+            w.set(t.down(), "air");
+            assert!(ore_step(&w, p, t, &settings).is_err());
+        }
     }
 
     #[test]
