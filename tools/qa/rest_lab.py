@@ -137,6 +137,7 @@ def verify(start, rows, craft=False):
     previous = start
     sleep = []
     woke = None
+    split = None
     for row in rows:
         tick, clock, rest = row["tick"], row["clock"], row["rest"]
         check(0 < tick - previous["tick"] <= 25 and tick-start["tick"] <= 400
@@ -159,11 +160,21 @@ def verify(start, rows, craft=False):
                   "Inconsistent bed preparation")
             if rest["sleeps"] or clock >= dawn:
                 check(counts == [1,1,1] and supply["status"] == "placed", "Missing owned bed")
+        if split is not None:
+            check(clock >= dawn and tick - split <= 10, "Unconfirmed wake transition")
+            split = None
         if clock < dawn:
             check(abs((clock-start["clock"]) - (tick-start["tick"])) <= 10,
                   "Unexplained nighttime clock change")
-            if sleep:
-                check(row["sleeping"] == HEAD, "Premature wake")
+            if sleep and row["sleeping"] is None:
+                # Clock, pose and controller are distinct RPCs. A split sample
+                # never earns wake credit. The next clock must confirm dawn.
+                check(row["sleepingHead"] is None and row["canSleepNow"] is False
+                      and type(row["dayTime"]) is int and 0 <= row["dayTime"] <= 10
+                      and rest["status"] == "morning" and rest["head"] == HEAD
+                      and rest["clicks"] == rest["sleeps"] == rest["mornings"] == 1
+                      and row["uses"] == start["uses"]+expected_uses, "Premature wake")
+                split = tick
             if (row["sleeping"] == row["sleepingHead"] == rest["head"] == HEAD
                     and rest["status"] == "sleeping" and row["canSleepNow"] is True
                     and type(row["dayTime"]) is int and abs(row["dayTime"] - clock % 24000) <= 10):

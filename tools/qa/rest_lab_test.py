@@ -31,6 +31,15 @@ class Rest(unittest.TestCase):
         self.assertEqual(result["observedTicks"], 95)
         self.assertEqual(result["morningClock"], 24005)
 
+    def test_clock_read_just_before_wake_requires_next_server_sample(self):
+        rows = trace()
+        rows[-2]["clock"] = START["clock"]+105
+        self.assertEqual(a.verify(START, rows)["morningClock"], 24005)
+        for bad in (rows[:-1], rows[:-1]+[dict(rows[-1], tick=185)],
+                    rows[:-1]+[dict(rows[-1], clock=18118)]):
+            with self.assertRaises(RuntimeError):
+                a.verify(START, bad)
+
     def test_no_false_wake(self):
         for patch_row in (dict(sleeping=None), dict(sleepingHead=None), dict(sleeping=a.FOOT),
                           dict(uses=3), dict(canSleepNow=None), dict(dayTime=None),
