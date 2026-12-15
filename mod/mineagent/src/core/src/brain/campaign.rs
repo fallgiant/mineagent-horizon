@@ -1044,6 +1044,17 @@ impl Brain {
             {
                 let conventional = ids.iter().any(|id| id.as_str().is_some_and(|v|
                     v.trim_start_matches("minecraft:") == "obsidian"));
+                // The level iron leg follows a failed six-block gather survey.
+                // Seeing the rejected face again while cutting the first tread
+                // used to cancel the approach before the miner could move.
+                // Wait for two cells of progress or a height change. Arrival
+                // still triggers a fresh survey, even on a one-cell route.
+                let retry_origin = c.last_survey.filter(|origin| {
+                    c.last.s("strategy") == Some("prospect_level")
+                        && c.scout_hint.i("nearbyMatches").unwrap_or(0) > 0
+                        && origin.y == s.feet().y
+                        && origin.dist_sqr(s.feet()) < 4
+                });
                 'scan: for y in -2..=3 {
                     for dx in -3..=3 {
                         for dz in -3..=3 {
@@ -1052,6 +1063,8 @@ impl Brain {
                                 && ids
                                     .iter()
                                     .any(|id| id.as_str().is_some_and(|v| v.trim_start_matches("minecraft:") == b.id))
+                                && !(matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore")
+                                    && retry_origin.is_some_and(|origin| origin.dist_sqr(p) <= 36))
                                 && (!conventional || !matches!(b.id.as_str(), "water" | "lava")
                                     || crate::speedcast::Speedcast::mining_source(w, p, b.id == "water"))
                                 && crate::clear_area::visible_target(w, s.eye(), p)
@@ -4932,6 +4945,34 @@ mod tests {
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
         sim.world.set(roof.up(),"lava");
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
+    }
+
+    #[test]
+    fn rejected_iron_does_not_cancel_the_first_tread_of_a_level_approach() {
+        for (steps, matches, ore, keep) in [
+            (0, 4, "iron_ore", true),
+            (1, 4, "deepslate_iron_ore", true),
+            (2, 4, "iron_ore", false),
+            (0, 0, "iron_ore", false),
+            (0, 4, "diamond_ore", false),
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            let origin = s.feet();
+            w.set(origin.offset(1, 1, 1), ore);
+            start(&mut b, &s, &w, goal("credits"));
+            let c = b.campaign.as_mut().unwrap();
+            c.phase = "exploring";
+            c.last = Json::obj().with("strategy", "prospect_level");
+            c.scout_hint = Json::obj().with("lookFor", vec![ore]).with("nearbyMatches", matches);
+            c.last_survey = Some(origin);
+            c.resurvey = s.millis;
+            c.next = s.millis + 1000;
+            b.nav.start(Goal::Block(origin.offset(4, 0, 0)), NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            s.pos = origin.offset(steps, 0, 0).bottom_center();
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_some(), keep, "{ore} steps={steps} matches={matches}");
+        }
     }
 
     #[test]
