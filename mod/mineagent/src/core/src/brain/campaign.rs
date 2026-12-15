@@ -29,6 +29,8 @@ pub(super) struct Campaign {
     visited_end: bool,
     creative: bool,
     credits: bool,
+    search_origin: Option<BlockPos>,
+    bearing: u32,
     heading: u32,
     resurvey: u64,
     stair_exit: Option<(String, BlockPos)>,
@@ -178,6 +180,8 @@ impl Brain {
             visited_end: false,
             creative: false,
             credits: false,
+            search_origin: None,
+            bearing: 0,
             heading: 0,
             resurvey: 0,
             stair_exit: None,
@@ -758,10 +762,18 @@ impl Brain {
             .map(|id| id.trim_start_matches("minecraft:"))
             .collect();
         let allow_break = stage.b("allowBreak").unwrap_or(stage.s("goal") == Some("credits"));
-        let angle = c.heading as f64 * 2.3999632297;
+        // Turning the same angle after each equal-length leg traces a
+        // bounded polygon. Hold a heading while making progress and choose
+        // another only after a blocked leg or an unrelated task.
+        let origin = s.feet();
+        if let Some(from) = c.search_origin.take()
+            && (from.x - origin.x).abs() + (from.z - origin.z).abs() <= 3
+        {
+            c.bearing = c.bearing.wrapping_add(1);
+        }
+        let angle = c.bearing as f64 * 2.3999632297;
         c.heading += 1;
         let span = stage.i("stride").unwrap_or(16).clamp(4, 64) as f64;
-        let origin = s.feet();
         let mut goal = Goal::Xz {
             x: origin.x + (angle.cos() * span).round() as i32,
             z: origin.z + (angle.sin() * span).round() as i32,
@@ -774,7 +786,10 @@ impl Brain {
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
-        } else if (food_search || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
+        } else if (food_search
+            || (ids.iter().any(|v| v.ends_with("_log"))
+                && (buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
+            || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
         {
             // Never let a failed food search become a horizontal strip mine.
@@ -839,6 +854,9 @@ impl Brain {
             goal = target;
             strategy = action;
         }
+        if strategy == "change_bearing" {
+            c.search_origin = Some(origin);
+        }
         c.last.set("strategy", strategy);
         match goal {
             Goal::Block(p) | Goal::GetTo(p) => c.last.set("destination", p.arr()),
@@ -846,7 +864,11 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = ((food_search || ids.contains(&"water") || ids.contains(&"lava")) && return_step.is_none())
+        let precision = ((food_search
+            || ids.iter().any(|v| v.ends_with("_log"))
+            || ids.contains(&"water")
+            || ids.contains(&"lava"))
+            && return_step.is_none())
             || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
             || matches!(
                 strategy,
@@ -1157,7 +1179,9 @@ fn stone_stair(s: &Snapshot, w: &dyn BlockView, ids: &[&str], heading: u32) -> O
         let (dx, dz) = [(1, 0), (0, 1), (-1, 0), (0, -1)][(heading as usize + i) % 4];
         for depth in 1..=5 {
             let p = origin.offset(dx * depth, -depth, dz * depth);
-            let Some(floor) = w.block(p.down()) else { break };
+            let Some(floor) = w.block(p.down()) else {
+                break;
+            };
             if !floor.standable()
                 || floor.falls
                 || floor.collision != 1.0
@@ -1949,5 +1973,29 @@ mod tests {
         b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind", "build_portal"));
         assert_eq!(c.last.s("strategy"), Some("relocate_portal"));
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+    }
+
+    #[test]
+    fn treeless_survey_advances_until_a_leg_is_blocked() {
+        let (mut b, mut s, w) = fixture();
+        let stage = resource("oak_log").with("allowBreak", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+        let start = s.feet();
+        for _ in 0..6 {
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert!(!b.nav.settings.allow_break);
+            let Some(Goal::Xz { x, z }) = b.nav.goal else {
+                panic!("expected horizontal search")
+            };
+            s.pos = BlockPos::new(x, start.y, z).bottom_center();
+        }
+        assert!(start.dist_sqr(s.feet()) >= 90 * 90);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        let old = c.last.get("destination").cloned();
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        assert_ne!(old, c.last.get("destination").cloned());
     }
 }

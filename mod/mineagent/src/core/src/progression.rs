@@ -1160,6 +1160,21 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else {
         ("eyes", survey.eyes(target))
     };
+    // Carry fuel, replacement handles and a shield's worth of timber before
+    // leaving a tree. Only take already reachable logs, never start a second
+    // wood survey in place of an active search for food or a needed tool.
+    if goal == "dragon" && dim == "overworld" && survey.dig && survey.tier >= 1
+        && s.food >= 16 && next.s("kind") == Some("scout")
+        && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
+            ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
+        && survey.count("planks") + survey.count("log")*4 < 16
+        && let extra = survey.gather(LOGS,"log")
+        && extra.get("observedAt").and_then(Json::as_array).is_some_and(|p|
+            p.len()==3 && s.feet().dist_sqr(BlockPos::from_arr(std::array::from_fn(|i|
+                p[i].as_i64().unwrap_or_default() as i32)))<=16)
+    {
+        next=extra.with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -1886,5 +1901,21 @@ mod tests {
         s.entities.clear();
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
+    }
+
+    #[test]
+    fn provision_timber_from_reachable_tree_only_before_leaving_surface() {
+        let mut w=GridWorld::flat();
+        w.ground=52;
+        for x in -6..=6 {
+            for z in -6..=6 {w.set(BlockPos::new(x,63,z),"dirt");}
+        }
+        w.set(BlockPos::new(2,64,0),"oak_log");
+        let mut s=snapshot(&[("wooden_pickaxe",1),("stick",2)]);
+        let dragon=args("dragon").with("allowBreak",true).with("pinnedGather",true);
+        assert_eq!(next(&go(&s,&w,dragon.clone())).s("kind"),Some("gather"));
+        assert_eq!(next(&go(&s,&w,args("tools").with("allowBreak",true).with("pinnedGather",true))).s("kind"),Some("scout"));
+        s.inventory[3]=Some(Item::new("oak_log",4));
+        assert_eq!(next(&go(&s,&w,dragon)).s("kind"),Some("scout"));
     }
 }
