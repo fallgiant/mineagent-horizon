@@ -1,0 +1,13 @@
+id = "mineagent"
+name = "MineAgent"
+version = "0.1.0"
+description = "MineAgent for Horizon: Baritone-class navigation, survival reflexes, PvP, goals, jobs and trusted chat, controlled per instance through a local socket and the mineagent-horizon MCP server."
+authors = ["fallgiant"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

@@ -135,9 +135,24 @@ impl Navigator {
             .with("lastReason", self.last_reason.clone())
     }
 
+    // A sneaking player's center can cross into the next cell while the
+    // collision box still rests on the previous ledge. Keep the bridge move
+    // active until its destination actually has a floor.
+    fn supported_position(&self, s: &Snapshot, world: &dyn BlockView) -> BlockPos {
+        let feet = standing_pos(s, world);
+        if let Some(m) = self.moves.get(self.index) {
+            if m.kind == MoveKind::Bridge && feet == m.to && s.on_ground
+                && !world.block(feet.down()).is_some_and(|b| b.standable())
+            {
+                return m.from;
+            }
+        }
+        feet
+    }
+
     fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
         let Some(goal) = self.goal.clone() else { return };
-        let start = standing_pos(s, world);
+        let start = self.supported_position(s, world);
         let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
         let mut ctx = PathContext::new(world, &bt);
         ctx.allow_break = self.settings.allow_break;
@@ -217,7 +232,7 @@ impl Navigator {
             self.state = NavState::Idle;
             return Controls::idle();
         };
-        let feet = standing_pos(s, world);
+        let feet = self.supported_position(s, world);
         if goal.is_in_goal(feet) && (s.on_ground || s.in_water) {
             self.state = NavState::Arrived;
             self.moves.clear();
@@ -344,7 +359,8 @@ impl Navigator {
                 let past_edge = s.pos.sub(m.from.bottom_center()).dot(dir);
                 c.sneak = true;
                 let back_yaw = yaw_of(dir.scale(-1.0));
-                if past_edge < 0.35 {
+                // The eye must be beyond the side plane to hit the side, not the top.
+                if past_edge < 0.6 {
                     c.yaw = Some(back_yaw);
                     c.pitch = Some(75.0);
                     c.forward = -1.0; // walking backwards moves us toward the gap
@@ -463,6 +479,27 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn bridge_needs_a_side_face_and_a_real_floor() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:cobblestone", 12);
+        let goal = BlockPos::new(1, 64, 0);
+        for y in 45..64 { sim.world.set(BlockPos::new(1, y, 0), "minecraft:air"); }
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(goal), NavSettings {allow_parkour:false, ..Default::default()});
+        sim.tick = 10;
+        sim.pos.x = 0.97;
+        let before = nav.tick(&sim.snapshot(), &sim.world);
+        assert!(before.sneak && before.forward < 0.0 && !before.use_click);
+        sim.pos.x = 1.15;
+        let beyond = nav.tick(&sim.snapshot(), &sim.world);
+        assert!(beyond.sneak && beyond.use_click);
+        assert!(nav.active());
+        sim.world.set(goal.down(), "minecraft:cobblestone");
+        nav.tick(&sim.snapshot(), &sim.world);
+        assert_eq!(nav.state, NavState::Arrived);
+    }
 
     #[test]
     fn walks_to_goal_in_simulation() {

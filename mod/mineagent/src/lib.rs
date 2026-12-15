@@ -1,0 +1,591 @@
+//! MineAgent for Horizon: the native client mod.
+//!
+//! Every client tick the adapter reads the local player, nearby entities and blocks through the
+//! client host, hands a `Snapshot` to the brain (`mineagent-core`), and applies the brain's
+//! `Controls` with vanilla inputs only: key mappings (`set_mapping_down` / `click_mapping`),
+//! `set_local_rotation`, `select_hotbar_slot`, inventory-menu clicks and chat. The server sees an
+//! ordinary client.
+//!
+//! Control: a Unix socket per game instance at
+//! `$XDG_RUNTIME_DIR/horizon-mineagent/<instance>.sock` (JSON lines:
+//! `{"id":1,"tool":"baritone.goto","arguments":{...}}` → `{"id":1,"result":{...}}`), with a
+//! registry file `<instance>.json` beside it. The `mineagent-horizon` MCP server finds instances
+//! through those files.
+
+use mineagent_core::blocks::{classify, BlockInfo, BlockView};
+use mineagent_core::brain::Brain;
+use mineagent_core::geom::{BlockPos, Vec3};
+use mineagent_core::snapshot::{ChatLine, Controls, EntityInfo, InvOp, Item, Snapshot};
+use mineagent_core::Json;
+use mod_api::{BlockState, ClientChatReceivedEvent, ClientHost, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, ItemStack, LevelRef, MenuClick, MouseButton, ServerboundPlayPacket, SwapWith};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const ENTITY_RADIUS: f64 = 48.0;
+/// Cells around the player re-read after an authoritative block packet (reach plus margin).
+const UPDATE_RADIUS: i32 = 5;
+
+struct Request {
+    tool: String,
+    args: Json,
+    reply: Sender<Json>,
+}
+
+#[derive(Default)]
+struct Mod {
+    state: Mutex<Option<State>>,
+}
+
+struct State {
+    brain: Brain,
+    requests: Receiver<Request>,
+    started: Instant,
+    chat_in: Vec<ChatLine>,
+    /// A block_update / section_blocks_update packet arrived since the last tick.
+    pkt_update: bool,
+    /// A block_changed_ack arrived since the last tick.
+    pkt_ack: bool,
+    /// Cell states around the player as of the last tick.
+    known: HashMap<BlockPos, BlockState>,
+    /// Cells changed by client prediction, waiting for the server's acknowledgement.
+    pending: HashMap<BlockPos, u64>,
+    info_cache: RefCell<HashMap<BlockState, BlockInfo>>,
+    /// Keys the mod holds down (released when the brain goes idle).
+    held: HashMap<&'static str, bool>,
+    inv_queue: VecDeque<InvOp>,
+    opened_inventory: bool,
+    fall_start_y: Option<f64>,
+    was_active: bool,
+    last: Option<Snapshot>,
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("horizon-mineagent")
+}
+
+fn instance_name() -> String {
+    for key in ["MINEAGENT_INSTANCE", "INST_ID"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "horizon".into())
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// Accept socket connections; each line is a request answered on the game thread.
+fn serve(listener: UnixListener, tx: Sender<Request>) {
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        let tx = tx.clone();
+        std::thread::spawn(move || handle(conn, tx));
+    }
+}
+
+fn handle(conn: UnixStream, tx: Sender<Request>) {
+    let Ok(mut out) = conn.try_clone() else { return };
+    let reader = BufReader::new(conn);
+    for line in reader.lines() {
+        let Ok(line) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match Json::parse(&line) {
+            Err(e) => Json::obj().with("error", Json::obj().with("code", "invalid_json").with("message", e)),
+            Ok(req) => {
+                let id = req.get("id").cloned().unwrap_or(Json::Null);
+                let tool = req.s("tool").unwrap_or("").to_string();
+                let args = req.get("arguments").cloned().unwrap_or(Json::obj());
+                let (rtx, rrx) = mpsc::channel();
+                let result = if tx.send(Request { tool, args, reply: rtx }).is_err() {
+                    Json::obj().with("error", "game_stopped")
+                } else {
+                    rrx.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| Json::obj().with("error", "game_timeout").with("message", "The game did not tick within 15 s"))
+                };
+                Json::obj().with("id", id).with("result", result)
+            }
+        };
+        if writeln!(out, "{reply}").is_err() {
+            return;
+        }
+    }
+}
+
+impl State {
+    fn start() -> Option<State> {
+        let instance = sanitize(&instance_name());
+        let dir = runtime_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let sock = dir.join(format!("{instance}.sock"));
+        // A live socket means another game already plays this instance: don't steal it.
+        if UnixStream::connect(&sock).is_ok() {
+            eprintln!("mineagent: {} is in use; control socket not started", sock.display());
+            return None;
+        }
+        let _ = std::fs::remove_file(&sock);
+        let listener = match UnixListener::bind(&sock) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("mineagent: cannot bind {}: {e}", sock.display());
+                return None;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("mineagent-socket".into()).spawn(move || serve(listener, tx)).ok()?;
+        let epoch = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        let mut brain = Brain::new(&instance, epoch);
+        // Trust and persisted goal from the instance's own folder.
+        if let Ok(text) = std::fs::read_to_string(config_path()) {
+            if let Ok(j) = Json::parse(&text) {
+                brain.trust = mineagent_core::chat::TrustConfig::from_json(&j);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(goal_path()) {
+            if let Ok(j) = Json::parse(&text) {
+                brain.goals = mineagent_core::agent::goals::Goals::from_json(&j);
+            }
+        }
+        let registry = Json::obj()
+            .with("instance", instance.as_str())
+            .with("socket", sock.to_string_lossy().as_ref())
+            .with("pid", std::process::id())
+            .with("gameDir", game_dir().to_string_lossy().as_ref())
+            .with("version", mineagent_core::brain::VERSION);
+        let _ = std::fs::write(dir.join(format!("{instance}.json")), registry.to_string());
+        eprintln!("mineagent: control socket {}", sock.display());
+        Some(State {
+            brain,
+            requests: rx,
+            started: Instant::now(),
+            chat_in: Vec::new(),
+            pkt_update: false,
+            pkt_ack: false,
+            known: HashMap::new(),
+            pending: HashMap::new(),
+            info_cache: RefCell::new(HashMap::new()),
+            held: HashMap::new(),
+            inv_queue: VecDeque::new(),
+            opened_inventory: false,
+            fall_start_y: None,
+            was_active: false,
+            last: None,
+        })
+    }
+}
+
+fn game_dir() -> PathBuf {
+    std::env::var_os("INST_DIR").map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
+}
+fn config_path() -> PathBuf {
+    game_dir().join("config").join("mineagent.json")
+}
+fn goal_path() -> PathBuf {
+    game_dir().join("config").join("mineagent-goal.json")
+}
+
+/// The client's displayed level, as a `BlockView`.
+struct HostWorld<'a> {
+    host: &'a dyn ClientHost,
+    level: Option<LevelRef>,
+    cache: &'a RefCell<HashMap<BlockState, BlockInfo>>,
+}
+
+impl BlockView for HostWorld<'_> {
+    fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+        let level = self.level?;
+        let state = level.block_state(self.host, [p.x, p.y, p.z])?;
+        if let Some(info) = self.cache.borrow().get(&state) {
+            return Some(info.clone());
+        }
+        let name = self.host.block_state_string(state)?;
+        let info = classify(&name);
+        self.cache.borrow_mut().insert(state, info.clone());
+        Some(info)
+    }
+}
+
+fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
+    let id = stack.item().id(host);
+    let mut item = Item::new(&id, stack.count());
+    item.damage = stack.damage();
+    if item.max_damage == 0 {
+        item.max_damage = mineagent_core::inventory::default_max_damage(&id);
+    }
+    item
+}
+
+fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
+    let mut s = Snapshot { millis: st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
+    s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
+    let screen = host.current_screen().map(|sc| sc.id);
+    s.screen_open = screen.is_some();
+    s.screen = screen.clone();
+    let Some(player) = host.local_player() else { return s };
+    let me = player.entity();
+    let Some(pos) = me.position(host) else { return s };
+    s.in_world = true;
+    s.pos = Vec3::from_arr(pos);
+    s.vel = me.velocity(host).map(Vec3::from_arr).unwrap_or_default();
+    if let Some([yaw, pitch]) = me.rotation(host) {
+        s.yaw = yaw;
+        s.pitch = pitch;
+    }
+    s.eye_height = me.eye_height(host).unwrap_or(1.62);
+    s.on_ground = me.on_ground(host).unwrap_or(false);
+    s.in_water = me.is_in_water(host).unwrap_or(false);
+    s.in_lava = me.is_in_lava(host).unwrap_or(false);
+    s.eye_in_water = matches!(me.eye_fluid(host), Some(Some(ref f)) if f.contains("water"));
+    s.on_fire = me.fire_ticks(host).unwrap_or(0) > 0 && !s.in_water;
+    s.air = me.air_supply(host).unwrap_or(300);
+    s.sprinting = me.is_sprinting(host).unwrap_or(false);
+    s.player_name = player.name(host).or_else(|| me.name(host)).unwrap_or_default();
+    s.player_uuid = format!("{:032x}", player.uuid());
+    s.dimension = player.dimension(host).map(|d| d.to_string()).unwrap_or_default();
+    if let Some(living) = host.living(me) {
+        s.health = living.health(host).unwrap_or(20.0);
+        s.max_health = living.max_health(host).unwrap_or(20.0);
+        s.absorption = living.absorption(host).unwrap_or(0.0);
+        s.gliding = living.is_gliding(host).unwrap_or(false);
+        s.blocking = living.is_blocking(host).unwrap_or(false);
+        s.using_item = living.item_use_remaining(host).unwrap_or(0) > 0;
+        s.attacker = living.last_attacker(host).map(|e| e.id() as i32);
+    }
+    s.dead = s.health <= 0.0 || screen.as_deref() == Some("death");
+    if let Some(food) = player.food(host) {
+        s.food = food.level.max(0) as u32;
+        s.saturation = food.saturation;
+    }
+    s.creative = player.is_creative(host).unwrap_or(false);
+    s.selected = player.selected_slot(host).unwrap_or(0) as u8;
+    s.attack_strength = host.local_attack_strength_scale(0.0).unwrap_or(1.0);
+    s.attack_delay = host.local_attack_strength_delay().unwrap_or(12.5);
+    s.inventory = vec![None; 41];
+    if let Some(slots) = player.inventory_slots(host) {
+        for (i, stack) in slots {
+            if (i as usize) < 41 {
+                s.inventory[i as usize] = Some(item_of(host, &stack));
+            }
+        }
+    }
+    s.entity_reach = 3.0;
+    s.block_reach = 4.5;
+    // The client's entity on_ground read can be false for the local player while it stands:
+    // also accept resting vertical velocity with a collision box right under the feet.
+    if !s.on_ground && s.vel.y <= 0.0 && s.vel.y > -0.1 {
+        if let Some(level) = player.level(host) {
+            let world = HostWorld { host, level: Some(level), cache: &st.info_cache };
+            for (dx, dz) in [(-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)] {
+                let below = Vec3::new(s.pos.x + dx, s.pos.y - 0.05, s.pos.z + dz).block();
+                if let Some(b) = world.block(below) {
+                    let top = below.y as f64 + b.collision.min(1.0) as f64;
+                    if b.collision > 0.0 && (s.pos.y - top).abs() < 0.06 {
+                        s.on_ground = true;
+                    }
+                }
+            }
+        }
+    }
+    // Fall distance, tracked from the highest point since last on ground / in water.
+    if s.on_ground || s.in_water || s.in_lava {
+        st.fall_start_y = None;
+    } else {
+        let top = st.fall_start_y.get_or_insert(s.pos.y);
+        if s.pos.y > *top {
+            *top = s.pos.y;
+        }
+        s.fall_distance = (*top - s.pos.y).max(0.0) as f32;
+    }
+    // Entities.
+    if let Some(level) = player.level(host) {
+        let r = ENTITY_RADIUS;
+        let min = [s.pos.x - r, s.pos.y - r, s.pos.z - r];
+        let max = [s.pos.x + r, s.pos.y + r, s.pos.z + r];
+        for e in level.entities_in(host, min, max).unwrap_or_default() {
+            if e.id() == me.id() {
+                continue;
+            }
+            let Some(p) = e.position(host) else { continue };
+            let kind = e.kind(host).map(|k| k.id(host)).unwrap_or_default();
+            let mut info = EntityInfo { id: e.id() as i32, kind: kind.clone(), pos: Vec3::from_arr(p), alive: true, ..EntityInfo::default() };
+            info.vel = e.velocity(host).map(Vec3::from_arr).unwrap_or_default();
+            if let Some([w, h]) = e.dimensions(host) {
+                info.width = w;
+                info.height = h;
+            }
+            info.name = e.name(host);
+            info.is_player = kind == "minecraft:player";
+            info.hostile = host.entity_type_is_enemy(&kind);
+            // Entity UUIDs are a server read in this SDK; the client names entities by network id.
+            info.uuid = format!("{}", e.id());
+            if let Some(living) = host.living(e) {
+                info.health = living.health(host);
+                info.alive = living.alive(host).unwrap_or(true);
+                info.blocking = living.is_blocking(host).unwrap_or(false);
+            }
+            s.entities.push(info);
+        }
+        // Block updates. Cells near the player are compared with last tick's states. A change
+        // that comes with a block_update / section_blocks_update packet is the server's and is
+        // reported. A change with no such packet is the client's own prediction (a break or a
+        // placement): it waits until a later block_changed_ack, when the client has replaced
+        // its predictions with the server's states, and only then is reported. First reads of a
+        // cell (joining, walking into range) only seed the baseline.
+        let update = std::mem::take(&mut st.pkt_update);
+        let ack = std::mem::take(&mut st.pkt_ack);
+        let f = s.pos.block();
+        let mut now_known = HashMap::with_capacity(st.known.len());
+        for dy in -UPDATE_RADIUS..=UPDATE_RADIUS {
+            for dz in -UPDATE_RADIUS..=UPDATE_RADIUS {
+                for dx in -UPDATE_RADIUS..=UPDATE_RADIUS {
+                    let p = f.offset(dx, dy, dz);
+                    let Some(state) = level.block_state(host, [p.x, p.y, p.z]) else { continue };
+                    if let Some(old) = st.known.get(&p) {
+                        if *old != state {
+                            if update && !st.pending.contains_key(&p) {
+                                if let Some(name) = host.block_state_string(state) {
+                                    s.block_updates.push((p, name));
+                                }
+                            } else {
+                                st.pending.entry(p).or_insert(s.tick);
+                            }
+                        }
+                    }
+                    now_known.insert(p, state);
+                }
+            }
+        }
+        st.known = now_known;
+        if ack {
+            // Predictions from earlier ticks are resolved by now; same-tick ones wait.
+            let tick = s.tick;
+            let resolved: Vec<BlockPos> = st.pending.iter().filter(|(_, t)| **t < tick).map(|(p, _)| *p).collect();
+            for p in resolved {
+                st.pending.remove(&p);
+                if let Some(state) = level.block_state(host, [p.x, p.y, p.z]) {
+                    if let Some(name) = host.block_state_string(state) {
+                        s.block_updates.push((p, name));
+                    }
+                }
+            }
+        }
+        // Forget predictions that left the area or never got an answer.
+        let tick = s.tick;
+        st.pending.retain(|p, t| tick - *t < 200 && p.dist_sqr(f) <= (UPDATE_RADIUS as i64 + 2).pow(2) * 3);
+    }
+    s.chat = std::mem::take(&mut st.chat_in);
+    s
+}
+
+fn menu_slot(index: usize) -> usize {
+    match index {
+        0..=8 => 36 + index,
+        9..=35 => index,
+        36..=39 => 8 - (index - 36),
+        _ => 45,
+    }
+}
+
+fn set_key(st: &mut State, host: &mut dyn ClientHost, key: &'static str, down: bool) {
+    let was = st.held.get(key).copied().unwrap_or(false);
+    if was != down {
+        let _ = host.set_mapping_down(key, down);
+        st.held.insert(key, down);
+    }
+}
+
+fn release_all(st: &mut State, host: &mut dyn ClientHost) {
+    let keys: Vec<&'static str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
+    for k in keys {
+        let _ = host.set_mapping_down(k, false);
+        st.held.insert(k, false);
+    }
+}
+
+fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) {
+    // Chat and respawn work in any state.
+    for line in &c.chat {
+        if let Err(e) = host.send_chat(line) {
+            eprintln!("mineagent: chat refused: {e}");
+        }
+    }
+    if c.respawn && s.dead {
+        // ServerboundClientCommand PERFORM_RESPAWN (action 0), as the death screen sends it.
+        if let Ok(id) = Identifier::parse("minecraft:client_command") {
+            let _ = host.send_packet(ServerboundPlayPacket::new(id, vec![0]));
+        }
+    }
+    st.inv_queue.extend(c.inventory.iter().cloned());
+    if !st.inv_queue.is_empty() {
+        run_inventory(st, host);
+        release_all(st, host);
+        return;
+    }
+    if st.opened_inventory {
+        host.close_screen();
+        st.opened_inventory = false;
+    }
+    if !c.active {
+        if st.was_active {
+            release_all(st, host);
+            st.was_active = false;
+        }
+        return;
+    }
+    st.was_active = true;
+    if let (Some(yaw), Some(pitch)) = (c.yaw.or(Some(s.yaw)), c.pitch.or(Some(s.pitch))) {
+        if c.yaw.is_some() || c.pitch.is_some() {
+            let _ = host.set_local_rotation(yaw, pitch);
+        }
+    }
+    if let Some(slot) = c.select {
+        if slot != s.selected {
+            let _ = host.select_hotbar_slot(slot);
+        }
+    }
+    set_key(st, host, "key.forward", c.forward > 0.3);
+    set_key(st, host, "key.back", c.forward < -0.3);
+    set_key(st, host, "key.left", c.strafe > 0.3);
+    set_key(st, host, "key.right", c.strafe < -0.3);
+    set_key(st, host, "key.jump", c.jump);
+    set_key(st, host, "key.sneak", c.sneak);
+    set_key(st, host, "key.sprint", c.sprint);
+    set_key(st, host, "key.attack", c.attack_hold);
+    set_key(st, host, "key.use", c.use_hold);
+    if c.attack_click {
+        let _ = host.click_mapping("key.attack");
+    }
+    if c.use_click {
+        let _ = host.click_mapping("key.use");
+    }
+}
+
+/// Inventory moves go through the player's inventory menu, opened as the E key does.
+fn run_inventory(st: &mut State, host: &mut dyn ClientHost) {
+    let Some(menu) = host.screen_menu() else {
+        if host.current_screen().is_none() && !st.opened_inventory {
+            st.opened_inventory = host.open_inventory();
+        }
+        return;
+    };
+    let Some(op) = st.inv_queue.pop_front() else { return };
+    let click = match op {
+        InvOp::Swap { index, hotbar } => MenuClick::Swap { slot: menu_slot(index), with: if hotbar == 40 { SwapWith::Offhand } else { SwapWith::Hotbar(hotbar) } },
+        InvOp::QuickMove { index } => MenuClick::QuickMove { slot: menu_slot(index) },
+        InvOp::QuickMoveMenu { slot } => MenuClick::QuickMove { slot },
+        InvOp::ClickMenu { slot, right } => MenuClick::Pickup { slot: Some(slot), button: if right { MouseButton::Right } else { MouseButton::Left } },
+        InvOp::Throw { index, all } => MenuClick::Throw { slot: menu_slot(index), whole_stack: all },
+        InvOp::Close => {
+            host.close_screen();
+            st.opened_inventory = false;
+            return;
+        }
+    };
+    if !menu.click(host, &[click]) {
+        eprintln!("mineagent: inventory click refused");
+    }
+}
+
+impl Mod {
+    fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        let mut guard = self.state.lock().ok()?;
+        if guard.is_none() {
+            *guard = Some(State::start()?);
+        }
+        guard.as_mut().map(f)
+    }
+}
+
+#[mod_api::horizon_mod]
+impl Hooks for Mod {
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        self.with_state(|st| {
+            let s = snapshot(st, host);
+            // Chat lines first (they may start or stop work), then tool calls, then the tick.
+            let level = host.local_player().and_then(|p| p.level(host));
+            let controls = {
+                let world = HostWorld { host, level, cache: &st.info_cache };
+                for line in s.chat.clone() {
+                    st.brain.on_chat(&line, &world);
+                }
+                while let Ok(req) = st.requests.try_recv() {
+                    let r = st.brain.call(&req.tool, &req.args, &s, &world);
+                    let _ = req.reply.send(r);
+                }
+                st.brain.tick(&s, &world)
+            };
+            if st.brain.goals_dirty {
+                st.brain.goals_dirty = false;
+                let _ = std::fs::create_dir_all(goal_path().parent().unwrap());
+                let _ = std::fs::write(goal_path(), st.brain.goals.to_json().to_string());
+            }
+            if s.in_world {
+                apply(st, host, &controls, &s);
+            }
+            st.last = Some(s);
+        });
+    }
+
+    fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
+        let text = event.message.plain();
+        let body = event.player_message.map(|m| m.body.clone());
+        let whisper = event.chat_type.is_some_and(|t| t.contains("msg_command_incoming"));
+        let sender = (event.sender != 0).then_some(event.sender);
+        let _ = &host;
+        let name = None.or_else(|| {
+            // "<Name> body" or "Name whispers to you: body"
+            let t = text.trim();
+            if let Some(rest) = t.strip_prefix('<') {
+                rest.split_once('>').map(|(n, _)| n.to_string())
+            } else {
+                t.split_once(' ').map(|(n, _)| n.to_string())
+            }
+        });
+        let line = ChatLine {
+            sender_uuid: sender.map(|u| format!("{u:032x}")),
+            sender_name: if event.system { None } else { name },
+            text: body.unwrap_or(text),
+            system: event.system,
+            whisper,
+        };
+        self.with_state(|st| {
+            if st.chat_in.len() < 64 {
+                st.chat_in.push(line);
+            }
+        });
+        Flow::Continue
+    }
+
+    fn client_packet(&self, _host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
+        let id = event.packet.id.to_string();
+        match id.as_str() {
+            "minecraft:block_update" | "minecraft:section_blocks_update" => {
+                self.with_state(|st| st.pkt_update = true);
+            }
+            "minecraft:block_changed_ack" => {
+                self.with_state(|st| st.pkt_ack = true);
+            }
+            _ => {}
+        }
+    }
+}

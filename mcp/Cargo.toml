@@ -1,0 +1,13 @@
+[package]
+name = "mineagent-horizon-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "MCP server (stdio) for MineAgent on Horizon: MineAgent tool names, routed to a chosen game instance"
+
+[[bin]]
+name = "mineagent-horizon-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mineagent-core = { path = "../mod/mineagent/src/core" }

@@ -243,7 +243,7 @@ pub fn find(s: &Snapshot, pred: impl Fn(&Item) -> bool) -> Option<usize> {
 
 /// Controls to hold inventory index `index` in the main hand: select it if in the hotbar,
 /// otherwise swap it into `staging` (a hotbar slot) and select that.
-pub fn hold(s: &Snapshot, index: usize, staging: u8) -> (Option<u8>, Vec<InvOp>) {
+pub fn hold(_s: &Snapshot, index: usize, staging: u8) -> (Option<u8>, Vec<InvOp>) {
     if index < 9 {
         (Some(index as u8), Vec::new())
     } else {

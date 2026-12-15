@@ -48,7 +48,7 @@ impl TrustConfig {
 pub fn addressed_command(body: &str, bot: &str, whisper: bool) -> Option<String> {
     let rest = body.strip_prefix("!mineagent ")?.trim();
     let prefix = format!("{bot} ");
-    if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+    if rest.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix)) {
         return Some(rest[prefix.len()..].trim().to_string());
     }
     whisper.then(|| rest.to_string())
@@ -229,6 +229,7 @@ mod tests {
         assert_eq!(addressed_command("!mineagent Bot baritone.goto x=1", "bot", false).as_deref(), Some("baritone.goto x=1"));
         assert_eq!(addressed_command("!mineagent Other baritone.goto", "bot", false), None);
         assert_eq!(addressed_command("!mineagent baritone.goto", "bot", true).as_deref(), Some("baritone.goto"));
+        assert_eq!(addressed_command("!mineagent a🦀 test", "bot", false), None);
         assert_eq!(addressed_command("hello", "bot", true), None);
     }
     #[test]

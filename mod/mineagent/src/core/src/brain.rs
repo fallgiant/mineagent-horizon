@@ -55,7 +55,6 @@ pub struct Brain {
     watch_seq: u64,
     was_dead: bool,
     was_in_world: bool,
-    reflex_was_active: bool,
     /// Set when the persisted goal changed, so the adapter can save it.
     pub goals_dirty: bool,
     eating: Option<(u64, u32, Option<u8>)>,
@@ -177,7 +176,6 @@ impl Brain {
             watch_seq: 0,
             was_dead: false,
             was_in_world: false,
-            reflex_was_active: false,
             goals_dirty: false,
             eating: None,
             pending_select: None,
@@ -842,12 +840,12 @@ impl Brain {
     fn arbitrate(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
         let now = s.millis;
         // 1. Survival reflexes.
+        let previous_refills = self.reflexes.refills;
         let reflex = if s.dead { None } else { self.reflexes.tick(s, world) };
         for (kind, data) in std::mem::take(&mut self.reflexes.events) {
             self.event(&kind, data);
         }
-        let reflex_active = reflex.is_some();
-        if self.reflex_was_active && !reflex_active {
+        if self.reflexes.refills > previous_refills {
             // An episode ended: count air refills against the work face (fleet air-loop guard).
             if let Some((_, c)) = &mut self.clear {
                 if c.air_refilled(s) {
@@ -856,7 +854,6 @@ impl Brain {
                 }
             }
         }
-        self.reflex_was_active = reflex_active;
         if let Some(c) = reflex {
             return c;
         }
@@ -872,10 +869,15 @@ impl Brain {
             return c;
         }
         // 3. Eating.
-        if let Some((since, food, _)) = self.eating {
-            if s.food > food || now - since > 6000 {
+        if let Some((since, food, slot)) = self.eating {
+            if s.food > food || now.saturating_sub(since) > 6000 {
                 self.eating = None;
-                self.event("ate", Json::obj().with("food", s.food));
+                self.event(if s.food > food { "ate" } else { "eat_failed" }, Json::obj().with("food", s.food));
+            } else if slot.is_some_and(|i| i != s.selected) {
+                return Controls { select: slot, active: true, ..Controls::idle() };
+            } else if !s.item(s.selected as usize).is_some_and(|it| inventory::food_value(&it.id).is_some()) {
+                // Wait for the staged inventory swap before using the main hand.
+                return Controls { active: true, ..Controls::idle() };
             } else {
                 return Controls { use_hold: true, active: true, ..Controls::idle() };
             }
@@ -940,8 +942,18 @@ impl Brain {
             }
             Some(NavTask::Mine { blocks, quantity, mut mined, target }) => {
                 if let Some(t) = target {
-                    let still = world.block(t).is_some_and(|b| blocks.iter().any(|id| id.ends_with(b.id.as_str())));
-                    if !still {
+                    let Some(b) = world.block(t) else {
+                        self.nav.stop();
+                        self.nav_task = None;
+                        self.event("mine_failed", Json::obj().with("reason", "target unloaded").with("mined", mined));
+                        return Controls::idle();
+                    };
+                    if !blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) {
+                        if !b.is_air() {
+                            self.nav.stop();
+                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None });
+                            return Controls::idle();
+                        }
                         mined += 1;
                         self.event("block_mined", Json::obj().with("pos", t.arr()).with("mined", mined));
                         if mined >= quantity {
@@ -972,7 +984,7 @@ impl Brain {
                         for dx in -24..=24 {
                             let p = f.offset(dx, dy, dz);
                             if let Some(b) = world.block(p) {
-                                if blocks.iter().any(|id| id.ends_with(b.id.as_str())) {
+                                if blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) {
                                     let d = p.dist_sqr(f);
                                     if best.is_none_or(|(bd, _)| d < bd) {
                                         best = Some((d, p));
@@ -1036,6 +1048,36 @@ mod tests {
         let mut b = Brain::new("test", "epoch-1".into());
         b.trust.trusted_usernames = vec!["Owner".into()];
         b
+    }
+
+    #[test]
+    fn eating_selects_food_before_pressing_use() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.food = 12;
+        sim.give(0, "minecraft:cobblestone", 4);
+        sim.give(3, "minecraft:bread", 1);
+        let mut b = brain();
+        b.call("player.eat", &Json::obj(), &sim.snapshot(), &sim.world);
+        let select = b.tick(&sim.snapshot(), &sim.world);
+        assert_eq!(select.select, Some(3));
+        assert!(!select.use_hold);
+        sim.apply(&select);
+        assert!(b.tick(&sim.snapshot(), &sim.world).use_hold);
+    }
+
+    #[test]
+    fn mining_matches_exact_ids_and_never_counts_an_unload() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        let target = BlockPos::new(3, 64, 0);
+        sim.world.set(target, "minecraft:cobblestone");
+        let mut b = brain();
+        b.call("baritone.mine", &Json::obj().with("blocks", vec!["cobblestone"]), &sim.snapshot(), &sim.world);
+        b.tick(&sim.snapshot(), &sim.world);
+        assert!(matches!(b.nav_task, Some(NavTask::Mine { target: Some(t), .. }) if t == target));
+        sim.world.limit = 2;
+        b.tick(&sim.snapshot(), &sim.world);
+        assert!(b.events.events.iter().any(|e| e.kind == "mine_failed"));
+        assert!(!b.events.events.iter().any(|e| e.kind == "block_mined"));
     }
 
     #[test]
