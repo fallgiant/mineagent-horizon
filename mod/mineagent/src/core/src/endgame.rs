@@ -517,8 +517,10 @@ fn corner_ray(w: &dyn BlockView, a: Vec3, b: Vec3, cap: BlockPos) -> bool {
                 };
                 if block.id == "iron_bars"
                     && y == cap.y
-                    && (x - cap.x).abs() == 2
-                    && (z - cap.z).abs() == 2
+                    // A diagonal crosses the common edge of a corner
+                    // and either adjoining pane. Trace both pane cells,
+                    // including a zero-length contact at that edge.
+                    && (x - cap.x).abs().max((z - cap.z).abs()) == 2
                 {
                     let c = cell.center();
                     let mut ns = cell;
