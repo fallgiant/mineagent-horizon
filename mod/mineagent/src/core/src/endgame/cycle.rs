@@ -201,6 +201,9 @@ fn parts(s: &Snapshot) -> Option<(&EntityInfo, &EntityInfo)> {
 }
 
 fn opportunity(s: &Snapshot, site: Site, place: bool) -> bool {
+    if !matches!(s.dragon_phase, Some(3 | 5..=7)) {
+        return false;
+    }
     let Some((h, n)) = parts(s) else { return false };
     let center = site.head.center();
     let reach = if place { 6.0 } else { 4.2 };
@@ -226,10 +229,14 @@ pub(super) struct Cycle {
     lab: bool,
     armed: Option<u64>,
     site: Option<Site>,
+    spent: Option<Site>,
+    sidestep: Option<(Site, u64)>,
+    shifts: u8,
     staging_since: Option<u64>,
     arrived: Option<u64>,
     extended: bool,
     start: Option<u64>,
+    descent: Option<u64>,
     perched: bool,
     done: bool,
     walks: u8,
@@ -256,11 +263,14 @@ impl Cycle {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
             .with("arrivalTick", self.arrived)
+            .with("approachTick", self.start)
+            .with("descentTick", self.descent)
             .with("extended", self.extended)
             .with("foot", self.site.map(|p| Json::from(p.foot.arr())))
             .with("head", self.site.map(|p| Json::from(p.head.arr())))
             .with("phase", self.phase.map(u32::from))
             .with("useTick", self.use_tick)
+            .with("shifts", self.shifts)
             .with("placed", self.placed)
             .with("uses", self.uses)
             .with("confirmed", self.confirmed)
@@ -287,6 +297,9 @@ impl Cycle {
             self.stop("lost_session");
             return;
         }
+        if matches!(s.dragon_phase, Some(3 | 5..=7)) {
+            self.descent.get_or_insert(s.tick);
+        }
         if let Some(site) = self.site {
             if self.waiting {
                 let hp = self
@@ -304,6 +317,8 @@ impl Cycle {
                     self.after = Some(after);
                     self.damage += before - after;
                     self.confirmed += 1;
+                    self.spent = Some(site);
+                    self.centers = 0;
                     if self.phase == Some(3) {
                         self.pre += 1;
                     } else {
@@ -347,6 +362,51 @@ impl Cycle {
             })
     }
 
+    // Fire can occupy either cell after a verified hit. Move across one
+    // contiguous inner-ring tile only. Never attack fire, cross the rim,
+    // replace terrain, or assume a bed at the new site belongs to us.
+    fn alternate(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> Option<Site> {
+        if self.spent?.foot != site.foot
+            || self.shifts >= 2
+            || s.tick.saturating_sub(self.use_tick) > 60
+            || ![site.foot, site.head]
+                .into_iter()
+                .all(|p| w.block(p).is_some_and(|b| b.is_air() || b.id == "fire"))
+        {
+            return None;
+        }
+        let dx = site.foot.x - site.stand.x;
+        let dz = site.foot.z - site.stand.z;
+        [-1, 1]
+            .into_iter()
+            .map(|sign| {
+                let shift = |p: BlockPos| p.offset(-dz * sign, 0, dx * sign);
+                Site {
+                    stand: shift(site.stand),
+                    foot: shift(site.foot),
+                    head: shift(site.head),
+                    facing: site.facing,
+                }
+            })
+            .filter(|&candidate| {
+                Self::safe_site(s, w, candidate)
+                    && candidate.clear(w)
+                    && !s.entities.iter().any(|e| {
+                        e.alive
+                            && e.aabb().intersects(&Aabb::entity(
+                                candidate.stand.bottom_center(),
+                                1.,
+                                1.8,
+                            ))
+                    })
+            })
+            .min_by_key(|q| {
+                parts(s).map_or(0, |(h, _)| {
+                    (q.head.center().distance_sqr(h.pos) * 100.) as u64
+                })
+            })
+    }
+
     // Pinned Holding chooses LandingApproach with probability 1/(crystals+3)
     // after a completed path. Leave time for a natural landing even with
     // crystals intact, but never hold normal combat hostage to bad luck.
@@ -370,6 +430,7 @@ impl Cycle {
             || self.placing.is_some()
             || self.waiting
             || bed(s).is_none()
+            || self.sidestep.is_some()
             || self.walks >= 4
         {
             return None;
@@ -494,7 +555,17 @@ impl Cycle {
             }
         }
         self.armed = Some(s.tick);
-        if self.start.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
+        // LandingApproach may still circle distant towers for hundreds
+        // of ticks. Count the actionable window from the actual descent.
+        // A transient phase gap never resets either deadline.
+        if self.descent.is_none() && self.start.is_some_and(|t| s.tick.saturating_sub(t) > 1200) {
+            self.stop("approach_timeout");
+            return None;
+        }
+        if matches!(s.dragon_phase, Some(3 | 5..=7)) {
+            self.descent.get_or_insert(s.tick);
+        }
+        if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
             self.stop("budget");
             return None;
         }
@@ -503,6 +574,38 @@ impl Cycle {
             return None;
         }
         self.start.get_or_insert(s.tick);
+        if let Some((from, start)) = self.sidestep {
+            let to = self.site?;
+            if s.tick.saturating_sub(start) > 12
+                || !s.on_ground
+                || !Self::safe_site(s, w, from)
+                || !Self::safe_site(s, w, to)
+                || !to.clear(w)
+                || s.entities.iter().any(|e| {
+                    e.alive
+                        && e.aabb()
+                            .intersects(&Aabb::entity(to.stand.bottom_center(), 1., 1.8))
+                })
+            {
+                self.stop("unsafe_shift");
+                return None;
+            }
+            if s.feet() == from.stand {
+                let (yaw, _) = look_angles(from.stand.center(), to.stand.center());
+                return Some(Controls {
+                    yaw: Some(yaw),
+                    forward: 1.,
+                    ..hold()
+                });
+            }
+            if s.feet() != to.stand {
+                self.stop("displaced");
+                return None;
+            }
+            self.sidestep = None;
+            self.centers = 0;
+            return Some(hold());
+        }
         let site = self.site?;
         if s.feet() != site.stand || !Self::safe_site(s, w, site) {
             return None;
@@ -568,6 +671,14 @@ impl Cycle {
             return Some(input);
         }
         if !site.clear(w) {
+            if let Some(to) = self.alternate(s, w, site) {
+                self.status = Some("sidestep");
+                self.shifts += 1;
+                self.sidestep = Some((site, s.tick));
+                self.site = Some(to);
+                self.spent = None;
+                return Some(hold());
+            }
             self.stop("blocked");
             return None;
         }
@@ -919,5 +1030,212 @@ mod tests {
         assert_eq!(tool, "baritone.goto");
         assert_eq!(args.i("x"), Some(9));
         assert_eq!(args.i("z"), Some(7));
+    }
+
+    // The captured 11x11 podium, represented as just the three asymmetric
+    // layers. Below them are two end-stone layers; above are four torches,
+    // two more pillar blocks and air. No trial coordinates in route logic.
+    fn podium() -> GridWorld {
+        let mut w = GridWorld::flat();
+        w.limit = 5;
+        w.ground = 59;
+        for x in -5..=5 {
+            for z in -5..=5 {
+                for y in 59..=60 {
+                    w.set(BlockPos::new(x, y, z), "end_stone");
+                }
+            }
+        }
+        let layers = [
+            [
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+                "SSSS###SSSS",
+                "SSS#####SSS",
+                "SSS#####SSS",
+                "SSS#####SSS",
+                "SSSS###SSSS",
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+            ],
+            [
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+                "SSSS###SSSS",
+                "SSS#...#SSS",
+                "SS#.....#SS",
+                "SS#..#..#SS",
+                "SS#.....#SS",
+                "SSS#...#SSS",
+                "SSSS###SSSS",
+                "SSSSSSSSSSS",
+                "SSSSSSSSSSS",
+            ],
+            [
+                ".......SSSS",
+                ".......SSSS",
+                "........SSS",
+                "........SSS",
+                ".........SS",
+                ".....#...SS",
+                ".........SS",
+                "........SSS",
+                "........SSS",
+                "........SSS",
+                "........SSS",
+            ],
+        ];
+        for (i, rows) in layers.iter().enumerate() {
+            for (z, row) in rows.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    let id = match b {
+                        b'#' => "bedrock",
+                        b'S' => "end_stone",
+                        _ => continue,
+                    };
+                    w.set(BlockPos::new(x as i32 - 5, 61 + i as i32, z as i32 - 5), id);
+                }
+            }
+        }
+        for y in 64..=65 {
+            w.set(BlockPos::new(0, y, 0), "bedrock");
+        }
+        for (x, z) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            w.set(BlockPos::new(x, 64, z), "wall_torch");
+        }
+        w
+    }
+
+    fn pick(s: &mut Snapshot, w: &GridWorld, input: Controls) {
+        let mut sim = crate::sim::Sim::new(w.clone(), s.pos);
+        sim.yaw = input.yaw.unwrap();
+        sim.pitch = input.pitch.unwrap();
+        s.yaw = sim.yaw;
+        s.pitch = sim.pitch;
+        s.crosshair = sim.crosshair();
+    }
+
+    #[test]
+    fn long_approach_does_not_spend_the_perch_window_on_the_asymmetric_podium() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let mut c = Cycle::default();
+        s.tick = 822;
+        s.dragon_phase = Some(2);
+        s.pos = Vec3::new(0.5, 63., 5.5);
+        c.tick(&s, &w, &stage);
+        let (tool, args) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(
+            (args.i("x"), args.i("y"), args.i("z")),
+            (Some(0), Some(62), Some(2))
+        );
+        let site = c.site.unwrap();
+        s.pos = Vec3::new(0.52686, 62., 2.699999988);
+        s.tick += 90;
+        let align = c.tick(&s, &w, &stage).unwrap();
+        assert!(!align.use_click);
+        pick(&mut s, &w, align);
+        assert!(
+            matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+        );
+        s.tick = 1140;
+        s.dragon_phase = Some(3);
+        s.entities[0].pos = Vec3::new(-34., 83., 0.);
+        s.entities[1].pos = Vec3::new(-35., 83., 0.);
+        c.observe(&s, &w);
+        s.tick = 1223;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        assert!(!c.done);
+        // Actual phase 6 turn and phase 7 alignment, independently observed.
+        s.tick = 1279;
+        s.dragon_phase = Some(6);
+        s.entities[0].pos = Vec3::new(1.965, 66.546, 0.188);
+        s.entities[1].pos = Vec3::new(0.975, 66.636, 0.294);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 1;
+        s.inventory[0] = None;
+        w.set(site.foot, "red_bed[facing=south,part=foot]");
+        w.set(site.head, "red_bed[facing=south,part=head]");
+        c.observe(&s, &w);
+        let align = c.tick(&s, &w, &stage).unwrap();
+        pick(&mut s, &w, align);
+        assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
+        s.tick += 4;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick = 1349;
+        s.dragon_phase = Some(7);
+        s.entities[0].pos = Vec3::new(0.766, 65.079, 6.430);
+        s.entities[1].pos = Vec3::new(0.668, 65.079, 5.434);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.uses, 1);
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(155.);
+        s.entities[1].health = Some(155.);
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!(c.confirmed, 1);
+        s.selected = 1;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 11;
+        let again = c.tick(&s, &w, &stage).unwrap();
+        assert!(!again.use_click);
+        pick(&mut s, &w, again);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.confirmed, 1);
+    }
+
+    #[test]
+    fn a_verified_burning_footprint_can_shift_only_to_an_intact_parallel_lane() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let original = c.site.unwrap();
+        w.set(original.foot, "fire");
+        w.set(original.head, "air");
+        s.entities[0].health = Some(150.);
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert!(c.alternate(&s, &w, original).is_none());
+        w.set(original.foot.down().offset(0, 0, 1), "bedrock");
+        w.set(original.stand.down().offset(0, 0, 1), "bedrock");
+        s.tick += 11;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        let to = c.site.unwrap();
+        assert_eq!(to.stand, original.stand.offset(0, 0, 1));
+        assert_eq!(c.shifts, 1);
+        for _ in 0..5 {
+            let input = c.tick(&s, &w, &stage).unwrap();
+            assert!(!input.use_click && !input.attack_click && !input.attack_hold);
+            let mut sim = crate::sim::Sim::new(w.clone(), s.pos);
+            sim.apply(&input);
+            s.pos = sim.pos;
+            s.tick += 1;
+            if c.sidestep.is_none() {
+                break;
+            }
+        }
+        assert_eq!(s.feet(), to.stand);
+        assert!(c.sidestep.is_none());
+        assert!(w.block(original.foot).unwrap().id == "fire");
+        assert_eq!((c.confirmed, c.uses), (1, 1));
+        assert!(c.alternate(&s, &w, original).is_none());
+    }
+
+    #[test]
+    fn missing_dragon_tracking_cannot_extend_the_approach_deadline() {
+        let (mut s, w, stage) = fixture();
+        let mut c = Cycle::default();
+        s.dragon_phase = Some(2);
+        c.tick(&s, &w, &stage);
+        s.tick += 1201;
+        s.dragon_phase = None;
+        c.tick(&s, &w, &stage);
+        assert_eq!(c.status, Some("approach_timeout"));
+        assert!(!c.staging(&s));
     }
 }
