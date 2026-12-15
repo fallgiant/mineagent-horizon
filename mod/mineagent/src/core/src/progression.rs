@@ -1254,12 +1254,14 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         } else {
             ("food", meal)
         }
-    } else if dim == "the_nether" && eyes >= target {
+    } else if dim == "the_nether" && (eyes >= target || (goal == "dragon"
+        && s.count("ender_pearl") >= missing
+        && s.count("blaze_powder") + 2 * s.count("blaze_rod") >= missing)) {
         (
             "return",
             advice(
                 "return",
-                "Return to the Overworld with the eye supply and confirm the dimension change.",
+                "Return to the Overworld with enough eyes or ingredients and verify the crossing.",
                 &["Use the recorded portal coordinates"],
             ),
         )
@@ -2195,6 +2197,10 @@ mod tests {
         assert_eq!(pick(&s), "escape");
         s.in_lava = false;
         s.entities.clear();
+        s.inventory[2] = Some(Item::new("ender_pearl", 13));
+        assert_eq!(pick(&s), "pearls");
+        s.inventory[2] = Some(Item::new("ender_pearl", 14));
+        assert_eq!(pick(&s), "return");
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
     }

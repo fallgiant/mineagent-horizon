@@ -66,7 +66,7 @@ def transit(log):
     cross(log, Y, 90)
 
 
-def lake(log, dx, dz, *, depth=1, replenish=False):
+def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1):
     """A separate elevated, bounded lab plane. No loose obsidian or diamond tools."""
     guard()
     y = Y + 32
@@ -86,7 +86,7 @@ def lake(log, dx, dz, *, depth=1, replenish=False):
         check(player()["block_pos"]==[X,y,Z],player())
         expect((X+2*dx,y-1,Z+2*dz),"lava")
         supply(cobblestone=40,iron_pickaxe=1,flint_and_steel=1,bread=5,
-               **({"bucket":2} if replenish else {"water_bucket":1,"bucket":1}))
+               **({"bucket":2} if replenish else {"water_bucket":1,"bucket":buckets}))
         log["initial"]=counts()
         cross(log,y,320)
     finally:
@@ -193,6 +193,7 @@ if __name__=="__main__":
     field.CASES={"pool":pool,"iron":iron,"frame":frame,"transit":transit}
     for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:
         field.CASES["lake_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz)
+    field.CASES["lake_batch"]=lambda log: lake(log,1,0,buckets=3)
     field.CASES["lake_deep"]=lambda log: lake(log,1,0,depth=3)
     field.CASES["lake_refill"]=lambda log: lake(log,0,-1,replenish=True)
     raise SystemExit(field.main())
