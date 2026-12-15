@@ -1,0 +1,3341 @@
+{
+  "initial_with_resumed_lanes": {
+    "build": "native-7ec3f5b-c7ec91587ff2",
+    "cases": 124,
+    "passed": 118,
+    "failures": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "potatoes",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "expedition",
+        "mode": null,
+        "case": "beetroots",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "eat",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "creeper",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": false
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-qa",
+        "command": "expedition.py potatoes",
+        "error": "failed cases ['potatoes'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "command": "expedition.py beetroots",
+        "error": "failed cases ['beetroots'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "scenarios.py eat lava",
+        "error": "failed cases ['eat'], exit 0"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "scenarios.py self_defense creeper",
+        "error": "failed cases ['creeper'], exit 0"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "expedition.py carrots",
+        "error": "failed cases ['carrots'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "combat_matrix.py insane fire",
+        "error": "failed cases ['fire'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "campaign",
+        "mode": null,
+        "case": "chain",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "campaign",
+        "mode": null,
+        "case": "armor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "parkour",
+        "mode": null,
+        "case": "rise_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_nw",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_n",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "mace",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "trident",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "mace",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "trident",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "crystal",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "reserve",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "ceiling",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "runway",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "missions",
+        "mode": null,
+        "case": "limits",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "building",
+        "mode": null,
+        "case": "repair",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "changed_wall",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "reserve",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "protected_detour",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "utility",
+        "mode": null,
+        "case": "discards",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "immature",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "potatoes",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_borrow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_interrupt",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "mine_pickup",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "slime",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "pillar",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "bridge",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "campaign",
+        "mode": null,
+        "case": "floor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "parkour",
+        "mode": null,
+        "case": "walk_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "parkour",
+        "mode": null,
+        "case": "ladder_east",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_ne",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "tower",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "cobweb",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "auto",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "cobweb",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "auto",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "drop",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "missions",
+        "mode": null,
+        "case": "route",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "missions",
+        "mode": null,
+        "case": "planks",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "building",
+        "mode": null,
+        "case": "shortage",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "navigation",
+        "mode": null,
+        "case": "changed_floor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "navigation",
+        "mode": null,
+        "case": "turn_back",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "utility",
+        "mode": null,
+        "case": "hotbar",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "utility",
+        "mode": null,
+        "case": "invalid_inputs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "expedition",
+        "mode": null,
+        "case": "seedless",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "expedition",
+        "mode": null,
+        "case": "beetroots",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_short",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "inventory_sort",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "rollback",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.47009243385215,
+          124.0,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "eat",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "lava",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "self_defense",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "creeper",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "campaign",
+        "mode": null,
+        "case": "shelter",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "parkour",
+        "mode": null,
+        "case": "double_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_sw",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_s",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "shield",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "crossbow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "shield",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "crossbow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "elytra",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "crystal",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "missions",
+        "mode": null,
+        "case": "logs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "missions",
+        "mode": null,
+        "case": "iron",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "wall",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "step_up",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "web_detour",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "utility",
+        "mode": null,
+        "case": "placement",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "explore",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_table",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_occupied",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "oxygen",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "campaign",
+        "mode": null,
+        "case": "cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "parkour",
+        "mode": null,
+        "case": "sprint_three",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_se",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_w",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "axe",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "bow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "axe",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "bow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "wind",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "elytra",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "missions",
+        "mode": null,
+        "case": "missing",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "missions",
+        "mode": null,
+        "case": "provision",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "building",
+        "mode": null,
+        "case": "unsupported",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "navigation",
+        "mode": null,
+        "case": "half_slabs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "navigation",
+        "mode": null,
+        "case": "magma_appears",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "utility",
+        "mode": null,
+        "case": "clicks",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "missing",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "wheat",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "craft",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_food",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "food_cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "campaign",
+        "mode": null,
+        "case": "budget",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "parkour",
+        "mode": null,
+        "case": "sprint_two",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "parkour",
+        "mode": null,
+        "case": "ladder_west",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_e",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "sword",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "sword",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "drop",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "wind",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "missions",
+        "mode": null,
+        "case": "cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "missions",
+        "mode": null,
+        "case": "food",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "building",
+        "mode": null,
+        "case": "occupied",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "navigation",
+        "mode": null,
+        "case": "dry_route",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "navigation",
+        "mode": null,
+        "case": "lava_channel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "utility",
+        "mode": null,
+        "case": "transfer",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "locate",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "harvest_only",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "nether_wart",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "hunger",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "cancel_resume",
+        "passed": true
+      }
+    ]
+  },
+  "quick": {
+    "build": "native-7ec3f5b-ad9b71e3ffb0",
+    "cases": 10,
+    "passed": 10,
+    "failures": [],
+    "commandErrors": [],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "pillar",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "bridge",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "eat",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "lava",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "self_defense",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "creeper",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_30",
+        "passed": true
+      }
+    ],
+    "expected": 10,
+    "seconds": 28.2765,
+    "success": true,
+    "skipped": 0
+  },
+  "focused": {
+    "build": "native-7ec3f5b-ad9b71e3ffb0",
+    "cases": 19,
+    "passed": 19,
+    "failures": [],
+    "commandErrors": [],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "potatoes",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "beetroots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "wheat",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "underground",
+        "mode": null,
+        "case": "underfoot_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "underground",
+        "mode": null,
+        "case": "underfoot_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_carrots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_beetroots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_potatoes",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "potatoes",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "beetroots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": true
+      }
+    ],
+    "expected": 19,
+    "seconds": 44.5161,
+    "success": true,
+    "skipped": 0
+  },
+  "full_133": {
+    "build": "native-7ec3f5b-f20cbd0ccb2c",
+    "cases": 133,
+    "passed": 132,
+    "failures": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "clear_area",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "campaign",
+        "mode": null,
+        "case": "chain",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "campaign",
+        "mode": null,
+        "case": "armor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "parkour",
+        "mode": null,
+        "case": "rise_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_nw",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_n",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "mace",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "trident",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "mace",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "trident",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "crystal",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "reserve",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "ceiling",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "flight_test",
+        "mode": null,
+        "case": "runway",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "missions",
+        "mode": null,
+        "case": "limits",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "building",
+        "mode": null,
+        "case": "repair",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "changed_wall",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "reserve",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "navigation",
+        "mode": null,
+        "case": "protected_detour",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "utility",
+        "mode": null,
+        "case": "discards",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "immature",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "potatoes",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_beetroots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_short",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "inventory_sort",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "field",
+        "mode": null,
+        "case": "rollback",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "pillar",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "bridge",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "campaign",
+        "mode": null,
+        "case": "floor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "parkour",
+        "mode": null,
+        "case": "walk_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "parkour",
+        "mode": null,
+        "case": "ladder_east",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_ne",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "tower",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "cobweb",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "auto",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "cobweb",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "auto",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "drop",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "missions",
+        "mode": null,
+        "case": "route",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "missions",
+        "mode": null,
+        "case": "planks",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "building",
+        "mode": null,
+        "case": "shortage",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "navigation",
+        "mode": null,
+        "case": "changed_floor",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "navigation",
+        "mode": null,
+        "case": "turn_back",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "utility",
+        "mode": null,
+        "case": "hotbar",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "utility",
+        "mode": null,
+        "case": "invalid_inputs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "expedition",
+        "mode": null,
+        "case": "seedless",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "expedition",
+        "mode": null,
+        "case": "beetroots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "underground",
+        "mode": null,
+        "case": "underfoot_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "hunger",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "field",
+        "mode": null,
+        "case": "cancel_resume",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "eat",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "lava",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "campaign",
+        "mode": null,
+        "case": "budget",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "parkour",
+        "mode": null,
+        "case": "sprint_two",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "parkour",
+        "mode": null,
+        "case": "ladder_west",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_e",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "sword",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "sword",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "drop",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "wind",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "missions",
+        "mode": null,
+        "case": "cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "missions",
+        "mode": null,
+        "case": "food",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "building",
+        "mode": null,
+        "case": "occupied",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "navigation",
+        "mode": null,
+        "case": "dry_route",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "navigation",
+        "mode": null,
+        "case": "lava_channel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "utility",
+        "mode": null,
+        "case": "transfer",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "locate",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "harvest_only",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "expedition",
+        "mode": null,
+        "case": "nether_wart",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "underground",
+        "mode": null,
+        "case": "underfoot_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "craft",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_food",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "field",
+        "mode": null,
+        "case": "food_cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "self_defense",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "creeper",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "campaign",
+        "mode": null,
+        "case": "cancel",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "parkour",
+        "mode": null,
+        "case": "sprint_three",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_se",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_w",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "axe",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "bow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "axe",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "bow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "wind",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "elytra",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "missions",
+        "mode": null,
+        "case": "missing",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "missions",
+        "mode": null,
+        "case": "provision",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "building",
+        "mode": null,
+        "case": "unsupported",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "navigation",
+        "mode": null,
+        "case": "half_slabs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "navigation",
+        "mode": null,
+        "case": "magma_appears",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "utility",
+        "mode": null,
+        "case": "clicks",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "missing",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "wheat",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_carrots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_table",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_occupied",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "field",
+        "mode": null,
+        "case": "oxygen",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "scenarios",
+        "mode": null,
+        "case": "fall_clutch_30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "campaign",
+        "mode": null,
+        "case": "shelter",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "parkour",
+        "mode": null,
+        "case": "double_gap",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "diagonal_sw",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "speedbridge",
+        "mode": null,
+        "case": "straight_s",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "shield",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "crossbow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "shield",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "crossbow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_skills",
+        "mode": "legit",
+        "case": "elytra",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_skills",
+        "mode": "insane",
+        "case": "crystal",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "missions",
+        "mode": null,
+        "case": "logs",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "missions",
+        "mode": null,
+        "case": "iron",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "wall",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "step_up",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "navigation",
+        "mode": null,
+        "case": "web_detour",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "utility",
+        "mode": null,
+        "case": "placement",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "explore",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "carrots",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "expedition",
+        "mode": null,
+        "case": "turn_potatoes",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "craft_borrow",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "smelt_interrupt",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "field",
+        "mode": null,
+        "case": "mine_pickup",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "slime",
+        "passed": true
+      }
+    ],
+    "expected": 133,
+    "seconds": 289.9024,
+    "success": false,
+    "skipped": 0
+  },
+  "lava": {
+    "build": "native-7ec3f5b-f20cbd0ccb2c",
+    "cases": 5,
+    "passed": 3,
+    "failures": [
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-lab-2",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 3.0,
+        "minHealth": 3.0,
+        "position": [
+          -25.92615713223733,
+          124.0,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 3.0,
+        "minHealth": 3.0,
+        "position": [
+          -25.87998444818585,
+          124.0,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "minHealth": 0.0,
+        "position": [
+          -27.30000001192093,
+          123.41304679716085,
+          0.5
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.47009243385215,
+          124.0,
+          0.5
+        ]
+      }
+    ],
+    "expected": 5,
+    "seconds": 12.5411,
+    "success": false,
+    "skipped": 0
+  },
+  "bank": {
+    "build": "native-7ec3f5b-f5dbfb8a2af7",
+    "cases": 18,
+    "passed": 8,
+    "failures": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.072611538355517,
+          124.0,
+          1.4133685115465129
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -27.559413643105803,
+          124.0,
+          1.3266746506532274
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.23763119224451,
+          124.0,
+          2.478113574503078
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.23937286768256,
+          124.0,
+          1.3069384010101044
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.233466275551063,
+          124.0,
+          2.4720208275327193
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -27.48458826080049,
+          124.0,
+          1.043105940486188
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.24703603375353,
+          124.0,
+          2.4790886916823696
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -27.493316188408112,
+          124.0,
+          1.046061629604026
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.23763119224451,
+          124.0,
+          2.478113574503078
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.23937286768256,
+          124.0,
+          1.3069384010101044
+        ]
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.072611538355517,
+          124.0,
+          1.4133685115465129
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -27.559413643105803,
+          124.0,
+          1.3266746506532274
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "slime",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.23763119224451,
+          124.0,
+          2.478113574503078
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.23937286768256,
+          124.0,
+          1.3069384010101044
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "campaign",
+        "mode": null,
+        "case": "chain",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.233466275551063,
+          124.0,
+          2.4720208275327193
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -27.48458826080049,
+          124.0,
+          1.043105940486188
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.24703603375353,
+          124.0,
+          2.4790886916823696
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -27.493316188408112,
+          124.0,
+          1.046061629604026
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -29.23763119224451,
+          124.0,
+          2.478113574503078
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -28.23937286768256,
+          124.0,
+          1.3069384010101044
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "mace",
+        "passed": true
+      }
+    ],
+    "expected": 18,
+    "seconds": 59.5798,
+    "success": false,
+    "skipped": 0
+  },
+  "drain": {
+    "build": "native-7ec3f5b-78429669397c",
+    "cases": 18,
+    "passed": 7,
+    "failures": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.548632020715814,
+          124.0,
+          0.5504945154217041
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.48164880003141,
+          124.0,
+          0.5056654832740219
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.52339412943155,
+          124.0,
+          0.5474095951636092
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-qa",
+        "command": "rescue.py fall20 fall30 slime",
+        "error": "failed cases ['fall30'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": false
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "slime",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.548632020715814,
+          124.0,
+          0.5504945154217041
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "campaign",
+        "mode": null,
+        "case": "chain",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.48164880003141,
+          124.0,
+          0.5056654832740219
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.52339412943155,
+          124.0,
+          0.5474095951636092
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "mace",
+        "passed": true
+      }
+    ],
+    "expected": 18,
+    "seconds": 74.2637,
+    "success": false,
+    "skipped": 0
+  },
+  "release": {
+    "build": "native-7ec3f5b-78429669397c",
+    "cases": 18,
+    "passed": 16,
+    "failures": [
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      }
+    ],
+    "commandErrors": [
+      {
+        "instance": "mineagent-lab-3",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "command": "rescue.py lava",
+        "error": "failed cases ['lava'], exit 1"
+      }
+    ],
+    "trials": [
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall20",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "fall30",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-qa",
+        "suite": "rescue",
+        "mode": null,
+        "case": "slime",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-lab-2",
+        "suite": "campaign",
+        "mode": null,
+        "case": "chain",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-3",
+        "suite": "combat_matrix",
+        "mode": "insane",
+        "case": "fire",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 8.0,
+        "minHealth": 8.0,
+        "position": [
+          -26.50255134369356,
+          124.0,
+          0.5344319462569223
+        ]
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "covered_stone",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-4",
+        "suite": "underground",
+        "mode": null,
+        "case": "buried_log",
+        "passed": true
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": false,
+        "health": 7.0,
+        "minHealth": 7.0,
+        "position": [
+          -26.4697777049464,
+          124.0,
+          0.5091280113161524
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "rescue",
+        "mode": null,
+        "case": "lava",
+        "passed": true,
+        "health": 4.0,
+        "minHealth": 4.0,
+        "position": [
+          -26.46030665795756,
+          124.0,
+          0.5105602506288053
+        ]
+      },
+      {
+        "instance": "mineagent-lab-5",
+        "suite": "combat_matrix",
+        "mode": "legit",
+        "case": "mace",
+        "passed": true
+      }
+    ],
+    "expected": 18,
+    "seconds": 65.5678,
+    "success": false,
+    "skipped": 0
+  }
+}

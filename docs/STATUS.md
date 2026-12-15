@@ -50,3 +50,28 @@ python3 -B tools/qa/credits_lab.py "$V" --instance mineagent-credits-1 --seconds
 ```
 
 The optional `--seed` reproduces terrain in a fresh save. See [private duel protocol](duel.md) for independent server scoring. All other destructive regression fixtures require solo local FleetLab worlds. Never point them at personal saves.
+
+## December 15 regression runs
+
+The [case ledger](results/regression.json) separates builds and retains failures. The initial run completed 124 cases across five isolated single-player worlds after resuming two lanes. It passed 118. After fixes, the 10 smoke checks and 19 targeted checks passed. The expanded suite on `native-7ec3f5b-f20cbd0ccb2c` passed 132 of 133 in 290 seconds. The failure was fatal lava exposure. On the same build three of five additional lava escapes succeeded with just 3–4 HP. The other two died at the same pool edge.
+
+To reproduce the full suite on this machine, run the following from the repository in a private agent desktop. It resets the five dedicated FleetLab arenas. The test command exits nonzero if a case fails or the report is incomplete.
+
+```sh
+V=$(cat ~/.local/state/horizon-mineagent/native-version)
+python3 -B tools/qa/lab.py start "$V"
+python3 -B tools/qa/bench.py --full
+python3 -B tools/qa/lab.py stop
+```
+
+The [fresh survival traces](results/credits.jsonl) record campaign transitions and observed inventory. No trial reached the credits. Trials B and C started with the same seed and empty inventory. B repeatedly scouted for stone and timed out with a wooden pickaxe. C descended through soil, collected cobblestone and crafted a stone pickaxe at 59 seconds. It subsequently searched for food underground. D retried the same seed with protected stair moves but stalled near the surface. These short diagnostics do not measure a full-length campaign success rate.
+
+Trial E moved to another ledge, cut a staircase, crafted a stone pickaxe and collected two raw iron before the test timed out during crafting. The trace also shows failed attempts to retrace the stair and continued underground exploration when looking for food.
+
+## Installed build
+
+`native-7ec3f5b-78429669397c` opened all five profiles at title alongside five active test worlds. MCP reported ten distinct client epochs. The release checks passed 313 core tests, two MCP tests, nine duel harness tests and 13 launcher tests.
+
+The first water-on-bank change kept all ten lava trials alive, but failed dry-ground verification. The next revision kept the original exit target. A server probe then confirmed the bucket had already returned while water on the bank was still draining. The final fixture requires bucket recovery at the original deadline and verifies dry ground and stable health on the same block 24 ticks later. The earlier drain batch also contains an invalid 30-block fall trial because I started a separate diagnostic in that arena before teardown. The final release batch ran independently, including a clean 30-block rerun.
+
+The installed build passed 16 of 18 focused cases. All ten lava attempts reached the bank alive with 4–8 HP, eight verified bucket recovery and dry footing, and two failed the bucket check. Both failures remain in the ledger. The other eight passed, covering 20- and 30-block falls, slime, campaign chaining, two mining setups, Legit mace and Insane fire. The 133-case run predates these changes. There is no claim of a clean full-suite run on this build.

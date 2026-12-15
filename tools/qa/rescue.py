@@ -103,6 +103,19 @@ def run(case, log):
         x, y, z = p["block_pos"]
         check(y == Y and not (X+1 <= x <= X+3 and Z-1 <= z <= Z+1), p)
         expect((x, y-1, z), "smooth_stone")
+        # Confirm the bucket at the original deadline. Flowing water can
+        # outlast source retrieval. Require the same bank to drain and the
+        # player to remain there safely through an additional 24 ticks.
+        server_items("water_bucket", 1)
+        server_items("bucket", 0)
+        ticks(24)
+        guard()
+        settled = player()
+        log["settledHealth"] = settled["health"]
+        check(settled["block_pos"] == [x, y, z] and settled["on_ground"]
+              and settled["health"] >= p["health"], settled)
+        status = call("agent.survival_status")
+        check(not status["inLava"] and not status["onFire"] and status["hazard"] is None, status)
         expect((x, y, z), "air")
     else:
         check(log["minHealth"] == p["health"] == 20, "fall damage")
