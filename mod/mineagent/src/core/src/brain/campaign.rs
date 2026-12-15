@@ -165,6 +165,8 @@ pub(super) struct Campaign {
     cast_after: u64,
     lake_legs: u32,
     lava_start: Option<u32>,
+    lost_lake_kit: Option<BlockPos>,
+    rebuilt_lake_limit: Option<u32>,
     lake_recovery: LakeRecovery,
     lake_rearmed: bool,
     ore_surveys: Vec<BlockPos>,
@@ -185,8 +187,7 @@ impl Campaign {
     // its own allowance exactly once, based on actual carried supplies.
     // A refill, interrupted forage, death or dimension change cannot renew it.
     fn observe_lava_supplies(&mut self, s: &Snapshot, args: &Json) {
-        if self.lava_start.is_some() || self.lake_legs > Self::DEFAULT_LAKE_LEGS
-            || args.get("lakeSearchLegs").is_some() || args.b("surveyLakes") == Some(false)
+        if args.get("lakeSearchLegs").is_some() || args.b("surveyLakes") == Some(false)
             || args.b("explore") == Some(false) || args.b("speedcast") == Some(false)
             || !matches!(args.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
@@ -195,15 +196,37 @@ impl Campaign {
         }
         let has = |id: &str| s.inventory.iter().take(36).flatten().any(|i|
             i.short() == id && i.count > 0 && i.durability_left() != Some(0));
-        if has("water_bucket") && has("bucket") && has("flint_and_steel") {
+        if !has("water_bucket") || !has("bucket") || !has("flint_and_steel") { return; }
+        if self.lava_start.is_none() && self.lake_legs <= Self::DEFAULT_LAKE_LEGS {
             self.lava_start = Some(self.lake_legs);
+            return;
+        }
+        // A fully rebuilt expedition on another part of the surface can
+        // otherwise run out of legs immediately after filling the bucket.
+        // Allow half a survey ONCE, including any legs still unspent. Keep
+        // the aggregate ceiling, stall latch and entire previous bill.
+        if self.rebuilt_lake_limit.is_none() && self.lava_start.is_some()
+            && self.lost_lake_kit.is_some_and(|p| p.bottom_center().sub(s.pos).horizontal_length() >= 96.)
+            && self.respawns > 0 && !self.reclaim.active() && !self.visited_end
+            && args.s("goal") == Some("credits") && args.b("freshWorld") == Some(true)
+            && args.b("allowBreak") != Some(false) && args.b("allowPlace") != Some(false)
+            && s.integrated && s.in_world && !s.dead && !s.creative && !s.screen_open
+            && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire
+            && s.health >= 16. && s.food >= 16 && s.damage_taken == 0. && s.hurt_time == 0
+            && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+        {
+            self.rebuilt_lake_limit = Some((self.lake_legs + Self::DEFAULT_LAKE_LEGS / 2)
+                .min(2 * Self::DEFAULT_LAKE_LEGS));
+            self.lost_lake_kit = None;
         }
     }
 
     fn survey_budget_available(&self, args: &Json) -> bool {
         // An explicit limit is always an aggregate stage cap, including 0.
         let budget = args.i("lakeSearchLegs").map(|n| n as u32)
-            .unwrap_or(Self::DEFAULT_LAKE_LEGS + self.lava_start.unwrap_or(0));
+            .unwrap_or_else(|| (Self::DEFAULT_LAKE_LEGS + self.lava_start.unwrap_or(0))
+                .max(self.rebuilt_lake_limit.unwrap_or(0)));
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
             && self.lake_legs < budget
     }
@@ -352,6 +375,7 @@ impl Campaign {
             .with("steps", self.steps)
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
+            .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
             .with("lakeStalls", self.lake_recovery.retries)
             .with("lakeRearmed", self.lake_rearmed)
             .with("reclaim", self.reclaim.report())
@@ -552,6 +576,8 @@ impl Brain {
             cast_after: 0,
             lake_legs: 0,
             lava_start: None,
+            lost_lake_kit: None,
+            rebuilt_lake_limit: None,
             lake_recovery: Default::default(),
             lake_rearmed: false,
             ore_surveys: Vec::new(),
@@ -611,6 +637,7 @@ impl Brain {
         c.campaign_input = None;
         if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
             c.reclaim = Default::default();
+            c.lost_lake_kit = None;
             // Absolute navigation targets and outstanding clicks belong to
             // the previous world. Keep the campaign and its portal memory.
             self.stop_all("dimension_changed");
@@ -1432,6 +1459,8 @@ impl Brain {
         c.lake_legs = 0;
         c.lake_rearmed = false;
         c.lava_start = None;
+        c.lost_lake_kit = None;
+        c.rebuilt_lake_limit = None;
         c.entered = false;
         c.last_failure.clear();
         c.phase = "planning";
@@ -1468,6 +1497,13 @@ impl Brain {
 
     fn recover_death(&mut self, c: &mut Campaign, s: &Snapshot) -> Option<&'static str> {
         if !s.dead {
+            // Retained supplies or a respawn inside the 160-block
+            // recovery radius are not a new expedition.
+            if s.count("bucket") + s.count("water_bucket") + s.count("flint_and_steel") > 0
+                || c.lost_lake_kit.is_some_and(|p| p.bottom_center().sub(s.pos).horizontal_length() <= 160.)
+            {
+                c.lost_lake_kit = None;
+            }
             c.death = None;
             c.next = s.millis + 1000;
             c.phase = "reassessing";
@@ -1506,6 +1542,12 @@ impl Brain {
             let recover = c.stages.get(c.index).is_some_and(|stage|
                 stage.b("freshWorld") == Some(true) && stage.b("explore") != Some(false)
                     && matches!(stage.s("goal"), Some("credits" | "dragon")));
+            if recover && s.integrated && s.pos.is_finite() && c.lava_start.is_some()
+                && c.rebuilt_lake_limit.is_none() && c.survey_lakes(&c.stages[c.index])
+                && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            {
+                c.lost_lake_kit = Some(s.feet());
+            }
             c.reclaim.record(s, recover);
             c.death = Some((s.millis, false));
             c.phase = "awaiting_respawn";
@@ -5482,6 +5524,60 @@ mod tests {
         let old = c.last.get("destination").cloned();
         b.scout(&mut c, &s, &w, &stage, &hint);
         assert_ne!(old, c.last.get("destination").cloned());
+    }
+
+    #[test]
+    fn distant_empty_respawn_and_rebuilt_kit_grant_one_bounded_surface_retry() {
+        for reason in ["rebuilt","local","kept","explicit","no_water","unsafe","full_budget"] {
+            let (mut b, mut s, w) = fixture();
+            s.integrated = true;
+            let mut stage = goal("credits").with("freshWorld",true).with("autoRespawn",true);
+            if reason == "explicit" { stage.set("lakeSearchLegs",68); }
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let high = reason == "full_budget";
+            c.lava_start = Some(if high { 42 } else { 20 });
+            c.lake_legs = if high { 79 } else { 57 };
+            s.dead = true;
+            s.screen_open = true;
+            s.screen = Some("death".into());
+            assert_eq!(b.recover_death(&mut c,&s),None);
+            s.millis += 1001;
+            assert_eq!(b.recover_death(&mut c,&s),None);
+            assert_eq!(c.respawns,1);
+            s.dead = false;
+            s.screen_open = false;
+            s.screen = None;
+            if reason != "local" { s.pos.x += 200.; }
+            if reason == "kept" { s.inventory[0] = Some(Item::new("water_bucket",1)); }
+            assert_eq!(b.recover_death(&mut c,&s),None);
+            let _ = c.reclaim.tick(&s,&w);
+            c.observe_lava_supplies(&s,&stage);
+            assert_eq!(c.rebuilt_lake_limit,None);
+            c.lake_legs += 1;
+            s.pos.z += 128.;
+            s.inventory[1] = Some(Item::new("bucket",1));
+            s.inventory[2] = Some(Item::new("flint_and_steel",1));
+            if reason != "no_water" { s.inventory[0] = Some(Item::new("water_bucket",1)); }
+            if reason == "unsafe" { s.health = 8.; }
+            c.observe_lava_supplies(&s,&stage);
+            if reason != "rebuilt" && !high {
+                assert_eq!(c.rebuilt_lake_limit,None,"{reason}");
+                continue;
+            }
+            let cap = if high { 96 } else { 82 };
+            assert_eq!(c.rebuilt_lake_limit,Some(cap));
+            assert_eq!(c.lake_legs,if high {80} else {58});
+            c.lake_legs=cap-1;
+            assert!(c.survey_lakes(&stage));
+            assert!(!c.survey_lakes(&stage.clone().with("lakeSearchLegs",68)));
+            c.lake_legs=cap;
+            c.reset_stage_routes();
+            c.observe_lava_supplies(&s,&stage);
+            assert!(!c.survey_lakes(&stage));
+            b.checkpoint(&mut c,&s,Json::obj());
+            assert_eq!(c.rebuilt_lake_limit,None);
+        }
     }
 
     #[test]
