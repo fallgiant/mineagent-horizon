@@ -350,6 +350,7 @@ pub struct StationJob {
     pub pos: Option<BlockPos>,
     pub placed: bool,
     private_furnace: bool,
+    staging_until: u64,
     receipt: Option<Receipt>,
     rejected: Vec<BlockPos>,
     open_clicks: u8,
@@ -386,6 +387,7 @@ impl StationJob {
             pos: None,
             placed: false,
             private_furnace: false,
+            staging_until: 0,
             receipt: None,
             rejected: Vec::new(),
             open_clicks: 0,
@@ -577,6 +579,14 @@ impl StationJob {
         if let Some(r) = &mut self.receipt {
             r.observe(s);
         }
+        // Inventory-index swaps span multiple client ticks. Closing the
+        // adapter's temporary player inventory here would cancel the click
+        // before it runs. Only defer an inventory we just asked to stage
+        // through, and bound the wait if the adapter fails to close it.
+        if self.ticks <= self.staging_until && s.menu.as_ref().is_some_and(|m| m.kind == "inventory") {
+            return Step::Wait;
+        }
+        self.staging_until = 0;
         match self.phase.clone().as_str() {
             "locating" => self.locate_or_place(s, world, ledger),
             "awaiting_block" => {
@@ -687,7 +697,7 @@ impl StationJob {
                 if self.since() > 200 {
                     return self.fail(s, world, ledger, "station_break_timeout");
                 }
-                Step::Run(station_aim(interact::break_block(s, world, pos), s, pos, self.since()))
+                self.equip_or_act(station_aim(interact::break_block(s, world, pos), s, pos, self.since()))
             }
             "pickup" => {
                 let pos = self.pos.unwrap();
@@ -750,6 +760,13 @@ impl StationJob {
         self.fail(s, world, ledger, "station_open_rejected")
     }
 
+    fn equip_or_act(&mut self, c: Controls) -> Step {
+        if matches!(c.inventory.as_slice(), [InvOp::Swap { .. }]) {
+            self.staging_until = self.ticks + 6;
+        }
+        Step::Run(c)
+    }
+
     fn locate_or_place(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
         if s.menu.is_some() {
             return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
@@ -771,7 +788,7 @@ impl StationJob {
                 let r = format!("station_not_found: no {} nearby and none carried", self.station);
                 return self.fail(s, world, ledger, &r);
             }
-            Ok(Some(c)) => return Step::Run(c),
+            Ok(Some(c)) => return self.equip_or_act(c),
             Ok(None) => {}
         }
         let Some(site) = station_site(s, world, &self.rejected) else {
@@ -1941,6 +1958,52 @@ mod tests {
         let mut ws = Workshop::default();
         let e = start(&mut b, &mut ws, "crafting.craft", Json::parse(r#"{"item":"wooden_pickaxe"}"#).unwrap()).unwrap_err();
         assert_eq!(e.0, "missing_table_supplies");
+    }
+
+    #[test]
+    fn full_hotbar_allows_adapter_to_stage_furnace_then_recovery_pickaxe() {
+        let mut b = Bench::new();
+        for (index, item) in ["crafting_table", "leaf_litter", "dirt", "pink_wool", "iron_ingot",
+            "cobblestone", "wooden_pickaxe", "stone_pickaxe", "cooked_mutton"].iter().enumerate() {
+            b.sim.give(index, &normalize(item), 1);
+        }
+        b.sim.selected = 7;
+        b.sim.give(9, "minecraft:raw_iron", 2);
+        b.sim.give(11, "minecraft:furnace", 1);
+        b.sim.give(13, "minecraft:coal", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", Json::parse(r#"{"input":"raw_iron","output":"iron_ingot","count":2,"fuel":"coal","privateFurnace":true}"#).unwrap()).unwrap();
+        let mut swaps = 0;
+        for _ in 0..800 {
+            let out = ws.tick(&b.snapshot(), &b.sim.world);
+            let c = out.controls.unwrap_or_default();
+            if matches!(c.inventory.as_slice(), [InvOp::Swap { index: 11, hotbar: 7 }]) {
+                // The adapter opens inventory now, clicks on the next tick,
+                // then closes its own window. A CloseScreen clears the queue.
+                swaps += 1;
+                b.screen = Some(Screen::Inventory);
+                b.step(&Controls::idle());
+                for click in [true, false] {
+                    let during = ws.tick(&b.snapshot(), &b.sim.world);
+                    assert!(during.controls.is_none(), "interrupted swap {swaps}");
+                    if click { b.step(&c); } else { b.step(&Controls::idle()); }
+                }
+                b.close();
+            } else {
+                b.step(&c);
+            }
+            if let Some((_, ok, result)) = out.finished {
+                assert!(ok, "{result}");
+                assert_eq!(swaps, 2);
+                let s = b.snapshot();
+                assert_eq!(s.count("minecraft:iron_ingot"), 3);
+                assert_eq!(s.count("minecraft:furnace"), 1);
+                assert_eq!(s.count("minecraft:stone_pickaxe"), 1);
+                assert!(b.stations.is_empty());
+                return;
+            }
+        }
+        panic!("did not recover the furnace: {}", ws.status(&b.snapshot()));
     }
 
     #[test]
