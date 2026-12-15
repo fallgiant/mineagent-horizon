@@ -48,13 +48,9 @@ impl BlockView for Survey<'_> {
 
 // Follow the visible terrain surface instead of probing layers underneath
 // roofs. Local water or lava may be slightly above or below the player.
-fn surface(w: &dyn BlockView, mut p: BlockPos, water: bool) -> Option<BlockPos> {
+fn surface(w: &dyn BlockView, mut p: BlockPos, water: bool, lava_depth: u8) -> Option<BlockPos> {
     if w.block(p)?.is_air() {
-        // A dry frontier leg can descend seven levels. Look two layers
-        // beyond the usual six for visible lava instead of spending reads
-        // on the river probe. Even an all-air inner disk costs at most
-        // 797 columns x 9 reads, leaving room for the outer sweep.
-        let depth = if water { 6 } else { 8 };
+        let depth = if water { 6 } else { lava_depth };
         for _ in 0..depth {
             p = p.down();
             if !w.block(p)?.is_air() {
@@ -303,7 +299,14 @@ fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
             if dx * dx + dz * dz > RADIUS * RADIUS {
                 continue;
             }
-            let Some(p) = surface(w, f.offset(dx, -1, dz), water) else {
+            // From a ridge a visible valley can be more than nine blocks
+            // below us. Continue only 80 open columns on a coarser grid,
+            // stopping at the first obstruction. Worst-case open disk:
+            // 797 * 9 + 80 * 9 = 7893 reads, leaving over 4000 for the
+            // horizon and route checks. Avoid looking straight down cliffs.
+            let valley = dx % 6 == 0 && dz % 6 == 0 && dx * dx + dz * dz >= 12 * 12;
+            let depth = if valley { 17 } else { 8 };
+            let Some(p) = surface(w, f.offset(dx, -1, dz), water, depth) else {
                 continue;
             };
             if source(w, p, water) {
@@ -382,7 +385,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
                 if !(32 * 32 + 1..=80 * 80).contains(&(dx * dx + dz * dz)) {
                     continue;
                 }
-                let Some(p) = surface(w, f.offset(dx, -1, dz), water) else {
+                let Some(p) = surface(w, f.offset(dx, -1, dz), water, 8) else {
                     continue;
                 };
                 if !source(w, p, water) || !seen.insert(p) {
@@ -754,7 +757,7 @@ mod tests {
 
     #[test]
     fn lava_below_a_walkable_ridge_requires_open_sight_and_a_dry_descent() {
-        for rise in [7, 8] {
+        for rise in [7, 8, 12] {
             let mut sim = prep();
             sim.pos.y += f64::from(rise);
             for x in 0..rise {
@@ -797,6 +800,7 @@ mod tests {
         let world = Survey { world: &sim.world, seen: RefCell::new(HashMap::new()) };
         assert!(leads(&s, &world, false).is_empty());
         let inner = world.seen.borrow().len();
+        assert_eq!(inner, 797 * 9 + 80 * 9);
         assert!(inner <= LIMIT - 4000);
         assert!(horizon(&s, &world, Purpose::CastFrame).is_empty());
         let total = world.seen.borrow().len();
