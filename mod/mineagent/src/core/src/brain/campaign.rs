@@ -916,6 +916,16 @@ impl Brain {
     }
 
     fn scout(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, stage: &Json, next: &Json) {
+        // The movement executor uses the cell above partial ground. Survey
+        // the same cell on mud and paths, keeping the actual eye and height
+        // for every interaction outside this planning pass.
+        let mut normalized;
+        let standing = crate::path::executor::standing_pos(s, w);
+        let s = if s.on_ground && standing != s.feet() {
+            normalized = s.clone();
+            normalized.pos.y = standing.y as f64;
+            &normalized
+        } else { s };
         let ids: Vec<_> = next
             .get("lookFor")
             .and_then(Json::as_array)
@@ -1263,6 +1273,8 @@ fn soil_or_rock(id: &str) -> bool {
             | "andesite"
             | "tuff"
             | "clay"
+            | "mud"
+            | "muddy_mangrove_roots"
     )
 }
 
@@ -1308,7 +1320,7 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
             m.kind == crate::path::MoveKind::Ascend
                 && m.place.is_none()
                 && w.block(m.to.down())
-                    .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
+                    .is_some_and(|b| (b.full() || b.id == "mud") && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
                 && !s
                     .entities
                     .iter()
@@ -1341,7 +1353,7 @@ fn approach_ascent(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<Bloc
                     if !footing(w,p) || s.entities.iter().any(|e| e.hostile && e.alive
                         && e.pos.distance_sqr(p.center()) < 36.) {continue;}
                     if ![(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)|
-                        w.block(p.offset(x,0,z)).is_some_and(|b| b.full() && soil_or_rock(&b.id)))
+                        w.block(p.offset(x,0,z)).is_some_and(|b| (b.full() || b.id == "mud") && soil_or_rock(&b.id)))
                     {continue;}
                     checked += 1;
                     if checked > 20 {return None;}
@@ -2115,6 +2127,34 @@ mod tests {
         sim.pos=Vec3::new(0.495,64.,0.891);
         sim.world.set(lip.down().down(),"air");
         assert!(crate::forage::ledge_support(&sim.snapshot(),&sim.world).is_none());
+    }
+
+    #[test]
+    fn escape_a_mud_ceiling_from_partial_mud_footing() {
+        let (mut b, mut s, mut w) = fixture();
+        s.health = 8.;
+        s.food = 17;
+        let p = s.feet();
+        w.set(p.down(), "mud");
+        s.pos.y -= 0.125;
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                for y in 0..=3 {
+                    if y >= 2 || dx != 0 || dz != 0 {
+                        w.set(p.offset(dx,y,dz), "mud");
+                    }
+                }
+            }
+        }
+        let stage = goal("credits");
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind","forage"));
+        assert_eq!(c.last.s("strategy"), Some("cut_return_step"));
+        let m = &b.nav.moves[0];
+        assert_eq!(m.from, p);
+        assert!(m.breaks.iter().all(|q| q.y > p.y));
     }
 
     #[test]
