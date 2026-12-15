@@ -2595,6 +2595,9 @@ mod tests {
     #[test]
     fn portal_crossing_preserves_handles_and_a_meal_in_reserve() {
         let mut s = lake_runner();
+        // Exercise the conventional route too, including allowPlace=false.
+        // lake_runner deliberately has only three uses on the iron pick.
+        s.inventory[1] = Some(Item::new("iron_pickaxe", 1));
         let mut w = GridWorld::flat();
         w.set(BlockPos::new(4, 64, 0), "nether_portal");
         let a = mining("dragon").with("freshWorld", true);
