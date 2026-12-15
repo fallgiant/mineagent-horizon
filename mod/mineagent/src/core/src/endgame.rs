@@ -1,5 +1,6 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
+mod fortress;
 use crate::{
     Json,
     blocks::{BlockView, Fluid},
@@ -1410,6 +1411,7 @@ impl Endgame {
             }
         }
         self.nether_bearing = self.nether_bearing.wrapping_add(1);
+        if kind == "blaze" && let Some(step) = self.fortress_leg(s, w) { return Some(step); }
         let leg = self.surface_leg(s, w, None);
         if let Some((p, step)) = leg {
             self.visit(p);
