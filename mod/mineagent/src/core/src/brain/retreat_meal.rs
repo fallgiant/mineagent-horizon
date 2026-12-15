@@ -7,6 +7,11 @@ impl Brain {
         let c = self.campaign.as_ref()?;
         let stage = c.stages.get(c.index)?;
         let ration = c.pillager_gap.filter(|&(_,until)| s.food <= 13 && s.millis < until);
+        // A well-armored runner can burn the entire sprint reserve without
+        // losing much health. Require a recent tracked pursuit, not merely
+        // a cooldown left by an unrelated job or a generic hunger reading.
+        let chase = s.food <= 14 && c.melee_runner.is_some_and(|(_,until)|
+            s.millis < until.saturating_add(4000));
         // A sustained sprint may have carried us past the normal quiet
         // interval. Do not turn this into a general-purpose auto-eater.
         if stage.s("goal") != Some("credits")
@@ -15,7 +20,12 @@ impl Brain {
             || s.millis > c.work_after.saturating_add(3000)
             || match &self.mission {
                 Some(m) => !c.awaiting || !m.can_pause_for_meal(s),
-                None => c.awaiting,
+                // A failed furnace job can be awaiting collection for the
+                // entire pursuit. Do not clear its result or restart work.
+                None => c.awaiting && !(chase
+                    && self.mission_result.b("active") == Some(false)
+                    && self.mission_result.s("goal") == Some("dragon")
+                    && matches!(self.mission_result.s("phase"),Some("job_failed"|"needs_assistance"))),
             }
             || c.evade.active()
             || c.death.is_some()
@@ -53,7 +63,7 @@ impl Brain {
             || s.blocking
             || s.hurt_time > 0
             || s.damage_taken > 0.
-            || !(0.0 < s.health && (ration.is_some() || s.health <= 16.5 && s.health < s.max_health))
+            || !(0.0 < s.health && (ration.is_some() || chase || s.health <= 16.5 && s.health < s.max_health))
             || s.food > 17
             || !w.block(s.feet().down()).is_some_and(|b| b.standable())
             || ![s.feet(), s.feet().up()]
@@ -208,6 +218,90 @@ mod tests {
         s.millis += 1650;
         b.tick(&s, &w);
         assert!(b.eating.is_none() && b.mission.is_some());
+    }
+
+    #[test]
+    fn armored_runner_makes_a_gap_before_collecting_a_failed_furnace_result() {
+        let (mut b, mut s, w) = gap();
+        s.food = 14;
+        s.health = 17.24;
+        s.inventory[3] = Some(Item::new("cooked_mutton", 1));
+        s.entities.push(EntityInfo {
+            id: 41, kind: "minecraft:zombie".into(), alive: true, hostile: true,
+            pos: Vec3::new(7.5, 64., 0.5), height: 1.95, ..Default::default()
+        });
+        b.campaign.as_mut().unwrap().awaiting = true;
+        b.mission_result = Json::obj().with("active",false).with("phase","job_failed")
+            .with("goal","dragon").with("job","job-56");
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert!(matches!(b.campaign.as_ref().unwrap().evade.goal,Some(Goal::RunAway{distance:16.,..})));
+        assert!(b.eating.is_none());
+        s.millis += 1500;
+        s.entities[0].pos.x = 11.;
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert!(b.eating.is_none());
+        s.millis += 2000;
+        s.entities[0].pos.x = 17.;
+        assert_eq!(b.tick(&s,&w).select,Some(3));
+        assert!(b.campaign.as_ref().unwrap().awaiting);
+        assert_eq!(b.mission_result.s("job"),Some("job-56"));
+        s.selected = 3;
+        s.pitch = -65.;
+        s.millis += 50;
+        assert!(b.tick(&s,&w).use_hold);
+        s.millis += 1650;
+        s.food = 20;
+        b.tick(&s,&w);
+        assert!(b.eating.is_none());
+        assert!(b.events.events.iter().any(|e|e.kind=="ate"));
+    }
+
+    #[test]
+    fn hungry_spider_chase_drops_stale_forage_and_needs_room_from_both() {
+        let (mut b,mut s,w)=gap();
+        s.health=20.;
+        s.food=12;
+        s.inventory[3]=Some(Item::new("cooked_chicken",1));
+        let c=b.campaign.as_mut().unwrap();
+        c.phase="foraging";
+        c.last=Json::obj().with("action","baritone.goto").with("next",Json::obj().with("kind","forage"));
+        b.nav_task=Some(NavTask::Goto);
+        b.nav.start(Goal::Block(s.feet().offset(10,0,0)),NavSettings::default());
+        for (id,x) in [(10,5.5),(11,6.5)] {
+            s.entities.push(EntityInfo{id,kind:"minecraft:spider".into(),alive:true,hostile:true,
+                pos:Vec3::new(x,64.,0.5),height:0.9,..Default::default()});
+        }
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert!(b.nav_task.is_none());
+        assert!(matches!(b.campaign.as_ref().unwrap().evade.goal,Some(Goal::RunAway{distance:16.,..})));
+        s.millis+=2000;
+        s.entities[0].pos.x=17.;
+        s.entities[1].pos.x=12.5;
+        b.campaign_escape(&s,&w);
+        assert!(b.eating.is_none());
+        s.entities[1].pos.x=14.;
+        s.millis+=50;
+        b.campaign_escape(&s,&w);
+        assert!(b.eating.is_some());
+    }
+
+    #[test]
+    fn healthy_runner_requires_recent_pursuit_and_an_eligible_meal() {
+        for case in 0..5 {
+            let (mut b,mut s,w)=gap();
+            s.health=20.;
+            s.food=13;
+            b.campaign.as_mut().unwrap().melee_runner=Some((41,s.millis+2000));
+            match case {
+                0 => b.campaign.as_mut().unwrap().melee_runner=None,
+                1 => s.food=15,
+                2 => s.inventory[3]=Some(Item::new("chicken",1)),
+                3 => s.players.push(("visitor".into(),String::new())),
+                _ => b.campaign.as_mut().unwrap().awaiting=true,
+            }
+            b.retreat_meal(&s,&w);
+            assert!(b.eating.is_none(),"{case}");
+        }
     }
 
     #[test]

@@ -1926,13 +1926,21 @@ impl Brain {
         if c.melee_runner.is_some_and(|(_,until)| s.millis >= until.saturating_add(4000)) {
             c.melee_runner = None;
         }
+        let solo = s.integrated && stage.s("goal")==Some("credits")
+            && stage.b("freshWorld")==Some(true)
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player);
+        // At 14 hunger a cooked ration still fits. Waiting for armor to
+        // fail before making a meal gap can spend the entire sprint bar.
+        let hungry_chase = solo && s.food <= 14;
         let meal_gap = s.integrated && stage.s("goal") == Some("credits")
-            && stage.b("freshWorld") == Some(true) && s.health <= 16.5 && s.food <= 17
+            && stage.b("freshWorld") == Some(true) && (s.health <= 16.5 || hungry_chase) && s.food <= 17
             && self.mission.as_ref().is_none_or(|m| c.awaiting && m.can_pause_for_meal(s))
             && self.eating.is_none()
             && s.inventory.iter().take(36).flatten().any(|i|
-                i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
-        let mut only_walkers = true;
+                i.count > 0 && !matches!(i.short(),"chicken"|"golden_apple"|"enchanted_golden_apple")
+                    && inventory::food_value(&i.id).is_some());
+        let mut only_runners = true;
         let mut runner = None;
         let mut visible_shooters = Vec::new();
         let mut threats = Vec::new();
@@ -1954,15 +1962,18 @@ impl Brain {
             let known = shooter && c.pursuers.iter().any(|&(id, _)| id == e.id);
             let radius_sq = if known && c.evade.active() { 24. * 24. }
                 else if known { 21. * 21. } else if shooter { 16. * 16. } else { 64. };
-            let walking = matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager");
+            // A sprint past a spider must clear the fast-mob meal radius,
+            // even if it leaves ordinary melee range halfway through.
+            let runner_kind = matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager")
+                || hungry_chase && meal_gap && e.short_kind() == "spider";
             // Do not reacquire a distant walker mid-bite solely because
             // it was tracked on the sprint. Close pressure still interrupts.
-            let tracked = walking && (self.eating.is_none() || d < radius_sq)
+            let tracked = runner_kind && (self.eating.is_none() || d < radius_sq)
                 && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
             if d >= radius_sq && !(tracked && d < 16.*16.) { continue; }
             shooter_present |= shooter;
             if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
-            if walking && (tracked || d < 25. || s.millis < c.work_after
+            if runner_kind && (tracked || d < 25. || s.millis < c.work_after
                 || e.targeting_me || s.attacker == Some(e.id))
             {
                 if tracked || runner.is_none() {
@@ -1980,7 +1991,7 @@ impl Brain {
             ranged |= shooter;
             close |= !shooter;
             engaged |= e.targeting_me || s.attacker == Some(e.id) || d < 16.;
-            only_walkers &= walking;
+            only_runners &= runner_kind;
             threats.push(e.pos.block());
         }
         // Do not start a furnace or crafting job while wounded and exposed.
@@ -1993,7 +2004,7 @@ impl Brain {
         let pursuit = if (wounded || meal_gap) && s.food > 6 && !ranged && !shooter_present
             && let Some((id,p,tracked)) = runner
             && (tracked || c.melee_runner.is_none())
-            && (threats.is_empty() || threats.as_slice() == [p] || meal_gap && only_walkers)
+            && (threats.is_empty() || threats.as_slice() == [p] || meal_gap && only_runners)
         {
             if !tracked {
                 c.melee_runner = Some((id, s.millis.saturating_add(10_000)));
@@ -2024,7 +2035,10 @@ impl Brain {
             // A scouting destination is expendable. Reassess from cover
             // instead of walking back across the line of fire after evasion.
             // Preserve explicit missions and solved endgame destinations.
-            if c.phase == "exploring" && !c.awaiting && self.mission.is_none()
+            let interrupted_forage = hungry_chase && meal_gap && c.phase == "foraging"
+                && c.last.s("action") == Some("baritone.goto")
+                && c.last.get("next").and_then(|n| n.s("kind")) == Some("forage");
+            if (c.phase == "exploring" || interrupted_forage) && !c.awaiting && self.mission.is_none()
                 && matches!(self.nav_task, Some(NavTask::Goto))
             {
                 self.nav.stop();
@@ -2036,10 +2050,6 @@ impl Brain {
         // A pillager can track at almost sprint speed. Repeatedly resetting
         // a 28-block endpoint spent an entire food bar in the open. Keep
         // the normal escape for mixed pressure and all explicit orders.
-        let solo = s.integrated && stage.s("goal")==Some("credits")
-            && stage.b("freshWorld")==Some(true)
-            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
-            && !s.entities.iter().any(|e| e.is_player);
         let ration = solo && s.food <= 13;
         // The hunger rise is observed before the eating controller consumes
         // its receipt. Keep the shooter identity through the mission handoff.
