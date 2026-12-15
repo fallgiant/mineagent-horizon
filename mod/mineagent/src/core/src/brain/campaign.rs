@@ -39,6 +39,7 @@ pub(super) struct Campaign {
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
+    dimension: String,
 }
 impl Campaign {
     fn report(&self, s: &Snapshot) -> Json {
@@ -192,6 +193,7 @@ impl Brain {
             casting: Default::default(),
             speedcast: Default::default(),
             cast_after: 0,
+            dimension: s.dimension.clone(),
         };
         let r = c.report(s);
         self.campaign = Some(c);
@@ -236,6 +238,28 @@ impl Brain {
         let Some(mut c) = self.campaign.take() else {
             return;
         };
+        if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
+            // Absolute navigation targets and outstanding clicks belong to
+            // the previous world. Keep the campaign and its portal memory.
+            self.stop_all("dimension_changed");
+            c.dimension.clone_from(&s.dimension);
+            c.search_origin = None;
+            c.casting = Default::default();
+            c.speedcast = Default::default();
+            c.next = s.millis + 250;
+            c.phase = "replanning";
+        }
+        // Aiming at a portal's upper cell can trigger repeated jumps. Stop
+        // approaching as soon as the feet intersect the aperture.
+        if c.phase == "endgame" && s.in_world && matches!(self.nav_task, Some(NavTask::Goto))
+            && matches!(c.last.get("next").and_then(|n|n.s("kind")), Some("enter_portal" | "return"))
+            && w.block(s.feet()).is_some_and(|b| b.id == "nether_portal")
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.next = s.millis + 250;
+            c.phase = "in_portal";
+        }
         c.endgame.observe(s, w);
         c.forage.observe(s);
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
@@ -820,13 +844,20 @@ impl Brain {
         };
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
+        // In deserts seek unexplored surface routes until an actual trunk
+        // enters survey range. Never mine blindly into the side of a dune.
+        let barren = ids.iter().any(|id| id.ends_with("_log"))
+            && w.block(origin.down()).is_some_and(|b| {
+                matches!(b.id.as_str(), "sand" | "red_sand" | "sandstone" | "red_sandstone")
+            })
+            && nearest_tree(s, w).is_none();
         let mut return_step = None;
         if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
             // The fountain is on the central island. Looking for it should
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
-        } else if (food_search
+        } else if (food_search || barren
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
             || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
@@ -850,7 +881,7 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
-            } else if let Some(p) = food_search
+            } else if let Some(p) = (food_search || barren)
                 .then(|| c.forage.frontier(s, w, c.heading, span, exit))
                 .flatten()
                 .or_else(|| forage_stance(s, w, c.heading, span, exit))
@@ -1422,6 +1453,26 @@ mod tests {
             r.get("recentFailures").unwrap().as_array().unwrap()[0].s("reason"),
             Some("checkpoint_lost")
         );
+    }
+
+    #[test]
+    fn crossing_discards_old_coordinates_but_keeps_the_portal_stage() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b, &s, &w, goal("portal"));
+        let c = b.campaign.as_mut().unwrap();
+        c.phase = "endgame";
+        c.last = Json::obj().with("next",Json::obj().with("kind","enter_portal"));
+        b.nav_task = Some(NavTask::Goto);
+        w.set(s.feet(), "nether_portal");
+        tick(&mut b,&mut s,&w,50);
+        assert!(b.nav_task.is_none());
+        assert_eq!(b.campaign_status(&s).s("phase"),Some("in_portal"));
+        b.nav_task = Some(NavTask::Goto);
+        s.dimension = "minecraft:the_nether".into();
+        tick(&mut b,&mut s,&w,50);
+        assert!(b.nav_task.is_none());
+        for _ in 0..6 { tick(&mut b,&mut s,&w,300); }
+        assert_eq!(b.campaign_status(&s).b("complete"), Some(true));
     }
 
     #[test]
