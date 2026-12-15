@@ -172,7 +172,11 @@ impl Doors {
                 else {
                     continue;
                 };
-                if result.get("error").is_some() {
+                // The generic tool checks the outer face of a full cube.
+                // A button recessed into the wall sits 14/16 farther back,
+                // where it can be visible around the near edge of the jamb.
+                let recessed = door.id == "iron_door" && result.s("error") == Some("occluded");
+                if result.get("error").is_some() && !recessed {
                     continue;
                 }
                 self.attempt = Some((p, tries + 1, None));
@@ -193,8 +197,23 @@ impl Doors {
                     let at = use_at
                         .center()
                         .add(Vec3::new(x as f64 * 0.375, 0., z as f64 * 0.375));
-                    if !crate::combat::line_of_sight(w, s.eye(), at) {
+                    let reach = if s.block_reach > 0. {
+                        s.block_reach.min(4.5)
+                    } else {
+                        4.5
+                    };
+                    if !crate::interact::clear_pick_in_reach(w, s.eye(), use_at, at, reach) {
                         continue;
+                    }
+                    if recessed
+                        && matches!(s.crosshair,
+                        Some(crate::snapshot::Crosshair::Block { pos, face })
+                        if pos == use_at && face == [-x, 0, -z])
+                    {
+                        // Preserve the verified rotation. The next observation
+                        // must still confirm both halves of the open door.
+                        self.attempt = Some((p, tries + 1, Some(s.tick)));
+                        return Some(("player.interact_crosshair".into(), Json::obj()));
                     }
                     let (yaw, pitch) = crate::geom::look_angles(s.eye(), at);
                     return Some((
@@ -291,6 +310,62 @@ mod tests {
         door(&mut w, p, "iron", true);
         w.set(p.offset(1, -1, 0), "lava");
         assert!(doors.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn recessed_button_after_oak_crossing_wins_over_previous_room() {
+        let (mut s, mut w, oak) = corridor("oak");
+        let mut policy = Endgame::solved_for_test(s.pos);
+        policy.survey = Survey::with_test_ray(s.pos);
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        s.crosshair = Some(Crosshair::Block {
+            pos: oak.up(),
+            face: [-1, 0, 0],
+        });
+        assert_eq!(
+            policy.sight_room(&s, &w, false).unwrap().0,
+            "world.use_block"
+        );
+        door(&mut w, oak, "oak", true);
+        let (_, exit) = policy.sight_room(&s, &w, false).unwrap();
+        assert_eq!(exit.i("x"), Some(3));
+        s.pos = Vec3::new(3.42, 64., 0.5);
+        s.tick += 20;
+        for x in 3..=6 {
+            w.set(BlockPos::new(x, 63, 0), "stone_bricks");
+            w.set(BlockPos::new(x, 65, 1), "stone_bricks");
+        }
+        let iron = oak.offset(3, 0, 0);
+        door(&mut w, iron, "iron", false);
+        let button = iron.offset(-1, 1, 1);
+        w.set(button, "stone_button[face=wall,facing=west,powered=false]");
+        w.set(
+            iron.offset(1, 1, 1),
+            "stone_button[face=wall,facing=east,powered=false]",
+        );
+        assert_eq!(policy.sight_room(&s, &w, false).unwrap().0, "player.look");
+        s.crosshair = Some(Crosshair::Block {
+            pos: button,
+            face: [0, 0, -1],
+        });
+        assert_eq!(policy.sight_room(&s, &w, false).unwrap().0, "player.look");
+        s.crosshair = Some(Crosshair::Block {
+            pos: button,
+            face: [-1, 0, 0],
+        });
+        assert_eq!(
+            policy.sight_room(&s, &w, false).unwrap().0,
+            "player.interact_crosshair"
+        );
+        assert_eq!(
+            policy.sight_room(&s, &w, false).unwrap().0,
+            "game.get_state"
+        );
+        door(&mut w, iron, "iron", true);
+        let (tool, exit) = policy.sight_room(&s, &w, false).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(exit.i("x"), Some(6));
+        assert_eq!(exit.b("allowBreak"), Some(false));
     }
 
     #[test]
