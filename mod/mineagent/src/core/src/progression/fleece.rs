@@ -354,6 +354,18 @@ struct Stop {
     intercept: bool,
 }
 
+// Only the initial cluster may establish identity. Once pinned, a stack
+// can travel outside its spawn sphere in flight or while settling.
+fn tracked_drop(e: &EntityInfo, at: Vec3, ids: &[i32]) -> bool {
+    e.alive
+        && e.short_kind() == "item"
+        && e.pos.is_finite()
+        && (e.pos.distance(at) < 1.75
+            || ids.contains(&e.id)
+                && e.pos.sub(at).horizontal_length() <= 2.25
+                && (e.pos.y - at.y).abs() <= 2.25)
+}
+
 #[derive(Default)]
 pub(crate) struct Fleece {
     stop: Option<Stop>,
@@ -363,6 +375,7 @@ pub(crate) struct Fleece {
     hunt_stop: Option<(u64, Vec3)>,
     receding: Option<(i32, String)>,
     receipts: Vec<Json>,
+    last_drop: Option<Json>,
     after: u64,
     status: Option<&'static str>,
 }
@@ -375,6 +388,7 @@ impl Fleece {
             .with("clicks", self.clicks)
             .with("woolGained", self.received)
             .with("receipts", self.receipts.clone())
+            .with("lastDrop", self.last_drop.clone().unwrap_or(Json::Null))
     }
     fn finish(&mut self, s: &Snapshot, status: &'static str) -> Option<Controls> {
         self.status = Some(status);
@@ -583,12 +597,10 @@ impl Fleece {
                 // Separate wool entities can reach the player on adjacent
                 // ticks. Keep the original inventory baseline until settled.
                 let first = *a.first_gain.get_or_insert(s.tick);
-                let outstanding = s.entities.iter().any(|e| {
-                    e.alive
-                        && e.short_kind() == "item"
-                        && a.drops.contains(&e.id)
-                        && e.pos.distance(at) < 1.75
-                });
+                let outstanding = s
+                    .entities
+                    .iter()
+                    .any(|e| a.drops.contains(&e.id) && tracked_drop(e, at, &a.drops));
                 if gained < 3
                     && !outstanding
                     && s.tick.saturating_sub(first) < 4
@@ -635,7 +647,7 @@ impl Fleece {
             let drops: Vec<_> = s
                 .entities
                 .iter()
-                .filter(|e| e.alive && e.short_kind() == "item" && e.pos.distance(at) < 1.75)
+                .filter(|e| tracked_drop(e, at, &a.drops))
                 .take(4)
                 .collect();
             if let Some(drop) = drops.iter().min_by(|a, b| {
@@ -657,21 +669,47 @@ impl Fleece {
                 // Ejected wool can still be airborne. Validate the flat
                 // ground under it, never steer up a slope or into a pit.
                 let landing = Vec3::new(drop.pos.x, s.pos.y, drop.pos.z);
-                if delta.length() > 0.75
-                    && landing.distance(a.origin) <= 2.75
-                    && landing.distance(s.pos) <= 3.
-                    && (0.0..=2.0).contains(&(drop.pos.y - s.pos.y))
-                    && dry(w, s.pos, landing)
+                // Inventory pickup has a radius. The item itself can land
+                // beyond our allowed displacement while the near side can
+                // still be reached. Preserve the 2.6-block travel limit,
+                // including a margin for the last step and braking.
+                let distance = delta.length();
+                let intercept = landing.sub(delta.normalize().scale(0.85));
+                let action = if distance <= 0.7 {
+                    "waiting_pickup"
+                } else if distance > 3.5
+                    || intercept.distance(a.origin) > 2.45
+                    || s.pos.distance(a.origin) >= 2.30
                 {
-                    self.status = Some("closing_drop");
+                    "drop_out_of_range"
+                } else if !(0.0..=2.0).contains(&(drop.pos.y - s.pos.y)) || !dry(w, s.pos, landing)
+                {
+                    "unsafe_drop"
+                } else {
                     let yaw = yaw_of(delta);
                     c.yaw = Some(yaw);
                     if wrap_degrees(yaw - s.yaw).abs() < 8. && s.vel.horizontal_length() < 0.17 {
                         c.forward = 1.;
                     }
-                }
+                    "closing_drop"
+                };
+                self.status = Some(action);
+                self.last_drop = Some(
+                    Json::obj()
+                        .with("id", drop.id)
+                        .with("tick", s.tick)
+                        .with("age", s.tick - tick)
+                        .with("distance", distance)
+                        .with("action", action)
+                        .with("fromClick", landing.distance(a.origin))
+                        .with("moved", s.pos.distance(a.origin))
+                        .with("height", drop.pos.y - s.pos.y)
+                        .with("walking", c.forward > 0.),
+                );
             } else if a.drops.is_empty() && s.tick.saturating_sub(tick) > 6 {
                 return self.finish(s, "no_drop");
+            } else if !a.drops.is_empty() {
+                self.status = Some("awaiting_pickup_receipt");
             }
             return Some(c);
         }
@@ -796,6 +834,7 @@ impl Fleece {
             c.pitch = Some(s.pitch);
             c.use_click = true;
             a.clicked = Some((s.tick, e.pos, wool(s)));
+            self.last_drop = None;
             self.clicks += 1;
             self.status = Some("awaiting_wool");
         }
@@ -1059,6 +1098,57 @@ mod tests {
         s.tick += 1;
         assert!(f.tick(&s, &w, &a).unwrap().use_click);
         (f, s, w, a)
+    }
+
+    #[test]
+    fn pinned_wool_can_drift_beyond_the_spawn_sphere_without_extending_travel() {
+        for outcome in ["pickup", "lost", "replacement", "pit", "too_far"] {
+            let (mut f, mut s, mut w, a) = clicked_flock();
+            let origin = s.pos;
+            s.entities.push(EntityInfo {
+                id: 57,
+                alive: true,
+                kind: "minecraft:item".into(),
+                pos: origin.add(Vec3::new(3., 0.5, 0.)),
+                ..Default::default()
+            });
+            s.tick += 1;
+            let approach = f.tick(&s, &w, &a).unwrap();
+            assert!(approach.forward > 0. && !approach.use_click);
+            assert!(f.receipts.is_empty());
+            s.tick += 4;
+            s.pos.x += 0.6;
+            let drop = s.entities.last_mut().unwrap();
+            drop.pos = origin.add(Vec3::new(3.15, 1.25, 0.));
+            match outcome {
+                "pit" => w.set(drop.pos.block().offset(0, -2, 0), "water"),
+                "too_far" => drop.pos.x += 0.4,
+                "replacement" => drop.id = 58,
+                _ => (),
+            }
+            let step = f.tick(&s, &w, &a).unwrap();
+            assert_eq!(
+                step.forward > 0.,
+                matches!(outcome, "pickup" | "lost"),
+                "{outcome}"
+            );
+            assert!(f.receipts.is_empty());
+            s.entities.pop();
+            s.tick += 9;
+            s.pos.x = origin.x + 2.25;
+            if outcome == "pickup" {
+                s.inventory[2] = Some(Item::new("white_wool", 7));
+                f.tick(&s, &w, &a);
+                assert_eq!(f.receipts.len(), 1);
+                assert_eq!(f.received, 3);
+            } else {
+                assert!(!f.tick(&s, &w, &a).unwrap().moving());
+                s.tick += 12;
+                s.inventory[2] = Some(Item::new("white_wool", 7));
+                assert!(f.tick(&s, &w, &a).is_none());
+                assert!(f.receipts.is_empty());
+            }
+        }
     }
 
     #[test]
