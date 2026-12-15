@@ -74,7 +74,7 @@ pub(super) fn climb(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Contr
 /// A bridge is always extended from a face-sharing support. On a diagonal
 /// route the previous edge is off-axis, so steer straight to the next
 /// click position instead of centering and doing two right-angle turns.
-pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -> bool {
+pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool, corner: Option<Vec3>) -> bool {
     use crate::geom::look_angles;
     use crate::snapshot::Crosshair;
     let delta = m.to.bottom_center().sub(m.from.bottom_center());
@@ -112,7 +112,11 @@ pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -
         // Uncrouch only for the supported portion of the stride. Leave
         // room for residual momentum and a full keyboard tick of latency.
         c.sneak = brake || side.horizontal_length() > 0.44;
-        let toward = delta.scale(0.72 - along).sub(side).normalize();
+        // Aim partway toward the next support on a turn. The target
+        // stays well inside the current side face. A blocked click causes
+        // a full stop at the ledge rather than a step into the next cell.
+        let lead = corner.unwrap_or_default().scale(0.21);
+        let toward = delta.scale(0.72 - along).add(lead).sub(side).normalize();
         c.yaw = Some(yaw_of(toward.scale(-1.0)));
         c.pitch = Some(drop.atan2(aim_edge / toward.dot(delta).max(0.5)).to_degrees() as f32);
         c.forward = -1.0;
