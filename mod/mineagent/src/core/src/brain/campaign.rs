@@ -124,6 +124,7 @@ pub(super) struct Campaign {
     evade: Navigator,
     retry_evade: u64,
     pursuers: Vec<(i32, u64)>,
+    melee_runner: Option<(i32, u64)>,
     work_after: u64,
     exit_observed: Option<u64>,
     visited_end: bool,
@@ -492,6 +493,7 @@ impl Brain {
             evade: Navigator::default(),
             retry_evade: 0,
             pursuers: Vec::new(),
+            melee_runner: None,
             work_after: 0,
             exit_observed: None,
             visited_end: false,
@@ -600,6 +602,7 @@ impl Brain {
             c.search_origin = None;
             c.evade.stop();
             c.pursuers.clear();
+            c.melee_runner = None;
             c.work_after = 0;
             c.retry_evade = 0;
             c.reset_stage_routes();
@@ -1377,6 +1380,7 @@ impl Brain {
             c.forage = Default::default();
             c.evade.stop();
             c.pursuers.clear();
+            c.melee_runner = None;
             c.retry_evade = 0;
             c.work_after = 0;
             c.endgame = Default::default();
@@ -1446,6 +1450,13 @@ impl Brain {
         // Only identities survive a break in contact. Never steer toward or
         // away from a remembered position after the route has ended.
         c.pursuers.retain(|&(_, until)| s.millis < until);
+        // A short retreat measured against the mob's old block may end
+        // with the same zombie still six blocks away. Allow one sustained
+        // sprint, then a recovery interval before another long attempt.
+        if c.melee_runner.is_some_and(|(_,until)| s.millis >= until.saturating_add(4000)) {
+            c.melee_runner = None;
+        }
+        let mut runner = None;
         let mut visible_shooters = Vec::new();
         let mut threats = Vec::new();
         let mut ranged = false;
@@ -1466,9 +1477,19 @@ impl Brain {
             let known = shooter && c.pursuers.iter().any(|&(id, _)| id == e.id);
             let radius_sq = if known && c.evade.active() { 24. * 24. }
                 else if known { 21. * 21. } else if shooter { 16. * 16. } else { 64. };
-            if d >= radius_sq { continue; }
+            let walking = matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager");
+            let tracked = walking && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
+            if d >= radius_sq && !(tracked && d < 16.*16.) { continue; }
             shooter_present |= shooter;
             if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
+            if walking && (tracked || d < 25. || s.millis < c.work_after
+                || e.targeting_me || s.attacker == Some(e.id))
+            {
+                runner = Some((e.id,e.pos.block(),tracked));
+            }
+            // Outside the ordinary melee radius this contact is only a
+            // continuation candidate. Do not change shooter decisions.
+            if d >= radius_sq { continue; }
             if shooter {
                 visible_shooters.push((e.id, e.pos.block()));
                 engaged |= known;
@@ -1486,11 +1507,22 @@ impl Brain {
         // After an interrupted job a lone melee mob can already be in
         // striking distance. Do not require a second hit to start moving.
         let recovering = s.millis < c.work_after;
+        let pursuit = if wounded && s.food > 6 && !ranged && !shooter_present
+            && let Some((id,p,tracked)) = runner
+            && (tracked || c.melee_runner.is_none())
+            && (threats.is_empty() || threats.as_slice() == [p])
+        {
+            if !tracked {
+                c.melee_runner = Some((id, s.millis.saturating_add(10_000)));
+            }
+            if threats.is_empty() { threats.push(p); }
+            true
+        } else { false };
         // A lone archer already firing or within ten blocks is sufficient.
         // Waiting for the health threshold used to send automatic defense
         // towards a shooter even after the player had taken the first hit.
         let pressure = ranged && (wounded || engaged || shooter_near_or_multiple || c.evade.active())
-            || recovering && (close || ranged);
+            || recovering && (close || ranged) || pursuit;
         if pressure {
             for &(id, _) in &visible_shooters {
                 let expires = s.millis.saturating_add(4000);
@@ -1501,7 +1533,9 @@ impl Brain {
                 }
             }
             let quiet = if s.health < 5. { 6000 } else { 2500 };
-            c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
+            if ranged || close {
+                c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
+            }
             // A scouting destination is expendable. Reassess from cover
             // instead of walking back across the line of fire after evasion.
             // Preserve explicit missions and solved endgame destinations.
@@ -1518,7 +1552,7 @@ impl Brain {
         // retreat during the quiet interval without tracking through walls.
         let coast = recovering && shooter_present && matches!(&c.evade.goal,
             Some(Goal::RunAway { distance, .. }) if *distance > 16.);
-        if !ranged && !(recovering && close) && !coast && s.on_ground {
+        if !ranged && !pursuit && !(recovering && close) && !coast && s.on_ground {
             if c.evade.active() {
                 c.retry_evade = 0;
             }
@@ -1527,22 +1561,27 @@ impl Brain {
         }
         // Refresh only for a materially displaced or new visible threat,
         // preserving the navigator's stall watchdog on a stationary scene.
-        let stale = ranged && matches!(&c.evade.goal, Some(Goal::RunAway { from, distance })
-            if *distance <= 16. || threats.iter().any(|p| from.iter().all(|q| p.dist_sqr(*q) >= 16)));
+        let stale = (ranged || pursuit) && matches!(&c.evade.goal, Some(Goal::RunAway { from, distance })
+            if (ranged && *distance <= 16.) || (pursuit && *distance != 16.)
+                || threats.iter().any(|p| from.iter().all(|q| p.dist_sqr(*q) >= 16)));
         // An old endpoint can be reached inside the refresh cooldown.
         // Never hand off to a mission there while a visible archer has
         // closed the gap. A failed route still observes the normal backoff.
-        let reached_old = ranged && c.evade.active()
+        let reached_old = (ranged || pursuit) && c.evade.active()
             && c.evade.goal.as_ref().is_some_and(|goal| goal.is_in_goal(s.feet()));
+        // A newly visible archer must not wait out a melee route's
+        // refresh timer, even if the runner was visible last tick.
+        let upgrade = ranged && c.evade.active() && matches!(&c.evade.goal,
+            Some(Goal::RunAway { distance: 16., .. }));
         if pressure && s.on_ground
-            && (reached_old || s.millis >= c.retry_evade && (!c.evade.active() || stale)) {
+            && (upgrade || reached_old || s.millis >= c.retry_evade && (!c.evade.active() || stale)) {
             threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
             threats.truncate(12);
             c.reclaim = Default::default();
             c.campaign_input = None;
             c.entry = None;
             c.evade.start(
-                Goal::RunAway { from: threats, distance: if ranged { 28. } else { 9. } },
+                Goal::RunAway { from: threats, distance: if ranged { 28. } else if pursuit { 16. } else { 9. } },
                 NavSettings {
                     allow_break: false, allow_place: false, allow_water: false,
                     allow_parkour: false, allow_sprint: s.food > 6, max_fall: 1,
@@ -2991,6 +3030,67 @@ mod tests {
         assert!(b.campaign_work_unsafe(&s));
         s.millis += 2500;
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn wounded_survivor_keeps_a_gap_from_the_same_visible_zombie_until_safe_to_forage() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b,&s,&w,goal("credits"));
+        s.health = 5.4;
+        s.food = 15;
+        b.note_workshop_damage(&s);
+        s.entities.push(pressure_mob(42,"zombie",6.5,0.5));
+        assert!(b.campaign_escape(&s,&w).is_some());
+        let route = &b.campaign.as_ref().unwrap().evade;
+        assert!(matches!(route.goal, Some(Goal::RunAway { distance: 16., .. })));
+        assert!(route.settings.allow_sprint && !route.settings.allow_break
+            && !route.settings.allow_place && !route.settings.allow_water
+            && !route.settings.allow_parkour && route.settings.max_fall == 1);
+        // A nine-block goal would already have released control here.
+        s.millis += 1300;
+        s.pos.x = -5.5;
+        s.entities[0].pos.x = 2.5;
+        assert!(b.campaign_escape(&s,&w).is_some());
+        assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
+            Some(Goal::RunAway { from, distance: 16. }) if from == &[s.entities[0].pos.block()]));
+        s.millis += 1300;
+        s.pos.x = -13.5;
+        s.entities[0].pos.x = -0.5;
+        assert!(b.campaign_escape(&s,&w).is_some());
+        s.millis += 1400;
+        s.pos.x = -20.5;
+        s.entities[0].pos.x = -4.5;
+        assert!(b.campaign_escape(&s,&w).is_none());
+        s.millis += 2000;
+        assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn extended_melee_escape_is_bounded_and_cannot_chain_onto_unrelated_mobs() {
+        for case in ["other","wall","timeout","hungry","archer"] {
+            let (mut b, mut s, mut w) = fixture();
+            start(&mut b,&s,&w,goal("credits"));
+            s.health = 6.;
+            s.entities.push(pressure_mob(11,"husk",4.5,0.5));
+            assert!(b.campaign_escape(&s,&w).is_some());
+            s.millis += if case == "archer" { 100 } else { 3000 };
+            s.entities[0].pos.x = 10.5;
+            match case {
+                "other" => s.entities[0].id = 12,
+                "wall" => w.set(s.feet().offset(3,1,0),"stone"),
+                "timeout" => s.millis += 7100,
+                "hungry" => s.food = 6,
+                _ => s.entities.push(pressure_mob(12,"skeleton",0.5,12.5)),
+            }
+            if case == "archer" {
+                assert!(b.campaign_escape(&s,&w).is_some());
+                assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
+                    Some(Goal::RunAway { from, distance: 28. }) if from == &[s.entities[1].pos.block()]));
+            } else {
+                assert!(b.campaign_escape(&s,&w).is_none(),"{case}");
+                assert!(!b.campaign_work_unsafe(&s),"{case}");
+            }
+        }
     }
 
     #[test]
