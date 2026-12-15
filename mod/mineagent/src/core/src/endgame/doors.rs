@@ -2,9 +2,18 @@
 //! does not authorize walking through a closed door.
 use super::*;
 
+#[derive(Clone, Copy)]
+struct Attempt {
+    door: BlockPos,
+    tries: u8,
+    click: Option<u64>,
+    stepped_back: bool,
+    rays: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Doors {
-    attempt: Option<(BlockPos, u8, Option<u64>)>,
+    attempt: Option<Attempt>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
@@ -127,7 +136,7 @@ impl Doors {
                     continue;
                 }
                 if property(&lo, "open") == Some("true") {
-                    if !dry(w, p) || self.attempt.is_none_or(|(q, _, _)| q != p) {
+                    if !dry(w, p) || self.attempt.is_none_or(|a| a.door != p) {
                         continue;
                     }
                     self.pause(p, s.tick);
@@ -137,14 +146,13 @@ impl Doors {
                 if property(&lo, "open") != Some("false") {
                     continue;
                 }
-                let (_, tries, click) = self
-                    .attempt
-                    .filter(|&(q, _, _)| q == p)
-                    .unwrap_or((p, 0, None));
-                if click.is_some_and(|t| s.tick >= t && s.tick - t < 8) {
+                let mut attempt = self.attempt.filter(|a| a.door == p).unwrap_or(Attempt {
+                    door: p, tries: 0, click: None, stepped_back: false, rays: 0,
+                });
+                if attempt.click.is_some_and(|t| s.tick >= t && s.tick - t < 8) {
                     return Some(observe());
                 }
-                if tries >= 5 {
+                if attempt.tries >= 5 {
                     self.pause(p, s.tick);
                     continue;
                 }
@@ -161,7 +169,14 @@ impl Doors {
                         if !dry(w, back) || !masonry(w, back.down()) {
                             continue;
                         }
-                        self.attempt = Some((p, tries + 1, None));
+                        // One completed navigation handoff must leave us on
+                        // the approach tile. Do not keep dispatching a stalled leg.
+                        if attempt.stepped_back {
+                            self.pause(p, s.tick);
+                            continue;
+                        }
+                        attempt.stepped_back = true;
+                        self.attempt = Some(attempt);
                         let (tool, args) = travel(back);
                         return Some((tool, args.with("allowSprint", false)));
                     }
@@ -179,7 +194,6 @@ impl Doors {
                 if result.get("error").is_some() && !recessed {
                     continue;
                 }
-                self.attempt = Some((p, tries + 1, None));
                 if s.held().is_some_and(|i| !i.short().ends_with("_pickaxe")) {
                     let item = s
                         .inventory
@@ -187,6 +201,8 @@ impl Doors {
                         .take(36)
                         .flatten()
                         .find(|i| i.count > 0 && i.short().ends_with("_pickaxe"))?;
+                    attempt.tries += 1;
+                    self.attempt = Some(attempt);
                     return Some((
                         "inventory.ensure_hotbar".into(),
                         Json::obj().with("item", item.id.as_str()),
@@ -194,7 +210,7 @@ impl Doors {
                 }
                 if door.id == "iron_door" && !c.use_click {
                     // Buttons occupy only the inner two sixteenths of the cell.
-                    let at = use_at
+                    let center = use_at
                         .center()
                         .add(Vec3::new(x as f64 * 0.375, 0., z as f64 * 0.375));
                     let reach = if s.block_reach > 0. {
@@ -202,26 +218,47 @@ impl Doors {
                     } else {
                         4.5
                     };
-                    if !crate::interact::clear_pick_in_reach(w, s.eye(), use_at, at, reach) {
-                        continue;
-                    }
+                    // Shift toward the aisle and above/below centre, staying
+                    // inside the button face on either side of the corridor.
+                    // The last aim must still get a chance to produce a click.
+                    let inward = p.offset(-x, 1, -z).center().sub(use_at.center());
+                    let aims = [
+                        center,
+                        center.add(inward.scale(0.125)),
+                        center.add(inward.scale(0.0625)).add(Vec3::new(0., 0.0625, 0.)),
+                        center.add(inward.scale(0.0625)).add(Vec3::new(0., -0.0625, 0.)),
+                    ];
+                    let clear = |at| crate::interact::clear_pick_in_reach(w, s.eye(), use_at, at, reach);
                     if recessed
+                        && aims.iter().copied().any(clear)
                         && matches!(s.crosshair,
                         Some(crate::snapshot::Crosshair::Block { pos, face })
                         if pos == use_at && face == [-x, 0, -z])
                     {
                         // Preserve the verified rotation. The next observation
                         // must still confirm both halves of the open door.
-                        self.attempt = Some((p, tries + 1, Some(s.tick)));
+                        attempt.tries += 1;
+                        attempt.click = Some(s.tick);
+                        self.attempt = Some(attempt);
                         return Some(("player.interact_crosshair".into(), Json::obj()));
                     }
+                    let Some((index, at)) = aims.into_iter().enumerate()
+                        .skip(attempt.rays).find(|&(_, at)| clear(at))
+                    else {
+                        self.pause(p, s.tick);
+                        continue;
+                    };
+                    attempt.rays = index + 1;
+                    self.attempt = Some(attempt);
                     let (yaw, pitch) = crate::geom::look_angles(s.eye(), at);
                     return Some((
                         "player.look".into(),
                         Json::obj().with("yaw", yaw).with("pitch", pitch),
                     ));
                 }
-                self.attempt = Some((p, tries + 1, c.use_click.then_some(s.tick)));
+                attempt.tries += 1;
+                attempt.click = c.use_click.then_some(s.tick);
+                self.attempt = Some(attempt);
                 return Some(("world.use_block".into(), args));
             }
         }
@@ -310,6 +347,71 @@ mod tests {
         door(&mut w, p, "iron", true);
         w.set(p.offset(1, -1, 0), "lava");
         assert!(doors.next(&s, &w).is_none());
+    }
+
+    fn recessed_corridor() -> (Snapshot, GridWorld, BlockPos) {
+        let (mut s, mut w, p) = corridor("iron");
+        s.pos.x = 0.42;
+        for x in 0..=3 {
+            w.set(BlockPos::new(x, 65, 1), "stone_bricks");
+        }
+        let button = p.offset(-1, 1, 1);
+        w.set(button, "stone_button[face=wall,facing=west,powered=false]");
+        w.set(
+            p.offset(1, 1, 1),
+            "stone_button[face=wall,facing=east,powered=false]",
+        );
+        s.crosshair = Some(Crosshair::Block { pos: button, face: [0, 0, -1] });
+        (s, w, p)
+    }
+
+    #[test]
+    fn failed_button_picks_change_aim_then_release_corridor_search() {
+        let (mut s, w, _) = recessed_corridor();
+        let mut doors = Doors::default();
+        let mut angles = Vec::new();
+        for _ in 0..4 {
+            let (tool, args) = doors.next(&s, &w).unwrap();
+            assert_eq!(tool, "player.look");
+            let rotation = (args.f("yaw").unwrap(), args.f("pitch").unwrap());
+            assert!(!angles.contains(&rotation));
+            angles.push(rotation);
+            s.tick += 3;
+        }
+        assert!(doors.next(&s, &w).is_none());
+        s.tick += 399;
+        assert!(doors.next(&s, &w).is_none());
+        s.tick += 1;
+        assert_eq!(doors.next(&s, &w).unwrap().0, "player.look");
+    }
+
+    #[test]
+    fn stalled_step_back_yields_and_successful_step_preserves_last_aim() {
+        let (mut s, mut w, p) = recessed_corridor();
+        let mut doors = Doors::default();
+        let from = s.pos;
+        s.pos.x += 1.;
+        let (tool, back) = doors.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(back.i("x"), Some(0));
+        assert_eq!(back.b("allowBreak"), Some(false));
+        assert_eq!(back.b("allowPlace"), Some(false));
+        s.tick += 20;
+        assert!(doors.next(&s, &w).is_none());
+        s.tick += 401;
+        assert_eq!(doors.next(&s, &w).unwrap().0, "baritone.goto");
+        s.pos = from;
+        for _ in 0..4 {
+            s.tick += 5;
+            assert_eq!(doors.next(&s, &w).unwrap().0, "player.look");
+        }
+        s.crosshair = Some(Crosshair::Block { pos: p.offset(-1, 1, 1), face: [-1, 0, 0] });
+        assert_eq!(doors.next(&s, &w).unwrap().0, "player.interact_crosshair");
+        assert_eq!(doors.next(&s, &w).unwrap().0, "game.get_state");
+        door(&mut w, p, "iron", true);
+        let (tool, exit) = doors.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(exit.i("x"), Some(3));
     }
 
     #[test]
