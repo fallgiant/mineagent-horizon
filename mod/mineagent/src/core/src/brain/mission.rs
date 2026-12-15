@@ -485,7 +485,9 @@ impl Brain {
             m.phase = "equipping";
             return None;
         }
-        if !urgent && self.pack_supplies(&m.args, s, w) {
+        // Eating and equipping have priority. With no safe food left,
+        // packing can still release one slot for the next food pickup.
+        if self.pack_supplies(&m.args, s, w) {
             m.phase = "packing";
             m.next = Json::obj().with("kind", "packing");
             m.job = self.jobs.running().map(|j| j.id.clone());

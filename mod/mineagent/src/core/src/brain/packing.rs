@@ -262,7 +262,10 @@ impl Brain {
             || !s.on_ground
             || s.creative
             || s.dead
-            || s.food <= 14
+            || self.eating.is_some()
+            || self.combat.order.is_some()
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
             || s.screen_open
             || s.menu.is_some()
             || s.on_fire
@@ -279,9 +282,9 @@ impl Brain {
             return false;
         }
         let free = (0..36).filter(|&j| s.item(j).is_none()).count();
-        // With no room to pick up food, an injured player can get stuck
-        // below the packing threshold. Only free one slot, then resume foraging.
-        if s.health < 14. {
+        // An injured or hungry player needs room for food. Skip all other
+        // maintenance and resume foraging as soon as one slot is available.
+        if s.health < 14. || s.food <= 14 {
             let retreat = args.f("retreatHealth").unwrap_or(9.).clamp(9., 20.) as f32;
             return free == 0 && s.health > retreat && self.discard_spoil(args, s, free);
         }
@@ -400,6 +403,67 @@ mod tests {
         s.inventory[13] = None;
         s.millis += 5001;
         assert!(!b.pack_supplies(&args, &s, &w));
+    }
+
+    #[test]
+    fn hungry_pit_mission_releases_one_slot_only_after_eating_and_safety_checks() {
+        let mut s = full();
+        s.health = 10.38;
+        s.food = 13;
+        s.inventory[9..16].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[16] = Some(Item::new("cobblestone", 32));
+        // Ordinary merging and offhand packing must stay suppressed.
+        s.inventory[17..19].fill(Some(Item::new("sand", 20)));
+        s.inventory[19] = Some(Item::new("leather", 2));
+        let w = GridWorld::flat();
+        let args = Json::obj()
+            .with("goal", "dragon")
+            .with("pinnedGather", true)
+            .with("freshWorld", true)
+            .with("discardSurplus", true);
+        let start = |s: &Snapshot, args: &Json| {
+            let mut b = Brain::new("test", "epoch".into());
+            assert_eq!(b.mission_start(args, s, &w).b("active"), Some(true));
+            b
+        };
+        let mut b = start(&s, &args);
+        assert_eq!(b.tick(&s, &w).inventory, vec![InvOp::Throw { index: 9, all: true }]);
+        assert_eq!(b.mission_status().s("phase"), Some("packing"));
+        s.inventory[9] = None;
+        s.millis += 5001;
+        assert!(b.tick(&s, &w).inventory.is_empty());
+        assert_ne!(b.mission_status().s("phase"), Some("packing"));
+        s.inventory[9] = Some(Item::new("cobblestone", 64));
+
+        let mut hungry = s.clone();
+        hungry.health = 20.;
+        hungry.food = 14;
+        hungry.hurt_time = 1;
+        assert!(start(&hungry, &args).tick(&hungry, &w).inventory.is_empty());
+        hungry.hurt_time = 0;
+        assert_eq!(
+            start(&hungry, &args).tick(&hungry, &w).inventory,
+            vec![InvOp::Throw { index: 9, all: true }]
+        );
+        for blocked in [
+            args.clone().with("retreatHealth", 11),
+            args.clone().with("discardSurplus", false),
+            args.clone().with("freshWorld", false),
+        ] {
+            assert!(start(&s, &blocked).tick(&s, &w).inventory.is_empty());
+        }
+        s.inventory[0] = Some(Item::new("bread", 1));
+        let mut eating = start(&s, &args);
+        assert!(eating.tick(&s, &w).inventory.is_empty());
+        assert_eq!(eating.mission_status().s("phase"), Some("eating"));
+        s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+        s.entities.push(crate::snapshot::EntityInfo {
+            alive: true,
+            hostile: true,
+            pos: s.pos.add(Vec3::new(3., 0., 0.)),
+            ..Default::default()
+        });
+        assert!(start(&s, &args).tick(&s, &w).inventory.is_empty());
     }
 
     #[test]
