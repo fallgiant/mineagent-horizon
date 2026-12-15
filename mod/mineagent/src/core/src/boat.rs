@@ -33,6 +33,7 @@ enum Phase {
 pub struct Boat {
     phase: Phase,
     coast: Option<(BlockPos, Vec3, u64)>,
+    lookout: Option<(BlockPos, Vec3, u64)>,
     timber: crate::forage::Forage,
     detours: u8,
     target: Vec3,
@@ -138,6 +139,36 @@ fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
                     })
             })
         })
+}
+
+// Preparation from above never authorizes a jump or a remote placement.
+// Confirm the same broad water surface along the bearing, then check the
+// sightline from the actual eye. A ridge on the near side can hide it all.
+fn high_coast(s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
+    let dir = target.sub(s.pos).horizontal().normalize();
+    let end = s.pos.add(dir.scale(34.)).block();
+    for drop in 4..=18 {
+        let surface = end.offset(0, -drop - 1, 0);
+        if !water(w, surface) {
+            continue;
+        }
+        let point = |i: i32| {
+            Vec3::new(
+                s.pos.x + dir.x * i as f64,
+                surface.y as f64 + 0.9,
+                s.pos.z + dir.z * i as f64,
+            )
+        };
+        if (10..=34).all(|i| water(w, point(i).block()) && footprint(w, point(i)))
+            && crate::combat::line_of_sight(w, s.eye(), point(34))
+            && [18, 24, 30]
+                .into_iter()
+                .any(|i| crate::combat::line_of_sight(w, s.eye(), point(i)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
@@ -267,6 +298,7 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
         }
         let log = format!("{wood}_log");
         if !table
+            && enough_wood(s)
             && s.count(&planks) >= 5
             && let Some(job) = craft("crafting_table")
         {
@@ -389,7 +421,27 @@ impl Boat {
                         .offset(0, -depth, 0),
                 )
             })
+        }) || self.can_prepare_above(s, w, target)
+    }
+
+    fn near_lookout(&self, s: &Snapshot, target: Vec3) -> bool {
+        self.lookout.is_some_and(|(p, goal, until)| {
+            s.tick <= until
+                && s.feet().dist_sqr(p) <= 4 * 4
+                && goal.sub(target).horizontal_length() < 1.
         })
+    }
+
+    fn can_prepare_above(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
+        !s.in_water
+            && self.preparation < 10
+            && !s
+                .inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .any(|i| i.count > 0 && hull(i.short()))
+            && (self.near_lookout(s, target) || high_coast(s, w, target))
     }
 
     fn remembered(&self, s: &Snapshot, target: Vec3) -> Option<BlockPos> {
@@ -435,6 +487,20 @@ impl Boat {
         allow_place: bool,
     ) -> Option<Step> {
         if !allow_place || !self.wants(s, w, target) {
+            return None;
+        }
+        if self.remembered(s, target).is_none() && self.can_prepare_above(s, w, target) {
+            // Keep the observation briefly across a small pickup or table
+            // adjustment. Do not chase trees or walk back up to this point.
+            if !self.near_lookout(s, target) {
+                self.lookout = Some((s.feet(), target, s.tick + 600));
+            }
+            let gather = allow_break && self.gathered < 3 && !enough_wood(s);
+            if let Some(step) = prepare(s, w, gather) {
+                self.outcome = "coastal_preparation";
+                return self.request(s, step);
+            }
+            self.retry_after = s.tick + 16;
             return None;
         }
         let Some(coast) = (if s.in_water {
@@ -501,6 +567,7 @@ impl Boat {
             return None;
         }
         self.coast = None;
+        self.lookout = None;
         self.phase = Phase::Launch;
         self.phase_tick = s.tick;
         self.started = s.tick;
@@ -1063,6 +1130,106 @@ mod tests {
         w.set(p.up(), "gravel");
         assert!(prepare(&s, &w, true).is_none());
     }
+    fn cliff(drop: i32, end: i32, slope: bool) -> (Snapshot, GridWorld, Vec3) {
+        let (mut s, mut w, target) = shore(end);
+        s.inventory.clear();
+        s.pos.y += drop as f64;
+        for x in -4..=4 {
+            for z in -3..=8 {
+                let h = if z <= 1 {
+                    drop
+                } else if slope {
+                    (drop - (z - 1) * 2).max(0)
+                } else {
+                    0
+                };
+                if h > 0 {
+                    w.set(BlockPos::new(x, 63, z), "stone");
+                    for y in 64..64 + h {
+                        w.set(BlockPos::new(x, y, z), "stone");
+                    }
+                }
+            }
+        }
+        let trunk = s.feet().offset(2, 0, 0);
+        for dy in 0..4 {
+            w.set(trunk.offset(0, dy, 0), "oak_log");
+        }
+        w.set(trunk.offset(0, 4, 0), "oak_leaves");
+        (s, w, target)
+    }
+
+    #[test]
+    fn high_banks_prepare_in_place_then_leave_the_descent_to_navigation() {
+        for (drop, slope) in [(4, true), (10, true), (11, false), (18, false)] {
+            let (mut s, w, target) = cliff(drop, 100, slope);
+            assert!(high_coast(&s, &w, target), "drop={drop}");
+            assert!(Boat::default().start(&s, &w, target, false, true).is_none());
+            let mut b = Boat::default();
+            let (action, args) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(action, "baritone.mine");
+            assert_eq!(
+                args.get("observedAt"),
+                Some(&Json::from(s.feet().offset(2, 1, 0).arr()))
+            );
+            assert_eq!((b.detours, b.gathered), (0, 1));
+            s.tick += 30;
+            s.inventory = vec![
+                Some(Item::new("crafting_table", 1)),
+                Some(Item::new("oak_planks", 5)),
+            ];
+            s.recipes = vec![craft("oak_boat", "oak_planks", 5)].into();
+            assert_eq!(
+                b.start(&s, &w, target, false, true).unwrap().0,
+                "crafting.craft"
+            );
+            s.tick += 30;
+            s.inventory = vec![Some(Item::new("oak_boat", 1))];
+            assert!(!b.wants(&s, &w, target));
+            assert!(!b.active());
+            s.pos = Vec3::new(0.5, 63.6, 12.5);
+            s.air = 300;
+            s.in_water = true;
+            s.on_ground = false;
+            s.tick += 100;
+            assert_eq!(
+                b.start(&s, &w, target, false, true).unwrap().0,
+                "game.get_state"
+            );
+            assert_eq!(b.phase, Phase::Launch);
+        }
+    }
+    #[test]
+    fn no_high_bank_logging_for_short_hidden_or_broken_crossings() {
+        let (s, w, target) = cliff(10, 27, false);
+        assert!(!Boat::default().wants(&s, &w, target));
+        let (mut s, mut w, target) = cliff(10, 100, false);
+        for y in 63..=78 {
+            w.set(BlockPos::new(0, y, 5), "stone");
+        }
+        assert!(!Boat::default().wants(&s, &w, target));
+        for y in 64..=78 {
+            w.set(BlockPos::new(0, y, 5), "air");
+        }
+        w.set(BlockPos::new(0, 63, 20), "stone");
+        assert!(!Boat::default().wants(&s, &w, target));
+        w.set(BlockPos::new(0, 63, 20), "water");
+        assert!(Boat::default().wants(&s, &w, target));
+        s.health = 9.;
+        assert!(!Boat::default().wants(&s, &w, target));
+        s.health = 20.;
+        let mut b = Boat::default();
+        for _ in 0..3 {
+            assert_eq!(
+                b.start(&s, &w, target, true, true).unwrap().0,
+                "baritone.mine"
+            );
+            s.tick += 15;
+        }
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        assert_eq!((b.detours, b.gathered), (0, 3));
+    }
+
     #[test]
     fn timber_detour_remembers_the_bank_and_rechecks_wood_and_water() {
         let (mut s, mut w, target) = shore(66);
