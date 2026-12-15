@@ -615,6 +615,7 @@ pub struct Endgame {
     live_dragon: Option<String>,
     witnessed_death: bool,
     next_volley: u64,
+    next_flank: u64,
     cage_visits: Vec<(i32, BlockPos)>,
 }
 
@@ -884,6 +885,84 @@ impl Endgame {
         Some((tool, args.with("seconds", 2)))
     }
 
+    // The sitting head is only a block wide. Approach the side of its
+    // jaw on the island surface, outside the fountain and the line of fire.
+    // An opportunity buys a short attack, never a prolonged body chase.
+    fn flank(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if !s.on_ground
+            || s.health < 18.
+            || s.food < 16
+            || s.hurt_time > 0
+            || self
+                .arena_hurt
+                .is_some_and(|(at, _)| s.tick.saturating_sub(at) < 100)
+            || !s
+                .inventory
+                .iter()
+                .flatten()
+                .any(|i| i.count > 0 && i.short().ends_with("_sword"))
+        {
+            return None;
+        }
+        let head = s.entity_by_uuid(plan.s("uuid")?)?;
+        let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
+        if !head.hostile
+            || head.width > 1.1
+            || head.vel.length() > 0.18
+            || !(4.0..9.5).contains(&head.pos.horizontal_length())
+            || (head.pos.y - s.pos.y).abs() > 3.
+            || head.pos.distance(s.pos) > 14.
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && e.id != head.id
+                    && e.pos.distance_sqr(head.pos) < 64.
+                    && (e.hostile
+                        || e.is_player
+                        || e.tamed
+                        || e.custom_named
+                        || e.short_kind() == "area_effect_cloud")
+            })
+        {
+            return None;
+        }
+        let hit = head.aabb().clamp(s.eye());
+        if s.eye().distance(hit) < 2.85 && crate::combat::line_of_sight(w, s.eye(), hit) {
+            self.next_flank = s.tick.saturating_add(140);
+            return Some((tool, args.with("seconds", 1)));
+        }
+        if s.tick < self.next_flank {
+            return None;
+        }
+        let out = head.pos.horizontal().normalize();
+        let tangent = Vec3::new(-out.z, 0., out.x);
+        let mut best = None;
+        for side in [-2.35, 2.35] {
+            let column = head
+                .pos
+                .add(tangent.scale(side))
+                .add(out.scale(0.65))
+                .block();
+            for dy in [0, -1, -2, 1] {
+                let p = column.offset(0, dy, 0);
+                let eye = p.center().add(Vec3::new(0., 1.12, 0.));
+                let cost = p.dist_sqr(s.feet());
+                if cost > 144
+                    || best.is_some_and(|(d, _)| d <= cost)
+                    || !w.block(p.down()).is_some_and(|b| b.id == "end_stone")
+                    || !dry(w, p)
+                    || eye.distance(head.aabb().clamp(eye)) > 2.65
+                    || !crate::combat::line_of_sight(w, eye, head.aabb().center())
+                {
+                    continue;
+                }
+                best = Some((cost, p));
+            }
+        }
+        let (_, p) = best?;
+        self.next_flank = s.tick.saturating_add(120);
+        Some(travel(p))
+    }
+
     fn advance_sector(&mut self) {
         self.sector = if self.sector >= 19 {
             10
@@ -930,6 +1009,12 @@ impl Endgame {
         // Avoid trading through the dragon's breath when arrows remain.
         // The head sweeps inward on landing. Keep a wider orbit until takeoff.
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
+        if perched
+            && ranged
+            && let Some(step) = self.flank(s, w, plan)
+        {
+            return Some(step);
+        }
         let survey = !perched || ranged;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
@@ -1897,6 +1982,42 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn take_a_short_perch_flank_only_on_dry_ground_without_a_cloud() {
+        let mut policy = Endgame::default();
+        let mut s = player("the_end");
+        let mut w = GridWorld::flat();
+        let mut h = mob("ender_dragon", 160);
+        h.pos = Vec3::new(7.3, 65.4, 2.7);
+        h.width = 1.;
+        h.height = 1.;
+        h.hostile = true;
+        s.pos = Vec3::new(2.5, 63., -1.5);
+        s.entities.push(h);
+        s.inventory.push(Some(Item::new("diamond_sword", 1)));
+        let plan = hint("dragon").with("uuid", "160");
+        assert!(policy.flank(&s, &w, &plan).is_none());
+        for x in 5..=11 {
+            for z in -1..=6 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        let (t, a) = policy.flank(&s, &w, &plan).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(a.b("allowBreak"), Some(false));
+        s.pos = Vec3::new(a.f("x").unwrap() + 0.5, 64., a.f("z").unwrap() + 0.5);
+        let mut cloud = mob("area_effect_cloud", 1000);
+        cloud.pos = s.pos;
+        s.entities.push(cloud);
+        assert!(policy.flank(&s, &w, &plan).is_none());
+        s.entities.pop();
+        let (t, a) = policy.flank(&s, &w, &plan).unwrap();
+        assert_eq!(t, "combat.start_entity");
+        assert_eq!(a.i("seconds"), Some(1));
+        s.health = 15.;
+        assert!(policy.flank(&s, &w, &plan).is_none());
     }
 
     #[test]
