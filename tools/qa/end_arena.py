@@ -79,9 +79,11 @@ def setup(epoch):
 
 def score(epoch, seconds):
     verify(epoch)
-    inputs = ctl('input-log')['last']
+    first_input = inputs = ctl('input-log')['last']
     events = ctl('events')['last']
     win_screen = False
+    settling = None
+    previous = counts()
     began = time.monotonic()
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
                  allowPlace=True, seconds=seconds, autoRespawn=False)
@@ -99,7 +101,7 @@ def score(epoch, seconds):
         island |= bool(st['dimension'] == END and p['on_ground'] and floor
                        and floor[0][3] == 'minecraft:end_stone')
         # Horizon tracks the multipart boss separately from ordinary mobs.
-        # The SDK entity list includes dragon parts with no health value.
+        # The SDK entity list can contain several entries for its parts.
         fight = ctl('status')['fight']
         boss = fight.get('dragon') or {}
         crystals = {e['id']: e['position'] for e in fight['crystal_list']}
@@ -142,17 +144,31 @@ def score(epoch, seconds):
             inputs += 1
             check(event['seq'] == inputs and event['origin'] == 'game', 'External input')
         check(inputs == log['last'], 'Input log gap')
+        stock = counts()
+        gained = {k: n - previous.get(k, 0) for k, n in stock.items() if n > previous.get(k, 0)}
+        if gained:
+            emit('inventory_gain', seconds=elapsed, items=gained)
+        previous = stock
         emit('sample', seconds=elapsed, pos=[x,y,z], hp=p['health'], screen=st['screen'],
-             dimension=st['dimension'], floor=floor, island=island, arrows=counts().get('arrow', 0),
+             dimension=st['dimension'], floor=floor, island=island, arrows=stock.get('arrow', 0),
              phase=c.get('phase'), steps=c.get('steps'), last=c.get('lastResult'),
              crystals=crystals, dragon=boss, exitSeen=exit_seen,
              target=(combat.get('order') or {}).get('target'), attacks=combat.get('attacks'),
              targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
              attackState=combat.get('attackState'))
+        # Screen and campaign replies are sampled from different ticks.
+        # Keep auditing during a bounded handoff between the two.
+        if (win_screen or c.get('complete') or st['screen'] == 'win') and not (
+                win_screen and st['screen'] == 'win' and c.get('complete')):
+            if settling is None:
+                settling = elapsed + 1.5
+            if elapsed < settling:
+                time.sleep(.1)
+                continue
         if not c['active'] or st['screen'] in ('win', 'dead') or elapsed >= seconds:
             success = bool(st['screen'] == 'win' and st['dimension'] == END and c.get('complete')
                            and c.get('creditsSeen') and c.get('visitedEnd') and win_screen)
-            emit('result', ok=success, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
+            emit('result', ok=success, initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
                  crystalSightings=seen, clearedCaps=sorted(cleared), dragonHpRange=[min(hp),max(hp)] if hp else None,
                  exitSeen=exit_seen, nav=call('baritone.get_status'))
             return success

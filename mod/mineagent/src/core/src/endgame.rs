@@ -732,7 +732,9 @@ impl Endgame {
         let in_cloud = self
             .arena_hurt
             .is_some_and(|(at, p)| s.tick.saturating_sub(at) < 100 && p.dist_sqr(s.feet()) < 36);
-        if s.health <= 14. && (self.recovery_until.is_none() || s.hurt_time > 0 || in_cloud) {
+        if (s.health <= 14. || s.food < 18)
+            && (self.recovery_until.is_none() || s.hurt_time > 0 || in_cloud)
+        {
             self.recovery_until = Some(s.tick.saturating_add(360));
         }
         if s.tick >= self.recovery_until? {
@@ -930,7 +932,17 @@ impl Endgame {
             self.next_flank = s.tick.saturating_add(140);
             return Some((tool, args.with("seconds", 1)));
         }
-        if s.tick < self.next_flank {
+        // Do not cross a breath lane to force a melee hit when the
+        // remaining bow supply comfortably covers the observed health.
+        let reserve = head
+            .health
+            .is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
+            && s.inventory.iter().flatten().any(|i| {
+                i.short() == "bow"
+                    && i.count > 0
+                    && i.durability_left().is_none_or(|n| n >= s.count("arrow"))
+            });
+        if s.tick < self.next_flank || reserve {
             return None;
         }
         let out = head.pos.horizontal().normalize();
@@ -947,6 +959,7 @@ impl Endgame {
                 let eye = p.center().add(Vec3::new(0., 1.12, 0.));
                 let cost = p.dist_sqr(s.feet());
                 if cost > 144
+                    || (head.pos.y - p.y as f64).abs() > 1.7
                     || best.is_some_and(|(d, _)| d <= cost)
                     || !w.block(p.down()).is_some_and(|b| b.id == "end_stone")
                     || !dry(w, p)
@@ -2004,6 +2017,11 @@ mod tests {
                 w.set(BlockPos::new(x, 63, z), "end_stone");
             }
         }
+        s.entities[0].health = Some(100.);
+        s.inventory
+            .extend([Some(Item::new("bow", 1)), Some(Item::new("arrow", 180))]);
+        assert!(policy.flank(&s, &w, &plan).is_none());
+        s.inventory.pop();
         let (t, a) = policy.flank(&s, &w, &plan).unwrap();
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(false));
