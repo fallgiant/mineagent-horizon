@@ -76,6 +76,8 @@ def setup(test, mode):
 def trial(test, mode):
     target, cursor, initial = setup(test, mode)
     uid, tid = target['uuid'], target['id']
+    require((target.get('health') or 0) > 0, 'missing initial health for skill trial')
+    sampled = [target['health']]
     started = time.monotonic()
     low, top, min_dist = 20, Y, 999
     observed = set()
@@ -88,6 +90,8 @@ def trial(test, mode):
         for e in s.get('entities', []):
             if e['id'] == tid:
                 min_dist = min(min_dist, e['distance'])
+                if e.get('health') is not None and e['health'] != sampled[-1]:
+                    sampled.append(e['health'])
             if e['type'] == 'minecraft:end_crystal':
                 observed.add(e['id'])
         if not status['active'] or s['dead']:
@@ -98,7 +102,10 @@ def trial(test, mode):
     events = [e for e in history['events'] if e['id'] > cursor['cursor']]
     acts = [e['data'] for e in events if e['type'] == 'combat_technique' and e['data']['targetId'] == tid]
     won = any(e['type'] == 'target_defeated' and e['data']['target']['uuid'] == uid
-              and e['data']['target']['id'] == tid for e in events)
+              and e['data']['target']['id'] == tid and e['data']['target'].get('health') == 0 for e in events)
+    if won and sampled[-1] != 0:
+        sampled.append(0)
+    low = min(low, state()['health'])
     end = inv()
     spent = {k: n - end.get(k, 0) for k, n in initial.items() if end.get(k, 0) != n}
     smash = any(e['attack'] and e['action'] == 'smash' and e['held'] == 'minecraft:mace'
@@ -118,7 +125,7 @@ def trial(test, mode):
                      and not any(e['type'] == 'minecraft:end_crystal' for e in state()['entities']))
     return dict(mode=mode, test=test, target=tid, victory=won, technique=technique,
                 passed=bool(won and technique and low > 0 and state()['health'] > 0),
-                lowHealth=low, height=round(top-Y, 2), minDistance=min_dist,
+                lowHealth=low, targetHealth=sampled, height=round(top-Y, 2), minDistance=min_dist,
                 spent=spent, observedCrystals=sorted(observed), hud=sorted(hud),
                 actions=[e['action'] for e in acts], seconds=round(time.monotonic() - started, 2))
 

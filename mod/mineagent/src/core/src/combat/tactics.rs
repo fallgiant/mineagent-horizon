@@ -405,6 +405,7 @@ impl Tactics {
             }
         }
         if self.style == Mace
+            && s.health + s.absorption >= 14.
             && s.on_ground
             && !s.in_water
             && (1.3..=2.8).contains(&gap)
@@ -432,7 +433,11 @@ impl Tactics {
 
         // Area-changing actions require a specific style. Auto never lights
         // fixtures, places webs or crystals, or consumes wind charges.
-        if matches!(self.style, Crystal | Fire | Cobweb) && s.tick >= self.next_place && (1.7..=5.5).contains(&gap) {
+        if matches!(self.style, Crystal | Fire | Cobweb)
+            && (self.style != Fire || s.health + s.absorption >= 12.)
+            && s.tick >= self.next_place
+            && (1.7..=5.5).contains(&gap)
+        {
             if let Some(c) = self.place(s, t, w) {
                 return Some(c);
             }
@@ -623,7 +628,11 @@ impl Tactics {
 // Only consider a protected position behind a one-block obsidian lip.
 // An exposed flat arena is never accepted for this style.
 fn crystal_safe(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, p: Vec3) -> bool {
-    let armor: u32 = (36..40).filter_map(|i| s.item(i)).map(|i| inventory::armor_points(&i.id)).sum();
+    let armor: u32 = (36..40)
+        .filter_map(|i| s.item(i))
+        .filter(|it| it.count > 0 && it.durability_left().is_none_or(|n| n > 8))
+        .map(|i| inventory::armor_points(&i.id))
+        .sum();
     if armor < 18
         || !s.offhand().is_some_and(|i| i.short() == "totem_of_undying")
         || s.health + s.absorption < 16.
@@ -893,6 +902,38 @@ mod tests {
         assert_eq!(c.select, Some(1));
         assert!(!c.use_click && !c.use_hold && !c.attack_click);
         assert_eq!(b.tactics.releases, 0);
+    }
+
+    #[test]
+    fn low_health_skips_risky_launch_and_fire_but_keeps_a_melee_fallback() {
+        for mode in ["legit", "insane"] {
+            for (style, item) in [("mace", "wind_charge"), ("fire", "flint_and_steel")] {
+                let (mut sim, mut b) = setup(2.5);
+                sim.give(0, item, 2);
+                sim.give(1, "diamond_sword", 1);
+                sim.give(2, "mace", 1);
+                sim.health = 9.;
+                b.configure(Some(mode), Some(style)).unwrap();
+                let c = step(&mut b, &sim);
+                assert!(!c.use_click && c.select.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn worn_armor_and_missing_totem_each_prevent_crystal_placement() {
+        let (mut sim, mut b) = setup(4.);
+        protect(&mut sim);
+        sim.entities[0].pos.y += 1.;
+        sim.world.set(BlockPos::new(0, 64, 3), "obsidian");
+        sim.give(0, "end_crystal", 1);
+        b.configure(Some("insane"), Some("crystal")).unwrap();
+        let chest = sim.inventory[38].as_mut().unwrap();
+        chest.damage = chest.max_damage - 1;
+        assert!(!step(&mut b, &sim).use_click);
+        protect(&mut sim);
+        sim.inventory[40] = None;
+        assert!(!step(&mut b, &sim).use_click);
     }
 
     #[test]

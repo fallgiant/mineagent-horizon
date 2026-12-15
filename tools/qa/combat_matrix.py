@@ -57,6 +57,10 @@ def run(mode, style, mob, timeout):
         raise RuntimeError(f'expected one fresh {mob}, got {len(candidates)}')
     target = candidates[0]
     uid = target['uuid']
+    start_hp = target.get('health')
+    if not start_hp or start_hp <= 0:
+        raise RuntimeError('missing starting health on duel target')
+    sampled = [start_hp]
     initial = call('mineagent.bridge_status')
     started = call('combat.start_entity', uuid=uid, seconds=timeout, mode=mode, style=style)
     if not started.get('active') or initial['epoch'] != started['epoch']:
@@ -70,6 +74,8 @@ def run(mode, style, mob, timeout):
         end = call('combat.get_status')
         s = state()
         low = min(low, s['health'])
+        sampled.extend(e['health'] for e in s['entities'] if e['id'] == target['id']
+                       and e['uuid'] == uid and e.get('health') is not None and sampled[-1] != e['health'])
         tactics.add(end['tactic'])
         styles.add(end['activeStyle'])
         for i in s['inventory']:
@@ -82,10 +88,15 @@ def run(mode, style, mob, timeout):
     won = events['epoch'] == initial['epoch'] and any(
         e['type'] == 'target_defeated' and e['id'] > cursor
         and e['data']['target']['uuid'] == uid and e['data']['target']['id'] == target['id']
+        and e['data']['target'].get('health') == 0
         for e in events['events'])
     proof = call('agent.verify', conditions=[dict(kind='entity_defeated', uuid=uid,
                                                   epoch=initial['epoch'], afterEventId=cursor)])
     won = won and proof.get('passed') is True
+    if won and sampled[-1] != 0:
+        sampled.append(0)
+    final_hp = state()['health']
+    low = min(low, final_hp)
     after = inv()
     spent = {name: before['minecraft:' + name] - after.get('minecraft:' + name, 0)
              for name, _ in KITS[style]}
@@ -105,7 +116,7 @@ def run(mode, style, mob, timeout):
     elif style == 'shield':
         technique = 'block' in tactics and attacks > 0
     return dict(mode=mode, style=style, mob=mob, id=target['id'], victory=won,
-                technique=technique, minimumHealth=low, finalHealth=state()['health'],
+                technique=technique, minimumHealth=low, finalHealth=final_hp, targetHealth=sampled,
                 seconds=round(time.monotonic() - start, 2), attacks=attacks,
                 crits=end['crits'] - current['crits'], releases=releases, clicks=clicks,
                 held=sorted(held), tactics=sorted(tactics), spent=spent,
