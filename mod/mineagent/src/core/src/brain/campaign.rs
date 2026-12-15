@@ -445,7 +445,8 @@ impl Brain {
         // A newly planned path could include a vertical dig. Stop and
         // resurvey before allowing a replacement route to issue inputs.
         if c.phase == "exploring"
-            && matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop"))
+            && (matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop"))
+                || c.last.b("surfaceWalk") == Some(true))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
                 || self.nav.moves.get(self.nav.index).is_some_and(|m| {
@@ -1384,12 +1385,41 @@ impl Brain {
             && ids.iter().any(|id| id.ends_with("_log") || id.ends_with("_stem"))
             && let Some(p) = nearest_tree(s, w)
         {
-            goal = Goal::Xz { x: p.x, z: p.z };
+            goal = Goal::GetTo(p);
             strategy = "approach_trunk";
         } else if let Some((target, action)) = survey_direction(s, w, &ids, allow_break, c.heading, &c.ore_surveys) {
             goal = target;
             strategy = action;
         }
+        // A surface target's column can intersect a deep mine. Resolve a
+        // real stance and pin the checked walk, including intermediate Y.
+        let mut surface_walk = None;
+        if matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
+        {
+            if let Some((moves, preferred)) = survey_walk(s, w, &goal, angle, span) {
+                goal = Goal::Block(moves.last().unwrap().to);
+                surface_walk = Some(moves);
+                if !preferred { strategy = "change_bearing"; }
+            } else if allow_break && stage.b("freshWorld") == Some(true)
+                && ids.iter().any(|id| id.ends_with("_log"))
+                && s.on_ground && !s.in_lava && !s.in_water && !s.on_fire
+                && let Some(m) = upwards_step(s, w, c.heading, None)
+                    .or_else(|| lateral_escape(s, w))
+            {
+                // An open shaft can see the sky but still have two-high
+                // dirt walls. Recheck after one authorized escape move.
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "cut_return_step";
+            } else {
+                c.search_origin = Some(origin);
+                c.last.set("strategy", "no_dry_survey_route");
+                c.phase = "retrying";
+                return;
+            }
+        }
+        c.last.set("surfaceWalk", surface_walk.is_some());
         // Digging back to daylight isn't a failed survey of a lake.
         if seek_lake && !c.lake_recovery.charged
             && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel")
@@ -1407,7 +1437,7 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = ((food_search || seek_lake
+        let precision = surface_walk.is_some() || ((food_search || seek_lake
             || ids.iter().any(|v| v.ends_with("_log"))
             || ids.contains(&"water")
             || ids.contains(&"lava"))
@@ -1501,7 +1531,10 @@ impl Brain {
                 ..Default::default()
             },
         );
-        if let Some(m) = return_step {
+        if let Some(moves) = surface_walk {
+            self.nav.moves = moves;
+            self.nav.segment_complete = true;
+        } else if let Some(m) = return_step {
             self.nav.moves = vec![m];
             self.nav.segment_complete = true;
         } else if stair {
@@ -1862,6 +1895,51 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
         }
     }
     best.map(|(_,m)| m)
+}
+
+// Resolve exact dry stances, never a partial path into another layer.
+// Bound the attempts independently of stride. A blocked bearing can still
+// advance along a short shoulder. Falling back to a new bearing must never
+// silently grant edit permissions or cross a hostile pocket.
+fn survey_walk(
+    s: &Snapshot, w: &dyn BlockView, preferred: &Goal, bearing: f64, span: f64,
+) -> Option<(Vec<crate::path::Move>, bool)> {
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
+    let start = s.feet();
+    let mut ctx = crate::path::PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = s.food > 6;
+    ctx.max_fall = 1;
+    ctx.max_fall_water = 0;
+    let route = |goal: &Goal| {
+        let path = crate::path::plan(&ctx, start, goal, 384);
+        if path.complete && !path.moves.is_empty() && path.moves.iter().all(|m|
+            m.to.y >= start.y - 3 && footing(w, m.to) && m.breaks.is_empty() && m.place.is_none()
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(m.to.center()) < 36.))
+        { Some(path.moves) } else { None }
+    };
+    if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred) {
+        return Some((moves, true));
+    }
+    for radius in [span.min(24.), (span / 2.).clamp(4., 12.), 3.] {
+        let mut attempts = 0;
+        for turn in [0., 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, std::f64::consts::PI] {
+            let (sin, cos) = (bearing + turn).sin_cos();
+            let q = start.offset((cos * radius).round() as i32, 0, (sin * radius).round() as i32);
+            if let Some(p) = (-3..=5).rev().map(|y| q.offset(0, y, 0))
+                .find(|&p| footing(w, p) && !buried(w, p))
+            {
+                if let Some(moves) = route(&Goal::Block(p)) { return Some((moves, false)); }
+                attempts += 1;
+                if attempts == 3 { break; }
+            }
+        }
+    }
+    None
 }
 
 // Check actual elevations along several bearings. Do not target a basement
@@ -3665,6 +3743,91 @@ mod tests {
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
     }
 
+    // A sky-open landing sits two blocks below the surrounding hillside.
+    // Its only dry walk is down the old stair into a mine under the trees.
+    fn stacked_survey() -> Sim {
+        let mut w = GridWorld::flat();
+        w.ground = 66;
+        let top = BlockPos::new(0, 64, 0);
+        w.set(top, "air");
+        w.set(top.up(), "air");
+        for i in 1..=8 {
+            for h in 0..=2 { w.set(top.offset(0, h-i, -i), "air"); }
+        }
+        for i in 1..=16 {
+            for h in 0..=1 { w.set(top.offset(i, h-8, -8), "air"); }
+        }
+        for i in 0..8 {
+            for h in 0..=1 { w.set(top.offset(16, h-8, -i), "air"); }
+        }
+        for (x,z) in [(1,0),(-1,0),(0,1)] {
+            w.set(top.offset(x,0,z), "dirt");
+            w.set(top.offset(x,1,z), "grass_block");
+        }
+        Sim::new(w, top.bottom_center())
+    }
+
+    #[test]
+    fn surface_handoff_climbs_out_instead_of_following_an_xz_match_in_the_mine() {
+        let mut sim = stacked_survey();
+        let s = sim.snapshot();
+        let at = s.feet();
+        let mut ctx = crate::path::PathContext::new(&sim.world, &|_| None);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = false;
+        ctx.max_fall = 1;
+        let deep = crate::path::plan(&ctx, at, &Goal::Xz { x: 16, z: 0 }, 384);
+        assert!(deep.complete && deep.end() == Some(at.offset(16,-8,0)));
+        for trunk in [false, true] {
+            if trunk { sim.world.set(at.offset(16, 3, 0), "oak_log"); }
+            for dig in [false, true] {
+                let mut b = Brain::new("qa", "session".into());
+                let stage = goal("credits").with("freshWorld", true).with("allowBreak", dig);
+                start(&mut b, &s, &sim.world, stage.clone());
+                let mut c = b.campaign.take().unwrap();
+                c.last = Json::obj();
+                let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+                b.scout(&mut c, &s, &sim.world, &stage, &hint);
+                if dig {
+                    assert_eq!(c.last.s("strategy"), Some("cut_return_step"));
+                    assert_eq!(b.nav.moves.len(), 1);
+                    let m = &b.nav.moves[0];
+                    assert_eq!(m.to.y, at.y + 1);
+                    assert_eq!(m.breaks, vec![m.to]);
+                    assert!(!b.nav.settings.allow_place);
+                } else {
+                    assert!(b.nav_task.is_none());
+                    assert_eq!(c.last.s("strategy"), Some("no_dry_survey_route"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survey_pins_a_reachable_surface_stance_and_resurveys_changed_paths() {
+        let (mut b, mut s, mut w) = fixture();
+        let p = s.feet().offset(3,0,0);
+        w.set(p, "stone");
+        let stage = goal("credits").with("allowBreak", true).with("allowPlace", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["stone"]);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        let Some(Goal::Block(end)) = b.nav.goal else { panic!("expected a verified walk") };
+        assert!(Goal::GetTo(p).is_in_goal(end));
+        assert_eq!(b.nav.moves.last().unwrap().to, end);
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        b.nav.replans = 1;
+        c.next = s.millis + 1000;
+        b.campaign = Some(c);
+        s.millis += 50;
+        b.campaign_tick(&s, &w);
+        assert!(b.nav_task.is_none());
+    }
+
     #[test]
     fn treeless_survey_advances_until_a_leg_is_blocked() {
         let (mut b, mut s, w) = fixture();
@@ -3677,10 +3840,11 @@ mod tests {
         for _ in 0..6 {
             b.scout(&mut c, &s, &w, &stage, &hint);
             assert!(!b.nav.settings.allow_break);
-            let Some(Goal::Xz { x, z }) = b.nav.goal else {
-                panic!("expected horizontal search")
+            let Some(Goal::Block(p)) = b.nav.goal else {
+                panic!("expected a checked survey stance")
             };
-            s.pos = BlockPos::new(x, start.y, z).bottom_center();
+            assert_eq!(p.y, start.y);
+            s.pos = p.bottom_center();
         }
         assert!(start.dist_sqr(s.feet()) >= 90 * 90);
         b.scout(&mut c, &s, &w, &stage, &hint);
