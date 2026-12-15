@@ -17,6 +17,8 @@ HIGH = 4096 * MIB
 CACHE = Path.home() / ".cache/horizon-mineagent/tmp"
 CGROUP = Path("/sys/fs/cgroup")
 UNIT = re.compile(r"mineagentqa-[0-9a-f]{32}\.service")
+MANAGED = re.compile(r"mineagent-[a-z0-9][a-z0-9-]*\.service")
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Preserve the invoking private desktop, QA profile and command search path.
 DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SWAYSOCK")
 FORWARD = ("PATH", "MQ_INSTANCE", "MINEAGENT_INSTANCE", "LAB_COUNT", "RUSTUP_HOME", "CARGO_HOME")
@@ -55,6 +57,25 @@ def pressure(path):
         require(math.isfinite(value) and 0 <= value < cap, f"Memory pressure at {path}: {key} {value}%")
 
 
+def working_set(group):
+    # Exited game/build cgroups can leave substantial disk cache charged
+    # to the parent. Credit only cold file pages, conservatively withholding
+    # all dirty, writeback, shared and mapped pages from the estimate.
+    current = int((group / "memory.current").read_text())
+    stats = dict(row.split() for row in (group / "memory.stat").read_text().splitlines())
+    cold = min(int(stats["inactive_file"]), int(stats["file"]))
+    protected = sum(int(stats[k]) for k in ("file_dirty", "file_writeback", "shmem", "file_mapped"))
+    require(0 <= cold <= current and protected >= 0, "Inconsistent memory statistics")
+    return current - max(0, cold - protected)
+
+
+def job_limit(child):
+    cap = int((child / "memory.max").read_text())
+    swap = int((child / "memory.swap.max").read_text())
+    require(0 < cap <= HIGH and 0 <= swap <= 64*MIB, f"Unsafe job limits for {child.name}")
+    return cap
+
+
 def admission(group, requested, unit=None, proc=Path("/proc")):
     require(256*MIB <= requested <= HIGH, "Choose --mib between 256 and 4096")
     limits(group)
@@ -65,7 +86,7 @@ def admission(group, requested, unit=None, proc=Path("/proc")):
     _, amount, scale = available.split()
     require(scale == "kB" and int(amount)*1024 >= 6144*MIB + requested,
             "Host needs 6 GiB of available memory beyond the job's budget")
-    used = int((group / "memory.current").read_text())
+    used = working_set(group)
     require(int((group / "memory.swap.current").read_text()) < 128*MIB,
             "QA slice is already swapping")
     # Check twice. Inside the service every concurrent launch has its own
@@ -75,15 +96,28 @@ def admission(group, requested, unit=None, proc=Path("/proc")):
         own = group / unit
         require((proc / "self/cgroup").read_text().strip() == "0::/" + str(own.relative_to(CGROUP)),
                 "Worker is outside its assigned cgroup")
-        require(int((own / "memory.max").read_text()) == requested, "Unexpected worker limit")
+        require(job_limit(own) == requested, "Unexpected worker limit")
         used = max(0, used - int((own / "memory.current").read_text()))
-    reserved = 0
+    reserved = pending = 0
     for child in group.iterdir():
         if not child.is_dir() or child.name == unit:
             continue
-        require(UNIT.fullmatch(child.name), f"Unmanaged job in {SLICE}: {child.name}")
-        reserved += int((child / "memory.max").read_text())
-    require(max(reserved, used) + requested <= HIGH, "QA slice has insufficient unreserved memory")
+        require(UNIT.fullmatch(child.name) or MANAGED.fullmatch(child.name),
+                f"Unmanaged job in {SLICE}: {child.name}")
+        cap = job_limit(child)
+        reserved += cap
+        # Another job may still be starting. Its unspent allocation can
+        # disappear from MemAvailable before this worker reaches peak use.
+        pending += max(0, cap - working_set(child))
+    require(max(reserved, used) + requested <= HIGH,
+            f"QA slice has insufficient unreserved memory ({reserved//MIB} MiB reserved, "
+            f"{used//MIB} MiB working set, {requested//MIB} MiB requested)")
+    # Charge residual non-reclaimable memory even when idle workers hold
+    # larger reservations. Keep 256 MiB below the slice's hard stop.
+    require(used + pending + requested <= 4864*MIB,
+            "Residual working set leaves insufficient room below the slice hard limit")
+    require(int(amount)*1024 >= 6144*MIB + requested + pending,
+            "Host lacks 6 GiB headroom for all pending job allocations")
 
 
 def disk_cache():
@@ -101,7 +135,7 @@ def launch_args(unit, mib, runtime, folder, argv):
         "--expand-environment=no", "--service-type=exec", "--slice=" + SLICE, "--unit=" + unit,
         "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
         f"--property=RuntimeMaxSec={runtime}s", f"--property=MemoryMax={mib}M",
-        "--property=OOMPolicy=kill", "--property=UMask=0077",
+        "--property=MemorySwapMax=64M", "--property=OOMPolicy=kill", "--property=UMask=0077",
         *(f"--setenv={key}" if key in os.environ else f"--setenv={key}=" for key in DESKTOP),
         *(f"--setenv={key}" for key in FORWARD if key in os.environ),
         f"--setenv=TMPDIR={folder}", f"--setenv=CARGO_TARGET_DIR={folder}/target",
@@ -110,28 +144,64 @@ def launch_args(unit, mib, runtime, folder, argv):
     ]
 
 
-def interrupted(signum, frame):
-    raise KeyboardInterrupt
+def check_workspace(unit):
+    folder = Path(os.environ["TMPDIR"])
+    require(folder.parent == CACHE and folder.name.startswith("job-") and folder.resolve() == folder
+            and folder.is_dir() and folder.stat().st_uid == os.getuid()
+            and not folder.stat().st_mode & 0o077 and (folder / unit).is_file(),
+            "Job was cancelled or lost its private workspace")
+
+
+def stop_job(child, unit, permit):
+    # A signal can arrive before systemd-run registers its service. Revoke
+    # permission to exec, then retry stop until the unit or launcher settles.
+    permit.unlink(missing_ok=True)
+    while True:
+        try:
+            stopped = subprocess.run(["systemctl", "--user", "stop", unit], timeout=100)
+            if stopped.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            child.wait(timeout=0.5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def run(mib, runtime, argv):
     unit = f"mineagentqa-{uuid.uuid4().hex}.service"
     print(f"{unit} under {SLICE}, {mib} MiB reserved", file=sys.stderr, flush=True)
-    with tempfile.TemporaryDirectory(prefix="job-", dir=CACHE) as folder:
-        cmd = launch_args(unit, mib, runtime, folder, argv)
-        try:
-            # Suppress the caller's Ctrl+C in systemd-run itself. Stop the
-            # service's main process first so audited runners can save/quit.
+    # Never raise from a signal handler while Popen is creating the launcher
+    # or cleanup is waiting for the client's save. Repeated signals are safe.
+    cancelled = False
+
+    def interrupt(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+
+    previous = {sig: signal.signal(sig, interrupt) for sig in STOP_SIGNALS}
+    try:
+        with tempfile.TemporaryDirectory(prefix="job-", dir=CACHE) as folder:
+            permit = Path(folder) / unit
+            permit.touch(mode=0o600, exist_ok=False)
+            cmd = launch_args(unit, mib, runtime, folder, argv)
+            if cancelled:
+                return 130
             with subprocess.Popen(cmd, start_new_session=True) as child:
-                try:
-                    return child.wait()
-                except KeyboardInterrupt:
-                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                        signal.signal(sig, signal.SIG_IGN)
-                    subprocess.run(["systemctl", "--user", "stop", unit], timeout=100)
-                    return 130
-        except FileNotFoundError as exc:
-            raise RuntimeError("Missing systemd user tools") from exc
+                while not cancelled:
+                    try:
+                        return child.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    except KeyboardInterrupt:
+                        cancelled = True
+                stop_job(child, unit, permit)
+                return 130
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main():
@@ -151,9 +221,8 @@ def main():
         print(f"{SLICE} can admit {args.mib} MiB")
         return 0
     if args.inside:
+        check_workspace(args.inside)
         os.execvp(argv[0], argv)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupted)
     return run(args.mib, args.seconds, argv)
 
 

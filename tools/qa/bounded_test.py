@@ -30,6 +30,13 @@ class Admission(unittest.TestCase):
                             ("memory.pressure", self.idle)):
             (self.group / name).write_text(str(value))
 
+        self.stats(self.group)
+
+    def stats(self, group, **values):
+        fields = dict(file=0, inactive_file=0, file_dirty=0, file_writeback=0, shmem=0, file_mapped=0)
+        fields.update(values)
+        (group / "memory.stat").write_text("".join(f"{k} {v*b.MIB}\n" for k, v in fields.items()))
+
     def admit(self, mib=2048, unit=None):
         b.admission(self.group, mib*b.MIB, unit, self.proc)
 
@@ -38,6 +45,9 @@ class Admission(unittest.TestCase):
         job.mkdir()
         (job / "memory.max").write_text(str(mib*b.MIB))
         (job / "memory.current").write_text("0")
+        (job / "memory.swap.max").write_text(str(64*b.MIB))
+        self.stats(job)
+        return job
 
     def test_full_reservation_cannot_be_oversubscribed(self):
         self.reserve(self.unit, 2048)
@@ -92,6 +102,51 @@ class Admission(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Host"):
             self.admit()
 
+    def test_rotation_credits_only_clean_inactive_cache(self):
+        (self.group / "memory.current").write_text(str(4050*b.MIB))
+        self.stats(self.group, file=2400, inactive_file=2200, file_mapped=200, shmem=20)
+        pit = self.reserve("mineagent-pit-view.service", 2336)
+        (pit / "memory.current").write_text(str(1350*b.MIB))
+        self.admit(1536)
+        self.reserve("mineagent-lake-fresh.service", 1536)
+        with self.assertRaisesRegex(RuntimeError, "3872 MiB reserved"):
+            self.admit(256)
+
+    def test_residual_usage_cannot_erase_hard_limit_margin(self):
+        self.reserve(self.unit, 2048)
+        (self.group / "memory.current").write_text(str(1024*b.MIB))
+        with self.assertRaisesRegex(RuntimeError, "Residual working set"):
+            self.admit(2048)
+        self.admit(1536)
+
+    def test_dirty_or_busy_pages_are_not_discounted(self):
+        (self.group / "memory.current").write_text(str(3072*b.MIB))
+        self.stats(self.group, file=2048, inactive_file=1024)
+        self.admit()
+        for key in ("file_dirty", "file_writeback", "shmem", "file_mapped"):
+            self.stats(self.group, file=2048, inactive_file=1024, **{key: 1})
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "unreserved"):
+                self.admit()
+
+    def test_managed_jobs_must_have_memory_and_swap_caps(self):
+        job = self.reserve("mineagent-lab.service", 768)
+        self.admit()
+        for key, value in (("memory.max", "max"), ("memory.swap.max", "max"),
+                           ("memory.swap.max", str(65*b.MIB))):
+            path = job/key
+            old = path.read_text()
+            path.write_text(value)
+            with self.subTest(key=key), self.assertRaises((ValueError, RuntimeError)):
+                self.admit()
+            path.write_text(old)
+
+    def test_unused_sibling_budget_counts_towards_host_headroom(self):
+        self.reserve(self.unit, 2048)
+        (self.proc / "meminfo").write_text("MemAvailable: 9437184 kB")
+        with self.assertRaisesRegex(RuntimeError, "pending"):
+            self.admit(2048)
+        self.admit(1024)
+
     def test_ram_cache_rejected(self):
         with mock.patch.object(b, "CACHE", self.group), mock.patch.object(b, "output", return_value="tmpfs"):
             with self.assertRaisesRegex(RuntimeError, "disk cache"):
@@ -112,6 +167,7 @@ class Admission(unittest.TestCase):
         cmd = popen.call_args.args[0]
         self.assertEqual(cmd[-3:], args)
         self.assertIn("--property=MemoryMax=768M", cmd)
+        self.assertIn("--property=MemorySwapMax=64M", cmd)
         self.assertIn("--property=RuntimeMaxSec=120s", cmd)
         self.assertIn("--expand-environment=no", cmd)
         self.assertIn("--slice=mineagentqa.slice", cmd)
@@ -124,6 +180,7 @@ class Admission(unittest.TestCase):
     @mock.patch.object(b.subprocess, "run")
     @mock.patch.object(b.subprocess, "Popen")
     def test_interrupt_stops_only_this_service(self, popen, stop, signals):
+        stop.return_value.returncode = 0
         popen.return_value.__enter__.return_value.wait.side_effect = KeyboardInterrupt
         with mock.patch.object(b, "CACHE", self.group):
             self.assertEqual(b.run(256, 80, ["true"]), 130)
@@ -131,6 +188,39 @@ class Admission(unittest.TestCase):
         self.assertRegex(unit, b.UNIT)
         stop.assert_called_once_with(["systemctl", "--user", "stop", unit], timeout=100)
         self.assertEqual(list(self.group.glob("job-*")), [])
+
+
+    @mock.patch.object(b.subprocess, "run")
+    @mock.patch.object(b.subprocess, "Popen")
+    def test_sigterm_during_spawn_revokes_launch_and_retries_stop(self, popen, stop):
+        child = popen.return_value.__enter__.return_value
+        timeout = b.subprocess.TimeoutExpired("launch", 0.5)
+        child.wait.side_effect = timeout
+        original = b.signal.getsignal(b.signal.SIGTERM)
+
+        def spawn(cmd, **kwargs):
+            unit = next(x.split("=")[1] for x in cmd if x.startswith("--unit="))
+            folder = next(x.split("=", 2)[2] for x in cmd if x.startswith("--setenv=TMPDIR="))
+            with mock.patch.dict(b.os.environ, TMPDIR=folder):
+                b.check_workspace(unit)
+            b.signal.getsignal(b.signal.SIGTERM)(b.signal.SIGTERM, None)
+            return popen.return_value
+
+        def stopping(cmd, **kwargs):
+            b.signal.getsignal(b.signal.SIGHUP)(b.signal.SIGHUP, None)
+            folder, = self.group.glob("job-*")
+            with mock.patch.dict(b.os.environ, TMPDIR=str(folder)), self.assertRaisesRegex(RuntimeError, "cancelled"):
+                b.check_workspace(cmd[-1])
+            return mock.Mock(returncode=int(stop.call_count == 1))
+
+        popen.side_effect = spawn
+        stop.side_effect = stopping
+        with mock.patch.object(b, "CACHE", self.group):
+            self.assertEqual(b.run(512, 60, ["true"]), 130)
+        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(stop.call_args_list[0], stop.call_args_list[1])
+        self.assertEqual(b.signal.getsignal(b.signal.SIGTERM), original)
+        self.assertFalse(list(self.group.glob("job-*")))
 
 
 if __name__ == "__main__":
