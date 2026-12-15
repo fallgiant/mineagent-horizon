@@ -106,6 +106,7 @@ fn candidate(
     from: BlockPos,
     (dx, dz): (i32, i32),
     level: bool,
+    trunk: bool,
 ) -> Option<(bool, Move)> {
     let to = from.offset(dx, if level { 0 } else { -1 }, dz);
     let floor = to.down();
@@ -114,10 +115,11 @@ fn candidate(
         return None;
     }
     let leaf = b.id.ends_with("_leaves");
-    if level && !leaf && !branch(&b) {
+    if (level || trunk) && !leaf && !branch(&b) {
         return None;
     }
     if !level
+        && !trunk
         && !leaf
         && !matches!(
             b.id.as_str(),
@@ -219,7 +221,7 @@ fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
                 }
                 // Keep this fallback inside a proven crown. Bare ground
                 // beyond a damaged edge belongs to the ordinary dry planner.
-                if let Some((true, _)) = candidate(s, &view, at, dir, false) {
+                if let Some((true, _)) = candidate(s, &view, at, dir, false, false) {
                     return Some(step.clone());
                 }
             }
@@ -232,7 +234,7 @@ fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
             if seen.contains(&q) {
                 continue;
             }
-            if let Some((_, step)) = candidate(s, &view, at, dir, true) {
+            if let Some((_, step)) = candidate(s, &view, at, dir, true, false) {
                 let mut next = cuts.clone();
                 next.extend_from_slice(&step.breaks);
                 seen.push(q);
@@ -243,7 +245,7 @@ fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     None
 }
 
-pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+fn origin(s: &Snapshot, w: &dyn BlockView, centered: bool) -> Option<BlockPos> {
     if !s.in_world
         || s.dead
         || s.creative
@@ -267,8 +269,7 @@ pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     let delta = s.pos.sub(from.bottom_center());
     // A 0.6-wide player can straddle two supports. Don't remove either.
     if delta.y.abs() > 0.01
-        || delta.x.abs() > 0.2
-        || delta.z.abs() > 0.2
+        || (centered && (delta.x.abs() > 0.2 || delta.z.abs() > 0.2))
         || !pass(&w.block(from)?)
         || !pass(&w.block(from.up())?)
     {
@@ -285,9 +286,77 @@ pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     } else {
         natural(w, from.down())?;
     }
+    Some(from)
+}
+
+// A giant spruce can hide every nearby trunk face beneath a cap. Search
+// up to three adjacent treads, clearing only natural leaves. Require a
+// pickup shelf and an anchor independent of the log we intend to harvest.
+// Leave the actual log selection and all item receipts to the next plan.
+pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Option<Move> {
+    let start = origin(s, w, false)?;
+    if !ids.iter().any(|id| id.ends_with("_log")) {
+        return None;
+    }
+    let heels = Aabb::entity(s.pos.sub(crate::geom::Vec3::new(0., 0.1, 0.)), 0.6, 0.1);
+    let mut seen = vec![start];
+    let mut queue = std::collections::VecDeque::from([(start, None::<Move>, Vec::new(), 0)]);
+    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+        let view = Cleared(w, &cuts);
+        if let Some(first) = first.as_ref() {
+            let eye = at.bottom_center().add(s.eye().sub(s.pos));
+            for (x, z) in SIDES {
+                let log = at.offset(x, 0, z);
+                if view.block(log).is_some_and(|b| {
+                    branch(&b)
+                        && b.breakable()
+                        && ids
+                            .iter()
+                            .any(|id| id.trim_start_matches("minecraft:") == b.id)
+                }) && view.block(log.down()).is_some_and(|b| branch(&b))
+                    && (view.block(at.down()).is_some_and(|b| branch(&b))
+                        || anchored(&view, at.down(), &[log]))
+                    && SIDES
+                        .into_iter()
+                        .map(|(a, b)| log.offset(a, 0, b))
+                        .chain([log.up()])
+                        .all(|p| view.block(p).is_some_and(|b| dry(&b)))
+                    && interact::exposed_hit(&view, eye, log).is_some()
+                {
+                    return Some(first.clone());
+                }
+            }
+        }
+        if depth == 3 || seen.len() >= 28 {
+            continue;
+        }
+        for level in [true, false] {
+            for dir in SIDES {
+                let q = at.offset(dir.0, if level { 0 } else { -1 }, dir.1);
+                if seen.contains(&q) {
+                    continue;
+                }
+                let Some((_, m)) = candidate(s, &view, at, dir, level, true) else {
+                    continue;
+                };
+                if first.is_none() && m.breaks.iter().any(|&p| heels.intersects(&Aabb::block(p))) {
+                    continue;
+                }
+                let mut next = cuts.clone();
+                next.extend_from_slice(&m.breaks);
+                seen.push(q);
+                queue.push_back((q, first.clone().or(Some(m)), next, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let from = origin(s, w, true)?;
     SIDES
         .into_iter()
-        .filter_map(|dir| candidate(s, w, from, dir, false))
+        .filter_map(|dir| candidate(s, w, from, dir, false, false))
         .min_by_key(|(leaf, m)| (*leaf, m.breaks.len()))
         .map(|(_, m)| m)
         .or_else(|| sidestep(s, w))
@@ -318,6 +387,42 @@ mod tests {
             w.set(p, ORANGE);
         }
         (s, w, to)
+    }
+
+    #[test]
+    fn restart_on_a_giant_spruce_exposes_a_log_without_cutting_its_support() {
+        let leaf = |d| format!("spruce_leaves[distance={d},persistent=false,waterlogged=false]");
+        for (x, z) in SIDES {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 90., 0.5));
+            let mut s = sim.snapshot();
+            let w = &mut sim.world;
+            let start = s.feet();
+            let at = |n| start.offset(n * x, 0, n * z);
+            for n in 0..3 {
+                w.set(at(n).down(), &leaf(3 - n));
+                if n > 0 {
+                    w.set(at(n), &leaf(3 - n));
+                }
+            }
+            for y in -6..=0 {
+                w.set(at(3).offset(0, y, 0), "spruce_log");
+            }
+            let ids = ["minecraft:spruce_log"];
+            assert!(trunk_step(&s, w, &["oak_log"]).is_none());
+            let mut wet = w.clone();
+            wet.set(at(2).up(), "water");
+            assert!(trunk_step(&s, &wet, &ids).is_none());
+            for n in 1..=2 {
+                let step = trunk_step(&s, w, &ids).expect("approach mature trunk");
+                assert_eq!(step.to, at(n));
+                assert_eq!(step.breaks, [at(n)]);
+                w.set(at(n), "air");
+                s.pos = step.to.bottom_center();
+            }
+            assert!(interact::exposed_hit(w, s.eye(), at(3)).is_some());
+            assert!(anchored(w, at(2).down(), &[at(3)]));
+            assert_eq!(w.block(at(3)).unwrap().id, "spruce_log");
+        }
     }
 
     #[test]
