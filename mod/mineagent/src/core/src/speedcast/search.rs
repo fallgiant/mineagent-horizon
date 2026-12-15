@@ -188,6 +188,20 @@ fn overlap(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64
     (6. * (f64::from(RADIUS) - nearest.sqrt())).min(120.)
 }
 
+// Above the valleys, a safe descent brings more of the waterline into
+// survey range. Do not reward descending into a depression below it. This
+// only ranks frontier legs after direct observations and saved banks fail.
+// Keep the bonus bounded so a fresh contour can beat a surveyed switchback.
+fn water_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64 {
+    let coverage = overlap(origin, end, surveys);
+    // The local surface probe can already see six layers below the floor.
+    if origin.y <= 69 {
+        return coverage;
+    }
+    let drop = (origin.y - end.y.max(69)).clamp(0, 7);
+    coverage + 16. * f64::from(7 - drop)
+}
+
 impl Speedcast {
     // A visible stream or a deep source is not a cooling opportunity.
     // Keep the current route until a potentially useful edge comes into view.
@@ -214,7 +228,7 @@ impl Speedcast {
         if s.count("water_bucket") > 0 {
             planner.scored_frontier(&terrain, w, heading, span, exit, Some(overlap))
         } else {
-            planner.frontier(&terrain, w, heading, span, exit)
+            planner.scored_frontier(&terrain, w, heading, span, exit, Some(water_coverage))
         }
     }
 
@@ -574,6 +588,52 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn water_search_prefers_accessible_valleys_but_never_steps_off_a_cliff() {
+        for sign in [-1, 1] {
+            for cliff in [false, true] {
+                let mut sim = prep();
+                sim.give(1, "bucket", 1);
+                sim.pos.y = 102.;
+                sim.world.ground = 102;
+                // The only downhill leg heads across the contour. A straight
+                // six-block drop has the same endpoint and no dry approach.
+                for x in -24..=24 {
+                    for z in 1..=24 {
+                        let drop = if cliff { 6 } else { (z / 2).min(6) };
+                        for y in 102 - drop..102 {
+                            sim.world.set(BlockPos::new(x, y, sign * z), "air");
+                        }
+                    }
+                }
+                let p = Speedcast::default()
+                    .mining_frontier(&sim.snapshot(), &sim.world, 0, 16., None)
+                    .unwrap();
+                if cliff {
+                    assert_eq!(p.y, 102, "{p:?}");
+                } else {
+                    assert!(p.y <= 98 && p.z * sign > 0, "{p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn water_search_stops_rewarding_depth_at_waterline_and_respects_old_tracks() {
+        let high = BlockPos::new(0, 110, 0);
+        let low = BlockPos::new(0, 67, 0);
+        let surveys = VecDeque::new();
+        let descend = high.offset(16, -7, 0);
+        let level = high.offset(-16, 0, 0);
+        assert!(water_coverage(high, descend, &surveys) < water_coverage(high, level, &surveys));
+        let old = VecDeque::from([descend.offset(4, 0, 0)]);
+        assert!(water_coverage(high, descend, &old) > water_coverage(high, level, &old));
+        assert_eq!(
+            water_coverage(low, low.offset(16, -7, 0), &surveys),
+            water_coverage(low, low.offset(16, 0, 0), &surveys)
+        );
     }
 
     #[test]
