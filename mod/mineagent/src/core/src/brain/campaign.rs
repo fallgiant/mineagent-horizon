@@ -15,14 +15,51 @@ struct LakeRecovery {
     origin: Option<BlockPos>,
     retries: u8,
     charged: bool,
+    stalled_kit: Option<LakeKit>,
+}
+
+// Include worn armor and offhand stock so moving a shield or equipping
+// leggings cannot look like a supply gain. Ignore excess stacks, raw ore,
+// smelted ingots and spare tools. None changes the available capabilities.
+#[derive(PartialEq)]
+struct LakeKit([bool; 9]);
+
+impl LakeKit {
+    fn observed(s: &Snapshot) -> Self {
+        let has = |id: &str| {
+            s.inventory
+                .iter()
+                .flatten()
+                .any(|it| it.short() == id && it.count > 0 && it.durability_left() != Some(0))
+        };
+        let water = has("water_bucket");
+        Self([
+            has("shield"),
+            has("iron_chestplate"),
+            has("iron_leggings"),
+            has("iron_helmet"),
+            has("iron_boots"),
+            has("iron_pickaxe"),
+            has("flint_and_steel"),
+            water,
+            s.count("bucket") + u32::from(water) >= 2,
+        ])
+    }
+
+    fn gained_since(&self, before: &Self) -> bool {
+        self != before && before.0.iter().zip(self.0).all(|(&old, new)| !old || new)
+    }
 }
 
 impl LakeRecovery {
     const LIMIT: u8 = 8;
 
-    fn revisit(&mut self, p: BlockPos) {
+    fn revisit(&mut self, p: BlockPos, s: &Snapshot) {
         if self.origin.is_some_and(|q| p.y == q.y && p.dist_sqr(q) < 4) {
             self.retries = self.retries.saturating_add(1);
+            if self.retries == Self::LIMIT {
+                self.stalled_kit = Some(LakeKit::observed(s));
+            }
         } else {
             *self = Self { origin: Some(p), ..Default::default() };
         }
@@ -90,6 +127,7 @@ pub(super) struct Campaign {
     lake_legs: u32,
     lava_start: Option<u32>,
     lake_recovery: LakeRecovery,
+    lake_rearmed: bool,
     ore_surveys: Vec<BlockPos>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
@@ -123,12 +161,60 @@ impl Campaign {
         }
     }
 
-    fn survey_lakes(&self, args: &Json) -> bool {
+    fn survey_budget_available(&self, args: &Json) -> bool {
         // An explicit limit is always an aggregate stage cap, including 0.
         let budget = args.i("lakeSearchLegs").map(|n| n as u32)
             .unwrap_or(Self::DEFAULT_LAKE_LEGS + self.lava_start.unwrap_or(0));
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
-            && self.lake_legs < budget && self.lake_recovery.retries < LakeRecovery::LIMIT
+            && self.lake_legs < budget
+    }
+
+    fn survey_lakes(&self, args: &Json) -> bool {
+        self.survey_budget_available(args) && self.lake_recovery.retries < LakeRecovery::LIMIT
+    }
+
+    // Once the local stall limit is hit no new lake scout can run revisit().
+    // At a mission boundary, a conventional route that actually gained useful
+    // supplies away from the trap may retry once. Preserve both leg counters
+    // and the stage-wide latch across death, dimension changes and refills.
+    fn retry_lake_after_progress(&mut self, s: &Snapshot, args: &Json) {
+        if self.lake_rearmed
+            || self.lake_recovery.retries < LakeRecovery::LIMIT
+            || !self.survey_budget_available(args)
+            || s.millis < self.cast_after
+            || !matches!(
+                args.s("goal"),
+                Some("credits" | "dragon" | "portal" | "eyes")
+            )
+            || !args
+                .b("allowBreak")
+                .unwrap_or(args.s("goal") == Some("credits"))
+            || args.b("allowPlace") == Some(false)
+            || args.b("speedcast") == Some(false)
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            || !s.in_world
+            || s.dead
+            || s.creative
+            || !s.on_ground
+            || s.screen_open
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.health < 16.
+            || s.food < 16
+            || !self
+                .lake_recovery
+                .origin
+                .is_some_and(|p| p.dist_sqr(s.feet()) >= 6 * 6)
+        {
+            return;
+        }
+        if let Some(before) = self.lake_recovery.stalled_kit.as_ref()
+            && LakeKit::observed(s).gained_since(before)
+        {
+            self.lake_recovery = Default::default();
+            self.lake_rearmed = true;
+        }
     }
     fn remember_surface(&mut self, p: BlockPos, tick: u64) {
         self.surface_surveys.retain(|&(q, t)| tick >= t && tick - t < 600 && q != p);
@@ -224,6 +310,7 @@ impl Campaign {
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
             .with("lakeStalls", self.lake_recovery.retries)
+            .with("lakeRearmed", self.lake_rearmed)
             .with("reclaim", self.reclaim.report())
             .with("stronghold", self.endgame.stronghold_report())
             .with("boat", self.boat.report())
@@ -399,6 +486,7 @@ impl Brain {
             lake_legs: 0,
             lava_start: None,
             lake_recovery: Default::default(),
+            lake_rearmed: false,
             ore_surveys: Vec::new(),
             surface_surveys: VecDeque::new(),
             last_survey: None,
@@ -1041,6 +1129,7 @@ impl Brain {
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {
             c.observe_lava_supplies(s, &args);
+            c.retry_lake_after_progress(s, &args);
             args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
@@ -1151,6 +1240,7 @@ impl Brain {
         c.retries = 0;
         c.stage_failures = 0;
         c.lake_legs = 0;
+        c.lake_rearmed = false;
         c.lava_start = None;
         c.entered = false;
         c.last_failure.clear();
@@ -1414,7 +1504,7 @@ impl Brain {
             && matches!(ids.as_slice(), ["gravel" | "water" | "lava"])
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
         if seek_lake {
-            c.lake_recovery.revisit(origin);
+            c.lake_recovery.revisit(origin, s);
             if !c.survey_lakes(stage) {
                 c.last.set("strategy", "lake_search_exhausted");
                 c.phase = "retrying";
@@ -2880,6 +2970,146 @@ mod tests {
         c.reset_stage_routes();
         assert_eq!(c.lake_legs, 37);
         assert!(c.survey_lakes(&stage));
+    }
+
+    fn exhaust_local_lake_search(c: &mut Campaign, s: &Snapshot) {
+        for _ in 0..=LakeRecovery::LIMIT {
+            c.lake_recovery.revisit(s.feet(), s);
+        }
+        assert_eq!(c.lake_recovery.retries, LakeRecovery::LIMIT);
+        assert!(c.lake_recovery.stalled_kit.is_some());
+    }
+
+    #[test]
+    fn new_gear_away_from_a_lake_trap_reopens_the_next_mission_once() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits")
+            .with("freshWorld", true)
+            .with("fastStart", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 7;
+        s.inventory[0] = Some(Item::new("bucket", 2));
+        s.inventory[1] = Some(Item::new("flint_and_steel", 1));
+        s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+        s.inventory[38] = Some(Item::new("iron_chestplate", 1));
+        s.inventory[40] = Some(Item::new("shield", 1));
+        exhaust_local_lake_search(&mut c, &s);
+        assert!(!c.survey_lakes(&stage));
+        s.inventory[37] = Some(Item::new("iron_leggings", 1));
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.lake_rearmed);
+        s.pos.x += 8.;
+        assert_eq!(b.campaign_plan(&mut c, &s, &w), None);
+        assert!(c.lake_rearmed && c.survey_lakes(&stage) && c.awaiting);
+        assert_eq!((c.lake_legs, c.lava_start), (7, None));
+        assert_eq!(c.lake_recovery.retries, 0);
+        exhaust_local_lake_search(&mut c, &s);
+        s.pos.x += 10.;
+        s.inventory[39] = Some(Item::new("iron_helmet", 1));
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn moving_equipping_replacing_and_stockpiling_cannot_rearm_a_survey() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        s.inventory[0] = Some(Item::new("shield", 1));
+        s.inventory[1] = Some(Item::new("iron_chestplate", 1));
+        exhaust_local_lake_search(&mut c, &s);
+        s.pos.z += 12.;
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.lake_rearmed);
+        s.inventory.swap(0, 40);
+        s.inventory.swap(1, 38);
+        s.inventory[2] = Some(Item::new("iron_ingot", 7));
+        s.inventory[3] = Some(Item::new("shield", 1));
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.lake_rearmed);
+        s.inventory[38] = None;
+        s.inventory[37] = Some(Item::new("iron_leggings", 1));
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.lake_rearmed);
+        s.inventory[38] = Some(Item::new("iron_chestplate", 1));
+        s.inventory[37] = None;
+        let mut broken = Item::new("flint_and_steel", 1);
+        broken.max_damage = 64;
+        broken.damage = 64;
+        s.inventory[0] = Some(broken);
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.lake_rearmed);
+    }
+
+    #[test]
+    fn retry_preserves_opt_out_explicit_caps_and_existing_lava_allowance() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 12;
+        c.lava_start = Some(5);
+        exhaust_local_lake_search(&mut c, &s);
+        s.pos.x += 8.;
+        s.inventory[0] = Some(Item::new("bucket", 2));
+        for key in [
+            "surveyLakes",
+            "speedcast",
+            "allowBreak",
+            "allowPlace",
+            "explore",
+        ] {
+            c.retry_lake_after_progress(&s, &stage.clone().with(key, false));
+            assert!(!c.lake_rearmed, "{key}");
+        }
+        for limit in [0, 12] {
+            c.retry_lake_after_progress(&s, &stage.clone().with("lakeSearchLegs", limit));
+            assert!(!c.lake_rearmed);
+        }
+        let limited = stage.with("lakeSearchLegs", 13);
+        c.retry_lake_after_progress(&s, &limited);
+        assert!(c.survey_lakes(&limited) && c.lake_rearmed);
+        assert_eq!((c.lake_legs, c.lava_start), (12, Some(5)));
+        c.lake_legs += 1;
+        assert!(!c.survey_lakes(&limited));
+    }
+
+    #[test]
+    fn respawn_cannot_renew_a_used_supply_retry_but_a_checkpoint_can() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits")
+            .with("freshWorld", true)
+            .with("autoRespawn", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 11;
+        exhaust_local_lake_search(&mut c, &s);
+        s.inventory[0] = Some(Item::new("flint_and_steel", 1));
+        s.pos.x += 8.;
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(c.lake_rearmed);
+        s.dead = true;
+        s.screen_open = true;
+        s.screen = Some("death".into());
+        assert_eq!(b.recover_death(&mut c, &s), None);
+        s.millis += 1001;
+        assert_eq!(b.recover_death(&mut c, &s), None);
+        assert_eq!(c.respawns, 1);
+        s.dead = false;
+        s.screen_open = false;
+        s.screen = None;
+        assert_eq!(b.recover_death(&mut c, &s), None);
+        assert!(c.lake_rearmed && c.lake_recovery.stalled_kit.is_none());
+        exhaust_local_lake_search(&mut c, &s);
+        s.inventory[1] = Some(Item::new("iron_pickaxe", 1));
+        s.pos.x += 8.;
+        c.retry_lake_after_progress(&s, &stage);
+        assert!(!c.survey_lakes(&stage));
+        assert_eq!(c.lake_legs, 11);
+        b.checkpoint(&mut c, &s, Json::obj());
+        assert!(!c.lake_rearmed);
     }
 
     #[test]
