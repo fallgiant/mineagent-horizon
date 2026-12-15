@@ -179,6 +179,7 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
         (3, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
             "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe" |
             "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe") => vec![1, 2, 3, 5, 8],
+        (2, 3, 5) if stride == 3 && recipe.id == "minecraft:stone_axe" => vec![1, 2, 4, 5, 8],
         (3, 3, 6) if stride == 3 && recipe.id == "minecraft:bow" => {
             let pattern: Vec<_> = recipe.ingredients.iter().map(|v| v.first().map(String::as_str)).collect();
             let stick = Some("minecraft:stick");

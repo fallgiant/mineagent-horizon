@@ -176,7 +176,7 @@ def guard(name, epoch):
         time.sleep(.1)
 
 
-def run(seconds, seed=None, *, lab_game_dir=None, recovery=False):
+def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=False):
     if lab_game_dir is None:
         check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
         game = Path.home()/".local/share/horizon/instances"/INSTANCE
@@ -194,7 +194,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False):
     check(not root.exists() and not root.is_symlink()
           and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
     trace = Trace()
-    emit("creating", world=name, seed=str(seed), recovery=recovery)
+    emit("creating", world=name, seed=str(seed), recovery=recovery, fastStart=fast_start)
     control("open", name, seed, timeout=180)
     control("wait-ready", 180, timeout=200)
     trace.poll(name, f"open {name} {seed}")
@@ -216,7 +216,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False):
     started = False
     try:
         native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
-               autoShelter=True, autoRespawn=recovery, maxRespawns=3)
+               autoShelter=True, autoRespawn=recovery, maxRespawns=3, fastStart=fast_start)
         started = True
         while True:
             state = guard(name, epoch)

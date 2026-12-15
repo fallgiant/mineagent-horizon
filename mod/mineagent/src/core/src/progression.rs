@@ -150,6 +150,7 @@ struct Survey<'a> {
     can_cast: bool,
     speedcast: bool,
     survey_lakes: bool,
+    fast_start: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -193,6 +194,7 @@ impl<'a> Survey<'a> {
             can_cast: false,
             speedcast: false,
             survey_lakes: false,
+            fast_start: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -568,7 +570,7 @@ impl<'a> Survey<'a> {
         let missing = qty - held;
         let requirements: &[(&str, u32)] = match item {
             "wooden_pickaxe" => &[("planks", 3), ("stick", 2)],
-            "stone_pickaxe" => &[("stone_material", 3), ("stick", 2)],
+            "stone_pickaxe" | "stone_axe" => &[("stone_material", 3), ("stick", 2)],
             "iron_pickaxe" => &[("iron_ingot", 3), ("stick", 2)],
             "iron_sword" => &[("iron_ingot", 2), ("stick", 1)],
             "bow" => &[("string", 3), ("stick", 3)],
@@ -909,9 +911,24 @@ impl<'a> Survey<'a> {
         if self.tier < 3 && !lake && !(self.survey_lakes && self.near("nether_portal").is_some()) {
             return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));
         }
+        // The faster loadout is explicit and confined to the first Nether
+        // trip. Conventional mining and the return trip retain full armor.
+        let lean = self.fast_start && self.survey_lakes && s.health >= 16. && s.food >= 16
+            && (lake || self.near("nether_portal").is_some());
+        if lean && !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
+            && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
+            && crate::inventory::attack_damage(it.short()) >= 6.
+            && it.durability_left().is_none_or(|n| n > 10))
+            && workshop::find_recipe(s, "stone_axe").is_some()
+        {
+            return Some(("combat", self.need("stone_axe", s.count("stone_axe") + 1)));
+        }
         let mut due = if lake { self.lake_iron() } else { 0 };
         let mut first = None;
         for (piece, cost) in [("iron_chestplate", 8), ("iron_leggings", 7), ("iron_helmet", 5), ("iron_boots", 4)] {
+            if lean && piece != "iron_chestplate" {
+                continue;
+            }
             if !s.inventory.iter().flatten().any(|it| {
                 it.count > 0
                     && armor_slot(&it.id) == armor_slot(piece)
@@ -1237,6 +1254,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.survey_lakes = survey.speedcast && args.b("surveyLakes") == Some(true)
         && (goal == "portal" || (matches!(goal, "dragon" | "eyes")
             && s.count("blaze_powder") + 2 * s.count("blaze_rod") < missing));
+    survey.fast_start = goal == "dragon" && args.b("fastStart") == Some(true)
+        && args.b("freshWorld") == Some(true) && s.count("blaze_rod") == 0
+        && s.count("blaze_powder") == 0 && eyes == 0;
     let hunt = if s.health <= 10. || s.food <= 14 || !matches!(goal, "dragon" | "eyes") {
         None
     } else if dim == "the_end" && goal == "dragon" {
@@ -1897,6 +1917,24 @@ mod tests {
         let pick = s.inventory[1].as_mut().unwrap();
         pick.damage = pick.max_damage - 3;
         s
+    }
+
+    #[test]
+    fn fast_start_requires_explicit_fresh_run_and_keeps_chestplate_and_shield() {
+        let mut s = lake_runner();
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true).with("fastStart", true);
+        for slot in 4..=6 { s.inventory[slot] = None; }
+        s.inventory[12] = Some(Item::new("bucket", 2));
+        s.inventory[13] = Some(Item::new("flint_and_steel", 1));
+        assert_eq!(next(&go(&s,&w,a.clone())).b("seekLake"),Some(true));
+        for flag in ["fastStart", "freshWorld"] {
+            assert_eq!(go(&s,&w,a.clone().with(flag,false)).s("stage"), Some("armor"));
+        }
+        s.inventory[7] = None;
+        assert_eq!(go(&s,&w,a.clone()).s("stage"),Some("combat"));
+        s.inventory[3] = None;
+        assert_eq!(go(&s,&w,a).s("stage"),Some("armor"));
     }
 
     #[test]
