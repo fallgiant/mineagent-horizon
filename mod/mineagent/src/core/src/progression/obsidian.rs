@@ -78,6 +78,66 @@ pub(super) fn reachable(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> bool {
     path::plan(&ctx, s.feet(), &Goal::Any(stances), 144).complete
 }
 
+// Only the two possible shoreline levels just beyond the six-block
+// survey. Use a ray to the top face (a centre ray clips the near lip).
+pub(super) fn fringe(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
+    let f = s.feet();
+    if !s.integrated
+        || s.dead
+        || s.creative
+        || !s.on_ground
+        || s.in_water
+        || s.in_lava
+        || s.on_fire
+        || f.y > -8
+        || s.health < 14.
+        || s.food < 12
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 16. * 16.
+        })
+    {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for dx in -10..=10 {
+        for dz in -10..=10 {
+            for dy in [-1, 0] {
+                let p = f.offset(dx, dy, dz);
+                if (37..=100).contains(&f.dist_sqr(p))
+                    && w.block(p)
+                        .is_some_and(|b| b.id == "obsidian" && b.breakable())
+                    && safe(w, p)
+                    && SIDES.iter().all(|&(x, z)| {
+                        w.block(p.offset(x, 1, z))
+                            .is_some_and(|b| !matches!(b.id.as_str(), "nether_portal" | "obsidian"))
+                    })
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort_by_key(|p| f.dist_sqr(*p));
+    found
+        .into_iter()
+        .take(8)
+        .filter(|p| {
+            crate::combat::line_of_sight(
+                w,
+                s.eye(),
+                p.up().bottom_center().add(Vec3::new(0., 0.01, 0.)),
+            )
+        })
+        .take(4)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +177,41 @@ mod tests {
             sim.give(2, "obsidian", count);
         }
         assert_eq!(sim.snapshot().count("obsidian"), 10);
+    }
+
+    #[test]
+    fn finish_a_visible_shore_before_leaving_a_partial_harvest() {
+        let mut w = GridWorld::flat();
+        w.ground = -54;
+        let t = BlockPos::new(8, -55, 0);
+        w.set(t, "obsidian");
+        let mut sim = Sim::new(w, Vec3::new(0.5, -54., 0.5));
+        sim.give(0, "diamond_pickaxe", 1);
+        sim.give(1, "water_bucket", 1);
+        sim.give(2, "obsidian", 9);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let plan = |w: &GridWorld| {
+            let mut survey = super::super::Survey::new(&s, w);
+            survey.pinned = true;
+            survey.dig = true;
+            survey.can_cast = true;
+            survey.portal()
+        };
+        let step = plan(&sim.world);
+        assert_eq!(
+            step.get("observedAt"),
+            Some(&crate::Json::from(t.arr())),
+            "{step}"
+        );
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        sim.world.set(t.down(), "lava");
+        assert_eq!(plan(&sim.world).s("kind"), Some("scout"));
+        sim.world.set(t.down(), "stone");
+        for dy in 0..=2 {
+            sim.world.set(s.feet().offset(4, dy, 0), "stone");
+        }
+        assert_eq!(plan(&sim.world).s("kind"), Some("scout"));
     }
 
     #[test]

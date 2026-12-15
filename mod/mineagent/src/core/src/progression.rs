@@ -2439,6 +2439,17 @@ impl<'a> Survey<'a> {
             // a recipe-book pick, then one verified pickup at a time.
             let mut step = self.need("obsidian", s.count("obsidian") + (10 - obsidian));
             if self.can_cast && self.tier >= 4 && step.s("kind") == Some("scout") {
+                // A shallow rim can continue across a deeper, unusable centre.
+                // Keep the same pinned gather and receipt checks beyond the
+                // local survey before returning upstairs to find another lake.
+                if obsidian > 0 && self.near("obsidian").is_none() {
+                    let fringe = obsidian::fringe(s, self.world);
+                    if !fringe.is_empty() {
+                        self.sources.insert("obsidian".into(), fringe);
+                        let pin = self.gather(&["obsidian"], "obsidian");
+                        if pin.s("kind") == Some("gather") { return pin; }
+                    }
+                }
                 let full = self.stock.contains_key("minecraft:water_bucket");
                 let bucket = self.stock.contains_key("minecraft:bucket");
                 if !full && !bucket {
