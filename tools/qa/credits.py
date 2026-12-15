@@ -224,6 +224,8 @@ def run(seconds, seed=None, *, lab_game_dir=None):
                      inventory=control("inventory")["counts"],
                      position=state["player"].get("block_pos"),
                      next=(campaign.get("mission") or {}).get("next"),
+                     strategy=(campaign.get("lastResult") or {}).get("strategy"),
+                     destination=(campaign.get("lastResult") or {}).get("destination"),
                      lastNext=(campaign.get("lastResult") or {}).get("next"),
                      lastPhase=(campaign.get("lastResult") or {}).get("phase"))
                 previous = key
