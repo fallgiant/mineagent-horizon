@@ -22,7 +22,7 @@ from mq import INSTANCE, call, ctl
 END = "minecraft:the_end"
 OVERWORLD = "minecraft:overworld"
 START = time.monotonic()
-ISOLATED = tuple(f"mineagent-credits-{n}" for n in range(1, 9))
+ISOLATED = tuple(f"mineagent-credits-{n}" for n in range(1, 10))
 LAB_ROOT = Path.home()/".local/state/horizon-mineagent/credits-lab"
 
 
@@ -158,16 +158,22 @@ class Trace:
 
 
 def guard(name, epoch):
-    state = control("state")
-    status = control("status")
-    server = status["server"]
-    check(state["world"] == name and state["gamemode"] == "survival" and not status["creative"]
-          and server["address"] == "local" and server["players"] == [server["name"]],
-          "Expected the same solo survival world")
-    bridge = native("mineagent.bridge_status")
-    check(bridge["instance"] == INSTANCE and bridge["inWorld"] and bridge["epoch"] == epoch,
-          "Native session changed")
-    return state
+    # Horizon can report the new dimension before its player exists. Never
+    # accept an incomplete snapshot or skip the input and event sequence audit.
+    deadline = time.monotonic()+12
+    while True:
+        state = control("state")
+        status = control("status")
+        server = status["server"]
+        check(state["world"] == name and state["gamemode"] == "survival" and not status["creative"]
+              and server["address"] == "local" and server["players"] == [server["name"]],
+              "Expected the same solo survival world")
+        bridge = native("mineagent.bridge_status")
+        check(bridge["instance"] == INSTANCE and bridge["epoch"] == epoch, "Native session changed")
+        if bridge["inWorld"] and state.get("player"):
+            return state
+        check(time.monotonic() < deadline, "Player did not load after a dimension transition")
+        time.sleep(.1)
 
 
 def run(seconds, seed=None, *, lab_game_dir=None):
