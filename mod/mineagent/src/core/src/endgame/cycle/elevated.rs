@@ -9,7 +9,12 @@ pub(super) struct Lift {
     blocks: i32,
     pending: Option<(u64, u32)>,
     missed: u8,
-    jumping: bool,
+    launch: Option<(u64, i32)>,
+    airborne: bool,
+    apex: u32,
+    picked: u32,
+    collisions: u32,
+    last_rejection: Option<&'static str>,
     failure: Option<&'static str>,
 }
 
@@ -22,6 +27,11 @@ impl Lift {
             .with("started", self.started)
             .with("blocks", self.blocks)
             .with("missed", self.missed)
+            .with("launch", self.launch.map(|p| p.0))
+            .with("apexFrames", self.apex)
+            .with("topPicks", self.picked)
+            .with("entityConflicts", self.collisions)
+            .with("lastRejection", self.last_rejection)
             .with("failure", self.failure)
     }
 }
@@ -275,39 +285,90 @@ impl Cycle {
             return Some(input);
         }
         self.status = Some("tracking_cap");
-        let mut c = interact::place_on_floor(s, site.foot);
-        c.sneak = false;
-        c.use_click = false;
-        if s.on_ground && self.lift.jumping {
-            self.lift.missed += 1;
-            self.lift.jumping = false;
+        // The last input is still applied as the eyes rise. Hold a
+        // single pitch through the apex to avoid chasing a moving top
+        // face. The actual pick and the current ray must both agree.
+        let at = site.foot.bottom_center();
+        let (yaw, pitch) = look_angles(Vec3::new(s.pos.x, at.y + 0.75, s.pos.z), at);
+        let mut c = Controls {
+            yaw: Some(yaw),
+            pitch: Some(pitch),
+            ..hold()
+        };
+        if let Some((start, _)) = self.lift.launch {
+            if !s.on_ground {
+                self.lift.airborne = true;
+            }
+            if s.on_ground && self.lift.airborne {
+                self.lift.missed += 1;
+                self.lift.launch = None;
+                self.lift.airborne = false;
+                // Never queue a fourth jump on the third failed landing.
+                return Some(c);
+            }
+            if s.tick.saturating_sub(start) > 16 {
+                self.leave_lift("jump_timeout");
+                return None;
+            }
         }
         if s.dragon_phase != Some(3) || s.sneaking {
             return Some(c);
         }
-        if s.on_ground
+        if self.lift.launch.is_none()
+            && s.on_ground
             && s.feet() == site.stand
             && site.survivable(s)
             && moving_parts(s, site, 10., 5.)
+            && let Some((head, _)) = parts(s)
         {
-            self.lift.jumping = true;
+            self.lift.launch = Some((s.tick, head.id));
+            self.lift.last_rejection = Some("below_apex");
             c.jump = true;
-        } else if self.lift.jumping
+        } else if let Some((start, id)) = self.lift.launch
             && !s.on_ground
-            && s.eye().y > site.foot.y as f64 + 0.12
-            && matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
-            && c.yaw
-                .is_some_and(|yaw| wrap_degrees(yaw - s.yaw).abs() < 2.)
-            && interact::reachable(s, site.foot.down())
-            && moving_parts(s, site, 9., 3.)
-            && !s.entities.iter().any(|e| {
+            && (0.55..=0.95).contains(&(s.eye().y - at.y))
+        {
+            self.lift.apex += 1;
+            if !matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+            {
+                self.lift.last_rejection = Some("top_pick");
+                return Some(c);
+            }
+            self.lift.picked += 1;
+            if wrap_degrees(yaw - s.yaw).abs() >= 2.
+                || (pitch - s.pitch).abs() >= 2.
+                || !interact::reachable(s, site.foot.down())
+            {
+                self.lift.last_rejection = Some("aim");
+                return Some(c);
+            }
+            // The head can turn away and back during the 12-tick jump.
+            // Placement uses the bounded inbound launch receipt. Only
+            // detonation requires a fresh converging trajectory.
+            if s.tick.saturating_sub(start) > 11
+                || !parts(s).is_some_and(|(h, n)| {
+                    h.id == id
+                        && [h, n]
+                            .into_iter()
+                            .any(|p| p.pos.distance(site.head.center()) <= 10.)
+                })
+            {
+                self.lift.last_rejection = Some("lost_pass");
+                return Some(c);
+            }
+            if s.entities.iter().any(|e| {
                 e.alive
                     && [site.foot, site.head]
                         .into_iter()
                         .any(|p| e.aabb().intersects(&Aabb::block(p)))
-            })
-        {
-            self.lift.jumping = false;
+            }) {
+                self.lift.collisions += 1;
+                self.lift.last_rejection = Some("occupied");
+                return Some(c);
+            }
+            self.lift.launch = None;
+            self.lift.airborne = false;
+            self.lift.last_rejection = None;
             self.placing = Some(Placed {
                 id: i.id.clone(),
                 count: s.count(&i.id),

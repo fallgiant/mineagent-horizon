@@ -1938,8 +1938,7 @@ mod tests {
         assert_ne!(c.site.unwrap().stand, p);
     }
 
-    #[test]
-    fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
+    fn raised_ready() -> (Cycle, Snapshot, GridWorld, Json) {
         let (mut c, mut s, mut w, stage) = cap_fixture();
         for step in 0..2 {
             let p = s.feet();
@@ -1964,6 +1963,68 @@ mod tests {
         assert!(site.survivable(&s));
         s.entities[0].pos = site.head.center().add(Vec3::new(0., 3., 0.));
         s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+        (c, s, w, stage)
+    }
+
+    #[test]
+    fn stale_ground_and_three_failed_picks_never_queue_an_extra_jump() {
+        let (mut c, mut s, w, stage) = raised_ready();
+        for n in 0..3 {
+            assert!(c.tick(&s, &w, &stage).unwrap().jump);
+            s.tick += 1;
+            assert!(!c.tick(&s, &w, &stage).unwrap().jump);
+            s.on_ground = false;
+            s.pos.y = 65.17;
+            s.tick += 4;
+            let missed = c.tick(&s, &w, &stage).unwrap();
+            assert!(!missed.use_click);
+            assert_eq!(c.lift.report().s("lastRejection"), Some("top_pick"));
+            s.on_ground = true;
+            s.pos.y = 64.;
+            s.tick += 7;
+            assert!(!c.tick(&s, &w, &stage).unwrap().jump);
+            assert_eq!(c.lift.report().i("missed"), Some(n + 1));
+            s.tick += 1;
+        }
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("corner_fallback"));
+    }
+
+    #[test]
+    fn rebound_at_apex_permits_placement_only_with_the_same_clear_pass() {
+        let (mut c, mut s, w, stage) = raised_ready();
+        let site = c.site.unwrap();
+        let launch = c.tick(&s, &w, &stage).unwrap();
+        assert!(launch.jump);
+        s.on_ground = false;
+        s.pos.y = 65.18;
+        s.tick += 5;
+        pick(&mut s, &w, launch);
+        for (k, e) in s.entities.iter_mut().enumerate() {
+            e.pos = site.head.center().add(Vec3::new(0., 6.27 + k as f64, 0.));
+            e.vel = Vec3::new(0., 0.48, 0.);
+        }
+        s.entities[0].id += 10;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.lift.report().s("lastRejection"), Some("lost_pass"));
+        s.entities[0].id -= 10;
+        s.entities.push(EntityInfo {
+            kind: "minecraft:ender_dragon".into(),
+            pos: site.foot.center(),
+            alive: true,
+            ..Default::default()
+        });
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.lift.report().s("lastRejection"), Some("occupied"));
+        s.entities.pop();
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.uses, 0);
+    }
+
+    #[test]
+    fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
+        let (mut c, mut s, mut w, stage) = raised_ready();
+        let site = c.site.unwrap();
         let launch = c.tick(&s, &w, &stage).unwrap();
         assert!(launch.jump && !launch.use_click);
         s.pos.y += 1.17;
