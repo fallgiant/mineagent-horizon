@@ -2,7 +2,7 @@
 //! container access or smelting. Count only ordinary inventory and actual gains.
 use crate::{
     Json,
-    blocks::{BlockView, Fluid},
+    blocks::{BlockInfo, BlockView, Fluid},
     geom::{Aabb, BlockPos},
     interact, inventory,
     snapshot::{Crosshair, Item, Snapshot},
@@ -67,17 +67,7 @@ fn calm(s: &Snapshot) -> bool {
 /// Recheck this same pin while mining. Keep the player on the current floor,
 /// within pickup distance, and never open a cavity into unknown terrain.
 pub(crate) fn safe_ore(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
-    if !calm(s)
-        || s.entities.iter().any(|e| {
-            e.alive
-                && matches!(
-                    e.short_kind(),
-                    "piglin" | "piglin_brute" | "zombified_piglin"
-                )
-                && (e.pos.distance_sqr(s.pos) <= 24. * 24.
-                    || e.pos.distance_sqr(p.center()) <= 24. * 24.)
-        })
-    {
+    if !calm(s) || piglins_near(s, p) {
         return false;
     }
     let f = s.feet();
@@ -116,16 +106,7 @@ pub(crate) fn safe_ore(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
             for dz in -1..=1 {
                 let q = p.offset(dx, dy, dz);
                 let Some(b) = w.block(q) else { return false };
-                if b.dangerous
-                    || b.unsafe_floor
-                    || b.fluid != Fluid::None
-                    || b.avoid_break
-                    || b.falls
-                    || b.id.contains("blackstone")
-                    || matches!(
-                        b.id.as_str(),
-                        "gold_block" | "ancient_debris" | "nether_bricks"
-                    )
+                if suspect(&b)
                     || (q == p.down()
                         && !b.standable()
                         && !(b.is_air()
@@ -140,6 +121,112 @@ pub(crate) fn safe_ore(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     exposed
 }
 
+fn piglins_near(s: &Snapshot, p: BlockPos) -> bool {
+    s.entities.iter().any(|e| {
+        e.alive
+            && matches!(
+                e.short_kind(),
+                "piglin" | "piglin_brute" | "zombified_piglin"
+            )
+            && (e.pos.distance_sqr(s.pos) <= 24. * 24.
+                || e.pos.distance_sqr(p.center()) <= 24. * 24.)
+    })
+}
+
+fn visible_enderman(s: &Snapshot, w: &dyn BlockView) -> bool {
+    s.entities.iter().any(|e| {
+        e.short_kind() == "enderman"
+            && e.alive
+            && !e.is_player
+            && !e.tamed
+            && !e.custom_named
+            && !e.uuid.trim().is_empty()
+            && e.health.is_none_or(|hp| hp > 0.)
+            && e.pos.distance_sqr(s.pos) <= 32. * 32.
+            && crate::combat::line_of_sight(w, s.eye(), e.eye())
+    })
+}
+
+fn suspect(b: &BlockInfo) -> bool {
+    b.dangerous
+        || b.unsafe_floor
+        || b.fluid != Fluid::None
+        || b.falls
+        || b.avoid_break
+        || b.id.contains("blackstone")
+        || matches!(
+            b.id.as_str(),
+            "void_air" | "gold_block" | "nether_bricks" | "ancient_debris"
+        )
+}
+
+// A level, two-high lane with solid shoulders. Inspect both ends of each
+// cardinal step so walking back requires neither jumping nor building.
+fn surface(w: &dyn BlockView, p: BlockPos) -> bool {
+    for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let q = p.offset(x, 0, z);
+        for cell in [q.down(), q, q.up()] {
+            let Some(b) = w.block(cell) else { return false };
+            if suspect(&b)
+                || (cell == q.down() && !(b.full() && b.standable()))
+                || (cell != q.down() && x == 0 && z == 0 && !b.is_air())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+const MAX_STEPS: i32 = 8;
+
+// Validate the whole approach, but authorize only the next step. The sight
+// ray is for observation only. Actual mining always uses safe_ore at reach.
+fn approach(s: &Snapshot, w: &dyn BlockView, plan: &Json, p: BlockPos) -> Option<BlockPos> {
+    if piglins_near(s, p)
+        || !surface(w, s.feet())
+        || !interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 10.)
+    {
+        return None;
+    }
+    let mut stance = s.clone();
+    let mut first = None;
+    for _ in 0..MAX_STEPS {
+        let f = stance.feet();
+        let (dx, dz) = (p.x - f.x, p.z - f.z);
+        if dx.abs() + dz.abs() <= 1 {
+            return None;
+        }
+        let mut axes = [(dx.signum(), 0), (0, dz.signum())];
+        if dz.abs() > dx.abs() {
+            axes.swap(0, 1);
+        }
+        let q = axes
+            .into_iter()
+            .map(|(x, z)| f.offset(x, 0, z))
+            .find(|&q| {
+                if q == f || !surface(w, q) {
+                    return false;
+                }
+                stance.pos = q.bottom_center();
+                calm(&stance)
+                    && !piglins_near(&stance, p)
+                    && interact::clear_pick_in_reach(w, stance.eye(), p, p.center(), 10.)
+            })?;
+        first.get_or_insert(q);
+        if safe_ore(&stance, w, p) {
+            return first.filter(|_| table(&stance, w, plan));
+        }
+    }
+    None
+}
+
+struct Approach {
+    ore: BlockPos,
+    expected: BlockPos,
+    until: u64,
+}
+
 enum Expect {
     Equipped,
     Stock(&'static str, u32),
@@ -151,6 +238,8 @@ pub(crate) struct Gold {
     equips: u8,
     crafts: u8,
     ores: u8,
+    approach: Option<Approach>,
+    walks: u8,
     failures: u8,
     retry_after: u64,
 }
@@ -222,6 +311,7 @@ impl Gold {
     }
 
     pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        let previous = self.approach.take();
         if plan.s("kind") != Some("pearls") || !calm(s) {
             return None;
         }
@@ -299,6 +389,14 @@ impl Gold {
                 .iter()
                 .take(36)
                 .flatten()
+                .filter(|i| i.short() == "ender_pearl")
+                .map(|i| 16u32.saturating_sub(i.count))
+                .sum::<u32>()
+                < 4
+            && s.inventory
+                .iter()
+                .take(36)
+                .flatten()
                 .find(|i| i.short() == INGOT)
                 .is_some_and(|i| i.count <= 9)
         {
@@ -316,13 +414,8 @@ impl Gold {
         {
             return None;
         }
-        let p = [(1, 0), (-1, 0), (0, -1), (0, 1)]
-            .into_iter()
-            .flat_map(|(x, z)| [s.feet().offset(x, 0, z), s.feet().offset(x, 1, z)])
-            .find(|&p| {
-                w.block(p).is_some_and(|b| b.id == "nether_gold_ore") && safe_ore(s, w, p)
-            })?;
-        if !table(s, w, plan)
+        if s.count("ender_pearl") as i64 >= plan.i("required").unwrap_or(14)
+            || visible_enderman(s, w)
             || !s.recipes.iter().any(|r| {
                 inventory::normalize(&r.result) == "minecraft:gold_ingot"
                     && r.result_count == 1
@@ -334,6 +427,68 @@ impl Gold {
         {
             return None;
         }
+        let f = s.feet();
+        let mut targets = Vec::new();
+        if let Some(pin) = &previous {
+            if pin.expected != f
+                || s.tick >= pin.until
+                || !surface(w, f)
+                || !w.block(pin.ore).is_some_and(|b| b.id == "nether_gold_ore")
+            {
+                self.retry_after = s.tick + 100;
+                return None;
+            }
+            targets.push(pin.ore);
+        } else {
+            let radius = MAX_STEPS + 1;
+            for x in -radius..=radius {
+                for z in -radius..=radius {
+                    let d = x.abs() + z.abs();
+                    if !(1..=radius).contains(&d) {
+                        continue;
+                    }
+                    for y in 0..=1 {
+                        let p = f.offset(x, y, z);
+                        if w.block(p).is_some_and(|b| b.id == "nether_gold_ore") {
+                            targets.push(p);
+                        }
+                    }
+                }
+            }
+            targets.sort_by_key(|p| (p.x - f.x).abs() + (p.z - f.z).abs());
+        }
+        let mut selected = None;
+        for p in targets.into_iter().take(12) {
+            if safe_ore(s, w, p) && table(s, w, plan) {
+                selected = Some(p);
+                break;
+            }
+            if self.walks < 24
+                && let Some(q) = approach(s, w, plan, p)
+            {
+                self.walks += 1;
+                self.approach = Some(Approach {
+                    ore: p,
+                    expected: q,
+                    until: previous.as_ref().map_or(s.tick + 240, |a| a.until),
+                });
+                return Some((
+                    "baritone.goto".into(),
+                    Json::obj()
+                        .with("x", q.x)
+                        .with("y", q.y)
+                        .with("z", q.z)
+                        .with("allowBreak", false)
+                        .with("allowPlace", false)
+                        .with("allowWater", false)
+                        .with("allowParkour", false)
+                        .with("allowSprint", false)
+                        .with("avoidHostiles", true)
+                        .with("maxFall", 0),
+                ));
+            }
+        }
+        let p = selected?;
         self.ores += 1;
         self.pending = Some((Expect::Stock(NUGGET, stock(s, NUGGET) + 1), s.tick + 40));
         Some((
@@ -512,6 +667,124 @@ mod tests {
         assert!(!safe_ore(&s, &w, p));
     }
 
+    fn seam() -> (Snapshot, GridWorld, Json, BlockPos) {
+        let (mut s, mut w, plan) = setup();
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        let p = s.feet().offset(7, 0, 0);
+        w.set(p, "nether_gold_ore");
+        w.set(p.offset(-1, 0, 2), "crafting_table");
+        (s, w, plan, p)
+    }
+
+    #[test]
+    fn approach_visible_ore_one_dry_step_at_a_time() {
+        let (mut s, mut w, plan, p) = seam();
+        let mut g = Gold::default();
+        for x in 1..=6 {
+            let (tool, args) = g.next(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            for key in [
+                "allowBreak",
+                "allowPlace",
+                "allowParkour",
+                "allowWater",
+                "allowSprint",
+            ] {
+                assert_eq!(args.b(key), Some(false));
+            }
+            assert_eq!(args.i("maxFall"), Some(0));
+            assert_eq!(
+                (args.i("x"), args.i("y"), args.i("z")),
+                (Some(x), Some(64), Some(0))
+            );
+            s.pos = s.feet().offset(1, 0, 0).bottom_center();
+            s.tick += 10;
+        }
+        w.set(s.feet().offset(-1, 0, 0), "nether_gold_ore");
+        let (tool, args) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.get("observedAt"), Some(&p.arr().into()));
+        assert!(safe_ore(&s, &w, p));
+    }
+
+    #[test]
+    fn abandon_stalled_expired_or_replaced_pin() {
+        for case in 0..3 {
+            let (mut s, mut w, plan, p) = seam();
+            let mut g = Gold::default();
+            assert_eq!(g.next(&s, &w, &plan).unwrap().0, "baritone.goto");
+            if case != 0 {
+                s.pos = s.feet().offset(1, 0, 0).bottom_center();
+            }
+            if case == 1 {
+                s.tick += 240;
+            }
+            if case == 2 {
+                w.set(p, "stone");
+            }
+            w.set(s.feet().offset(0, 0, 1), "nether_gold_ore");
+            assert!(g.next(&s, &w, &plan).is_none());
+            assert!(g.next(&s, &w, &plan).is_none());
+        }
+    }
+
+    #[test]
+    fn reject_unsafe_or_hidden_routes_and_recheck_changes() {
+        let (mut s, mut w, plan, p) = seam();
+        for key in ["freshWorld", "allowBreak"] {
+            assert!(
+                Gold::default()
+                    .next(&s, &w, &plan.clone().with(key, false))
+                    .is_none()
+            );
+        }
+        for (q, id) in [
+            (p.offset(-4, 1, 0), "stone"),
+            (p.offset(-4, -1, 1), "air"),
+            (p.offset(-3, 0, 1), "lava"),
+            (p.offset(-4, -1, 0), "gravel"),
+            (p.offset(-3, 0, 1), "gilded_blackstone"),
+            (p.up(), "chest"),
+        ] {
+            let mut blocked = w.clone();
+            blocked.set(q, id);
+            assert!(Gold::default().next(&s, &blocked, &plan).is_none(), "{id}");
+        }
+        w.limit = 7;
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+        w.limit = 100;
+        let mut g = Gold::default();
+        assert!(g.next(&s, &w, &plan).is_some());
+        s.pos = s.feet().offset(1, 0, 0).bottom_center();
+        s.entities.push(EntityInfo {
+            kind: "piglin".into(),
+            alive: true,
+            pos: p.center().add(Vec3::new(22., 0., 0.)),
+            ..Default::default()
+        });
+        assert!(g.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn yield_to_stocked_barter_or_visible_enderman() {
+        let (mut s, w, plan, _) = seam();
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        s.inventory[1] = Some(Item::new(INGOT, 1));
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+        s.inventory[1] = None;
+        s.entities.push(EntityInfo {
+            kind: "enderman".into(),
+            uuid: "hunt".into(),
+            alive: true,
+            pos: Vec3::new(0., 64., 13.),
+            height: 2.9,
+            ..Default::default()
+        });
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+        s.entities[0].alive = false;
+        assert!(Gold::default().next(&s, &w, &plan).is_some());
+    }
+
     #[test]
     fn surplus_packing_preserves_barter_stock_and_stops() {
         let (mut s, w, plan) = setup();
@@ -520,6 +793,9 @@ mod tests {
         s.inventory[0] = Some(Item::new(INGOT, 9));
         s.inventory[1] = Some(Item::new(INGOT, 16));
         s.inventory[2] = Some(Item::new(BLOCK, 1));
+        s.inventory[3] = Some(Item::new("ender_pearl", 8));
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+        s.inventory[3] = Some(Item::new("stone", 64));
         let mut g = Gold::default();
         assert_eq!(
             g.next(&s, &w, &plan).unwrap().1.s("item"),
