@@ -765,8 +765,15 @@ mod tests {
                 }
             }
             pond(&mut sim.world, (1, 0), 16, "lava");
-            let bank = BlockPos::new(15, 64, 0);
-            assert_eq!(approach_bank(&sim.snapshot(), &sim.world), Some(bank));
+            // The ramp can obstruct a frame on the nearest bank. A side
+            // bank is valid if we can reach it and actually start casting.
+            let mut arrival = sim.snapshot();
+            let bank = approach_bank(&arrival, &sim.world).expect("visible castable bank");
+            assert_eq!(dry_route(&arrival, &sim.world, bank), Some(bank));
+            assert_eq!(bank.y, 64);
+            assert!(DIR.iter().any(|&(x, z)| source(&sim.world, bank.offset(x, -1, z), false)));
+            arrival.pos = bank.bottom_center();
+            assert_eq!(hint(&arrival, &sim.world).unwrap().s("kind"), Some("speedcast"));
             // A wall across the sightline still hides the entire pool.
             for z in -4..=4 {
                 for y in 64..=74 {
