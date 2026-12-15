@@ -1,0 +1,52 @@
+{"event": "trial", "version": "native-7ec3f5b-46e28e0c3681", "seed": "12345", "seconds": 300, "maxError": 32, "kit": {"ender_eye": 20, "cooked_beef": 32}}
+{"event": "eye", "elapsed": 0.45341456797905266, "id": 138, "player": [105.5, 146, -39.5], "pos": [105.5, 146.89999997615814, -39.5]}
+{"event": "progress", "elapsed": 0.5089242999674752, "player": [105.5, 146, -39.5], "navigation": "idle", "health": 20, "food": 20, "phase": "endgame", "steps": 0, "failures": 0, "job": null, "displacement": 0.0, "sinceLast": 0.0, "lateralBaseline": null}
+{"event": "survey", "elapsed": 0.5089242999674752, "phase": "endgame", "stronghold": {"baselineLegs": 0, "baselineStalls": 0, "inFlight": true, "lateralBlocks": 0, "readings": 0, "rejected": 0, "samples": 1, "shots": [], "target": null, "uncertainty": null}}
+{"event": "eye", "elapsed": 0.6187133140047081, "id": 138, "player": [105.5, 146, -39.5], "pos": [105.674072265625, 146.989013671875, -39.45703125]}
+{"event": "eye", "elapsed": 0.7846406999742612, "id": 138, "player": [105.5, 146, -39.5], "pos": [105.674072265625, 146.989013671875, -39.45703125]}
+{"event": "eye", "elapsed": 0.9490379929775372, "id": 138, "player": [105.5, 146, -39.5], "pos": [106.302490234375, 147.3076171875, -39.30224609375]}
+{"event": "eye", "elapsed": 1.4968662390019745, "id": 138, "player": [105.5, 146, -39.5], "pos": [110.537109375, 149.509033203125, -38.25927734375]}
+{"event": "eye", "elapsed": 1.650027711992152, "id": 138, "player": [105.5, 146, -39.5], "pos": [112.5322265625, 150.618408203125, -37.76806640625]}
+{"event": "eye", "elapsed": 1.8052649039891548, "id": 138, "player": [105.5, 146, -39.5], "pos": [112.5322265625, 150.618408203125, -37.76806640625]}
+{"event": "eye", "elapsed": 1.9609120480017737, "id": 138, "player": [105.5, 146, -39.5], "pos": [114.69091796875, 151.897216796875, -37.236328125]}
+{"event": "eye", "elapsed": 2.4495995169854723, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.203125, 154.5625, -36.617431640625]}
+{"event": "eye", "elapsed": 2.6234533569659106, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.122802734375, 154.92431640625, -36.637451171875]}
+{"event": "eye", "elapsed": 2.7899229300091974, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.122802734375, 154.92431640625, -36.637451171875]}
+{"event": "eye", "elapsed": 2.9573849469888955, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.163330078125, 155.08154296875, -36.62744140625]}
+{"event": "eye", "elapsed": 3.068755093961954, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.15673828125, 154.968505859375, -36.62890625]}
+{"event": "eye", "elapsed": 3.626888586964924, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.152099609375, 154.9990234375, -36.630126953125]}
+{"event": "eye", "elapsed": 3.7951057070167735, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.152099609375, 154.9990234375, -36.630126953125]}
+{"event": "eye", "elapsed": 3.9660996759776026, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.151611328125, 154.9365234375, -36.630126953125]}
+{"event": "eye", "elapsed": 4.135218234965578, "id": 138, "player": [105.5, 146, -39.5], "pos": [117.15185546875, 154.822265625, -36.630126953125]}
+{"event": "progress", "elapsed": 5.733306417008862, "player": [105.5, 146, -39.40199999663234], "navigation": "moving", "health": 20, "food": 20, "phase": "endgame", "steps": 0, "failures": 0, "job": null, "displacement": 0.098, "sinceLast": 0.098, "lateralBaseline": 0.095}
+{"event": "survey", "elapsed": 5.733306417008862, "phase": "endgame", "stronghold": {"baselineLegs": 0, "baselineStalls": 0, "inFlight": false, "lateralBlocks": 0, "readings": 1, "rejected": 0, "samples": 0, "shots": [{"angularErrorRad": 1.4664315899681912e-05, "direction": [0.9709839043273754, 0.2391448463529296], "origin": [105.49999002036955, -39.49995948037065], "samples": 13}], "target": null, "uncertainty": null}}
+{"event": "progress", "elapsed": 10.814360890013631, "player": [113.71959997517169, 144.00133597911216, -36.50086708525216], "navigation": "moving", "health": 20, "food": 20, "phase": "endgame", "steps": 0, "failures": 0, "job": null, "displacement": 8.75, "sinceLast": 8.717, "lateralBaseline": 0.946}
+{"event": "progress", "elapsed": 15.889049178978894, "player": [113.51583312912155, 136, -26.811725684058285], "navigation": "idle", "health": 15.833333015441895, "food": 20, "phase": "endgame", "steps": 0, "failures": 1, "job": null, "displacement": 15.008, "sinceLast": 9.691, "lateralBaseline": 10.403}
+{"event": "progress", "elapsed": 20.94469588197535, "player": [124.49816673719002, 136, -6.321231919182356], "navigation": "moving", "health": 17.833332061767578, "food": 20, "phase": "endgame", "steps": 0, "failures": 1, "job": null, "displacement": 38.233, "sinceLast": 23.248, "lateralBaseline": 27.673}
+{"event": "progress", "elapsed": 26.121774939994793, "player": [121.5935491603067, 127, 8.946638966843002], "navigation": "moving", "health": 18.833332061767578, "food": 18, "phase": "endgame", "steps": 0, "failures": 1, "job": null, "displacement": 51.05, "sinceLast": 15.542, "lateralBaseline": 43.192}
+{"event": "progress", "elapsed": 31.50726103101624, "player": [120.5432108019148, 125, 28.206887833120746], "navigation": "idle", "health": 19.833332061767578, "food": 16, "phase": "mission", "steps": 0, "failures": 1, "job": null, "displacement": 69.358, "sinceLast": 19.289, "lateralBaseline": 62.145}
+{"event": "eye", "elapsed": 31.81570728396764, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [120.51805514341011, 125.89999997615814, 28.286759011924218]}
+{"event": "survey", "elapsed": 31.862669474969152, "phase": "endgame", "stronghold": {"baselineLegs": 4, "baselineStalls": 0, "inFlight": true, "lateralBlocks": 62.22831970682134, "readings": 1, "rejected": 0, "samples": 1, "shots": [{"angularErrorRad": 1.4664315899681912e-05, "direction": [0.9709839043273754, 0.2391448463529296], "origin": [105.49999002036955, -39.49995948037065], "samples": 13}], "target": null, "uncertainty": null}}
+{"event": "eye", "elapsed": 31.992656035989057, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [120.51805514341011, 125.89999997615814, 28.286759011924218]}
+{"event": "eye", "elapsed": 32.168910030974075, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [120.693603515625, 125.989013671875, 28.3232421875]}
+{"event": "eye", "elapsed": 32.60869080899283, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [123.833251953125, 127.579833984375, 28.9736328125]}
+{"event": "eye", "elapsed": 32.830147258006036, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [125.59765625, 128.509033203125, 29.33935546875]}
+{"event": "eye", "elapsed": 33.04707370698452, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [127.60986328125, 129.618408203125, 29.756103515625]}
+{"event": "eye", "elapsed": 33.22337403398706, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [129.786865234375, 130.897216796875, 30.207275390625]}
+{"event": "eye", "elapsed": 33.67027118196711, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.416015625, 133.07568359375, 30.752197265625]}
+{"event": "eye", "elapsed": 33.85723874496762, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.3203125, 133.5625, 30.732177734375]}
+{"event": "eye", "elapsed": 34.0756427180022, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.239013671875, 133.92431640625, 30.71533203125]}
+{"event": "eye", "elapsed": 34.255444011010695, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.280029296875, 134.08154296875, 30.723876953125]}
+{"event": "eye", "elapsed": 34.784423506003805, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.2666015625, 133.781005859375, 30.72119140625]}
+{"event": "eye", "elapsed": 34.96167819399852, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.267822265625, 133.83447265625, 30.721435546875]}
+{"event": "eye", "elapsed": 35.18199976196047, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.268798828125, 133.9990234375, 30.7216796875]}
+{"event": "eye", "elapsed": 35.358034755976405, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.268310546875, 133.9365234375, 30.721435546875]}
+{"event": "eye", "elapsed": 35.84362434601644, "id": 321, "player": [120.51805514341011, 125, 28.286759011924218], "pos": [132.2685546875, 133.999755859375, 30.721435546875]}
+{"event": "progress", "elapsed": 36.849745573010296, "player": [120.51805514341011, 125, 28.286759011924218], "navigation": "moving", "health": 19.833332061767578, "food": 16, "phase": "endgame", "steps": 0, "failures": 1, "job": null, "displacement": 69.43, "sinceLast": 0.084, "lateralBaseline": 62.228}
+{"event": "survey", "elapsed": 36.849745573010296, "phase": "endgame", "stronghold": {"baselineLegs": 0, "baselineStalls": 0, "inFlight": false, "lateralBlocks": 0, "readings": 2, "rejected": 0, "samples": 0, "shots": [{"angularErrorRad": 1.4664315899681912e-05, "direction": [0.9709839043273754, 0.2391448463529296], "origin": [105.49999002036955, -39.49995948037065], "samples": 13}, {"angularErrorRad": 1.3745480550377363e-05, "direction": [0.9792007142592652, 0.2028939653960777], "origin": [120.51805456897947, 28.286761784223966], "samples": 13}], "target": [1760, 368], "uncertainty": 1.399238529319147}}
+{"event": "frozen", "elapsed": 36.849745573010296, "origin": [105.5, 146, -39.5], "movingIds": [138, 321], "target": [1760, 368], "readings": 2, "uncertainty": 1.399238529319147}
+{"event": "stopped", "trace": {"input-log": 8, "events": 25}}
+{"event": "reference", "command": "execute positioned 105.500000 146.000000 -39.500000 run locate structure minecraft:stronghold", "chat": ["The nearest minecraft:stronghold is at [1760, ~, 368] (1704 blocks away)"]}
+{"event": "score", "reference": [1760, 368], "errorBlocks": 0.0, "provisional": true, "target": [1760, 368], "readings": 2, "uncertainty": 1.399238529319147}
+{"event": "shutdown", "exitCode": 0}
+{"event": "passed", "errorBlocks": 0.0}
