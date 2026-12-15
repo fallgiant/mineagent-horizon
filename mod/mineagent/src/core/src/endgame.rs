@@ -889,6 +889,7 @@ pub struct Endgame {
     returning: bool,
     nether_bearing: u32,
     last_survey: Option<BlockPos>,
+    survey_origin: Option<BlockPos>,
     last_portal_scan: Option<u64>,
     nether_arrival: Option<(BlockPos, u64)>,
     hunt: Option<Hunt>,
@@ -2396,7 +2397,7 @@ impl Endgame {
                 continue;
             }
             checked.push(p);
-            if let Some(step) = nether_leg(s, w, p, false) {
+            if let Some(step) = fortress::outbound_leg(s, w, p) {
                 self.visit(p);
                 return Some(step);
             }
@@ -2414,6 +2415,7 @@ impl Endgame {
         if let Some((p, step)) = leg {
             self.visit(p);
             self.last_survey = Some(p);
+            self.survey_origin = Some(s.feet());
             return Some(step);
         }
         self.clearance.probe(s);
@@ -2441,7 +2443,8 @@ impl Endgame {
             let d = to.center().sub(s.pos);
             d.z.atan2(d.x)
         } else if let Some(last) = self.last_survey.filter(|q| q.dist_sqr(feet) <= 4)
-            && let Some(prev) = self.trail.iter().rev().find(|q| q.dist_sqr(last) >= 64)
+            && let Some(prev) = self.survey_origin.filter(|q| q.dist_sqr(last) >= 9)
+                .or_else(|| self.trail.iter().rev().copied().find(|q| q.dist_sqr(last) >= 64))
         {
             let d = last.center().sub(prev.center());
             d.z.atan2(d.x)
@@ -2467,7 +2470,12 @@ impl Endgame {
                         if self.visited.iter().any(|q| q.dist_sqr(p) < 25) {
                             continue;
                         }
-                        -(x * x + z * z) as i64 + 3 * (y.abs() as i64) + i.min(12 - i) * 8
+                        // Prefer a fresh short bend over a longer reverse along
+                        // the approach. Keep the reverse available in a cul-de-sac.
+                        let stale = self.stale_frontier(feet, p);
+                        let danger = fortress::piglin_exposure(s, p);
+                        -r as i64 * 5 + 2 * i64::from(y.abs()) + i.min(12 - i) * 12
+                            + if stale { 140 } else { 0 } + if danger { 300 } else { 0 }
                     };
                     choices.push((score, p));
                     break;
@@ -2489,8 +2497,23 @@ impl Endgame {
                 continue;
             }
             attempts[tier] += 1;
-            if let Some(step) = nether_leg(s, w, p, false) {
-                return Some((p, step));
+            if home.is_some() {
+                if let Some(step) = nether_leg(s, w, p, false) {
+                    return Some((p, step));
+                }
+                continue;
+            }
+            if let Some(step) = fortress::outbound_leg(s, w, p) {
+                // Long detours are dispatched only to the eighteenth move.
+                // History and the next bearing must use that actual landing.
+                let dest = BlockPos::new(
+                    step.1.i("x")? as i32, step.1.i("y")? as i32, step.1.i("z")? as i32,
+                );
+                if dest != p && (self.visited.iter().any(|q| q.dist_sqr(dest) < 25)
+                    || self.stale_frontier(feet, dest)) {
+                    continue;
+                }
+                return Some((dest, step));
             }
         }
         None
@@ -3382,6 +3405,7 @@ impl Endgame {
                 self.visited.clear();
                 self.returning = false;
                 self.last_survey = None;
+                self.survey_origin = None;
                 enter(s, w, position(plan.get("observedAt")?)?, "nether_portal")
             }
             ("overworld" | "the_nether", "pearls") => self.acquire(s, w, "enderman"),

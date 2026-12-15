@@ -155,12 +155,58 @@ fn exposed(s: &Snapshot, to: BlockPos) -> bool {
             return false;
         }
         let t = (e.pos.sub(s.pos).dot(leg) / length_sq).clamp(0., 1.);
-        e.pos.distance_sqr(to.center()) < 64.
-            || e.pos.distance_sqr(s.pos.add(leg.scale(t))) < 25.
+        e.pos.distance_sqr(to.center()) < 64. || e.pos.distance_sqr(s.pos.add(leg.scale(t))) < 25.
+    })
+}
+
+// Avoid leading a scout into an unprotected encounter. When a piglin
+// is already close, still permit a route that holds or opens the gap.
+pub(super) fn piglin_exposure(s: &Snapshot, to: BlockPos) -> bool {
+    near_piglin(s, to, true)
+}
+
+fn near_piglin(s: &Snapshot, to: BlockPos, segment: bool) -> bool {
+    s.entities.iter().any(|e| {
+        if !e.alive
+            || e.is_player
+            || !e.pos.is_finite()
+            || !matches!(e.short_kind(), "piglin" | "piglin_brute")
+            || crate::progression::neutral_piglin(s, e)
+        {
+            return false;
+        }
+        let leg = to.bottom_center().sub(s.pos);
+        let t = (e.pos.sub(s.pos).dot(leg) / leg.length_sqr().max(0.001)).clamp(0., 1.);
+        let gap = e.pos.distance_sqr(if segment {
+            s.pos.add(leg.scale(t))
+        } else {
+            to.bottom_center()
+        });
+        gap < 12. * 12. && gap + 1. < e.pos.distance_sqr(s.pos)
+    })
+}
+
+pub(super) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+    checked_leg(s, w, p, false, |route| {
+        route
+            .moves
+            .iter()
+            .take(18)
+            .all(|m| !near_piglin(s, m.to, false))
     })
 }
 
 impl Endgame {
+    pub(super) fn stale_frontier(&self, feet: BlockPos, p: BlockPos) -> bool {
+        self.trail
+            .iter()
+            .rev()
+            .take(64)
+            .chain(self.visited.iter())
+            .chain(self.return_portal.iter())
+            .any(|q| q.dist_sqr(feet) >= 16 && q.dist_sqr(p) <= 49)
+    }
+
     pub(super) fn fortress_leg(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if s.dimension.trim_start_matches("minecraft:") != "the_nether"
             || !s.on_ground
@@ -188,6 +234,7 @@ impl Endgame {
                             || self.visited.iter().any(|v| v.dist_sqr(q) < 20)
                             || self.trail.iter().rev().take(8).any(|v| v.dist_sqr(q) < 16)
                             || exposed(s, q)
+                            || piglin_exposure(s, q)
                         {
                             continue;
                         }
@@ -214,7 +261,7 @@ impl Endgame {
                     continue;
                 }
                 attempts[tier] += 1;
-                if let Some(step) = nether_leg(s, w, q, false) {
+                if let Some(step) = outbound_leg(s, w, q) {
                     // The planner truncates long detours to 18 moves.
                     // Check and remember the actual stopping point.
                     let dest = BlockPos::new(
@@ -227,6 +274,7 @@ impl Endgame {
                     }
                     self.visit(dest);
                     self.last_survey = Some(dest);
+                    self.survey_origin = Some(f);
                     return Some(step);
                 }
             }
@@ -246,6 +294,62 @@ mod tests {
         s.dimension = "minecraft:the_nether".into();
         (s, sim.world)
     }
+    #[test]
+    fn new_short_shelf_beats_long_retrace_but_dead_end_can_backtrack() {
+        let (s, mut w) = valley();
+        w.ground = 0;
+        for x in -16..=8 {
+            w.set(BlockPos::new(x, 63, 0), "netherrack");
+        }
+        let mut policy = Endgame {
+            last_survey: Some(s.feet()),
+            survey_origin: Some(BlockPos::new(-8, 64, 0)),
+            ..Default::default()
+        };
+        policy.visit(s.feet());
+        for x in [-16, -12, -8, -4, 0] {
+            policy.trail.push_back(BlockPos::new(x, 64, 0));
+        }
+        let (dest, (_, args)) = policy.surface_leg(&s, &w, None).unwrap();
+        assert_eq!(dest, BlockPos::new(8, 64, 0));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        w.set(BlockPos::new(1, 64, 0), "netherrack");
+        w.set(BlockPos::new(1, 65, 0), "netherrack");
+        assert!(policy.surface_leg(&s, &w, None).unwrap().0.x < 0);
+    }
+
+    #[test]
+    fn successful_short_leg_preserves_heading_despite_last_trail_bend() {
+        let (s, w) = valley();
+        let mut policy = Endgame {
+            last_survey: Some(s.feet()),
+            survey_origin: Some(BlockPos::new(0, 64, -4)),
+            ..Default::default()
+        };
+        policy.trail.push_back(BlockPos::new(-10, 64, 0));
+        assert_eq!(
+            policy.surface_leg(&s, &w, None).unwrap().0,
+            BlockPos::new(0, 64, 14)
+        );
+    }
+
+    #[test]
+    fn unprotected_survey_avoids_piglins_on_route_and_allows_escape() {
+        let (mut s, w) = valley();
+        s.entities.push(EntityInfo {
+            kind: "minecraft:piglin".into(),
+            alive: true,
+            hostile: true,
+            pos: Vec3::new(7.5, 64., 0.5),
+            ..Default::default()
+        });
+        assert!(outbound_leg(&s, &w, BlockPos::new(14, 64, 0)).is_none());
+        assert!(outbound_leg(&s, &w, BlockPos::new(-14, 64, 0)).is_some());
+        let (dest, _) = Endgame::default().surface_leg(&s, &w, None).unwrap();
+        assert!(dest.x <= 0);
+    }
+
     fn deck(w: &mut GridWorld) {
         for z in 52..=70 {
             for x in -2..=2 {
