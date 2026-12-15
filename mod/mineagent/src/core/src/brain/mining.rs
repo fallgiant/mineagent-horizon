@@ -10,6 +10,7 @@ use std::collections::HashSet;
 pub(super) struct Search {
     pub(super) settings: NavSettings,
     pub(super) rejected: HashSet<BlockPos>,
+    missed_pick: Option<(BlockPos, u8)>,
 }
 
 impl Search {
@@ -22,6 +23,7 @@ impl Search {
                 ..Default::default()
             },
             rejected: HashSet::new(),
+            missed_pick: None,
         }
     }
 }
@@ -29,16 +31,7 @@ impl Search {
 fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     let mut open = Vec::new();
     let mut dig = Vec::new();
-    for (x, z) in [
-        (1, 0),
-        (-1, 0),
-        (0, 1),
-        (0, -1),
-        (1, 1),
-        (-1, 1),
-        (1, -1),
-        (-1, -1),
-    ] {
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
         for y in -3..=2 {
             let p = t.offset(x, y, z);
             if !world.block(p.down()).is_some_and(|b| b.standable()) {
@@ -68,7 +61,7 @@ fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     if open.is_empty() { dig } else { open }
 }
 
-fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
+pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
     let mut c = Controls {
         active: true,
         ..Controls::idle()
@@ -112,12 +105,7 @@ impl Brain {
         Controls::idle()
     }
 
-    pub(super) fn mine_block(
-        &mut self,
-        s: &Snapshot,
-        world: &dyn BlockView,
-        t: BlockPos,
-    ) -> Controls {
+    pub(super) fn mine_block(&mut self, s: &Snapshot, world: &dyn BlockView, t: BlockPos) -> Controls {
         let support = s.feet().down();
         if s.on_ground
             && support != t
@@ -125,8 +113,26 @@ impl Brain {
             && let Some(hit) = exposed_hit(world, s.eye(), t)
         {
             self.nav.stop();
-            return aim(s, world, t, hit);
+            let controls = aim(s, world, t, hit);
+            if controls.attack_hold || controls.pitch.is_none() {
+                self.mining.missed_pick = None;
+            } else {
+                // The client uses actual selection shapes. A shape, entity or
+                // stale block may still disagree with the grid ray. Do not
+                // spend the entire mission deadline staring at a blocked face.
+                let misses = match self.mining.missed_pick {
+                    Some((p, n)) if p == t => n + 1,
+                    _ => 1,
+                };
+                if misses >= 20 {
+                    self.mining.missed_pick = None;
+                    return self.reject_mine_target(t, "crosshair did not acquire mining target");
+                }
+                self.mining.missed_pick = Some((t, misses));
+            }
+            return controls;
         }
+        self.mining.missed_pick = None;
         // If the route descends twice into the same column, clear the
         // lower cell from the ledge before it becomes our support.
         if self.nav.active()
@@ -195,9 +201,7 @@ mod tests {
         let mut b = Brain::new("test", "epoch".into());
         b.call(
             "baritone.mine",
-            &Json::obj()
-                .with("blocks", vec![id])
-                .with("allowBreak", allow_break),
+            &Json::obj().with("blocks", vec![id]).with("allowBreak", allow_break),
             &sim.snapshot(),
             &sim.world,
         );
@@ -220,14 +224,29 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            sim.world.block(t).unwrap().is_air(),
-            "{:?} {}",
-            sim.pos,
-            b.nav.status()
-        );
+        assert!(sim.world.block(t).unwrap().is_air(), "{:?} {}", sim.pos, b.nav.status());
         assert_eq!(sim.broken, 1);
         assert!(b.events.events.iter().any(|e| e.kind == "mine_completed"));
+    }
+
+    #[test]
+    fn stuck_crosshair_times_out_without_swinging_at_the_wrong_block() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.42));
+        let t = BlockPos::new(0, 64, 1);
+        sim.world.set(t, "oak_log");
+        sim.world.set(t.up(), "dirt");
+        let mut b = start(&sim, "oak_log", false);
+        let mut s = sim.snapshot();
+        s.crosshair = Some(Crosshair::Block {
+            pos: t.up(),
+            face: [0, 0, -1],
+        });
+        for _ in 0..20 {
+            s.tick += 1;
+            let controls = b.navigate(&s, &sim.world);
+            assert!(!controls.attack_hold && !controls.attack_click);
+        }
+        assert!(b.mining.rejected.contains(&t));
     }
 
     #[test]
