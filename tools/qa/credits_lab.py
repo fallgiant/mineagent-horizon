@@ -2,6 +2,10 @@
 
 python3 -B tools/qa/credits_lab.py VERSION --instance mineagent-credits-1 --seconds 900 --seed 12345
 
+To continue a stopped trial, replace --seed with --resume /absolute/path/to/run-xxxxxxxx.
+Use the original instance. The seed and policies are inherited. Resumed
+credits are reported separately and never earn an uninterrupted completion.
+
 The save, config, native log and audit.jsonl are retained under the printed
 trial directory. A timeout or any failed audit is a nonzero exit, never a win.
 """
@@ -19,6 +23,7 @@ import tempfile
 import time
 
 import credits
+import credits_resume
 from credits import check, emit
 from duel import RESOURCES, build, stop
 import mq
@@ -49,10 +54,14 @@ def trial_directory(name):
     return Path(tempfile.mkdtemp(prefix="run-", dir=root/name))
 
 
-def launch(folder, game, name, runtime):
+def launch(folder, game, name, runtime, evidence, resume):
     check(name in credits.ISOLATED and game.parent == credits.LAB_ROOT/name
           and game.resolve() == game and game.name.startswith("run-"), "Invalid credits home")
-    check(not (game/"saves").exists() and not (game/"saves").is_symlink(), "Existing saves")
+    if resume is None:
+        check(not (game/"saves").exists() and not (game/"saves").is_symlink(), "Existing saves")
+    else:
+        check(evidence == game/"resumes"/f'{resume["attempt"]:04}', "Wrong continuation folder")
+        credits_resume.checkpoint(game, name, resume)
     control = runtime/"horizon-mineagent"/f"{name}.control.sock"
     check(not control.exists() and len(os.fsencode(control)) < 108, "Invalid control socket")
     # Inherit neither launcher sessions nor user config. Only the pinned
@@ -60,7 +69,7 @@ def launch(folder, game, name, runtime):
     env = dict(HOME=str(game), INST_DIR=str(game), HORIZON_HOME=str(game),
                XDG_RUNTIME_DIR=str(runtime), MINEAGENT_INSTANCE=name,
                LD_LIBRARY_PATH=str(folder), PATH="/usr/bin", LANG="C.UTF-8")
-    with (game/"client.log").open("x") as log:
+    with (evidence/"client.log").open("x") as log:
         return subprocess.Popen(
             [folder/"horizon-client", "--developer-single-player", "--headless", "--no-pause",
              "--game-dir", game, "--resources", RESOURCES, "--name", f"CreditsQA{name[-1]}",
@@ -120,10 +129,22 @@ def run(args):
           "Use positive seconds and an optional positive signed 64-bit seed")
     folder = build(args.version)
     check((RESOURCES/"horizon-resources.json").is_file(), "Missing pinned 26.3 resources")
-    game = trial_directory(args.instance)
-    (game/"config.json").write_text(json.dumps(vars(args), indent=2))
+    if args.resume is not None:
+        check(args.seed is None and not args.recovery and not args.fast_start,
+              "Do not override the seed, recovery or fast-start policy on resume")
+        game = Path(args.resume)
+    else:
+        game = trial_directory(args.instance)
+    with credits_resume.exclusive(game, args.instance):
+        evidence, resume = credits_resume.prepare(game, args.instance) if args.resume is not None else (game, None)
+        with (evidence/"config.json").open("x") as stream:
+            json.dump(dict(vars(args), inherited=resume), stream, indent=2)
+        return attempt(args, folder, game, evidence, resume)
+
+
+def attempt(args, folder, game, evidence, resume):
     previous = mq.RUN, credits.INSTANCE
-    with (game/"audit.jsonl").open("x", buffering=1) as audit, \
+    with (evidence/"audit.jsonl").open("x", buffering=1) as audit, \
             redirect_stdout(Tee(sys.stdout, audit)), \
             tempfile.TemporaryDirectory(prefix="credits-", dir="/tmp") as tmp:
         runtime = Path(tmp)
@@ -131,11 +152,16 @@ def run(args):
         credits.INSTANCE = args.instance
         try:
             mq.RUN.mkdir(mode=0o700)
-            emit("launch", directory=str(game), version=args.version)
-            proc = launch(folder, game, args.instance, runtime)
+            if resume is None:
+                emit("launch", directory=str(game), version=args.version)
+            else:
+                emit("resume_launch", directory=str(game), version=args.version,
+                     evidence=str(evidence), attempt=resume["attempt"], previous=resume["previous"])
+            proc = launch(folder, game, args.instance, runtime, evidence, resume)
             try:
                 wait_title(proc, args.instance)
-                credits.run(args.seconds, args.seed, lab_game_dir=game, recovery=args.recovery, fast_start=args.fast_start)
+                credits.run(args.seconds, args.seed, lab_game_dir=game, recovery=args.recovery,
+                            fast_start=args.fast_start, resume=resume)
             finally:
                 shutdown(proc, args.instance)
                 emit("shutdown", exitCode=proc.returncode)
@@ -160,6 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=14400)
     parser.add_argument("--fast-start", action="store_true", help="Try first Nether trip with chestplate, shield and melee weapon")
     parser.add_argument("--recovery", action="store_true", help="Permit up to three native survival respawns")
+    parser.add_argument("--resume", help="Absolute managed trial directory, inherits original policy")
     parser.add_argument("--seed", type=int, help="Positive signed 64-bit seed, default random")
     signal.signal(signal.SIGTERM, interrupt)
     try:

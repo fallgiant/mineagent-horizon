@@ -11,10 +11,12 @@ edits or activity bypassing Horizon's trace cannot be ruled out by this script.
 import argparse
 import gzip
 import json
+import math
 from pathlib import Path
 import secrets
 import struct
 import time
+import uuid
 
 from field import LABS, check
 from mq import INSTANCE, call, ctl
@@ -90,12 +92,33 @@ def native(tool, **args):
     return reply
 
 
-def persisted(root, seed, won=False):
+def persisted(root, seed, won=False, *, resume=None, offline=False):
     level = read_dat(root/"level.dat")["Data"]
     settings = read_dat(root/"data/minecraft/world_gen_settings.dat")["data"]
     players = list((root/"players/data").glob("*.dat"))
-    check(len(players) == 1, "Expected one saved player")
-    player = read_dat(players[0])
+    if resume is None:
+        check(len(players) == 1, "Expected one saved player")
+        player = read_dat(players[0])
+    else:
+        # Horizon writes the generic local Player during in-game saves
+        # and the named offline profile at shutdown. Only the latter is
+        # authoritative for a closed trial. Neither can be a third player.
+        expected = resume["ownerFile"] if offline else resume["playerFile"]
+        allowed = {resume["ownerFile"], resume["playerFile"]}
+        present = {p.name for p in players}
+        check(expected in present and present <= allowed and (not offline or present == allowed)
+              and str(uuid.UUID(bytes=level["singleplayer_uuid"]))+".dat" == expected
+              and level["Version"]["Name"] == "26.3", "Unexpected saved profile or version")
+        for path in players:
+            record = read_dat(path)
+            abilities = record["abilities"]
+            check(path.name == str(uuid.UUID(bytes=record["UUID"])) + ".dat"
+                  and record["playerGameType"] == 0 and not record.get("Invulnerable")
+                  and (not record["seenCredits"] or won)
+                  and all(abilities[key] == 0 for key in ("flying", "mayfly", "instabuild", "invulnerable")),
+                  "Invalid resumed player, mode or abilities")
+            if path.name == expected:
+                player = record
     difficulty = level["difficulty_settings"]["difficulty"]
     check(level["LevelName"] == root.name and level["allowCommands"] == 0
           and level["GameType"] == player["playerGameType"] == 0
@@ -106,12 +129,17 @@ def persisted(root, seed, won=False):
     fight = root/"dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
     killed = fight.exists() and read_dat(fight)["data"]["dragon_killed"] == 1
     check(killed == won and player["seenCredits"] == int(won), "Dragon or credits evidence mismatch")
-    if not won:
+    identity = {}
+    if resume is not None:
+        check(player["Dimension"] in (OVERWORLD, "minecraft:the_nether", END)
+              and player["Health"] > 0, "Invalid resumed player or dimension")
+        identity = dict(profile=expected, dimension=player["Dimension"], position=player["Pos"])
+    elif not won:
         check(0 <= level["Time"] <= 1200 and not player["Inventory"] and player["XpTotal"] == 0,
               "Expected a fresh world and empty player")
     return dict(ticks=level["Time"], difficulty=difficulty, commands=False, bonusChest=False,
                 inventoryStacks=len(player["Inventory"]), dragonKilled=killed, seenCredits=won,
-                playerFile=players[0].name)
+                playerFile=resume["playerFile"] if resume else players[0].name, **identity)
 
 
 class Trace:
@@ -176,7 +204,7 @@ def guard(name, epoch):
         time.sleep(.1)
 
 
-def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=False):
+def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=False, resume=None):
     if lab_game_dir is None:
         check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
         game = Path.home()/".local/share/horizon/instances"/INSTANCE
@@ -187,27 +215,57 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
               and not (game/"saves").is_symlink(), "Expected a dedicated credits lab directory")
     state = control("state")
     check(state["screen"] == "title" and state["world"] is None, "Start at the QA title screen")
-    name = "Credits_" + secrets.token_hex(10)
-    seed = seed if seed is not None else 1 + secrets.randbelow((1 << 63)-1)
-    check(0 < seed < 1 << 63, "Expected a positive signed 64-bit seed")
-    root = game/"saves"/name
-    check(not root.exists() and not root.is_symlink()
-          and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
-    trace = Trace()
-    emit("creating", world=name, seed=str(seed), recovery=recovery, fastStart=fast_start)
-    control("open", name, seed, timeout=180)
+    if resume is None:
+        name = "Credits_" + secrets.token_hex(10)
+        seed = seed if seed is not None else 1 + secrets.randbelow((1 << 63)-1)
+        check(0 < seed < 1 << 63, "Expected a positive signed 64-bit seed")
+        root = game/"saves"/name
+        check(not root.exists() and not root.is_symlink()
+              and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
+        trace = Trace()
+        emit("creating", world=name, seed=str(seed), recovery=recovery, fastStart=fast_start)
+        control("open", name, seed, timeout=180)
+        expected = f"open {name} {seed}"
+        remaining = 3
+    else:
+        import credits_resume
+        check(lab_game_dir is not None and INSTANCE in ISOLATED and seed is None,
+              "Resume requires an isolated lab and no seed override")
+        name, seed = resume["world"], resume["seed"]
+        recovery, fast_start = resume["recovery"], resume["fastStart"]
+        remaining = 3 - resume["used"]
+        root = game/"saves"/name
+        check([w["folder"] for w in control("worlds")["worlds"]] == [name], "Missing original world")
+        before = credits_resume.checkpoint(game, INSTANCE, resume)
+        check(before["ticks"] == resume["ticks"] and before["dimension"] == resume["dimension"],
+              "Save changed before launch")
+        trace = Trace()
+        emit("resuming", world=name, seed=str(seed), recovery=recovery, fastStart=fast_start,
+             priorRespawns=resume["used"], checkpoint=resume["checkpoint"])
+        control("open", name, timeout=180)
+        expected = f"open {name}"
     control("wait-ready", 180, timeout=200)
-    trace.poll(name, f"open {name} {seed}")
-    check(trace.opened, "Missing new-world event")
+    trace.poll(name, expected)
+    check(trace.opened, "Missing world-open event")
     epoch = native("mineagent.bridge_status")["epoch"]
     initial = guard(name, epoch)
-    check(initial["dimension"] == OVERWORLD and initial["screen"] == "playing", "Bad spawn")
-    inv = control("inventory")
-    check(inv["counts"] == {} and inv["carried"] is None, "Starting supplies")
+    check(initial["dimension"] == (OVERWORLD if resume is None else resume["dimension"])
+          and initial["screen"] == "playing", "Bad spawn")
+    if resume is not None:
+        check(math.dist(initial["player"]["position"], before["position"]) <= 5,
+              "Unexpected saved player position")
+    else:
+        inv = control("inventory")
+        check(inv["counts"] == {} and inv["carried"] is None, "Starting supplies")
     control("save", timeout=120)
     trace.poll(name, "save")
-    start = persisted(root, seed)
-    emit("spawn", world=name, **start)
+    start = persisted(root, seed, resume=resume)
+    if resume is not None:
+        check(start["ticks"] >= resume["ticks"] and math.dist(start["position"], before["position"]) <= 5
+              and start["dimension"] == initial["dimension"] and start["difficulty"] == resume["difficulty"],
+              "Loaded a different save")
+        trace.end |= initial["dimension"] == END
+    emit("spawn" if resume is None else "resume_start", world=name, **start)
     check(not native("agent.campaign_status")["active"], "Campaign already active")
     guard(name, epoch)
     previous = None
@@ -216,7 +274,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     started = False
     try:
         native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
-               autoShelter=True, autoRespawn=recovery, maxRespawns=3, fastStart=fast_start)
+               autoShelter=True, autoRespawn=recovery and remaining > 0, maxRespawns=max(remaining, 1), fastStart=fast_start)
         started = True
         while True:
             state = guard(name, epoch)
@@ -256,7 +314,10 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 check(state["dimension"] == END and trace.end and trace.win, "Unverified win screen")
                 control("save", timeout=120)
                 trace.poll(name, "save")
-                final = persisted(root, seed, won=True)
+                final = persisted(root, seed, won=True, resume=resume)
+                if resume is not None:
+                    check(final["ticks"] >= start["ticks"] and final["profile"] == start["profile"]
+                          and final["difficulty"] == start["difficulty"], "Changed resume identity")
                 check(start["playerFile"] == final["playerFile"], "Different saved player")
                 check(guard(name, epoch)["screen"] == "win", "Credits closed during audit")
                 trace.poll(name)
@@ -271,7 +332,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             if native("agent.campaign_status")["active"]:
                 native("agent.campaign_cancel")
     trace.poll(name)
-    emit("credits", ok=True, world=name, seed=str(seed), screen="win", recovery=recovery, respawns=campaign.get("respawns", 0),
+    emit("credits" if resume is None else "resumed_credits", ok=True, world=name, seed=str(seed),
+         screen="win", recovery=recovery, respawns=campaign.get("respawns", 0),
          inputSeq=trace.inputs, eventSeq=trace.events, **final)
 
 
