@@ -38,6 +38,18 @@ class StairEscape(unittest.TestCase):
         self.assertEqual(result["ore"],self.ore)
         self.assertEqual(result["level"],[X-1,Y,Z])
 
+    def test_following_pin_can_be_pending_but_never_mined(self):
+        other = [X+7, Y-9, Z]
+        page = deepcopy(self.page)
+        page["cursor"] = 7
+        page["events"].append(dict(id=7, type="mission_step_started",
+                                   data=dict(tool="baritone.mine", observedAt=other)))
+        self.assertEqual(lab.verify(self.rows,"e",page)["pending"], other)
+        page["cursor"] = 8
+        page["events"].append(dict(id=8,type="block_mined",data=dict(pos=other)))
+        with self.assertRaises(RuntimeError):
+            lab.verify(self.rows,"e",page)
+
     def test_reject_discontinuous_or_unsafe(self):
         for i,key,value in [(0,"raw",1),(1,"bypass",False),(1,"strategy","stone_stair"),
                             (2,"ground",False),(4,"wet",True),(4,"hp",18),(4,"air",290),

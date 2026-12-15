@@ -182,9 +182,16 @@ def verify(rows, epoch, page):
           "Interrupted campaign or missing history")
     pins = [e for e in events if e["type"]=="mission_step_started" and e["data"].get("tool")=="baritone.mine"]
     mined = [e for e in events if e["type"]=="block_mined" and tuple(e["data"]["pos"]) in ORE]
-    check(len(mined)==1 and len(pins)==1 and pins[0]["id"]<mined[0]["id"]<=end["cursor"]
+    check(len(mined)==1 and 1<=len(pins)<=2 and pins[0]["id"]<mined[0]["id"]<=end["cursor"]
           and pins[0]["data"]["observedAt"]==mined[0]["data"]["pos"], "Missing pinned ore receipt")
-    return dict(ore=mined[0]["data"]["pos"], level=level["pos"], end=end["pos"],
+    # The campaign can already have selected the next ore before the
+    # inventory sample arrives. A second break is still a failing trial.
+    pending = None
+    if len(pins) == 2:
+        pending = pins[1]["data"]["observedAt"]
+        check(pins[1]["id"] > mined[0]["id"] and tuple(pending) in ORE
+              and pending != mined[0]["data"]["pos"], "Invalid next ore target")
+    return dict(ore=mined[0]["data"]["pos"], pending=pending, level=level["pos"], end=end["pos"],
                 bypassTick=bypass, descentTick=descent, elapsedTicks=end["tick"]-start["tick"])
 
 
@@ -209,8 +216,11 @@ def trial(proc,epoch,cancelled):
     field_lab.session(proc,epoch)
     audit(cursors)
     page = mq.call("agent.wait",after=rows[0]["cursor"],all=True,limit=128)
+    emit("history", events=[e for e in page["events"] if e["type"] in ("mission_step_started", "block_mined", "mine_failed", "mine_completed")])
     proof = verify(rows,epoch,page)
     field.expect(proof["ore"],"air")
+    if proof["pending"]:
+        field.expect(proof["pending"],"iron_ore")
     field.server_items("raw_iron",1)
     for p in (ORIGIN,proof["level"]):
         field.expect(p,"air")
