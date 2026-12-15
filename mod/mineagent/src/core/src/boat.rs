@@ -97,6 +97,7 @@ struct Recovery {
     drop_id: Option<i32>,
     drop_rejected: bool,
     fetch: Option<Fetch>,
+    shallow_ticks: u8,
     nearby_item: Option<(i32, Vec3)>,
     item_tick: Option<u64>,
     settling: bool,
@@ -618,6 +619,7 @@ impl Boat {
                         .with("lastHull", self.recovery.last_hull.map(Vec3::arr))
                         .with("pickupPulses", self.recovery.pickup_pulses)
                         .with("surfaceFetchTick", self.recovery.fetch.map(|f| f.started))
+                        .with("shallowInterceptTicks", self.recovery.shallow_ticks)
                         .with("surfaceOffset", self.recovery.fetch.map(|f| f.shift.arr()))
                         .with("dropId", self.recovery.drop_id)
                         .with("dropRejected", self.recovery.drop_rejected)
@@ -1528,7 +1530,13 @@ impl Boat {
             .next()
             .filter(|e| Some(e.id) == r.drop_id && items.next().is_none());
         let found = count == self.count && r.drop_id.is_some_and(|drop| s.entity(drop).is_none());
-        let valid = item.is_some_and(|e| offshore(e.pos, home.add(f.shift), f.axis));
+        // A falling item can reach a shallow bottom before the player
+        // has cleared the bank. Keep the same fixed target and deadlines,
+        // but distinguish a known two-deep pool from a drop into the sea.
+        let shallow = !f.returning && s.in_water && !s.eye_in_water && s.air >= 270
+            && s.health >= 16. && s.food >= 10 && !s.sprinting
+            && item.is_some_and(|e| shallow_intercept(w, home, f, e.pos, s.pos));
+        let valid = shallow || item.is_some_and(|e| offshore(e.pos, home.add(f.shift), f.axis));
         f.returning |= found
             || !valid
             || elapsed >= 30
@@ -1545,6 +1553,9 @@ impl Boat {
                 self.end_recovery(s, "missed_drop")
             };
         }
+        if shallow && !f.returning {
+            self.recovery.shallow_ticks = self.recovery.shallow_ticks.saturating_add(1);
+        }
         self.recovery.fetch = Some(f);
         self.recovery.nearby_item = item.map(|e| (e.id, e.pos));
         self.recovery.status = Some(if f.returning {
@@ -1559,11 +1570,20 @@ impl Boat {
         } else {
             yaw_of(f.axis)
         };
+        // Let ordinary water drag settle the feet within pickup height.
+        // No sneak, dive, or downward pitch. Anticipate downward momentum
+        // and keep the eye above the surface even on the deepest bob.
+        let rise = if shallow {
+            let coast = s.vel.y.min(0.) * 2.;
+            delta.y + coast <= -1.32 || s.eye().y + coast <= home.y + 0.26
+        } else {
+            delta.y <= -0.8
+        };
         let mut c = Controls {
             active: true,
             yaw: Some(yaw),
             pitch: Some(0.),
-            jump: s.in_water && (f.returning || delta.y <= -0.8),
+            jump: s.in_water && (f.returning || rise),
             ..Controls::idle()
         };
         if wrap_degrees(s.yaw - yaw).abs() < 10.
@@ -2181,6 +2201,32 @@ fn offshore(pos: Vec3, home: Vec3, axis: Vec3) -> bool {
     (1.4..=3.1).contains(&along)
         && (-1.65..=0.8).contains(&delta.y)
         && delta.horizontal().sub(axis.scale(along)).length() <= 0.75
+}
+
+// The entry gate remains deliberately narrower. This is a continuation
+// check for the same single item after launch, never permission to enter
+// deeper water or follow it sideways. Require both the item and every wet
+// column under the player and fixed intercept to have a level solid floor.
+fn shallow_intercept(w: &dyn BlockView, home: Vec3, f: Fetch, item: Vec3, pos: Vec3) -> bool {
+    let axis = f.axis;
+    let delta = item.sub(home.add(f.shift));
+    let along = delta.dot(axis);
+    if !(1.4..=3.1).contains(&along)
+        || !(-2.0..=-1.35).contains(&delta.y)
+        || delta.horizontal().sub(axis.scale(along)).length() > 1.1
+    {
+        return false;
+    }
+    let two_deep = |v: Vec3| {
+        let p = BlockPos::new(v.block().x, home.block().y - 1, v.block().z);
+        swim_surface(w, p) && swimmable(w, p.down()) && supported(w, p.down().down())
+    };
+    let intercept = home.add(f.shift).add(axis.scale(1.95));
+    two_deep(item) && [pos, intercept].into_iter().all(|center| {
+        [-0.31, 0.31].into_iter().all(|x| {
+            [-0.31, 0.31].into_iter().all(|z| two_deep(center.add(Vec3::new(x, 0., z))))
+        })
+    })
 }
 
 // Check the full width between the cardinal entry and the fixed intercept.
@@ -3315,6 +3361,72 @@ mod tests {
             let c = b.tick(&s, &w).unwrap();
             assert!(!c.moving() && !b.active());
             assert_eq!(b.last_recovery.is_some(), received);
+        }
+    }
+
+    #[test]
+    fn fresh_hull_drop_can_settle_on_a_verified_shallow_bottom_during_entry() {
+        for sign in [-1, 1] {
+            let (mut b, mut s, mut w) = offshore_fixture();
+            let home = s.pos;
+            s.yaw = b.tick(&s, &w).unwrap().yaw.unwrap();
+            for z in 36..=39 { w.set(BlockPos::new(sign, 62, z), "water"); }
+            s.in_water = true;
+            s.on_ground = false;
+            // Relative samples from a natural drop, mirrored across the lane.
+            for (x, depth, along, player_depth, progress) in [
+                (0.67, 1.71, 2.09, 0.08, 1.16),
+                (0.79, 1.99, 2.24, 0.68, 1.36),
+                (0.86, 1.97, 2.32, 0.96, 1.75),
+                (0.91, 1.94, 2.39, 1.33, 1.92),
+            ] {
+                s.tick += 3;
+                s.pos = home.sub(Vec3::new(0., player_depth, progress));
+                s.entities[0].pos = home.add(Vec3::new(x * sign as f64, -depth, -along));
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!b.recovery.fetch.unwrap().returning);
+                assert_eq!(c.jump, player_depth >= 1.32);
+                assert!(!c.sneak && !c.attack_click && !c.use_click);
+                assert_eq!(c.pitch, Some(0.));
+                assert!(b.last_recovery.is_none());
+            }
+            s.entities.clear();
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            s.tick += 1;
+            assert!(b.tick(&s, &w).unwrap().jump);
+            assert!(b.last_recovery.is_none());
+            s.pos = home;
+            s.in_water = false;
+            s.on_ground = true;
+            s.tick += 14;
+            b.tick(&s, &w).unwrap();
+            assert!(b.last_recovery.is_some());
+        }
+    }
+
+    #[test]
+    fn shallow_bob_never_extends_a_fetch_over_unknown_depth_or_low_air() {
+        for reason in ["deep", "floor", "air", "lateral", "changed", "timeout", "eyes"] {
+            let (mut b, mut s, mut w) = offshore_fixture();
+            let home = s.pos;
+            s.yaw = b.tick(&s, &w).unwrap().yaw.unwrap();
+            s.in_water = true;
+            s.on_ground = false;
+            s.tick += 9;
+            s.pos = home.sub(Vec3::new(0., 0.7, 1.8));
+            s.entities[0].pos = home.sub(Vec3::new(0., 1.9, 2.2));
+            match reason {
+                "deep" => w.set(BlockPos::new(0, 61, 38), "water"),
+                "floor" => w.set(BlockPos::new(0, 61, 38), "magma_block"),
+                "air" => s.air = 250,
+                "lateral" => s.entities[0].pos.x += 1.3,
+                "changed" => s.entities[0].id += 1,
+                "timeout" => s.tick += 21,
+                _ => s.eye_in_water = true,
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.jump && b.recovery.fetch.unwrap().returning, "{reason}");
+            assert!(!c.sneak && !c.attack_click && !c.use_click && b.last_recovery.is_none());
         }
     }
 
