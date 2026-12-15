@@ -127,3 +127,18 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 14800 -- python3 -B -u tools
 A [resumed survival trial](results/food-recovery.jsonl) on build 0529138e210a began at 10.38 HP with 13 hunger and 36 occupied slots. After freeing a slot, the bot collected two beef at 18.73 seconds. Hunger reached 19 at 24.40 seconds and 20 at 56.01 seconds. The excerpt covers recovery only. This save cannot count toward the uninterrupted credits benchmark.
 
 Two rotated [bootstrap trials](results/bootstrap.jsonl) reached the Nether in 396.328 and 365.943 seconds. A third rotation timed out on a state request after 431.94 seconds. Build cf6efb0996dc won 17 of 32 [paired bouts](results/paired-duels.jsonl) against 78429669397c with one timeout. Neither result measures performance against skilled human players.
+
+### Stronghold survey and portal entry
+
+Four supplied trials matched the server's horizontal stronghold coordinates after two throws each. The harness freezes the first estimate and cancels the mission before requesting the server reference. Run `python3 -B tools/qa/eye_lab.py --audit FILE` to check an archived trial.
+
+| Seed | Build suffix | Seconds | Error in blocks |
+|---|---|---:|---:|
+| [12345](results/stronghold/12345.jsonl) | 46e28e0c3681 | 36.85 | 0 |
+| [7412683](results/stronghold/7412683.jsonl) | 46e28e0c3681 | 25.86 | 0 |
+| [20261215](results/stronghold/20261215.jsonl) | 46e28e0c3681 | 21.92 | 0 |
+| [990671](results/stronghold/990671.jsonl) | b4d7b5c4258d | 26.93 | 0 |
+
+Earlier attempts stalled on a second throw waypoint and an obstructed first throw. Those attempts were interrupted before fixes and retries. The four successful surveys measure location accuracy only. Travel, portal activation and credits require separate evidence.
+
+The [supplied lake trial](results/portal-visible.jsonl) on b4d7b5c4258d ignited the frame in 67.723 seconds and entered the Nether in 74.073 seconds. This excludes gathering the supplies in survival.
