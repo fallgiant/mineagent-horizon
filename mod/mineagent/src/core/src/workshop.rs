@@ -56,7 +56,8 @@ pub fn burn_ticks(id: &str) -> Option<u32> {
         "coal" | "charcoal" => 1600,
         "coal_block" => 16000,
         "dried_kelp_block" => 4000,
-        "stick" => 100,
+        // 26.3 assigns both items cooking/time_dry_plants.
+        "stick" | "leaf_litter" => 100,
         "crimson_planks" | "warped_planks" | "crimson_stem" | "warped_stem" => return None,
         "bamboo" => 50,
         "bamboo_block" | "stripped_bamboo_block" => 300,
@@ -73,7 +74,7 @@ pub fn automatic_fuel(id: &str, input: &str) -> bool {
     if id == input || burn_ticks(id).is_none() {
         return false;
     }
-    matches!(p, "coal" | "charcoal" | "coal_block" | "dried_kelp_block" | "stick" | "bamboo" | "bamboo_block" | "stripped_bamboo_block") || p.ends_with("_planks")
+    matches!(p, "coal" | "charcoal" | "coal_block" | "dried_kelp_block" | "stick" | "leaf_litter" | "bamboo" | "bamboo_block" | "stripped_bamboo_block") || p.ends_with("_planks")
 }
 
 /// Prefer covering the whole batch, then the least burn time wasted on the last item.
@@ -98,7 +99,12 @@ pub fn choose_fuel(s: &Snapshot, input: &str, smelts: u32) -> Option<String> {
             continue;
         }
         let score = fuel_score(burn, count, smelts * 200);
-        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+        // Leaf litter often arrives behind the sticks and planks in the
+        // inventory. Resolve equal burn costs before considering handles.
+        // An undersized stack must never displace a covering fuel.
+        if best.as_ref().is_none_or(|(b, _)| score < *b
+            || (score == *b && id == "minecraft:leaf_litter"))
+        {
             best = Some((score, id));
         }
     }
@@ -2451,6 +2457,42 @@ pub(crate) mod tests {
         assert_eq!(fuel(&mut b, 4), "minecraft:stick"); // neither stack covers four
         b.sim.inventory[3] = None;
         assert_eq!(choose_fuel(&b.snapshot(), "minecraft:oak_planks", 3).as_deref(), Some("minecraft:stick"));
+    }
+
+    #[test]
+    fn carried_leaf_litter_saves_handles_without_splitting_a_covered_batch() {
+        let mut b = Bench::new();
+        b.sim.give(0, "stick", 2);
+        b.sim.give(1, "birch_planks", 4);
+        b.sim.give(12, "leaf_litter", 11);
+        let s = b.snapshot();
+        assert_eq!(burn_ticks("minecraft:leaf_litter"), Some(100));
+        assert_eq!(choose_fuel(&s,"minecraft:chicken",1).as_deref(),Some("minecraft:leaf_litter"));
+        assert_eq!(choose_fuel(&s,"minecraft:raw_iron",3).as_deref(),Some("minecraft:leaf_litter"));
+        assert_eq!(choose_fuel(&s,"minecraft:raw_iron",6).as_deref(),Some("minecraft:birch_planks"));
+        assert!(!automatic_fuel("minecraft:leaf_litter","minecraft:leaf_litter"));
+        b.sim.give(12,"leaf_litter",1);
+        b.sim.give(40,"leaf_litter",20);
+        assert_eq!(choose_fuel(&b.snapshot(),"minecraft:chicken",1).as_deref(),Some("minecraft:birch_planks"));
+    }
+
+    #[test]
+    fn private_iron_run_recovers_unused_litter_and_preserves_tools_and_logs() {
+        let mut b = Bench::new();
+        for (i,(id,n)) in [("furnace",1),("raw_iron",7),("stick",2),("birch_log",2),
+            ("stone_pickaxe",1),("leaf_litter",18)].into_iter().enumerate() {
+            b.sim.give(i,id,n);
+        }
+        let args = Json::obj().with("input","raw_iron").with("output","iron_ingot")
+            .with("count",7).with("privateFurnace",true).with("cleanupAfter",true);
+        let mut ws = Workshop::default();
+        start(&mut b,&mut ws,"furnace.smelt",args).unwrap();
+        let (ok, r) = b.run(&mut ws,2200);
+        assert!(ok,"{r}");
+        let s = b.snapshot();
+        for (id,n) in [("iron_ingot",7),("furnace",1),("leaf_litter",4),("stick",2),("birch_log",2)] {
+            assert_eq!(s.count(id),n,"{id}");
+        }
     }
 
     #[test]
