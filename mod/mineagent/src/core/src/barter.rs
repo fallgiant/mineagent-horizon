@@ -31,6 +31,7 @@ struct Session {
 }
 
 struct Offer {
+    merchant: Vec3,
     sent: u64,
     gold: u32,
     pearls: u32,
@@ -236,6 +237,51 @@ fn reachable(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
         && lane(s, w, e.pos)
 }
 
+// Keep a dry escape route all the way to the pickup stance. A drop by a
+// lava lip can still overlap the player's pickup box from the inner cell.
+fn pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<BlockPos> {
+    let at = drop.block();
+    if !drop.is_finite()
+        || at.y != s.feet().y
+        || !w
+            .block(at)
+            .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+        || !crate::combat::line_of_sight(w, s.eye(), drop)
+    {
+        return None;
+    }
+    [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .map(|(x, z)| at.offset(x, 0, z))
+        .filter(|p| {
+            let d = p.bottom_center().sub(drop);
+            *p != s.feet()
+                && d.x.abs() <= 1.15
+                && d.z.abs() <= 1.15
+                && lane(s, w, p.bottom_center())
+        })
+        .min_by_key(|p| (p.dist_sqr(at), p.dist_sqr(s.feet())))
+}
+
+// A walking piglin can push us onto the lip while admiring the ingot.
+// Back off before paying, never after sending an unconfirmed interaction.
+fn spacing(s: &Snapshot, w: &dyn BlockView, merchant: Vec3) -> Option<BlockPos> {
+    let mut stance = s.clone();
+    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .map(|(x, z)| s.feet().offset(x, 0, z))
+        .filter(|p| {
+            stance.pos = p.bottom_center();
+            (1.55..=2.65).contains(&stance.pos.distance(merchant))
+                && lane(s, w, stance.pos)
+                && lane(&stance, w, merchant)
+        })
+        .min_by(|a, b| {
+            let cost = |p: BlockPos| (p.bottom_center().distance(merchant) - 2.).abs();
+            cost(*a).total_cmp(&cost(*b))
+        })
+}
+
 impl Barter {
     pub(crate) fn active(&self) -> bool {
         self.session.is_some()
@@ -299,7 +345,10 @@ impl Barter {
             return None;
         }
         let e = s.entity(session.id)?;
-        if e.uuid != session.uuid || !reachable(s, w, e) {
+        // A mobile trader may step off the interaction lane after accepting
+        // payment. Continue observing the one pending receipt, while retaining
+        // the adult, identity and threat checks. No new offer from that state.
+        if e.uuid != session.uuid || !candidate(s, w, e) {
             return None;
         }
         let step = session.advance(s, w, e)?;
@@ -334,8 +383,8 @@ impl Session {
                         d.alive
                             && d.short_kind() == "item"
                             && !o.old_drops.contains(&d.id)
-                            && d.pos.distance(e.pos) < 5.
-                            && d.pos.distance(s.pos) < 4.
+                            && (d.pos.distance(e.pos) < 5. || d.pos.distance(o.merchant) < 5.)
+                            && d.pos.distance(s.pos) < 4.5
                     })
                     .min_by(|a, b| a.pos.distance(s.pos).total_cmp(&b.pos.distance(s.pos)));
                 if let Some(d) = drop {
@@ -346,11 +395,10 @@ impl Session {
                         && o.walks < 2
                         && d.pos.block() != s.feet()
                         && d.vel.horizontal_length() < 0.08
-                        && lane(s, w, d.pos)
-                        && lane(s, w, d.pos.block().bottom_center())
+                        && let Some(stance) = pickup(s, w, d.pos)
                     {
                         o.walks += 1;
-                        return Some(walk(d.pos.block()));
+                        return Some(walk(stance));
                     }
                     return Some(observe());
                 }
@@ -360,7 +408,13 @@ impl Session {
             self.prepare_until = s.tick + 80;
             self.moves = 0;
         }
-        if self.spent >= 32 || gold == 0 || !room(s) || s.tick >= self.prepare_until {
+        if self.spent >= 32
+            || gold == 0
+            || !room(s)
+            || s.tick >= self.prepare_until
+            || !lane(s, w, e.pos)
+            || !crate::combat::line_of_sight(w, s.eye(), e.eye())
+        {
             return None;
         }
         if !MAIN.into_iter().any(|i| {
@@ -374,6 +428,13 @@ impl Session {
                 "inventory.ensure_hotbar".into(),
                 Json::obj().with("item", GOLD),
             ));
+        }
+        if s.pos.distance(e.pos) < 1.25
+            && self.moves < 3
+            && let Some(stance) = spacing(s, w, e.pos)
+        {
+            self.moves += 1;
+            return Some(walk(stance));
         }
         let aim = e.eye();
         let reach = if s.entity_reach > 0. {
@@ -407,6 +468,7 @@ impl Session {
         }
         self.spent += 1;
         self.offer = Some(Offer {
+            merchant: e.pos,
             sent: s.tick,
             gold,
             pearls,
@@ -581,5 +643,57 @@ mod tests {
             }
             assert!(!b.active());
         }
+    }
+
+    #[test]
+    fn follows_the_receipt_after_the_merchant_walks_away_but_never_pays_again() {
+        let (mut s, w, p) = scene();
+        let mut b = Barter::default();
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.interact_crosshair");
+        s.inventory[0] = Some(Item::new(GOLD, 2));
+        s.tick += 2;
+        s.entities[0].pos = Vec3::new(10.5, 64., 0.5);
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+        s.tick += 135;
+        s.entities.push(EntityInfo {
+            id: 22,
+            alive: true,
+            kind: "item".into(),
+            pos: Vec3::new(2.5, 64., 1.5),
+            ..Default::default()
+        });
+        let (action, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(action, "baritone.goto");
+        assert_eq!(args.i("x"), Some(2));
+        s.inventory[1] = Some(Item::new("quartz", 5));
+        s.tick += 6;
+        assert!(b.next(&s, &w, &p).is_none());
+        assert!(!b.active());
+    }
+
+    #[test]
+    fn stay_on_dry_inner_cell_when_recovering_a_lip_drop() {
+        let (s, mut w, _) = scene();
+        w.set(BlockPos::new(4, 63, 0), "lava");
+        let edge = Vec3::new(3.5, 64., 0.5);
+        assert!(!lane(&s, &w, edge));
+        assert_eq!(pickup(&s, &w, edge), Some(BlockPos::new(2, 64, 0)));
+        w.set(BlockPos::new(3, 63, 0), "lava");
+        assert_eq!(pickup(&s, &w, edge), None);
+        w.set(BlockPos::new(3, 64, 0), "lava");
+        assert_eq!(pickup(&s, &w, edge), None);
+    }
+
+    #[test]
+    fn make_space_before_payment_without_walking_onto_a_lava_lip() {
+        let (mut s, mut w, p) = scene();
+        s.entities[0].pos.x = 1.45;
+        let mut b = Barter::default();
+        let (t, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(args.i("x"), Some(-1));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        w.set(BlockPos::new(-2, 63, 0), "lava");
+        assert!(spacing(&s, &w, s.entities[0].pos).is_none());
     }
 }
