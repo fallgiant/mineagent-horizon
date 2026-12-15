@@ -10,6 +10,8 @@ mod ignition_replay;
 mod detour;
 #[path = "return_path.rs"]
 mod return_path;
+#[path = "deep_lake.rs"]
+mod deep_lake;
 #[path = "revisit.rs"]
 mod revisit;
 #[path = "rest.rs"]
@@ -255,6 +257,7 @@ pub(super) struct Campaign {
     timber_attempts: u8,
     detour: detour::Memory,
     trail: return_path::ReturnPath,
+    deep_lake: deep_lake::Probe,
     revisit: revisit::Revisit,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
@@ -519,6 +522,7 @@ impl Campaign {
             .with("steps", self.steps)
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
+            .with("deepLakeLegs", self.deep_lake.legs)
             .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
             .with("lakeStalls", self.lake_recovery.retries)
             .with("lakeRearmed", self.lake_rearmed)
@@ -721,6 +725,7 @@ impl Brain {
             timber_attempts: 0,
             detour: Default::default(),
             trail: Default::default(),
+            deep_lake: Default::default(),
             revisit: Default::default(),
             entry: None,
             casting: Default::default(),
@@ -843,7 +848,7 @@ impl Brain {
         let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && (matches!(self.nav_task, Some(NavTask::Mine { .. }))
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
-                    Some("stone_stair" | "prospect_level" | "change_stair_origin")));
+                    Some("stone_stair" | "prospect_level" | "change_stair_origin" | "deep_lake_probe")));
         c.trail.observe(s,w,recording);
         if recording && c.forage.allow_kitchen {
             c.forage.observe_quarry_gravel(s, w);
@@ -1768,6 +1773,7 @@ impl Brain {
         c.retries = 0;
         c.stage_failures = 0;
         c.lake_legs = 0;
+        c.deep_lake = Default::default();
         c.lake_rearmed = false;
         c.ignition_recycled = false;
         c.ignition_crafted = false;
@@ -2363,8 +2369,22 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
+            } else if seek_bank && fresh_scout && ids.contains(&"lava") && c.stationary_surveys < 2
+                && (stage.i("lakeSearchLegs").is_none() || c.survey_budget_available(stage))
+                && let Some(moves) = c.deep_lake.leg(s, w, stage, &c.trail, c.heading)
+                && let Some(last) = moves.last()
+            {
+                // Never mine toward a hidden fluid. A reachable dry bank with a
+                // verified bucket preview takes precedence on every handoff.
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "deep_lake_probe";
+                if stage.i("lakeSearchLegs").is_some() { c.lake_legs += 1; }
+                c.trail.observe(s, w, true);
             } else if c.stationary_surveys < 2 && (exit.is_some() || buried(w, origin) || origin.y < 48)
-                && let Some(moves) = c.trail.route(s,w)
+                && let Some(moves) = c.trail.route(s,w).or_else(|| {
+                    (seek_bank && origin.y <= -8).then(|| return_path::branch_ascent(s, w, &[])).flatten()
+                })
                 && let Some(last) = moves.last()
             {
                 goal = Goal::Block(last.to);
@@ -2674,9 +2694,9 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && (!precision || strategy == "cut_workshop"),
+                allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe")),
                 allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron") && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe") && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
