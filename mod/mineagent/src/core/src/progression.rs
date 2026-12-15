@@ -2045,6 +2045,34 @@ impl<'a> Survey<'a> {
             "Carry iron for the shield, buckets and ignition before climbing for boards."))
     }
 
+    // After funding a first bucket, another short vein may still leave us
+    // one or two ores short of the lake kit. Carry it into the already
+    // required search instead of losing a partial burn on furnace cleanup.
+    fn finish_lake_load(&self, due: u32) -> bool {
+        let s = self.s;
+        let ingots = s.count("iron_ingot");
+        let raw = s.count("raw_iron");
+        if !s.integrated || ingots < 3 || raw == 0 || !(1..=2).contains(&due.saturating_sub(ingots + raw))
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.health < 18. || s.food < 18
+            || self.prepared_food() < 6 || self.nutrition < TRAVEL_MINIMUM
+            || s.count("furnace") == 0 || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
+            || !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
+                && pick_tier(it.short()) >= 2 && it.durability_left().is_some_and(|uses| uses > 12))
+            || s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+            || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        { return false; }
+        let batch = due - ingots;
+        s.count("coal") + s.count("charcoal") > 0 || LOGS.iter().filter(|id| id.ends_with("_log")).any(|&log| {
+            let boards = planks(log);
+            let available = s.count(&boards);
+            let burn = workshop::burn_ticks(&boards).unwrap_or(0);
+            available * burn >= batch * 200 || (s.count(log) > 0
+                && workshop::find_recipe(s, &boards).is_some_and(|r| workshop::can_craft(r, &self.stock)
+                    && (available + r.result_count) * burn >= batch * 200))
+        })
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
@@ -2132,6 +2160,9 @@ impl<'a> Survey<'a> {
             let held = s.count("iron_ingot") + s.count("raw_iron");
             if lean && lake && s.count("raw_iron") > 0 && held < due.min(3) {
                 return Some(("iron", self.need("raw_iron", due.min(3) - s.count("iron_ingot"))));
+            }
+            if lean && lake && self.finish_lake_load(due) {
+                return Some(("iron", self.need("raw_iron", due - s.count("iron_ingot"))));
             }
             // Keep the final local pickup eligible for the full-stomach
             // exception below. Food still wins over a long iron scout.
@@ -4507,6 +4538,31 @@ mod tests {
         assert_eq!(next(&shield).s("tool"), Some("furnace.smelt"));
         s.inventory[7] = Some(Item::new("shield", 1));
         s.inventory[16] = Some(Item::new("bucket", 2));
+        assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("furnace.smelt"));
+    }
+
+    #[test]
+    fn funded_bucket_carries_two_ore_into_final_lake_batch_only_when_ready() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        s.inventory[12] = Some(Item::new("raw_iron", 2));
+        s.inventory[13] = Some(Item::new("furnace", 1));
+        s.inventory[14] = Some(Item::new("birch_log", 4));
+        s.inventory[15] = Some(Item::new("iron_ingot", 3));
+        s.recipes = vec![recipe("birch_planks", 4, &["birch_log"], 0, 0)].into();
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true).with("fastStart", true);
+        let w = GridWorld::flat();
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])), "{plan}");
+        s.inventory[14] = Some(Item::new("birch_planks", 3));
+        s.inventory[12] = Some(Item::new("raw_iron", 4));
+        let ready = go(&s, &w, a.clone());
+        assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(4), "{ready}");
+        s.inventory[12] = Some(Item::new("raw_iron", 2));
+        s.inventory[14] = Some(Item::new("birch_planks", 2));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("tool"), Some("furnace.smelt"));
+        s.inventory[14] = Some(Item::new("coal", 1));
+        s.food = 17;
         assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("furnace.smelt"));
     }
 
