@@ -361,10 +361,12 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
 }
 
 fn ingredient(kind: &str) -> &'static str {
-    if kind == "blaze" {
-        "blaze_rod"
-    } else {
-        "ender_pearl"
+    match kind {
+        "blaze" => "blaze_rod",
+        "spider" => "string",
+        "skeleton" => "arrow",
+        "chicken" => "feather",
+        _ => "ender_pearl",
     }
 }
 
@@ -416,6 +418,7 @@ pub struct Endgame {
     return_portal: Option<BlockPos>,
     last_portal_scan: Option<u64>,
     hunt: Option<Hunt>,
+    ranged_targets: Vec<(&'static str, String)>,
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
     // Targets that survived an entire combat budget should not capture
@@ -596,6 +599,125 @@ impl Endgame {
         }
     }
 
+    fn record_hunt(&mut self, s: &Snapshot, kind: &'static str, step: &Step) -> Option<()> {
+        let target = s.entity_by_uuid(step.1.s("uuid")?)?;
+        self.hunt = Some(Hunt {
+            dimension: s.dimension.clone(),
+            kind,
+            uuid: target.uuid.clone(),
+            seen: s.tick,
+            at: target.pos,
+            stock: s.count(ingredient(kind)),
+            pickup_attempts: 0,
+            old_drops: s
+                .entities
+                .iter()
+                .filter(|e| e.short_kind() == "item")
+                .map(|e| e.id)
+                .collect(),
+        });
+        Some(())
+    }
+
+    // Use a few isolated adult targets already on the route. Never scout
+    // for optional equipment, revisit a surviving target, or chase across gaps.
+    fn ranged_step(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if !s.on_ground
+            || s.health < 16.
+            || s.food < 16
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || !dry(w, s.feet())
+            || self.tracking_stronghold()
+        {
+            return None;
+        }
+        if let Some(h) = self
+            .hunt
+            .as_mut()
+            .filter(|h| matches!(h.kind, "spider" | "chicken" | "skeleton"))
+            && let Some(step) = h.pickup(s, w)
+        {
+            return Some(step);
+        }
+        let ready = crate::progression::usable_bow(s);
+        let ammo = crate::progression::ammo(s);
+        let armed = s.inventory.iter().take(36).flatten().any(|i| {
+            (i.short().ends_with("_sword") || i.short().ends_with("_axe"))
+                && crate::inventory::attack_damage(&i.id) >= 5.
+                && i.durability_left().is_none_or(|d| d > 10)
+        });
+        for (kind, need) in [
+            ("spider", !ready && s.count("string") < 3 && armed),
+            (
+                "skeleton",
+                ammo < 24
+                    && armed
+                    && s.offhand().is_some_and(|i| {
+                        i.short() == "shield" && i.durability_left().is_none_or(|d| d > 10)
+                    }),
+            ),
+            (
+                "chicken",
+                ammo < 24 && s.count("feather") < 6 && (ready || s.count("string") >= 3),
+            ),
+        ] {
+            if !need
+                || self
+                    .ranged_targets
+                    .iter()
+                    .filter(|(k, _)| *k == kind)
+                    .count()
+                    >= 4
+            {
+                continue;
+            }
+            let target = s
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.short_kind() == kind
+                        && !e.is_player
+                        && !e.tamed
+                        && !e.custom_named
+                        && !e.uuid.trim().is_empty()
+                        && e.alive
+                        && e.health.is_none_or(|v| v > 0.)
+                        && (kind != "chicken"
+                            || (!e.hostile && e.width >= 0.38 && e.height >= 0.65))
+                        && !self.ranged_targets.iter().any(|(_, uuid)| uuid == &e.uuid)
+                        && e.pos.is_finite()
+                        && e.pos.distance_sqr(s.pos) <= 100.
+                        && e.pos.block().y == s.feet().y
+                        && !s.entities.iter().any(|other| {
+                            other.uuid != e.uuid
+                                && other.alive
+                                && other.hostile
+                                && (other.pos.distance_sqr(s.pos) < 144.
+                                    || other.pos.distance_sqr(e.pos) < 100.)
+                        })
+                        && crate::combat::line_of_sight(w, s.eye(), e.eye())
+                        && (1..=24).all(|n| {
+                            dry(w, s.pos.add(e.pos.sub(s.pos).scale(n as f64 / 24.)).block())
+                        })
+                })
+                .min_by(|a, b| {
+                    a.pos
+                        .distance_sqr(s.pos)
+                        .total_cmp(&b.pos.distance_sqr(s.pos))
+                });
+            if let Some(e) = target {
+                let mut step = fight(s, kind, Some(&e.uuid), None)?;
+                step.1.set("seconds", 12);
+                self.record_hunt(s, kind, &step)?;
+                self.ranged_targets.push((kind, e.uuid.clone()));
+                return Some(step);
+            }
+        }
+        None
+    }
+
     fn acquire(&mut self, s: &Snapshot, w: &dyn BlockView, kind: &'static str) -> Option<Step> {
         if let Some(h) = self.hunt.as_mut().filter(|h| h.kind == kind)
             && let Some(step) = h.pickup(s, w)
@@ -616,22 +738,7 @@ impl Endgame {
             .filter(|(_, t)| s.tick < *t)
             .map(|(id, _)| id.as_str());
         if let Some(step) = fight(s, kind, None, skip) {
-            let target = s.entity_by_uuid(step.1.s("uuid")?)?;
-            self.hunt = Some(Hunt {
-                dimension: s.dimension.clone(),
-                kind,
-                uuid: target.uuid.clone(),
-                seen: s.tick,
-                at: target.pos,
-                stock: s.count(ingredient(kind)),
-                pickup_attempts: 0,
-                old_drops: s
-                    .entities
-                    .iter()
-                    .filter(|e| e.short_kind() == "item")
-                    .map(|e| e.id)
-                    .collect(),
-            });
+            self.record_hunt(s, kind, &step)?;
             return Some(step);
         }
         if s.dimension.trim_start_matches("minecraft:") != "the_nether" {
@@ -866,6 +973,13 @@ impl Endgame {
             return None;
         }
         self.observe(s, w);
+        if dim == "overworld"
+            && plan.b("rangedSupply") == Some(true)
+            && matches!(kind, "scout" | "enter_portal" | "locate")
+            && let Some(step) = self.ranged_step(s, w)
+        {
+            return Some(step);
+        }
         match (dim, kind) {
             ("the_end", "done")
                 if !s.entities.iter().any(|e| {
@@ -1129,6 +1243,73 @@ mod tests {
             w.set(BlockPos::new(10, y, 0), "iron_bars");
         }
         assert!(policy.crystals(&s, &w).is_none());
+    }
+
+    #[test]
+    fn ranged_opportunities_require_an_isolated_reachable_target_and_expire() {
+        let mut s = player("overworld");
+        s.inventory.push(Some(Item::new("iron_sword", 1)));
+        let mut w = GridWorld::flat();
+        let mut p = Endgame::default();
+        let plan = hint("scout").with("rangedSupply", true);
+        let mut spider = mob("spider", 8);
+        spider.pos = Vec3::new(6., 64., 0.);
+        spider.height = 0.9;
+        spider.hostile = true;
+        s.entities.push(spider.clone());
+        assert!(p.next(&s, &w, &hint("scout")).is_none());
+        w.set(BlockPos::new(3, 63, 0), "lava");
+        assert!(p.next(&s, &w, &plan).is_none());
+        w.set(BlockPos::new(3, 63, 0), "stone");
+        let mut other = spider.clone();
+        other.uuid = "danger".into();
+        s.entities.push(other);
+        assert!(p.next(&s, &w, &plan).is_none());
+        s.entities.pop();
+        for i in 0..4 {
+            s.entities[0].uuid = i.to_string();
+            if i > 0 {
+                // A vanished mob gets a short drop observation window.
+                assert_eq!(p.next(&s, &w, &plan).unwrap().0, "game.get_state");
+                s.tick += 16;
+            }
+            let (tool, args) = p.next(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(args.s("uuid"), Some(i.to_string().as_str()));
+            assert!(p.next(&s, &w, &plan).is_none());
+        }
+        s.entities[0].uuid = "fifth".into();
+        s.tick += 16;
+        assert!(p.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn collect_fresh_feathers_and_defer_skeleton_until_shielded() {
+        let mut s = player("overworld");
+        s.inventory.resize(41, None);
+        s.inventory[2] = Some(Item::new("bow", 1));
+        s.inventory[3] = Some(Item::new("iron_sword", 1));
+        let w = GridWorld::flat();
+        let mut p = Endgame::default();
+        let plan = hint("scout").with("rangedSupply", true);
+        let mut e = mob("chicken", 1);
+        e.pos = Vec3::new(4., 64., 0.);
+        e.width = 0.4;
+        e.height = 0.3;
+        s.entities.push(e);
+        assert!(p.next(&s, &w, &plan).is_none());
+        s.entities[0].height = 0.7;
+        assert_eq!(p.next(&s, &w, &plan).unwrap().1.s("uuid"), Some("1"));
+        let mut drop = mob("item", 2);
+        drop.pos = s.entities[0].pos;
+        s.entities = vec![drop];
+        assert_eq!(p.next(&s, &w, &plan).unwrap().0, "baritone.goto");
+        s.inventory[4] = Some(Item::new("feather", 1));
+        s.entities[0].kind = "skeleton".into();
+        s.entities[0].height = 1.95;
+        assert!(p.next(&s, &w, &plan).is_none());
+        s.inventory[40] = Some(Item::new("shield", 1));
+        assert_eq!(p.next(&s, &w, &plan).unwrap().1.s("uuid"), Some("2"));
     }
 
     #[test]

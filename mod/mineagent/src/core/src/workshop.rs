@@ -179,6 +179,16 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
         (3, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
             "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe" |
             "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe") => vec![1, 2, 3, 5, 8],
+        (3, 3, 6) if stride == 3 && recipe.id == "minecraft:bow" => {
+            let pattern: Vec<_> = recipe.ingredients.iter().map(|v| v.first().map(String::as_str)).collect();
+            let stick = Some("minecraft:stick");
+            let string = Some("minecraft:string");
+            if pattern == [stick, string, stick, string, stick, string] {
+                vec![2, 3, 4, 6, 8, 9]
+            } else if pattern == [string, stick, string, stick, string, stick] {
+                vec![1, 2, 4, 6, 7, 8]
+            } else { return None }
+        }
         (3, 3, 8) if stride == 3 && recipe.id == "minecraft:iron_chestplate" => vec![1, 3, 4, 5, 6, 7, 8, 9],
         (3, 3, 7) if stride == 3 && recipe.id == "minecraft:iron_leggings" => vec![1, 2, 3, 4, 6, 7, 9],
         (3, 2, 5) if stride == 3 && recipe.id == "minecraft:iron_helmet" => vec![1, 2, 3, 4, 6],
@@ -1695,6 +1705,35 @@ mod tests {
     fn start(b: &mut Bench, ws: &mut Workshop, tool: &str, args: Json) -> Result<(), (String, String)> {
         let s = b.snapshot();
         ws.start("job-1", tool, &args, &s, &b.sim.world)
+    }
+
+
+    #[test]
+    fn manual_ranged_layout_places_string_on_one_edge_and_arrows_in_a_column() {
+        let mut menu = MenuView {
+            kind: "minecraft:crafting".into(), container: 10, slots: vec![None; 46], ..Default::default()
+        };
+        let stick = "minecraft:stick";
+        let string = "minecraft:string";
+        let flint = "minecraft:flint";
+        let feather = "minecraft:feather";
+        for (i, id) in [stick, string, flint, feather].into_iter().enumerate() {
+            menu.slots[10 + i] = Some(Item::new(id, 4));
+        }
+        for (id, inputs, width, cells) in [
+            ("minecraft:bow", vec![stick,string,stick,string,stick,string], 3, vec![2,4,8,3,6,9]),
+            ("minecraft:bow", vec![string,stick,string,stick,string,stick], 3, vec![2,6,8,1,4,7]),
+            ("minecraft:arrow", vec![flint,stick,feather], 1, vec![4,1,7]),
+        ] {
+            let r = recipe(id, id, 1, &inputs, width, 3);
+            let placed = manual_recipe(&menu, &r).unwrap().into_iter().filter_map(|op| match op {
+                InvOp::ClickMenu {slot, right:true} => Some(slot),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(placed, cells);
+        }
+        let bad = recipe("minecraft:bow", "minecraft:bow", 1, &[stick, stick, stick, string, string, string], 3, 3);
+        assert!(manual_recipe(&menu, &bad).is_none());
     }
 
     #[test]

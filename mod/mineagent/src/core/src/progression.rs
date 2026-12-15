@@ -550,6 +550,8 @@ impl<'a> Survey<'a> {
             "stone_pickaxe" => &[("stone_material", 3), ("stick", 2)],
             "iron_pickaxe" => &[("iron_ingot", 3), ("stick", 2)],
             "iron_sword" => &[("iron_ingot", 2), ("stick", 1)],
+            "bow" => &[("string", 3), ("stick", 3)],
+            "arrow" => &[("feather", 1), ("flint", 1), ("stick", 1)],
             "diamond_pickaxe" => &[("diamond", 3), ("stick", 2)],
             "stick" => &[("planks", 2)],
             "crafting_table" => &[("planks", 4)],
@@ -777,6 +779,89 @@ impl<'a> Survey<'a> {
         )
     }
 
+    // Preparation is opportunistic. Never turn a shortage of feathers, string
+    // or a recipe into a second mandatory expedition.
+    fn ranged(&mut self, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let recent = || {
+            events.events.iter().rev().take_while(|e| {
+                !matches!(e.kind.as_str(), "world_left" | "world_joined") && s.millis.saturating_sub(e.at_ms) < 120_000
+            })
+        };
+        if recent().any(|e| {
+            e.kind == "mission_ended" && e.data.get("next").is_some_and(|n| n.b("optionalRanged") == Some(true))
+        }) {
+            return None;
+        }
+        let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
+        let bow = usable_bow(s);
+        let arrows = ammo(s);
+        let want_bow = !bow && stock("string") >= 3;
+        let want_arrows = (bow || want_bow) && arrows < 24 && stock("feather") > 0;
+        if !want_bow && !want_arrows {
+            return None;
+        }
+        if stock("crafting_table") == 0 && interact::nearest_block(s, self.world, "crafting_table", 5).is_none() {
+            return None;
+        }
+        // Keep one flint for portal ignition until an igniter is already ready.
+        let reserve = u32::from(
+            !s.inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .any(|i| matches!(i.short(), "flint_and_steel" | "fire_charge") && i.durability_left() != Some(0)),
+        );
+        let craft = if want_bow { "bow" } else { "arrow" };
+        let r = workshop::find_recipe(s, craft)?;
+        if (want_bow || stock("flint") > reserve) && !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock) {
+            return Some(self.craft(craft, true));
+        }
+        if stock("stick") < if want_bow { 3 } else { 1 }
+            && self.count("planks") >= 4
+            && workshop::find_recipe(s, "stick")
+                .is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock))
+        {
+            return Some(self.craft("stick", false));
+        }
+        if !self.dig
+            || !want_arrows
+            || stock("flint") > reserve
+            || recent()
+                .filter(|e| e.kind == "mission_step_started" && e.data.b("gravelTrial") == Some(true))
+                .count()
+                >= 8
+        {
+            return None;
+        }
+        // Gravel may drop itself. Verify that this one trial finished, never
+        // assume flint was obtained. Re-read inventory before crafting.
+        let mut trial = self.gather(&["gravel"], "flint");
+        let pos = trial.get("observedAt")?.as_array()?;
+        let p = BlockPos::new(
+            pos.first()?.as_i64()? as i32,
+            pos.get(1)?.as_i64()? as i32,
+            pos.get(2)?.as_i64()? as i32,
+        );
+        if p.dist_sqr(s.feet()) > 16 || p.y < s.feet().y || !crate::clear_area::visible_target(self.world, s.eye(), p) {
+            return None;
+        }
+        let air = Json::obj()
+            .with("kind", "block")
+            .with("block", "air")
+            .with("dimension", s.dimension.as_str())
+            .with("x", p.x)
+            .with("y", p.y)
+            .with("z", p.z);
+        trial.set("verify", vec![air]);
+        trial.set("gravelTrial", true);
+        trial.set(
+            "reason",
+            "Try exposed gravel for flint. Check actual drops before budgeting arrows.",
+        );
+        Some(trial)
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         let missing_armor =
@@ -931,6 +1016,20 @@ impl<'a> Survey<'a> {
     }
 }
 
+pub(crate) fn usable_bow(s: &Snapshot) -> bool {
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .any(|i| i.short() == "bow" && i.count > 0 && i.durability_left().is_none_or(|n| n > 3))
+}
+pub(crate) fn ammo(s: &Snapshot) -> u32 {
+    ["arrow", "spectral_arrow", "tipped_arrow"]
+        .into_iter()
+        .map(|id| s.count(id))
+        .sum()
+}
+
 fn invalid(reason: &str) -> Json {
     Json::obj().with("error", "invalid_arguments").with("message", reason)
 }
@@ -1013,7 +1112,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 || nearby.next().is_some()
         });
     let done = advice("done", "Current observations satisfy the requested milestone.", &[]);
-    let (stage, mut next) = if s.dead || s.health <= 0.0 {
+    let (mut stage, mut next) = if s.dead || s.health <= 0.0 {
         (
             "recover",
             advice(
@@ -1175,6 +1274,29 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next=extra.with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
     }
+    if goal == "dragon"
+        && dim == "overworld"
+        && survey.pinned
+        && s.health >= 16.
+        && s.food >= 16
+        && s.on_ground
+        && !s.in_water
+        && survey.nutrition >= TRAVEL_MINIMUM
+        && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 2
+        && matches!(
+            next.s("kind"),
+            Some("scout" | "enter_portal" | "locate" | "enter_end" | "activate_portal")
+        )
+    {
+        if let Some(step) = survey.ranged(events) {
+            next = step.with("optionalRanged", true);
+            stage = "ranged";
+        } else if matches!(next.s("kind"), Some("scout" | "enter_portal" | "locate")) {
+            // A hint on the original action lets the executor fall through to
+            // ordinary exploration when a target is absent or a hunt expires.
+            next.set("rangedSupply", true);
+        }
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -1219,6 +1341,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         .with("hunger", s.food)
         .with("carriedNutrition", survey.nutrition)
         .with("pickTier", survey.tier)
+        .with("usableBow", usable_bow(s))
+        .with("arrows", ammo(s))
         .with("eyes", eyes)
         .with("eyeTarget", target)
         .with("pearls", s.count("ender_pearl"))
@@ -1833,6 +1957,95 @@ mod tests {
         ev.push("world_left", 4, Json::obj());
         ev.push("world_joined", 5, Json::obj());
         assert!(!check(&s, &ev));
+    }
+
+
+    fn ranged_inventory() -> Snapshot {
+        let mut s = snapshot(&[
+            ("bread", 4),
+            ("ender_eye", 14),
+            ("crafting_table", 1),
+            ("stick", 8),
+            ("string", 3),
+            ("feather", 5),
+            ("flint", 2),
+        ]);
+        s.recipes = vec![
+            recipe(
+                "bow",
+                1,
+                &["stick", "string", "stick", "string", "stick", "string"],
+                3,
+                3,
+            ),
+            recipe("arrow", 4, &["flint", "stick", "feather"], 1, 3),
+        ]
+        .into();
+        s
+    }
+
+    #[test]
+    fn ranged_replans_after_verified_bow_and_arrow_batches_and_reserves_ignition() {
+        let mut s = ranged_inventory();
+        let w = GridWorld::flat();
+        let a = args("dragon").with("pinnedGather", true);
+        let step = |s: &Snapshot| next(&go(s, &w, a.clone())).clone();
+        assert_eq!(step(&s).get("arguments").unwrap().s("item"), Some("minecraft:bow"));
+        s.inventory[4] = Some(Item::new("bow", 1));
+        s.inventory[7] = Some(Item::new("arrow", 6));
+        let arrow = step(&s);
+        assert_eq!(arrow.get("arguments").unwrap().s("item"), Some("minecraft:arrow"));
+        assert_eq!(arrow.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(10));
+        s.inventory[6] = Some(Item::new("flint", 1));
+        assert_eq!(step(&s).s("kind"), Some("locate"));
+        s.inventory[8] = Some(Item::new("flint_and_steel", 1));
+        assert_eq!(step(&s).s("kind"), Some("craft"));
+        s.inventory[9] = Some(Item::new("spectral_arrow", 18));
+        assert_eq!(step(&s).s("kind"), Some("locate"));
+    }
+
+    #[test]
+    fn optional_ranged_never_overrides_safety_or_retries_a_failed_workshop() {
+        let mut s = ranged_inventory();
+        let w = GridWorld::flat();
+        let a = args("dragon").with("pinnedGather", true);
+        let mut events = EventStore::new("qa".into());
+        let failed = next(&go(&s, &w, a.clone())).clone();
+        events.push("mission_ended", 0, Json::obj().with("next", failed));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("locate"));
+        s.on_fire = true;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("escape"));
+        s.on_fire = false;
+        s.recipes = vec![].into();
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("locate"));
+        s = ranged_inventory();
+        s.inventory[2] = None;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("locate"));
+        assert_eq!(next(&go(&s, &w, args("dragon"))).b("rangedSupply"), None);
+    }
+
+    #[test]
+    fn gravel_trials_need_permission_and_never_count_unobserved_flint() {
+        let mut s = ranged_inventory();
+        s.inventory[4] = Some(Item::new("bow", 1));
+        s.inventory[6] = None;
+        let mut w = GridWorld::flat();
+        w.set(s.feet().offset(2, 0, 0), "gravel");
+        let a = args("dragon").with("pinnedGather", true);
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("locate"));
+        let a = a.with("allowBreak", true);
+        let mut events = EventStore::new("qa".into());
+        for _ in 0..8 {
+            let step = next(&plan(&s, &w, &events, &a)).clone();
+            assert_eq!(step.s("kind"), Some("gather"), "{step}");
+            assert_eq!(
+                step.get("verify").unwrap().as_array().unwrap()[0].s("kind"),
+                Some("block")
+            );
+            events.push("mission_step_started", 0, step);
+        }
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("locate"));
+        assert_eq!(s.count("flint"), 0);
     }
 
     #[test]
