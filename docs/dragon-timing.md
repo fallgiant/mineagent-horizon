@@ -1,0 +1,31 @@
+# First landing timing in Horizon
+
+**No zero-cycle win has been verified.** Supplied trial 8 recorded one bed hit during descent and one during the first perch. Trial 9 showed that the pillar can shield an iron-equipped player during a descent hit. Neither trial establishes an unaided win.
+
+## What the server does
+
+Source references below use Horizon revision `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, relative to `crates/horizon-client/src/game/`.
+
+- `mobs/dragon.rs` lines 378–391, 2305–2307 and 2521–2675. A completed holding path rolls for landing with probability 1/(live crystals + 3). Phase 2 chooses an approach on the far side from the player near the egg. Phase 3 targets the motion-blocking podium height and switches to scanning inside one block. Each attempt needs a fresh track of the actual descent.
+- `blocks/respawn_anchor.rs` lines 340–396 and `mobs/dragon.rs` lines 939–1088 and 1136–1169. The blast starts at the bed head center. For a part within ten blocks, let `p = (1 − distance / 10) × exposure`. Head and neck each receive a candidate damage value of `1 + 35 × p × (1 + p)`. Other parts receive one quarter plus at most one. The dragon shares a damage cooldown across parts. Within the protected interval only an increase over the previous hit counts. Adding head and neck damage would double-count the blast.
+- `mobs/dragon.rs` lines 1047–1088, 2935 and 2984–2986. An airborne lethal hit starts dying flight at 1 HP. A zero cycle needs that transition or death before phases 5–7. More than 50 cumulative sitting damage requests takeoff, so an ordinary first-perch finish needs substantial prior damage. The threshold-crossing hit can still kill. A linked crystal can restore one HP every ten ticks.
+- Scanning turns toward a nearby player and can transition to attacking after 25 ticks. After 40 attacking ticks the dragon enters flaming. At flaming tick 10 a radius-five cloud forms 2.5 blocks beyond the head horizontally, projected down to terrain (`mobs/dragon.rs` lines 2710–2820). Escapes should use observed cloud geometry. A phase change alone cannot prove the player is inside it.
+
+## What was observed
+
+Run `python3 -B tools/qa/cycle_review.py TRIAL.jsonl --samples` on the completed supplied trace. Witness ticks and native part requests are asynchronous. Both trials had 2–5 tick observation brackets with a median of 3. Keep phase-straddling requests out of click attribution.
+
+| Trial | First landing tick | First perch tick | Evidence |
+|---|---:|---:|---|
+| 8, diamond, rim | 4726 | 4923 | First bed visible at 4879, absent at 4908 with 39.19 HP lost by the dragon. Second visible at 4923, absent at 4936 with 41.79 HP lost. Player lost 5.25 HP per use, then died. |
+| 9, iron, pillar | 1546 | 1760 | First bed visible at 1695, absent at 1713. Boss HP stayed at 200 until the next observation at 1715 showed 175.24. Player lost 1.37 HP. Water recovery disrupted the second setup. |
+
+## Is there enough time?
+
+Trial 8 had 197 ticks from landing start to first perch, but the closest phase-2 sample was still 23 blocks from the twelve nominal bed heads. The first recorded phase-3 request within ten blocks of any of those heads was at 4842. Within six blocks it was 4875, leaving 48 ticks for a maximum of five uses at the controller's 11-tick spacing. Six uses require at least 55 ticks. Five hits would need to average over 40 damage with healing.
+
+An optimistic replay illustrates the constraint. At each phase-3 request whose read finished before 4923, take the closer part of a valid head/neck pair, assume full exposure and use the formula above. Maximize summed damage at request ticks at least 11 apart, using at most six beds. For the four cardinal heads at radius four and eight corner heads at offsets (±2, ±3) or (±3, ±2), all at the observed bed layer, allowing instantaneous site changes gives **121.0** damage inside 4.2 blocks, **152.8** inside six and **181.9** inside ten. These are sampled geometry estimates. They ignore healing, placement time, blocked sites and missed observations, and changing a blast changes subsequent flight. They cannot rule out a better unsampled pass.
+
+The strongest experiment is a higher bed with its foot on the pillar cap and head projecting outward. The same replay at one fixed head one block east of center, three blocks above trial 8's bed layer, gave **236.0** nominal damage across requests 4853, 4864, 4875, 4886, 4902 and 4915 inside six blocks. This is a hypothesis for a separate supplied trial. Verify legal access to the cap's top face, survival cover at the elevated stance, bed receipt and repeatability before using it. The head must be replaceable and inside the border (`crates/horizon-world/src/level/place.rs` lines 377–386). A bed placed before the landing target locks may change the podium height. The dragon can also destroy blocks intersecting its head, neck or body (`mobs/dragon/walls.rs`).
+
+Keep a lower, pillar-covered fallback. Evaluate it separately from raised setups and require the independent boss, inventory, crystal, survival and saved-credits checks for every claimed win.
