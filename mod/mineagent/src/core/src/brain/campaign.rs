@@ -2379,6 +2379,20 @@ impl Brain {
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout")
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+        // A conventional frame still needs ignition after lake scouting
+        // expires. Reuse the dry gravel routes without charging or reviving
+        // the optional lava survey. Active gravel recycling runs first.
+        let seek_flint = fresh_scout && !seek_lake && ids.as_slice() == ["gravel"]
+            && next.b("forFlint") == Some(true) && stage.s("goal") == Some("credits")
+            && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
+            && s.integrated && s.in_world && !s.creative && !s.dead && s.on_ground
+            && !s.in_water && !s.in_lava && !s.on_fire && s.health > 10. && s.food > 10
+            && s.inventory.iter().take(36).any(Option::is_none)
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            && s.count("obsidian") >= 10 && s.count("iron_ingot") > 0 && s.count("flint") == 0
+            && crate::speedcast::igniter(s).is_none();
+        let bank_search = seek_lake || seek_flint;
         if fresh_scout && ids.iter().any(|id| id.ends_with("_log"))
             && (c.stair_exit.as_ref().is_some_and(|(dim, p)| *dim == s.dimension && p.y > origin.y)
                 || buried(w, origin))
@@ -2388,7 +2402,7 @@ impl Brain {
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
-        } else if fresh_scout && seek_lake && ids.as_slice() == ["gravel"]
+        } else if fresh_scout && bank_search && ids.as_slice() == ["gravel"]
             && let Some(moves) = c.forage.quarry_gravel(s, w)
             && let Some(last) = moves.last()
         {
@@ -2423,7 +2437,7 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "tree_waypoint";
-        } else if (food_search || barren || seek_lake
+        } else if (food_search || barren || bank_search
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (origin.y < 48 || buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
             || seek_bank)
@@ -2457,7 +2471,7 @@ impl Brain {
                 c.trail.observe(s, w, true);
             } else if c.stationary_surveys < 2 && (exit.is_some() || buried(w, origin) || origin.y < 48)
                 && let Some(moves) = c.trail.route(s,w).or_else(|| {
-                    (seek_bank && origin.y <= -8).then(|| return_path::branch_ascent(s, w, &[])).flatten()
+                    (seek_flint || seek_bank && origin.y <= -8).then(|| return_path::branch_ascent(s, w, &[])).flatten()
                 })
                 && let Some(last) = moves.last()
             {
@@ -2511,14 +2525,14 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
-            } else if seek_lake && !food_search && exit.is_none() && c.stationary_surveys < 2
+            } else if bank_search && !food_search && exit.is_none() && c.stationary_surveys < 2
                 && ids.len()==1 && let Some(moves) = c.forage.bank_route(s,w,ids[0])
                 && let Some(last) = moves.last()
             {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = if ids[0]=="gravel" { "approach_gravel" } else { "approach_bank" };
-            } else if seek_lake && !food_search && exit.is_none() && c.stationary_surveys < 2
+            } else if bank_search && !food_search && exit.is_none() && c.stationary_surveys < 2
                 && ids.as_slice() == ["gravel"]
                 && let Some(moves) = c.forage.gravel_valley(s, w)
                 && let Some(last) = moves.last()
@@ -2526,7 +2540,7 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "survey_gravel_valley";
-            } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
+            } else if let Some(p) = (food_search || barren || bank_search || seek_bank)
                 .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
                 } else {
@@ -2686,7 +2700,7 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = surface_walk.is_some() || ((food_search || seek_lake
+        let precision = surface_walk.is_some() || ((food_search || bank_search
             || ids.iter().any(|v| v.ends_with("_log"))
             || ids.contains(&"water")
             || ids.contains(&"lava"))
@@ -2770,7 +2784,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe")),
                 allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe") && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe") && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -5268,6 +5282,65 @@ mod tests {
         sim.pos.x += 4.;
         b.scout(&mut c,&sim.snapshot(),&sim.world,&stage,&hint);
         assert_eq!(c.stationary_surveys,0);
+    }
+
+    #[test]
+    fn conventional_ignition_leaves_a_low_dogleg_after_a_history_free_restart() {
+        for dx in [-1,1] {
+            let (mut b,mut s,mut w)=fixture();
+            let f=BlockPos::new(0,52,0);
+            s.pos=f.bottom_center();
+            s.integrated=true;
+            for (slot,id,n) in [(0,"obsidian",10),(1,"iron_ingot",1),(2,"diamond_pickaxe",1)]{
+                s.inventory[slot]=Some(Item::new(id,n));
+            }
+            // Two low level turns before the old staircase. The gravel
+            // behind the rock is not a visible destination.
+            for (x,y,z,h) in [(0,0,0,2),(0,0,-1,2),(dx,0,-1,3),(dx,1,-2,3),
+                (dx,2,-3,2),(dx,2,-4,3),(dx,3,-5,3),(dx,4,-6,3)] {
+                for up in 0..h {w.set(f.offset(x,y+up,z),"air");}
+            }
+            w.set(f.offset(-dx,0,-7),"gravel");
+            w.set(f.offset(0,-3,-1),"water");
+            let stage=goal("credits").with("freshWorld",true).with("lakeSearchLegs",0);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.lake_legs=48;
+            c.last=Json::obj();
+            let next=Json::obj().with("kind","scout").with("forFlint",true)
+                .with("rangedSupply",true).with("lookFor",vec!["gravel"]);
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy"),Some("leave_stone_stair"));
+            assert_eq!(b.nav.goal,Some(Goal::Block(f.offset(dx,2,-3))));
+            assert_eq!(b.nav.moves.len(),4);
+            assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert_eq!(c.lake_legs,48);
+        }
+    }
+
+    #[test]
+    fn conventional_ignition_takes_a_visible_gravel_bank_without_rearming_lakes() {
+        let (mut b,mut s,mut w)=fixture();
+        s.integrated=true;
+        s.block_reach=4.5;
+        s.inventory[0]=Some(Item::new("obsidian",10));
+        s.inventory[1]=Some(Item::new("iron_ingot",1));
+        s.inventory[2]=Some(Item::new("diamond_pickaxe",1));
+        let p=s.feet().offset(16,0,0);
+        w.set(p,"gravel");
+        w.set(p.up(),"gravel");
+        let stage=goal("credits").with("freshWorld",true).with("surveyLakes",false);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c=b.campaign.take().unwrap();
+        c.last=Json::obj();
+        let hint=Json::obj().with("kind","scout").with("lookFor",vec!["gravel"]).with("forFlint",true);
+        b.scout(&mut c,&s,&w,&stage,&hint);
+        assert_eq!(c.last.s("strategy"),Some("approach_gravel"));
+        assert!(matches!(b.nav.goal,Some(Goal::Block(q)) if q.dist_sqr(p)<=5));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        assert_eq!(c.lake_legs,0);
+        assert!(!c.survey_lakes(&stage));
     }
 
     #[test]
