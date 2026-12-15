@@ -226,9 +226,12 @@ impl Brain {
         let Some(mut c) = self.campaign.take() else {
             return;
         };
+        c.endgame.observe(s, w);
         c.forage.observe(s);
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
-            dim != &s.dimension || s.dead || s.feet().dist_sqr(*p) > 16 * 16
+            dim != &s.dimension
+                || s.dead
+                || s.feet().dist_sqr(*p) > 64 * 64
                 || (s.on_ground && s.feet().y >= p.y && c.last.s("strategy") != Some("stone_stair"))
         }) {
             c.stair_exit = None;
@@ -271,14 +274,12 @@ impl Brain {
         // A newly planned path could include a vertical dig. Stop and
         // resurvey before allowing a replacement route to issue inputs.
         if c.phase == "exploring"
-            && c.last.s("strategy") == Some("stone_stair")
+            && matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step"))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || self
-                    .nav
-                    .moves
-                    .get(self.nav.index)
-                    .is_some_and(|m| m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())))
+                || self.nav.moves.get(self.nav.index).is_some_and(|m| {
+                    m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())
+                }))
         {
             self.nav.stop();
             self.nav_task = None;
@@ -295,7 +296,10 @@ impl Brain {
             // A visible stone face below the lip is not necessarily a
             // reachable work site. Finish the short protected stair first.
             if c.phase == "exploring"
-                && !matches!(c.last.s("strategy"), Some("stone_stair" | "leave_stone_stair" | "change_stair_origin"))
+                && !matches!(
+                    c.last.s("strategy"),
+                    Some("stone_stair" | "leave_stone_stair" | "cut_return_step" | "change_stair_origin")
+                )
                 && let Some(ids) = c
                     .last
                     .get("next")
@@ -318,6 +322,13 @@ impl Brain {
                         }
                     }
                 }
+            }
+            if c.phase == "exploring"
+                && c.last.s("strategy") == Some("surface_forage")
+                && s.on_ground
+                && crate::forage::hunt_available(s, w)
+            {
+                found = true;
             }
             if found || self.nav.replans > 2 || s.millis > c.next + 12000 {
                 if !found {
@@ -431,12 +442,25 @@ impl Brain {
                     return None;
                 }
                 let mut rejected = None;
+                // If a meal is visible at the stone survey, secure it before
+                // descending. An explicit resource mission must stay on task.
+                let before_mining = credits
+                    && next.s("kind") == Some("scout")
+                    && next
+                        .get("lookFor")
+                        .and_then(Json::as_array)
+                        .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some("stone")))
+                    && !s
+                        .inventory
+                        .iter()
+                        .flatten()
+                        .any(|i| i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
                 let forage = matches!(next.s("kind"), Some("forage" | "select_food"))
                     || (s.food <= 10 && !matches!(next.s("kind"), Some("done" | "dragon" | "escape")));
                 if (boundary || reason == "needs_assistance" || s.food <= 10)
                     && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
                 {
-                    let action = if forage {
+                    let action = if forage || before_mining {
                         c.forage.next(s, w)
                     } else if next.s("kind") == Some("build_portal") {
                         crate::portal::next(s, w)
@@ -451,7 +475,7 @@ impl Brain {
                         if let Some(error) = r.s("error") {
                             rejected = Some(error.to_string());
                         } else {
-                            c.phase = if forage { "foraging" } else { "endgame" };
+                            c.phase = if forage || before_mining { "foraging" } else { "endgame" };
                             return None;
                         }
                     }
@@ -480,7 +504,12 @@ impl Brain {
                     return Some("inventory_full");
                 }
                 if stage.b("explore").unwrap_or(true) {
-                    self.scout(c, s, w, &stage, &next);
+                    if forage && !matches!(next.s("kind"), Some("forage" | "select_food")) {
+                        // An interrupted ore mission may still carry an ore hint.
+                        self.scout(c, s, w, &stage, &Json::obj().with("kind", "forage"));
+                    } else {
+                        self.scout(c, s, w, &stage, &next);
+                    }
                     return None;
                 }
                 c.phase = "retrying";
@@ -492,6 +521,9 @@ impl Brain {
         }
         c.attempts += 1;
         let mut args = stage.with("pinnedGather", true);
+        if c.endgame.tracking_stronghold() && (credits || args.s("goal") == Some("dragon")) {
+            args.set("eyeReserve", 0);
+        }
         if credits {
             args.set("goal", "dragon");
             if args.get("allowBreak").is_none() {
@@ -723,21 +755,42 @@ impl Brain {
             z: origin.z + (angle.sin() * span).round() as i32,
         };
         let mut strategy = "change_bearing";
+        let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
+        let mut return_step = None;
         if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
             // The fountain is on the central island. Looking for it should
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
-        } else if matches!(next.s("kind"), Some("forage" | "select_food"))
-            && let Some((dim, exit)) = &c.stair_exit
-            && dim == &s.dimension && exit.y > origin.y && footing(w, *exit)
-            && c.retries <= 3
-        {
-            // An XZ goal can be satisfied by tunnelling at the current
-            // elevation. Retrace the open stair to daylight before choosing
-            // a horizontal food-search bearing.
-            goal = Goal::Block(*exit);
-            strategy = "leave_stone_stair";
+        } else if food_search && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+            // Never let a failed food search become a horizontal strip mine.
+            // Prefer the open stair. A missing tread can strand us one block
+            // below it after mining, so test a reachable route before use.
+            let exit = c
+                .stair_exit
+                .as_ref()
+                .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
+                .map(|(_, p)| *p);
+            if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p)) {
+                goal = Goal::Block(p);
+                strategy = "leave_stone_stair";
+            } else if allow_break
+                && (exit.is_some() || buried(w, origin))
+                && let Some(m) = upwards_step(s, w, c.heading, exit)
+            {
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "cut_return_step";
+            } else if let Some(p) = forage_stance(s, w, c.heading, span, exit) {
+                goal = Goal::Block(p);
+                strategy = "surface_forage";
+            } else {
+                // Unknown, enclosed or swimming: do not chase a random XZ
+                // bearing. Reassess after the normal campaign backoff.
+                c.last.set("strategy", "no_dry_forage_route");
+                c.phase = "retrying";
+                return;
+            }
         } else if next.s("kind") == Some("build_portal")
             && let Some(p) = portal_site(s, w, c.heading)
         {
@@ -749,7 +802,9 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "change_mining_face";
-        } else if ids.contains(&"stone") && c.retries >= 2 && c.retries.is_multiple_of(2)
+        } else if ids.contains(&"stone")
+            && c.retries >= 2
+            && c.retries.is_multiple_of(2)
             && let Some(p) = change_stair_origin(s, w, c.heading)
         {
             // A turn alone cannot fix a blocked attack ray from the same
@@ -773,15 +828,27 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = matches!(
-            strategy,
-            "relocate_portal" | "change_mining_face" | "approach_resource" | "find_fountain" | "leave_stone_stair" | "change_stair_origin"
-        );
+        let precision = (food_search && return_step.is_none())
+            || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
+            || matches!(
+                strategy,
+                "relocate_portal"
+                    | "change_mining_face"
+                    | "approach_resource"
+                    | "find_fountain"
+                    | "leave_stone_stair"
+                    | "change_stair_origin"
+            );
         let stair = strategy == "stone_stair";
         let mut protected = Vec::new();
         let mut stair_moves = Vec::new();
         if stair && let Goal::Block(end) = goal {
-            c.stair_exit = Some((s.dimension.clone(), origin));
+            if c.stair_exit
+                .as_ref()
+                .is_none_or(|(dim, p)| dim != &s.dimension || p.y < origin.y)
+            {
+                c.stair_exit = Some((s.dimension.clone(), origin));
+            }
             // Protect every tread, including the origin and the final seam.
             // Pin the exact adjacent cuts. A cheaper unrestricted route
             // can otherwise walk over this column and mine downwards.
@@ -812,8 +879,8 @@ impl Brain {
             goal,
             NavSettings {
                 allow_break: allow_break && !precision,
-                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair,
-                allow_sprint: !stair,
+                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
+                allow_sprint: !stair && !food_search,
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -824,7 +891,10 @@ impl Brain {
                 ..Default::default()
             },
         );
-        if stair {
+        if let Some(m) = return_step {
+            self.nav.moves = vec![m];
+            self.nav.segment_complete = true;
+        } else if stair {
             self.nav.moves = stair_moves;
             self.nav.segment_complete = true;
         }
@@ -886,6 +956,125 @@ fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos
                 }) {
                     return Some(p);
                 }
+            }
+        }
+    }
+    None
+}
+
+fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
+    let cost = |_: &crate::blocks::BlockInfo| None;
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    crate::path::plan(&ctx, start, &Goal::Block(end), 320).complete
+}
+
+fn soil_or_rock(id: &str) -> bool {
+    matches!(
+        id,
+        "grass_block"
+            | "dirt"
+            | "coarse_dirt"
+            | "rooted_dirt"
+            | "podzol"
+            | "mycelium"
+            | "stone"
+            | "deepslate"
+            | "granite"
+            | "diorite"
+            | "andesite"
+            | "tuff"
+            | "clay"
+    )
+}
+
+fn buried(w: &dyn BlockView, p: BlockPos) -> bool {
+    (2..=7).any(|y| w.block(p.offset(0, y, 0)).is_some_and(|b| soil_or_rock(&b.id)))
+}
+
+// Pin exactly one rising move. The next decision is based on the real
+// excavated space. Never cut support, mine through a build, release fluid,
+// or open an unstable roof in order to recover from a food search.
+fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<BlockPos>) -> Option<crate::path::Move> {
+    let origin = s.feet();
+    if !s.on_ground || s.health < 6. || !footing(w, origin) {
+        return None;
+    }
+    let cost = |b: &crate::blocks::BlockInfo| {
+        (soil_or_rock(&b.id) && !b.avoid_break && !b.falls)
+            .then(|| inventory::best_break_ticks(s, b))
+            .flatten()
+    };
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    ctx.max_fall = 1;
+    let mut moves = Vec::new();
+    ctx.neighbours(origin, &mut moves);
+    let len = moves.len().max(1);
+    moves.rotate_left(heading as usize % len);
+    moves
+        .into_iter()
+        .filter(|m| {
+            m.kind == crate::path::MoveKind::Ascend
+                && m.place.is_none()
+                && w.block(m.to.down())
+                    .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
+                && !s
+                    .entities
+                    .iter()
+                    .any(|e| e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 36.)
+                && [m.from.up().up(), m.to.up(), m.to].iter().all(|&q| {
+                    w.block(q)
+                        .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+                })
+        })
+        .min_by_key(|m| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to))))
+}
+
+// Check actual elevations along several bearings. Do not target a basement
+// when a hilltop sits directly above it, and keep each leg short enough
+// to spot animals before they leave the loaded neighbourhood.
+fn forage_stance(s: &Snapshot, w: &dyn BlockView, heading: u32, span: f64, exit: Option<BlockPos>) -> Option<BlockPos> {
+    let origin = s.feet();
+    let underground = exit.is_some() || buried(w, origin);
+    for radius in [span.min(14.), 6., 3.] {
+        let mut candidates = Vec::new();
+        for i in 0..8 {
+            // Rotating by a constant angle every leg traces a small circle.
+            // Hold a bearing over three surveys, then turn to fresh terrain.
+            let theta = ((heading - 1) / 3) as f64 * 0.63 + i as f64 * std::f64::consts::FRAC_PI_4;
+            let (dx, dz) = (
+                (radius * theta.cos()).round() as i32,
+                (radius * theta.sin()).round() as i32,
+            );
+            for dy in (if underground { 0 } else { -3 }..=5).rev() {
+                let p = origin.offset(dx, dy, dz);
+                if !footing(w, p)
+                    || s.entities
+                        .iter()
+                        .any(|e| e.hostile && e.alive && e.pos.distance_sqr(p.center()) < 64.)
+                {
+                    continue;
+                }
+                if !buried(w, p) || underground && dy > 0 {
+                    candidates.push(p);
+                    break;
+                }
+            }
+        }
+        if underground {
+            candidates.sort_by_key(|p| -p.y);
+        }
+        for p in candidates.into_iter().take(3) {
+            if dry_route(w, origin, p) {
+                return Some(p);
             }
         }
     }
@@ -991,6 +1180,9 @@ fn resource_direction(
     dig: bool,
     heading: u32,
 ) -> Option<(Goal, &'static str)> {
+    if let Some(route) = super::prospect::route(s, w, ids, dig, heading) {
+        return Some(route);
+    }
     let diamond = ids
         .iter()
         .any(|v| matches!(*v, "diamond_ore" | "deepslate_diamond_ore"));
@@ -1378,7 +1570,9 @@ mod tests {
         let stage = goal("credits");
         start(&mut b, &s, &sim.world, stage.clone());
         let mut c = b.campaign.take().unwrap();
-        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["stone", "cobblestone"]);
+        let hint = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["stone", "cobblestone"]);
         c.last = Json::obj().with("next", hint.clone());
         b.scout(&mut c, &s, &sim.world, &stage, &hint);
         assert_eq!(c.last.s("strategy"), Some("stone_stair"));
@@ -1405,7 +1599,9 @@ mod tests {
         }
         assert_eq!(sim.snapshot().feet(), end, "{:?} {}", sim.pos, b.nav.status());
         assert!(protected.iter().all(|r| sim.world.block(r.min).unwrap().standable()));
-        let args = resource("cobblestone").with("allowBreak", true).with("pinnedGather", true);
+        let args = resource("cobblestone")
+            .with("allowBreak", true)
+            .with("pinnedGather", true);
         let plan = crate::progression::plan(&sim.snapshot(), &sim.world, &b.events, &args);
         assert_eq!(plan.get("next").unwrap().s("tool"), Some("baritone.mine"), "{plan}");
 
@@ -1417,7 +1613,9 @@ mod tests {
         let mut c = b.campaign.take().unwrap();
         c.retries = 1;
         c.last = Json::obj();
-        let hint = Json::obj().with("kind", "forage").with("lookFor", vec!["carrots", "wheat"]);
+        let hint = Json::obj()
+            .with("kind", "forage")
+            .with("lookFor", vec!["carrots", "wheat"]);
         b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
         assert_eq!(c.last.s("strategy"), Some("leave_stone_stair"));
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
@@ -1434,6 +1632,142 @@ mod tests {
     }
 
     #[test]
+    fn food_search_recovers_from_a_missing_tread_after_repeated_failures() {
+        let mut sim = soil_lane(4);
+        let start_pos = BlockPos::new(0, 60, 0);
+        sim.pos = start_pos.bottom_center();
+        sim.world.set(start_pos, "air");
+        sim.world.set(start_pos.up(), "air");
+        let mut b = Brain::new("qa", "session".into());
+        let stage = goal("credits");
+        start(&mut b, &sim.snapshot(), &sim.world, stage.clone());
+        let hint = Json::obj().with("kind", "forage");
+        for i in 0..4 {
+            let mut c = b.campaign.take().unwrap();
+            c.retries = 9;
+            if i == 0 {
+                c.stair_exit = Some((sim.snapshot().dimension.clone(), BlockPos::new(4, 64, 0)));
+            }
+            c.last = Json::obj().with("next", hint.clone());
+            let old = sim.snapshot().feet();
+            b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
+            if i < 3 {
+                assert_eq!(
+                    c.last.s("strategy"),
+                    Some("cut_return_step"),
+                    "i={i} old={old:?} {}",
+                    c.last
+                );
+                assert_eq!(b.nav.moves.len(), 1);
+                let m = &b.nav.moves[0];
+                assert_eq!(m.kind, crate::path::MoveKind::Ascend);
+                assert!(m.breaks.iter().all(|p| p.y > old.y));
+            } else {
+                assert_eq!(c.last.s("strategy"), Some("leave_stone_stair"));
+                assert!(!b.nav.settings.allow_break);
+            }
+            b.campaign = Some(c);
+            for _ in 0..180 {
+                let controls = b.tick(&sim.snapshot(), &sim.world);
+                sim.apply(&controls);
+                if b.nav_task.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(sim.snapshot().feet().y, old.y + 1, "{} {:?}", b.nav.status(), sim.pos);
+            assert!(sim.world.block(old.down()).unwrap().standable());
+        }
+        assert_eq!(sim.snapshot().feet().y, 64);
+    }
+
+    #[test]
+    fn food_scout_never_digs_through_a_build_fluid_or_unapproved_terrain() {
+        for (allow, roof) in [
+            (false, "dirt"),
+            (true, "furnace"),
+            (true, "lava"),
+            (true, "sand"),
+            (true, "water"),
+        ] {
+            let (mut b, s, mut w) = fixture();
+            for x in -16..=16 {
+                for z in -16..=16 {
+                    for y in 64..=67 {
+                        w.set(BlockPos::new(x, y, z), "dirt");
+                    }
+                }
+            }
+            w.set(s.feet(), "air");
+            w.set(s.feet().up(), "air");
+            w.set(s.feet().up().up(), roof);
+            let stage = goal("credits").with("allowBreak", allow);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.stair_exit = Some((s.dimension.clone(), s.feet().offset(4, 4, 0)));
+            let hint = Json::obj().with("kind", "forage");
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert!(b.nav_task.is_none(), "{roof} {}", c.last);
+        }
+    }
+
+    #[test]
+    fn forage_on_open_ground_uses_a_dry_height_specific_goal() {
+        let (mut b, s, w) = fixture();
+        let stage = goal("credits");
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        let hint = Json::obj().with("kind", "forage");
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        assert_eq!(c.last.s("strategy"), Some("surface_forage"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        assert_eq!(
+            c.last.get("destination").unwrap().as_array().unwrap()[1].as_i64(),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn forage_before_mining_only_for_unprovisioned_credits() {
+        for (name, packed, take_berries) in [
+            ("credits", false, true),
+            ("credits", true, false),
+            ("tools", false, false),
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            if packed {
+                s.inventory[1] = Some(Item::new("bread", 1));
+            }
+            w.set(s.feet().offset(2, 0, 0), "sweet_berry_bush[age=3]");
+            start(&mut b, &s, &w, goal(name));
+            let mut c = b.campaign.take().unwrap();
+            c.awaiting = true;
+            b.mission_result = Json::obj()
+                .with("phase", "needs_assistance")
+                .with("next", Json::obj().with("kind", "scout").with("lookFor", vec!["stone"]));
+            assert!(b.campaign_plan(&mut c, &s, &w).is_none());
+            assert_eq!(
+                c.last.s("action") == Some("world.use_block"),
+                take_berries,
+                "{}",
+                c.last
+            );
+        }
+    }
+
+    #[test]
+    fn successive_food_searches_leave_the_initial_survey_radius() {
+        let (_, mut s, w) = fixture();
+        let origin = s.feet();
+        for heading in 1..=3 {
+            let dst = forage_stance(&s, &w, heading, 16., None).unwrap();
+            s.pos = dst.bottom_center();
+        }
+        assert!(s.feet().dist_sqr(origin) > 32 * 32);
+    }
+
+    #[test]
     fn repeated_stone_search_changes_origin_without_excavating() {
         let sim = soil_lane(5);
         let s = sim.snapshot();
@@ -1443,7 +1777,9 @@ mod tests {
         let mut c = b.campaign.take().unwrap();
         c.retries = 2;
         c.last = Json::obj();
-        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["stone", "cobblestone"]);
+        let hint = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["stone", "cobblestone"]);
         b.scout(&mut c, &s, &sim.world, &stage, &hint);
         assert_eq!(c.last.s("strategy"), Some("change_stair_origin"));
         assert!(matches!(b.nav.goal,Some(Goal::Block(q)) if q.dist_sqr(s.feet())>=9));
@@ -1475,11 +1811,12 @@ mod tests {
         assert!(resource_direction(&s, &w, &ids, true, 1).is_none());
         s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
         assert!(resource_direction(&s, &w, &ids, false, 1).is_none());
-        assert!(matches!(
-            resource_direction(&s, &w, &ids, true, 1),
-            Some((Goal::YLevel(58), _))
-        ));
-        assert!(resource_direction(&s, &w, &ids, true, 4).is_none());
+        for bearing in [1, 4] {
+            assert!(matches!(
+                resource_direction(&s, &w, &ids, true, bearing),
+                Some((Goal::Block(p), "stone_stair")) if p.y == 60 && (p.x.abs()+p.z.abs()) == 4
+            ));
+        }
         s.food = 3;
         assert!(resource_direction(&s, &w, &ids, true, 1).is_none());
         s.food = 20;

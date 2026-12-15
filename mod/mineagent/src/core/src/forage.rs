@@ -167,12 +167,15 @@ fn same_id(a: &str, b: &str) -> bool {
 
 fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
     let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
-    s.entities
+    let mut candidates: Vec<_> = s
+        .entities
         .iter()
         .filter_map(|e| {
             let (drop, value) = prey(e, can_cook)?;
             let d = e.pos.distance(s.pos);
-            if d > 18.
+            if d > 32.
+                || near_threat(s, e.pos)
+                || !safe(w, e.pos.block())
                 || same_id(&e.uuid, &s.player_uuid)
                 || !workshop::can_accept(s, &Item::new(drop, 1))
                 || s.players.iter().any(|(id, _)| same_id(id, &e.uuid))
@@ -189,18 +192,49 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
                                     }))
                                 && other.pos.distance_sqr(e.pos) < 16.)
                 })
-                || !line_of_sight(w, s.eye(), e.eye())
-                || !approach(s, w, e.pos)
-                || [(0, 1), (0, -1), (1, 0), (-1, 0)]
-                    .iter()
-                    .any(|&(x, z)| !safe(w, e.pos.block().offset(x, 0, z)))
+                || [(0, 1), (0, -1), (1, 0), (-1, 0)].iter().any(|&(x, z)| {
+                    let q = e.pos.block().offset(x, 0, z);
+                    // A raised grass step is safe. A hole or a lava lip is not.
+                    !safe(w, q)
+                        && !(w.block(q).is_some_and(|b| b.full() && b.standable() && !b.falls) && safe(w, q.up()))
+                })
             {
                 return None;
             }
             Some((e, d - value as f64 * 0.4))
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(e, _)| e)
+        .collect();
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Keep a walk to a feeding ground separate from permission to swing.
+    // Long approaches can go around trees or hills. At close range require
+    // a fresh direct sightline and a safe pursuit on observed terrain.
+    for (e, _) in candidates.iter().take(8) {
+        if line_of_sight(w, s.eye(), e.eye()) && approach(s, w, e.pos) {
+            return Some(e);
+        }
+    }
+    let cost = |_: &crate::blocks::BlockInfo| None;
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    for (e, _) in candidates
+        .into_iter()
+        .filter(|(e, _)| e.pos.distance(s.pos) > 5.)
+        .take(3)
+    {
+        let plan = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(e.pos.block()), 420);
+        if plan.complete && plan.moves.iter().all(|m| !near_threat(s, m.to.center())) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+pub(crate) fn hunt_available(s: &Snapshot, w: &dyn BlockView) -> bool {
+    s.health >= 6. && !near_threat(s, s.pos) && hunt(s, w).is_some()
 }
 
 fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(BlockPos, BlockPos)> {
@@ -561,6 +595,37 @@ mod tests {
             assert_eq!(args.b(key), Some(false));
         }
         assert_eq!(args.b("avoidHostiles"), Some(true));
+    }
+
+    #[test]
+    fn distant_hunt_walks_around_trees_and_rechecks_before_engagement() {
+        let (mut s, mut w) = fixture();
+        s.entities = vec![entity("cow", 3, 23)];
+        w.set(BlockPos::new(12, 64, 0), "oak_log");
+        w.set(BlockPos::new(12, 65, 0), "oak_log");
+        let (tool, args) = decision(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(23));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        s.pos.x = 20.5;
+        w.set(BlockPos::new(22, 65, 0), "oak_log");
+        assert!(decision(&s, &w).is_none());
+        w.set(BlockPos::new(22, 65, 0), "air");
+        w.set(BlockPos::new(23, 64, 1), "grass_block");
+        assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+        s.entities[0].custom_named = true;
+        assert!(decision(&s, &w).is_none());
+    }
+
+    #[test]
+    fn unreachable_distant_animal_cannot_send_bot_across_ravine() {
+        let (mut s, mut w) = fixture();
+        s.entities = vec![entity("cow", 3, 21)];
+        w.limit = 24;
+        for z in -24..=24 {
+            w.set(BlockPos::new(11, 63, z), "lava");
+        }
+        assert!(decision(&s, &w).is_none());
     }
 
     #[test]
