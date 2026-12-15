@@ -1570,11 +1570,86 @@ mod tests {
         assert_eq!(policy.room_steps.last(), Some(&back));
         sim.pos = back.bottom_center();
         sim.tick += 10;
-        let (_, branch) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
+        // The obsidian shelf is still impassable here. Continue climbing
+        // the confirmed trail rather than treating a second walk as a cut.
+        let (_, second) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
         assert_eq!(policy.ocean.as_ref().unwrap().dead_ends, [last]);
-        assert_ne!(destination(&branch), last);
+        assert_ne!(destination(&second), last);
+        assert_eq!(Some(&destination(&second)), policy.room_steps.last());
+        assert_eq!(second.b("allowBreak"), Some(false));
+        assert_eq!(policy.ocean_report().i("backtracks"), Some(2));
+        assert_eq!(policy.ocean_report().i("cuts"), Some(7));
+    }
+
+    #[test]
+    fn natural_sand_shelf_backtracks_one_tread_then_descends_through_stone() {
+        // Translated 7x5 section of eye-shelf6 from two below through four
+        // above the tenth landing. The west and south faces border wet
+        // sand, and cutting north would undermine a previous tread.
+        let layers = [
+            ["sssssss", "sssssss", "assssss", "aasssss", "wasddds"],
+            ["sssssss", "assssss", "aasssss", "waassss", "wwaddds"],
+            ["sssssss", "assssss", "aa.ssss", "waassss", "wwwdddd"],
+            ["sssssss", "assssss", "wa..sss", "wwaasss", "wwwwddd"],
+            ["ccsssss", "dds.sss", "wd..sss", "wwddddd", "wwwwwwd"],
+            ["ccsssss", "wd..sss", "wwd.sss", "wwwdddd", "wwwwwww"],
+            ["ds.ssss", "wd..sss", "wwdssss", "wwwdddd", "wwwwwww"],
+        ];
+        let (mut sim, mut policy, plan) = natural_bank();
+        let f = sim.pos.block().offset(3, -10, 4);
+        for (layer, rows) in layers.iter().enumerate() {
+            for (row, cells) in rows.iter().enumerate() {
+                for (col, code) in cells.bytes().enumerate() {
+                    let state = match code {
+                        b'.' => "air",
+                        b's' => "stone",
+                        b'w' => "water[level=0]",
+                        b'd' => "dirt",
+                        b'a' => "sand",
+                        b'c' => "coal_ore",
+                        _ => unreachable!(),
+                    };
+                    sim.world.set(f.offset(col as i32 - 2, layer as i32 - 2, row as i32 - 2), state);
+                }
+            }
+        }
+        let origin = sim.pos.block();
+        let back = f.offset(1, 1, 0);
+        policy.room_steps = vec![
+            origin, f.offset(-2, 9, -5), f.offset(-1, 8, -5), f.offset(0, 7, -5),
+            f.offset(0, 6, -4), f.offset(0, 5, -3), f.offset(0, 4, -2),
+            f.offset(0, 3, -1), f.offset(1, 2, -1), back,
+        ];
+        policy.ocean_cuts = 10;
+        policy.ocean = Some(Approach {
+            surface: origin.y, origin, steps: 10, pending_cut: Some((back, f, 0)),
+            checked: None, dead_ends: vec![], retreat: None, retreats: 0,
+            interrupted: 0, setback: None, setbacks: 0,
+        });
+        sim.pos = f.bottom_center().add(Vec3::new(-0.2, 0., -0.1));
+        sim.tick = 70;
+        let (_, walk) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
+        assert_eq!(destination(&walk), back);
+        assert_eq!(walk.b("allowBreak"), Some(false));
+        sim.pos = back.bottom_center();
+        sim.tick += 20;
+        for dy in [0, -1] {
+            let s = sim.snapshot();
+            let (_, args) = policy.locate(&s, &sim.world, &plan).unwrap();
+            let q = destination(&args);
+            assert_eq!(q.y, f.y + dy);
+            assert_ne!(q, f);
+            let edge = policy.ocean_move(&s, q).unwrap();
+            for cut in edge.breaks {
+                assert_eq!(sim.world.block(cut).unwrap().id, "stone");
+                sim.world.set(cut, "air");
+            }
+            assert!(can_return(&sim.world, q, s.feet()));
+            sim.pos = q.bottom_center();
+            sim.tick += 70;
+        }
+        assert_eq!(policy.ocean.as_ref().unwrap().dead_ends, [f]);
         assert_eq!(policy.ocean_report().i("backtracks"), Some(1));
-        assert_eq!(policy.ocean_report().i("cuts"), Some(8));
     }
 
     #[test]
