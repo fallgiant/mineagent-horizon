@@ -21,7 +21,7 @@ pub enum NavState {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NavSettings {
     pub allow_break: bool,
     pub allow_place: bool,
@@ -67,7 +67,10 @@ pub struct Navigator {
     pub segment_complete: bool,
     pub replans: u32,
     fruitless: u32,
+    // Supported replan origins since the best actual approach to the goal.
     best_h: f64,
+    recent_origins: Vec<BlockPos>,
+    empty_at: Option<(BlockPos, &'static str)>,
     progress_tick: u64,
     last_dist: f64,
     pub last_plan: Option<Json>,
@@ -98,6 +101,8 @@ impl Default for Navigator {
             replans: 0,
             fruitless: 0,
             best_h: f64::INFINITY,
+            recent_origins: Vec::new(),
+            empty_at: None,
             progress_tick: 0,
             last_dist: f64::INFINITY,
             last_plan: None,
@@ -126,6 +131,10 @@ enum Phase {
 
 impl Navigator {
     pub fn start(&mut self, goal: Goal, settings: NavSettings) {
+        // Refreshing the same active request must not restart the watchdog.
+        if self.active() && self.goal.as_ref() == Some(&goal) && self.settings == settings {
+            return;
+        }
         *self = Navigator { goal: Some(goal), settings, state: NavState::Moving, ..Default::default() };
     }
     pub fn stop(&mut self) {
@@ -152,6 +161,7 @@ impl Navigator {
             .with("index", self.index)
             .with("segmentComplete", self.segment_complete)
             .with("replans", self.replans)
+            .with("fruitlessReplans", self.fruitless)
             .with("avoidedEdges", self.failed_edges.len())
             .with("nearbyThreats", self.planned_danger.len())
             .with("scaffoldReserve", self.settings.scaffold_reserve)
@@ -225,22 +235,48 @@ impl Navigator {
         self.replans += 1;
         self.last_reason = Some(reason.to_string());
         self.last_plan = Some(result.summary().with("searchReason", result.reason).with("reason", reason).with("start", start.arr()));
-        let h = result.end().map(|e| goal.heuristic(e)).unwrap_or(f64::INFINITY);
-        if h + 1.0 < self.best_h {
+        // A freshly planned complete path always has h=0, even if its first
+        // step is impossible. Credit only positions we actually reached.
+        let supported = s.on_ground || s.in_water;
+        let h = goal.heuristic(start);
+        if supported && h + 1e-6 < self.best_h {
             self.best_h = h;
             self.fruitless = 0;
-        } else {
-            self.fruitless += 1;
+            self.recent_origins.clear();
+        } else if self.replans > 1 {
+            self.fruitless = self.fruitless.saturating_add(1);
         }
+        let oscillating = supported && self.recent_origins.last() != Some(&start)
+            && self.recent_origins.contains(&start);
+        if supported && self.recent_origins.last() != Some(&start) {
+            if self.recent_origins.len() >= 16 { self.recent_origins.remove(0); }
+            self.recent_origins.push(start);
+        }
+        let limit = self.settings.max_fruitless_replans;
         if result.moves.is_empty() {
-            if goal.is_in_goal(start) && (s.on_ground || s.in_water) {
+            if goal.is_in_goal(start) && supported {
                 self.state = NavState::Arrived;
-            } else if self.fruitless >= self.settings.max_fruitless_replans {
-                self.state = NavState::Failed(format!("no_path:{}", result.reason));
+            } else if (self.replans > 1 || supported) && self.fruitless >= limit
+                || (supported && self.empty_at == Some((start, result.reason)))
+            {
+                let cause = if result.reason == "no_path" { "exhausted" } else { result.reason };
+                self.state = NavState::Failed(format!("no_path:{cause}"));
             }
-        } else if self.fruitless > self.settings.max_fruitless_replans {
-            self.state = NavState::Failed("no_progress".into());
+        } else if self.fruitless > limit {
+            let cause = if oscillating {
+                "oscillating"
+            } else if reason == "stuck" && let Some(m) = self.moves.get(self.index) {
+                match self.phase(m, world) {
+                    Phase::Break(_) => "blocked_break",
+                    Phase::Place(_) => "blocked_place",
+                    Phase::Walk => "blocked_move",
+                }
+            } else {
+                reason
+            };
+            self.state = NavState::Failed(format!("no_progress:{cause}"));
         }
+        self.empty_at = result.moves.is_empty().then_some((start, result.reason));
         self.pending_block = None;
         self.moves = result.moves;
         self.segment_complete = result.complete;
@@ -306,7 +342,16 @@ impl Navigator {
             return Controls::idle();
         }
         if self.index >= self.moves.len() {
-            self.replan(s, world, if self.moves.is_empty() { "start" } else { "segment_end" });
+            // An airborne start can be inside the goal or above a gap.
+            // Wait for a landing before retrying an empty search.
+            if self.empty_at.is_some() && !s.on_ground && !s.in_water
+                && s.tick.saturating_sub(self.planned_at) < 60
+            {
+                return Controls::idle();
+            }
+            let reason = if self.empty_at.is_some() { "empty_path" }
+                else if self.moves.is_empty() { "start" } else { "segment_end" };
+            self.replan(s, world, reason);
             if self.state != NavState::Moving || self.moves.is_empty() {
                 return Controls::idle();
             }
@@ -701,6 +746,99 @@ mod tests {
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
         assert!(sim.placed >= 3);
         assert_eq!(nav.blocks_placed, sim.placed);
+    }
+
+    #[test]
+    fn repeated_empty_search_stops_and_changed_permissions_can_retry() {
+        let mut world = GridWorld::flat();
+        world.limit = 1;
+        let mut sim = Sim::new(world, Vec3::new(0.5, 64., 0.5));
+        let goal = Goal::Block(sim.snapshot().feet().down());
+        let mut nav = Navigator::default();
+        for _ in 0..2 {
+            nav.start(goal.clone(), NavSettings { allow_break: false, ..Default::default() });
+            assert!(!nav.tick(&sim.snapshot(), &sim.world).active);
+            sim.tick += 1;
+        }
+        assert_eq!(nav.state, NavState::Failed("no_path:exhausted".into()));
+        assert_eq!(nav.last_reason.as_deref(), Some("empty_path"));
+        nav.start(goal, NavSettings::default());
+        nav.tick(&sim.snapshot(), &sim.world);
+        assert!(nav.active() && nav.moves[0].kind == MoveKind::Downward);
+    }
+
+    #[test]
+    fn refreshing_a_blocked_walk_cannot_renew_the_timeout() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut nav = Navigator::default();
+        let goal = Goal::Block(sim.snapshot().feet().offset(8, 0, 0));
+        for tick in 0..150 {
+            sim.tick = tick;
+            nav.start(goal.clone(), NavSettings { max_fruitless_replans: 1, ..Default::default() });
+            nav.tick(&sim.snapshot(), &sim.world);
+            if !nav.active() { break; }
+        }
+        assert_eq!(nav.state, NavState::Failed("no_progress:blocked_move".into()));
+        assert_eq!(nav.replans, 3);
+    }
+
+    #[test]
+    fn repeated_knockbacks_are_distinct_from_advancing_replans() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let start = sim.snapshot().feet();
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(start.offset(12, 0, 0)), NavSettings {
+            max_fruitless_replans: 1, ..Default::default()
+        });
+        for (x, z) in [(0, 0), (2, 4), (4, 0), (6, 4), (8, 0)] {
+            sim.pos = start.offset(x, 0, z).bottom_center();
+            nav.tick(&sim.snapshot(), &sim.world);
+            assert!(nav.active(), "{}", nav.status());
+            assert_eq!(nav.fruitless, 0);
+        }
+        for z in [4, 0] {
+            sim.pos = start.offset(8, 0, z).bottom_center();
+            nav.tick(&sim.snapshot(), &sim.world);
+        }
+        assert_eq!(nav.state, NavState::Failed("no_progress:oscillating".into()));
+    }
+
+    #[test]
+    fn slow_walk_and_hand_cut_keep_their_progress_allowance() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(sim.snapshot().feet().offset(1, 0, 0)), NavSettings::default());
+        for tick in 0..=250 {
+            sim.tick = tick;
+            sim.pos.x = 0.5 + tick as f64 / 500.;
+            nav.tick(&sim.snapshot(), &sim.world);
+        }
+        assert_eq!(nav.state, NavState::Arrived);
+        assert_eq!(nav.replans, 1);
+
+        nav.start(Goal::Block(sim.snapshot().feet().down()), NavSettings::default());
+        nav.tick(&sim.snapshot(), &sim.world);
+        sim.tick += 120;
+        nav.tick(&sim.snapshot(), &sim.world);
+        assert!(nav.active() && nav.replans == 1, "{}", nav.status());
+    }
+
+    #[test]
+    fn airborne_goal_waits_for_landing_without_repeating_searches() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.2, 0.5));
+        sim.on_ground = false;
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(sim.snapshot().feet()), NavSettings::default());
+        for tick in 0..10 {
+            sim.tick = tick;
+            nav.tick(&sim.snapshot(), &sim.world);
+            assert!(nav.active());
+        }
+        assert_eq!(nav.replans, 1);
+        sim.on_ground = true;
+        sim.pos.y = 64.;
+        nav.tick(&sim.snapshot(), &sim.world);
+        assert_eq!(nav.state, NavState::Arrived);
     }
 
     #[test]
