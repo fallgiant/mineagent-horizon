@@ -78,7 +78,10 @@ def sample(proc, epoch, cancelled, depth):
     check(state["instance"] == NAME and state["dimension"] == lab.credits.OVERWORLD
           and state["inWorld"] and not state["dead"] and not state["creative"], "Lost Survival")
     cobble = sum(i["count"] for i in state["inventory"] if i["item"] == "minecraft:cobblestone")
-    row = dict(tick=tick, pos=state["block"], ground=state["onGround"], hp=state["health"],
+    nav = mq.call("baritone.get_status")
+    row = dict(tick=tick, pos=state["block"], position=state["position"],
+               nav={k:nav.get(k) for k in ("state","next","goal","index","lastReason","blocksBroken")},
+               ground=state["onGround"], hp=state["health"],
                wet=state["inWater"], air=state["air"], count=cobble, cursor=state["cursor"])
     emit("sample", depth=depth, **row)
     return row
@@ -164,6 +167,10 @@ def case(proc, epoch, cancelled, depth, sign):
     field_lab.session(proc,epoch)
     page = mq.call("agent.wait",after=rows[0]["cursor"],all=True,limit=128)
     audit(cursors)
+    emit("history", depth=depth, phase=result["phase"], steps=result["steps"],
+         events=[e for e in page["events"] if e["type"] in
+                 ("mine_failed","block_mined","mine_completed","mission_step_started",
+                  "mission_step_verified","mission_gather_replanned")])
     proof = verify(rows,stopped,result,epoch,page,depth,sign)
     receipts(proof,fixture(depth,sign)[1])
     emit("pickup",**proof)
