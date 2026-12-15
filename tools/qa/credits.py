@@ -258,23 +258,51 @@ def persisted(root, seed, won=False, *, resume=None):
                 playerFile=resume["playerFile"] if resume else players[0].name, **identity)
 
 
+def reject_input(source, entry, observed):
+    # Never log raw input records: they can contain keys, typed commands,
+    # mouse coordinates and button names. The guard sample precedes the
+    # poll and may be from a different tick than the rejected event.
+    def counter(value):
+        return value if type(value) is int and 0 <= value < 2**64 else None
+
+    world_event = source == "events"
+    origin = "user" if world_event else entry.get("origin")
+    kind = entry.get("input" if world_event else "kind")
+    screen = (observed or {}).get("screen")
+    if origin not in ("agent", "user"):
+        origin = "unknown"
+    if kind not in ("key", "mouse", "wheel", "cursor", "motion", "pad", "command"):
+        kind = "unknown"
+    if screen not in ("playing", "inventory", "container", "dead", "win", "title",
+                      "paused", "chat", "options", "creative", "gamemode-switcher"):
+        screen = None
+    seq = counter(entry.get("seq"))
+    emit("rejected_input", source=source, origin=origin, kind=kind, seq=seq,
+         tick=counter(entry.get("tick")), observedScreen=screen,
+         observedTick=counter((observed or {}).get("ticks")))
+    if world_event:
+        raise RuntimeError("Manual intervention")
+    raise RuntimeError(f"Unexpected {origin} input at {seq}")
+
+
 class Trace:
     def __init__(self):
         self.inputs = control("input-log")["last"]
         self.events = control("events")["last"]
         self.opened = self.end = self.win = False
 
-    def poll(self, name, expected=None):
+    def poll(self, name, expected=None, *, observed=None):
         # Explicit sequence checks catch overwritten ring entries even when
         # Horizon's "skipped" only reflects the caller's optional limit.
         inputs = control("input-log", "--since", self.inputs)
         for e in inputs["events"]:
             self.inputs += 1
             check(e["seq"] == self.inputs, "Input log gap")
-            if e["origin"] == "game":
+            if e.get("origin") == "game":
                 continue
-            check(expected and e["origin"] == "agent" and e["kind"] == "command"
-                  and e["line"] == expected, f"Unexpected {e['origin']} input at {self.inputs}")
+            if not (expected and e.get("origin") == "agent" and e.get("kind") == "command"
+                    and e.get("line") == expected):
+                reject_input("input-log", e, observed)
             expected = None
         check(self.inputs == inputs["last"] and not expected, "Missing input evidence")
         changes = control("events", "--since", self.events)
@@ -282,7 +310,8 @@ class Trace:
             self.events += 1
             check(e["seq"] == self.events, "World event gap")
             kind = e["event"]
-            check(kind != "user-input", "Manual intervention")
+            if kind == "user-input":
+                reject_input("events", e, observed)
             if kind == "world":
                 check(not self.opened and e["state"] == "opened" and (e["name"] == name or
                       (e["name"] == "" and e["tick"] == 0 and control("state")["world"] == name)),
@@ -374,7 +403,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
         inv = control("inventory")
         check(inv["counts"] == {} and inv["carried"] is None, "Starting supplies")
     control("save", timeout=120)
-    trace.poll(name, "save")
+    trace.poll(name, "save", observed=initial)
     start = persisted(root, seed, resume=resume)
     if resume is not None:
         check(start["ticks"] >= resume["ticks"] and math.dist(start["position"], before["position"]) <= 5
@@ -395,7 +424,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
         started = True
         while True:
             state = guard(name, epoch)
-            trace.poll(name)
+            trace.poll(name, observed=state)
             campaign = native("agent.campaign_status")
             check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
             key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["player"]["health"],state["dimension"], campaign["active"], campaign["complete"])
@@ -432,18 +461,19 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             # A native completion can land between the two socket reads.
             if not campaign["active"] or campaign["complete"]:
                 state = guard(name, epoch)
-                trace.poll(name)
+                trace.poll(name, observed=state)
             if state["screen"] == "win":
                 check(state["dimension"] == END and trace.end and trace.win, "Unverified win screen")
                 control("save", timeout=120)
-                trace.poll(name, "save")
+                trace.poll(name, "save", observed=state)
                 final = persisted(root, seed, won=True, resume=resume)
                 if resume is not None:
                     check(final["ticks"] >= start["ticks"] and final["profile"] == start["profile"]
                           and final["difficulty"] == start["difficulty"], "Changed resume identity")
                 check(start["playerFile"] == final["playerFile"], "Different saved player")
-                check(guard(name, epoch)["screen"] == "win", "Credits closed during audit")
-                trace.poll(name)
+                state = guard(name, epoch)
+                check(state["screen"] == "win", "Credits closed during audit")
+                trace.poll(name, observed=state)
                 break
             check(campaign["active"] and not campaign["complete"],
                   f"Campaign stopped before confirmed credits: {str(campaign.get('lastResult'))[:240]}")
