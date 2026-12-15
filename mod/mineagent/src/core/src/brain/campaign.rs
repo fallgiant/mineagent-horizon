@@ -99,6 +99,7 @@ pub(super) struct Campaign {
     shelter_after: u64,
     evade: Navigator,
     retry_evade: u64,
+    pursuers: Vec<(i32, u64)>,
     work_after: u64,
     exit_observed: Option<u64>,
     visited_end: bool,
@@ -466,6 +467,7 @@ impl Brain {
             shelter_after: 0,
             evade: Navigator::default(),
             retry_evade: 0,
+            pursuers: Vec::new(),
             work_after: 0,
             exit_observed: None,
             visited_end: false,
@@ -573,6 +575,7 @@ impl Brain {
             c.last_survey = None;
             c.search_origin = None;
             c.evade.stop();
+            c.pursuers.clear();
             c.work_after = 0;
             c.retry_evade = 0;
             c.reset_stage_routes();
@@ -1349,6 +1352,7 @@ impl Brain {
             self.stop_all("death");
             c.forage = Default::default();
             c.evade.stop();
+            c.pursuers.clear();
             c.retry_evade = 0;
             c.work_after = 0;
             c.endgame = Default::default();
@@ -1415,6 +1419,10 @@ impl Brain {
             c.evade.stop();
             return None;
         }
+        // Only identities survive a break in contact. Never steer toward or
+        // away from a remembered position after the route has ended.
+        c.pursuers.retain(|&(_, until)| s.millis < until);
+        let mut visible_shooters = Vec::new();
         let mut threats = Vec::new();
         let mut ranged = false;
         let mut shooter_near_or_multiple = false;
@@ -1428,12 +1436,19 @@ impl Brain {
             { continue; }
             let d = e.pos.distance_sqr(s.pos);
             let shooter = matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "witch");
-            // A pursuer often moves several blocks during a retreat. Keep
-            // observing beyond the initial contact radius until clear.
-            let radius_sq = if shooter && c.evade.active() { 361. } else if shooter { 256. } else { 64. };
+            // Build room for a moving shooter to close while the next
+            // action starts. Reacquire before firing range, but do not let
+            // unrelated distant mobs chain the retreat across the map.
+            let known = shooter && c.pursuers.iter().any(|&(id, _)| id == e.id);
+            let radius_sq = if known && c.evade.active() { 24. * 24. }
+                else if known { 21. * 21. } else if shooter { 16. * 16. } else { 64. };
             if d >= radius_sq { continue; }
             shooter_present |= shooter;
             if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
+            if shooter {
+                visible_shooters.push(e.id);
+                engaged |= known;
+            }
             shooter_near_or_multiple |= shooter && (d < 100. || ranged);
             ranged |= shooter;
             close |= !shooter;
@@ -1453,6 +1468,14 @@ impl Brain {
         let pressure = ranged && (wounded || engaged || shooter_near_or_multiple || c.evade.active())
             || recovering && (close || ranged);
         if pressure {
+            for id in visible_shooters {
+                let expires = s.millis.saturating_add(4000);
+                if let Some((_, until)) = c.pursuers.iter_mut().find(|(key, _)| *key == id) {
+                    *until = expires;
+                } else if c.pursuers.len() < 12 {
+                    c.pursuers.push((id, expires));
+                }
+            }
             let quiet = if s.health < 5. { 6000 } else { 2500 };
             c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
             // A scouting destination is expendable. Reassess from cover
@@ -1472,6 +1495,9 @@ impl Brain {
         let coast = recovering && shooter_present && matches!(&c.evade.goal,
             Some(Goal::RunAway { distance, .. }) if *distance > 16.);
         if !ranged && !(recovering && close) && !coast && s.on_ground {
+            if c.evade.active() {
+                c.retry_evade = 0;
+            }
             c.evade.stop();
             return None;
         }
@@ -1479,14 +1505,20 @@ impl Brain {
         // preserving the navigator's stall watchdog on a stationary scene.
         let stale = ranged && matches!(&c.evade.goal, Some(Goal::RunAway { from, distance })
             if *distance <= 16. || threats.iter().any(|p| from.iter().all(|q| p.dist_sqr(*q) >= 16)));
-        if pressure && s.on_ground && s.millis >= c.retry_evade && (!c.evade.active() || stale) {
+        // An old endpoint can be reached inside the refresh cooldown.
+        // Never hand off to a mission there while a visible archer has
+        // closed the gap. A failed route still observes the normal backoff.
+        let reached_old = ranged && c.evade.active()
+            && c.evade.goal.as_ref().is_some_and(|goal| goal.is_in_goal(s.feet()));
+        if pressure && s.on_ground
+            && (reached_old || s.millis >= c.retry_evade && (!c.evade.active() || stale)) {
             threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
             threats.truncate(12);
             c.reclaim = Default::default();
             c.campaign_input = None;
             c.entry = None;
             c.evade.start(
-                Goal::RunAway { from: threats, distance: if ranged { 21. } else { 9. } },
+                Goal::RunAway { from: threats, distance: if ranged { 28. } else { 9. } },
                 NavSettings {
                     allow_break: false, allow_place: false, allow_water: false,
                     allow_parkour: false, allow_sprint: s.food > 6, max_fall: 1,
@@ -2953,6 +2985,49 @@ mod tests {
         assert!(b.mission_escape(&s,&w).is_some());
         assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
             Some(Goal::RunAway{from,distance}) if from == &[s.entities[0].pos.block()] && *distance > 19.));
+    }
+
+    #[test]
+    fn pursuit_refreshes_at_old_endpoint_and_reacquires_only_visible_recent_archers() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        s.entities.push(pressure_mob(1, "skeleton", 9.5, 0.5));
+        assert!(b.mission_escape(&s, &w).is_some());
+        // Chase across level ground. The shooter closes during each leg.
+        for (x, archer, elapsed) in [
+            (-5.5, 8.5, 1100), (-11.5, 6.5, 1100), (-17.5, 4.5, 1100), (-20.5, 2.5, 550),
+        ] {
+            s.millis += elapsed;
+            s.pos.x = x;
+            s.entities[0].pos.x = archer;
+            assert!(b.mission_escape(&s, &w).is_some());
+        }
+        // The previous goal is 28 blocks from x=4.5. Reaching it before
+        // the next scheduled refresh must not release the controls.
+        s.millis += 550;
+        s.pos.x = -23.5;
+        s.entities[0].pos.x = -0.5;
+        assert!(s.millis < b.campaign.as_ref().unwrap().retry_evade);
+        assert!(b.mission_escape(&s, &w).is_some());
+        assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
+            Some(Goal::RunAway { from, .. }) if from == &[s.entities[0].pos.block()]));
+        s.pos.x = -26.5;
+        s.millis += 550;
+        assert!(b.mission_escape(&s, &w).is_none());
+        assert!(b.campaign.as_ref().unwrap().evade.goal.is_none());
+        s.entities[0] = pressure_mob(2, "skeleton", -7.5, 0.5);
+        assert!(b.mission_escape(&s, &w).is_none());
+        s.entities[0].id = 1;
+        let wall = s.feet().offset(3, 1, 0);
+        w.set(wall, "stone");
+        assert!(b.mission_escape(&s, &w).is_none());
+        w.set(wall, "air");
+        assert!(b.mission_escape(&s, &w).is_some());
+        s.entities.clear();
+        assert!(b.mission_escape(&s, &w).is_none());
+        s.millis += 4100;
+        s.entities.push(pressure_mob(1, "skeleton", -7.5, 0.5));
+        assert!(b.mission_escape(&s, &w).is_none());
     }
 
     #[test]
