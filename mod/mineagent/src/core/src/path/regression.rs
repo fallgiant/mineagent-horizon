@@ -707,3 +707,62 @@ fn loses_half_the_supply_stops_at_reserve_then_completes_after_refill() {
         }
     }
 }
+
+#[test]
+fn enclosed_scout_respects_no_break_and_can_climb_out_with_permission() {
+    let start = P::new(798, 74, 754);
+    for allow_break in [false, true] {
+        let mut w = GridWorld::flat();
+        w.ground = 76;
+        w.set(start, "air");
+        w.set(start.up(), "air");
+        let mut sim = Sim::new(w, start.bottom_center().add(Vec3::new(0.2, 0., 0.)));
+        sim.give(1, "wooden_pickaxe", 1);
+        let mut nav = Navigator::default();
+        let end = start.offset(2, 2, 0);
+        nav.start(Goal::Block(end), NavSettings {
+            allow_break, max_fall: 1, allow_water: false, max_fruitless_replans: 3,
+            ..walk_only()
+        });
+        for _ in 0..300 {
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            if !allow_break {
+                assert!(!c.attack_hold && !c.attack_click);
+            }
+            sim.apply(&c);
+            if !nav.active() { break; }
+        }
+        if allow_break {
+            assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+            assert_eq!(sim.broken, 1);
+            assert!(sim.world.block(start.down()).unwrap().standable());
+        } else {
+            assert!(matches!(nav.state, NavState::Failed(_)));
+            assert_eq!(sim.broken, 0);
+        }
+    }
+}
+
+#[test]
+fn ascent_cuts_a_tunnel_from_the_wall_edge_without_mining_a_tread() {
+    let start = P::new(798, 74, 754);
+    let mut w = GridWorld::flat();
+    w.ground = 79;
+    w.set(start, "air");
+    w.set(start.up(), "air");
+    let mut sim = Sim::new(w, start.bottom_center().add(Vec3::new(0.2, 0., 0.)));
+    sim.give(1, "wooden_pickaxe", 1);
+    let mut nav = Navigator::default();
+    let end = start.offset(1, 1, 0);
+    nav.start(Goal::Block(end), NavSettings { allow_break: true, max_fall: 1, allow_water: false, ..walk_only() });
+    for _ in 0..200 {
+        let c = nav.tick(&sim.snapshot(), &sim.world);
+        sim.apply(&c);
+        if !nav.active() { break; }
+    }
+    assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    assert_eq!(nav.replans, 1);
+    assert_eq!(sim.broken, 3);
+    assert!(sim.world.block(start.down()).unwrap().standable());
+    assert!(sim.world.block(end.down()).unwrap().standable());
+}

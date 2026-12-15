@@ -351,7 +351,10 @@ impl<'a> PathContext<'a> {
         if clear >= INF {
             return;
         }
-        let mut breaks: Vec<BlockPos> = [p.up().up(), to.up(), to].into_iter().filter(|c| self.clear_cost(*c) > 0.0).collect();
+        // Near a wall, particularly while sneaking, the lower block hides
+        // the upper block's center. Clear the eye-level wall before looking
+        // up through it. clear_cost already rejected any falling column.
+        let mut breaks: Vec<BlockPos> = [p.up().up(), to, to.up()].into_iter().filter(|c| self.clear_cost(*c) > 0.0).collect();
         let mut place = None;
         let mut extra = 0.0;
         if !self.standable(floor) {

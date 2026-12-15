@@ -155,6 +155,8 @@ impl Navigator {
             .with("avoidedEdges", self.failed_edges.len())
             .with("nearbyThreats", self.planned_danger.len())
             .with("scaffoldReserve", self.settings.scaffold_reserve)
+            .with("allowBreak", self.settings.allow_break)
+            .with("allowPlace", self.settings.allow_place)
             .with("allowWater", self.settings.allow_water)
             .with("maxFall", self.settings.max_fall.clamp(0,3))
             .with("avoidHostiles", self.settings.avoid_hostiles)
@@ -402,11 +404,13 @@ impl Navigator {
                 return;
             }
         }
-        let (yaw, pitch) = look_angles(s.eye(), b.center());
+        // A stair cut can expose just the top of the next block. Never
+        // swing through the supporting tread to reach its hidden center.
+        c.sneak = !s.in_water;
+        let Some(hit) = crate::interact::exposed_hit(world, s.eye(), b) else { return };
+        let (yaw, pitch) = look_angles(s.eye(), hit);
         c.yaw = Some(yaw);
         c.pitch = Some(pitch);
-        // Keep still while digging; sneak at edges so we don't walk off.
-        c.sneak = !s.in_water;
         // A host crosshair sample may still point at the previous block
         // while the view turns. In particular never mine our own support
         // when aiming at the next step of a downwards staircase.
