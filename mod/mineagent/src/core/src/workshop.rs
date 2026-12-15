@@ -2186,14 +2186,14 @@ mod tests {
         b.sim.give(1, "minecraft:oak_planks", 2);
         b.sim.give(2, "minecraft:warped_planks", 1);
         b.sim.give(3, "minecraft:poplar_planks", 1);
-        let fuel = |b: &Bench, count| choose_fuel(&b.snapshot(), "minecraft:beef", count).unwrap();
-        assert_eq!(fuel(&b, 1), "minecraft:poplar_planks");
+        let fuel = |b: &mut Bench, count| choose_fuel(&b.snapshot(), "minecraft:beef", count).unwrap();
+        assert_eq!(fuel(&mut b, 1), "minecraft:poplar_planks");
         b.sim.give(0, "minecraft:stick", 4);
-        assert_eq!(fuel(&b, 1), "minecraft:stick"); // two spare handles remain
-        assert_eq!(fuel(&b, 2), "minecraft:oak_planks");
+        assert_eq!(fuel(&mut b, 1), "minecraft:stick"); // two spare handles remain
+        assert_eq!(fuel(&mut b, 2), "minecraft:oak_planks");
         b.sim.give(0, "minecraft:stick", 10);
-        assert_eq!(fuel(&b, 3), "minecraft:oak_planks"); // two boards instead of six sticks
-        assert_eq!(fuel(&b, 4), "minecraft:stick"); // neither stack covers four
+        assert_eq!(fuel(&mut b, 3), "minecraft:oak_planks"); // two boards instead of six sticks
+        assert_eq!(fuel(&mut b, 4), "minecraft:stick"); // neither stack covers four
         b.sim.inventory[3] = None;
         assert_eq!(choose_fuel(&b.snapshot(), "minecraft:oak_planks", 3).as_deref(), Some("minecraft:stick"));
     }
