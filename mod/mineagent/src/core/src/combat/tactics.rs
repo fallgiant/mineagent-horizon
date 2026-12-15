@@ -57,7 +57,9 @@ pub(super) struct Tactics {
     pub active: Style,
     pub action: &'static str,
     draw: Option<(Style, u64)>,
-    next_use: u64,
+    next_place: u64,
+    next_shot: u64,
+    wind_at: u64,
     boost_at: u64,
     crystal: Option<(BlockPos, u64)>,
     pub uses: u64,
@@ -396,7 +398,7 @@ impl Tactics {
             && !s.in_water
             && (1.3..=2.8).contains(&gap)
             && usable(s, "mace").is_some()
-            && s.tick >= self.boost_at
+            && s.tick >= self.wind_at
             && !t.blocking
             && (0..=7).all(|y| w.block(s.feet().offset(0, y, 0)).is_some_and(|b| b.passable()))
             && w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable())
@@ -411,7 +413,7 @@ impl Tactics {
                 if self.aim(s, &mut c, s.pos) && select(s, &mut c, i) {
                     c.use_click = true;
                     self.uses += 1;
-                    self.boost_at = s.tick + 80;
+                    self.wind_at = s.tick + 80;
                 }
                 return Some(c);
             }
@@ -423,7 +425,7 @@ impl Tactics {
         }
         // Area-changing actions require a specific style. Auto never lights
         // fixtures, places webs or crystals, or consumes wind charges.
-        if matches!(self.style, Crystal | Fire | Cobweb) && s.tick >= self.next_use && (1.7..=5.5).contains(&gap) {
+        if matches!(self.style, Crystal | Fire | Cobweb) && s.tick >= self.next_place && (1.7..=5.5).contains(&gap) {
             if let Some(c) = self.place(s, t, w) {
                 return Some(c);
             }
@@ -436,7 +438,7 @@ impl Tactics {
             Bow | Crossbow if ammo || self.draw.is_some() => self.style,
             _ => Auto,
         };
-        if matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_use && !s.in_lava {
+        if matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
             if let Some(c) = self.ranged(s, t, w, style, gap) {
                 return Some(c);
             }
@@ -505,7 +507,7 @@ impl Tactics {
             self.action = "release";
             self.draw = None;
             self.releases += 1;
-            self.next_use = s.tick + 5;
+            self.next_shot = s.tick + 5;
         }
         Some(c)
     }
@@ -518,6 +520,12 @@ impl Tactics {
             _ => return None,
         };
         let slot = usable(s, item)?;
+        // A trap already holding the target should not spend another stack.
+        if w.block(t.pos.block())
+            .is_some_and(|b| matches!((self.style, b.id.as_str()), (Cobweb, "cobweb") | (Fire, "fire" | "soul_fire")))
+        {
+            return None;
+        }
         let cell = t.pos.add(t.vel.horizontal().scale(2.)).block();
         let step = s.pos.sub(t.pos).horizontal();
         let (dx, dz) = if step.x.abs() > step.z.abs() {
@@ -563,7 +571,7 @@ impl Tactics {
                 c.use_click = true;
                 self.uses += 1;
                 self.action = "place";
-                self.next_use = s.tick + if self.mode == Mode::Insane { 24 } else { 46 };
+                self.next_place = s.tick + if self.mode == Mode::Insane { 24 } else { 46 };
                 if self.style == Crystal {
                     self.crystal = Some((p, s.tick))
                 }
@@ -906,6 +914,23 @@ mod tests {
                 assert_eq!(b.tactics.uses, 1);
             }
         }
+    }
+
+    #[test]
+    fn switching_from_placement_to_crossbow_does_not_inherit_placement_delay() {
+        let (mut sim, mut b) = setup(3.);
+        sim.give(0, "cobweb", 2);
+        sim.give(1, "crossbow", 1);
+        sim.give(2, "arrow", 5);
+        sim.pitch = 35.;
+        b.configure(None, Some("cobweb")).unwrap();
+        assert!(step(&mut b, &sim).use_click);
+        sim.tick += 1;
+        sim.entities[0].pos.z = 12.5;
+        sim.selected = 1;
+        sim.pitch = 0.;
+        b.configure(None, Some("crossbow")).unwrap();
+        assert!(step(&mut b, &sim).use_hold);
     }
 
     #[test]
