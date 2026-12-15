@@ -190,6 +190,15 @@ class Trial:
             check(cursor == batch["last"], "Missing trace")
             cursors[stream] = cursor
 
+    def executor(self):
+        # Read only on trace samples. Preserve the action and reason even
+        # when a leg ends between the state sample and this request.
+        nav = self.native("baritone.get_status")
+        return {key: nav[key] for key in (
+            "state", "goal", "next", "pathLength", "index", "replans", "fruitlessReplans",
+            "avoidedEdges", "lastReason", "segmentComplete", "nearbyThreats",
+        ) if key in nav}
+
     def reach(self, target, start, seconds, cursors):
         # No travel command or target hint. The same campaign owns every input.
         check(all(v % 16 == 0 for v in target), "Expected predicted chunk corner")
@@ -210,7 +219,7 @@ class Trial:
                   and not status.get("respawns"), "Campaign stopped or interrupted during travel")
             now = time.monotonic()
             if now >= trace_at:
-                emit("travel", elapsed=now-start, player=player, remaining=distance,
+                emit("travel", elapsed=now-start, player=player, remaining=distance, executor=self.executor(),
                      health=state["health"], food=state["food"], navigation=state["navigation"],
                      phase=status.get("phase"), steps=status.get("steps"), failures=status.get("failureCount"))
                 trace_at = now + 5
@@ -256,7 +265,7 @@ class Trial:
                 now = time.monotonic()
                 if now >= trace_at:
                     base = next(iter(flights.values()))[0] if flights else player
-                    emit("progress", elapsed=now-start, **progress(state, status, base, prior or player))
+                    emit("progress", elapsed=now-start, executor=self.executor(), **progress(state, status, base, prior or player))
                     prior, trace_at = player, now + 5
                 change = (survey.get("readings"), survey.get("inFlight"),
                           survey.get("target"), survey.get("rejected"))

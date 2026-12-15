@@ -58,6 +58,8 @@ class EyeTests(unittest.TestCase):
         return dict(last=0, events=[])
 
     def native(self, tool, **args):
+        if tool == "baritone.get_status":
+            return dict(state="moving", replans=3, lastReason="stuck", extra="unrelated")
         if tool == "agent.campaign_start":
             self.assertEqual(args, dict(goal="dragon", sightLimitedStronghold=True,
                                         allowBreak=False, allowPlace=False))
@@ -133,6 +135,9 @@ class EyeTests(unittest.TestCase):
         self.setup_reach()
         self.assertEqual(self.trial.measure(5, reach=True), 5)
         self.assertEqual(self.travel_samples, 2)
+        for event in ("travel", "progress"):
+            self.assertEqual(next(r for r in self.records if r["event"] == event)["executor"],
+                             dict(state="moving", replans=3, lastReason="stuck"))
         self.assertEqual(self.events[-7:], ["travel", "arrived", "cancel", "stopped",
                                            "locate", "reference", "score"])
         self.record("shutdown", exitCode=0)
