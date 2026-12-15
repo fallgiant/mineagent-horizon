@@ -16,8 +16,64 @@ struct Site {
 }
 
 impl Site {
+    // A corner bed points away from the pillar. Its near edge is visible
+    // around the pillar while the explosion center stays behind bedrock.
+    fn corner(self) -> bool {
+        self.foot.manhattan(self.stand) > 2
+    }
+
+    fn outward(self) -> Vec3 {
+        self.head.center().sub(self.foot.center())
+    }
+
+    fn tangent(self) -> Vec3 {
+        let p = self
+            .foot
+            .center()
+            .sub(BlockPos::new(0, self.foot.y, 0).center());
+        p.sub(self.outward().scale(2.)).scale(0.5)
+    }
+
+    fn target(self) -> Vec3 {
+        let center = self.stand.bottom_center();
+        if self.corner() {
+            center
+                .sub(self.outward().scale(0.40))
+                .sub(self.tangent().scale(0.23))
+        } else {
+            center.add(self.outward().scale(0.19))
+        }
+    }
+
+    fn aim(self, height: f64) -> Vec3 {
+        let at = self.foot.bottom_center().add(Vec3::new(0., height, 0.));
+        if self.corner() {
+            at.sub(self.outward().scale(0.425))
+                .add(self.tangent().scale(0.425))
+        } else {
+            at
+        }
+    }
+
+    fn pillar(self) -> BlockPos {
+        BlockPos::new(0, self.stand.y, 0)
+    }
+
+    fn cover(self) -> Aabb {
+        if self.corner() {
+            let base = Aabb::block(self.pillar());
+            Aabb::new(base.min, base.max.add(Vec3::new(0., 1., 0.)))
+        } else {
+            Aabb::block(self.foot.down())
+        }
+    }
+
     fn covered(self, w: &dyn BlockView) -> bool {
         dry(w, self.stand)
+            && (!self.corner()
+                || [self.pillar(), self.pillar().up()]
+                    .into_iter()
+                    .all(|p| w.block(p).is_some_and(|b| b.id == "bedrock")))
             && [self.stand.down(), self.foot.down()]
                 .into_iter()
                 .all(|p| w.block(p).is_some_and(|b| b.id == "bedrock"))
@@ -58,7 +114,7 @@ impl Site {
             return false;
         }
         let center = self.head.center();
-        let cover = Aabb::block(self.foot.down());
+        let cover = self.cover();
         let mut open = 0;
         for x in 0..3 {
             for y in 0..5 {
@@ -74,6 +130,11 @@ impl Site {
                     }
                 }
             }
+        }
+        // Five visible rays at the corner correspond to the outermost
+        // horizontal sample only. Do not trade cover for easier aim.
+        if self.corner() && open > 5 {
+            return false;
         }
         let power = (1. - s.pos.distance(center) / 10.) * open as f64 / 45.;
         let raw =
@@ -460,7 +521,8 @@ impl Cycle {
     // contiguous inner-ring tile only. Never attack fire, cross the rim,
     // replace terrain, or assume a bed at the new site belongs to us.
     fn alternate(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> Option<Site> {
-        if self.spent?.foot != site.foot
+        if site.corner()
+            || self.spent?.foot != site.foot
             || self.shifts >= 2
             || s.tick.saturating_sub(self.use_tick) > 60
             || ![site.foot, site.head]
@@ -539,12 +601,36 @@ impl Cycle {
         })?;
         let at = BlockPos::new(0, y, 0);
         let mut sites = Vec::new();
+        let sustained = self.site.is_some_and(Site::corner)
+            || s.inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .filter(|i| colored_bed(i))
+                .take(4)
+                .count()
+                >= 4;
         for (x, z, facing) in [
             (1, 0, "east"),
             (-1, 0, "west"),
             (0, 1, "south"),
             (0, -1, "north"),
         ] {
+            if sustained {
+                for sign in [-1, 1] {
+                    let (u, v) = (-z * sign, x * sign);
+                    let foot = at.offset(2 * (x + u), 1, 2 * (z + v));
+                    let candidate = Site {
+                        stand: at.offset(-x, 0, -z),
+                        foot,
+                        head: foot.offset(x, 0, z),
+                        facing,
+                    };
+                    if candidate.clear(w) && Self::safe_site(s, w, candidate) {
+                        sites.push(candidate);
+                    }
+                }
+            }
             let site = Site {
                 stand: at.offset(x * 2, 0, z * 2),
                 foot: at.offset(x * 3, 1, z * 3),
@@ -555,7 +641,7 @@ impl Cycle {
                 sites.push(site);
             }
         }
-        sites.sort_by_key(|site| site.stand.dist_sqr(s.feet()));
+        sites.sort_by_key(|site| (!site.corner(), site.stand.dist_sqr(s.feet())));
         for site in sites {
             let step = if site.stand == s.feet() {
                 Some(observe())
@@ -720,10 +806,29 @@ impl Cycle {
         }
         // Navigation may stop on the rear edge of this block. Settle
         // against the rim before assessing cover at the measured position.
-        let outward = site.foot.center().sub(site.stand.center()).horizontal();
-        let target = site.stand.bottom_center().add(outward.scale(0.19));
+        let outward = site.outward();
+        let target = site.target();
         let offset = target.sub(s.pos).horizontal();
-        if (offset.dot(outward) > 0.035 || offset.length() > 0.16) && self.centers < 10 {
+        if site.corner() {
+            if s.vel.horizontal_length() > 0.009 {
+                return Some(hold());
+            }
+            if offset.length() > 0.038 {
+                if self.centers >= 24 {
+                    self.stop("corner_alignment");
+                    return None;
+                }
+                self.centers += 1;
+                self.status = Some("aligning_corner");
+                let (yaw, _) = look_angles(s.pos, target);
+                return Some(Controls {
+                    yaw: Some(yaw),
+                    forward: 1.,
+                    sneak: offset.length() < 0.22,
+                    ..hold()
+                });
+            }
+        } else if (offset.dot(outward) > 0.035 || offset.length() > 0.16) && self.centers < 10 {
             self.centers += 1;
             let (yaw, _) = look_angles(s.pos, target);
             return Some(Controls {
@@ -746,10 +851,7 @@ impl Cycle {
                 self.stop("changed_bed");
                 return None;
             }
-            let (yaw, pitch) = look_angles(
-                s.eye(),
-                site.foot.bottom_center().add(Vec3::new(0., 0.30, 0.)),
-            );
+            let (yaw, pitch) = look_angles(s.eye(), site.aim(0.30));
             let mut input = Controls {
                 yaw: Some(yaw),
                 pitch: Some(pitch),
@@ -795,6 +897,15 @@ impl Cycle {
             return Some(input);
         }
         let mut input = interact::place_on_floor(s, site.foot);
+        if site.corner() {
+            let (yaw, pitch) = look_angles(s.eye(), site.aim(0.001));
+            input.yaw = Some(yaw);
+            input.pitch = Some(pitch);
+            // Near a diagonal, even a small stale yaw can flip the head
+            // onto the other axis. Require a settled pick before placing.
+            input.use_click &=
+                wrap_degrees(yaw - s.yaw).abs() < 0.75 && (pitch - s.pitch).abs() < 0.75;
+        }
         input.sneak = false;
         input.use_click &= input
             .yaw
@@ -1489,5 +1600,91 @@ mod tests {
         s.tick += 1;
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!((c.confirmed, c.uses, c.placed), (1, 2, 2));
+    }
+
+    #[test]
+    fn six_bed_iron_kit_uses_pillar_cover_with_a_real_diagonal_pick() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        for i in 2..6 {
+            s.inventory[i] = Some(Item::new("red_bed", 1));
+        }
+        for (n, part) in ["boots", "leggings", "chestplate", "helmet"]
+            .iter()
+            .enumerate()
+        {
+            s.inventory[36 + n] = Some(Item::new(&format!("iron_{part}"), 1));
+        }
+        s.pos = Vec3::new(1.5, 62., 0.5);
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        c.approach(&s, &w).unwrap();
+        let site = c.site.unwrap();
+        assert!(site.corner());
+        assert_eq!(site.facing, "west");
+        assert!(c.tick(&s, &w, &stage).unwrap().moving());
+        s.pos = site.target();
+        s.entities[0].pos = site.head.center().add(Vec3::new(0., 2., 0.));
+        s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+        let align = c.tick(&s, &w, &stage).unwrap();
+        assert!(!align.use_click);
+        pick(&mut s, &w, align);
+        assert!(
+            matches!(s.crosshair, Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+        );
+        assert!(wrap_degrees(s.yaw - 90.).abs() < 45.);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        s.inventory[0] = None;
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        s.tick += 1;
+        c.observe(&s, &w);
+        let align = c.tick(&s, &w, &stage).unwrap();
+        pick(&mut s, &w, align);
+        assert!(matches!(s.crosshair, Some(Crosshair::Block{pos,..}) if pos==site.foot));
+        s.tick += 3;
+        w.set(site.pillar().up(), "air");
+        assert!(c.tick(&s, &w, &stage).is_none());
+        w.set(site.pillar().up(), "bedrock");
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    }
+
+    #[test]
+    fn corner_cover_tolerates_alignment_error_on_all_eight_angles() {
+        let (mut s, _, _) = fixture();
+        let w = podium();
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for side in [-1, 1] {
+                let foot = BlockPos::new(2 * (dx - dz * side), 63, 2 * (dz + dx * side));
+                let site = Site {
+                    stand: BlockPos::new(-dx, 62, -dz),
+                    foot,
+                    head: foot.offset(dx, 0, dz),
+                    facing: "unused",
+                };
+                assert!(site.covered(&w));
+                for step in 0..32 {
+                    let t = step as f64 * std::f64::consts::TAU / 32.;
+                    s.pos = site
+                        .target()
+                        .add(Vec3::new(t.cos() * 0.038, 0., t.sin() * 0.038));
+                    assert!(site.survivable(&s));
+                    let aim = site.aim(0.001);
+                    let (yaw, pitch) = look_angles(s.eye(), aim);
+                    pick(
+                        &mut s,
+                        &w,
+                        Controls {
+                            yaw: Some(yaw),
+                            pitch: Some(pitch),
+                            ..Controls::idle()
+                        },
+                    );
+                    assert!(
+                        matches!(s.crosshair, Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+                    );
+                }
+            }
+        }
     }
 }
