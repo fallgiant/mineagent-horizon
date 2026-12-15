@@ -45,6 +45,7 @@ enum Phase {
     Mount,
     Sail,
     Land,
+    Recover,
 }
 
 // Diagnostic only. The controller may retarget the launch bank on a
@@ -59,7 +60,20 @@ struct Voyage {
 }
 
 #[derive(Default)]
+struct Recovery {
+    permitted: bool,
+    deployed: Option<i32>,
+    anchor: Vec3,
+    clicks: u8,
+    last_click: Option<u64>,
+    gone: bool,
+    status: Option<&'static str>,
+}
+
+#[derive(Default)]
 pub struct Boat {
+    recovery: Recovery,
+    last_recovery: Option<Json>,
     voyage: Voyage,
     phase: Phase,
     coast: Option<(BlockPos, Vec3, u64)>,
@@ -550,6 +564,8 @@ impl Boat {
         });
         Json::obj()
             .with("lastLaunch", last_launch)
+            .with("recovery", self.recovery.status)
+            .with("lastRecovery", self.last_recovery.clone())
             .with("phase", format!("{:?}", self.phase))
             .with("active", self.active())
             .with("id", self.id)
@@ -903,6 +919,10 @@ impl Boat {
             destination: Some(target),
             ..Default::default()
         };
+        self.recovery = Recovery {
+            permitted: allow_break,
+            ..Default::default()
+        };
         self.item = item.short().to_string();
         self.count = s.count(&self.item);
         self.target = target;
@@ -983,6 +1003,9 @@ impl Boat {
             return Some(self.finish(s, "world_changed"));
         }
         let age = s.tick.saturating_sub(self.phase_tick);
+        if self.phase == Phase::Recover {
+            return Some(self.recover(s, w));
+        }
         if !s.vehicle_observed || s.screen_open || s.menu.is_some() {
             return Some(if age > 200 && s.vehicle_id.is_none() {
                 self.finish(s, "unobserved")
@@ -1010,7 +1033,7 @@ impl Boat {
             return Some(self.finish(s, "interrupted"));
         }
         match self.phase {
-            Phase::Idle => return None,
+            Phase::Idle | Phase::Recover => return None,
             Phase::Launch => {
                 if self.afloat
                     && s.vel.horizontal_length() < 0.05
@@ -1085,6 +1108,14 @@ impl Boat {
                             return Some(self.finish(s, "ambiguous_boat"));
                         }
                         self.id = Some(e.id);
+                        // Recovery authority only follows a unique new hull
+                        // and exactly one item spent by this launch.
+                        if self.recovery.permitted
+                            && e.id > 0
+                            && s.count(&self.item) + 1 == self.count
+                        {
+                            self.recovery.deployed = Some(e.id);
+                        }
                         self.transition(s, Phase::Board);
                     }
                 }
@@ -1133,6 +1164,17 @@ impl Boat {
                             }
                         }
                         if dry(w, s.feet()) && s.on_ground && !s.in_water {
+                            if !self.returning
+                                && self.recovery.deployed.is_some()
+                                && self.recovery.deployed == self.id
+                                && self.voyage.dismount.is_some_and(|(why, _, _, _)| {
+                                    matches!(why, "goal_bank" | "intermediate_bank")
+                                })
+                            {
+                                self.recovery.anchor = s.pos;
+                                self.transition(s, Phase::Recover);
+                                return Some(self.recover(s, w));
+                            }
                             return Some(
                                 self.finish(s, if self.returning { "returned" } else { "landed" }),
                             );
@@ -1185,6 +1227,125 @@ impl Boat {
             }
         }
         Some(c)
+    }
+
+    fn end_recovery(&mut self, s: &Snapshot, reason: &'static str) -> Controls {
+        self.recovery.status = Some(reason);
+        // Reaching land and recovering the item are independent observations.
+        self.finish(s, "landed")
+    }
+
+    // Stay on stable land. Only click the exact empty hull we deployed,
+    // after a fresh dismount. Never follow an item into the water.
+    fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) -> Controls {
+        let age = s.tick.saturating_sub(self.phase_tick);
+        let Some(id) = self.recovery.deployed.filter(|id| Some(*id) == self.id) else {
+            return self.end_recovery(s, "identity_lost");
+        };
+        if age > 42 {
+            return self.end_recovery(s, "timed_out");
+        }
+        if !s.vehicle_observed
+            || s.vehicle_id.is_some()
+            || s.vehicle.is_some()
+            || s.screen_open
+            || s.menu.is_some()
+            || s.using_item
+            || s.creative
+            || s.players.len() > 1
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.eye_in_water
+            || s.health < 12.
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || hazard(s, s.pos)
+            || s.pos.distance(self.recovery.anchor) > 0.25
+            || s.vel.horizontal_length() > 0.08
+            || ![-0.29, 0.29].into_iter().all(|x| {
+                [-0.29, 0.29]
+                    .into_iter()
+                    .all(|z| dry(w, s.pos.add(Vec3::new(x, 0.001, z)).block()))
+            })
+        {
+            return self.end_recovery(s, "unsafe");
+        }
+        let mut c = Controls {
+            active: true,
+            ..Controls::idle()
+        };
+        let count = s.count(&self.item);
+        let Some(hull) = s.entity(id) else {
+            if self.recovery.clicks == 0
+                || s.entities
+                    .iter()
+                    .any(|e| e.alive && e.short_kind() != "item" && e.pos.distance(s.pos) < 3.)
+            {
+                return self.end_recovery(s, "lost_hull");
+            }
+            self.recovery.gone = true;
+            self.recovery.status = Some("awaiting_pickup");
+            if count == self.count {
+                self.last_recovery = Some(
+                    Json::obj()
+                        .with("vehicleId", id)
+                        .with("item", inventory::normalize(&self.item))
+                        .with("before", self.count - 1)
+                        .with("after", count)
+                        .with("tick", s.tick)
+                        .with("launchTick", self.started),
+                );
+                return self.end_recovery(s, "collected");
+            }
+            if count + 1 != self.count {
+                return self.end_recovery(s, "unexpected_inventory");
+            }
+            return c;
+        };
+        let at = hull.pos.add(Vec3::new(0., 0.3, 0.));
+        if self.recovery.gone
+            || !hull.alive
+            || hull.short_kind() != self.item
+            || hull.custom_named
+            || !s.empty_boat_ids.contains(&id)
+            || matches!(s.crosshair, Some(Crosshair::Entity { id: hit }) if hit != id)
+            || count + 1 != self.count
+            || s.held().is_some()
+            || s.inventory.get(s.selected as usize).is_none()
+            || !at.is_finite()
+            || at.distance(s.eye()) > s.entity_reach.min(3.)
+            || !crate::combat::line_of_sight(w, s.eye(), at)
+            || s.entities.iter().any(|e| {
+                !std::ptr::eq(e, hull)
+                    && (e.id == id
+                        || (e.alive
+                            && (e.pos.distance(hull.pos) < 2.5 || e.pos.distance(s.pos) < 2.5)))
+            })
+        {
+            return self.end_recovery(s, "ambiguous_hull");
+        }
+        let (yaw, pitch) = look_angles(s.eye(), at);
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+        self.recovery.status = Some("recovering");
+        if age >= 1
+            && self.recovery.clicks < 6
+            && self
+                .recovery
+                .last_click
+                .is_none_or(|t| s.tick.saturating_sub(t) >= 5)
+            && s.attack_strength >= 0.95
+            && wrap_degrees(yaw - s.yaw).abs() < 2.
+            && (pitch - s.pitch).abs() < 2.
+            && matches!(s.crosshair, Some(Crosshair::Entity { id: hit }) if hit == id)
+        {
+            c.attack_click = true;
+            self.recovery.clicks += 1;
+            self.recovery.last_click = Some(s.tick);
+        }
+        c
     }
 
     fn clear_lane(&self, s: &Snapshot, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
@@ -2088,6 +2249,102 @@ mod tests {
         s.vehicle_id = Some(18);
         assert!(!b.tick(&s, &w).unwrap().moving());
         assert_eq!(b.outcome, "different_vehicle");
+    }
+
+    fn landing_fixture(allow_break: bool) -> (Boat, Snapshot, GridWorld) {
+        let (mut s, w, target) = shore(40);
+        let mut b = Boat::default();
+        b.start(&s, &w, target, allow_break, true).unwrap();
+        let aim = b.tick(&s, &w).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.tick += 1;
+        assert!(b.tick(&s, &w).unwrap().use_click);
+        s.inventory[0] = None;
+        s.entities = vec![entity(b.launch)];
+        s.tick += 1;
+        b.tick(&s, &w);
+        s.crosshair = Some(Crosshair::Entity { id: 17 });
+        assert!(b.tick(&s, &w).unwrap().use_click);
+        ride(&mut s, Vec3::new(0.5, 63.6, 39.3), 0.);
+        s.yaw = 0.;
+        assert!(b.tick(&s, &w).unwrap().sneak);
+        s.vehicle_id = None;
+        s.vehicle = None;
+        s.vehicle_yaw = None;
+        s.pos = Vec3::new(0.5, 64., 40.5);
+        s.on_ground = true;
+        s.attack_strength = 1.;
+        s.entity_reach = 3.;
+        s.empty_boat_ids = vec![17];
+        s.tick += 1;
+        (b, s, w)
+    }
+
+    #[test]
+    fn dry_recovery_requires_inventory_receipt_after_unmount() {
+        let (mut b, mut s, w) = landing_fixture(true);
+        let aim = b.tick(&s, &w).unwrap();
+        assert!(!aim.attack_click && !aim.moving());
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.tick += 1;
+        let click = b.tick(&s, &w).unwrap();
+        assert!(click.attack_click && !click.attack_hold && !click.moving());
+        s.entities.clear();
+        s.empty_boat_ids.clear();
+        s.tick += 1;
+        assert!(!b.tick(&s, &w).unwrap().attack_click);
+        assert!(b.active() && b.last_recovery.is_none());
+        s.inventory[0] = Some(Item::new("oak_boat", 1));
+        s.tick += 10;
+        assert!(!b.tick(&s, &w).unwrap().moving());
+        assert_eq!(b.outcome, "landed");
+        assert!(!b.active());
+        let receipt = b.last_recovery.unwrap();
+        assert_eq!(receipt.i("vehicleId"), Some(17));
+        assert_eq!(
+            (receipt.i("before"), receipt.i("after")),
+            (Some(0), Some(1))
+        );
+    }
+
+    #[test]
+    fn recovery_rechecks_every_click_and_releases_on_ambiguity() {
+        for case in 0..10 {
+            let (mut b, mut s, mut w) = landing_fixture(case != 0);
+            let aim = b.tick(&s, &w).unwrap();
+            assert!(!aim.attack_click);
+            if case == 0 {
+                assert!(!b.active());
+                continue;
+            }
+            s.yaw = aim.yaw.unwrap();
+            s.pitch = aim.pitch.unwrap();
+            s.tick += 1;
+            match case {
+                1 => s.empty_boat_ids.clear(),
+                2 => s.vehicle_observed = false,
+                3 => s.crosshair = Some(Crosshair::Entity { id: 18 }),
+                4 => s.entities[0].kind = "minecraft:birch_boat".into(),
+                5 => s.entities[0].id = 18,
+                6 => s.tick += 43,
+                7 => w.set(s.feet().down(), "water"),
+                8 => s.entities.push(EntityInfo {
+                    id: 55,
+                    alive: true,
+                    hostile: true,
+                    pos: s.pos.add(Vec3::new(4., 0., 0.)),
+                    ..Default::default()
+                }),
+                _ => s.inventory[0] = Some(Item::new("oak_boat", 1)),
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(
+                !c.attack_click && !c.moving() && !b.active() && b.last_recovery.is_none(),
+                "case {case}"
+            );
+        }
     }
 
     #[test]
