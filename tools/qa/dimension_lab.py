@@ -195,7 +195,8 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False):
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False):
+    check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     name, script, options = SUITES[suite]
@@ -205,6 +206,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
             "--epoch", epoch, "--seconds", str(seconds), *options]
     if iron_kit:
         args.append("--iron-kit")
+    if elevated:
+        args.append("--elevated-cycle")
     if stop_failed_cycle:
         args.append("--stop-failed-cycle")
     rows = []
@@ -240,6 +243,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
             stop(runner)
     guard(proc, name, epoch)
     if suite == "cycle":
+        check(rows and rows[0].get("elevatedRequested", False) is elevated, "Unexpected elevated cycle setting")
         check(rows and rows[0].get("ironKit", False) is iron_kit, "Unexpected cycle kit")
     return verify(rows, suite, epoch)
 
@@ -248,7 +252,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite in ("end", "cycle") else 180)
 
 
-def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False):
+    check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     check(valid_duration(suite, seconds), "Invalid trial")
@@ -277,7 +282,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
@@ -295,6 +300,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--elevated-cycle", action="store_true", help="Request an experimental raised bed in the supplied End trial.")
     parser.add_argument("--iron-kit", action="store_true",
                         help="Only for --suite cycle. Supply iron armor, sword, pickaxe and six beds.")
     parser.add_argument("--stop-failed-cycle", action="store_true",
@@ -311,6 +317,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")

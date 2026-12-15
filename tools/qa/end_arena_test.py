@@ -282,7 +282,8 @@ class FailedCycle(unittest.TestCase):
 
     def test_early_failure_keeps_trace_and_restore(self):
         observed = arena.threading.Event()
-        def trial(epoch, seconds, cycle, gate):
+        def trial(epoch, seconds, cycle, gate, *, elevated):
+            self.assertFalse(elevated)
             self.assertTrue(observed.wait(2))
             self.assertTrue(cycle)
             self.assertTrue(gate.update(10, {4}, None))

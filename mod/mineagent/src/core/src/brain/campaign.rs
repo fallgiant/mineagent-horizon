@@ -448,10 +448,15 @@ impl Brain {
             _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
         };
         for (i, stage) in stages.iter().enumerate() {
-            for key in ["endBeds", "suppliedBedCycle"] {
+            for key in ["endBeds", "suppliedBedCycle", "suppliedElevatedCycle"] {
                 if stage.get(key).is_some_and(|v| !matches!(v, Json::Bool(_))) {
-                    return err("invalid_arguments", "Expected boolean endBeds or suppliedBedCycle");
+                    return err("invalid_arguments", "Expected boolean bed cycle settings");
                 }
+            }
+            if stage.b("suppliedElevatedCycle") == Some(true)
+                && stage.b("suppliedBedCycle") != Some(true)
+            {
+                return err("invalid_arguments", "Elevated trials require a supplied bed trial");
             }
             if stage.b("suppliedBedCycle") == Some(true)
                 && (!s.integrated || !s.fleet_lab || stage.b("freshWorld") == Some(true))
@@ -3980,6 +3985,8 @@ mod tests {
             goal("credits").with("maxRespawns", 6),
             goal("credits").with("endBeds", "false"),
             goal("credits").with("suppliedBedCycle", true),
+            goal("credits").with("suppliedElevatedCycle", true),
+            goal("credits").with("suppliedElevatedCycle", "yes"),
             goal("food").with("retryLimit", -1),
             goal("food").with("retryLimit", 1.5),
             goal("food").with("failurePolicy", "discard"),

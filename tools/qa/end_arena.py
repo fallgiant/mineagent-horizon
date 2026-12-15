@@ -275,7 +275,8 @@ def verify_crystals(epoch, remaining):
     emit('server_check', crystals=receipt, absent=absent, spectatorProbe=probe, beds=remaining)
 
 
-def setup(epoch, cycle=False, iron_kit=False):
+def setup(epoch, cycle=False, iron_kit=False, elevated=False):
+    check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(not iron_kit or cycle, '--iron-kit requires --bed-cycle')
     kit = IRON_KIT if iron_kit else BED_KIT if cycle else KIT
     armor = IRON_ARMOR if iron_kit else ARMOR
@@ -326,7 +327,7 @@ def setup(epoch, cycle=False, iron_kit=False):
     if iron_kit:
         verify_iron_stock(stock)
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
-         **({'ironKit': True} if iron_kit else {}))
+         **({'ironKit': True} if iron_kit else {}), **({'elevatedRequested': True} if elevated else {}))
 
 
 def server_tick():
@@ -491,7 +492,8 @@ class CycleStop:
                     self.terminal_at is not None and elapsed - self.terminal_at >= 10))
 
 
-def score(epoch, seconds, cycle=False, stop_failed=None):
+def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
+    check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(stop_failed is None or cycle, '--stop-failed-cycle requires --bed-cycle')
     verify(epoch)
     first_input = inputs = ctl('input-log')['last']
@@ -501,7 +503,8 @@ def score(epoch, seconds, cycle=False, stop_failed=None):
     previous = counts()
     began = time.monotonic()
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
-                 allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle else {}))
+                 allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle else {}),
+                 **(dict(suppliedElevatedCycle=True) if elevated else {}))
     check(start.get('active'), start)
     seen, burning, cleared = {}, set(), set()
     hp, island, exit_seen = [], False, False
@@ -605,6 +608,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bed-cycle', action='store_true')
+    parser.add_argument('--elevated-cycle', action='store_true')
     parser.add_argument('--iron-kit', action='store_true',
                         help='Only for --bed-cycle. Supply full iron armor, iron sword and pickaxe, and six beds.')
     parser.add_argument('--stop-failed-cycle', action='store_true',
@@ -612,6 +616,8 @@ def main():
     parser.add_argument('--epoch', required=True)
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
+    if args.elevated_cycle and not args.bed_cycle:
+        parser.error('--elevated-cycle requires --bed-cycle')
     if args.iron_kit and not args.bed_cycle:
         parser.error('--iron-kit requires --bed-cycle')
     if args.stop_failed_cycle and not args.bed_cycle:
@@ -630,7 +636,7 @@ def main():
     won = False
     started = False
     try:
-        setup(epoch, args.bed_cycle, args.iron_kit)
+        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle)
         start_tick = server_tick()
         started = True
         if not args.bed_cycle:
@@ -641,9 +647,9 @@ def main():
             observer = pool.submit(witness, stop, recorder)
             try:
                 if args.stop_failed_cycle:
-                    won = score(epoch, args.seconds, True, CycleStop(recorder))
+                    won = score(epoch, args.seconds, True, CycleStop(recorder), elevated=args.elevated_cycle)
                 else:
-                    won = score(epoch, args.seconds, True)
+                    won = score(epoch, args.seconds, True, elevated=args.elevated_cycle)
             finally:
                 stop.set()
             trace = observer.result()
