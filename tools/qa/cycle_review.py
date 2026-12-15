@@ -21,7 +21,7 @@ def vector(v, integer=False):
 
 
 def site(beds):
-    """Infer orientation only for outward podium placements, including lateral shifts."""
+    """Infer the outward orientation from the two cells, never the unseen support."""
     if not isinstance(beds, list) or len(beds) != 2 or not all(vector(b, True) for b in beds):
         return None
     foot, head = sorted(beds, key=lambda b: max(abs(b[0]), abs(b[2])))
@@ -29,7 +29,7 @@ def site(beds):
     radial = dx*foot[0]+dz*foot[2]
     lateral = abs(dz*foot[0]-dx*foot[2])
     if (dy or abs(dx)+abs(dz) != 1
-            or not (radial == 3 and lateral <= 2 or radial == lateral == 2)):
+            or not (radial == 3 and lateral <= 2 or radial == lateral == 2 or radial == lateral == 0)):
         return None
     return foot, head
 
@@ -51,15 +51,27 @@ def pair(sample):
         return both
 
 
-def distances(parts, head, inbound):
+def layout(foot):
+    if foot[0] == foot[2] == 0:
+        return 'cap'
+    return 'corner' if abs(foot[0]) == abs(foot[2]) == 2 else 'rim'
+
+
+def distances(parts, head, inbound, cap=False):
     center = [x+.5 for x in head]
     result = {}
     for name, p in zip(('head', 'neck'), parts):
-        now, one, five = [math.dist(center, [x+t*v for x, v in zip(p['pos'], p['velocity'])])
-                          for t in (0, 1, 5)]
-        result[name] = dict(now=round(now, 3), next=round(one, 3), afterFive=round(five, 3),
-                            use=now <= 5.2 and one <= 4.2 and (not inbound or one <= now+.1),
-                            place=now <= 12 and five <= 6 and (not inbound or five <= now+.1))
+        now, one, three, five = [math.dist(center, [x+t*v for x, v in zip(p['pos'], p['velocity'])])
+                          for t in (0, 1, 3, 5)]
+        # The raised route has separate jump, placement and settled-use gates.
+        use = 5.6 if cap else 4.2
+        forecast, radius = (three, 9) if cap else (five, 6)
+        result[name] = dict(now=round(now, 3), next=round(one, 3), afterThree=round(three, 3),
+                            afterFive=round(five, 3),
+                            use=now <= use+1 and one <= use and (not inbound or one <= now+.1),
+                            place=now <= 12 and forecast <= radius and (not inbound or forecast <= now+.1))
+        if cap:
+            result[name]['launch'] = inbound and now <= 15 and five <= 10 and five <= now+.1
     return result
 
 
@@ -72,6 +84,7 @@ def review(event, details=False):
         raise ValueError('Missing witness timeline')
     by_tick = {}
     placements, gaps = [], []
+    pending_hp = None
     first_perch = closed = active = boss = previous = None
     first = {}
     for row in trace:
@@ -83,11 +96,16 @@ def review(event, details=False):
         previous = tick
         if closed is not None:
             continue
-        if phase in (4, 9) or first_perch is not None and phase is not None and phase not in PERCH:
+        # Keep the last observation of terminal HP, but never score a
+        # placement or a part opportunity after the first window closes.
+        terminal = phase in (4, 9) or first_perch is not None and phase is not None and phase not in PERCH
+        if terminal:
             closed = tick
-            continue
-        if phase not in (2, 3, *PERCH):
+        if phase not in (2, 3, *PERCH, 4, 9):
+            pending_hp = active = None
             by_tick.setdefault(tick, []).append(row)
+            continue
+        if terminal and (boss is None or row.get('boss') != boss):
             continue
         if type(row.get('boss')) is not int:
             raise ValueError('Missing boss id')
@@ -95,16 +113,21 @@ def review(event, details=False):
             raise ValueError('Boss identity changed')
         boss = row['boss']
         group = {2:'approach', 3:'landing'}.get(phase, 'perch')
-        first.setdefault(group, tick)
-        if group == 'perch' and first_perch is None:
-            first_perch = tick
-        by_tick.setdefault(tick, []).append(row)
+        if not terminal:
+            first.setdefault(group, tick)
+            if group == 'perch' and first_perch is None:
+                first_perch = tick
+            by_tick.setdefault(tick, []).append(row)
         beds = row.get('beds')
         current = site(beds)
-        if current:
+        if beds != []:
+            pending_hp = None
+            if not current:
+                active = None
+        if current and not terminal:
             foot, head = current
-            if not active or active['head'] != head:
-                active = dict(firstSeen=tick, foot=foot, head=head, window=group)
+            if not active or active['head'] != head or active['foot'] != foot or tick-active['lastSeen'] > 8:
+                active = dict(firstSeen=tick, foot=foot, head=head, window=group, layout=layout(foot))
                 placements.append(active)
             active.update(lastSeen=tick, lastPhase=phase, lastHp=row.get('hp'))
         elif beds == [] and active:
@@ -112,7 +135,18 @@ def review(event, details=False):
             active.update(firstAbsent=tick, absentPhase=phase, absenceLag=dt)
             if dt <= 8 and numeric(row.get('hp')) and numeric(active['lastHp']):
                 active['hpDelta'] = round(row['hp']-active['lastHp'], 4)
-            active = None
+            pending_hp, active = active, None
+        # Like the independent witness, bound the delay from the last
+        # actual bed sighting. Never carry across another bed or missing scan.
+        if pending_hp is not None:
+            before, after = pending_hp['lastHp'], row.get('hp')
+            if tick-pending_hp['lastSeen'] > 8 or not numeric(before):
+                pending_hp = None
+            elif numeric(after) and after < before:
+                pending_hp['observedDrop'] = dict(tick=tick, phase=phase, hp=after,
+                    delta=round(after-before, 4), ticksAfterAbsence=tick-pending_hp['firstAbsent'],
+                    phaseChanged=phase != pending_hp['lastPhase'])
+                pending_hp = None
 
     recorder = event.get('opportunities') or {}
     samples = recorder.get('samples') or []
@@ -127,7 +161,7 @@ def review(event, details=False):
         lags.append(end-t)
         phase = s.get('phase')
         if (phase not in (2, 3, *PERCH) or boss is None or s.get('boss') != boss
-                or t not in by_tick or end not in by_tick):
+                or t not in by_tick or end not in by_tick or closed is not None and end >= closed):
             errors['outsideWitness'] += 1
             continue
         rows = [r for tick, batch in by_tick.items() if t <= tick <= end for r in batch]
@@ -158,8 +192,10 @@ def review(event, details=False):
             errors['noReferenceBed'] += 1
             continue
         foot, head = current or (ref['foot'], ref['head'])
-        geom = distances(parts, head, phase == 3)
+        cap = layout(foot) == 'cap'
+        geom = distances(parts, head, phase == 3, cap)
         item = dict(window=group, phase=phase, tick=t, by=end, bedHead=head, observed=bool(current),
+                    layout=layout(foot),
                     parts=geom, heldBed=s.get('heldBed'), aimedFoot=s.get('aimedBlock') == foot,
                     grounded=s.get('grounded'), playerHp=s.get('hp'))
         if vector(s.get('pos')):
@@ -177,7 +213,11 @@ def review(event, details=False):
                     counts['aimedAndSettled'] += 1
         else:
             item['untilFirstSeen'] = ref['firstSeen']-t
-            if phase != 2 and any(d['place'] for d in geom.values()):
+            if cap:
+                item['aimedCap'] = s.get('aimedBlock') == [foot[0], foot[1]-1, foot[2]]
+                if any(d['launch'] for d in geom.values()):
+                    counts['beforeJumpGeometry'] += 1
+            if (phase == 3 if cap else phase != 2) and any(d['place'] for d in geom.values()):
                 counts['beforePlacementGeometry'] += 1
         observations.append(item)
 
@@ -197,7 +237,9 @@ def review(event, details=False):
                   lagTicks=dict(min=min(lags), median=statistics.median(lags), max=max(lags)) if lags else None,
                   windows=summary,
                   limits='Landing is pre-perch. Geometry uses observed part velocities and inferred outward bed heads. '
-                         'Reads are asynchronous. No proof of safety, clicks, damage source, or victory.')
+                         'Cap layout is inferred from the center pair. hpDelta is measured at disappearance. '
+                         'observedDrop is the first lower HP within eight ticks of last sighting. '
+                         'Reads are asynchronous. No proof of support, safety, clicks, damage source, or victory.')
     if details:
         result['observations'] = observations
     return result

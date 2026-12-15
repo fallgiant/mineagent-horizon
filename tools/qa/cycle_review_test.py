@@ -78,6 +78,56 @@ class Replay(unittest.TestCase):
                 self.assertEqual(site([foot, head]), (foot, head))
                 self.assertEqual(site([head, foot]), (foot, head))
 
+    def test_cap_pair_and_projection_are_distinct_from_the_rim(self):
+        for dx, dz in ((1,0), (-1,0), (0,1), (0,-1)):
+            foot, head = [0, 71, 0], [dx, 71, dz]
+            self.assertEqual(site([foot, head]), (foot, head))
+            self.assertEqual(site([head, foot]), (foot, head))
+            e = trial()
+            beds = e['trace'][3]['beds']
+            beds[:] = [head, foot]
+            for sample in e['opportunities']['samples']:
+                sample['aimedBlock'] = foot if sample['observedBeds'] else [0,70,0]
+                for i, part in enumerate(('head','neck')):
+                    sample['parts'][part]['pos'] = [dx+.5,76.5+i,dz+.5]
+            report = review(e, True)
+            self.assertEqual(report['placements'][0]['layout'], 'cap')
+            self.assertEqual(report['windows']['landing']['counts']['beforeJumpGeometry'], 1)
+            self.assertTrue(report['observations'][0]['aimedCap'])
+            opening = report['windows']['landing']['firstUseGeometry']
+            self.assertEqual(opening['parts']['head']['afterThree'], 4.7)
+            self.assertEqual(opening['parts']['head']['next'], 4.9)
+            self.assertTrue(opening['parts']['head']['use'])
+            self.assertFalse(opening['parts']['neck']['use'])
+
+    def test_delayed_hp_receipt_preserves_unchanged_first_observation(self):
+        e = trial()
+        e['trace'][14]['hp'] = 200
+        e['trace'][15].update(tick=16, hp=175.24188232421875)
+        receipt = review(e)['placements'][0]
+        self.assertEqual(receipt['hpDelta'], 0)
+        self.assertEqual(receipt['observedDrop']['ticksAfterAbsence'], 2)
+        self.assertAlmostEqual(receipt['observedDrop']['delta'], -24.7581)
+        self.assertFalse(receipt['observedDrop']['phaseChanged'])
+
+    def test_drop_cannot_bridge_ambiguous_or_expired_evidence(self):
+        for update in (dict(tick=22), dict(beds=None), dict(beds=[[0,66,0]]),
+                       dict(beds=[[0,66,0],[1,66,0]]), dict(phase=None)):
+            e = trial()
+            e['trace'][14]['hp'] = 200
+            e['trace'][15].update(update)
+            e['trace'].append(dict(tick=23, phase=6, hp=110, boss=10, beds=[]))
+            self.assertNotIn('observedDrop', review(e)['placements'][0])
+
+    def test_terminal_hp_is_reported_without_assuming_a_win(self):
+        e = trial()
+        e['trace'][14].update(phase=9, hp=1)
+        receipt = review(e)
+        self.assertEqual(receipt['placements'][0]['observedDrop']['phase'], 9)
+        self.assertTrue(receipt['placements'][0]['observedDrop']['phaseChanged'])
+        self.assertEqual(receipt['firstWindowClosedAt'], 14)
+        self.assertNotIn('verdict', receipt)
+
     def test_ambiguous_or_partial_beds(self):
         for beds in (None, [], [[0,1,3]], [[0,1,3],[0,2,4]], [[0,1,3],[1,1,3]]):
             self.assertIsNone(site(beds))
