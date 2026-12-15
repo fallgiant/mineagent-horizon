@@ -8,6 +8,7 @@ import rest_lab as a
 
 
 START = dict(clock=18008, sleeping=None, uses=3, tick=60)
+CANCELLED = dict(active=False, phase="cancelled")
 
 
 def trace():
@@ -67,13 +68,49 @@ class Rest(unittest.TestCase):
         rows = trace()[:-1]
         with patch.object(a.field_lab, "session"), patch.object(a, "setup"), \
                 patch.object(a, "sample", side_effect=[START]+rows), patch.object(a, "emit"), \
-                patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows) as call, \
+                patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows+[CANCELLED]) as call, \
                 patch.object(a.mq, "ctl", return_value=dict(last=0, events=[])) as ctl, \
                 patch.object(a.time, "sleep"):
             a.trial(Mock(), "epoch", lambda: False)
             self.assertEqual([c.args[0] for c in call.call_args_list],
-                             ["agent.campaign_start"]+["agent.campaign_status"]*len(rows))
+                             ["agent.campaign_start"]+["agent.campaign_status"]*len(rows)+["agent.campaign_cancel"])
             self.assertEqual([c.args[0] for c in ctl.call_args_list], ["input-log", "events"]*2)
+
+    def test_wake_cancel_precedes_logging_session_and_audit(self):
+        rows = trace()[:-1]
+        order = []
+        replies = iter([dict(active=True)]+rows+[CANCELLED])
+
+        def request(tool, **kwargs):
+            order.append(tool)
+            return next(replies)
+
+        with patch.object(a.field_lab, "session", side_effect=lambda *args: order.append("session")), \
+                patch.object(a, "setup"), patch.object(a, "sample", side_effect=[START]+rows), \
+                patch.object(a, "emit", side_effect=lambda event, **kwargs: order.append(event)), \
+                patch.object(a.mq, "call", side_effect=request), patch.object(a.time, "sleep"), \
+                patch.object(a.mq, "ctl", return_value=dict(last=0)), \
+                patch.object(a, "audit", side_effect=lambda cursors: order.append("audit")):
+            proof = a.trial(Mock(), "epoch", lambda: False)
+            self.assertTrue(proof["cancelledAtWake"])
+            self.assertEqual(order[-5:], ["agent.campaign_status", "agent.campaign_cancel",
+                                          "sample", "session", "audit"])
+
+    def test_cancellation_does_not_replace_wake_or_audit_evidence(self):
+        for receipt, fault in [(dict(active=True), None), (dict(active=False, phase="failed"), None),
+                               (CANCELLED, "audit"), (CANCELLED, "clock")]:
+            rows = trace()[:-1]
+            if fault == "clock":
+                rows[-1]["dayTime"] = 800
+            with self.subTest(receipt=receipt, fault=fault), patch.object(a.field_lab, "session"), \
+                    patch.object(a, "setup"), patch.object(a, "sample", side_effect=[START]+rows), \
+                    patch.object(a, "emit"), patch.object(a.time, "sleep"), \
+                    patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows+[receipt]) as call, \
+                    patch.object(a.mq, "ctl", return_value=dict(last=0, events=[])), \
+                    patch.object(a, "audit", side_effect=RuntimeError("gap") if fault=="audit" else None):
+                with self.assertRaises(RuntimeError):
+                    a.trial(Mock(), "epoch", lambda: False)
+                self.assertEqual(call.call_args.args[0], "agent.campaign_cancel")
 
     def test_shutdown_required(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,13 +198,13 @@ class CraftBed(unittest.TestCase):
         with patch.object(a.field_lab, "session"), patch.object(a, "setup"), \
                 patch.object(a, "sample", side_effect=[dict(START,cursor=7)]+rows), \
                 patch.object(a, "emit"), patch.object(a.time, "sleep"), \
-                patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows+[events]) as call, \
+                patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows+[CANCELLED, events]) as call, \
                 patch.object(a.mq, "ctl", return_value=dict(last=0, events=[])) as ctl:
             result = a.trial(Mock(), "epoch", lambda: False, True)
             self.assertTrue(result["craft"])
             self.assertEqual(result["recipe"]["verifiedGain"], 1)
             self.assertEqual([c.args[0] for c in call.call_args_list],
-                             ["agent.campaign_start"]+["agent.campaign_status"]*len(rows)+["agent.wait"])
+                             ["agent.campaign_start"]+["agent.campaign_status"]*len(rows)+["agent.campaign_cancel", "agent.wait"])
             self.assertEqual([c.args[0] for c in ctl.call_args_list], ["input-log", "events"]*3)
 
     def test_poststop_world_and_materials(self):

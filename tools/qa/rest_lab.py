@@ -209,11 +209,23 @@ def trial(proc, epoch, cancelled, craft=False):
                     ("rest", "active", "respawns", "creativeSeen", "sleepingHead", "canSleepNow", "dayTime")})
         if craft:
             row["bedSupply"] = status["bedSupply"]
-        emit("sample", **row)
         rows.append(row)
         check(row["active"] is True and not row["rest"]["refusals"], "Campaign or bed refused")
-        if row["clock"] > start["clock"]+1000 and row["rest"]["mornings"] and row["canSleepNow"] is False:
+        woke = (row["clock"] >= (start["clock"] // 24000 + 1) * 24000
+                and row["sleeping"] is None and row["sleepingHead"] is None
+                and row["rest"]["status"] == "morning" and row["rest"]["mornings"] == 1
+                and row["canSleepNow"] is False)
+        if woke:
+            # Stop before logging or querying the session. Otherwise ordinary
+            # morning work can open the table and consume the retained boards.
+            stopped = mq.call("agent.campaign_cancel")
+        emit("sample", **row)
+        if woke:
+            check(stopped.get("active") is False and stopped.get("phase") == "cancelled",
+                  "No cancellation receipt at wake")
             break
+    else:
+        raise RuntimeError("No confirmed morning before timeout")
     field_lab.session(proc, epoch)
     audit(cursors)
     proof = verify(start, rows, craft)
@@ -221,7 +233,7 @@ def trial(proc, epoch, cancelled, craft=False):
         placed = next(r for r in rows if r["bedSupply"]["placements"] == 1)
         proof["recipe"] = craft_history(epoch, start["cursor"], placed["cursor"])
         audit(cursors)
-    return dict(cursors=cursors, craft=craft, **proof)
+    return dict(cursors=cursors, craft=craft, cancelledAtWake=True, **proof)
 
 
 def run(version, cancelled, craft=False):
