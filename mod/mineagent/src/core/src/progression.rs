@@ -1076,10 +1076,68 @@ impl<'a> Survey<'a> {
             .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum()
     }
 
+    // At the mine exit the final two planks may be the only replacement
+    // handles. Convert one log, or take one exposed adjacent trunk segment
+    // on the existing bank route. Never start another scouting leg for fuel.
+    fn bank_meal_timber(&mut self, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let f = s.feet();
+        if !self.fast_start || s.creative || s.gliding || s.food < 18 || s.health < 18.
+            || s.count("shield") == 0 || s.count("crafting_table") == 0
+            || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 4
+            || s.entities.iter().any(|e| e.is_player)
+            || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || !self.reserve_ready(events, "bankMealBoards")
+        { return None; }
+        let usable = |log: &str| {
+            let boards = planks(log);
+            log.ends_with("_log") && workshop::burn_ticks(&boards) == Some(300)
+                && workshop::find_recipe(s, &boards).is_some_and(|r| r.fits_2x2()
+                    && r.result_count == 4 && r.ingredients.len() == 1
+                    && r.ingredients[0].iter().any(|id| short(id) == log))
+        };
+        for &log in LOGS {
+            if s.count(log) > 0 && usable(log) {
+                let step = self.craft(&planks(log), false);
+                return (step.s("tool") == Some("crafting.craft")).then(||
+                    step.with("bankMealBoards", true)
+                        .with("reason", "Convert one carried log to cook rations and keep replacement handles."));
+            }
+        }
+        if f.y < 48 || !self.reserve_ready(events, "bankMealLog") || self.count("log") > 0 {
+            return None;
+        }
+        let w = self.world;
+        let dry = |p| w.block(p).is_some_and(|b| b.full() && b.standable()
+            && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
+        if !dry(f.down()) { return None; }
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let foot = f.offset(dx,0,dz);
+            if !dry(foot.down()) { continue; }
+            for h in 0..=3 {
+                let p = foot.offset(0,h,0);
+                let Some(block) = w.block(p) else { break };
+                if block.is_air() { continue; }
+                let id = block.id.as_str();
+                if !LOGS.contains(&id) || !block.breakable() || block.avoid_break || !usable(id)
+                    || interact::exposed_hit(w, s.eye(), p).is_none()
+                    || [p.up(),p.offset(1,0,0),p.offset(-1,0,0),p.offset(0,0,1),p.offset(0,0,-1)]
+                        .into_iter().any(|q| w.block(q).is_none_or(|b|
+                            b.fluid != crate::blocks::Fluid::None || b.dangerous || q == p.up() && b.falls))
+                { break; }
+                return Some(gain("gather", "Take one exposed log for cooking before searching the bank.",
+                    "baritone.mine", Json::obj().with("blocks", vec![normalize(id)]).with("quantity",1),
+                    id, 1).with("observedAt", p.arr()).with("dimension", s.dimension.as_str())
+                    .with("noTerrainEdits", true).with("bankMealLog", true));
+            }
+        }
+        None
+    }
+
     // Three raw beef pass the ordinary eight-point travel gate. Once the
     // mining bill is paid, turn them into a real reserve before a long bank
     // survey or Nether crossing. Never start a food, fuel or station search.
-    fn portal_meal(&mut self, next: &Json) -> Option<Json> {
+    fn portal_meal(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
         let s = self.s;
         if !(next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
@@ -1104,15 +1162,26 @@ impl<'a> Survey<'a> {
         // A cold furnace consumes the entire last fuel item. Prefer coal
         // or charcoal, or use a single stack of spare boards while keeping
         // two replacement handles. Never burn tools, sticks or the table.
-        let (fuel, capacity) = self.stock.iter().filter_map(|(id, &n)| {
+        let fuel = self.stock.iter().filter_map(|(id, &n)| {
             let capacity = match short(id) {
                 "coal" | "charcoal" if n > 0 => 8,
-                name if name.ends_with("_planks") && workshop::burn_ticks(id) == Some(300) =>
-                    (n.saturating_sub(2 * u32::from(stock("stick") < 2)) * 3 / 2).min(8),
+                name if name.ends_with("_planks") && workshop::burn_ticks(id) == Some(300) => {
+                    let other_pair = self.stock.iter().any(|(other, &m)|
+                        other != id && other.ends_with("_planks") && m >= 2);
+                    let reserve = 2 * u32::from(stock("stick") < 2 && !other_pair);
+                    (n.saturating_sub(reserve) * 3 / 2).min(8)
+                },
                 _ => 0,
             };
             (capacity > 0).then_some((id.clone(), capacity))
-        }).max_by_key(|(id, n)| (matches!(short(id), "coal" | "charcoal"), *n))?;
+        }).max_by_key(|(id, n)| (matches!(short(id), "coal" | "charcoal"), *n));
+        let Some((fuel, capacity)) = fuel else {
+            if next.b("seekLake") != Some(true) || ready >= TRAVEL_MINIMUM
+                || !COOK.iter().any(|&(raw, _)| stock(raw) > 0)
+            { return None; }
+            workshop::station_site(s, self.world, &[])?;
+            return self.bank_meal_timber(events);
+        };
         let (raw, cooked, count, _) = COOK.iter().copied().filter_map(|(raw, cooked)| {
             let value = food_value(cooked)?.0;
             let count = stock(raw).min(capacity).min((FOOD_RESERVE - ready).div_ceil(value));
@@ -2407,7 +2476,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 && s.millis.saturating_sub(e.at_ms) < 90_000)
             .any(|e| e.kind == "mission_ended"
                 && e.data.get("next").is_some_and(|n| n.b("portalMeal") == Some(true)))
-        && let Some(step) = survey.portal_meal(&next)
+        && let Some(step) = survey.portal_meal(&next, events)
     {
         stage = "food";
         next = step.with("portalMeal", true);
@@ -3089,6 +3158,77 @@ mod tests {
         let top_up = go(&s, &w, a);
         assert_eq!(next(&top_up).get("arguments").unwrap().i("count"), Some(1));
         assert_eq!(next(&top_up).get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+    }
+
+    fn pork_bank() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("iron_chestplate", 1), ("shield", 1),
+            ("bucket", 2), ("iron_ingot", 1), ("crafting_table", 1), ("furnace", 1),
+            ("cobblestone", 64), ("porkchop", 3), ("acacia_planks", 2),
+        ]);
+        s.food = 19;
+        s.recipes = vec![
+            recipe("flint_and_steel", 1, &["iron_ingot", "flint"], 0, 0),
+            recipe("acacia_planks", 4, &["acacia_log"], 1, 1),
+        ].into();
+        let a = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("surveyLakes", true).with("allowPlace", true);
+        (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn mine_exit_prepares_pork_without_spending_the_last_two_boards() {
+        let (mut s, mut w, a) = pork_bank();
+        let mut history = EventStore::new("bank".into());
+        let scout = go(&s, &w, a.clone());
+        assert_eq!(next(&scout).get("lookFor"), Some(&Json::from(vec!["gravel"])), "{scout}");
+        let p = s.feet().offset(1, 2, 0);
+        w.set(p, "acacia_log");
+        let timber = next(&plan(&s, &w, &history, &a)).clone();
+        assert_eq!(timber.b("bankMealLog"), Some(true), "{timber}");
+        assert_eq!(timber.b("noTerrainEdits"), Some(true));
+        assert_eq!(timber.get("observedAt"), Some(&Json::from(p.arr())));
+        history.push("mission_step_started", 0, timber);
+        assert_eq!(next(&plan(&s, &w, &history, &a)).b("seekLake"), Some(true));
+        w.set(p, "air");
+        s.inventory[11] = Some(Item::new("acacia_log", 1));
+        let boards = next(&plan(&s, &w, &history, &a)).clone();
+        assert_eq!(boards.b("bankMealBoards"), Some(true), "{boards}");
+        history.push("mission_step_started", 0, boards);
+        assert_eq!(next(&plan(&s, &w, &history, &a)).b("seekLake"), Some(true));
+        s.inventory[11] = None;
+        s.inventory[10] = Some(Item::new("acacia_planks", 6));
+        let meal = next(&plan(&s, &w, &history, &a)).clone();
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("output"), Some("minecraft:cooked_porkchop"));
+        assert_eq!(job.s("fuel"), Some("minecraft:acacia_planks"));
+        assert_eq!(job.i("count"), Some(2));
+        s.inventory[9] = Some(Item::new("porkchop", 1));
+        s.inventory[10] = Some(Item::new("acacia_planks", 4));
+        s.inventory[11] = Some(Item::new("cooked_porkchop", 2));
+        assert_eq!(next(&go(&s, &w, a.clone())).b("seekLake"), Some(true));
+        s.food = 17;
+        assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("player.eat"));
+    }
+
+    #[test]
+    fn mixed_board_pairs_fund_one_ration_batch_and_risky_log_is_ignored() {
+        let (mut s, mut w, a) = pork_bank();
+        let p = s.feet().offset(1,0,0);
+        w.set(p, "acacia_log");
+        w.set(p.up(), "sand");
+        assert_eq!(next(&go(&s, &w, a.clone())).b("seekLake"), Some(true));
+        w.set(p.up(), "air");
+        for flag in ["allowPlace", "allowBreak", "fastStart", "freshWorld"] {
+            assert_ne!(next(&go(&s, &w, a.clone().with(flag,false))).b("bankMealLog"), Some(true));
+        }
+        s.food = 14;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("tool"), Some("player.eat"));
+        s.food = 19;
+        s.inventory[11] = Some(Item::new("oak_planks", 2));
+        let meal = go(&s, &w, a);
+        assert_eq!(next(&meal).s("tool"), Some("furnace.smelt"), "{meal}");
+        assert_eq!(next(&meal).get("arguments").unwrap().i("count"), Some(2));
     }
 
     #[test]
