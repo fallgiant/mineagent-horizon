@@ -141,14 +141,14 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("agent.job_cancel", "Cancel a running job.", &["id:string"], &["id"]),
     ("agent.stop", "Stop everything: navigation, combat (including continuous orders), jobs and watches.", &["reason:string"], &[]),
     ("agent.survival_status", "Reflex state (lava, fire, suffocation, drowning, falling), air-loop guard and recent survival events.", &[], &[]),
-    ("agent.campaign_start","Execute a survival goal or 1–128 sequential stages. Each stage has goal (route, resource, food, tools, iron, portal, eyes, dragon, credits), mission arguments and optional when conditions, stride and explore. Only observing the win screen after entering the End finishes credits.",&["goal:string","stages:array","speedcast:boolean","freshWorld:boolean","discardSurplus:boolean","fastStart:boolean","when:array","unless:array","failurePolicy:string","retryLimit:integer","autoRespawn:boolean","maxRespawns:integer","autoShelter:boolean","seconds:integer","maxAttempts:integer","item:string","count:integer","waypoints:array","stride:integer","allowBreak:boolean","allowPlace:boolean","explore:boolean","maxSteps:integer","eyeReserve:integer"],&[]),
+    ("agent.campaign_start","Execute a survival goal or 1–128 sequential stages. Each stage has goal (route, resource, food, tools, iron, portal, eyes, dragon, credits), mission arguments and optional when conditions, stride and explore. Only observing the win screen after entering the End finishes credits. For credits or freshWorld stages, lakeSearchLegs bounds lake surveys (0–256, default 48). sightLimitedStronghold limits only End portal and frame discovery to line of sight.",&["goal:string","stages:array","speedcast:boolean","freshWorld:boolean","discardSurplus:boolean","fastStart:boolean","when:array","unless:array","failurePolicy:string","retryLimit:integer","autoRespawn:boolean","maxRespawns:integer","autoShelter:boolean","seconds:integer","maxAttempts:integer","item:string","count:integer","waypoints:array","stride:integer","allowBreak:boolean","allowPlace:boolean","explore:boolean","maxSteps:integer","eyeReserve:integer","returnHome:boolean","retreatHealth:number","lakeSearchLegs:integer","surveyLakes:boolean","sightLimitedStronghold:boolean"],&[]),
     ("agent.campaign_status","Inspect stage, current mission, recovery and credits evidence.",&[],&[]),
     ("agent.campaign_cancel","End the campaign and release its controllers.",&[],&[]),
     ("baritone.shelter","Build three defensive walls with a clear exit and optional roof.",&["block:string","roof:boolean","timeoutSeconds:integer"],&[]),
-    ("agent.mission", "Run a bounded route or survival objective using observed evidence, safe escape and resource collection. Stops on missing capabilities.", &["goal:string","item:string","count:integer","waypoints:array","eyeReserve:integer","seconds:integer","maxSteps:integer","returnHome:boolean","allowBreak:boolean","allowPlace:boolean","retreatHealth:number","pinnedGather:boolean"], &["goal"]),
+    ("agent.mission", "Run a bounded route or survival objective using observed evidence, safe escape and resource collection. Stops on missing capabilities. sightLimitedStronghold limits only End portal and frame discovery to line of sight.", &["goal:string","item:string","count:integer","waypoints:array","eyeReserve:integer","seconds:integer","maxSteps:integer","returnHome:boolean","allowBreak:boolean","allowPlace:boolean","retreatHealth:number","pinnedGather:boolean","freshWorld:boolean","fastStart:boolean","speedcast:boolean","discardSurplus:boolean","surveyLakes:boolean","sightLimitedStronghold:boolean"], &["goal"]),
     ("agent.mission_status", "Active step, deadline, route and latest evidence or reason for stopping.", &[], &[]),
     ("agent.mission_cancel", "Cancel mission and its active step.", &[], &[]),
-    ("agent.progression", "Plan one evidence-backed next step for dragon, tools, food, eyes, iron, portal or resource.", &["goal:string","item:string","count:integer","eyeReserve:integer","pinnedGather:boolean","allowBreak:boolean"], &[]),
+    ("agent.progression", "Plan one evidence-backed next step for dragon, tools, food, eyes, iron, portal or resource. sightLimitedStronghold limits only End portal and frame discovery to line of sight.", &["goal:string","item:string","count:integer","eyeReserve:integer","pinnedGather:boolean","allowBreak:boolean","allowPlace:boolean","freshWorld:boolean","fastStart:boolean","speedcast:boolean","surveyLakes:boolean","sightLimitedStronghold:boolean"], &[]),
     ("combat.configure", "Choose legit or insane, and auto or an explicit style.", &["mode:string","style:string"], &[]),
     ("baritone.elytra", "Fly to a destination, monitoring clearance, available rockets and landing sites.", &["x:number","y:number","z:number","reserve:integer"], &["x","y","z"]),
     ("crafting.list_recipes", "List synchronized recipes with their ingredient options.", &["item:string","limit:integer"], &[]),
@@ -1245,6 +1245,28 @@ mod tests {
         let mut b = Brain::new("test", "epoch-1".into());
         b.trust.trusted_usernames = vec!["Owner".into()];
         b
+    }
+
+    #[test]
+    fn survival_schemas_expose_settings_only_where_used() {
+        let tools = catalog();
+        for name in ["agent.campaign_start", "agent.mission", "agent.progression"] {
+            let tool = tools.iter().find(|t| t.s("name") == Some(name)).unwrap();
+            let props = tool.get("inputSchema").unwrap().get("properties").unwrap();
+            let kind = |key: &str| props.get(key).and_then(|p| p.s("type"));
+            for key in ["allowBreak", "allowPlace", "freshWorld", "fastStart", "speedcast",
+                        "surveyLakes", "sightLimitedStronghold"] {
+                assert_eq!(kind(key), Some("boolean"), "{name}.{key}");
+            }
+            let campaign = name == "agent.campaign_start";
+            assert_eq!(kind("lakeSearchLegs"), campaign.then_some("integer"), "{name}");
+            assert_eq!(kind("pinnedGather"), (!campaign).then_some("boolean"), "{name}");
+            let executes = name != "agent.progression";
+            for key in ["returnHome", "discardSurplus"] {
+                assert_eq!(kind(key), executes.then_some("boolean"), "{name}.{key}");
+            }
+            assert_eq!(kind("retreatHealth"), executes.then_some("number"), "{name}");
+        }
     }
 
     #[test]
