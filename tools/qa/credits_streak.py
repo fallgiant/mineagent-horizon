@@ -9,6 +9,7 @@ import time
 
 import credits
 import credits_lab
+import credits_resume
 import survival_report
 from credits import check
 
@@ -28,24 +29,53 @@ def exact(a, b):
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+def unique_object(pairs):
+    # A second "event" or "seed" can otherwise overwrite the original.
+    value = dict(pairs)
+    check(len(value) == len(pairs), "Duplicate key in streak evidence")
+    return value
+
+
+def verify_player(game, result, instance):
+    root = game / "saves" / result["world"]
+    owner = credits_resume.profile(f"CreditsQA{instance[-1]}")
+    if (root / "players/data" / owner).exists():
+        # survival_report.verify_win already checked the adopted owner.
+        return
+    # A retained generic-only profile normally takes the fresh-save branch
+    # in credits.persisted, which does not check UUID or player abilities.
+    # Use its strict profile verification with the *same* file in both
+    # roles. This only reads NBT and never opens the world for play.
+    player = credits_resume.profile("Player")
+    credits.persisted(root, int(result["seed"]), won=True,
+                      resume=dict(ownerFile=player, playerFile=player))
+
+
 def verify(game, policy, series, index, seen):
     check(game.parent == credits.LAB_ROOT / policy["instance"] and game.resolve() == game,
           "Unexpected game location")
-    config = json.loads((game / "config.json").read_text())
+    config = json.loads(credits_resume.regular(game / "config.json").read_text(),
+                        object_pairs_hook=unique_object)
     check(exact(config, dict(policy, series=series, ordinal=index, inherited=None))
           and config["seed"] is None and config["resume"] is None,
           "Changed policy, seeded replay or interrupted series")
-    result = survival_report.attempt(game / "audit.jsonl")
+    trace = credits_resume.regular(game / "audit.jsonl")
+    with trace.open("rb") as stream:
+        for line in stream:
+            json.loads(line, object_pairs_hook=unique_object)
+    result = survival_report.attempt(trace)
     check(result["result"] == "credits" and result["origin"] == "fresh"
           and result["difficulty"] == "normal" and result["version"] == policy["version"],
           f"World {index} lacks verified fresh Normal credits")
     check(result["seed"] not in seen, "Repeated seed")
+    verify_player(game, result, policy["instance"])
     seen.add(result["seed"])
     return result["seed"]
 
 
 def audit(path):
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows = [json.loads(line, object_pairs_hook=unique_object)
+            for line in credits_resume.regular(path).read_text().splitlines()]
     check(len(rows) == 2 + REQUIRED * 2, "Incomplete or interrupted streak")
     policy = rows[0]["policy"]
     check(set(rows[0]) == {"policy"}, "Unexpected series header")

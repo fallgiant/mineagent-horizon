@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import uuid
 from unittest.mock import call, patch
 
 import credits_streak as streak
@@ -21,7 +22,7 @@ class CreditsStreak(unittest.TestCase):
         self.games = [self.root/self.policy["instance"]/f"run-{n:08d}" for n in (1, 2, 3)]
         self.results = {
             game/"audit.jsonl": dict(result="credits", origin="fresh", difficulty="normal",
-                                      version=self.policy["version"], seed=seed,
+                                      version=self.policy["version"], seed=seed, world=f"Credits_{int(seed):020x}",
                                       recovery=True, fastStart=True, budgetSeconds=3600)
             for game, seed in zip(self.games, ("31", "11", "23"))
         }
@@ -40,6 +41,10 @@ class CreditsStreak(unittest.TestCase):
         game.mkdir(parents=True)
         register(game)
         (game/"config.json").write_text(json.dumps(dict(vars(args), inherited=None)))
+        (game/"audit.jsonl").write_text('{"event":"launch"}\n')
+        folder = game/"saves"/self.results[game/"audit.jsonl"]["world"]/"players/data"
+        folder.mkdir(parents=True)
+        (folder/streak.credits_resume.profile("CreditsQA1")).touch()
         return 0
 
     def run_series(self):
@@ -113,6 +118,54 @@ class CreditsStreak(unittest.TestCase):
             self.results[audit] = dict(baseline, **change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 streak.audit(path)
+
+    def test_duplicate_keys_cannot_hide_intervention_or_chosen_seed(self):
+        self.run_series()
+        path, _ = self.evidence()
+        for file, old, new in [
+                (path, '"seed": null', '"seed": 31, "seed": null'),
+                (self.games[0]/"config.json", '"resume": null', '"resume":"replay","resume":null'),
+                (self.games[1]/"audit.jsonl", '"event":"launch"', '"event":"rejected_input","event":"launch"')]:
+            original = file.read_text()
+            self.assertIn(old, original)
+            file.write_text(original.replace(old,new,1))
+            with self.subTest(file=file.name), self.assertRaisesRegex(RuntimeError, "Duplicate key"):
+                streak.audit(path)
+            file.write_text(original)
+
+    def test_original_only_save_requires_uuid_and_survival_abilities(self):
+        self.run_series()
+        path, _ = self.evidence()
+        game = self.games[0]
+        result = self.results[game/"audit.jsonl"]
+        root = game/"saves"/result["world"]
+        folder = root/"players/data"
+        (folder/streak.credits_resume.profile("CreditsQA1")).unlink()
+        player = streak.credits_resume.profile("Player")
+        (folder/player).touch()
+        ident = uuid.UUID(player[:-4]).bytes
+        fight = root/"dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
+        fight.parent.mkdir(parents=True)
+        fight.touch()
+        level = dict(LevelName=root.name, Time=5000, singleplayer_uuid=ident, Version={"Name":"26.3"},
+                     difficulty_settings=dict(difficulty="normal"), GameType=0, allowCommands=0)
+        settings = dict(seed=int(result["seed"]), bonus_chest=0,
+                        dimensions={streak.credits.OVERWORLD:dict(generator=dict(type="minecraft:noise"))})
+        abilities = dict(flying=0, mayfly=0, instabuild=0, invulnerable=0)
+        record = dict(UUID=ident, playerGameType=0, seenCredits=1, Health=20, Inventory=[],
+                      Dimension=streak.credits.END, Pos=[1,64,1], abilities=abilities, Invulnerable=0)
+        data = {"level.dat": dict(Data=level), "world_gen_settings.dat": dict(data=settings),
+                player: record, fight.name: dict(data=dict(dragon_killed=1))}
+        self.patch(streak.credits, "read_dat", side_effect=lambda p: data[p.name])
+        self.assertEqual(streak.audit(path), ["11","23","31"])
+        for obj, key, value in [(record,"UUID",bytes(16)), (level,"singleplayer_uuid",bytes(16)),
+                                (record,"Invulnerable",1), (level,"Version",{"Name":"other"}),
+                                *((abilities, key, 1) for key in abilities)]:
+            original = obj[key]
+            obj[key] = value
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                streak.audit(path)
+            obj[key] = original
 
     def test_duplicate_seed_stops_before_third_launch(self):
         self.results[self.games[1]/"audit.jsonl"]["seed"] = "31"
