@@ -40,6 +40,8 @@ pub(super) struct Campaign {
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
     lake_legs: u32,
+    last_survey: Option<BlockPos>,
+    stationary_surveys: u32,
     dimension: String,
 }
 impl Campaign {
@@ -195,6 +197,8 @@ impl Brain {
             speedcast: Default::default(),
             cast_after: 0,
             lake_legs: 0,
+            last_survey: None,
+            stationary_surveys: 0,
             dimension: s.dimension.clone(),
         };
         let r = c.report(s);
@@ -250,6 +254,7 @@ impl Brain {
             }
             c.last = Json::obj().with("phase","dimension_changed").with("from",c.dimension.as_str());
             c.dimension.clone_from(&s.dimension);
+            c.last_survey = None;
             c.search_origin = None;
             c.casting = Default::default();
             c.speedcast = Default::default();
@@ -844,6 +849,9 @@ impl Brain {
         // bounded polygon. Hold a heading while making progress and choose
         // another only after a blocked leg or an unrelated task.
         let origin = s.feet();
+        c.stationary_surveys = if c.last_survey.replace(origin) == Some(origin) {
+            c.stationary_surveys.saturating_add(1)
+        } else { 0 };
         if let Some(from) = c.search_origin.take()
             && (from.x - origin.x).abs() + (from.z - origin.z).abs() <= 3
         {
@@ -907,6 +915,11 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "reach_return_step";
+            } else if seek_lake && c.stationary_surveys < 2
+                && let Some(p) = crate::speedcast::approach_bank(s,w)
+            {
+                goal = Goal::Block(p);
+                strategy = "approach_bank";
             } else if let Some(p) = (food_search || barren || seek_lake)
                 .then(|| c.forage.frontier(s, w, c.heading, span, exit))
                 .flatten()
@@ -932,9 +945,8 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "change_mining_face";
-        } else if ids.contains(&"stone")
-            && c.retries >= 2
-            && c.retries.is_multiple_of(2)
+        } else if ((ids.contains(&"stone") && c.retries >= 2 && c.retries.is_multiple_of(2))
+            || (c.stationary_surveys >= 2 && ids.iter().any(|id| id.ends_with("_ore"))))
             && let Some(p) = change_stair_origin(s, w, c.heading)
         {
             // A turn alone cannot fix a blocked attack ray from the same
@@ -969,7 +981,7 @@ impl Brain {
             || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
             || matches!(
                 strategy,
-                "recover_footing" | "reach_return_step" | "relocate_portal"
+                "approach_bank" | "recover_footing" | "reach_return_step" | "relocate_portal"
                     | "change_mining_face"
                     | "approach_resource"
                     | "find_fountain"
@@ -1017,7 +1029,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && !precision,
                 allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
-                allow_sprint: !stair && !food_search && strategy != "recover_footing",
+                allow_sprint: !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -1848,6 +1860,27 @@ mod tests {
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
         sim.world.set(roof.up(),"lava");
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
+    }
+
+    #[test]
+    fn stationary_iron_survey_changes_origin_without_mining() {
+        let mut sim = soil_lane(5);
+        sim.give(0,"stone_pickaxe",1);
+        let s = sim.snapshot();
+        let mut b = Brain::new("qa","session".into());
+        let stage = goal("credits");
+        start(&mut b,&s,&sim.world,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let hint = Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]);
+        c.last = Json::obj();
+        for _ in 0..3 {
+            b.scout(&mut c,&s,&sim.world,&stage,&hint);
+        }
+        assert_eq!(c.last.s("strategy"),Some("change_stair_origin"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        sim.pos.x += 4.;
+        b.scout(&mut c,&sim.snapshot(),&sim.world,&stage,&hint);
+        assert_eq!(c.stationary_surveys,0);
     }
 
     #[test]
