@@ -18,6 +18,8 @@ pub(super) struct Lift {
     preload_for: Option<u64>,
     preloads: u32,
     quick_returns: u32,
+    displaced: Option<u64>,
+    clear_since: Option<u64>,
     last_rejection: Option<&'static str>,
     failure: Option<&'static str>,
     exit: Option<Site>,
@@ -26,6 +28,14 @@ pub(super) struct Lift {
 impl Lift {
     pub(super) fn bystander_nearby(&self) -> bool {
         self.started.is_none() && self.failure.is_none() && self.last_rejection == Some("near_enderman")
+    }
+
+    pub(super) fn can_start(&self) -> bool {
+        self.started.is_none() && self.failure.is_none()
+    }
+
+    pub(super) fn lost_cap(&self) -> bool {
+        self.failure == Some("lost_cap")
     }
 
     pub(super) fn active(&self) -> bool {
@@ -43,6 +53,8 @@ impl Lift {
             .with("fireReplacementAttempts", self.fire_replacements)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
+            .with("displacedAt", self.displaced)
+            .with("clearSince", self.clear_since)
             .with("lastRejection", self.last_rejection)
             .with("failure", self.failure)
     }
@@ -98,13 +110,22 @@ fn moving_parts(s: &Snapshot, site: Site, reach: f64, lead: f64) -> bool {
 // head. Wait for a close head pass, allowing a slight turning error at
 // closest approach but refusing a rapidly receding pass.
 fn close_pass(s: &Snapshot, site: Site) -> bool {
-    let Some((head, _)) = parts(s) else {
+    let Some((head, neck)) = parts(s) else {
         return false;
     };
     let center = site.head.center();
     let now = head.pos.distance(center);
     let next = head.pos.add(head.vel).distance(center);
-    now <= 4.4 && next <= 3.55 && (s.dragon_phase != Some(3) || next <= now + 0.25)
+    if now <= 4.4 && next <= 3.55 && (s.dragon_phase != Some(3) || next <= now + 0.25) {
+        return true;
+    }
+    // A slower turn can bottom out just outside the direct head band.
+    // Require a descending, still closing head AND close neck through
+    // the click. A fast receding sweep remains ineligible.
+    s.dragon_phase == Some(3) && now <= 3.75 && next < now
+        && head.vel.y < 0. && head.vel.length() < 0.9
+        && neck.pos.distance(center) <= 3.3
+        && neck.pos.add(neck.vel).distance(center) <= 3.3
 }
 
 impl Cycle {
@@ -159,8 +180,7 @@ impl Cycle {
     pub(super) fn try_lift(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !self.lab
             || !solo(s, true)
-            || self.lift.started.is_some()
-            || self.lift.failure.is_some()
+            || !self.lift.can_start()
             || self.uses != 0
             || self.placing.is_some()
             || self.sidestep.is_some()
@@ -190,6 +210,40 @@ impl Cycle {
         self.lift.last_rejection = None;
         self.site = Some(site);
         self.lift.started = Some(s.tick);
+    }
+
+    // Knockback can separate us from a confirmed, unused cap just
+    // before the approaching dragon removes it. Never retarget a live
+    // bed from the ground. Require the intact pillar and two distinct
+    // loaded observations of both cells empty before ordinary recovery.
+    pub(super) fn observe_displaced_cap(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let (Some(site), Some(p)) = (self.site, self.placing.as_ref()) else { return false };
+        if !self.lab || !self.lift.active() || p.confirmed.is_none() || self.waiting
+            || self.window_ended || self.lift.blocks != 2
+        { return false; }
+        if self.lift.displaced.is_none()
+            && site.stand.bottom_center().sub(s.pos).horizontal_length() <= 0.49
+        { return false; }
+        let start = *self.lift.displaced.get_or_insert(s.tick);
+        if s.tick.checked_sub(start).is_none_or(|age| age > 24)
+            || s.count(&p.id) + 1 != p.count
+        {
+            self.stop("elevated_interrupted");
+            return true;
+        }
+        self.status = Some("checking_displaced_cap");
+        if !site.clear(w) || !w.block(site.foot.down()).is_some_and(|b| b.id == "bedrock") {
+            self.lift.clear_since = None;
+        } else if s.tick > *self.lift.clear_since.get_or_insert(s.tick) {
+            // Preserve placed > uses. A lost bed is not a damage receipt.
+            self.placing = None;
+            self.leave_lift("lost_cap");
+        }
+        true
+    }
+
+    pub(super) fn awaiting_cap_loss(&self) -> bool {
+        self.lift.active() && self.lift.displaced.is_some() && self.placing.is_some()
     }
 
     pub(super) fn leave_lift(&mut self, why: &'static str) {
@@ -548,6 +602,31 @@ impl Cycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_twenty_one_can_take_the_slow_close_turn_but_not_the_fast_exit() {
+        let site = Site {
+            stand: BlockPos::new(0, 64, 1), foot: BlockPos::new(0, 66, 0),
+            head: BlockPos::new(0, 66, -1), facing: "north",
+        };
+        let mut s = Snapshot { dragon_phase: Some(3), ..Default::default() };
+        // Trial 21 request tick 2232, observed before displacement.
+        for (id, pos, vel) in [
+            (229, Vec3::new(-1.904,68.558,1.419),Vec3::new(-0.440,-0.106,-0.627)),
+            (230, Vec3::new(-0.915,68.675,1.330),Vec3::new(-0.420,-0.109,-0.517)),
+        ] {
+            s.entities.push(EntityInfo {
+                id, pos, vel, kind: "minecraft:ender_dragon".into(),
+                width: 1., alive: true, hostile: id == 229, health: Some(200.),
+                ..Default::default()
+            });
+        }
+        assert!(close_pass(&s, site));
+        s.entities[1].vel = Vec3::new(-0.6,0.,0.7);
+        assert!(!close_pass(&s, site));
+        s.entities[0].vel = Vec3::new(-0.87,-0.17,1.53);
+        assert!(!close_pass(&s, site));
+    }
 
     #[test]
     fn cap_waits_for_a_close_head_pass_instead_of_a_distant_neck() {

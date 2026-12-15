@@ -467,6 +467,7 @@ impl Cycle {
         {
             self.window_ended = true;
         }
+        if self.observe_displaced_cap(s, w) { return; }
         if self.waiting && s.tick.checked_sub(self.use_tick).is_none_or(|age| age > 8) {
             self.stop("no_verified_hit");
             return;
@@ -696,6 +697,7 @@ impl Cycle {
     fn can_approach(&self, s: &Snapshot) -> bool {
         !self.done
             && !self.lift.active()
+            && (!self.lift.lost_cap() || s.health >= 16. && s.hurt_time == 0 && s.damage_taken == 0.)
             && self.staging_since.is_some()
             && solo(s, self.lab)
             && ready(s)
@@ -865,6 +867,7 @@ impl Cycle {
             }
         }
         let prioritize_lift = self.lift_requested
+            && self.lift.can_start()
             && self.lab
             && self.uses == 0
             && matches!(s.dragon_phase, Some(2 | 3));
@@ -950,6 +953,12 @@ impl Cycle {
         if self.lift.active() && !elevated {
             self.stop("elevation_permission_lost");
             return None;
+        }
+        if self.awaiting_cap_loss() {
+            // Never hold the player in a cloud to wait for a receipt.
+            if !ready(s) { return None; }
+            self.armed = Some(s.tick);
+            return Some(hold());
         }
         if !self.lift.active()
             && let Some(input) = self.reset(s, w)
@@ -2523,7 +2532,7 @@ mod tests {
         assert_eq!(c.uses, 0);
     }
 
-    fn raised_first_use() -> (Cycle, Snapshot, GridWorld, Json) {
+    fn raised_placed() -> (Cycle, Snapshot, GridWorld, Json) {
         let (mut c, mut s, mut w, stage) = raised_ready();
         let site = c.site.unwrap();
         let launch = c.tick(&s, &w, &stage).unwrap();
@@ -2552,6 +2561,62 @@ mod tests {
         let align = c.tick(&s, &w, &stage).unwrap();
         pick(&mut s, &w, align);
         assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
+        (c, s, w, stage)
+    }
+
+    #[test]
+    fn a_displaced_live_cap_must_clear_on_two_ticks_before_corner_recovery() {
+        let (mut c, mut s, mut w, stage) = raised_placed();
+        let site = c.site.unwrap();
+        s.pos = Vec3::new(-1.5,62.,0.5);
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert!(c.awaiting_cap_loss());
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        assert!(c.approach(&s, &w).is_none());
+        w.set(site.foot, "air");
+        s.tick += 4;
+        c.observe(&s, &w);
+        assert!(c.awaiting_cap_loss());
+        w.set(site.head, "air");
+        s.tick += 3;
+        c.observe(&s, &w);
+        c.observe(&s, &w);
+        assert!(c.awaiting_cap_loss());
+        s.tick += 1;
+        s.dragon_phase = Some(6);
+        s.hurt_time = 2;
+        c.observe(&s, &w);
+        assert!(c.lift.lost_cap() && !c.done && c.placing.is_none());
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.approach(&s, &w).is_none());
+        s.tick += 2;
+        s.hurt_time = 0;
+        c.tick(&s, &w, &stage);
+        assert!(c.approach(&s, &w).is_some());
+        assert!(c.site.is_some_and(Site::corner));
+        assert_eq!((c.placed, c.uses, c.confirmed, c.damage), (1, 0, 0, 0.));
+    }
+
+    #[test]
+    fn a_displaced_live_cap_times_out_and_yields_to_breath() {
+        let (mut c, mut s, w, stage) = raised_placed();
+        s.pos = Vec3::new(-1.5,62.,0.5);
+        s.entities.push(EntityInfo {
+            kind: "minecraft:area_effect_cloud".into(), alive: true, pos: s.pos,
+            ..Default::default()
+        });
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        s.tick += 25;
+        c.observe(&s, &w);
+        assert!(c.done && c.status == Some("elevated_interrupted"));
+        assert_eq!(c.uses, 0);
+    }
+
+    fn raised_first_use() -> (Cycle, Snapshot, GridWorld, Json) {
+        let (mut c, s, w, stage) = raised_placed();
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!((c.placed, c.uses), (1, 1));
         (c, s, w, stage)
