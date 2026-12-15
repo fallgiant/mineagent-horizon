@@ -92,7 +92,7 @@ def native(tool, **args):
     return reply
 
 
-def persisted(root, seed, won=False, *, resume=None, offline=False):
+def persisted(root, seed, won=False, *, resume=None):
     level = read_dat(root/"level.dat")["Data"]
     settings = read_dat(root/"data/minecraft/world_gen_settings.dat")["data"]
     players = list((root/"players/data").glob("*.dat"))
@@ -100,13 +100,13 @@ def persisted(root, seed, won=False, *, resume=None, offline=False):
         check(len(players) == 1, "Expected one saved player")
         player = read_dat(players[0])
     else:
-        # Horizon writes the generic local Player during in-game saves
-        # and the named offline profile at shutdown. Only the latter is
-        # authoritative for a closed trial. Neither can be a third player.
-        expected = resume["ownerFile"] if offline else resume["playerFile"]
+        # The original world was created under the generic Player.
+        # Horizon adopts the named profile at first shutdown and keeps
+        # that owner on every subsequent in-game save as well.
+        expected = resume["ownerFile"]
         allowed = {resume["ownerFile"], resume["playerFile"]}
         present = {p.name for p in players}
-        check(expected in present and present <= allowed and (not offline or present == allowed)
+        check(present == allowed
               and str(uuid.UUID(bytes=level["singleplayer_uuid"]))+".dat" == expected
               and level["Version"]["Name"] == "26.3", "Unexpected saved profile or version")
         for path in players:

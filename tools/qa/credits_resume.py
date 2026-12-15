@@ -80,7 +80,7 @@ def checkpoint(game, instance, info):
         for path in (root/"level.dat", root/"data/minecraft/world_gen_settings.dat",
                      root/"players/data"/info["ownerFile"], root/"players/data"/info["playerFile"]):
             check(digest(path) == info["checkpoint"][path.name], "Save changed after inspection")
-    saved = credits.persisted(root, info["seed"], resume=info, offline=True)
+    saved = credits.persisted(root, info["seed"], resume=info)
     check(saved["ticks"] >= info["ticks"] and saved["difficulty"] == info["difficulty"],
           "Save predates the audit or difficulty changed")
     return saved
@@ -88,6 +88,42 @@ def checkpoint(game, instance, info):
 
 def raise_error(error):
     raise error
+
+
+def verify_profile_retry(game, info, folder, after, config, events):
+    launch, create, shutdown, failure = events
+    check(launch["event"] == "resume_launch" and launch["directory"] == str(game)
+          and launch["version"] == config["version"] and config["resume"] == str(game)
+          and create["event"] == "resuming" and create["world"] == info["world"]
+          and create["seed"] == str(info["seed"]) and create["fastStart"] is info["fastStart"]
+          and create["recovery"] is info["recovery"] and shutdown["event"] == "shutdown"
+          and shutdown["exitCode"] == 0 and failure["event"] == "failed" and failure["ok"] is False
+          and failure["reason"] == "RuntimeError: Unexpected saved profile or version",
+          "Not a clean pre-campaign profile failure")
+    root = game/"saves"/info["world"]
+    if after is None:
+        checkpoint(game, game.parent.name, info)
+    for filename in ("level.dat", "world_gen_settings.dat", info["ownerFile"], info["playerFile"]):
+        if after:
+            path = after/filename
+        elif filename == "level.dat":
+            path = root/filename
+        elif filename == "world_gen_settings.dat":
+            path = root/"data/minecraft"/filename
+        else:
+            path = root/"players/data"/filename
+        before = credits.read_dat(folder/filename)
+        current = credits.read_dat(regular(path))
+        if filename == "level.dat":
+            before, current = before["Data"], current["Data"]
+            check(0 <= current.pop("Time") - before.pop("Time") <= 1200,
+                  "Unexpected play time before retry")
+            for d in (before, current):
+                d.pop("LastPlayed", None)
+        elif filename == info["ownerFile"]:
+            for d in (before, current):
+                d.pop("warden_spawn_tracker", None)
+        check(before == current, f"Pre-campaign failure changed {filename}")
 
 
 def history(game, instance):
@@ -106,9 +142,28 @@ def history(game, instance):
         config = json.loads(regular(folder/"config.json").read_text())
         path = regular(folder/"audit.jsonl")
         events = [json.loads(line) for line in path.read_text().splitlines()]
-        check(len(events) >= 6 and all(e["instance"] == instance for e in events)
+        check(len(events) >= 4 and all(e["instance"] == instance for e in events)
               and config["instance"] == instance, "Wrong or incomplete trial")
         launch, create = events[:2]
+        if index:
+            check(launch["attempt"] == index and launch["previous"] == info["previous"]
+                  and launch["evidence"] == str(folder) and create["priorRespawns"] == info["used"], "Broken resume evidence chain")
+            archived = {"level.dat", "world_gen_settings.dat", info["ownerFile"], info["playerFile"]}
+            check(set(create["checkpoint"]) in (archived, archived | {"latest.log"})
+                  and all(digest(folder/name) == value for name, value in create["checkpoint"].items()),
+                  "Archived checkpoint changed")
+            if len(events) == 4:
+                # The original verifier expected the generic profile
+                # on a live save. It failed BEFORE campaign_start. Bind
+                # the retry to identical evidence on both sides of that
+                # failed launch, including any future audit-chain checks.
+                after = previous[index] if index < len(previous) else None
+                if after:
+                    private(after)
+                verify_profile_retry(game, info, folder, after, config, events)
+                info["previous"] = {k: digest(folder/k) for k in ("audit.jsonl", "client.log", "config.json")}
+                continue
+        check(len(events) >= 6, "Incomplete trial")
         # Entering a previously visited dimension may emit before the
         # first save snapshot. Keep those events in the parent audit.
         pos = 2
@@ -139,13 +194,8 @@ def history(game, instance):
                         difficulty=spawn["difficulty"], ticks=spawn["ticks"],
                         recovery=config.get("recovery", False), fastStart=config.get("fast_start", False))
         else:
-            check(launch["attempt"] == index and launch["previous"] == info["previous"]
-                  and launch["evidence"] == str(folder) and create["priorRespawns"] == info["used"]
-                  and spawn["ticks"] >= info["ticks"], "Broken resume evidence chain")
-            archived = {"level.dat", "world_gen_settings.dat", info["ownerFile"], info["playerFile"]}
-            check(set(create["checkpoint"]) in (archived, archived | {"latest.log"})
-                  and all(digest(folder/name) == value for name, value in create["checkpoint"].items()),
-                  "Archived checkpoint changed")
+            check(spawn["ticks"] >= info["ticks"] and spawn["profile"] == info["ownerFile"],
+                  "Changed owner or earlier save")
         check(spawn["world"] == create["world"] == info["world"] and str(info["seed"]) == create["seed"]
               and spawn["playerFile"] == info["playerFile"] and spawn["difficulty"] == info["difficulty"]
               and create.get("recovery", False) is info["recovery"] and create.get("fastStart", False) is info["fastStart"]

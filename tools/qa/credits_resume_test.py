@@ -1,6 +1,7 @@
 """Isolated filesystem and simulated control tests. No client or real save."""
 from argparse import Namespace
 from contextlib import redirect_stdout
+from copy import deepcopy
 import io
 import json
 from pathlib import Path
@@ -133,6 +134,48 @@ class ResumeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             resume.checkpoint(self.game, self.name, info)
 
+    def test_reloaded_save_uses_named_profile_and_rejects_stale_generic_player(self):
+        info = resume.history(self.game, self.name)
+        self.data[self.player]["Pos"] = [17, 72, 49]
+        saved = credits.persisted(self.save, 123, resume=info)
+        self.assertEqual((saved["profile"], saved["position"]), (self.owner, [1, 64, 3]))
+        self.level["singleplayer_uuid"] = uuid.UUID(self.player[:-4]).bytes
+        with self.assertRaisesRegex(RuntimeError, "Unexpected saved profile"):
+            credits.persisted(self.save, 123, resume=info)
+
+    def test_pre_campaign_retry_requires_identical_save_and_keeps_previous_evidence(self):
+        folder, info = resume.prepare(self.game, self.name)
+        (folder/"config.json").write_text(json.dumps(vars(self.args)))
+        (folder/"client.log").write_text("prior startup")
+        events = [
+            dict(event="resume_launch", directory=str(self.game), version=self.new,
+                 evidence=str(folder), attempt=1, previous=info["previous"]),
+            dict(event="resuming", world=self.world, seed="123", fastStart=True,
+                 recovery=True, priorRespawns=2, checkpoint=info["checkpoint"]),
+            dict(event="shutdown", exitCode=0),
+            dict(event="failed", ok=False, reason="RuntimeError: Unexpected saved profile or version"),
+        ]
+        text = "".join(json.dumps(dict(instance=self.name, **e))+"\n" for e in events)
+        audit = folder/"audit.jsonl"
+        archived = {p.name:deepcopy(self.dat(p)) for p in folder.glob("*.dat")}
+
+        def snapshot(path):
+            return deepcopy(archived[path.name] if path.parent == folder else self.dat(path))
+
+        with patch.object(credits, "read_dat", side_effect=snapshot):
+            audit.write_text(text.replace("Unexpected saved profile or version", "Unexpected agent input"))
+            with self.assertRaisesRegex(RuntimeError, "Not a clean"):
+                resume.history(self.game, self.name)
+            audit.write_text(text)
+            self.level["Time"] += 23
+            self.data[self.owner]["warden_spawn_tracker"] = {"cooldown": 1}
+            with patch.dict(self.data[self.owner], Inventory=[]), self.assertRaisesRegex(RuntimeError, "changed"):
+                resume.history(self.game, self.name)
+            retry, meta = resume.prepare(self.game, self.name)
+            self.assertEqual((retry.name, meta["attempt"], meta["used"]), ("0002", 2, 2))
+            self.assertEqual(meta["previous"]["audit.jsonl"], resume.digest(audit))
+            self.assertEqual(audit.read_text(), text)
+
     def test_unlisted_world_is_never_opened_or_created(self):
         _, info = resume.prepare(self.game, self.name)
         with patch.object(credits, "control", side_effect=[dict(screen="title",world=None),dict(worlds=[])]) as ctl:
@@ -152,8 +195,6 @@ class ResumeTests(unittest.TestCase):
                 return dict(worlds=[dict(folder=self.world)])
             if args[0]=="inventory":
                 return dict(counts={})
-            if args[0]=="save":
-                self.level["singleplayer_uuid"] = uuid.UUID(self.player[:-4]).bytes
             return {}
         def native(tool, **kw):
             if tool=="mineagent.bridge_status":
