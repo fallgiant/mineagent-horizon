@@ -163,7 +163,12 @@ fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, range: f64) -> bool
 
 // A lone animal must already be in reach. For a visible flock permit
 // a short straight approach, never a navigation task or a moving chase.
-fn opportunity<'a>(s: &'a Snapshot, w: &dyn BlockView, tried: &[String]) -> Option<&'a EntityInfo> {
+fn opportunity<'a>(
+    s: &'a Snapshot,
+    w: &dyn BlockView,
+    tried: &[String],
+    follow: bool,
+) -> Option<&'a EntityInfo> {
     let mut nearest: Option<&EntityInfo> = None;
     let mut count = 0;
     for e in s
@@ -180,7 +185,7 @@ fn opportunity<'a>(s: &'a Snapshot, w: &dyn BlockView, tried: &[String]) -> Opti
             nearest = Some(e);
         }
     }
-    nearest.filter(|e| count > 1 || e.pos.distance(s.pos) <= 2.75)
+    nearest.filter(|e| count > 1 || e.pos.distance(s.pos) <= if follow { 4. } else { 2.75 })
 }
 
 fn shears_slot(s: &Snapshot) -> Option<usize> {
@@ -198,6 +203,55 @@ fn room(s: &Snapshot) -> bool {
 // Never commission an iron trip for shears. Reserve missing bucket and
 // ignition costs, a replacement pick and all early defensive equipment.
 pub(super) fn craft(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Option<Json> {
+    supply(survey, args, events, false)
+}
+
+// The food planner already preferred any ready meal, armor craft or
+// gather. Use this handoff only before the first chestplate, with no
+// need for another iron search just to pay for shears.
+pub(super) fn hunt_supply(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Option<Json> {
+    let s = survey.s;
+    let usable = |id: &str, left| {
+        s.inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|i| i.short() == id && i.durability_left().is_some_and(|n| n >= left))
+    };
+    if !survey.fast_start
+        || !survey.survey_lakes
+        || !safe(s)
+        || s.health < 20.
+        || s.food != 20
+        || s.feet().y < 48
+        || !(4..8).contains(&s.count("iron_ingot"))
+        || s.count("raw_iron") > 0
+        || s.count("iron_chestplate") + s.count("diamond_chestplate") > 0
+        || s.count("bucket") + s.count("water_bucket") + s.count("flint_and_steel") > 0
+        || !usable("stone_pickaxe", 32)
+        || !usable("stone_axe", 12)
+        || s.count("crafting_table") == 0
+        || s.count("furnace") == 0
+        || !survey.stock.iter().any(|(id, count)| {
+            *count > 0
+                && workshop::automatic_fuel(id, "minecraft:mutton")
+                && workshop::burn_ticks(id).is_some_and(|n| n >= 200)
+        })
+        || s.entities
+            .iter()
+            .filter(|e| e.short_kind() == "sheep" && e.pos.distance_sqr(s.pos) <= 4.75 * 4.75)
+            .take(8)
+            .filter(|e| eligible(s, survey.world, e, 4.75))
+            .take(2)
+            .count()
+            < 2
+    {
+        return None;
+    }
+    supply(survey, args, events, true).map(|step| step.with("huntShears", true))
+}
+
+fn supply(survey: &Survey<'_>, args: &Json, events: &EventStore, hunt: bool) -> Option<Json> {
     let s = survey.s;
     // A working iron-tier pick already covers the conventional fallback.
     // Keep the entire replacement budget if durability is low or unknown.
@@ -210,19 +264,19 @@ pub(super) fn craft(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Op
         || args.b("endBeds") == Some(false)
         || !survey.can_cast
         || s.count("shears") > 0
-        || s.count("iron_ingot") < iron
         || !safe(s)
-        || s.count("shield") == 0
-        || s.count("iron_chestplate") + s.count("diamond_chestplate") == 0
-        || survey.prepared_food() < TRAVEL_MINIMUM
         || !room(s)
-        || s.count("iron_ingot")
-            < iron
-                + if s.count("ender_eye") >= 12 {
-                    0
-                } else {
-                    survey.lake_iron()
-                }
+        || !hunt
+            && (s.count("shield") == 0
+                || s.count("iron_chestplate") + s.count("diamond_chestplate") == 0
+                || survey.prepared_food() < TRAVEL_MINIMUM
+                || s.count("iron_ingot")
+                    < iron
+                        + if s.count("ender_eye") >= 12 {
+                            0
+                        } else {
+                            survey.lake_iron()
+                        })
         || events
             .events
             .iter()
@@ -246,7 +300,7 @@ pub(super) fn craft(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Op
             .iter()
             .all(|v| v.len() == 1 && short(&v[0]) == "iron_ingot")
         || !workshop::can_craft(r, &survey.stock)
-        || opportunity(s, survey.world, &[]).is_none()
+        || opportunity(s, survey.world, &[], false).is_none()
     {
         return None;
     }
@@ -280,6 +334,7 @@ struct Stop {
     drops: Vec<i32>,
     first_gain: Option<u64>,
     pause_since: Option<u64>,
+    hunt: bool,
 }
 
 #[derive(Default)]
@@ -317,14 +372,25 @@ impl Fleece {
         })
     }
     pub(crate) fn campaign_tick(
-        &mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json, events: &EventStore,
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        events: &EventStore,
     ) -> Option<Controls> {
-        // Only a verified purchase for this hunt can briefly preempt food.
+        // Only a verified craft for this hunt can briefly preempt food.
         // The receipt's timestamp is absolute, never renewed by a pickup.
-        if self.hunt_stop.is_none() && shears_slot(s).is_some()
-            && let Some(receipt) = events.events.iter().rev().take(32)
-                .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
-                    && s.millis.saturating_sub(e.at_ms) < 5_000)
+        if self.hunt_stop.is_none()
+            && shears_slot(s).is_some()
+            && let Some(receipt) = events
+                .events
+                .iter()
+                .rev()
+                .take(32)
+                .take_while(|e| {
+                    !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                        && s.millis.saturating_sub(e.at_ms) < 5_000
+                })
                 .find(|e| e.kind == "mission_step_verified" && e.data.b("huntShears") == Some(true))
         {
             self.hunt_stop = Some((receipt.at_ms, s.pos));
@@ -379,6 +445,19 @@ impl Fleece {
             self.status = Some("interrupted_motion");
             return None;
         }
+        let follow = self.status == Some("collected") && s.tick.saturating_sub(self.after) <= 4;
+        let hunt = self.hunt_stop.filter(|&(start, origin)| {
+            s.food == 20
+                && s.health >= 20.
+                && s.millis.checked_sub(start).is_some_and(|dt| dt < 5_000)
+                && s.pos.distance(origin) <= 4.75
+        });
+        if self.hunt_stop.is_some()
+            && hunt.is_none()
+            && self.stop.as_ref().is_some_and(|stop| stop.hunt)
+        {
+            return self.finish(s, "hunt_expired");
+        }
         if self.stop.is_none() {
             // Inertia after a pickup can last longer than the hotbar
             // restore. Recheck the nearby flock for at most four ticks.
@@ -389,7 +468,7 @@ impl Fleece {
                 && self.tried.len() < 12
                 && room(s)
                 && shears_slot(s).is_some()
-                && opportunity(s, w, &self.tried).is_some()
+                && opportunity(s, w, &self.tried, follow).is_some()
             {
                 return Some(Controls {
                     active: true,
@@ -402,18 +481,22 @@ impl Fleece {
                 || !room(s)
                 || s.vel.horizontal_length() > 0.1
                 || s.selected > 8
-                || s.inventory
-                    .iter()
-                    .take(36)
-                    .flatten()
-                    .filter(|it| it.short() != "chicken")
-                    .filter_map(|it| food_value(&it.id).map(|v| v.0 * it.count))
-                    .sum::<u32>()
-                    < TRAVEL_MINIMUM
+                || (hunt.is_none() || self.tried.len() >= 3)
+                    && s.inventory
+                        .iter()
+                        .take(36)
+                        .flatten()
+                        .filter(|it| it.short() != "chicken")
+                        .filter_map(|it| food_value(&it.id).map(|v| v.0 * it.count))
+                        .sum::<u32>()
+                        < TRAVEL_MINIMUM
             {
                 return None;
             }
-            let e = opportunity(s, w, &self.tried)?;
+            let e = opportunity(s, w, &self.tried, follow)?;
+            if hunt.is_some_and(|(_, origin)| e.pos.distance(origin) > 4.75) {
+                return None;
+            }
             self.tried.push(e.uuid.clone());
             self.stop = Some(Stop {
                 id: e.id,
@@ -429,6 +512,7 @@ impl Fleece {
                 drops: Vec::new(),
                 first_gain: None,
                 pause_since: None,
+                hunt: hunt.is_some(),
             });
         }
         let a = self.stop.as_mut()?;
@@ -485,9 +569,7 @@ impl Fleece {
                     // before that walk, without waiting for a herd to arrive.
                     if self.tried.len() < 12
                         && room(s)
-                        && s.entities
-                            .iter()
-                            .any(|e| !self.tried.contains(&e.uuid) && eligible(s, w, e, 2.75))
+                        && opportunity(s, w, &self.tried, true).is_some()
                     {
                         self.after = s.tick;
                         return Some(restore.unwrap_or(c));
@@ -958,6 +1040,141 @@ mod tests {
             assert!(f.stop.is_none());
             assert_eq!(f.clicks, 0);
         }
+    }
+
+    fn hunt_kit() -> (Snapshot, GridWorld, Json) {
+        let (mut s, w, _) = flock();
+        s.entities[0].pos.x = 2.5;
+        for (i, (id, n)) in [
+            ("iron_ingot", 4),
+            ("spruce_planks", 1),
+            ("stone_axe", 1),
+            ("stone_pickaxe", 1),
+            ("furnace", 1),
+            ("crafting_table", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.inventory[i] = Some(Item::new(id, n));
+        }
+        s.recipes = vec![RecipeInfo {
+            id: normalize("shears"),
+            result: normalize("shears"),
+            result_count: 1,
+            width: 2,
+            height: 2,
+            ingredients: vec![vec![normalize("iron_ingot")]; 2],
+        }]
+        .into();
+        let a = Json::obj()
+            .with("goal", "dragon")
+            .with("creditsRun", true)
+            .with("freshWorld", true)
+            .with("fastStart", true)
+            .with("surveyLakes", true)
+            .with("allowBreak", true)
+            .with("allowPlace", true)
+            .with("pinnedGather", true);
+        (s, w, a)
+    }
+
+    #[test]
+    fn full_bar_food_search_can_invest_once_in_a_verified_local_flock() {
+        let (s, w, a) = hunt_kit();
+        let mut events = EventStore::new("hunt".into());
+        let plan =
+            |s: &Snapshot, a: &Json, events: &EventStore| super::super::plan(s, &w, events, a);
+        let p = plan(&s, &a, &events);
+        let next = p.get("next").unwrap();
+        assert_eq!(next.b("huntShears"), Some(true), "{p}");
+        assert_eq!(
+            next.get("arguments").unwrap().s("item"),
+            Some("minecraft:shears")
+        );
+        for flag in [
+            "endBeds",
+            "creditsRun",
+            "fastStart",
+            "freshWorld",
+            "allowBreak",
+            "allowPlace",
+        ] {
+            assert_ne!(
+                plan(&s, &a.clone().with(flag, false), &events)
+                    .get("next")
+                    .and_then(|n| n.b("huntShears")),
+                Some(true),
+                "{flag}"
+            );
+        }
+        for guard in [
+            "iron", "food", "health", "fuel", "tool", "gear", "lone", "named", "stock",
+        ] {
+            let mut t = s.clone();
+            match guard {
+                "iron" => t.inventory[0] = Some(Item::new("iron_ingot", 3)),
+                "food" => t.food = 19,
+                "health" => t.health = 19.,
+                "fuel" => t.inventory[1] = None,
+                "tool" => t.inventory[3].as_mut().unwrap().damage = 115,
+                "gear" => t.inventory[6] = Some(Item::new("iron_chestplate", 1)),
+                "lone" => t.entities.truncate(1),
+                "named" => t.entities[1].custom_named = true,
+                _ => t.inventory[6] = Some(Item::new("black_wool", 18)),
+            }
+            assert_ne!(
+                plan(&t, &a, &events)
+                    .get("next")
+                    .and_then(|n| n.b("huntShears")),
+                Some(true),
+                "{guard}"
+            );
+        }
+        events.push("mission_step_started", 0, next.clone());
+        assert_ne!(
+            plan(&s, &a, &events)
+                .get("next")
+                .and_then(|n| n.b("huntShears")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn receipt_opens_one_bounded_flock_stop_even_without_a_food_reserve() {
+        let (mut s, w, _) = hunt_kit();
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        s.inventory[0] = Some(Item::new("shears", 1));
+        s.inventory[6] = Some(Item::new("iron_ingot", 2));
+        s.entities[1].pos.x = 4.;
+        let mut events = EventStore::new("hunt".into());
+        let receipt = Json::obj().with("huntShears", true);
+        let mut f = Fleece::default();
+        events.push("mission_step_started", 0, receipt.clone());
+        assert!(f.campaign_tick(&s, &w, &stage, &events).is_none());
+        events.push("mission_step_verified", 0, receipt);
+        let aim = f.campaign_tick(&s, &w, &stage, &events).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        s.tick = 1;
+        s.millis = 50;
+        assert!(f.campaign_tick(&s, &w, &stage, &events).unwrap().use_click);
+        s.tick = 10;
+        s.millis = 500;
+        s.inventory[7] = Some(Item::new("white_wool", 3));
+        assert!(!f.campaign_tick(&s, &w, &stage, &events).unwrap().use_click);
+        s.tick = 11;
+        s.millis = 550;
+        assert!(!f.campaign_tick(&s, &w, &stage, &events).unwrap().use_click);
+        assert_eq!(f.stop.as_ref().unwrap().id, 13);
+        assert_eq!(f.tried, ["sheep-12", "sheep-13"]);
+        s.tick = 100;
+        s.millis = 5000;
+        assert!(f.campaign_tick(&s, &w, &stage, &events).is_none());
+        assert!(f.stop.is_none());
+        assert_eq!(f.clicks, 1);
+        assert_eq!(f.received, 3);
     }
 
     #[test]

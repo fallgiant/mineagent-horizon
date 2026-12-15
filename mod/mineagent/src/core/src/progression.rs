@@ -2760,6 +2760,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         stage = "food";
         next = step.with("portalMeal", true);
     }
+    if fresh_miner && stage == "food" && next.s("kind") == Some("forage")
+        && let Some(step) = fleece::hunt_supply(&survey, args, events)
+    {
+        next = step;
+        stage = "end_beds";
+    }
     if goal == "dragon" && dim == "overworld"
         && (next.s("kind") == Some("locate") || next.s("kind") == Some("scout")
             && (next.b("seekLake") == Some(true) || !matches!(stage, "food" | "armor" | "iron" | "tools")
