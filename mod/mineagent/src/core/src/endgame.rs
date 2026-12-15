@@ -1,12 +1,14 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
 mod fortress;
+mod triangulation;
 use crate::{
     Json,
     blocks::{BlockView, Fluid},
     geom::{BlockPos, Vec3},
     snapshot::Snapshot,
 };
+use triangulation::{Flight, Survey};
 
 type Step = (String, Json);
 
@@ -192,36 +194,6 @@ fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     }
     let p = *cells.first()?;
     (p.dist_sqr(s.feet()) > 4).then(|| approach(p, 2.0))
-}
-
-#[derive(Clone, Copy)]
-struct Bearing {
-    origin: Vec3,
-    dir: Vec3,
-}
-
-impl Bearing {
-    fn intersection(self, other: Self) -> Option<Vec3> {
-        let cross = |a: Vec3, b: Vec3| a.x * b.z - a.z * b.x;
-        let det = cross(self.dir, other.dir);
-        if det.abs() < 0.01 {
-            return None;
-        }
-        let offset = other.origin.sub(self.origin);
-        let t = cross(offset, other.dir) / det;
-        let u = cross(offset, self.dir) / det;
-        if !(0.0..=8192.).contains(&t) || !(0.0..=8192.).contains(&u) {
-            return None;
-        }
-        Some(self.origin.add(self.dir.scale(t)))
-    }
-}
-
-struct Flight {
-    origin: Vec3,
-    tick: u64,
-    id: Option<i32>,
-    last: Option<Vec3>,
 }
 
 // Item entities do not expose their stack to the native adapter. Follow
@@ -661,7 +633,8 @@ pub struct Endgame {
     // successive mission handoffs forever (e.g. a blaze behind a wall).
     cooldown: Option<(String, u64)>,
     flight: Option<Flight>,
-    bearing: Option<Bearing>,
+    survey: Survey,
+    retry_after: u64,
     destination: Option<Vec3>,
     triangulated: bool,
     shots: std::collections::BTreeMap<String, u8>,
@@ -1142,8 +1115,15 @@ impl Endgame {
         attack
     }
 
+    pub(crate) fn stronghold_report(&self) -> Json {
+        self.survey.report(
+            self.destination.filter(|_| self.triangulated),
+            self.flight.as_ref(),
+        )
+    }
+
     pub(crate) fn tracking_stronghold(&self) -> bool {
-        self.flight.is_some() || self.bearing.is_some()
+        self.flight.is_some() || !self.survey.rays.is_empty()
     }
 
     /// The first mission after crossing can be food or recovery, and by
@@ -1151,6 +1131,14 @@ impl Endgame {
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !s.in_world || s.dead || !s.pos.is_finite() {
             return;
+        }
+        // Action handoffs may skip next() for most of a flight.
+        if s.dimension.trim_start_matches("minecraft:") == "overworld" {
+            if let Some(flight) = &mut self.flight {
+                flight.sample(s, w, self.sight_survey);
+            }
+        } else {
+            self.flight = None;
         }
         // The native adapter has no hurt_time on some clients. Catch
         // health loss even if it happens between mission handoffs.
@@ -1605,54 +1593,19 @@ impl Endgame {
 
     fn track(&mut self, s: &Snapshot, w: &dyn BlockView, sight: bool) -> Option<Step> {
         let flight = self.flight.as_mut()?;
-        let age = s.tick.saturating_sub(flight.tick);
-        if let Some(eye) = s
-            .entities
-            .iter()
-            .filter(|e| {
-                e.short_kind() == "eye_of_ender"
-                    && e.alive
-                    && e.pos.is_finite()
-                    && flight.id.is_none_or(|id| e.id == id)
-                    && e.pos.distance(flight.origin) < 24.
-                    && (!sight || crate::combat::line_of_sight(w, s.eye(), e.pos))
-            })
-            .min_by(|a, b| {
-                a.pos
-                    .distance_sqr(flight.origin)
-                    .total_cmp(&b.pos.distance_sqr(flight.origin))
-            })
-            && age < 110
-        {
-            flight.id = Some(eye.id);
-            flight.last = Some(eye.pos);
-            return Some(observe());
-        }
-        if flight.last.is_none() && age < 40 {
+        flight.sample(s, w, sight);
+        if flight.pending(s.tick) {
             return Some(observe());
         }
         let flight = self.flight.take()?;
-        let last = flight.last?;
-        let delta = last.sub(flight.origin).horizontal();
-        if delta.length() < 1. {
-            return None;
+        if let Some((destination, solved)) = self.survey.finish(&flight) {
+            self.destination = Some(destination);
+            self.triangulated = solved;
+        } else {
+            // A missing or occluded eye cannot justify a rapid repeat.
+            self.retry_after = s.tick.saturating_add(100);
         }
-        let current = Bearing {
-            origin: flight.origin,
-            dir: delta.normalize(),
-        };
-        let estimate = self.bearing.and_then(|b| b.intersection(current));
-        self.triangulated = estimate.is_some();
-        // Take the next reading off-axis. Parallel or backward rays cannot
-        // establish a target, so extend the baseline instead of guessing.
-        self.destination = Some(estimate.unwrap_or_else(|| {
-            let d = current.dir;
-            current
-                .origin
-                .add(d.scale(64.))
-                .add(Vec3::new(-d.z, 0., d.x).scale(96.))
-        }));
-        self.bearing = Some(current);
+        let last = flight.last()?;
         // A drop near the end of the flight is a pickup candidate only.
         // Inventory in the next snapshot decides whether it was recovered.
         s.entities
@@ -1835,7 +1788,7 @@ impl Endgame {
         let anchor = self.destination?.block();
         self.room_target = None;
         if !self.triangulated
-            || self.bearing.is_none()
+            || self.survey.rays.is_empty()
             || !s.on_ground
             || s.in_water
             || s.in_lava
@@ -2002,6 +1955,9 @@ impl Endgame {
         if self.triangulated || s.count("ender_eye") <= 12 {
             return None;
         }
+        if s.tick < self.retry_after {
+            return Some(observe());
+        }
         if let Some(step) = ready_eye(s) {
             return Some(step);
         }
@@ -2021,12 +1977,7 @@ impl Endgame {
                 Json::obj().with("yaw", s.yaw).with("pitch", -65),
             ));
         }
-        self.flight = Some(Flight {
-            origin: s.pos,
-            tick: s.tick,
-            id: None,
-            last: None,
-        });
+        self.flight = Some(Flight::new(s.pos, s.tick));
         Some((
             "player.use_item".into(),
             Json::obj().with("item", "ender_eye"),
@@ -2050,7 +2001,8 @@ impl Endgame {
             self.room_steps.clear();
             self.room_search = 0;
             self.destination = None;
-            self.bearing = None;
+            self.survey = Survey::default();
+            self.retry_after = 0;
             self.triangulated = false;
             self.flight = None;
         }
@@ -2114,7 +2066,7 @@ impl Endgame {
             ("overworld", _)
                 if self.flight.is_some()
                     || kind == "locate"
-                    || (self.bearing.is_some()
+                    || (!self.survey.rays.is_empty()
                         && s.count("ender_eye") >= 12
                         && plan.get("frameCenter").is_none()) =>
             {
@@ -3044,18 +2996,32 @@ mod tests {
             s.tick += 2;
             assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "game.get_state");
             let mut e = mob("eye_of_ender", id);
-            e.pos = s
-                .pos
-                .add(target.sub(s.pos).normalize().scale(10.))
-                .add(Vec3::new(0., 6., 0.));
-            s.entities.push(e);
-            s.tick += 40;
+            let dir = target.sub(s.pos).normalize();
+            for n in 0..=20 {
+                e.pos = s.pos.add(dir.scale(n as f64 * 0.5)).add(Vec3::new(
+                    0.,
+                    1. + n as f64 * 0.25,
+                    0.,
+                ));
+                s.entities = vec![e.clone()];
+                s.tick += 2;
+                policy.observe(&s, &w);
+            }
             assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "game.get_state");
             s.entities.clear();
             s.tick += 45;
             let (tool, args) = policy.next(&s, &w, &plan).unwrap();
             assert_eq!(tool, "baritone.goto");
             s.pos = Vec3::new(args.f("x").unwrap(), 64., args.f("z").unwrap());
+            let report = policy.stronghold_report();
+            assert_eq!(report.i("readings"), Some(id as i64));
+            if id == 1 {
+                assert_eq!(report.get("target"), Some(&Json::Null));
+                assert_eq!(report.get("uncertainty"), Some(&Json::Null));
+            } else {
+                assert_eq!(report.get("target"), Some(&Json::from(vec![400., 0.])));
+                assert!(report.f("uncertainty").unwrap() < 1.);
+            }
         }
         assert!(policy.triangulated);
         assert!(policy.destination.unwrap().distance(target) < 0.001);
@@ -3290,10 +3256,7 @@ mod tests {
             sight_survey: true,
             triangulated: true,
             destination: Some(s.pos.add(Vec3::new(4., 0., 0.))),
-            bearing: Some(Bearing {
-                origin: s.pos,
-                dir: Vec3::new(1., 0., 0.),
-            }),
+            survey: Survey::with_test_ray(s.pos),
             ..Default::default()
         }
     }
@@ -3346,7 +3309,7 @@ mod tests {
         old.sight_survey = false;
         old.room_target = Some(floor.up());
         assert!(old.next(&s, &w, &plan).is_none());
-        assert!(old.bearing.is_none() && old.room_target.is_none() && old.sight_survey);
+        assert!(old.survey.rays.is_empty() && old.room_target.is_none() && old.sight_survey);
         let (_, args) = sight_policy(&s).next(&s, &w, &plan).unwrap();
         assert_eq!(args.i("x"), Some(7));
         assert_eq!(args.b("allowBreak"), Some(false));
@@ -3385,15 +3348,27 @@ mod tests {
         let mut eye = mob("eye_of_ender", 7);
         eye.pos = Vec3::new(6.5, 66., 0.5);
         s.entities.push(eye);
-        policy.flight = Some(Flight {
-            origin: s.pos,
-            tick: 0,
-            id: None,
-            last: None,
-        });
-        s.tick = 41;
+        policy.flight = Some(Flight::new(s.pos, 0));
+        // Acquire in front of the wall. Even an already locked ID
+        // must contribute no samples once it moves behind cover.
+        s.entities[0].pos.x = 1.5;
+        s.tick = 2;
+        policy.observe(&s, &w);
+        for tick in 3..=30 {
+            s.tick = tick;
+            s.entities[0].pos.x = 4. + tick as f64 / 4.;
+            policy.observe(&s, &w);
+        }
+        assert_eq!(policy.stronghold_report().i("samples"), Some(1));
+        s.tick = 85;
         assert!(policy.track(&s, &w, true).is_none());
-        assert!(policy.bearing.is_none());
+        assert!(policy.survey.rays.is_empty());
+        assert_eq!(policy.stronghold_report().i("rejected"), Some(1));
+        s.entities.clear();
+        assert_eq!(
+            policy.next(&s, &w, &hint("locate")).unwrap().0,
+            "game.get_state"
+        );
     }
 
     #[test]
