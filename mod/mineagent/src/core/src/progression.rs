@@ -553,6 +553,68 @@ impl<'a> Survey<'a> {
         )
     }
 
+    // The ordinary fuel score may prefer both remaining sticks to a
+    // whole coal for one ingot. Preserve handles when a different stack
+    // already covers this exact batch. Never request another fuel trip.
+    fn reserve_handles(&mut self, next: &mut Json) {
+        let s = self.s;
+        let sticks = self.stock.get("minecraft:stick").copied().unwrap_or(0);
+        if next.s("tool") == Some("furnace.smelt") {
+            let Some(a) = next.get_mut("arguments") else { return };
+            if a.s("input") != Some("minecraft:raw_iron") { return; }
+            let Some(n) = a.i("count").filter(|n| (1..=8).contains(n)) else { return };
+            let ticks = n as u32 * 200;
+            let Some(fuel) = a.s("fuel") else { return };
+            let scarce = match short(fuel) {
+                "stick" => sticks < ticks.div_ceil(100) + 2,
+                id if id.ends_with("_planks") => sticks < 2 && self.count("planks") < ticks.div_ceil(300) + 2,
+                _ => false,
+            };
+            if !scarce { return; }
+            let input = a.s("input").unwrap_or("");
+            let alternative = self.stock.iter().filter_map(|(id, &count)| {
+                if id == fuel || short(id) == "stick" || !workshop::automatic_fuel(id, input)
+                    || (fuel.ends_with("_planks") && id.ends_with("_planks"))
+                {
+                    return None;
+                }
+                let burn = workshop::burn_ticks(id)?;
+                (burn.saturating_mul(count) >= ticks).then_some((workshop::fuel_score(burn, count, ticks), id))
+            }).min();
+            if let Some((_, id)) = alternative {
+                a.set("fuel", id.as_str());
+            }
+            return;
+        }
+
+        // Three four-step stair flights can require 36 cuts. Only prepare
+        // handles when a scout is actually leaving to find ore and no
+        // serviceable spare covers those flights. No station or log hunt.
+        if next.s("kind") != Some("scout") || sticks >= 2 || !s.on_ground || s.in_water || s.in_lava
+            || s.on_fire || s.health < 16. || s.food < 16 || self.nutrition < TRAVEL_MINIMUM
+            || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 2
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+        { return; }
+        let Some(ids) = next.get("lookFor").and_then(Json::as_array) else { return };
+        let tier = if ids.iter().any(|id| id.as_str() == Some("diamond_ore")) { 3 }
+            else if ids.iter().any(|id| id.as_str() == Some("iron_ore")) { 2 }
+            else { return };
+        let uses: u32 = s.inventory.iter().take(36).flatten()
+            .filter(|it| it.count > 0 && pick_tier(it.short()) >= tier)
+            .map(|it| it.durability_left().unwrap_or(40).saturating_sub(3).min(40)).sum();
+        if (1..=36).contains(&uses)
+            && let Some(r) = workshop::find_recipe(s, "stick")
+            && r.fits_2x2() && r.result_count == 4 && r.ingredients.len() == 2
+            && r.ingredients.iter().all(|options| options.iter().all(|id| id.ends_with("_planks")))
+            && workshop::can_craft(r, &self.stock)
+        {
+            *next = self.craft("stick", false)
+                .with("handleReserve", true)
+                .with("reason", "Prepare replacement handles from carried boards before another mining leg.");
+        }
+    }
+
     fn count(&self, item: &str) -> u32 {
         let s = self.s;
         match item {
@@ -1594,6 +1656,22 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         stage = "shortcut";
         next = step;
     }
+    if goal == "dragon" && dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
+        && matches!(survey.tier, 2 | 3)
+        && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player)
+    {
+        // An optional preparation must not repeatedly replace a mining
+        // handoff after the client refused an earlier craft.
+        if next.s("kind") != Some("scout") || !events.events.iter().rev()
+            .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                && s.millis.saturating_sub(e.at_ms) < 90_000)
+            .any(|e| e.kind == "mission_ended"
+                && e.data.get("next").is_some_and(|n| n.b("handleReserve") == Some(true)))
+        {
+            survey.reserve_handles(&mut next);
+        }
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -1951,6 +2029,60 @@ mod tests {
         let plan = go(&s, &GridWorld::flat(), resource("crafting_table", 1));
         assert_eq!(next(&plan).s("kind"), Some("recipe_cycle"));
     }
+    #[test]
+    fn fresh_ore_scout_prepares_one_batch_only_for_a_worn_last_pick() {
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("bread", 4), ("oak_planks", 2)]);
+        s.recipes = vec![recipe("stick", 4, &["oak_planks"; 2], 1, 2)].into();
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld", true);
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        let pick = s.inventory[0].as_mut().unwrap();
+        pick.damage = pick.max_damage - 27;
+        assert_eq!(next(&go(&s, &w, mining("dragon"))).s("kind"), Some("scout"));
+        let plan = go(&s, &w, a.clone());
+        let craft = next(&plan).get("arguments").unwrap();
+        assert_eq!(craft.s("item"), Some("minecraft:stick"));
+        assert_eq!(craft.i("count"), Some(4));
+        s.inventory[3] = Some(Item::new("stone_pickaxe", 1));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        s.inventory[3] = Some(Item::new("stick", 4));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        s.inventory[2] = None;
+        s.inventory[3] = None;
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn diamond_handles_require_a_diamond_capable_pick_and_never_delay_lake_scouts() {
+        let mut s = snapshot(&[("iron_pickaxe", 1), ("bread", 4), ("oak_planks", 2), ("stone_pickaxe", 1)]);
+        let pick = s.inventory[0].as_mut().unwrap();
+        pick.damage = pick.max_damage - 16;
+        s.recipes = vec![recipe("stick", 4, &["oak_planks"; 2], 1, 2)].into();
+        let w = GridWorld::flat();
+        let mut survey = Survey::new(&s, &w);
+        for (id, expected) in [("water", false), ("lava", false), ("iron_ore", false), ("diamond_ore", true)] {
+            let mut step = Json::obj().with("kind", "scout").with("lookFor", vec![id]);
+            survey.reserve_handles(&mut step);
+            assert_eq!(step.b("handleReserve") == Some(true), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn iron_batch_preserves_handles_when_an_alternative_covers_it() {
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("bread", 4), ("stick", 2), ("raw_iron", 1),
+            ("furnace", 1), ("coal", 1)]);
+        let w = GridWorld::flat();
+        let fuel = |s: &Snapshot, a| {
+            let plan = go(s, &w, a);
+            next(&plan).get("arguments").unwrap().s("fuel").unwrap().to_string()
+        };
+        let a = mining("dragon").with("freshWorld", true);
+        assert_eq!(fuel(&s, mining("dragon")), "minecraft:stick");
+        assert_eq!(fuel(&s, a.clone()), "minecraft:coal");
+        s.inventory[5] = None;
+        assert_eq!(fuel(&s, a), "minecraft:stick");
+    }
+
     #[test]
     fn worn_tool_never_meets_the_next_milestone() {
         let mut s = snapshot(&[("stone_pickaxe", 1), ("oak_log", 1)]);
