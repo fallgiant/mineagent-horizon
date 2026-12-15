@@ -4,6 +4,7 @@
 //! hysteresis and in-fight recovery. Trust and consent are checked before any order starts.
 
 mod blaze;
+mod creeper;
 mod enderman;
 mod footwork;
 pub mod policy;
@@ -126,6 +127,7 @@ pub struct Combat {
     nav: Navigator,
     nav_goal_at: Option<(u64, BlockPos)>,
     volley: blaze::Volley,
+    blast: creeper::Watch,
     cover: enderman::Cover,
     motion: footwork::Motion,
     w_tap: u8,
@@ -161,6 +163,7 @@ impl Default for Combat {
             nav: Navigator::default(),
             nav_goal_at: None,
             volley: Default::default(),
+            blast: Default::default(),
             cover: Default::default(),
             motion: Default::default(),
             w_tap: 0,

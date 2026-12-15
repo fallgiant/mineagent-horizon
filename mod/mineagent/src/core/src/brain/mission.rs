@@ -150,6 +150,14 @@ impl Brain {
 
     // Escapes own a separate route so an interrupted trip retains its destination.
     pub(super) fn mission_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        // The current target may be a spider, or already gone. Check the
+        // whole scene before normal single-target combat or a meal resumes.
+        if (self.mission.is_some() || self.campaign.is_some())
+            && !self.workshop.busy() && !self.extra.paused && !self.extra.busy()
+            && let Some(c) = self.combat.creeper_guard(s, w)
+        {
+            return Some(c);
+        }
         if let Some(controls) = self.campaign_escape(s, w) {
             return Some(controls);
         }
@@ -876,6 +884,77 @@ mod tests {
         assert!(b.mission_escape(&sim.snapshot(),&sim.world).is_none());
         sim.entities[0].fuse_lit=true;
         assert!(b.mission_escape(&sim.snapshot(),&sim.world).is_some());
+    }
+
+    #[test]
+    fn ridge_creeper_preempts_a_spider_and_holds_through_a_short_observation_gap() {
+        let (mut b, mut sim) = waiting_mission();
+        sim.entities[0].kind = "minecraft:spider".into();
+        sim.entities[0].pos = Vec3::new(3.9, 64., 0.5);
+        let mut creeper = sim.entities[0].clone();
+        creeper.id = 22;
+        creeper.uuid = "second".into();
+        creeper.kind = "minecraft:creeper".into();
+        creeper.pos.x = 6.05;
+        sim.entities.push(creeper);
+        sim.give(12, "shield", 1);
+        sim.give(0, "beef", 3);
+        b.combat.order = Some(CombatOrder {
+            request_id: None, target: TargetSpec::Entity("hostile".into()), continuous: false,
+            started_ms: 0, deadline_ms: None, rounds: 0, kills: 0, allow_aerial: false,
+        });
+        let equip = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(matches!(equip.inventory.as_slice(), [crate::snapshot::InvOp::Swap { index: 12, hotbar: 40 }]));
+        assert!(!equip.use_hold && !equip.attack_click);
+        sim.inventory.swap(12, 40);
+        sim.tick += 1;
+        sim.entities[1].pos = Vec3::new(0.5, 64., 4.5);
+        let release = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(!release.use_hold && !release.attack_click && !release.use_click);
+        sim.selected = release.select.unwrap();
+        sim.tick += 1;
+        let guard = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(guard.use_hold && !guard.attack_click && !guard.sprint);
+        assert!(guard.yaw.unwrap().abs() < 0.01);
+        assert!(b.combat.order.is_some());
+        sim.entities.clear();
+        sim.tick += 8;
+        let held = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(held.use_hold && !held.moving() && !held.attack_click);
+        sim.tick += 1;
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn blocked_creeper_guard_never_retreats_over_a_cliff_or_replaces_a_totem() {
+        let (mut b, mut sim) = waiting_mission();
+        sim.entities[0].kind = "minecraft:creeper".into();
+        sim.give(40, "shield", 1);
+        for x in -2..=2 {
+            for z in -2..=2 {
+                if x != 0 || z != 0 {
+                    sim.world.set(BlockPos::new(x, 63, z), "lava");
+                }
+            }
+        }
+        let guard = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(guard.use_hold && !guard.moving() && !guard.attack_click);
+        let mut s = sim.snapshot();
+        s.offhand_cooldown = true;
+        assert!(b.combat.creeper_guard(&s, &sim.world).is_none());
+        sim.inventory.swap(3, 40);
+        sim.give(40, "totem_of_undying", 1);
+        assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+        sim.world.blocks.clear();
+        let run = b.combat.creeper_guard(&sim.snapshot(), &sim.world).unwrap();
+        assert!(run.sprint && run.forward > 0. && run.inventory.is_empty() && !run.use_hold);
+        for y in [64, 65] {
+            sim.world.set(BlockPos::new(1, y, 0), "stone");
+        }
+        assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+        sim.entities[0].is_player = true;
+        sim.world.blocks.clear();
+        assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
     }
 
     #[test]
