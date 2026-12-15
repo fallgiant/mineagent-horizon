@@ -69,6 +69,19 @@ def records(case):
 
 
 class BoatTests(unittest.TestCase):
+    def test_long_ride_requires_progress_in_the_right_direction(self):
+        rows = records("gather")
+        self.assertEqual(lab.audit_result(rows, 12)["rideProgress"], 12)
+        with self.assertRaises(RuntimeError):
+            lab.audit_result(rows, 13)
+        for row in rows:
+            if row["event"] == "water" and row["vehicleId"]:
+                row["player"][0] *= -1
+        with self.assertRaisesRegex(RuntimeError, "Longest ride"):
+            lab.audit_result(rows, 1)
+        with self.assertRaises(RuntimeError):
+            lab.audit_result(records("swim"), 1)
+
     def test_policies_and_scores(self):
         for case in lab.CASES:
             rows = records(case)

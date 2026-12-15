@@ -3,6 +3,8 @@
 python3 -B -u tools/qa/boat_lab.py VERSION --case supplied --agent-display > supplied.jsonl
 Repeat with --case gather and --case swim, then --audit FILE for each.
 Compare completed routes with --compare swim.jsonl supplied.jsonl or --compare swim.jsonl gather.jsonl.
+For a long ocean crossing, require --audit FILE --min-ride 256. This measures
+net progress toward the frozen target in one continuous verified ride.
 The total includes natural movement, provisioning, steering and landing delays.
 Gather requires a fresh recording with unmounted inventory and native event evidence.
 The audit certifies each mounted boat separately. Older request-only logs cannot pass.
@@ -35,6 +37,7 @@ class Evidence:
         self.provision = provision
         self.first = self.last = self.best = None
         self.steps = 0
+        self.best_endpoints = None
 
     def observe(self, row):
         if self.provision is not None:
@@ -71,6 +74,7 @@ class Evidence:
         displacement = math.dist(pos, self.first[1])
         if (self.steps >= 3 and span >= 2 and displacement >= 12
                 and (not self.best or displacement > self.best["blocks"])):
+            self.best_endpoints = (self.first[1], pos)
             self.best = dict(blocks=displacement, seconds=span, movingIntervals=self.steps,
                              vehicleId=ident, vehicle=vehicle)
 
@@ -252,7 +256,8 @@ def trial_type(case):
     return WaterTrial
 
 
-def audit_result(rows):
+def audit_result(rows, min_ride=0):
+    check(type(min_ride) is int and min_ride >= 0, "Invalid minimum ride")
     trial = rows[0]
     case = trial["case"]
     cls = trial_type(case)
@@ -289,7 +294,14 @@ def audit_result(rows):
     score = eye.audit_result(base, kit=cls.kit)
     if provision:
         score["provision"] = provision.verify(evidence.result())
-    return dict(score, case=case, crossing=evidence.result(),
+    crossing = evidence.result()
+    if min_ride:
+        check(case != "swim", "Minimum ride requires a boat trial")
+        start, end = evidence.best_endpoints
+        gained = math.dist(start, score["target"]) - math.dist(end, score["target"])
+        check(gained >= min_ride, f"Longest ride advanced {gained:.2f} blocks toward goal, required {min_ride}")
+        score["rideProgress"] = gained
+    return dict(score, case=case, crossing=crossing,
                 travelSeconds=score["arrivalSeconds"] - score["seconds"])
 
 
@@ -316,14 +328,17 @@ def main():
     mode.add_argument("--case", choices=CASES)
     mode.add_argument("--audit", type=Path)
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("SWIM", "BOAT"))
+    parser.add_argument("--min-ride", type=int, default=0, help="Required goal progress on longest ride during replay")
     parser.add_argument("--seed", type=int, default=990671)
     parser.add_argument("--seconds", type=int, default=1500)
     parser.add_argument("--max-error", type=float, default=32)
     parser.add_argument("--agent-display", action="store_true")
     parser.set_defaults(reach=True)
     args = parser.parse_args()
+    if args.min_ride and not args.audit:
+        parser.error("--min-ride requires --audit")
     if args.audit:
-        eye.emit("verified", **audit_result(read(args.audit)))
+        eye.emit("verified", **audit_result(read(args.audit), args.min_ride))
         return
     if args.compare:
         eye.emit("comparison", **compare(*(read(path) for path in args.compare)))
