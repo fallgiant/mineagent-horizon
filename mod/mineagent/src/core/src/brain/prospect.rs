@@ -20,7 +20,12 @@ fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
     })
 }
 
-fn seams(ctx: &PathContext<'_>, origin: BlockPos, ids: &[&str]) -> Vec<(BlockPos, i64)> {
+fn seams(
+    ctx: &PathContext<'_>,
+    origin: BlockPos,
+    ids: &[&str],
+    recent: &[BlockPos],
+) -> Vec<(BlockPos, i64)> {
     let w = ctx.world;
     let mut ore = std::collections::BinaryHeap::with_capacity(ORE_LIMIT + 1);
     // The progression planner already handled the inner six blocks.
@@ -35,6 +40,9 @@ fn seams(ctx: &PathContext<'_>, origin: BlockPos, ids: &[&str]) -> Vec<(BlockPos
                     && p.y < w.max_y()
                     && w.block(p)
                         .is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable())
+                    // Rejected ore must neither crowd out a new seam in the
+                    // bounded heap nor inflate its connected-vein bonus.
+                    && recent.iter().all(|q| q.dist_sqr(p) > 36)
                 {
                     ore.push((d, p));
                     if ore.len() > ORE_LIMIT {
@@ -150,8 +158,17 @@ pub(super) fn unvisited_route(
     }
     // Mining has already tested the inner survey at each of these
     // stances. Do not alternate between two rejected seams forever.
-    let mut targets = seams(&ctx, origin, ids);
-    targets.retain(|(p, _)| recent.iter().all(|q| q.dist_sqr(*p) > 36));
+    let targets: Vec<_> = seams(&ctx, origin, ids, recent)
+        .into_iter()
+        .map(|(p, bonus)| {
+            // A partial approach must beat every previous stance, even if
+            // none was close enough to put this ore in the inner survey.
+            let closest = recent
+                .iter()
+                .fold(origin.dist_sqr(p), |d, q| d.min(q.dist_sqr(p)));
+            (p, bonus, closest)
+        })
+        .collect();
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
@@ -208,24 +225,38 @@ pub(super) fn unvisited_route(
                     break;
                 }
                 if descend == default_descent && (!descend || i <= origin.y - level) {
-                    // Prefer a fresh face over reversing along the last empty
-                    // tunnel when both offer a full blind prospecting leg.
-                    let rank = (recent.iter().all(|p| p.dist_sqr(to) > 4), i, cuts > 0);
-                    if fallback.is_none_or(|(v, _, _)| rank > v) {
+                    // Do not return to a previous survey stance. Among equal
+                    // legs avoid folding the stair back under its last flight.
+                    let fresh = recent
+                        .iter()
+                        .filter(|&&p| p != origin)
+                        .all(|p| p.dist_sqr(to) > 4);
+                    let new_column = recent.iter().all(|p| p.x != to.x || p.z != to.z);
+                    let rank = (i, new_column, cuts > 0);
+                    if fresh && fallback.is_none_or(|(v, _, _)| rank > v) {
                         fallback = Some((rank, to, descend));
                     }
                 }
-                for &(p, bonus) in &targets {
+                for &(p, bonus, closest) in &targets {
                     let old = origin.dist_sqr(p);
                     let dist = to.dist_sqr(p);
-                    if dist >= old || p == to.down() || (descend && to.y < p.y) {
+                    // The gather planner rejects ore directly below the
+                    // player. An open ledge can safely step down beside a
+                    // higher seam, but never dig below it to get closer.
+                    if dist >= closest
+                        || (to.x == p.x && to.z == p.z && to.y > p.y)
+                        || (descend && to.y < p.y && cuts > 0)
+                    {
                         continue;
                     }
                     // Prefer getting into the survey on this leg. Beyond
                     // that, avoid spending a pick on unnecessary tunneling.
+                    // Within four blocks on level ground, take free
+                    // walking progress but leave further cuts to gathering.
+                    let approach = if descend { dist } else { dist.max(16) };
                     let rank = (
                         dist <= 36,
-                        bonus - old - dist - 2 * cuts,
+                        bonus - old - approach - 2 * cuts,
                         -dist,
                         std::cmp::Reverse(p),
                     );
@@ -293,6 +324,70 @@ mod tests {
         let (goal, _) =
             unvisited_route(&sim.snapshot(), &sim.world, IRON, true, 1, &recent).unwrap();
         assert!(goal.is_in_goal(BlockPos::new(5, 64, 0)));
+    }
+
+    #[test]
+    fn rejected_dense_seam_cannot_hide_a_fresh_singleton() {
+        let mut sim = miner();
+        for x in 6..=8 {
+            for y in 61..=66 {
+                for z in -2..=2 {
+                    sim.world.set(BlockPos::new(x, y, z), "iron_ore");
+                }
+            }
+        }
+        sim.world.set(BlockPos::new(-10, 63, 0), "iron_ore");
+        let recent = [BlockPos::new(5, 64, 0)];
+        let (goal, _) =
+            unvisited_route(&sim.snapshot(), &sim.world, IRON, true, 0, &recent).unwrap();
+        assert!(goal.is_in_goal(BlockPos::new(-5, 64, 0)));
+    }
+
+    #[test]
+    fn blocked_partial_approach_does_not_repeat_its_best_stance() {
+        let mut sim = miner();
+        sim.world.set(BlockPos::new(9, 64, 5), "iron_ore");
+        sim.world.set(BlockPos::new(3, 64, 0), "bedrock");
+        sim.world.set(BlockPos::new(3, 63, 0), "bedrock");
+        sim.world.set(BlockPos::new(0, 64, 1), "bedrock");
+        let recent = [BlockPos::new(2, 64, 0), sim.snapshot().feet()];
+        let (goal, mode) =
+            unvisited_route(&sim.snapshot(), &sim.world, IRON, true, 10, &recent).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(-4, 60, 0)));
+    }
+
+    #[test]
+    fn crosses_an_open_step_down_toward_a_higher_seam() {
+        let mut sim = miner();
+        sim.world.set(BlockPos::new(7, 64, 0), "iron_ore");
+        sim.world.set(BlockPos::new(1, 63, 0), "air");
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 10).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(1, 63, 0)));
+    }
+
+    #[test]
+    fn leaves_last_level_cuts_for_gathering() {
+        let mut sim = miner();
+        sim.pos.y = 16.;
+        for y in 16..=17 {
+            sim.world.set(BlockPos::new(0, y, 0), "air");
+        }
+        sim.world.set(BlockPos::new(7, 16, 0), "iron_ore");
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 0).unwrap();
+        assert_eq!(mode, "prospect_level");
+        assert!(goal.is_in_goal(BlockPos::new(3, 16, 0)));
+    }
+
+    #[test]
+    fn blind_stair_avoids_folding_under_previous_flight() {
+        let sim = miner();
+        let recent = [BlockPos::new(4, 68, 0), sim.snapshot().feet()];
+        let (goal, mode) =
+            unvisited_route(&sim.snapshot(), &sim.world, IRON, true, 0, &recent).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(0, 60, 4)));
     }
 
     #[test]
