@@ -286,6 +286,7 @@ pub(crate) struct Fleece {
     tried: Vec<String>,
     clicks: u32,
     received: u32,
+    receipts: Vec<Json>,
     after: u64,
     status: Option<&'static str>,
 }
@@ -297,6 +298,7 @@ impl Fleece {
             .with("attempts", self.tried.len() as u32)
             .with("clicks", self.clicks)
             .with("woolGained", self.received)
+            .with("receipts", self.receipts.clone())
     }
     fn finish(&mut self, s: &Snapshot, status: &'static str) -> Option<Controls> {
         self.status = Some(status);
@@ -354,7 +356,9 @@ impl Fleece {
                 uuid: e.uuid.clone(),
                 start: s.tick,
                 origin: s.pos,
-                approach: (e.pos.distance(s.pos) > 2.75).then_some(e.pos),
+                approach: (e.pos.distance(s.pos) > 2.75
+                    || self.received > 0 && e.pos.distance(s.pos) > 1.65)
+                    .then_some(e.pos),
                 original: s.selected,
                 moved: false,
                 clicked: None,
@@ -373,28 +377,51 @@ impl Fleece {
                 // Separate wool entities can reach the player on adjacent
                 // ticks. Keep the original inventory baseline until settled.
                 let first = *a.first_gain.get_or_insert(s.tick);
+                let outstanding = s.entities.iter().any(|e| {
+                    e.alive
+                        && e.short_kind() == "item"
+                        && a.drops.contains(&e.id)
+                        && e.pos.distance(at) < 1.75
+                });
                 if gained < 3
+                    && !outstanding
                     && s.tick.saturating_sub(first) < 4
                     && s.tick.saturating_sub(tick) < 24
                 {
                     self.status = Some("settling_wool");
                     return Some(c);
                 }
-                self.received += gained;
-                let restore = self.finish(s, "collected");
-                // A campaign can issue a long walk immediately after a
-                // handoff. Give a second sheep already in reach a chance
-                // before that walk, without waiting for a herd to arrive.
-                if self.tried.len() < 12
-                    && room(s)
-                    && s.entities
-                        .iter()
-                        .any(|e| !self.tried.contains(&e.uuid) && eligible(s, w, e, 2.75))
-                {
-                    self.after = s.tick;
-                    return Some(restore.unwrap_or(c));
+                if !outstanding || s.tick.saturating_sub(tick) >= 24 || gained == 3 {
+                    // A monitor can miss the entire interval between one
+                    // confirmed pickup and the next click. Retain the observed
+                    // inventory baselines, never a count inferred from shears.
+                    self.receipts.push(
+                        Json::obj()
+                            .with("id", a.id)
+                            .with("uuid", a.uuid.clone())
+                            .with("clickTick", tick)
+                            .with("pickupTick", first)
+                            .with("settledTick", s.tick)
+                            .with("woolBefore", before)
+                            .with("woolAfter", before + gained)
+                            .with("position", a.origin.block().arr()),
+                    );
+                    self.received += gained;
+                    let restore = self.finish(s, "collected");
+                    // A campaign can issue a long walk immediately after a
+                    // handoff. Give a second sheep already in reach a chance
+                    // before that walk, without waiting for a herd to arrive.
+                    if self.tried.len() < 12
+                        && room(s)
+                        && s.entities
+                            .iter()
+                            .any(|e| !self.tried.contains(&e.uuid) && eligible(s, w, e, 2.75))
+                    {
+                        self.after = s.tick;
+                        return Some(restore.unwrap_or(c));
+                    }
+                    return restore;
                 }
-                return restore;
             }
             if s.tick.saturating_sub(tick) > 24 || s.pos.distance(a.origin) > 2.6 || gained > 3 {
                 return self.finish(s, "unconfirmed");
@@ -423,11 +450,16 @@ impl Fleece {
                     a.drops.extend(drops.iter().map(|e| e.id));
                 }
                 let delta = drop.pos.sub(s.pos).horizontal();
-                if delta.length() > 0.9
-                    && drop.pos.distance(a.origin) <= 2.75
-                    && drop.pos.distance(s.pos) <= 3.
-                    && dry(w, s.pos, drop.pos)
+                // Ejected wool can still be airborne. Validate the flat
+                // ground under it, never steer up a slope or into a pit.
+                let landing = Vec3::new(drop.pos.x, s.pos.y, drop.pos.z);
+                if delta.length() > 0.75
+                    && landing.distance(a.origin) <= 2.75
+                    && landing.distance(s.pos) <= 3.
+                    && (0.0..=2.0).contains(&(drop.pos.y - s.pos.y))
+                    && dry(w, s.pos, landing)
                 {
+                    self.status = Some("closing_drop");
                     let yaw = yaw_of(delta);
                     c.yaw = Some(yaw);
                     if wrap_degrees(yaw - s.yaw).abs() < 8. && s.vel.horizontal_length() < 0.17 {
@@ -441,7 +473,9 @@ impl Fleece {
         }
         if let Some(at) = a.approach {
             let Some(e) = s.entity(a.id).filter(|e| {
-                e.uuid == a.uuid && e.pos.distance(at) <= 0.6 && eligible(s, w, e, 4.75)
+                e.uuid == a.uuid
+                    && eligible(s, w, e, 4.75)
+                    && (e.pos.distance(at) <= 0.6 || e.pos.distance(s.pos) <= 2.75)
             }) else {
                 return self.finish(s, "lost_target");
             };
@@ -452,7 +486,10 @@ impl Fleece {
                 return self.finish(s, "expired");
             }
             let delta = e.pos.sub(s.pos).horizontal();
-            if delta.length() > 2.35 {
+            // Closing the extra block before shearing keeps the ejected
+            // wool near pickup range. If the sheep moved into reach on
+            // its own, stop immediately instead of following the motion.
+            if delta.length() > 1.5 && e.pos.distance(at) <= 0.6 && s.pos.distance(a.origin) < 2.5 {
                 let yaw = yaw_of(delta);
                 c.yaw = Some(yaw);
                 if wrap_degrees(yaw - s.yaw).abs() < 8. && s.vel.horizontal_length() < 0.22 {
@@ -665,7 +702,7 @@ mod tests {
         s.tick += 1;
         let walk = f.tick(&s, &w, &a).unwrap();
         assert!(walk.forward > 0. && !walk.use_click && !walk.attack_click);
-        s.pos.x += 2.;
+        s.pos.x += 2.6;
         s.tick += 10;
         let aim = f.tick(&s, &w, &a).unwrap();
         assert!(!aim.moving() && !aim.use_click);
@@ -682,6 +719,58 @@ mod tests {
         assert!(!follow.use_click && !follow.moving());
         assert_eq!(f.stop.as_ref().unwrap().id, 13);
         assert_eq!(f.received, 3);
+        assert_eq!(f.receipts[0].i("woolBefore"), Some(0));
+        assert_eq!(f.receipts[0].i("woolAfter"), Some(3));
+        assert_eq!(f.receipts[0].s("uuid"), Some("sheep-12"));
+    }
+
+    #[test]
+    fn a_sheep_walking_into_reach_stops_approach_instead_of_losing_the_flock() {
+        let (mut s, w, a) = flock();
+        let mut f = Fleece::default();
+        s.yaw = f.tick(&s, &w, &a).unwrap().yaw.unwrap();
+        s.tick += 3;
+        s.entities[0].pos.x -= 1.5;
+        let aim = f.tick(&s, &w, &a).unwrap();
+        assert!(!aim.moving() && !aim.use_click);
+        assert_eq!(f.status, Some("aiming"));
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &a).unwrap().use_click);
+    }
+
+    #[test]
+    fn split_airborne_drops_use_dry_landing_and_require_inventory_confirmation() {
+        let (mut s, mut w, a) = field();
+        let mut f = Fleece::default();
+        let aim = f.tick(&s, &w, &a).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &a).unwrap().use_click);
+        s.entities.push(EntityInfo {
+            id: 57,
+            alive: true,
+            kind: "minecraft:item".into(),
+            pos: Vec3::new(2.5, 65.2, 0.5),
+            ..Default::default()
+        });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &a).unwrap().forward > 0.);
+        w.set(BlockPos::new(2, 63, 0), "water");
+        s.inventory[2] = Some(Item::new("white_wool", 1));
+        s.tick += 5;
+        assert!(!f.tick(&s, &w, &a).unwrap().moving());
+        assert!(f.receipts.is_empty());
+        s.entities.pop();
+        s.inventory[2] = Some(Item::new("white_wool", 2));
+        s.tick += 5;
+        f.tick(&s, &w, &a);
+        assert_eq!(f.receipts.len(), 1);
+        assert_eq!(f.receipts[0].i("woolAfter"), Some(2));
     }
 
     #[test]
