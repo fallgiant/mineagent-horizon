@@ -1157,6 +1157,18 @@ impl Endgame {
         if !s.on_ground || s.health < 16. || s.count("bow") == 0 || s.count("arrow") == 0 {
             return None;
         }
+        // Healing continues during a perch. Once the bed attempt is over,
+        // use a clear outward lane to the cage instead of orbiting until
+        // takeoff. Do not walk back through the mouth of the fountain.
+        let perched = matches!(s.dragon_phase, Some(5..=7));
+        if perched && (s.health < 18. || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0.
+            || s.pos.horizontal_length() < 16. || s.using_item
+            || self.arena_hurt.is_some_and(|(tick, _)| s.tick.saturating_sub(tick) < 100)
+            || s.entities.iter().any(|e| e.alive && (e.is_player || e.tamed || e.custom_named
+                || Self::incoming_fireball(s, e) || e.hostile && e.pos.distance_sqr(s.pos) < 49.)))
+        {
+            return None;
+        }
         let mut best = None;
         for e in &s.entities {
             if e.short_kind() != "end_crystal"
@@ -1178,6 +1190,7 @@ impl Endgame {
                 continue;
             }
             let caged = has_cage(w,cap);
+            if perched && (!caged || e.uuid.is_empty()) { continue; }
             let (offset, height) = if caged {
                 (8..=15, 11..=25)
             } else if cap.y >= 92 {
@@ -1200,6 +1213,8 @@ impl Endgame {
                         }
                         let dist = q.dist_sqr(s.feet());
                         if !(4..=900).contains(&dist)
+                            || perched && (dist > 18 * 18
+                                || q.bottom_center().horizontal_length() < s.pos.horizontal_length())
                             || best.is_some_and(|(cost, _, _)| cost <= dist)
                             || self.cage_visits.contains(&(e.id, q))
                             || self.spent_stance(e.id,q)
@@ -1221,8 +1236,24 @@ impl Endgame {
             }
         }
         let (_, id, q) = best?;
+        let step = if perched {
+            // One bounded path check for the best angle. A failed approach
+            // consumes no visit or shot and leaves ordinary orbit available.
+            checked_leg(s, w, q, false, |route| {
+                route.moves.len() <= 18 && route.moves.iter().all(|m| {
+                    let p = m.to.bottom_center();
+                    p.horizontal_length() >= 16. && p.horizontal_length() <= 39.
+                        && w.block(m.to.down()).is_some_and(|b| b.id == "end_stone")
+                        && !self.interrupt_for_breath(s, m.to)
+                        && !s.entities.iter().any(|e| e.alive && e.hostile
+                            && e.pos.distance_sqr(p) < 49.)
+                })
+            })?
+        } else {
+            travel(q)
+        };
         self.cage_visits.push((id, q));
-        Some(travel(q))
+        Some(step)
     }
 
     fn bow_reserve(s: &Snapshot, health: Option<f32>) -> bool {
@@ -1419,7 +1450,8 @@ impl Endgame {
             .is_some_and(|e| e.pos.horizontal_length() < 12. && e.pos.y < s.pos.y + 14.);
         // Never idle at the fountain in a breath cloud. After the wide
         // tower survey, orbit close enough to respond to a landing.
-        if !staging && !perched && let Some(step) = self.cage_vantage(s, w) {
+        if !staging && (!perched || matches!(s.dragon_phase, Some(5..=7)))
+            && let Some(step) = self.cage_vantage(s, w) {
             return Some(step);
         }
         if !staging && !perched && let Some(step) = self.volley(s, w, plan) {
@@ -2997,6 +3029,70 @@ mod tests {
             };
             assert!(gap(yaw,pitch)>0.18);
             if cap.y==79 {assert!(gap(-45.1655,-48.53898)<0.02);}
+        }
+    }
+
+    fn perched_cage_lane() -> (Snapshot, GridWorld, Json) {
+        let cap = BlockPos::new(12, 79, 39);
+        let mut w = captured_cage(cap);
+        for z in 18..=27 {
+            w.set(BlockPos::new(0, 61, z), "end_stone");
+        }
+        let mut s = player("the_end");
+        s.pos = Vec3::new(0.5, 62., 18.5);
+        s.dragon_phase = Some(5);
+        s.inventory = vec![Some(Item::new("bow", 1)), Some(Item::new("arrow", 176))];
+        let mut head = mob("ender_dragon", 230);
+        head.pos = Vec3::new(0.5, 64., 6.5);
+        head.hostile = true;
+        let mut crystal = mob("end_crystal", 149);
+        crystal.pos = cap.up().bottom_center();
+        s.entities = vec![head, crystal];
+        (s, w, hint("dragon").with("uuid", "230"))
+    }
+
+    #[test]
+    fn after_failed_cycle_use_a_safe_perch_window_to_line_up_the_remaining_cage() {
+        for phase in [5, 6, 7] {
+            let (mut s, w, plan) = perched_cage_lane();
+            s.dragon_phase = Some(phase);
+            let mut policy = Endgame::default();
+            assert!(policy.crystals(&s, &w).is_none());
+            let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let dest = checked_destination(&args);
+            assert_eq!(dest, BlockPos::new(0, 62, 27));
+            assert_eq!(policy.cage_visits, vec![(149, dest)]);
+            assert!(policy.shots.is_empty());
+            s.pos = dest.bottom_center();
+            let (look, aim) = policy.arena(&s, &w, &plan).unwrap();
+            assert_eq!(look, "player.look");
+            s.yaw = aim.f("yaw").unwrap() as f32;
+            s.pitch = aim.f("pitch").unwrap() as f32;
+            assert_eq!(policy.arena(&s, &w, &plan).unwrap().0, "player.use_item_for");
+        }
+    }
+
+    #[test]
+    fn unsafe_perch_lanes_do_not_spend_cage_attempts() {
+        for case in ["cloud", "threat", "gap", "hurt", "close", "protected", "spent"] {
+            let (mut s, mut w, _) = perched_cage_lane();
+            let mut policy = Endgame::default();
+            match case {
+                "gap" => w.set(BlockPos::new(0, 61, 23), "air"),
+                "hurt" => policy.arena_hurt = Some((s.tick, s.feet())),
+                "close" => s.pos.z = 14.,
+                "protected" => s.entities[0].custom_named = true,
+                "spent" => { policy.shots.insert("149".into(), 3); }
+                _ => {
+                    let mut hazard = mob(if case == "cloud" { "area_effect_cloud" } else { "enderman" }, 92);
+                    hazard.pos = Vec3::new(0.5, 62., 23.5);
+                    hazard.hostile = case == "threat";
+                    s.entities.push(hazard);
+                }
+            }
+            assert!(policy.cage_vantage(&s, &w).is_none(), "{case}");
+            assert!(policy.cage_visits.is_empty());
         }
     }
 
