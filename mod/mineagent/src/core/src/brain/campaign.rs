@@ -1,6 +1,8 @@
 //! Long-running objectives composed of verified missions. Each transition consumes
 //! a fresh observation. The special credits terminal is never inferred from XP or loot.
 use super::*;
+#[path = "stronghold.rs"]
+mod stronghold;
 pub(super) struct Campaign {
     stages: Vec<Json>,
     index: usize,
@@ -48,6 +50,8 @@ pub(super) struct Campaign {
     gold_pin: Option<(BlockPos, u64)>,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
+    travel: stronghold::Travel,
+    entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
@@ -74,6 +78,12 @@ impl Campaign {
     // A gold offer never authorizes a search for a second vein or movement
     // to a different mining stance. Revalidate immediately before every hit.
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if let Some((p, until)) = self.entry {
+            if s.tick < until && let Some(input) = entry_step(s, w, p) {
+                return Some(input);
+            }
+            self.entry = None;
+        }
         if let Some(input) = self.reclaim_input.take() {
             return Some(input);
         }
@@ -260,6 +270,8 @@ impl Brain {
             shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
+            travel: Default::default(),
+            entry: None,
             casting: Default::default(),
             speedcast: Default::default(),
             cast_after: 0,
@@ -329,6 +341,8 @@ impl Brain {
             }
             c.last = Json::obj().with("phase","dimension_changed").with("from",c.dimension.as_str());
             c.dimension.clone_from(&s.dimension);
+            c.travel = Default::default();
+            c.entry = None;
             c.ore_surveys.clear();
             c.last_survey = None;
             c.search_origin = None;
@@ -410,6 +424,14 @@ impl Brain {
             self.nav.stop();
             self.nav_task = None;
         }
+        // navigate() clears the task on both failure and arrival. Record
+        // terminal failures before the next mission can replace the goal.
+        if self.nav_task.is_none() || c.phase != "endgame" {
+            let failed = c.phase == "endgame" && matches!(self.nav.state, NavState::Failed(_));
+            if c.travel.finish(s, failed) && failed {
+                self.campaign_failure(&mut c, s, "navigation_failed", &Json::obj().with("kind", "stronghold"));
+            }
+        }
         // Stop a scouting leg when a resource comes into reach or progress stalls.
         if matches!(c.phase, "exploring" | "foraging" | "endgame")
             && s.in_world
@@ -460,9 +482,12 @@ impl Brain {
             {
                 found = true;
             }
-            if found || self.nav.replans > 2 || s.millis > c.next + 12000 {
+            let stalled = c.travel.stalled(s, self.nav.replans)
+                .unwrap_or(self.nav.replans > 2 || s.millis > c.next + 12000);
+            if found || stalled {
                 if !found {
-                    self.campaign_failure(&mut c, s, "navigation_stalled", &Json::obj().with("kind", "scout"));
+                    let kind = if c.travel.finish(s, true) { "stronghold" } else { "scout" };
+                    self.campaign_failure(&mut c, s, "navigation_stalled", &Json::obj().with("kind", kind));
                 }
                 self.nav.stop();
                 self.nav_task = None;
@@ -717,7 +742,26 @@ impl Brain {
                         }
                         route.or_else(|| c.endgame.next(s, w, &next))
                     };
-                    if let Some((tool, args)) = action {
+                    if let Some((tool, mut args)) = action {
+                        if tool == "walk" && args.b("enterEnd") == Some(true) {
+                            if let Some(p) = pos_arg(&args) && entry_step(s, w, p).is_some() {
+                                c.entry = Some((p, s.tick + 12));
+                                c.phase = "entering_end";
+                                c.last.set("action", "walk");
+                                c.next = s.millis + 650;
+                            } else {
+                                c.phase = "replanning";
+                            }
+                            return None;
+                        }
+                        if tool == "baritone.goto" && args.get("y").is_none()
+                            && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+                            && !c.travel.prepare(s, w, &c.endgame.stronghold_report(), &mut args)
+                        {
+                            self.campaign_failure(c, s, "no_dry_detour", &Json::obj().with("kind", "stronghold"));
+                            c.phase = "replanning";
+                            return None;
+                        }
                         let t = if tool == "walk" { "baritone.goto" } else { &tool };
                         let r = self.call_inner(t, &args, s, w);
                         c.last.set("action", t);
@@ -940,6 +984,8 @@ impl Brain {
             c.retry_evade = 0;
             c.work_after = 0;
             c.endgame = Default::default();
+            c.travel = Default::default();
+            c.entry = None;
             c.reset_trade();
             c.casting = Default::default();
             c.speedcast = Default::default();
@@ -1028,6 +1074,7 @@ impl Brain {
             threats.truncate(12);
             c.reclaim = Default::default();
             c.reclaim_input = None;
+            c.entry = None;
             c.evade.start(
                 Goal::RunAway { from: threats, distance: 17. },
                 NavSettings {
@@ -1377,6 +1424,28 @@ impl Brain {
         self.nav_task = Some(NavTask::Goto);
         c.phase = "exploring";
     }
+}
+
+// An active aperture may have lava beneath it, so ordinary navigation
+// correctly refuses it as a standing goal. Recheck every step off the rim.
+fn entry_step(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Controls> {
+    if !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !s.in_world || s.dead || s.screen_open || s.menu.is_some() || s.in_water || s.in_lava
+        || !s.on_ground || s.vehicle.is_some() || !w.block(p).is_some_and(|b| b.id == "end_portal")
+    { return None; }
+    let feet = s.feet();
+    let rim = if w.block(feet).is_some_and(|b| b.id == "end_portal_frame")
+        && s.pos.y - feet.y as f64 >= 0.8 { feet.up() } else { feet };
+    if (rim.x - p.x).abs() + (rim.z - p.z).abs() != 1 || !(0..=1).contains(&(rim.y - p.y))
+        || !w.block(rim.down()).is_some_and(|b| b.id == "end_portal_frame"
+            || (b.standable() && !b.dangerous && !b.falls && b.fluid == crate::blocks::Fluid::None))
+        || !(p.y + 1..=rim.y + 1).all(|y| w.block(BlockPos::new(p.x, y, p.z))
+            .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+    { return None; }
+    let yaw = crate::geom::yaw_of(p.center().sub(s.pos));
+    Some(Controls { active: true, yaw: Some(yaw),
+        forward: if crate::geom::wrap_degrees(yaw - s.yaw).abs() < 25. { 1. } else { 0. },
+        ..Default::default() })
 }
 
 fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -1992,6 +2061,90 @@ mod tests {
         s.tick += 1;
         s.millis += ms;
         b.tick(s, w)
+    }
+    #[test]
+    fn solved_leg_progress_outlives_scout_timeout_and_stalls_take_different_dry_routes() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        let report = Json::obj().with("target", vec![900.5, 0.5]);
+        let direct = Json::obj().with("x", 128.5).with("z", 0.5);
+        let mut args = direct.clone();
+        let c = b.campaign.as_mut().unwrap();
+        c.phase = "endgame";
+        assert!(c.travel.prepare(&s, &w, &report, &mut args));
+        b.call_inner("baritone.goto", &args, &s, &w);
+        for i in 1..=4 {
+            s.millis += 5000;
+            s.pos.x += 8.;
+            b.nav.replans = i;
+            b.campaign_tick(&s, &w);
+            assert!(b.nav_task.is_some());
+        }
+        s.millis += 12_000;
+        b.campaign_tick(&s, &w);
+        assert!(b.nav_task.is_none());
+        let forward = direct.with("x", s.pos.x + 128.);
+        let mut args = forward.clone();
+        assert!(b.campaign.as_mut().unwrap().travel.prepare(&s, &w, &report, &mut args));
+        let first = pos_arg(&args).unwrap();
+        assert!(first.x > s.feet().x && first.z != s.feet().z);
+        for flag in ["allowBreak", "allowPlace", "allowWater", "allowParkour"] {
+            assert_eq!(args.b(flag), Some(false));
+        }
+        b.call_inner("baritone.goto", &args, &s, &w);
+        b.nav.state = NavState::Failed("stalled".into());
+        b.nav_task = None;
+        b.campaign_tick(&s, &w);
+        let c = b.campaign.as_mut().unwrap();
+        let mut args = forward.clone();
+        assert!(c.travel.prepare(&s, &w, &report, &mut args));
+        let second = pos_arg(&args).unwrap();
+        assert_ne!(first, second);
+        s.pos = second.bottom_center();
+        c.travel.finish(&s, false);
+        let delta = Vec3::new(900.5, 64., 0.5).sub(s.pos).horizontal();
+        let next = s.pos.add(delta.normalize().scale(128.));
+        let mut direct = Json::obj().with("x", next.x).with("z", next.z);
+        assert!(c.travel.prepare(&s, &w, &report, &mut direct));
+        assert!(direct.get("y").is_none());
+    }
+
+    #[test]
+    fn unsolved_eyes_room_and_blocked_origin_do_not_get_false_detours() {
+        let (_, s, mut w) = fixture();
+        let mut travel = stronghold::Travel::default();
+        let mut args = Json::obj().with("x", 128.5).with("z", 0.5);
+        assert!(travel.prepare(&s, &w, &Json::Null, &mut args));
+        assert!(!travel.finish(&s, true));
+        let report = Json::obj().with("target", vec![900.5, 0.5]);
+        assert!(travel.prepare(&s, &w, &report, &mut args));
+        assert!(travel.finish(&s, true));
+        let mut room = args.clone().with("y", 22);
+        assert!(travel.prepare(&s, &w, &report, &mut room));
+        assert_eq!(room.i("y"), Some(22));
+        assert!(!travel.finish(&s, true));
+        w.set(s.feet().down(), "minecraft:lava");
+        assert!(!travel.prepare(&s, &w, &report, &mut args));
+    }
+
+    #[test]
+    fn end_entry_rechecks_fractional_rim_portal_and_headroom_before_moving() {
+        let (_, mut s, mut w) = fixture();
+        let p = s.feet().offset(0, 0, 1);
+        s.yaw = 0.;
+        s.pos.y += 0.8125;
+        w.set(s.feet(), "minecraft:end_portal_frame");
+        w.set(p.down(), "minecraft:lava");
+        assert!(entry_step(&s, &w, p).is_none());
+        w.set(p, "minecraft:end_portal");
+        assert_eq!(entry_step(&s, &w, p).unwrap().forward, 1.);
+        s.yaw = 180.;
+        assert_eq!(entry_step(&s, &w, p).unwrap().forward, 0.);
+        w.set(p.up().up(), "minecraft:stone");
+        assert!(entry_step(&s, &w, p).is_none());
+        w.set(p.up().up(), "minecraft:air");
+        w.set(p, "minecraft:air");
+        assert!(entry_step(&s, &w, p).is_none());
     }
     fn pressure_mob(id: i32, kind: &str, x: f64, z: f64) -> EntityInfo {
         EntityInfo {
