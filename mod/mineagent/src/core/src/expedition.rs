@@ -141,6 +141,12 @@ pub struct Expedition {
     planted: u32,
     action_tick: u64,
     attempts: u8,
+    locked_since: Option<u64>,
+    last_sample: Option<u64>,
+    last_attack: Option<u64>,
+    harvest_clicks: u32,
+    harvest_holds: u32,
+    lost_aim: u32,
     observed_air: bool,
     observed_plant: bool,
     last_update: Option<String>,
@@ -230,6 +236,12 @@ impl Expedition {
             planted: 0,
             action_tick: 0,
             attempts: 0,
+            locked_since: None,
+            last_sample: None,
+            last_attack: None,
+            harvest_clicks: 0,
+            harvest_holds: 0,
+            lost_aim: 0,
             observed_air: false,
             observed_plant: false,
             last_update: None,
@@ -269,6 +281,9 @@ impl Expedition {
             .with("skipped", self.skipped)
             .with("missingSeeds", self.missing_seeds)
             .with("harvested", self.harvested)
+            .with("harvestClicks", self.harvest_clicks)
+            .with("harvestHoldTicks", self.harvest_holds)
+            .with("lostAim", self.lost_aim)
             .with("replanted", self.planted)
             .with("serverState", self.last_update.clone())
             .with("lastProblem", self.last_problem)
@@ -457,7 +472,7 @@ impl Expedition {
                 self.last_update = Some(st.clone());
                 let b = classify(st);
                 self.observed_air = b.is_air();
-                self.observed_plant = b.id == c.id && stage(st) == Some(0);
+                self.observed_plant = self.phase == "planting" && self.attempts > 0 && b.id == c.id && stage(st) == Some(0);
             }
         }
         let Some(b) = w.block(p) else {
@@ -520,6 +535,7 @@ impl Expedition {
             return controls;
         }
         if b.is_air() && self.phase == "harvesting" {
+            self.locked_since = None;
             return controls;
         }
         if mature(w, p) != Some(c) {
@@ -531,12 +547,37 @@ impl Expedition {
         let (yaw, pitch) = look_angles(s.eye(), p.bottom_center().add(Vec3::new(0., 0.25, 0.)));
         controls.yaw = Some(yaw);
         controls.pitch = Some(pitch);
-        if self.attempts < 3
-            && elapsed >= self.attempts as u64 * 20
-            && matches!(s.crosshair, Some(Crosshair::Block{pos,..}) if pos==p)
+        // Approaching farmland can put the crosshair on a crop while
+        // the player is still coasting. Hold the aim across two samples
+        // after landing before issuing any input. Never attack the soil.
+        if !s.on_ground || s.vel.horizontal_length() > 0.04
+            || !matches!(s.crosshair, Some(Crosshair::Block{pos,..}) if pos==p)
         {
+            if self.locked_since.take().is_some() {
+                self.lost_aim += 1;
+            }
+            return controls;
+        }
+        if self.last_sample.is_none_or(|t| s.tick.saturating_sub(t) > 1) {
+            self.locked_since = None;
+        }
+        self.last_sample = Some(s.tick);
+        let since = *self.locked_since.get_or_insert(s.tick);
+        if s.tick == since || self.observed_air {
+            return controls;
+        }
+        // A single tick of key-down can disappear between input polls.
+        // Queue an explicit click for an instant-break crop. Only if the
+        // crop is still present on a later retry, briefly sustain the key.
+        let age = self.last_attack.map(|t| s.tick.saturating_sub(t));
+        if self.attempts < 3 && age.is_none_or(|n| n >= 20) {
             self.phase = "harvesting";
             self.attempts += 1;
+            self.last_attack = Some(s.tick);
+            self.harvest_clicks += 1;
+            controls.attack_click = true;
+        } else if self.attempts >= 2 && matches!(age, Some(1..=3)) && self.last_attack.is_some_and(|t| since <= t) {
+            self.harvest_holds += 1;
             controls.attack_hold = true;
         }
         controls
@@ -588,6 +629,10 @@ impl Expedition {
                         Kind::Farm => {
                             self.action_tick = s.tick;
                             self.attempts = 0;
+                            self.locked_since = None;
+                            self.last_sample = None;
+                            self.last_attack = None;
+                            self.last_update = None;
                             self.observed_air = false;
                             self.observed_plant = false;
                             self.phase = "aiming";
@@ -649,7 +694,7 @@ mod tests {
         s.crosshair = Some(Crosshair::Block { pos: p, face: UP });
         for _ in 0..8 {
             s.tick += 1;
-            if e.tick(&s, &sim.world).attack_hold {
+            if e.tick(&s, &sim.world).attack_click {
                 return s;
             }
         }
@@ -807,6 +852,64 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_stationary_consecutive_crop_samples_after_coasting_or_pause() {
+        let (sim, mut e) = fixture("potatoes", 7, true);
+        let mut s = sim.snapshot();
+        s.crosshair = Some(Crosshair::Block { pos: s.feet(), face: UP });
+        for tick in 1..=12 {
+            s.tick = tick;
+            s.vel.x = if tick < 8 { 0.18 } else { 0. };
+            s.on_ground = tick != 8;
+            s.screen_open = tick == 10;
+            let c = e.tick(&s, &sim.world);
+            assert_eq!(c.attack_click, tick == 12);
+            assert!(!c.attack_hold && !c.use_click);
+        }
+        assert_eq!(e.harvest_clicks, 1);
+    }
+
+    #[test]
+    fn queued_click_retries_are_bounded_and_abort_immediately_when_aim_moves() {
+        let (mut sim, mut e) = fixture("carrots", 7, true);
+        let mut s = setup_harvest(&mut sim, &mut e);
+        let p = s.feet();
+        for n in 1..=101 {
+            s.tick += 1;
+            s.crosshair = Some(Crosshair::Block { pos: if n == 22 { p.down() } else { p }, face: UP });
+            let c = e.tick(&s, &sim.world);
+            assert_eq!(c.attack_click, matches!(n, 20 | 40));
+            assert_eq!(c.attack_hold, matches!(n, 21 | 41..=43));
+            assert!(!c.use_click);
+        }
+        assert_eq!(e.harvest_clicks, 3);
+        assert_eq!(e.reason, Some("harvest_not_confirmed"));
+        assert_eq!(e.harvested, 0);
+    }
+
+    #[test]
+    fn local_air_during_retry_releases_attack_and_waits_for_the_server() {
+        let (mut sim, mut e) = fixture("beetroots", 3, true);
+        let mut s = setup_harvest(&mut sim, &mut e);
+        let p = s.feet();
+        for _ in 0..20 {
+            s.tick += 1;
+            e.tick(&s, &sim.world);
+        }
+        sim.world.set(p, "air");
+        for _ in 0..8 {
+            s.tick += 1;
+            let c = e.tick(&s, &sim.world);
+            assert!(!c.attack_click && !c.attack_hold && !c.use_click);
+            assert_eq!(e.harvested, 0);
+        }
+        s.block_updates = vec![(p, "minecraft:air".into())];
+        s.tick += 1;
+        e.tick(&s, &sim.world);
+        assert_eq!(e.phase, "planting");
+        assert_eq!(e.harvested, 1);
+    }
+
+    #[test]
     fn wrong_crosshair_times_out_safely() {
         let (sim, mut e) = fixture("potatoes", 7, true);
         let mut s = sim.snapshot();
@@ -814,7 +917,7 @@ mod tests {
         for tick in 0..120 {
             s.tick = tick;
             let c = e.tick(&s, &sim.world);
-            assert!(!c.attack_hold && !c.use_click);
+            assert!(!c.attack_click && !c.attack_hold && !c.use_click);
         }
         assert_eq!(e.reason, Some("crop_not_targetable"));
     }

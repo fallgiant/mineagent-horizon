@@ -9,7 +9,7 @@ import time
 
 from field import check, cleanup, counts, expect, guard, player, reset, supply, ticks
 from mq import INSTANCE, call, ctl
-from scenarios import X, Y, Z, cmd
+from scenarios import X, Y, Z, cmd, tp
 
 SITE = (X+3, Y, Z)
 CROPS = {
@@ -36,10 +36,16 @@ def drive(log, tool, **args):
         result = status.get("expedition")
         check(result and result.get("tool") == "baritone." + tool, status)
         log["result"] = result
+        if tool == "farm":
+            sample = [result["phase"], result.get("harvestClicks"), result.get("harvestHoldTicks"), result.get("lostAim")]
+            history = log.setdefault("phases", [])
+            if not history or history[-1] != sample:
+                history.append(sample)
         if result["finished"]:
             ticks(5)
             p = player()
             log["end"] = p["block_pos"]
+            log["position"] = p["position"]
             log["counts"] = counts()
             check(p["health"] == 20, p)
             return result
@@ -105,7 +111,7 @@ def test(log, case):
 
 
 def farm(log, case):
-    species = "wheat" if case in ("immature","seedless","harvest_only") else case
+    species = "wheat" if case in ("immature","seedless","harvest_only") else case.removeprefix("turn_")
     seed, soil, age = CROPS[species]
     if case != "seedless":
         supply(**{seed:3})
@@ -115,6 +121,15 @@ def farm(log, case):
     for z, stage in [(Z,age if case!="immature" else 1),(Z+1,1)]:
         put((X+3,Y-1,z),soil)
         put((X+3,Y,z),f"{species}[age={stage}]")
+    if case.startswith("turn_"):
+        # Approach across a seedling with the view initially pointed away
+        # from both crops. The seedling and its support must stay intact.
+        tp(X+3, Y, Z+4)
+        ticks()
+        call("player.look", yaw=0, pitch=-80)
+        ticks()
+        log["turnStart"] = player()["block_pos"]
+        check(log["turnStart"] == [X+3, Y, Z+4], log["turnStart"])
     ticks()
     expect(SITE, f"{species}[age={age if case!='immature' else 1}]")
     result = drive(log,"farm",radius=6,verticalRadius=2,maxCrops=1,replant=case!="harvest_only")
@@ -127,10 +142,16 @@ def farm(log, case):
     else:
         check(result["completed"] and result["harvested"] == 1, result)
         check(result["replanted"] == int(case!="harvest_only"), result)
-        expect(SITE, "air" if case=="harvest_only" else f"{species}[age=0]")
+        check(1 <= result["harvestClicks"] <= 3 and result["harvestHoldTicks"] <= 6, result)
+        expected = "air" if case=="harvest_only" else f"{species}[age=0]"
+        check(result["serverState"].removeprefix("minecraft:") == expected, result)
+        expect(SITE, expected)
+        for z in (Z, Z+1):
+            expect((X+3, Y-1, z), soil.split("[")[0])
 
 
-NAMES = ["locate","missing","explore","immature","seedless","harvest_only",*CROPS]
+TURN_CASES = ("turn_carrots", "turn_potatoes", "turn_beetroots")
+NAMES = ["locate","missing","explore","immature","seedless","harvest_only",*CROPS,*TURN_CASES]
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--list"]:
@@ -149,7 +170,7 @@ if __name__ == "__main__":
             log.update(passed=False,error=str(exc))
         finally:
             cleanup()
-            if name in ("immature","seedless","harvest_only",*CROPS):
+            if name in ("immature","seedless","harvest_only",*CROPS,*TURN_CASES):
                 put((X+4,Y-1,Z),"smooth_stone")
                 put((X+4,Y-2,Z),"air")
         print(json.dumps(log),flush=True)
