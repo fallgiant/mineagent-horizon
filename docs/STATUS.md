@@ -160,3 +160,9 @@ A [second resume](results/mine-escape.jsonl) on 66bf9422361a climbed from Y63 to
 A [supplied swim and walk](results/stronghold/990671-travel.jsonl) on 908504b6686d froze the two-eye estimate at 27.02 seconds and reached the predicted stronghold column at 522.59 seconds, stopping 6.34 blocks away horizontally. The server measured zero coordinate error. Of the sampled travel decisions, 52 were swims. The kit contained eyes and food, with terrain edits disabled. An earlier travel attempt on this build lost the client status connection before arrival.
 
 The [second visible rescue suite](results/rescue-early.jsonl) on 20743c9a59a1 kept all three fall trials at full health. The lava trial settled at 12 HP, up from 4 HP in the earlier single trial. Repetition is needed to estimate reliability.
+
+### Boat travel
+
+A [supplied natural route](results/boat-cliff.jsonl) on b2876734bf7f entered the ocean directly from a cliff and continued swimming. The operator stopped the test without a verified mount. The follow-up build added launches from the water.
+
+On 9f31fbd6a4c4 the [72-block basin](results/boat-course.jsonl) test observed 69.82 blocks of northward travel on boat 337 in 10.59 seconds across 24 moving intervals. The server confirmed the far-bank position and dry support after dismount. The fixture supplied the boat and used an artificial approach. It does not measure wilderness gathering, an ocean crossing or a full run.
