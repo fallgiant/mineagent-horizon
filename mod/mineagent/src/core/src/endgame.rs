@@ -2,7 +2,7 @@
 //! Keep one instance per mission. A tool request is never evidence of success.
 mod doors;
 mod fortress;
-mod ocean;
+pub(crate) mod ocean;
 mod triangulation;
 use crate::{
     Json,

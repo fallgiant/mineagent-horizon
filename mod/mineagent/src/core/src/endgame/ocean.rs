@@ -214,7 +214,7 @@ fn can_return(w: &dyn BlockView, from: BlockPos, back: BlockPos) -> bool {
 
 // Check the surface around the solved XZ, never use an inferred dungeon Y.
 // Require a sizeable patch of open water and an actual shore on this side.
-fn sea(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
+pub(crate) fn sea(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
     let delta = dest.sub(s.pos).horizontal();
     let d = delta.length();
     if !(1.0..=72.).contains(&d) || !healthy(s) || !equipped(s, dest) || !footing(w, s.feet()) {
