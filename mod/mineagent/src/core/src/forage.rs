@@ -28,6 +28,8 @@ pub struct Forage {
     desert: desert::Survey,
     herd: herds::Detour,
     herd_probe: Option<(u64, u64)>,
+    food_miss: Option<u64>,
+    empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
     pub(crate) allow_kitchen: bool,
     pending_leg: Option<(BlockPos, BlockPos)>,
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
@@ -524,6 +526,39 @@ impl Forage {
         }
     }
 
+    // A 24-block revisit penalty misses parallel tracks across the same
+    // valley. Track only recent, unsuccessful food searches. The furthest
+    // projection onto each compass axis approximates the surveyed boundary
+    // without probing unobserved blocks. From inside a loop prefer legs
+    // that reduce the distance to an edge, even before they cross it.
+    fn empty_boundary(&self, s: &Snapshot) -> Option<[(Vec3, f64); 16]> {
+        if self.empty_ground.len() < 6 || self.empty_ground.back()?.0 != s.tick {
+            return None;
+        }
+        let origin = s.feet().bottom_center();
+        Some(std::array::from_fn(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / 16.;
+            let axis = Vec3::new(angle.cos(), 0., angle.sin());
+            let extent = self.empty_ground.iter()
+                .map(|(_, p)| axis.dot(p.bottom_center().sub(origin)))
+                .fold(0., f64::max);
+            (axis, extent)
+        }))
+    }
+
+    fn missed_food(&mut self, s: &Snapshot) {
+        let at = s.feet();
+        self.empty_ground.retain(|&(tick, _)| s.tick >= tick && s.tick - tick < 2400);
+        if let Some((tick, p)) = self.empty_ground.back_mut()
+            && p.bottom_center().sub(at.bottom_center()).horizontal_length() < 5.
+        {
+            *tick = s.tick;
+            return;
+        }
+        if self.empty_ground.len() >= 16 { self.empty_ground.pop_front(); }
+        self.empty_ground.push_back((s.tick, at));
+    }
+
     // The radial samples can all miss a winding bank or a short staircase.
     // Search from known footing, then verify the route the navigator will plan.
     fn local_leg(&self, s: &Snapshot, w: &dyn BlockView, span: f64, climbing: bool) -> Option<BlockPos> {
@@ -650,6 +685,12 @@ impl Forage {
         let herd = herd.into_iter().take(4)
             .find(|e| line_of_sight(w, s.eye(), e.eye()))
             .map(|e| e.pos);
+        let boundary = if herd.is_none() && !desert && coverage.is_none() && self.food_miss == Some(s.tick) {
+            self.missed_food(s);
+            self.empty_boundary(s)
+        } else {
+            None
+        };
         // Interrupted legs keep their bearing while still making progress.
         let direction = self.bearing;
         let heading_angle = if let Some(d) = direction {
@@ -716,6 +757,14 @@ impl Forage {
                     }
                     if let Some(animal) = herd {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
+                    } else if let Some(edges) = &boundary {
+                        let step = d.sub(origin.bottom_center());
+                        let gain = edges.iter().map(|(axis, limit)| axis.dot(step) - limit)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        cost -= 10. * gain;
+                        // Repeated uphill detours cost hunger. When leaving
+                        // an empty highland, prefer a dry descent if available.
+                        if origin.y >= 96 && !snowy { cost += 9. * step.y; }
                     }
                     if let Some(dir) = direction {
                         cost -= 3. * dir.dot(d.sub(origin.bottom_center()));
@@ -768,6 +817,10 @@ impl Forage {
     /// Track only the selected animal while combat owns the controls. The
     /// death animation may end before the mission polls for another action.
     pub fn observe(&mut self, s: &Snapshot) {
+        if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+            self.empty_ground.clear();
+            self.food_miss = None;
+        }
         self.banks.refresh(s);
         let Some(source) = self.source.as_mut() else {
             return;
@@ -856,6 +909,7 @@ impl Forage {
     }
 
     pub fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<(String, Json)> {
+        self.food_miss = None;
         if !s.in_world || s.dead || s.creative || !s.pos.is_finite() || s.health <= 0. {
             self.source = None;
             return None;
@@ -883,6 +937,7 @@ impl Forage {
             .filter_map(|it| inventory::food_value(&it.id).map(|(n, _)| n))
             .max()
             .unwrap_or(0);
+        if edible > 0 { self.empty_ground.clear(); }
         if s.food < 18 && edible > 0 && (s.food <= 6 || edible >= 4) {
             return Some(("player.eat".into(), Json::obj()));
         }
@@ -933,7 +988,11 @@ impl Forage {
         }
         let can_cook = self.can_cook_chicken(s);
         let Some((animal, drop)) = hunt(s, w, can_cook) else {
-            return self.herd.approach(s, w, can_cook);
+            let detour = self.herd.approach(s, w, can_cook);
+            if detour.is_none() && edible == 0 {
+                self.food_miss = Some(s.tick);
+            }
+            return detour;
         };
         if animal.pos.distance(s.pos) > 5. {
             return Some(walk(animal.pos.block(), 3.));
@@ -1761,6 +1820,67 @@ mod tests {
             }
         }
         assert_eq!(scout(&w), None);
+    }
+
+    // Travel around three sides of a clearing, then face back into its
+    // surveyed center. Every old stop lies beyond the local revisit radius.
+    fn empty_clearing(s: &mut Snapshot, w: &GridWorld, dx: i32, dz: i32) -> Forage {
+        let mut f = Forage::default();
+        s.food = 20;
+        let origin = s.feet();
+        for (x, z) in [(0,-48), (24,-48), (48,-24), (48,24), (24,48), (0,48), (0,0)] {
+            s.tick += 100;
+            s.pos = origin.offset(x * dx - z * dz, 0, x * dz + z * dx).bottom_center();
+            assert!(f.next(s, w).is_none());
+            assert_eq!(f.food_miss, Some(s.tick));
+            f.record_survey(s);
+            f.missed_food(s);
+        }
+        f.bearing = Some(Vec3::new(dx as f64, 0., dz as f64));
+        f
+    }
+
+    #[test]
+    fn prolonged_empty_search_leaves_a_loop_on_all_four_bearings() {
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let (mut s, w) = fixture();
+            let mut f = empty_clearing(&mut s, &w, dx, dz);
+            let p = f.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(p.x * dx + p.z * dz <= -12, "{dx} {dz} {p:?}");
+        }
+    }
+
+    #[test]
+    fn empty_coverage_yields_to_live_food_and_never_requires_a_dangerous_exit() {
+        let (mut s, mut w) = fixture();
+        let mut f = empty_clearing(&mut s, &w, 1, 0);
+        s.entities.push(entity("cow", 25, 53));
+        assert!(f.frontier(&s, &w, 0, 16., None).unwrap().x > 10);
+        s.entities.clear();
+        let mut f = empty_clearing(&mut s, &w, 1, 0);
+        for z in -40..=40 { w.set(BlockPos::new(-2, 63, z), "lava"); }
+        assert!(f.frontier(&s, &w, 0, 16., None).is_none_or(|q| q.x > -2));
+        s.tick += 1;
+        assert!(f.empty_boundary(&s).is_none()); // another job's survey
+        s.inventory[0] = Some(Item::new("bread", 1));
+        let _ = f.next(&s, &w);
+        assert!(f.empty_ground.is_empty());
+    }
+
+    #[test]
+    fn stale_or_stationary_food_observations_do_not_drive_departure() {
+        let (mut s, w) = fixture();
+        let mut f = empty_clearing(&mut s, &w, 1, 0);
+        assert!(f.empty_boundary(&s).is_some());
+        s.tick += 2400;
+        for _ in 0..10 {
+            f.missed_food(&s);
+            s.tick += 1;
+        }
+        assert_eq!(f.empty_ground.len(), 1);
+        s.dead = true;
+        f.observe(&s);
+        assert!(f.empty_ground.is_empty());
     }
 
     #[test]
