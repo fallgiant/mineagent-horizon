@@ -33,6 +33,7 @@ pub(super) struct Campaign {
     bearing: u32,
     heading: u32,
     resurvey: u64,
+    scout_hint: Json,
     stair_exit: Option<(String, BlockPos)>,
     barter: crate::barter::Barter,
     bastion: crate::bastion::Bastion,
@@ -234,6 +235,7 @@ impl Brain {
             bearing: 0,
             heading: 0,
             resurvey: 0,
+            scout_hint: Json::Null,
             stair_exit: None,
             forage: Default::default(),
             barter: Default::default(),
@@ -399,11 +401,10 @@ impl Brain {
                     c.last.s("strategy"),
                     Some("stone_stair" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin")
                 )
-                && let Some(ids) = c
-                    .last
-                    .get("next")
-                    .and_then(|j| j.get("lookFor"))
-                    .and_then(Json::as_array)
+                // After repeated surveys from the same cell, let navigation
+                // reach a different stance before retrying the visible face.
+                && (c.stationary_surveys < 2 || c.last_survey != Some(crate::path::executor::standing_pos(s, w)))
+                && let Some(ids) = c.scout_hint.get("lookFor").and_then(Json::as_array)
             {
                 'scan: for y in -2..=3 {
                     for dx in -3..=3 {
@@ -424,6 +425,7 @@ impl Brain {
             }
             if c.phase == "exploring"
                 && c.last.s("strategy") == Some("surface_forage")
+                && matches!(c.scout_hint.s("kind"), Some("forage" | "select_food"))
                 && s.on_ground
                 && crate::forage::hunt_available(s, w)
             {
@@ -1225,6 +1227,9 @@ impl Brain {
                 }
             }
         }
+        // Urgent hunger can override the mission's original resource hint.
+        // Resurvey the goal of this leg while preserving the mission result.
+        c.scout_hint = next.clone();
         c.resurvey = s.millis + 800;
         self.nav.start(
             goal,
@@ -2582,6 +2587,76 @@ mod tests {
             c.last.get("destination").unwrap().as_array().unwrap()[1].as_i64(),
             Some(64)
         );
+    }
+
+    #[test]
+    fn surface_scout_stops_for_prey_only_on_food_legs() {
+        for (kind, target, hungry, stop) in [
+            ("scout", "lava", false, false),
+            ("scout", "oak_log", false, false),
+            ("forage", "", false, true),
+            ("select_food", "", false, true),
+            ("scout", "lava", true, true),
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            if target == "oak_log" {
+                w.set(s.feet().down(), "sandstone");
+            }
+            if hungry { s.food = 10; }
+            let stage = goal("credits");
+            start(&mut b, &s, &w, stage);
+            let mut c = b.campaign.take().unwrap();
+            let mut hint = Json::obj().with("kind", kind);
+            if !target.is_empty() {
+                hint.set("lookFor", vec![target]);
+                hint.set("seekLake", target == "lava");
+            }
+            c.awaiting = true;
+            b.mission_result = Json::obj().with("phase", "needs_assistance").with("next", hint);
+            assert!(b.campaign_plan(&mut c, &s, &w).is_none());
+            assert_eq!(c.last.s("strategy"), Some("surface_forage"), "{}", c.last);
+            assert_eq!(c.last.get("next").unwrap().s("kind"), Some(kind));
+            s.millis = c.resurvey;
+            c.next = s.millis + 2000;
+            b.campaign = Some(c);
+            if hungry {
+                w.set(s.feet().offset(-2, 0, 0), "lava");
+                b.campaign_tick(&s, &w);
+                assert!(b.nav_task.is_some(), "stale lake hint interrupted urgent forage");
+                w.set(s.feet().offset(-2, 0, 0), "air");
+                s.millis += 600;
+            }
+            s.entities.push(EntityInfo {
+                id: 22, uuid: "22".into(), kind: "minecraft:cow".into(), alive: true,
+                width: 0.9, height: 1.4, pos: Vec3::new(3.5, 64., 0.5), ..Default::default()
+            });
+            assert!(crate::forage::hunt_available(&s, &w));
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_none(), stop, "{kind} {target} hungry={hungry}");
+        }
+    }
+
+    #[test]
+    fn repeated_visible_resource_allows_a_change_of_stance() {
+        let (mut b, mut s, mut w) = fixture();
+        let stage = goal("credits");
+        start(&mut b, &s, &w, stage.clone());
+        let hint = Json::obj().with("kind", "scout").with("seekLake", true).with("lookFor", vec!["gravel"]);
+        w.set(s.feet().offset(2, 0, 0), "gravel");
+        for attempt in 0..3 {
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj().with("next", hint.clone());
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            s.millis = c.resurvey;
+            c.next = s.millis + 2000;
+            b.campaign = Some(c);
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_some(), attempt == 2);
+        }
+        s.pos.z += 1.;
+        s.millis += 600;
+        b.campaign_tick(&s, &w);
+        assert!(b.nav_task.is_none());
     }
 
     #[test]
