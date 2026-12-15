@@ -7,7 +7,7 @@ use crate::{
     blocks::BlockView,
     geom::BlockPos,
     interact,
-    inventory::{food_value, normalize},
+    inventory::{armor_points, armor_slot, food_value, normalize},
     path::{self, Goal, PathContext},
     snapshot::Snapshot,
     workshop,
@@ -102,7 +102,9 @@ fn property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
 // Unloaded, incomplete and mixed-facing rings never lower the eye budget.
 fn frame_ring(world: &dyn BlockView, anchor: BlockPos) -> Option<(BlockPos, Vec<[i32; 3]>)> {
     let sides = (-1..=1)
-        .flat_map(|i| [(i, -2, "south", "north"), (i, 2, "north", "south"), (-2, i, "east", "west"), (2, i, "west", "east")])
+        .flat_map(|i| {
+            [(i, -2, "south", "north"), (i, 2, "north", "south"), (-2, i, "east", "west"), (2, i, "west", "east")]
+        })
         .collect::<Vec<_>>();
     'centers: for &(x, z, _, _) in &sides {
         let center = anchor.offset(-x, 0, -z);
@@ -140,7 +142,8 @@ struct Survey<'a> {
     s: &'a Snapshot,
     world: &'a dyn BlockView,
     nearest: BTreeMap<String, BlockPos>,
-    crops: BTreeMap<String, Vec<BlockPos>>,
+    pinned: bool,
+    sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
     tier: u8,
@@ -176,7 +179,8 @@ impl<'a> Survey<'a> {
             surveyed: false,
             unknown: 0,
             nearest: BTreeMap::new(),
-            crops: BTreeMap::new(),
+            pinned: false,
+            sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
             stock,
@@ -205,8 +209,13 @@ impl<'a> Survey<'a> {
                     if block.is_air() {
                         continue;
                     }
-                    if matches!(block.id.as_str(), "carrots" | "potatoes" | "beetroots" | "wheat" | "sweet_berry_bush") {
-                        self.crops.entry(block.id.clone()).or_default().push(p);
+                    if self.pinned
+                        || matches!(
+                            block.id.as_str(),
+                            "carrots" | "potatoes" | "beetroots" | "wheat" | "sweet_berry_bush"
+                        )
+                    {
+                        self.sources.entry(block.id.clone()).or_default().push(p);
                     }
                     let old = self.nearest.entry(block.id).or_insert(p);
                     if f.dist_sqr(p) < f.dist_sqr(*old) {
@@ -246,10 +255,24 @@ impl<'a> Survey<'a> {
 
     fn gather(&mut self, ids: &[&str], drop: &str) -> Json {
         self.scan();
-        let mut candidates: Vec<_> =
-            ids.iter().filter_map(|&id| self.nearest.get(id).map(|&p| (self.s.feet().dist_sqr(p), id, p))).collect();
+        let feet = self.s.feet();
+        let mut candidates = Vec::new();
+        for &id in ids {
+            // Generic mining reselects by type. Only a pinned mission may skip
+            // the nearest match, and must keep the exact observed position.
+            if self.pinned {
+                for &p in self.sources.get(id).into_iter().flatten() {
+                    if p.y >= feet.y {
+                        candidates.push((feet.dist_sqr(p), id, p));
+                    }
+                }
+            } else if let Some(&p) = self.nearest.get(id) {
+                candidates.push((feet.dist_sqr(p), id, p));
+            }
+        }
         candidates.sort();
-        for (_, id, p) in candidates.iter().copied().take(4) {
+        let mut routes = 0;
+        for (_, id, p) in candidates.iter().copied() {
             if p == self.s.feet().down() || self.world.block(p).is_none_or(|b| !b.breakable() || b.dangerous) {
                 continue;
             }
@@ -259,10 +282,19 @@ impl<'a> Survey<'a> {
             {
                 continue;
             }
+            if routes >= 12 {
+                break;
+            }
+            routes += 1;
             if !self.accessible(p) {
                 continue;
             }
-            let item = if drop == "log" { id } else { drop };
+            let item = match (drop, id) {
+                ("log", _) | ("stone_material", "blackstone") => id,
+                ("stone_material", "deepslate" | "cobbled_deepslate") => "cobbled_deepslate",
+                ("stone_material", _) => "cobblestone",
+                _ => drop,
+            };
             let args = Json::obj().with("blocks", vec![normalize(id)]).with("quantity", 1);
             return gain(
                 "gather",
@@ -328,6 +360,18 @@ impl<'a> Survey<'a> {
         .with("recipe", recipe.id.as_str())
     }
 
+    // A world can supply some recipes before others. A carried log with
+    // no usable recipe must not hide a different species we can process.
+    fn plank_source<'b>(&self, logs: &[&'b str]) -> Option<&'b str> {
+        let mut held = logs.iter().copied().filter(|log| self.s.count(log) > 0);
+        held.clone()
+            .find(|log| {
+                workshop::find_recipe(self.s, &planks(log))
+                    .is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock))
+            })
+            .or_else(|| held.next())
+    }
+
     fn smelt(&mut self, input: &str, output: &str, qty: u32) -> Json {
         let s = self.s;
         if s.count("furnace") == 0 {
@@ -335,12 +379,21 @@ impl<'a> Survey<'a> {
         }
         let mut n = qty.min(s.count(input)).min(8);
         let Some(fuel) = workshop::choose_fuel(s, &normalize(input), n) else {
-            if self.tier > 0 && (self.near("coal_ore").is_some() || self.near("deepslate_coal_ore").is_some()) {
-                return self.need("coal", 1);
+            if self.tier > 0 {
+                let coal = self.gather(&["coal_ore", "deepslate_coal_ore"], "coal");
+                if coal.s("tool").is_some() {
+                    return coal;
+                }
             }
-            return self.need("planks", 1);
+            // Nether planks cannot burn. Do not let them satisfy a fuel deficit.
+            let logs: Vec<_> = LOGS.iter().copied().filter(|id| id.ends_with("_log")).collect();
+            if let Some(log) = self.plank_source(&logs) {
+                return self.craft(&planks(log), false);
+            }
+            return self.gather(&logs, "log");
         };
-        let ticks = workshop::burn_ticks(&fuel).unwrap_or(0).saturating_mul(s.count(&fuel));
+        let ticks =
+            workshop::burn_ticks(&fuel).unwrap_or(0).saturating_mul(self.stock.get(&fuel).copied().unwrap_or(0));
         n = n.min(ticks / 200);
         if n == 0 {
             return self.need("planks", 1);
@@ -366,6 +419,7 @@ impl<'a> Survey<'a> {
         let s = self.s;
         match item {
             "planks" => s.inventory.iter().flatten().filter(|i| i.short().ends_with("_planks")).map(|i| i.count).sum(),
+            "stone_material" => s.count("cobblestone") + s.count("blackstone") + s.count("cobbled_deepslate"),
             "log" => LOGS.iter().map(|id| s.count(id)).sum(),
             _ => s.count(item),
         }
@@ -398,12 +452,16 @@ impl<'a> Survey<'a> {
         let missing = qty - held;
         let requirements: &[(&str, u32)] = match item {
             "wooden_pickaxe" => &[("planks", 3), ("stick", 2)],
-            "stone_pickaxe" => &[("cobblestone", 3), ("stick", 2)],
+            "stone_pickaxe" => &[("stone_material", 3), ("stick", 2)],
             "iron_pickaxe" => &[("iron_ingot", 3), ("stick", 2)],
             "diamond_pickaxe" => &[("diamond", 3), ("stick", 2)],
             "stick" => &[("planks", 2)],
             "crafting_table" => &[("planks", 4)],
-            "furnace" => &[("cobblestone", 8)],
+            "furnace" => &[("stone_material", 8)],
+            "iron_chestplate" => &[("iron_ingot", 8)],
+            "iron_leggings" => &[("iron_ingot", 7)],
+            "iron_helmet" => &[("iron_ingot", 5)],
+            "iron_boots" => &[("iron_ingot", 4)],
             "bucket" => &[("iron_ingot", 3)],
             "flint_and_steel" => &[("iron_ingot", 1), ("flint", 1)],
             "ender_eye" => &[("blaze_powder", 1), ("ender_pearl", 1)],
@@ -416,7 +474,9 @@ impl<'a> Survey<'a> {
 
         // Prefer a direct recipe supplied by this world, including variant
         // ingredients, before bootstrapping vanilla resources.
-        if workshop::find_recipe(s, item).is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock)) {
+        if workshop::find_recipe(s, item)
+            .is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock))
+        {
             return self.craft(item, false);
         }
         if !requirements.is_empty() {
@@ -428,13 +488,16 @@ impl<'a> Survey<'a> {
             }
             return self.craft(
                 item,
-                !matches!(item, "crafting_table" | "stick" | "blaze_powder" | "ender_eye" | "torch" | "flint_and_steel"),
+                !matches!(
+                    item,
+                    "crafting_table" | "stick" | "blaze_powder" | "ender_eye" | "torch" | "flint_and_steel"
+                ),
             );
         }
         match item {
             "log" => self.gather(LOGS, "log"),
             id if LOGS.contains(&id) => self.gather(&[id], id),
-            "planks" => match LOGS.iter().find(|id| s.count(id) > 0) {
+            "planks" => match self.plank_source(LOGS) {
                 Some(log) => self.craft(&planks(log), false),
                 None => self.need("log", missing.div_ceil(4)),
             },
@@ -446,12 +509,27 @@ impl<'a> Survey<'a> {
                 }
                 self.craft(id, false)
             }
-            "iron_ingot" if s.count("raw_iron") > 0 => self.smelt("raw_iron", item, missing),
+            "iron_ingot" if s.count("raw_iron") > 0 => {
+                // Fill a batch from reachable ore before placing the furnace.
+                // Smelt partial stock when the vein runs out.
+                if self.pinned && self.tier >= 2 && s.count("raw_iron") < missing.min(8) {
+                    let ore = self.gather(&["iron_ore", "deepslate_iron_ore"], "raw_iron");
+                    if ore.s("tool").is_some() {
+                        return ore;
+                    }
+                }
+                self.smelt("raw_iron", item, missing)
+            }
             "iron_ingot" => self.need("raw_iron", missing),
-            "cobblestone" | "coal" if self.tier < 1 => self.need("wooden_pickaxe", s.count("wooden_pickaxe") + 1),
+            "stone_material" | "cobblestone" | "coal" if self.tier < 1 => {
+                self.need("wooden_pickaxe", s.count("wooden_pickaxe") + 1)
+            }
             "raw_iron" if self.tier < 2 => self.need("stone_pickaxe", s.count("stone_pickaxe") + 1),
             "diamond" if self.tier < 3 => self.need("iron_pickaxe", s.count("iron_pickaxe") + 1),
             "obsidian" if self.tier < 4 => self.need("diamond_pickaxe", s.count("diamond_pickaxe") + 1),
+            "stone_material" => {
+                self.gather(&["stone", "cobblestone", "deepslate", "cobbled_deepslate", "blackstone"], item)
+            }
             "cobblestone" => self.gather(&["stone", "cobblestone"], item),
             "coal" => self.gather(&["coal_ore", "deepslate_coal_ore"], item),
             "raw_iron" => self.gather(&["iron_ore", "deepslate_iron_ore"], item),
@@ -500,6 +578,9 @@ impl<'a> Survey<'a> {
                     .with("arguments", Json::obj())
                     .with("verify", vec![Json::obj().with("kind", "food").with("minimum", s.food + 1)]);
             }
+            if self.pinned {
+                return self.smelt("chicken", "cooked_chicken", s.count("chicken"));
+            }
             return advice(
                 "select_food",
                 "Separate raw chicken from the edible reserve before automatic eating.",
@@ -510,12 +591,12 @@ impl<'a> Survey<'a> {
         if s.count("wheat") >= 3 || s.count("hay_block") > 0 {
             return self.need("bread", s.count("bread") + 1);
         }
-        if s.count("furnace") > 0 {
-            for &(raw, cooked) in COOK {
-                if s.count(raw) > 0 && workshop::choose_fuel(s, &normalize(raw), 1).is_some() {
-                    return self.smelt(raw, cooked, s.count(raw));
-                }
-            }
+        let cook = COOK.iter().copied().find(|(raw, _)| s.count(raw) > 0);
+        if let Some((raw, cooked)) = cook
+            && s.count("furnace") > 0
+            && workshop::choose_fuel(s, &normalize(raw), 1).is_some()
+        {
+            return self.smelt(raw, cooked, s.count(raw));
         }
         let sources = [
             ("carrots", "carrot", 7),
@@ -533,12 +614,18 @@ impl<'a> Survey<'a> {
                     .state_string(q)
                     .is_some_and(|state| property(&state, "age").and_then(|a| a.parse::<u32>().ok()) == Some(age))
             };
-            if age > 0 && !ripe(p) {
+            if self.pinned && crop == "sweet_berry_bush" {
+                // The mission executor cannot right-click bushes. Keep looking for food.
+                continue;
+            }
+            if self.pinned && age > 0 {
+                self.sources.get_mut(crop).unwrap().retain(|&q| ripe(q));
+            } else if age > 0 && !ripe(p) {
                 // The generic mining tool always selects a nearest block of
                 // this type. Do not send it through an unripe row to reach a
                 // mature plant. Give a precise harvest location instead.
                 if let Some(other) = self
-                    .crops
+                    .sources
                     .get(crop)
                     .into_iter()
                     .flatten()
@@ -574,6 +661,9 @@ impl<'a> Survey<'a> {
                 return step.with("replant", age > 0);
             }
         }
+        if let Some((raw, cooked)) = cook {
+            return self.smelt(raw, cooked, s.count(raw));
+        }
         advice(
             "forage",
             "No reachable ripe crop or prepared meal was verified in the survey.",
@@ -584,6 +674,36 @@ impl<'a> Survey<'a> {
                 "Use a known food cache",
             ],
         )
+        .with(
+            "lookFor",
+            sources
+                .into_iter()
+                .map(|(crop, _, _)| crop)
+                .filter(|&crop| !self.pinned || crop != "sweet_berry_bush")
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn gear(&mut self) -> Option<(&'static str, Json)> {
+        let s = self.s;
+        let missing_armor =
+            ["iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots"].into_iter().find(|piece| {
+                !s.inventory.iter().flatten().any(|it| {
+                    it.count > 0
+                        && armor_slot(&it.id) == armor_slot(piece)
+                        && armor_points(&it.id) >= armor_points(piece)
+                        && it.durability_left().is_none_or(|left| left >= 3)
+                })
+            });
+        Some(if self.tier < 2 {
+            ("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1))
+        } else if self.tier < 3 {
+            ("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1))
+        } else if let Some(piece) = missing_armor {
+            ("armor", self.need(piece, s.count(piece) + 1))
+        } else {
+            return None;
+        })
     }
 
     fn portal(&mut self) -> Json {
@@ -694,6 +814,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             .with("deficits", Json::arr());
     }
     let mut survey = Survey::new(s, world);
+    survey.pinned = args.b("pinnedGather") == Some(true);
     let count = count as u32;
     let dim = short(&s.dimension);
     let target = 12 + reserve as u32;
@@ -716,14 +837,24 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             ),
         )
     } else if danger {
-        ("survive", advice("escape", "Let the survival controller address the immediate hazard before resuming work.", &[]))
+        (
+            "survive",
+            advice("escape", "Let the survival controller address the immediate hazard before resuming work.", &[]),
+        )
     } else if s.screen_open || s.menu.is_some() {
         (
             "busy",
-            advice("wait", "An open screen or container may own the inventory.", &["Wait for its current job to finish"]),
+            advice(
+                "wait",
+                "An open screen or container may own the inventory.",
+                &["Wait for its current job to finish"],
+            ),
         )
     } else if goal == "dragon" && receipt.is_some() {
-        ("dragon_defeated", done.with("followUp", "Verify a safe exit from the End separately. Credits were not observed."))
+        (
+            "dragon_defeated",
+            done.with("followUp", "Verify a safe exit from the End separately. Credits were not observed."),
+        )
     } else if goal == "resource" {
         ("resource", survey.need(item, count))
     } else if goal == "food" {
@@ -772,8 +903,20 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         }
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
-    } else if goal == "dragon" && (s.food < 14 || (survey.tier >= 2 && survey.nutrition < FOOD_RESERVE)) {
-        ("food", survey.provision())
+    } else if goal == "dragon" && (s.food <= 14 || (survey.tier >= 2 && survey.nutrition < FOOD_RESERVE)) {
+        let meal = survey.provision();
+        // Do not walk away from a reachable vein or a ready craft on a full
+        // stomach. Reserve long scouting trips for food until provisioned.
+        if dim == "overworld"
+            && s.food >= 18
+            && meal.s("kind") == Some("forage")
+            && let Some((stage, step)) = survey.gear()
+            && step.s("tool").is_some()
+        {
+            (stage, step)
+        } else {
+            ("food", meal)
+        }
     } else if dim == "the_nether" && eyes >= target {
         (
             "return",
@@ -801,7 +944,11 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 let hint = if empty.is_empty() {
                     advice("observe", "All frames are filled. Wait for active portal blocks before entering.", &[])
                 } else {
-                    advice("activate_portal", "Fill only the listed empty sockets and verify active portal blocks.", &[])
+                    advice(
+                        "activate_portal",
+                        "Fill only the listed empty sockets and verify active portal blocks.",
+                        &[],
+                    )
                 };
                 ("stronghold", hint.with("frameCenter", center.arr()).with("emptySockets", empty))
             }
@@ -820,14 +967,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 &["Return to a known stronghold entrance"],
             ),
         )
-    } else if goal == "dragon"
-        && dim == "overworld"
-        && survey.tier < 2
-        && eyes == 0
-        && s.count("blaze_rod") + s.count("blaze_powder") == 0
-        && survey.near("nether_portal").is_none()
-    {
-        ("tools", survey.need("stone_pickaxe", s.count("stone_pickaxe") + 1))
+    } else if goal == "dragon" && dim == "overworld" {
+        survey.gear().unwrap_or_else(|| ("eyes", survey.eyes(target)))
     } else {
         ("eyes", survey.eyes(target))
     };
@@ -954,6 +1095,118 @@ mod tests {
         }
     }
     #[test]
+    fn dragon_bootstraps_each_species_and_replans_from_observed_stock() {
+        let mut w = GridWorld::flat();
+        let a = args("dragon").with("pinnedGather", true);
+        let p = BlockPos::new(2, 64, 0);
+        for &log in LOGS {
+            w.set(p, log);
+            let plan = go(&snapshot(&[]), &w, a.clone());
+            assert_eq!(next(&plan).get("observedAt"), Some(&Json::from(p.arr())), "{plan}");
+            assert_eq!(
+                next(&plan).get("verify").unwrap().as_array().unwrap()[0].s("item"),
+                Some(normalize(log).as_str())
+            );
+            let mut s = snapshot(&[(log, 1)]);
+            let plank = planks(log);
+            s.recipes = vec![recipe(&plank, 4, &[log], 0, 0)].into();
+            let step = go(&s, &w, a.clone());
+            assert_eq!(next(&step).get("arguments").unwrap().s("item"), Some(normalize(&plank).as_str()));
+        }
+        let plank = "cherry_planks";
+        for (items, output, ingredients, width, height) in [
+            (vec![(plank, 4)], "stick", vec![plank; 2], 1, 2),
+            (vec![(plank, 6), ("stick", 4)], "crafting_table", vec![plank; 4], 2, 2),
+            (
+                vec![(plank, 4), ("stick", 4), ("crafting_table", 1)],
+                "wooden_pickaxe",
+                vec![plank, plank, plank, "stick", "stick"],
+                3,
+                3,
+            ),
+            (
+                vec![("cobbled_deepslate", 3), ("stick", 2), ("crafting_table", 1)],
+                "stone_pickaxe",
+                vec!["cobbled_deepslate", "cobbled_deepslate", "cobbled_deepslate", "stick", "stick"],
+                3,
+                3,
+            ),
+            (
+                vec![("stone_pickaxe", 1), ("bread", 4), ("raw_iron", 3), ("cobblestone", 8), ("crafting_table", 1)],
+                "furnace",
+                vec!["cobblestone"; 8],
+                3,
+                3,
+            ),
+            (
+                vec![("stone_pickaxe", 1), ("bread", 4), ("iron_ingot", 3), ("stick", 2), ("crafting_table", 1)],
+                "iron_pickaxe",
+                vec!["iron_ingot", "iron_ingot", "iron_ingot", "stick", "stick"],
+                3,
+                3,
+            ),
+            (
+                vec![("iron_pickaxe", 1), ("bread", 4), ("iron_ingot", 8), ("crafting_table", 1)],
+                "iron_chestplate",
+                vec!["iron_ingot"; 8],
+                3,
+                3,
+            ),
+        ] {
+            let mut s = snapshot(&items);
+            s.recipes = vec![recipe(output, 1, &ingredients, width, height)].into();
+            let plan = go(&s, &w, a.clone());
+            assert_eq!(next(&plan).s("tool"), Some("crafting.craft"), "{plan}");
+            assert_eq!(next(&plan).get("arguments").unwrap().s("item"), Some(normalize(output).as_str()));
+            assert_eq!(plan.b("complete"), Some(false));
+        }
+    }
+
+    #[test]
+    fn pinned_gather_skips_unsafe_neighbors_floor_and_seedlings() {
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(3, 64, 0);
+        let near = BlockPos::new(-1, 64, 0);
+        let a = args("dragon").with("pinnedGather", true);
+        let s = snapshot(&[("wooden_pickaxe", 1)]);
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        w.set(p, "stone");
+        w.set(near, "stone");
+        w.set(near.up(), "gravel");
+        assert_eq!(next(&go(&s, &w, a.clone())).get("observedAt"), Some(&Json::from(p.arr())));
+        w.set(near.up(), "air");
+        w.set(near, "carrots[age=2]");
+        w.set(p, "carrots[age=7]");
+        let s = snapshot(&[("stone_pickaxe", 1)]);
+        assert_eq!(next(&go(&s, &w, a)).get("observedAt"), Some(&Json::from(p.arr())));
+    }
+
+    #[test]
+    fn food_shortage_allows_local_ore_only_while_fed() {
+        let mut w = GridWorld::flat();
+        let mut s = snapshot(&[("stone_pickaxe", 1)]);
+        let a = args("dragon").with("pinnedGather", true);
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("forage"));
+        w.set(BlockPos::new(2, 64, 0), "iron_ore");
+        assert_eq!(go(&s, &w, a.clone()).s("stage"), Some("iron"));
+        s.food = 14;
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn cooking_bootstraps_missing_furnace_and_rejects_nonburning_planks() {
+        let mut w = GridWorld::flat();
+        let a = args("dragon").with("pinnedGather", true);
+        let s = snapshot(&[("stone_pickaxe", 1), ("chicken", 3)]);
+        let plan = go(&s, &w, a.clone());
+        assert!(next(&plan).get("lookFor").unwrap().as_array().unwrap().contains(&Json::from("stone")));
+        w.set(BlockPos::new(3, 64, 0), "mangrove_log");
+        let s = snapshot(&[("stone_pickaxe", 1), ("furnace", 1), ("warped_planks", 6), ("chicken", 3), ("stick", 1)]);
+        let plan = go(&s, &w, a);
+        assert_eq!(next(&plan).get("verify").unwrap().as_array().unwrap()[0].s("item"), Some("minecraft:mangrove_log"));
+    }
+
+    #[test]
     fn no_world_or_unsafe_never_starts_work() {
         let mut s = snapshot(&[]);
         s.in_world = false;
@@ -1018,7 +1271,7 @@ mod tests {
     }
     #[test]
     fn actual_recipe_book_controls_batch_size_and_ingredient_variants() {
-        let mut s = snapshot(&[("spruce_log", 1)]);
+        let mut s = snapshot(&[("oak_log", 1), ("spruce_log", 1)]);
         let a = resource("planks", 3);
         assert_eq!(next(&go(&s, &Unavailable, a.clone())).s("kind"), Some("recipe_unavailable"));
         s.recipes = vec![recipe("spruce_planks", 4, &["spruce_log"], 1, 1)].into();
@@ -1181,7 +1434,12 @@ mod tests {
         assert!(!check(&s, &ev));
         ev.push("target_defeated", 3, defeat("minecraft:ender_dragon", "d"));
         assert!(check(&s, &ev));
-        s.entities.push(EntityInfo { alive: true, kind: "ender_dragon".into(), uuid: "new".into(), ..Default::default() });
+        s.entities.push(EntityInfo {
+            alive: true,
+            kind: "ender_dragon".into(),
+            uuid: "new".into(),
+            ..Default::default()
+        });
         assert!(!check(&s, &ev));
         s.entities.clear();
         ev.push("world_left", 4, Json::obj());

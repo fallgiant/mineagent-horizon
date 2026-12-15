@@ -57,6 +57,7 @@ pub fn burn_ticks(id: &str) -> Option<u32> {
         "coal_block" => 16000,
         "dried_kelp_block" => 4000,
         "stick" => 100,
+        "crimson_planks" | "warped_planks" | "crimson_stem" | "warped_stem" => return None,
         "bamboo" => 50,
         "bamboo_block" | "stripped_bamboo_block" => 300,
         "lava_bucket" => 20000,
@@ -69,7 +70,7 @@ pub fn burn_ticks(id: &str) -> Option<u32> {
 /// `FurnacePolicy.automaticFuel`: deliberately narrower than everything a furnace takes.
 pub fn automatic_fuel(id: &str, input: &str) -> bool {
     let Some(p) = id.strip_prefix("minecraft:") else { return false };
-    if id == input {
+    if id == input || burn_ticks(id).is_none() {
         return false;
     }
     matches!(p, "coal" | "charcoal" | "coal_block" | "dried_kelp_block" | "stick" | "bamboo" | "bamboo_block" | "stripped_bamboo_block") || p.ends_with("_planks")
@@ -92,7 +93,11 @@ pub fn choose_fuel(s: &Snapshot, input: &str, smelts: u32) -> Option<String> {
             continue;
         }
         let Some(burn) = burn_ticks(&id) else { continue };
-        let score = fuel_score(burn, s.count(&id), smelts * 200);
+        let count = s.inventory.iter().take(36).flatten().filter(|i| i.id == id).map(|i| i.count).sum();
+        if burn * count < 200 {
+            continue;
+        }
+        let score = fuel_score(burn, count, smelts * 200);
         if best.as_ref().is_none_or(|(b, _)| score < *b) {
             best = Some((score, id));
         }
@@ -170,6 +175,16 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
             (0..n).map(|i| 1 + i / w * stride + i % w).collect(),
         (3, 3, 8) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:chest" | "minecraft:furnace") =>
             vec![1, 2, 3, 4, 6, 7, 8, 9],
+        // Vanilla shaped recipes, with empty cells omitted in row-major order.
+        (3, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
+            "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe" |
+            "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe") => vec![1, 2, 3, 5, 8],
+        (3, 3, 8) if stride == 3 && recipe.id == "minecraft:iron_chestplate" => vec![1, 3, 4, 5, 6, 7, 8, 9],
+        (3, 3, 7) if stride == 3 && recipe.id == "minecraft:iron_leggings" => vec![1, 2, 3, 4, 6, 7, 9],
+        (3, 2, 5) if stride == 3 && recipe.id == "minecraft:iron_helmet" => vec![1, 2, 3, 4, 6],
+        (3, 2, 4) if stride == 3 && recipe.id == "minecraft:iron_boots" => vec![1, 3, 4, 6],
+        (3, 2, 3) if stride == 3 && recipe.id == "minecraft:bucket" => vec![1, 3, 5],
+        (3, 3, 7) if stride == 3 && recipe.id == "minecraft:shield" => vec![1, 2, 3, 4, 5, 6, 8],
         _ => return None,
     };
     let mut sources: Vec<_> = (menu.container..menu.container + 36).filter_map(|slot| {
@@ -1549,6 +1564,39 @@ mod tests {
     fn start(b: &mut Bench, ws: &mut Workshop, tool: &str, args: Json) -> Result<(), (String, String)> {
         let s = b.snapshot();
         ws.start("job-1", tool, &args, &s, &b.sim.world)
+    }
+
+    #[test]
+    fn manual_bootstrap_places_sparse_recipes_without_touching_blank_cells() {
+        let mut menu = MenuView {
+            kind: "minecraft:crafting".into(), container: 10, slots: vec![None; 46], ..Default::default()
+        };
+        let iron = "minecraft:iron_ingot";
+        let stick = "minecraft:stick";
+        menu.slots[10] = Some(Item::new(iron, 12));
+        menu.slots[11] = Some(Item::new(stick, 2));
+        for (id, height, cells) in [
+            ("minecraft:iron_pickaxe", 3, vec![1, 2, 3, 5, 8]),
+            ("minecraft:iron_chestplate", 3, vec![1, 3, 4, 5, 6, 7, 8, 9]),
+            ("minecraft:iron_leggings", 3, vec![1, 2, 3, 4, 6, 7, 9]),
+            ("minecraft:iron_helmet", 2, vec![1, 2, 3, 4, 6]),
+            ("minecraft:iron_boots", 2, vec![1, 3, 4, 6]),
+            ("minecraft:bucket", 2, vec![1, 3, 5]),
+        ] {
+            let mut ingredients = vec![iron; cells.len()];
+            if id.ends_with("_pickaxe") {
+                ingredients[3..].fill(stick);
+            }
+            let r = recipe(id, id, 1, &ingredients, 3, height);
+            let clicks = manual_recipe(&menu, &r).unwrap();
+            let placed = clicks.iter().filter_map(|op| match op {
+                InvOp::ClickMenu { slot, right: true } => Some(*slot),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(placed, cells, "{id}");
+        }
+        let unknown = recipe("custom:unknown", iron, 1, &[iron; 7], 3, 3);
+        assert!(manual_recipe(&menu, &unknown).is_none());
     }
 
     #[test]
