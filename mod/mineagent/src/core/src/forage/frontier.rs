@@ -47,6 +47,35 @@ impl Forage {
         self.last_choice == Some(p) || self.stalled.iter().any(|&(q, _)| q.dist_sqr(p) <= 4)
     }
 
+    // A displaced arrival is not evidence that the old bearing was
+    // obstructed. Infer progress from a small coherent run of actual
+    // survey origins, never from requested waypoints or unrelated travel.
+    pub(super) fn resume_expedition(&mut self, s: &Snapshot) -> Option<Vec3> {
+        let elapsed = s.tick.checked_sub(self.expedition_tick.replace(s.tick)?)?;
+        let last = self.surveys.back()?.bottom_center();
+        let offset = s.feet().bottom_center().sub(last).horizontal_length();
+        if self.survey_dimension != s.dimension || elapsed > 3600 || offset > 192.
+            || offset < 8. || (offset <= 22. && elapsed < 240)
+        {
+            return None;
+        }
+        let mut first = last;
+        let mut distance = 0.;
+        let mut legs = 0;
+        for p in self.surveys.iter().rev().skip(1).take(6) {
+            let step = p.bottom_center().sub(first).horizontal_length();
+            if !(3.0..=22.).contains(&step) || p.y < 48 {
+                break;
+            }
+            first = p.bottom_center();
+            distance += step;
+            legs += 1;
+        }
+        let delta = last.sub(first).horizontal();
+        (legs >= 3 && delta.horizontal_length() >= (distance * 0.72).max(30.))
+            .then(|| delta.normalize())
+    }
+
     pub(super) fn observe_leg(&mut self, s: &Snapshot) {
         let origin = s.feet();
         self.stalled
@@ -302,6 +331,64 @@ mod tests {
         }
         assert!(view.block(BlockPos::new(0, 64, 0)).is_some());
         assert!(view.block(BlockPos::new(0, 64, 100)).is_none());
+    }
+
+    #[test]
+    fn resupply_does_not_reverse_a_productive_survey_or_steer_through_a_cliff() {
+        for (dx,dz) in [(1,0),(0,1),(-1,0),(0,-1)] {
+            let at = |f,side| BlockPos::new(dx*f-dz*side,64,dz*f+dx*side);
+            for cliff in [false,true] {
+                let mut w = GridWorld::flat();
+                let mut s = Sim::new(w.clone(),at(0,0).bottom_center()).snapshot();
+                let mut f = Forage::default();
+                for i in 0..=4 {
+                    s.tick += 90;
+                    s.pos = at(16*i,0).bottom_center();
+                    f.record_survey(&s);
+                }
+                f.issue_leg(s.feet(),at(80,0));
+                f.expedition_tick = Some(s.tick);
+                s.tick += 600;
+                s.pos = at(32,48).bottom_center();
+                if cliff {
+                    for side in 25..=71 {
+                        for depth in 1..=5 {w.set(at(34,side).offset(0,-depth,0),"air");}
+                    }
+                }
+                let target = f.scored_frontier(&s,&w,27,16.,None,Some(|_,_,_|0.)).unwrap();
+                let gain = (target.x-s.feet().x)*dx + (target.z-s.feet().z)*dz;
+                if cliff { assert!(gain < 2, "{target:?}"); }
+                else { assert!(gain >= 12, "{target:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_expires_and_rejects_stationary_or_circling_surveys() {
+        let sim = Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
+        let mut s = sim.snapshot();
+        for case in 0..6 {
+            let mut f = Forage::default();
+            let points = if case==0 {[(0,0),(16,0),(16,16),(0,16)]}
+                else {[(0,0),(16,0),(32,0),(48,0)]};
+            for (x,z) in points {
+                s.pos=BlockPos::new(x,64,z).bottom_center();
+                f.record_survey(&s);
+            }
+            s.tick=1000;
+            f.expedition_tick=Some(s.tick);
+            s.tick+=300;
+            s.pos=BlockPos::new(48,64,40).bottom_center();
+            match case {
+                1=>s.tick+=3600,
+                2=>s.tick=10,
+                3=>s.pos=BlockPos::new(48,64,2).bottom_center(),
+                4=>s.pos=BlockPos::new(48,64,300).bottom_center(),
+                5=>s.dimension="minecraft:the_nether".into(),
+                _=>{}
+            }
+            assert!(f.resume_expedition(&s).is_none(),"{case}");
+        }
     }
 
     #[test]

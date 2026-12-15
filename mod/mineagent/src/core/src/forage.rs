@@ -38,6 +38,7 @@ pub struct Forage {
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
     surveys: std::collections::VecDeque<BlockPos>,
     survey_dimension: String,
+    expedition_tick: Option<u64>,
     last_choice: Option<BlockPos>,
     bearing: Option<Vec3>,
 }
@@ -776,6 +777,14 @@ impl Forage {
         if !can_survey(s, w, exit) {
             return None;
         }
+        // A mob chase or resupply can end far from the last mining
+        // waypoint. Do not count that displacement as a survey leg.
+        let resume = if coverage.is_some() && origin.y >= 48 {
+            self.resume_expedition(s)
+        } else {
+            self.expedition_tick = None;
+            None
+        };
         self.record_survey(s);
         self.observe_leg(s);
         let w = &frontier::View::new(w);
@@ -850,7 +859,7 @@ impl Forage {
             wood_edge
         };
         // Interrupted legs keep their bearing while still making progress.
-        let direction = self.bearing;
+        let direction = resume.or(self.bearing);
         let heading_angle = if let Some(d) = direction {
             d.z.atan2(d.x)
         } else if self.last_choice.is_some() {
@@ -935,7 +944,13 @@ impl Forage {
                         if origin.y >= 96 && !snowy { cost += 9. * step.y; }
                     }
                     if let Some(dir) = direction {
-                        cost -= 3. * dir.dot(d.sub(origin.bottom_center()));
+                        let forward = dir.dot(d.sub(origin.bottom_center()));
+                        // Prefer the old outbound half-plane for one decision.
+                        // Existing overlap costs still favor a fresh lane over
+                        // retracing the same valley in the original direction.
+                        cost -= if resume.is_some() {
+                            2. * forward + 5. * forward.min(0.)
+                        } else { 3. * forward };
                     }
                     if let Some(penalty) = coverage {
                         cost += penalty(origin, p, &self.surveys);
@@ -958,6 +973,8 @@ impl Forage {
         }
         let p = frontier::choose(s, w, &ctx, &candidates)
             .or_else(|| self.local_leg(s, w, span, false))?;
+        // The verified new route, not a stale heading, guides later legs.
+        if resume.is_some() { self.bearing = None; }
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
