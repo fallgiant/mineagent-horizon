@@ -173,6 +173,18 @@ impl Brain {
                 continue;
             }
             let d = e.pos.distance_sqr(s.pos);
+            // A mob on a separate storey cannot keep resetting a low
+            // health retreat through a solid ceiling. Preserve all close
+            // contacts, active fuses and live damage responses.
+            if (25.0..64.).contains(&d) && (e.pos.y - s.pos.y).abs() >= 3.
+                && !e.fuse_lit && !e.targeting_me && s.hurt_time == 0 && s.damage_taken <= 0.
+                && [0.25, 0.85].into_iter().all(|height| {
+                    let aim = e.pos.add(Vec3::new(0., e.height as f64 * height, 0.));
+                    let ray = aim.sub(s.eye());
+                    (1..16).any(|i| w.block(s.eye().add(ray.scale(i as f64 / 16.)).block())
+                        .is_some_and(|b| b.full() && !b.passable()))
+                })
+            { continue; }
             if d < 64. {
                 close |= d < 25.;
                 fuse |= e.fuse_lit;
@@ -817,6 +829,19 @@ mod tests {
         sim.entities[0].kind = "minecraft:player".into();
         assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
         assert!(b.combat.order.is_none());
+    }
+
+    #[test]
+    fn a_distant_mob_above_a_solid_ceiling_does_not_pin_a_wounded_miner() {
+        let (mut b,mut sim)=waiting_mission();
+        sim.health=8.;
+        sim.entities[0].pos=Vec3::new(3.5,70.,2.5);
+        for x in -2..=4 { for z in -2..=4 {
+            sim.world.set(BlockPos::new(x,67,z),"stone");
+        }}
+        assert!(b.mission_escape(&sim.snapshot(),&sim.world).is_none());
+        sim.entities[0].fuse_lit=true;
+        assert!(b.mission_escape(&sim.snapshot(),&sim.world).is_some());
     }
 
     #[test]

@@ -1360,7 +1360,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
     } else if goal == "dragon"
-        && (s.food <= 14 || (dim == "overworld" && survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM))
+        && (s.food <= 14 || (s.health < 16. && s.food < 18 && survey.nutrition > 0)
+            || (dim == "overworld" && survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM))
     {
         let meal = survey.provision();
         // Do not walk away from a reachable vein or a ready craft on a full
@@ -1608,6 +1609,17 @@ mod tests {
             panic!("unexpected terrain access")
         }
     }
+    #[test]
+    fn eat_to_resume_regeneration_even_with_a_full_supply_reserve() {
+        let mut s=snapshot(&[("melon_slice",6)]);
+        s.health=8.;
+        s.food=17;
+        let p=go(&s,&GridWorld::flat(),args("dragon"));
+        assert_eq!(next(&p).s("tool"),Some("player.eat"));
+        s.food=18;
+        assert_ne!(next(&go(&s,&GridWorld::flat(),args("dragon"))).s("tool"),Some("player.eat"));
+    }
+
     #[test]
     fn desert_start_secures_one_log_before_resuming_food_search() {
         let mut w = GridWorld::flat();
