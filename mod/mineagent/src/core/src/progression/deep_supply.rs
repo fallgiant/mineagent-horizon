@@ -92,3 +92,77 @@ impl Survey<'_> {
         (step.s("kind") == Some("craft")).then(|| step.with("tunnelPick", s.count("stick") >= 4))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Vec3;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::{Item, RecipeInfo};
+
+    #[test]
+    fn deep_tunnel_uses_only_carried_materials_and_reserves_two_handles() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for (slot, id, n) in [
+            (0, "iron_pickaxe", 1),
+            (1, "crafting_table", 1),
+            (2, "bread", 3),
+            (3, "cobblestone", 3),
+            (4, "stick", 4),
+        ] {
+            sim.give(slot, id, n);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.recipes = vec![RecipeInfo {
+            id: normalize("stone_pickaxe"),
+            result: normalize("stone_pickaxe"),
+            result_count: 1,
+            ingredients: [
+                "cobblestone",
+                "cobblestone",
+                "cobblestone",
+                "stick",
+                "stick",
+            ]
+            .into_iter()
+            .map(|id| vec![normalize(id)])
+            .collect(),
+            width: 3,
+            height: 3,
+        }]
+        .into();
+        let scout = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["diamond_ore", "deepslate_diamond_ore"]);
+        let mut events = EventStore::new("qa".into());
+        let supply = |s: &Snapshot, next: &Json, events: &EventStore| {
+            let mut plan = Survey::new(s, &sim.world);
+            plan.can_cast = true;
+            plan.deep_pick(next, events)
+        };
+        let step = supply(&s, &scout, &events).unwrap();
+        assert_eq!(step.b("tunnelPick"), Some(true));
+        assert_eq!(
+            step.get("arguments").unwrap().s("item"),
+            Some("minecraft:stone_pickaxe")
+        );
+        assert!(supply(&s, &scout.clone().with("nearbyMatches", 1), &events).is_none());
+        assert!(
+            supply(
+                &s,
+                &scout.clone().with("lookFor", vec!["iron_ore"]),
+                &events
+            )
+            .is_none()
+        );
+        s.inventory[4] = Some(Item::new("stick", 2));
+        assert!(supply(&s, &scout, &events).is_none());
+        s.inventory[4] = Some(Item::new("stick", 4));
+        s.inventory[5] = Some(Item::new("stone_pickaxe", 1));
+        assert!(supply(&s, &scout, &events).is_none());
+        s.inventory[5] = None;
+        events.push("mission_step_started", s.millis, step);
+        assert!(supply(&s, &scout, &events).is_none());
+    }
+}

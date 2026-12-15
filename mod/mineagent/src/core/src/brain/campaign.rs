@@ -2670,6 +2670,12 @@ impl Brain {
                 ..Default::default()
             },
         );
+        if allow_break && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
+            && ids.contains(&"diamond_ore")
+            && matches!(strategy, "stone_stair" | "prospect_level" | "descend_in_segments")
+        {
+            self.nav.mark_diamond_survey();
+        }
         if let Some(moves) = surface_walk {
             self.nav.moves = moves;
             self.nav.segment_complete = true;

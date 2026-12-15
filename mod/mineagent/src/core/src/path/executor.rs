@@ -88,6 +88,7 @@ pub struct Navigator {
     planned_at: u64,
     dimension: Option<String>,
     return_cut: bool,
+    diamond_survey: bool,
 }
 
 impl Default for Navigator {
@@ -119,6 +120,7 @@ impl Default for Navigator {
             planned_at: 0,
             dimension: None,
             return_cut: false,
+            diamond_survey: false,
         }
     }
 }
@@ -134,6 +136,7 @@ enum Phase {
 impl Navigator {
     pub fn start(&mut self, goal: Goal, settings: NavSettings) {
         self.return_cut = false;
+        self.diamond_survey = false;
         // Refreshing the same active request must not restart the watchdog.
         if self.active() && self.goal.as_ref() == Some(&goal) && self.settings == settings {
             return;
@@ -142,6 +145,7 @@ impl Navigator {
     }
     pub fn stop(&mut self) {
         self.return_cut = false;
+        self.diamond_survey = false;
         self.pending_block = None;
         self.goal = None;
         self.moves.clear();
@@ -479,9 +483,29 @@ impl Navigator {
         (0..36).find(|&i|s.item(i).is_none_or(|it|it.max_damage==0))
     }
 
+    pub(crate) fn mark_diamond_survey(&mut self) {
+        self.diamond_survey = true;
+    }
+
+    fn tunnel_pick(&self, s: &Snapshot, block: &BlockInfo) -> Option<usize> {
+        if !self.diamond_survey || !self.settings.allow_break
+            || !matches!(block.id.as_str(), "stone" | "deepslate" | "granite" | "andesite" | "diorite" | "tuff" | "calcite")
+            || !crate::progression::deep_supply::conserve(s)
+        { return None; }
+        s.inventory.iter().take(36).enumerate().filter_map(|(slot, item)| {
+            let pick = item.as_ref()?;
+            let left = pick.durability_left()?;
+            (pick.short() == "stone_pickaxe" && pick.count == 1 && left > 3
+                && pick.plain_pick && pick.enchantments.is_empty())
+                .then_some((slot != s.selected as usize, left, slot))
+        }).min().map(|(_, _, slot)| slot)
+    }
+
     fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
         let info = world.block(b).unwrap_or_else(BlockInfo::air);
-        if let Some(i) = inventory::best_tool_for(s, &info).or_else(||self.last_return_pick(s,b,&info)) {
+        if let Some(i) = self.tunnel_pick(s, &info)
+            .or_else(|| inventory::best_tool_for(s, &info))
+            .or_else(|| self.last_return_pick(s,b,&info)) {
             let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
             if sel != Some(s.selected) || !ops.is_empty() {
                 c.select = sel;
@@ -732,6 +756,35 @@ mod tests {
         let mut c = Controls::idle();
         walk(&s,&sim.world,&m,&mut c);
         assert!(!c.sprint && c.sneak && c.forward > 0.);
+    }
+
+    #[test]
+    fn deep_survey_reserves_iron_for_diamonds_and_leaves_worn_tools_alone() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, -21., 0.5));
+        sim.give(2, "iron_pickaxe", 1);
+        sim.give(14, "stone_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.on_ground = true;
+        let rock = crate::blocks::classify("deepslate");
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(s.feet().offset(4,-4,0)), NavSettings::default());
+        nav.mark_diamond_survey();
+        assert_eq!(nav.tunnel_pick(&s,&rock),None, "fresh iron covers depth");
+        let iron = s.inventory[2].as_mut().unwrap();
+        iron.damage = iron.max_damage - 72;
+        assert_eq!(inventory::best_tool_for(&s,&rock),Some(2));
+        assert_eq!(nav.tunnel_pick(&s,&rock),Some(14));
+        assert_eq!(nav.tunnel_pick(&s,&crate::blocks::classify("deepslate_diamond_ore")),None);
+        for id in ["obsidian","iron_ore","gravel","dirt"] {
+            assert_eq!(nav.tunnel_pick(&s,&crate::blocks::classify(id)),None);
+        }
+        let stone = s.inventory[14].as_mut().unwrap();
+        stone.damage = stone.max_damage-3;
+        assert_eq!(nav.tunnel_pick(&s,&rock),None);
+        s.inventory[14].as_mut().unwrap().damage = 0;
+        nav.start(Goal::Block(s.feet().offset(1,0,0)),NavSettings::default());
+        assert_eq!(nav.tunnel_pick(&s,&rock),None);
     }
 
     #[test]
