@@ -16,6 +16,7 @@ mod fields;
 mod frontier;
 mod herds;
 mod trees;
+pub(crate) use trees::canopy_matches;
 
 type Action = (String, Json);
 type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;

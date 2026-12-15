@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 type Step = (String, Json);
 const WOOD: &[&str] = &[
     "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak",
-    "bamboo",
+    "poplar", "bamboo",
 ];
 const MIN_WATER: i32 = 24;
 
@@ -107,8 +107,9 @@ fn supported(w: &dyn BlockView, mut p: BlockPos) -> bool {
 fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
     supported(w, p.down())
         && [p, p.up()].into_iter().all(|q| {
-            w.block(q)
-                .is_some_and(|b| b.is_air() || b.id == "short_grass")
+            w.block(q).is_some_and(|b| {
+                b.is_air() || matches!(b.id.as_str(), "short_grass" | "snow" | "leaf_litter")
+            })
         })
 }
 fn water(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -293,10 +294,25 @@ fn walk(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     ))
 }
 
-fn enough_wood(s: &Snapshot) -> bool {
-    let counts = WOOD
+// Count carried log-tag members for crafting, but only target natural
+// unstripped trunks in the world. Each matching log yields four planks.
+fn usable_logs(s: &Snapshot, wood: &str) -> u32 {
+    if wood == "bamboo" {
+        return 0;
+    }
+    ["log", "wood"]
         .iter()
-        .map(|wood| s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")));
+        .map(|kind| {
+            s.count(&format!("{wood}_{kind}")) + s.count(&format!("stripped_{wood}_{kind}"))
+        })
+        .sum()
+}
+fn board_supply(s: &Snapshot, wood: &str) -> u32 {
+    s.count(&format!("{wood}_planks")) + 4 * usable_logs(s, wood)
+}
+
+fn enough_wood(s: &Snapshot) -> bool {
+    let counts = WOOD.iter().map(|wood| board_supply(s, wood));
     counts.clone().max().unwrap_or_default() >= 5
         && (s.count("crafting_table") > 0 || counts.sum::<u32>() >= 9)
 }
@@ -304,12 +320,14 @@ fn enough_wood(s: &Snapshot) -> bool {
 // A trunk with leaves nearby is evidence for natural wood. Do not
 // substitute an isolated pillar or use an unobserved trunk as a target.
 fn canopy(w: &dyn BlockView, p: BlockPos, log: &str) -> bool {
-    let leaves = format!("{}_leaves", log.trim_end_matches("_log"));
     for h in 1..=6 {
         let q = p.offset(0, h, 0);
         if [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)]
             .into_iter()
-            .any(|(x, z)| w.block(q.offset(x, 0, z)).is_some_and(|b| b.id == leaves))
+            .any(|(x, z)| {
+                w.block(q.offset(x, 0, z))
+                    .is_some_and(|b| crate::forage::canopy_matches(log, &b.id))
+            })
         {
             return true;
         }
@@ -346,9 +364,7 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
     let table = s.count("crafting_table") > 0
         || crate::interact::nearest_block(s, w, "crafting_table", 4).is_some();
     let mut species = WOOD.to_vec();
-    species.sort_by_key(|wood| {
-        std::cmp::Reverse(s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")))
-    });
+    species.sort_by_key(|wood| std::cmp::Reverse(board_supply(s, wood)));
     for wood in species {
         let planks = format!("{wood}_planks");
         let boat = if wood == "bamboo" {
@@ -362,7 +378,6 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
         if wood == "bamboo" {
             continue;
         }
-        let log = format!("{wood}_log");
         if !table
             && enough_wood(s)
             && s.count(&planks) >= 5
@@ -370,7 +385,7 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
         {
             return Some(job);
         }
-        if s.count(&log) > 0
+        if usable_logs(s, wood) > 0
             && s.count(&planks) < if table { 5 } else { 9 }
             && let Some(job) = craft(&planks)
         {
@@ -409,11 +424,7 @@ pub(crate) fn reserve_log(s: &Snapshot, w: &dyn BlockView) -> Option<(String, Js
             .flatten()
             .any(|i| i.count > 0 && hull(i.short()))
         || enough_wood(s)
-        || WOOD
-            .iter()
-            .map(|wood| s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")))
-            .sum::<u32>()
-            >= 12
+        || WOOD.iter().map(|wood| board_supply(s, wood)).sum::<u32>() >= 12
     {
         return None;
     }
@@ -457,7 +468,7 @@ fn adjacent_log(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
                 {
                     continue;
                 }
-                let matching = s.count(&format!("{wood}_planks")) + 4 * s.count(&block.id);
+                let matching = board_supply(s, wood);
                 candidates.push((
                     std::cmp::Reverse(matching),
                     p.center().distance_sqr(s.eye()),
@@ -1497,6 +1508,58 @@ mod tests {
         assert!(!b.active());
         s.tick += 610;
         assert!(!b.wants(&s, &w, target));
+    }
+
+    #[test]
+    fn poplar_reserve_crafting_and_plain_hull_follow_the_recipe_tag() {
+        let (mut s, mut w, target) = shore(80);
+        let p = s.feet().offset(2, 0, 0);
+        s.inventory.clear();
+        w.set(s.feet(), "snow[layers=1]");
+        w.set(p, "poplar_log");
+        for leaves in [
+            "red_poplar_leaves",
+            "orange_poplar_leaves",
+            "yellow_poplar_leaves",
+        ] {
+            w.set(p.up(), leaves);
+            let (_, args) = reserve_log(&s, &w).unwrap();
+            assert_eq!(args.get("observedAt"), Some(&Json::from(p.arr())));
+        }
+        w.set(p, "stripped_poplar_log");
+        assert!(reserve_log(&s, &w).is_none());
+        for id in [
+            "poplar_log",
+            "poplar_wood",
+            "stripped_poplar_log",
+            "stripped_poplar_wood",
+        ] {
+            s.inventory = vec![Some(Item::new(id, 3))];
+            assert!(enough_wood(&s));
+            let mut recipe = craft("poplar_planks", id, 1);
+            recipe.result_count = 4;
+            s.recipes = vec![recipe].into();
+            let (_, args) = prepare(&s, &w, false).unwrap();
+            assert_eq!(args.s("item"), Some("minecraft:poplar_planks"));
+            assert_eq!(args.i("count"), Some(4));
+        }
+        s.inventory = vec![
+            Some(Item::new("poplar_planks", 5)),
+            Some(Item::new("crafting_table", 1)),
+        ];
+        s.recipes = vec![craft("poplar_boat", "poplar_planks", 5)].into();
+        assert_eq!(
+            prepare(&s, &w, false).unwrap().1.s("item"),
+            Some("minecraft:poplar_boat")
+        );
+        assert!(!hull("poplar_chest_boat"));
+        s.inventory = vec![Some(Item::new("poplar_boat", 1))];
+        let mut b = Boat::default();
+        assert_eq!(
+            b.start(&s, &w, target, true, true).unwrap().0,
+            "game.get_state"
+        );
+        assert_eq!(b.item, "poplar_boat");
     }
 
     #[test]

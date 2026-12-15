@@ -3,6 +3,20 @@
 use super::*;
 use crate::path::{self, Goal};
 
+/// Java 26.3 has three leaf colors for the same poplar trunk.
+pub(crate) fn canopy_matches(log: &str, leaves: &str) -> bool {
+    let log = log.strip_prefix("minecraft:").unwrap_or(log);
+    let leaves = leaves.strip_prefix("minecraft:").unwrap_or(leaves);
+    if log == "poplar_log" {
+        return matches!(
+            leaves,
+            "orange_poplar_leaves" | "red_poplar_leaves" | "yellow_poplar_leaves"
+        );
+    }
+    log.strip_suffix("_log")
+        .is_some_and(|wood| leaves.strip_suffix("_leaves") == Some(wood))
+}
+
 fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
     let mut hits = Vec::new();
     let eye = s.eye();
@@ -15,7 +29,7 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
             (s.tick % 7) as f64 / 7.
         };
         let angle = (i as f64 + phase) * std::f64::consts::TAU / 80.;
-        for slope in [0., 0.12, -0.12, 0.27] {
+        for slope in [0., 0.12, -0.12, 0.27, -0.35, 0.55, -0.65] {
             let step = Vec3::new(angle.cos(), slope, angle.sin());
             for r in 1..=56 {
                 let p = eye.add(step.scale(r as f64)).block();
@@ -23,11 +37,12 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
                 if b.passable() {
                     continue;
                 }
-                let trunk = b.id.ends_with("_log") && logs.contains(&b.id.as_str());
-                let canopy = b.id.strip_suffix("_leaves").is_some_and(|species| {
-                    logs.iter()
-                        .any(|log| log.strip_suffix("_log") == Some(species))
-                });
+                let trunk = b.id.ends_with("_log")
+                    && logs
+                        .iter()
+                        .any(|id| id.trim_start_matches("minecraft:") == b.id);
+                let canopy =
+                    b.id.ends_with("_leaves") && logs.iter().any(|log| canopy_matches(log, &b.id));
                 if (trunk || canopy) && !near_threat(s, p.center()) {
                     hits.push((p.dist_sqr(s.feet()) + if trunk { 0 } else { 100 }, p));
                 }
@@ -108,14 +123,25 @@ impl Forage {
                 .iter()
                 .map(|m| m.to)
                 .take_while(|q| {
-                    q.bottom_center()
-                        .sub(origin.bottom_center())
-                        .horizontal_length()
-                        <= span.min(16.5)
+                    // Campaign surface walks reject a whole path if any tread
+                    // is more than three below its start. Re-survey on the
+                    // way down instead of replacing a good trail with a turn.
+                    q.y >= origin.y - 3
+                        && q.bottom_center()
+                            .sub(origin.bottom_center())
+                            .horizontal_length()
+                            <= span.min(16.5)
                 })
                 .last()
                 && q.dist_sqr(p) < origin.dist_sqr(p)
-                && !(self.survey_dimension == s.dimension && self.last_choice == Some(q))
+                && !(self.survey_dimension == s.dimension
+                    && (self.last_choice == Some(q)
+                        || self
+                            .surveys
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .any(|old| old.dist_sqr(q) <= 1)))
             {
                 self.record_survey(s);
                 self.last_choice = Some(q);
@@ -123,5 +149,70 @@ impl Forage {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn colored_poplar_crowns_are_specific_to_the_requested_species() {
+        for leaves in [
+            "red_poplar_leaves",
+            "orange_poplar_leaves",
+            "yellow_poplar_leaves",
+        ] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.world.set(BlockPos::new(28, 68, 0), leaves);
+            let s = sim.snapshot();
+            let mut f = Forage::default();
+            assert!(
+                f.tree_waypoint(&s, &sim.world, &["oak_log", "spruce_log"], 16., None)
+                    .is_none()
+            );
+            assert!(
+                f.tree_waypoint(&s, &sim.world, &["minecraft:poplar_log"], 16., None)
+                    .is_some_and(|p| p.x >= 14)
+            );
+        }
+        assert!(!canopy_matches("poplar_log", "blue_poplar_leaves"));
+        assert!(!canopy_matches("poplar_log", "poplar_leaves"));
+        assert!(canopy_matches("spruce_log", "spruce_leaves"));
+    }
+
+    #[test]
+    fn snowy_downhill_approach_resurveys_before_the_surface_drop_limit() {
+        for wood in ["spruce", "poplar"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 70., 0.5));
+            let log = format!("{wood}_log");
+            for x in -5i32..=18 {
+                let level = 70 - (x.max(0) / 2).min(6);
+                for z in -7..=7 {
+                    for y in 64..level {
+                        sim.world.set(BlockPos::new(x, y, z), "dirt");
+                    }
+                    sim.world.set(BlockPos::new(x, level, z), "snow[layers=1]");
+                }
+            }
+            for y in 64..=72 {
+                sim.world.set(BlockPos::new(14, y, 0), &log);
+            }
+            let mut s = sim.snapshot();
+            let mut f = Forage::default();
+            for _ in 0..2 {
+                let q = f
+                    .tree_waypoint(&s, &sim.world, &[log.as_str()], 16., None)
+                    .unwrap();
+                assert!(q.x > s.feet().x && q.y >= s.feet().y - 3 && safe(&sim.world, q));
+                s.pos = q.bottom_center();
+            }
+            assert!(s.feet().x >= 12);
+            assert!(
+                f.tree_waypoint(&s, &sim.world, &[log.as_str()], 16., None)
+                    .is_none()
+            );
+        }
     }
 }
