@@ -1444,7 +1444,7 @@ impl Endgame {
         if s.tick < self.next_volley
             || !s.on_ground
             || s.health < 16.
-            || s.food < 14
+            || (s.food < 14 && !crate::progression::end_ration_gap(s))
             || s.count("arrow") == 0
             || s.count("bow") == 0
             || s.pos.horizontal_length() > 29.
@@ -1619,7 +1619,8 @@ impl Endgame {
     // clear buffer around the podium and never path through the dragon.
     fn perch_chord(&self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if !matches!(s.dragon_phase, Some(5..=7)) || !s.on_ground || s.health < 18.
-            || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item
+            || (s.food < 16 && (s.food <= 6 || !crate::progression::end_ration_gap(s)))
+            || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item
             || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
             || !Self::perch_weapon(s)
             || s.entities.iter().any(|e| e.alive && (e.is_player || e.custom_named || e.tamed
@@ -1692,7 +1693,7 @@ impl Endgame {
     fn flank_action(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json, contact_only: bool) -> Option<Step> {
         if !s.on_ground
             || s.health < 18.
-            || s.food < 16
+            || (s.food < 16 && !crate::progression::end_ration_gap(s))
             || s.hurt_time > 0
             || self
                 .arena_hurt
@@ -1740,7 +1741,9 @@ impl Endgame {
             self.next_flank = s.tick.saturating_add(140);
             return Some((tool, args.with("seconds", 1)));
         }
-        if contact_only { return None; }
+        // No sprint reserve: use an existing contact only. Never
+        // commit a walking player to a moving jaw or a breath lane.
+        if contact_only || s.food <= 6 { return None; }
         // Do not cross a breath lane to force a melee hit when the
         // remaining bow supply comfortably covers the observed health.
         let reserve = Self::bow_reserve(s, head.health);
@@ -1938,7 +1941,15 @@ impl Endgame {
                     if survey && delta.length() <= 16. {
                         self.advance_sector();
                     }
-                    let (tool,args)=travel(p);
+                    let (tool,mut args)=travel(p);
+                    // Preserve sprint for active evasions, not routine
+                    // sector surveys after the last meal.
+                    if !staging && s.food <= 16 && crate::progression::end_ration_gap(s)
+                        && !s.entities.iter().any(|e| e.alive && (Self::incoming_fireball(s,e)
+                            || e.hostile && e.pos.distance_sqr(s.pos) < 144.))
+                    {
+                        args.set("allowSprint", false);
+                    }
                     return Some((tool,if staging {args.with("cycleOrbit",true)} else {args}));
                 }
             }
@@ -3952,6 +3963,26 @@ mod tests {
             for z in -20..=20 { w.set(BlockPos::new(x,63,z),"end_stone"); }
         }
         (s,w,hint("dragon").with("uuid","227"))
+    }
+
+    #[test]
+    fn last_meal_spent_keeps_verified_axe_contact_but_never_forces_a_starving_chase() {
+        let (mut s, w, plan) = ordinary_perch();
+        s.inventory[1] = None;
+        s.inventory[2] = Some(Item::new("stone_axe", 1));
+        s.inventory[4] = Some(Item::new("arrow", 11));
+        s.food = 10;
+        let mut policy = Endgame::default();
+        assert!(policy.perch_chord(&s,&w,&plan).is_some());
+        s.food = 5;
+        assert!(policy.perch_chord(&s,&w,&plan).is_none());
+        s.pos = Vec3::new(7.5,64.,2.5);
+        assert_eq!(policy.flank(&s,&w,&plan).unwrap().0, "combat.start_entity");
+        s.health = 14.;
+        assert!(policy.flank(&s,&w,&plan).is_none());
+        s.health = 20.;
+        s.inventory[1] = Some(Item::new("bread", 1));
+        assert!(policy.flank(&s,&w,&plan).is_none());
     }
 
     #[test]

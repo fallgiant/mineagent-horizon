@@ -2511,6 +2511,17 @@ pub(crate) fn usable_bow(s: &Snapshot) -> bool {
         .flatten()
         .any(|i| i.short() == "bow" && i.count > 0 && i.durability_left().is_none_or(|n| n > 3))
 }
+// A healthy runner with no meal left on the central island cannot
+// restore hunger by roaming. Keep the ordinary safety checks for
+// damage, other mobs and weak health. No exception outside the End.
+pub(crate) fn end_ration_gap(s: &Snapshot) -> bool {
+    matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+        && s.health >= 18. && s.hurt_time == 0 && s.damage_taken <= 0.
+        && !s.on_fire && !s.in_lava && s.on_ground && !s.using_item
+        && !s.inventory.iter().take(36).flatten().any(|i|
+            i.count > 0 && i.short() != "chicken" && food_value(i.short()).is_some())
+}
+
 pub(crate) fn ammo(s: &Snapshot) -> u32 {
     ["arrow", "spectral_arrow", "tipped_arrow"]
         .into_iter()
@@ -2594,7 +2605,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.fast_start = goal == "dragon" && args.b("fastStart") == Some(true)
         && args.b("freshWorld") == Some(true) && s.count("blaze_rod") == 0
         && s.count("blaze_powder") == 0 && eyes == 0;
-    let hunt = if s.health <= 10. || s.food <= 14 || !matches!(goal, "dragon" | "eyes") {
+    let hunt = if s.health <= 10. || (s.food <= 14 && !(goal == "dragon" && end_ration_gap(s)))
+        || !matches!(goal, "dragon" | "eyes") {
         None
     } else if dim == "the_end" && goal == "dragon" {
         Some("ender_dragon")
@@ -5164,6 +5176,28 @@ mod tests {
         w.set(c, "end_portal");
         assert_eq!(next(&go(&s, &w, args("dragon"))).s("kind"), Some("enter_end"));
     }
+    #[test]
+    fn low_food_end_contact_still_yields_to_injury_and_a_second_threat() {
+        let mut s = snapshot(&[("stone_axe", 1)]);
+        s.dimension = "minecraft:the_end".into();
+        s.food = 10;
+        let w = GridWorld::flat();
+        s.entities.push(EntityInfo {
+            id: 227, alive: true, hostile: true,
+            kind: "ender_dragon".into(), uuid: "d".into(),
+            pos: s.pos.add(Vec3::new(2.,1.,0.)), ..Default::default()
+        });
+        assert_eq!(next(&go(&s,&w,args("dragon"))).s("kind"), Some("dragon"));
+        s.health = 14.;
+        assert_eq!(next(&go(&s,&w,args("dragon"))).s("kind"), Some("escape"));
+        s.health = 20.;
+        s.entities.push(EntityInfo {
+            id: 9, alive: true, hostile: true, kind: "enderman".into(),
+            uuid: "e".into(), pos: s.pos, ..Default::default()
+        });
+        assert_eq!(next(&go(&s,&w,args("dragon"))).s("kind"), Some("escape"));
+    }
+
     #[test]
     fn a_vanished_dragon_a_different_defeat_and_a_previous_world_do_not_count() {
         let mut s = snapshot(&[("dragon_egg", 1)]);

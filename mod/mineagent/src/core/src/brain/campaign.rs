@@ -1458,8 +1458,12 @@ impl Brain {
                         .iter()
                         .flatten()
                         .any(|i| i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some());
-                let forage = matches!(next.s("kind"), Some("forage" | "select_food"))
-                    || (s.food <= 10 && !matches!(next.s("kind"), Some("done" | "dragon" | "escape")));
+                // Losing sight of the dragon must not send a hungry
+                // credits runner off the island looking for crops.
+                let arena = (credits || stage.s("goal") == Some("dragon"))
+                    && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end");
+                let forage = !arena && (matches!(next.s("kind"), Some("forage" | "select_food"))
+                    || (s.food <= 10 && !matches!(next.s("kind"), Some("done" | "dragon" | "escape"))));
                 if !forage && matches!(reason.as_str(), "needs_assistance" | "verification_failed")
                     && c.gravel.start(s, w, &next, &stage)
                 {
@@ -1626,7 +1630,7 @@ impl Brain {
                 if next.s("kind") == Some("make_room") {
                     return Some("inventory_full");
                 }
-                if stage.b("explore").unwrap_or(true) {
+                if !arena && stage.b("explore").unwrap_or(true) {
                     if forage && !matches!(next.s("kind"), Some("forage" | "select_food")) {
                         // An interrupted ore mission may still carry an ore hint.
                         self.scout(c, s, w, &stage, &Json::obj().with("kind", "forage"));
@@ -3534,6 +3538,35 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn hungry_end_campaign_keeps_the_arena_during_tracking_gaps_and_eats_available_meals() {
+        for food in [14, 10, 5] {
+            for meal in [false, true] {
+                let (mut b, mut s, mut w) = fixture();
+                s.dimension = "minecraft:the_end".into();
+                s.food = food;
+                s.pos = Vec3::new(8.5,64.,8.5);
+                if meal { s.inventory[0] = Some(Item::new("cooked_beef",1)); }
+                for x in -20..=20 {
+                    for z in -20..=20 { w.set(BlockPos::new(x,63,z), "end_stone"); }
+                }
+                start(&mut b,&s,&w,goal("credits"));
+                let mut c = b.campaign.take().unwrap();
+                assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+                b.mission_tick(&s,&w);
+                let status = b.mission_status();
+                if meal {
+                    assert_eq!(status.s("phase"),Some("eating"),"{status}");
+                } else {
+                    assert_eq!(status.get("next").and_then(|n|n.s("kind")),Some("observe"),"{status}");
+                    assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+                    assert_eq!(c.phase,"endgame","{}",c.last);
+                    assert_eq!(c.last.s("action"),Some("baritone.goto"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn breath_interrupts_a_crossing_but_preserves_an_outward_end_leg() {
         for toward in [false, true] {

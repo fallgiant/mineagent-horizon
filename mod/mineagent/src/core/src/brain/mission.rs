@@ -636,7 +636,12 @@ impl Brain {
             // observations so it can still secure a first log en route.
             let fresh = m.args.s("goal") == Some("dragon") && m.args.b("freshWorld") == Some(true)
                 && s.food > 10 && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
-            let args = if urgent && !fresh { &food } else { &m.args };
+            // An empty pack cannot be refilled by an Overworld crop
+            // search on the central End island. Carried meals already
+            // take priority above, including after a tracking gap.
+            let arena = m.args.s("goal") == Some("dragon")
+                && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end");
+            let args = if urgent && !fresh && !arena { &food } else { &m.args };
             let plan = if let Some(plan) = replanned.filter(|_| !urgent) {
                 plan
             } else if args.b("pinnedGather") == Some(true) {
