@@ -1,4 +1,4 @@
-//! Approach only. Leave harvesting to a fresh pinned food plan.
+//! Approach only. Leave harvesting to a fresh pinned gather plan.
 use super::*;
 use crate::path::{self, Goal};
 
@@ -17,8 +17,21 @@ const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 // Match the pinned gatherer's liquid and falling-block exclusions. Require
 // known support even for a level approach.
-fn harvestable(w: &dyn BlockView, p: BlockPos) -> bool {
-    supported(w, p.down())
+fn harvestable(w: &dyn BlockView, p: BlockPos, gravel: bool) -> bool {
+    // A gravel cap can rest on more gravel, but never trust a suspended stack.
+    let mut floor = p.down();
+    if gravel {
+        for _ in 0..12 {
+            if !w
+                .block(floor)
+                .is_some_and(|b| b.id == "gravel" && b.fluid == Fluid::None)
+            {
+                break;
+            }
+            floor = floor.down();
+        }
+    }
+    supported(w, floor)
         && w.block(p.up())
             .is_some_and(|b| !b.falls && b.fluid == Fluid::None)
         && SIDES.into_iter().all(|(x, z)| {
@@ -35,6 +48,14 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
     // between bearings, keeping all heights on the main axes.
     // Shift intermediate rays over time to catch small patches.
     let rays = [(eye, -0.1), (origin.center(), 0.), (eye, 0.), (eye, 0.1)];
+    let bank_rays = [
+        (eye, -0.25),
+        (eye, -0.1),
+        (origin.center(), 0.),
+        (eye, 0.),
+        (eye, 0.1),
+        (eye, 0.25),
+    ];
     for i in 0..96 {
         let phase = if i % 12 == 0 {
             0.
@@ -44,6 +65,9 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
         let angle = (i as f64 + phase) * std::f64::consts::TAU / 96.;
         let (dz, dx) = angle.sin_cos();
         let samples = match i % 12 {
+            0 if gravel => &bank_rays[..],
+            n if gravel && n % 2 == 0 => &bank_rays[..4],
+            _ if gravel => &bank_rays[2..],
             0 => &rays[..],
             n if n % 2 == 0 => &rays[..2],
             _ => &rays[1..],
@@ -65,6 +89,17 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
                     hits.push((origin.dist_sqr(p), p));
                     break;
                 }
+                // A level ray passes over a flush beach. Probe the surface
+                // below it even when the first gravel tile borders water.
+                if gravel
+                    && slope == 0.
+                    && b.passable()
+                    && origin.dist_sqr(p.down()) > 36
+                    && w.block(p.down())
+                        .is_some_and(|b| b.id == "gravel" && b.breakable() && !b.dangerous)
+                {
+                    hits.push((origin.dist_sqr(p.down()), p.down()));
+                }
                 if !b.passable() {
                     break;
                 }
@@ -74,18 +109,15 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
     hits.sort_unstable();
     hits.dedup();
     let mut seen = Vec::new();
-    for (_, p) in hits.into_iter().take(24) {
+    for (_, p) in hits.into_iter().take(if gravel { 96 } else { 24 }) {
         if seen.iter().all(|q: &BlockPos| q.dist_sqr(p) > 16)
             && !near_threat(s, p.center())
-            && crate::clear_area::visible_target(w, eye, p)
-            && (harvestable(w, p)
-                || (gravel
-                    && w.block(p.down()).is_some_and(|b| b.id == "gravel")
-                    && w.block(p.up()).is_some_and(|b| b.is_air())
-                    && SIDES.iter().all(|&(x, z)| {
-                        w.block(p.offset(x, 0, z))
-                            .is_some_and(|b| b.fluid == Fluid::None)
-                    })))
+            && harvestable(w, p, gravel)
+            // The center of a flush block is hidden by the preceding floor.
+            && (crate::clear_area::visible_target(w, eye, p)
+                || (gravel && eye.y > (p.y + 1) as f64
+                    && w.block(p.up()).is_some_and(|b| b.passable())
+                    && line_of_sight(w, eye, p.up().bottom_center())))
         {
             seen.push(p);
             if seen.len() == 3 {
@@ -126,9 +158,21 @@ impl Forage {
                 continue;
             }
             let mut stands = Vec::new();
-            for (x, z) in SIDES {
+            // Pinned gathering rejects falling drop floors below the player.
+            let heights: &[i32] = if !gravel {
+                &[0, -1]
+            } else if w.block(p.down()).is_some_and(|b| b.falls) {
+                &[0, -1, -2]
+            } else {
+                &[0, -1, -2, 1]
+            };
+            let diagonals = [(1, 1), (-1, 1), (1, -1), (-1, -1)];
+            for (x, z) in SIDES
+                .into_iter()
+                .chain(diagonals.into_iter().filter(|_| gravel))
+            {
                 for r in 1..=2 {
-                    for y in [0, -1] {
+                    for &y in heights {
                         let q = p.offset(x * r, y, z * r);
                         let eye = q.bottom_center().add(s.eye().sub(s.pos));
                         if safe(w, q)
@@ -185,6 +229,60 @@ mod tests {
         );
         w.set(p.up().offset(0, 0, 1), "lava");
         assert_eq!(Forage::default().gravel_waypoint(&s, &w), None);
+    }
+
+    #[test]
+    fn flush_beach_skips_wet_edge_and_hands_dry_gravel_to_gather() {
+        let (mut s, mut w) = fixture();
+        let edge = s.feet().offset(14, -1, 0);
+        let p = edge.offset(1, 0, 0);
+        w.set(edge.offset(-1, 0, 0), "water");
+        w.set(edge, "gravel");
+        assert_eq!(Forage::default().gravel_waypoint(&s, &w), None);
+        w.set(p, "gravel");
+        let q = Forage::default().gravel_waypoint(&s, &w).unwrap();
+        assert!(safe(&w, q));
+        assert_eq!(q.y, p.y + 1);
+        s.pos = q.bottom_center();
+        assert!(interact::exposed_hit(&w, s.eye(), p).is_some());
+        let args = Json::obj()
+            .with("goal", "resource")
+            .with("item", "flint")
+            .with("count", 1)
+            .with("allowBreak", true)
+            .with("pinnedGather", true);
+        let plan = progression::plan(&s, &w, &EventStore::new("qa".into()), &args);
+        assert_eq!(
+            plan.get("next").unwrap().get("observedAt"),
+            Some(&Json::from(p.arr())),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn raised_gravel_needs_support_sight_and_a_dry_route() {
+        let (mut s, mut w) = fixture();
+        let p = s.feet().offset(10, 2, 0);
+        w.set(p, "gravel");
+        w.set(p.down(), "gravel");
+        let scout = |w: &GridWorld| Forage::default().gravel_waypoint(&s, w);
+        assert_eq!(scout(&w), None);
+        w.set(p.down().down(), "stone");
+        let q = scout(&w).unwrap();
+        assert_eq!(q.y, p.y - 2);
+        let wall = s.feet().offset(5, 2, 0);
+        w.set(wall, "stone");
+        assert_eq!(scout(&w), None);
+        w.set(wall, "air");
+        w.limit = 20;
+        for z in -20..=20 {
+            for x in 4..=6 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        assert_eq!(scout(&w), None);
+        s.pos = q.bottom_center();
+        assert!(interact::exposed_hit(&w, s.eye(), p).is_some());
     }
 
     #[test]
