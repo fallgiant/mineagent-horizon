@@ -1941,11 +1941,44 @@ fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
     crate::path::plan(&ctx, start, &Goal::Block(end), 320).complete
 }
 
+// Gathering flint can leave us on a stack of gravel at the bottom of
+// an intact stair. Confirm a dry, load-bearing base before walking off.
+// This exception applies only to the origin of an edit-free return leg,
+// never to a digging stance, landing or construction site.
+fn ascent_departure(w: &dyn BlockView, p: BlockPos) -> bool {
+    if footing(w, p) {
+        return true;
+    }
+    if ![p, p.up()].into_iter().all(|q| {
+        w.block(q)
+            .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+    }) {
+        return false;
+    }
+    let mut floor = p.down();
+    for depth in 0..=8 {
+        let Some(b) = w.block(floor) else {
+            return false;
+        };
+        if !b.full() || !b.standable() || b.fluid != crate::blocks::Fluid::None {
+            return false;
+        }
+        if !b.falls {
+            return depth > 0;
+        }
+        if !matches!(b.id.as_str(), "gravel" | "sand" | "red_sand") {
+            return false;
+        }
+        floor = floor.down();
+    }
+    false
+}
+
 // A single missing tread invalidates the full route. Walk up any
 // connected stretch of the old mine before carving another staircase.
 fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>, allow_break: bool) -> Option<BlockPos> {
     let start = s.feet();
-    if !s.on_ground || !footing(w, start) { return None; }
+    if !s.on_ground || !ascent_departure(w, start) { return None; }
     let cost = |_: &crate::blocks::BlockInfo| None;
     let mut ctx = crate::path::PathContext::new(w, &cost);
     ctx.allow_break = false;
@@ -2210,10 +2243,7 @@ fn approach_ascent(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<Bloc
     let origin = s.feet();
     // Gravel collection can leave the player standing on a loose block.
     // Only walk off it, never start a rising cut from that stance.
-    if !s.on_ground || s.health < 6. || (!footing(w,origin)
-        && !(w.block(origin.down()).is_some_and(|b| b.id == "gravel" && b.standable())
-            && w.block(origin.down().down()).is_some_and(|b| b.full() && b.standable() && !b.falls)))
-    {
+    if !s.on_ground || s.health < 6. || !ascent_departure(w, origin) {
         return None;
     }
     let mut preview = s.clone();
@@ -3371,6 +3401,78 @@ mod tests {
         sim.pos.x += 4.;
         b.scout(&mut c,&sim.snapshot(),&sim.world,&stage,&hint);
         assert_eq!(c.stationary_surveys,0);
+    }
+
+    #[test]
+    fn interrupted_water_survey_walks_back_up_from_an_anchored_gravel_bed() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = soil_lane(5);
+            let p = BlockPos::new(0, 50, 0);
+            sim.pos = p.bottom_center();
+            for depth in 1..=3 {
+                sim.world.set(p.offset(0, -depth, 0), "gravel");
+            }
+            sim.world.set(p.offset(0, -4, 0), "andesite");
+            for i in 0..=2 {
+                let step = p.offset(dx * i, i, dz * i);
+                for dy in 0..=2 {
+                    sim.world.set(step.offset(0, dy, 0), "air");
+                }
+            }
+            let s = sim.snapshot();
+            let mut b = Brain::new("qa", "session".into());
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &sim.world, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let water = Json::obj()
+                .with("kind", "scout")
+                .with("seekLake", true)
+                .with("lookFor", vec!["water"]);
+            assert!(upwards_step(&s, &sim.world, 0, None).is_none());
+            b.scout(&mut c, &s, &sim.world, &stage, &water);
+            assert_eq!(c.last.s("strategy"), Some("leave_stone_stair"));
+            assert_eq!(b.nav.goal, Some(Goal::Block(p.offset(dx * 2, 2, dz * 2))));
+            assert!(
+                !b.nav.settings.allow_break
+                    && !b.nav.settings.allow_place
+                    && !b.nav.settings.allow_water
+            );
+            assert_eq!(c.lake_legs, 0);
+            sim.world.set(p.offset(0, -4, 0), "air");
+            assert!(open_ascent(&s, &sim.world, None, true).is_none());
+            assert!(approach_ascent(&s, &sim.world, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn loose_departure_checks_every_layer_and_rejects_unsafe_anchors() {
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(0, 64, 0);
+        for depth in 1..=8 {
+            w.set(
+                p.offset(0, -depth, 0),
+                ["sand", "red_sand", "gravel"][depth as usize % 3],
+            );
+            assert!(ascent_departure(&w, p));
+            assert!(!footing(&w, p));
+        }
+        for floor in [
+            "gravel",
+            "air",
+            "water",
+            "lava",
+            "magma_block",
+            "stone_slab[type=bottom]",
+        ] {
+            w.set(p.offset(0, -9, 0), floor);
+            assert!(!ascent_departure(&w, p), "{floor}");
+        }
+        w.set(p.offset(0, -9, 0), "stone");
+        for middle in ["air", "suspicious_gravel", "white_concrete_powder", "water"] {
+            w.set(p.offset(0, -3, 0), middle);
+            assert!(!ascent_departure(&w, p), "{middle}");
+        }
     }
 
     #[test]
