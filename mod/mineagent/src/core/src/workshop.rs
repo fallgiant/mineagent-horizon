@@ -276,6 +276,9 @@ impl Ledger {
     pub fn owns(&self, dimension: &str, p: BlockPos) -> bool {
         self.owned.contains_key(&Self::key(dimension, p))
     }
+    fn owns_station(&self, dimension: &str, p: BlockPos, item: &str) -> bool {
+        self.owned.get(&Self::key(dimension, p)).is_some_and(|id| *id == normalize(item))
+    }
     pub fn release(&mut self, dimension: &str, p: BlockPos) {
         self.owned.remove(&Self::key(dimension, p));
     }
@@ -295,36 +298,87 @@ fn furnace_lit(world: &dyn BlockView, p: BlockPos) -> bool {
 const TABLE: &str = "minecraft:crafting_table";
 const MAX_SITES: usize = 3;
 
+fn dry_stance(world: &dyn BlockView, p: BlockPos) -> bool {
+    world.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.falls && !b.is_water())
+        && [p, p.up()].into_iter().all(|q| world.block(q).is_some_and(|b| b.passable() && !b.is_water()))
+}
+
+// Check the swept cells again before each movement input. No pathfinding,
+// digging or bridging during recovery. A step needs space above both ends.
+fn pickup_path(world: &dyn BlockView, from: BlockPos, to: BlockPos, occupied: bool) -> bool {
+    let dx = to.x - from.x;
+    let dz = to.z - from.z;
+    let dy = to.y - from.y;
+    if dx.abs() + dz.abs() > 2 || dy.abs() > 1 || !dry_stance(world, from)
+        || !world.block(to.down()).is_some_and(|b| b.full() && b.standable() && !b.falls && !b.is_water())
+        || !world.block(to.up()).is_some_and(|b| b.passable() && !b.is_water())
+        || !occupied && !world.block(to).is_some_and(|b| b.passable() && !b.is_water())
+    {
+        return false;
+    }
+    if dy != 0 {
+        let low = if dy > 0 { from } else { to };
+        if !world.block(low.up().up()).is_some_and(|b| b.passable() && !b.is_water()) {
+            return false;
+        }
+    }
+    dx.abs() + dz.abs() <= 1 || [from.offset(dx.signum(), 0, 0), from.offset(0, 0, dz.signum())]
+        .into_iter().all(|mid| dry_stance(world, mid))
+}
+
+// The centre ray may clip the lip of a stair. Try inset points on the
+// same support, preserving the exact confirmed pick through the click.
+fn place_station(s: &Snapshot, pos: BlockPos, age: u64) -> Controls {
+    let mut c = interact::place_on_floor(s, pos);
+    if c.use_click {
+        c.yaw = Some(s.yaw);
+        c.pitch = Some(s.pitch);
+    } else {
+        let (x, z) = [(0., 0.), (0.31, 0.), (-0.31, 0.), (0., 0.31), (0., -0.31)][(age / 3 % 5) as usize];
+        let (yaw, pitch) = look_angles(s.eye(), pos.bottom_center().add(Vec3::new(x, 0.001, z)));
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+    }
+    c
+}
+
 // A visible floor alone is insufficient under a canopy. Prefer adjacent sites
 // with room to walk onto the drop, and never plan a pickup across a hole.
 pub(crate) fn station_site(s: &Snapshot, world: &dyn BlockView, rejected: &[BlockPos]) -> Option<BlockPos> {
     let seed = s.player_uuid.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     let feet = s.feet();
     let valid = |p: BlockPos| {
-        if !interact::usable_site(s, world, p, rejected)
-            || !world.block(p.up()).is_some_and(|b| b.passable())
-            || !crate::combat::line_of_sight(world, s.eye(), p.center())
-        {
-            return false;
-        }
-        let dx = p.x - feet.x;
-        let dz = p.z - feet.z;
-        let distance = dx.abs() + dz.abs();
-        if distance > 1 {
-            for mid in [feet.offset(dx.signum(), 0, 0), feet.offset(0, 0, dz.signum())] {
-                if mid == feet { continue; }
-                if !world.block(mid.down()).is_some_and(|b| b.full() && b.standable())
-                    || ![mid, mid.up()].iter().all(|&q| world.block(q).is_some_and(|b| b.passable()))
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        interact::usable_site(s, world, p, rejected)
+            && pickup_path(world, feet, p, false)
+            && crate::combat::line_of_sight(world, s.eye(), p.center())
     };
-    // A single step up or down is preferable to a longer pickup walk.
+    // Prefer an adjacent site for pickup.
     interact::choose_site(feet, seed, |p| (p.x - feet.x).abs() + (p.z - feet.z).abs() == 1 && valid(p))
         .or_else(|| interact::choose_site(feet, seed, valid))
+}
+
+pub(crate) fn centered_site(s: &Snapshot, world: &dyn BlockView, rejected: &[BlockPos]) -> Option<BlockPos> {
+    if !s.on_ground || !dry_stance(world, s.feet()) || s.feet().bottom_center().sub(s.pos).horizontal_length() < 0.08 {
+        return None;
+    }
+    let mut centered = s.clone();
+    centered.pos = s.feet().bottom_center();
+    station_site(&centered, world, rejected)
+}
+
+// A knockback or another job can leave an owned station down the tunnel.
+// Only advance along a short straight dry aisle, checking every tick.
+fn approach_owned(s: &Snapshot, world: &dyn BlockView, pos: BlockPos) -> Option<Controls> {
+    let f = s.feet();
+    let (dx, dz) = (pos.x - f.x, pos.z - f.z);
+    let distance = dx.abs() + dz.abs();
+    if !s.on_ground || s.in_lava || s.in_water || s.on_fire || f.y != pos.y
+        || dx != 0 && dz != 0 || !(3..=6).contains(&distance)
+        || !(0..distance).all(|i| dry_stance(world, f.offset(i * dx.signum(), 0, i * dz.signum())))
+    {
+        return None;
+    }
+    Some(interact::walk_to(s, pos.bottom_center()))
 }
 
 // Keep a confirmed pick steady through the input tick. When the centre
@@ -364,6 +418,8 @@ pub struct StationJob {
     receipt: Option<Receipt>,
     rejected: Vec<BlockPos>,
     open_clicks: u8,
+    placement_clicks: u8,
+    approach_ticks: u8,
     placed_here: bool,
     relocating: bool,
     click: OnceClick,
@@ -401,6 +457,8 @@ impl StationJob {
             receipt: None,
             rejected: Vec::new(),
             open_clicks: 0,
+            placement_clicks: 0,
+            approach_ticks: 0,
             placed_here: false,
             relocating: false,
             click: OnceClick::default(),
@@ -471,7 +529,7 @@ impl StationJob {
         let (pos, station) = last.map(|(p, st)| (Some(p), st)).unwrap_or((None, String::new()));
         let mut j = Self::base(Operation::Leave, s, if station.is_empty() { "minecraft:air" } else { &station });
         j.pos = pos;
-        j.placed = pos.is_some_and(|p| ledger.owns(&s.dimension, p));
+        j.placed = pos.is_some_and(|p| ledger.owns_station(&s.dimension, p, &j.station));
         j.break_owned = a.b("breakIfOwned").unwrap_or(true);
         let furnace_like = ["furnace", "blast_furnace", "smoker"].iter().any(|f| j.station.ends_with(&format!(":{f}")));
         j.extract = a.b("extractAll").unwrap_or(j.placed || furnace_like);
@@ -521,6 +579,8 @@ impl StationJob {
             .with("station", self.station.as_str())
             .with("position", self.pos.map(|p| p.short()))
             .with("placedByHelper", self.placed)
+            .with("placementClicks", self.placement_clicks as u32)
+            .with("rejectedSites", self.rejected.len() as u32)
             .with("input", self.input.clone())
             .with("output", self.output.clone())
             .with("requestedOutput", self.count)
@@ -609,11 +669,23 @@ impl StationJob {
                     self.receipt = None;
                     self.enter("opening");
                     Step::Wait
-                } else if self.since() > 40 {
+                } else if self.since() > 40 || (!self.click.clicked && self.since() > 15) {
                     // Never spend another item after an ambiguous placement.
                     let unchanged = self.receipt.as_ref().is_some_and(|r| !r.block_seen && s.count(&r.block) == r.item_count);
                     if unchanged && world.block(pos).is_some_and(|b| b.is_air()) && self.rejected.len() + 1 < MAX_SITES {
+                        // In a one-site mine a dropped click used to exhaust all
+                        // choices. Retry once, only after the complete unchanged
+                        // receipt window and a fresh check of that same site.
                         self.rejected.push(pos);
+                        if self.click.clicked && self.placement_clicks == 1
+                            && station_site(s, world, &self.rejected).is_none()
+                            && interact::usable_site(s, world, pos, &[])
+                            && pickup_path(world, s.feet(), pos, false)
+                        {
+                            self.rejected.pop();
+                            self.enter("awaiting_block");
+                            return Step::Wait;
+                        }
                         self.receipt = None;
                         self.pos = None;
                         self.enter("locating");
@@ -621,7 +693,7 @@ impl StationJob {
                     }
                     self.fail(s, world, ledger, "station_placement_not_observed")
                 } else {
-                    Step::Run(self.click.run(interact::place_on_floor(s, pos)))
+                    self.aim_placement(s, world, pos)
                 }
             }
             "opening" => {
@@ -631,6 +703,11 @@ impl StationJob {
                 if s.menu.is_some() {
                     self.enter("awaiting_menu");
                     return Step::Wait;
+                }
+                if self.placed && ledger.owns_station(&self.dimension, pos, &self.station)
+                    && self.since() < 32 && let Some(walk) = approach_owned(s, world, pos)
+                {
+                    return Step::Run(walk);
                 }
                 if !interact::reachable(s, pos) {
                     return self.fail(s, world, ledger, "station_out_of_reach");
@@ -700,6 +777,15 @@ impl StationJob {
                     self.enter("pickup");
                     return Step::Wait;
                 }
+                if !ledger.owns_station(&self.dimension, pos, &self.station) {
+                    return self.fail(s, world, ledger, "station_ownership_lost");
+                }
+                if self.since() < 32 && let Some(walk) = approach_owned(s, world, pos) {
+                    return Step::Run(walk);
+                }
+                if !pickup_path(world, s.feet(), pos, true) {
+                    return self.fail(s, world, ledger, "station_recovery_path_unsafe");
+                }
                 let needs_pickaxe = world.block(pos).is_some_and(|b| b.tool == crate::blocks::Tool::Pickaxe);
                 if needs_pickaxe && !s.inventory.iter().take(36).flatten().any(|i| i.id.ends_with("_pickaxe")) {
                     return self.fail(s, world, ledger, "station_recovery_tool_missing");
@@ -730,6 +816,9 @@ impl StationJob {
                 }
                 if self.since() > 120 {
                     return self.fail(s, world, ledger, "station_broken_but_pickup_not_verified");
+                }
+                if !s.on_ground || s.in_water || s.in_lava || !pickup_path(world, s.feet(), pos, false) {
+                    return Step::Wait;
                 }
                 let mut walk = interact::walk_to(s, pos.bottom_center());
                 walk.jump = pos.y > s.feet().y && walk.forward > 0.;
@@ -784,7 +873,7 @@ impl StationJob {
         let nearby = if self.op == Operation::Smelt && self.private_furnace { None } else { interact::nearest_block(s, world, &self.station, self.radius) };
         if let Some(p) = nearby.filter(|p| !self.rejected.contains(p)) {
             self.pos = Some(p);
-            self.placed = ledger.owns(&self.dimension, p);
+            self.placed = ledger.owns_station(&self.dimension, p, &self.station);
             self.starting_station_count = s.count(&self.station) + if self.placed { 1 } else { 0 };
             self.enter("opening");
             return Step::Wait;
@@ -802,13 +891,39 @@ impl StationJob {
             Ok(None) => {}
         }
         let Some(site) = station_site(s, world, &self.rejected) else {
+            // A player straddling two cells can occupy the only usable
+            // tunnel site. Move only within the current safe cell and
+            // only when the centred snapshot predicts a usable placement.
+            if self.approach_ticks < 12 && centered_site(s, world, &self.rejected).is_some() {
+                self.approach_ticks += 1;
+                let mut walk = interact::walk_to(s, s.feet().bottom_center());
+                walk.forward = 1.;
+                walk.sneak = true;
+                return Step::Run(walk);
+            }
             return self.fail(s, world, ledger, "no_station_placement");
         };
         self.pos = Some(site);
         self.receipt = Some(Receipt::begin(s, site, &self.station));
         self.starting_station_count = s.count(&self.station);
         self.enter("awaiting_block");
-        Step::Run(self.click.run(interact::place_on_floor(s, site)))
+        self.aim_placement(s, world, site)
+    }
+
+    fn aim_placement(&mut self, s: &Snapshot, world: &dyn BlockView, pos: BlockPos) -> Step {
+        let Some(r) = &self.receipt else { return Step::Wait };
+        if self.click.clicked || r.block_seen || s.count(&r.block) != r.item_count
+            || !s.held().is_some_and(|i| normalize(&i.id) == self.station)
+            || !interact::usable_site(s, world, pos, &self.rejected) || !pickup_path(world, s.feet(), pos, false)
+        {
+            return Step::Wait;
+        }
+        let c = self.click.run(place_station(s, pos, self.since()));
+        if c.use_click {
+            self.placement_clicks += 1;
+            self.phase_tick = self.ticks; // Give the server the full receipt window.
+        }
+        Step::Run(c)
     }
 
     fn quick_move_player(&self, menu: &MenuView, item: &str) -> Option<Controls> {
@@ -1318,6 +1433,17 @@ impl Workshop {
     }
 
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Outcome {
+        // A replacement at the same coordinates is not our station, even
+        // when both updates arrive in one snapshot. Ignore state changes
+        // such as furnace lighting that keep the same block type.
+        if !self.ledger.owned.is_empty() {
+            for (pos, state) in &s.block_updates {
+                let key = Ledger::key(&s.dimension, *pos);
+                if self.ledger.owned.get(&key).is_some_and(|id| *id != normalize(state.split('[').next().unwrap_or(""))) {
+                    self.ledger.owned.remove(&key);
+                }
+            }
+        }
         let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
         let Some((id, work)) = &mut self.active else { return out };
         let step = match work {
@@ -1922,6 +2048,100 @@ mod tests {
         assert_eq!(b.snapshot().count(TABLE), 1);
         assert_eq!(b.snapshot().count("minecraft:wooden_pickaxe"), 1);
         assert!(ws.ledger.owned.is_empty());
+    }
+
+    #[test]
+    fn narrow_mine_recenters_and_retries_a_dropped_click_only_after_timeout() {
+        let mut b = Bench::new();
+        b.sim.give(0, TABLE, 1);
+        b.sim.world.ground = 70;
+        let feet = b.snapshot().feet();
+        let site = feet.offset(1, 0, 0);
+        for p in [feet, feet.up(), site, site.up()] {
+            b.sim.world.set(p, "air");
+        }
+        b.sim.pos.x = 0.95;
+        assert_eq!(station_site(&b.snapshot(), &b.sim.world, &[]), None);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "station.open", Json::obj().with("station", TABLE)).unwrap();
+        let mut clicks = Vec::new();
+        for tick in 0..120 {
+            let s = b.snapshot();
+            let out = ws.tick(&s, &b.sim.world);
+            if let Some((_, ok, result)) = out.finished {
+                assert!(ok, "{result}");
+                assert_eq!(clicks.len(), 2);
+                assert!(clicks[1] - clicks[0] > 40);
+                assert_eq!(b.stations, vec![site]);
+                assert!(ws.ledger.owns_station(&s.dimension, site, TABLE));
+                return;
+            }
+            let mut c = out.controls.unwrap_or_default();
+            if c.use_click && b.stations.is_empty() {
+                assert_eq!((c.yaw, c.pitch), (Some(s.yaw), Some(s.pitch)));
+                clicks.push(tick);
+                if clicks.len() == 1 { c.use_click = false; }
+            }
+            b.step(&c);
+            assert_eq!(b.sim.snapshot().feet(), feet);
+        }
+        panic!("did not open in the mine");
+    }
+
+    #[test]
+    fn owned_table_approach_stops_at_a_new_gap_and_never_mines_a_replacement() {
+        let mut b = Bench::new();
+        let s = b.snapshot();
+        let site = s.feet().offset(4, 0, 0);
+        b.sim.world.set(site, TABLE);
+        let mut ledger = Ledger::default();
+        ledger.mark(&s.dimension, site, TABLE);
+        let mut job = StationJob::cleanup_owned(&s, site, TABLE);
+        job.tick(&s, &b.sim.world, &mut ledger);
+        assert!(matches!(job.tick(&s, &b.sim.world, &mut ledger), Step::Run(c) if c.forward > 0. && !c.attack_hold));
+        let floor = s.feet().offset(1, -1, 0);
+        b.sim.world.set(floor, "air");
+        assert!(matches!(job.tick(&s, &b.sim.world, &mut ledger), Step::Done(false, r)
+            if r.s("failure") == Some("station_recovery_path_unsafe")));
+        assert!(ledger.owns(&s.dimension, site));
+
+        b.sim.world.set(floor, "stone");
+        ledger.mark(&s.dimension, site, "furnace");
+        let mut job = StationJob::cleanup_owned(&s, site, TABLE);
+        job.tick(&s, &b.sim.world, &mut ledger);
+        assert!(matches!(job.tick(&s, &b.sim.world, &mut ledger), Step::Done(false, r)
+            if r.s("failure") == Some("station_ownership_lost")));
+    }
+
+    #[test]
+    fn same_tick_replacement_revokes_ownership_but_lighting_does_not() {
+        let mut b = Bench::new();
+        let mut ws = Workshop::default();
+        let mut s = b.snapshot();
+        let site = s.feet().offset(1, 0, 0);
+        ws.ledger.mark(&s.dimension, site, "furnace");
+        s.block_updates = vec![(site, "minecraft:furnace[lit=true]".into())];
+        ws.tick(&s, &b.sim.world);
+        assert!(ws.ledger.owns(&s.dimension, site));
+        s.block_updates = vec![(site, "air".into()), (site, "minecraft:furnace".into())];
+        ws.tick(&s, &b.sim.world);
+        assert!(!ws.ledger.owns(&s.dimension, site));
+    }
+
+    #[test]
+    fn missed_aim_changes_site_early_without_sending_a_click() {
+        let mut b = Bench::new();
+        b.sim.give(0, TABLE, 1);
+        let mut s = b.snapshot();
+        s.crosshair = None;
+        let mut ledger = Ledger::default();
+        let mut job = StationJob::base(Operation::Open, &s, TABLE);
+        for _ in 0..19 {
+            job.tick(&s, &b.sim.world, &mut ledger);
+        }
+        assert_eq!(job.rejected.len(), 1);
+        assert_eq!(job.placement_clicks, 0);
+        assert_ne!(job.pos, job.rejected.first().copied());
     }
 
     #[test]

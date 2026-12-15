@@ -241,7 +241,9 @@ impl Brain {
     pub(super) fn mission_tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let mut m = self.mission.take()?;
         if let Some((origin, site)) = m.alcove {
-            if s.feet() != origin || !s.on_ground || m.expired(s) || !safe_cut(s, w, site) {
+            if s.dimension != m.dimension || s.feet() != origin || !s.on_ground
+                || m.expired(s) || !safe_cut(s, w, site)
+            {
                 self.mission = Some(m);
                 self.end_mission("worksite_changed", s);
                 return Some(Controls::idle());
@@ -625,7 +627,7 @@ impl Brain {
 // without losing the only dry standing position. Recheck both cells every tick.
 fn safe_cut(s: &Snapshot, w: &dyn BlockView, site: BlockPos) -> bool {
     let f = s.feet();
-    if f.y != site.y
+    if s.dead || !s.on_ground || f.y != site.y
         || f.dist_sqr(site) != 1
         || s.in_lava
         || s.in_water
@@ -635,6 +637,10 @@ fn safe_cut(s: &Snapshot, w: &dyn BlockView, site: BlockPos) -> bool {
             .iter()
             .any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 36.)
     {
+        return false;
+    }
+    // Recheck the ceiling even after the upper cell has become air.
+    if w.block(site.up().up()).is_none_or(|b| b.falls || b.is_water() || b.is_lava()) {
         return false;
     }
     let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
@@ -663,6 +669,20 @@ fn safe_cut(s: &Snapshot, w: &dyn BlockView, site: BlockPos) -> bool {
     })
 }
 
+// Preview only the two authorised cuts. The real placement still has to
+// pass the same checks against observed blocks after mining.
+struct ClearedSite<'a>(&'a dyn BlockView, BlockPos);
+
+impl BlockView for ClearedSite<'_> {
+    fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+        if p == self.1 || p == self.1.up() {
+            Some(crate::blocks::BlockInfo::air())
+        } else {
+            self.0.block(p)
+        }
+    }
+}
+
 fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<BlockPos> {
     let station = match tool {
         "furnace.smelt" => "furnace",
@@ -674,7 +694,10 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
         }
         _ => return None,
     };
-    if !s.on_ground || s.count(station) == 0 || crate::workshop::station_site(s, w, &[]).is_some() {
+    if !s.on_ground || s.count(station) == 0
+        || crate::workshop::station_site(s, w, &[]).is_some()
+        || crate::workshop::centered_site(s, w, &[]).is_some()
+    {
         return None;
     }
     [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -687,7 +710,17 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
                 .filter(|q| w.block(*q).is_some_and(|b| !b.is_air()));
             let first = cells.next()?;
             crate::interact::exposed_hit(w, s.eye(), first)?;
-            Some((cells.count(), p))
+            let preview = ClearedSite(w, p);
+            if crate::workshop::station_site(s, &preview, &[]) != Some(p)
+                && crate::workshop::centered_site(s, &preview, &[]) != Some(p)
+            {
+                return None;
+            }
+            let mut ticks = 0.;
+            for q in std::iter::once(first).chain(cells) {
+                ticks += inventory::best_break_ticks(s, &w.block(q)?)?;
+            }
+            Some((ticks as u64, p))
         })
         .min()
         .map(|(_, p)| p)
@@ -1052,6 +1085,23 @@ mod tests {
         assert!(crate::workshop::station_site(&sim.snapshot(), &sim.world, &[]).is_some());
         assert_eq!(sim.snapshot().feet(), s.feet());
         assert!(sim.world.block(s.feet().down()).unwrap().standable());
+    }
+
+    #[test]
+    fn prefers_fast_cut_and_rechecks_an_open_ceiling() {
+        let mut sim = pocket();
+        let s = sim.snapshot();
+        let site = s.feet().offset(1, 0, 0);
+        sim.world.set(site.up(), "air");
+        assert_eq!(worksite(&s, &sim.world, "furnace.smelt", &Json::obj()), Some(site));
+        sim.world.set(site.up().up(), "gravel");
+        assert!(!safe_cut(&s, &sim.world, site));
+        sim.world.set(site.up().up(), "stone");
+        sim.world.set(site, "air");
+        sim.pos.x = 0.95;
+        let edge = sim.snapshot();
+        assert!(crate::workshop::station_site(&edge, &sim.world, &[]).is_none());
+        assert_eq!(worksite(&edge, &sim.world, "furnace.smelt", &Json::obj()), None);
     }
 
     #[test]
