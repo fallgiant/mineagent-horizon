@@ -1598,15 +1598,21 @@ impl<'a> Survey<'a> {
     // interrupt an active gather, or claim the drop before receipt.
     fn recover_ignition(&mut self, next:&Json, args:&Json, events:&EventStore) -> Option<Json> {
         let s = self.s;
-        if args.b("recoverIgnition") != Some(true) || args.b("creditsRun") != Some(true)
+        let roll = args.b("recoverIgnition") == Some(true);
+        if (!roll && args.b("watchIgniter") != Some(true)) || args.b("creditsRun") != Some(true)
             || !s.integrated || s.dead || s.creative || s.gliding || s.damage_taken > 0.
             || !self.speedcast || self.survey_lakes || s.food < 16 || s.health < 16.
-            || ["water_bucket","bucket","iron_ingot"].iter().any(|id| s.count(id)==0)
-            || s.count("obsidian") > 0 || crate::speedcast::igniter(s).is_some()
+            || ["water_bucket","bucket"].iter().any(|id| s.count(id)==0) || s.count("obsidian") > 0
         {return None;}
-        if s.count("flint") + s.count("gravel") > 0 {
+        let ready = crate::speedcast::igniter(s).is_some();
+        let iron = s.inventory.iter().take(36).flatten().any(|i| i.short()=="iron_ingot" && i.count>0);
+        if (ready && args.b("watchIgniter")==Some(true))
+            || (iron && ((s.count("flint")>0 && (roll || args.b("watchFlint")==Some(true)))
+                || (roll && s.count("gravel")>0)))
+        {
             return Some(Json::obj().with("kind","finish_ignition").with("recoverIgnition",true));
         }
+        if !roll || ready || s.count("flint") + s.count("gravel") > 0 { return None; }
         if !matches!(next.s("kind"),Some("scout"|"forage"))
             || !self.pickup_ready(events,"ignitionReserve")
             || ![(1,0),(-1,0),(0,1),(0,-1)].into_iter().any(|(x,z)|(-1..=1).any(|dy|{

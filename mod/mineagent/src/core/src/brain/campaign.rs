@@ -1205,7 +1205,7 @@ impl Brain {
     // A completed gravel survey must not strand a funded water kit.
     // Only use carried ingredients here. No new mining trip, survey legs,
     // or inferred ignition success. The two dispatch latches survive death.
-    fn funded_ignition(&self, c: &Campaign, s: &Snapshot, stage: &Json) -> bool {
+    fn ignition_window(&self, c: &Campaign, s: &Snapshot, stage: &Json) -> bool {
         if c.lake_legs != Campaign::DEFAULT_LAKE_LEGS || c.lava_start.is_some()
             || c.lake_recovery.retries >= LakeRecovery::LIMIT || s.millis < c.cast_after
             || c.visited_end || c.reclaim.active() || c.ignition_crafted
@@ -1225,9 +1225,27 @@ impl Brain {
         { return false; }
         let has = |id:&str| s.inventory.iter().take(36).flatten()
             .any(|i| i.short()==id && i.count>0 && i.durability_left()!=Some(0));
-        has("water_bucket") && has("bucket") && has("iron_ingot")
+        has("water_bucket") && has("bucket")
             && crate::speedcast::igniter(s).is_none() && !has("obsidian")
             && s.inventory.iter().take(36).any(Option::is_none)
+    }
+
+    fn funded_ignition(&self, c: &Campaign, s: &Snapshot, stage: &Json) -> bool {
+        self.ignition_window(c,s,stage) && s.inventory.iter().take(36).flatten()
+            .any(|i| i.short()=="iron_ingot" && i.count>0)
+    }
+
+    // A conventional mission can consume the reserved ingot for a pick
+    // and then smelt new iron before yielding. Observe inventory transitions
+    // inside that mission. Never bounce an unchanged refused recipe or
+    // unplaceable gravel between the campaign and the mission.
+    fn watch_ignition(&self, c: &Campaign, s: &Snapshot, args: &mut Json) {
+        let window = self.ignition_window(c,s,args);
+        let iron = s.inventory.iter().take(36).flatten().any(|i| i.short()=="iron_ingot" && i.count>0);
+        let can_roll = !c.ignition_recycled && s.count("flint")==0 && (!iron || s.count("gravel")==0);
+        args.set("recoverIgnition", window && can_roll);
+        args.set("watchFlint", window && (!iron || s.count("flint")==0));
+        args.set("watchIgniter", window);
     }
 
     fn finish_ignition(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
@@ -1620,8 +1638,7 @@ impl Brain {
             c.observe_lava_supplies(s, &args);
             c.retry_lake_after_progress(s, &args);
             if self.finish_ignition(c, s, w, &args) { return None; }
-            args.set("recoverIgnition", !c.ignition_recycled && self.funded_ignition(c,s,&args)
-                && s.count("gravel")==0 && s.count("flint")==0);
+            self.watch_ignition(c,s,&mut args);
             args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
@@ -4203,6 +4220,50 @@ mod tests {
         c.observe_lava_supplies(&s,&stage);
         assert!(c.survey_lakes(&stage));
         assert_eq!((c.lake_legs,c.lava_start),(48,Some(48)));
+    }
+
+    #[test]
+    fn late_iron_or_flint_hands_off_once_without_renewing_gravel_or_lava() {
+        for first in ["flint", "gravel", "iron_ingot"] {
+            let (mut b,mut c,mut s,w,stage) = spent_gravel_survey();
+            s.inventory[2] = Some(Item::new(first,1));
+            s.inventory[4] = Some(Item::new("iron_pickaxe",1));
+            s.inventory[5] = Some(Item::new("bread",4));
+            c.ignition_recycled = first == "iron_ingot";
+            let arm = |b: &Brain, c: &Campaign, s: &Snapshot| {
+                let mut a = stage.clone().with("pinnedGather",true);
+                b.watch_ignition(c,s,&mut a);
+                a.with("goal","dragon").with("allowBreak",true).with("creditsRun",true)
+                    .with("surveyLakes",c.survey_lakes(&stage))
+            };
+            let handoff = |s: &Snapshot, a: &Json| {
+                crate::progression::plan(s,&w,&EventStore::new("qa".into()),a)
+                    .get("next").is_some_and(|n| n.s("kind")==Some("finish_ignition"))
+            };
+            let args = arm(&b,&c,&s);
+            assert!(!handoff(&s,&args), "{first}");
+            if c.ignition_recycled {
+                s.inventory[3] = Some(Item::new("gravel",1));
+                assert!(!handoff(&s,&args));
+            }
+            s.inventory[3] = Some(Item::new(if first=="iron_ingot" {"flint"} else {"iron_ingot"},1));
+            assert!(handoff(&s,&args), "{first}");
+            assert!(!handoff(&s,&arm(&b,&c,&s)), "unchanged failed attempt");
+            assert!(!c.survey_lakes(&stage));
+            assert!(b.finish_ignition(&mut c,&s,&w,&stage));
+            assert!(!c.survey_lakes(&stage));
+            assert!(!b.finish_ignition(&mut c,&s,&w,&stage));
+            s.inventory[2] = Some(Item::new("flint_and_steel",1));
+            s.inventory[3] = None;
+            assert!(handoff(&s,&args), "ready tool should hand off without an ingot");
+            c.observe_lava_supplies(&s,&stage);
+            assert_eq!((c.lake_legs,c.lava_start),(48,Some(48)));
+            c.lake_legs = 95;
+            assert!(c.survey_lakes(&stage));
+            c.lake_legs = 96;
+            c.observe_lava_supplies(&s,&stage);
+            assert!(!c.survey_lakes(&stage));
+        }
     }
 
     #[test]
