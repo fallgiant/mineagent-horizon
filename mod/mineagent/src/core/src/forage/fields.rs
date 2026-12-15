@@ -49,6 +49,10 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
     // Shift intermediate rays over time to catch small patches.
     let rays = [(eye, -0.1), (origin.center(), 0.), (eye, 0.), (eye, 0.1)];
     let bank_rays = [
+        // A 1:4 ray passes above a valley floor six blocks below at
+        // fourteen blocks. Add steeper views without extending the range.
+        (eye, -0.75),
+        (eye, -0.5),
         (eye, -0.25),
         (eye, -0.1),
         (origin.center(), 0.),
@@ -66,8 +70,8 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
         let (dz, dx) = angle.sin_cos();
         let samples = match i % 12 {
             0 if gravel => &bank_rays[..],
-            n if gravel && n % 2 == 0 => &bank_rays[..4],
-            _ if gravel => &bank_rays[2..],
+            n if gravel && n % 2 == 0 => &bank_rays[..6],
+            _ if gravel => &bank_rays[4..],
             0 => &rays[..],
             n if n % 2 == 0 => &rays[..2],
             _ => &rays[1..],
@@ -257,6 +261,31 @@ mod tests {
             Some(&Json::from(p.arr())),
             "{plan}"
         );
+    }
+
+    #[test]
+    fn downhill_gravel_requires_a_visible_face_and_a_returnable_slope() {
+        let (s, mut w) = fixture();
+        let f = s.feet();
+        let p = f.offset(14, -6, 0);
+        for x in 1..=18 {
+            for z in -3..=3 {
+                for depth in 1..=x.min(5) {
+                    w.set(f.offset(x, -depth, z), "air");
+                }
+            }
+        }
+        w.set(p, "gravel");
+        let q = Forage::default().gravel_waypoint(&s, &w).unwrap();
+        assert_eq!(q.y, p.y + 1);
+        assert!(interact::exposed_hit(&w, q.bottom_center().add(s.eye().sub(s.pos)), p).is_some());
+        w.set(p.offset(1, 0, 0), "water");
+        assert_eq!(Forage::default().gravel_waypoint(&s, &w), None);
+        w.set(p.offset(1, 0, 0), "stone");
+        for y in -5..=2 {
+            w.set(f.offset(7, y, 0), "stone");
+        }
+        assert_eq!(Forage::default().gravel_waypoint(&s, &w), None);
     }
 
     #[test]

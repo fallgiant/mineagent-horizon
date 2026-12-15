@@ -1305,6 +1305,40 @@ impl<'a> Survey<'a> {
         {
             return None;
         }
+        self.gravel_trial(false)
+    }
+
+    // Keep one roll for ignition when the iron search passes exposed
+    // gravel. No detours, replacement of a known ore pin, or side cuts.
+    fn ignition_reserve(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.can_cast || !self.survey_lakes || self.ore_trip(next).is_none()
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.hurt_time > 0
+            || s.health < 16. || s.food < 16 || s.vehicle.is_some()
+            || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
+            || ["flint", "flint_and_steel", "fire_charge", "gravel"].iter().any(|id| s.count(id) > 0)
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+            || events.events.iter().rev().take_while(|e| {
+                !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                    && s.millis.saturating_sub(e.at_ms) < 120_000
+            }).any(|e| e.kind == "mission_step_started" && e.data.b("ignitionReserve") == Some(true))
+        {
+            return None;
+        }
+        // ore_trip has already surveyed this local volume. Avoid planning
+        // routes to distant deposits for a pickup-only opportunity.
+        let f = s.feet();
+        if !self.sources.get("gravel")?.iter().any(|p|
+            (p.x - f.x).abs() + (p.z - f.z).abs() == 1 && p.y.abs_diff(f.y) <= 1)
+        {
+            return None;
+        }
+        self.gravel_trial(true)
+    }
+
+    fn gravel_trial(&mut self, reserve: bool) -> Option<Json> {
+        let s = self.s;
         // Gravel may drop itself. Verify that this one trial finished, never
         // assume flint was obtained. Re-read inventory before crafting.
         let mut trial = self.gather(&["gravel"], "flint");
@@ -1314,7 +1348,20 @@ impl<'a> Survey<'a> {
             pos.get(1)?.as_i64()? as i32,
             pos.get(2)?.as_i64()? as i32,
         );
-        if p.dist_sqr(s.feet()) > 16 || p.y < s.feet().y || !crate::clear_area::visible_target(self.world, s.eye(), p) {
+        if reserve {
+            let f = s.feet();
+            if (p.x - f.x).abs() + (p.z - f.z).abs() != 1 || !(f.y - 1..=f.y + 1).contains(&p.y)
+                || ![p.down(), f.down()].into_iter().all(|q| self.world.block(q).is_some_and(|b|
+                    b.full() && b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None))
+                || interact::exposed_hit(self.world, s.eye(), p).is_none()
+                || p.y < f.y && [p.up(), p.up().up(), f.up().up()].into_iter().any(|q|
+                    self.world.block(q).is_none_or(|b| !b.is_air()))
+            {
+                return None;
+            }
+            trial.set("noTerrainEdits", true);
+            trial.set("ignitionReserve", true);
+        } else if p.dist_sqr(s.feet()) > 16 || p.y < s.feet().y || !crate::clear_area::visible_target(self.world, s.eye(), p) {
             return None;
         }
         let air = Json::obj()
@@ -1328,7 +1375,11 @@ impl<'a> Survey<'a> {
         trial.set("gravelTrial", true);
         trial.set(
             "reason",
-            "Try exposed gravel for flint. Check actual drops before budgeting arrows.",
+            if reserve {
+                "Take one adjacent gravel drop for ignition. Check inventory before resuming the ore search."
+            } else {
+                "Try exposed gravel for flint. Check actual drops before budgeting arrows."
+            },
         );
         Some(trial)
     }
@@ -2273,6 +2324,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 next = step.with("departureSupply", true);
             }
         }
+    }
+    if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events) {
+        next = step;
     }
     if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
         && stage == "eyes" && !events.events.iter().rev()
@@ -3397,6 +3451,48 @@ mod tests {
         let ready = go(&s, &w, a);
         assert_eq!(next(&ready).s("tool"), Some("furnace.smelt"), "{ready}");
         assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(7));
+    }
+
+    #[test]
+    fn mine_trip_saves_one_exposed_gravel_roll_without_displacing_ore() {
+        let mut s = lake_runner();
+        let mut w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld", true).with("surveyLakes", true).with("fastStart", true);
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "gravel");
+        let mut events = EventStore::new("reserve".into());
+        let trial = next(&plan(&s, &w, &events, &a)).clone();
+        assert_eq!(trial.b("ignitionReserve"), Some(true), "{trial}");
+        assert_eq!(trial.b("noTerrainEdits"), Some(true));
+        assert_eq!(trial.get("observedAt"), Some(&Json::from(p.arr())));
+        assert_eq!(trial.get("verify").unwrap().as_array().unwrap()[0].s("block"), Some("air"));
+        events.push("mission_step_started", 0, trial);
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
+        for id in ["gravel", "flint", "flint_and_steel"] {
+            s.inventory[12] = Some(Item::new(id, 1));
+            assert_ne!(next(&go(&s, &w, a.clone())).b("ignitionReserve"), Some(true));
+        }
+        s.inventory[12] = None;
+        for flag in ["freshWorld", "allowPlace", "allowBreak", "pinnedGather", "surveyLakes"] {
+            assert_ne!(next(&go(&s, &w, a.clone().with(flag, false))).b("ignitionReserve"), Some(true));
+        }
+        w.set(p.offset(0, 0, 1), "water");
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        w.set(p.offset(0, 0, 1), "air");
+        w.set(p.up(), "sand");
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        w.set(p.up(), "air");
+        let ore = s.feet().offset(-1, 0, 0);
+        w.set(ore, "iron_ore");
+        assert_eq!(next(&go(&s, &w, a.clone())).get("observedAt"), Some(&Json::from(ore.arr())));
+        w.set(ore, "air");
+        w.set(p, "air");
+        w.set(p.down(), "gravel");
+        let low = go(&s, &w, a.clone());
+        assert_eq!(next(&low).get("observedAt"), Some(&Json::from(p.down().arr())), "{low}");
+        w.set(p.down(), "stone");
+        w.set(s.feet().down(), "gravel");
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
     }
 
     #[test]
