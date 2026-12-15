@@ -5,6 +5,8 @@ use super::*;
 mod stronghold;
 #[path = "detour.rs"]
 mod detour;
+#[path = "return_path.rs"]
+mod return_path;
 
 // A repeated planning handoff from one gravel pit is not a new lake
 // survey. Keep a separate bound for a genuinely immobile player.
@@ -78,6 +80,7 @@ pub(super) struct Campaign {
     boat: crate::boat::Boat,
     boat_probe: u64,
     detour: detour::Memory,
+    trail: return_path::ReturnPath,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
@@ -98,6 +101,7 @@ impl Campaign {
     fn reset_stage_routes(&mut self) {
         self.lake_recovery = Default::default();
         self.detour = Default::default();
+        self.trail = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.barter = Default::default();
@@ -134,6 +138,14 @@ impl Campaign {
         self.gold_pin = None;
         self.next = s.millis + 300;
         Some(Controls::idle())
+    }
+
+    fn shore_entry(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let stage = &self.stages[self.index];
+        matches!(stage.s("goal"), Some("credits" | "dragon"))
+            && stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
+            && matches!(s.dimension.as_str(),"minecraft:overworld" | "overworld")
+            && self.endgame.shore_approach(s,w)
     }
 
     fn ocean_target(&self, s: &Snapshot) -> Option<Vec3> {
@@ -321,6 +333,7 @@ impl Brain {
             boat: Default::default(),
             boat_probe: 0,
             detour: Default::default(),
+            trail: Default::default(),
             entry: None,
             casting: Default::default(),
             speedcast: Default::default(),
@@ -423,6 +436,11 @@ impl Brain {
             && stage.b("freshWorld") == Some(true)
             && stage.b("allowBreak").unwrap_or(true)
             && stage.b("allowPlace").unwrap_or(true);
+        let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
+            && (matches!(self.nav_task, Some(NavTask::Mine { .. }))
+                || c.phase == "exploring" && matches!(c.last.s("strategy"),
+                    Some("stone_stair" | "prospect_level" | "change_stair_origin")));
+        c.trail.observe(s,w,recording);
         c.forage.observe(s);
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
@@ -487,8 +505,8 @@ impl Brain {
             && s.tick >= c.boat_probe && !self.extra.paused
         {
             c.boat_probe = s.tick.saturating_add(3);
-            if let Some(target) = c.ocean_target(s)
-                && c.boat.wants(s,w,target)
+            if (matches!(self.nav.goal, Some(Goal::Xz { .. })) && c.shore_entry(s,w))
+                || c.ocean_target(s).is_some_and(|target| c.boat.wants(s,w,target))
             {
                 self.nav.stop();
                 self.nav_task = None;
@@ -656,7 +674,7 @@ impl Brain {
             }
             c.entered = true;
         }
-        if !c.awaiting && let Some(target) = c.ocean_target(s) {
+        if !c.awaiting && let Some(target) = c.ocean_target(s) && !c.shore_entry(s,w) {
             let gather = stage.b("freshWorld") == Some(true)
                 && stage.b("allowBreak").unwrap_or(credits);
             if let Some((tool, mut args)) = c.boat.start(s, w, target, gather, true) {
@@ -1310,6 +1328,7 @@ impl Brain {
                 matches!(b.id.as_str(), "sand" | "red_sand" | "sandstone" | "red_sandstone")
             })
             && nearest_tree(s, w).is_none();
+        let mut surface_walk = None;
         let mut return_step = None;
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
@@ -1346,6 +1365,13 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
+            } else if c.stationary_surveys < 2 && (exit.is_some() || buried(w, origin) || origin.y < 48)
+                && let Some(moves) = c.trail.route(s,w)
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "leave_stone_stair";
             } else if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
                 .or_else(|| (c.stationary_surveys < 2 && (exit.is_some() || origin.y < 48 || buried(w, origin)))
                     .then(|| open_ascent(s, w, exit, allow_break)).flatten())
@@ -1472,7 +1498,6 @@ impl Brain {
         }
         // A surface target's column can intersect a deep mine. Resolve a
         // real stance and pin the checked walk, including intermediate Y.
-        let mut surface_walk = None;
         if matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
         {
@@ -1535,6 +1560,7 @@ impl Brain {
         let mut protected = Vec::new();
         let mut stair_moves = Vec::new();
         if stair && let Goal::Block(end) = goal {
+            c.trail.observe(s,w,true);
             if c.stair_exit
                 .as_ref()
                 .is_none_or(|(dim, p)| dim != &s.dimension || p.y < origin.y)
@@ -1599,7 +1625,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && (!precision || strategy == "cut_workshop"),
                 allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: strategy != "leave_stone_stair" && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
