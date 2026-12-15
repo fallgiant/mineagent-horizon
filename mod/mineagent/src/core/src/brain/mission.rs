@@ -1,0 +1,410 @@
+//! A bounded, evidence-driven run. Only the existing controllers own input.
+//! Replan after each verified step, never after a click alone.
+use super::*;
+
+pub(super) struct Mission {
+    args: Json,
+    dimension: String,
+    deadline: u64,
+    step_deadline: u64,
+    steps: u32,
+    max_steps: u32,
+    next_check: u64,
+    next: Json,
+    waypoints: VecDeque<BlockPos>,
+    origin: BlockPos,
+    patrol: bool,
+    escape: Navigator,
+    danger_until: u64,
+    observed: Option<BlockPos>,
+    job: Option<String>,
+    phase: &'static str,
+    safe_ticks: u32,
+}
+
+impl Mission {
+    pub(super) fn expired(&self, s: &Snapshot) -> bool {
+        s.millis >= self.deadline || (self.step_deadline > 0 && s.millis >= self.step_deadline)
+    }
+    fn status(&self) -> Json {
+        Json::obj()
+            .with("active", true)
+            .with("phase", self.phase)
+            .with("goal", self.args.s("goal").unwrap_or("dragon"))
+            .with("steps", self.steps)
+            .with("maxSteps", self.max_steps)
+            .with("next", self.next.clone())
+            .with("origin", self.origin.arr())
+            .with("remainingWaypoints", self.waypoints.len())
+            .with("job", self.job.clone())
+            .with("deadline", self.deadline)
+    }
+}
+
+impl Brain {
+    pub(super) fn mission_status(&self) -> Json {
+        self.mission
+            .as_ref()
+            .map(Mission::status)
+            .unwrap_or_else(|| self.mission_result.clone())
+    }
+    pub(super) fn mission_start(&mut self, a: &Json, s: &Snapshot, w: &dyn BlockView) -> Json {
+        if self.mission.is_some()
+            || self.jobs.running().is_some()
+            || self.nav_task.is_some()
+            || self.flight.as_ref().is_some_and(|f| !f.finished())
+            || self.eating.is_some()
+        {
+            return err(
+                "busy",
+                "Finish or stop current work before starting a mission",
+            );
+        }
+        if s.dead || s.screen_open {
+            return err(
+                "not_ready",
+                "A living player in the world with menus closed is required",
+            );
+        }
+        let patrol = a.s("goal") == Some("route");
+        let mut waypoints = VecDeque::new();
+        if patrol {
+            let Some(list) = a.get("waypoints").and_then(Json::as_array) else {
+                return err("invalid_arguments", "waypoints required");
+            };
+            if list.is_empty() || list.len() > 64 {
+                return err("invalid_arguments", "Expected 1 to 64 waypoints");
+            }
+            for node in list {
+                let Some(p) = pos_arg(node) else {
+                    return err("invalid_arguments", "Each waypoint needs x,y,z");
+                };
+                if p.x.unsigned_abs() > 30_000_000
+                    || p.z.unsigned_abs() > 30_000_000
+                    || p.y < w.min_y()
+                    || p.y >= w.max_y()
+                {
+                    return err("invalid_arguments", "Waypoint outside the world");
+                }
+                waypoints.push_back(p);
+            }
+        } else {
+            let preview = crate::progression::plan(s, w, &self.events, a);
+            if preview.get("error").is_some() {
+                return preview;
+            }
+        }
+        if a.b("returnHome") == Some(true) {
+            waypoints.push_back(s.feet());
+        }
+        let mission = Mission {
+            args: a.clone(),
+            dimension: s.dimension.clone(),
+            origin: s.feet(),
+            patrol,
+            waypoints,
+            deadline: s.millis + a.i("seconds").unwrap_or(600).clamp(5, 86400) as u64 * 1000,
+            steps: 0,
+            max_steps: a.i("maxSteps").unwrap_or(64).clamp(1, 512) as u32,
+            step_deadline: 0,
+            next_check: 0,
+            next: Json::Null,
+            escape: Navigator::default(),
+            danger_until: 0,
+            observed: None,
+            job: None,
+            phase: "planning",
+            safe_ticks: 0,
+        };
+        let status = mission.status();
+        self.mission = Some(mission);
+        self.event("mission_started", status.clone());
+        status
+    }
+    pub(super) fn end_mission(&mut self, why: &str, s: &Snapshot) {
+        if let Some(m) = self.mission.take() {
+            self.nav.stop();
+            self.nav_task = None;
+            if m.job.is_some() {
+                self.cancel_work(s, why);
+            }
+            self.eating = None;
+            self.mission_result = m
+                .status()
+                .with("active", false)
+                .with("phase", why)
+                .with("complete", why == "completed")
+                .with("end", s.feet().arr());
+            self.event("mission_ended", self.mission_result.clone());
+        }
+    }
+
+    // Escapes own a separate route so an interrupted trip retains its destination.
+    pub(super) fn mission_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let m = self.mission.as_mut()?;
+        if self.workshop.busy() || s.screen_open || self.combat.order.is_some() {
+            return None;
+        }
+        let threats: Vec<_> = s
+            .entities
+            .iter()
+            .filter(|e| e.hostile && e.alive && !e.is_player && e.pos.distance_sqr(s.pos) < 64.)
+            .map(|e| e.pos.block())
+            .take(12)
+            .collect();
+        let flee = s.health <= m.args.f("retreatHealth").unwrap_or(9.).clamp(1., 20.) as f32
+            || threats.len() >= 3;
+        if flee && !threats.is_empty() && s.millis >= m.danger_until {
+            m.escape.start(
+                Goal::RunAway {
+                    from: threats,
+                    distance: 10.,
+                },
+                NavSettings {
+                    allow_break: false,
+                    allow_place: false,
+                    allow_parkour: false,
+                    max_fall: 1,
+                    max_nodes: 1800,
+                    ..Default::default()
+                },
+            );
+            m.danger_until = s.millis + 1200;
+            m.phase = "escaping";
+            m.safe_ticks = 0;
+        }
+        if m.escape.active() {
+            if let Some((_, food, _)) = self.eating.as_mut() {
+                *food = s.food;
+            }
+            return Some(m.escape.tick(s, w));
+        }
+        None
+    }
+
+    pub(super) fn mission_tick(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        let Some(mut m) = self.mission.take() else {
+            return;
+        };
+        let result = self.advance(&mut m, s, w);
+        self.mission = Some(m);
+        if let Some(reason) = result {
+            self.end_mission(reason, s);
+        }
+    }
+    fn advance(
+        &mut self,
+        m: &mut Mission,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<&'static str> {
+        if s.millis >= m.deadline {
+            return Some("timeout");
+        }
+        if s.dimension != m.dimension {
+            return Some("dimension_changed");
+        }
+        if m.step_deadline > 0 && s.millis >= m.step_deadline {
+            return Some("step_timeout");
+        }
+        if s.millis < m.next_check {
+            return None;
+        }
+        if s.screen_open {
+            m.next_check = s.millis + 200;
+            return None;
+        }
+        if let Some(job) = m.job.take() {
+            if self
+                .jobs
+                .get(&job)
+                .is_none_or(|j| j.state != JobState::Completed)
+            {
+                return Some("job_failed");
+            }
+        }
+        if self.nav_task.is_some() {
+            // Let an unfinished route resume once the food bar changes.
+            if s.food <= 14
+                && s.inventory
+                    .iter()
+                    .flatten()
+                    .any(|i| i.short() != "chicken" && inventory::food_value(&i.id).is_some())
+            {
+                self.call_inner("player.eat", &Json::obj(), s, w);
+                m.phase = "eating";
+                m.next_check = s.millis + 500;
+            }
+            return None;
+        }
+        if m.next.s("kind") == Some("travel") {
+            if !matches!(self.nav.state, NavState::Arrived) {
+                return Some("route_blocked");
+            }
+            if m.waypoints.front() != Some(&s.feet()) {
+                return Some("missed_waypoint");
+            }
+            m.waypoints.pop_front();
+        }
+        if let Some(conditions) = m.next.get("verify").and_then(Json::as_array) {
+            if evaluate(s, w, &self.events, conditions)
+                .map_or(true, |j| j.b("passed") != Some(true))
+            {
+                if m.safe_ticks < 8 {
+                    m.safe_ticks += 1;
+                    m.next_check = s.millis + 200;
+                    return None;
+                }
+                return Some("verification_failed");
+            }
+            self.event("mission_step_verified", m.next.clone());
+        }
+        m.next = Json::Null;
+        m.safe_ticks = 0;
+        m.step_deadline = 0;
+        m.observed = None;
+        let urgent = s.food <= 14 && m.args.s("goal") != Some("food");
+        if urgent
+            && s.inventory
+                .iter()
+                .flatten()
+                .any(|i| i.short() != "chicken" && inventory::food_value(&i.id).is_some())
+        {
+            self.call_inner("player.eat", &Json::obj(), s, w);
+            m.phase = "eating";
+            m.next_check = s.millis + 500;
+            return None;
+        }
+
+        if m.args.b("pinnedGather") == Some(true)
+            && (0..36).any(|i| {
+                s.item(i).is_some_and(|it| {
+                    inventory::armor_slot(&it.id).is_some_and(|slot| s.item(slot).is_none())
+                })
+            })
+        {
+            self.pending_inventory.extend(organize_plan(s));
+            m.next_check = s.millis + 1500;
+            m.phase = "equipping";
+            return None;
+        }
+        let mut travel = m.patrol;
+        if !m.patrol || urgent {
+            let food = Json::obj().with("goal", "food");
+            let plan =
+                crate::progression::plan(s, w, &self.events, if urgent { &food } else { &m.args });
+            if plan.b("complete") == Some(true) {
+                travel = true;
+            } else {
+                m.next = plan.get("next").cloned().unwrap_or(Json::Null);
+                m.observed = m
+                    .next
+                    .get("observedAt")
+                    .and_then(Json::as_array)
+                    .filter(|a| a.len() == 3)
+                    .map(|a| {
+                        BlockPos::from_arr(std::array::from_fn(|i| {
+                            a[i].as_i64().unwrap_or(0) as i32
+                        }))
+                    });
+            }
+        }
+        if travel {
+            let Some(&p) = m.waypoints.front() else {
+                return Some("completed");
+            };
+            if m.steps >= m.max_steps {
+                return Some("step_limit");
+            }
+            let goal = Goal::Block(p);
+            self.nav.start(
+                goal,
+                NavSettings {
+                    allow_place: m.args.b("allowPlace").unwrap_or(false),
+                    allow_break: m.args.b("allowBreak").unwrap_or(false),
+                    max_fall: 2,
+                    allow_parkour: false,
+                    ..Default::default()
+                },
+            );
+            self.nav_task = Some(NavTask::Goto);
+            m.next = Json::obj().with("kind", "travel").with("target", p.arr());
+            m.phase = "travel";
+        } else {
+            if m.steps >= m.max_steps {
+                return Some("step_limit");
+            }
+            let Some(tool) = m.next.s("tool") else {
+                if m.next.s("kind") == Some("escape") {
+                    m.phase = "waiting_for_safety";
+                    m.next_check = s.millis + 500;
+                    return None;
+                }
+                return Some("needs_assistance");
+            };
+            let args = m.next.get("arguments").cloned().unwrap_or(Json::obj());
+            match tool {
+                "baritone.mine" => {
+                    let Some(p) = m.observed else {
+                        return Some("unverified_source");
+                    };
+                    let blocks: Vec<_> = args
+                        .get("blocks")
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(inventory::normalize))
+                        .collect();
+                    if !w.block(p).is_some_and(|b| {
+                        blocks.contains(&inventory::normalize(&b.id)) && b.breakable()
+                    }) {
+                        return Some("source_changed");
+                    }
+                    self.nav.start(
+                        Goal::GetTo(p),
+                        NavSettings {
+                            allow_break: m.args.b("allowBreak").unwrap_or(false),
+                            allow_place: m.args.b("allowPlace").unwrap_or(false),
+                            allow_parkour: false,
+                            ..Default::default()
+                        },
+                    );
+                    self.nav_task = Some(NavTask::Mine {
+                        blocks,
+                        quantity: 1,
+                        mined: 0,
+                        target: Some(p),
+                        mined_at: Vec::new(),
+                        collecting: None,
+                    });
+                    m.phase = "gathering";
+                }
+                "crafting.craft" | "furnace.smelt" | "player.eat" => {
+                    let id = format!("mission-{}-{}-{}", s.tick, self.events.cursor(), m.steps);
+                    let r = self.start_work(tool, &args, &id, s, w);
+                    if r.get("error").is_some() {
+                        m.next.set("failure", r);
+                        return Some("job_rejected");
+                    }
+                    m.job = r.s("id").map(str::to_owned);
+                    m.phase = match tool {
+                        "crafting.craft" => "crafting",
+                        "furnace.smelt" => "smelting",
+                        _ => "eating",
+                    };
+                }
+                _ => return Some("needs_assistance"),
+            }
+        }
+        m.steps += 1;
+        m.next_check = s.millis + 200;
+        m.step_deadline = s.millis
+            + if m.phase == "smelting" {
+                360_000
+            } else {
+                90_000
+            };
+        self.event("mission_step_started", m.next.clone());
+        None
+    }
+}

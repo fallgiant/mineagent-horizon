@@ -6,6 +6,15 @@
 //! clearing), then navigation (goto/follow/mine). `agent.wait` is non-blocking here: it returns
 //! events after a cursor at once, and the MCP server long-polls it.
 
+mod authorization;
+mod mission;
+mod mining;
+mod campaign;
+mod modules;
+mod extra;
+mod work;
+use crate::workshop::Workshop;
+use crate::flight::Flight;
 use crate::agent::goals::Goals;
 use crate::agent::watch::{evaluate, Watch};
 use crate::agent::{iso, EventStore, JobState, Jobs};
@@ -51,11 +60,22 @@ pub struct Brain {
     pub jobs: Jobs,
     pub nav: Navigator,
     nav_task: Option<NavTask>,
+    mining: mining::Search,
     pub combat: Combat,
     pub reflexes: Reflexes,
     pub consent: CombatConsent,
     pub chat: ChatRouter,
     pub watches: Vec<Watch>,
+    modules:modules::Modules,
+    campaign:Option<campaign::Campaign>,
+    campaign_result:Json,
+    loop_stopped:bool,
+    extra:extra::Extra,
+    mission:Option<mission::Mission>,
+    mission_result:Json,
+    workshop: Workshop,
+    eat_job: Option<String>,
+    flight: Option<Flight>,
     clear: Option<(String, ClearArea)>,
     trace: VecDeque<Json>,
     pending_inventory: VecDeque<InvOp>,
@@ -101,6 +121,7 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("game.get_state", "Player position, health, food, air, inventory summary, nearby entities, controller status.", &["entities:boolean"], &[]),
     ("mineagent.bridge_status", "Mod version, instance name, world state and which controllers are active.", &[], &[]),
     ("agent.tools", "Discover tools by search words or exact name (compact, offset, limit).", &["search:string", "name:string", "compact:boolean", "offset:integer", "limit:integer"], &[]),
+    ("agent.resume_loop", "Resume the event loop after a stop request. Cancelled jobs stay cancelled.", &[], &[]),
     ("agent.wait", "Events after a cursor (trusted chat, job/area/condition/danger decisions). Non-blocking in the mod; the MCP server long-polls.", &["after:integer", "all:boolean", "limit:integer"], &[]),
     ("agent.watch", "Register conditions to report as condition_met / condition_timeout events.", &["conditions:array", "timeoutSeconds:number"], &["conditions"]),
     ("agent.watch_cancel", "Cancel a watch by id.", &["id:string"], &["id"]),
@@ -111,23 +132,42 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("agent.goal_add_steps", "Insert preparation or execution steps.", &["steps:array"], &["steps"]),
     ("agent.goal_assess", "Record the requirement assessment (requirements, evidence, reasoning).", &["requirements:object", "evidence:object", "reasoning:string"], &["requirements"]),
     ("agent.goal_finish", "Finish the goal as completed/failed or clear it.", &["outcome:string", "summary:string", "clear:boolean"], &["outcome"]),
-    ("agent.job_start", "Start a detached job (baritone.clear_area) with an idempotent requestId.", &["tool:string", "arguments:object", "requestId:string"], &["tool", "requestId"]),
+    ("agent.job_start", "Start tracked eating, crafting, smelting, station or area work with an idempotent requestId.", &["tool:string", "arguments:object", "requestId:string"], &["tool", "requestId"]),
     ("agent.job_get", "A job's state and result by id or requestId.", &["id:string"], &["id"]),
     ("agent.job_cancel", "Cancel a running job.", &["id:string"], &["id"]),
     ("agent.stop", "Stop everything: navigation, combat (including continuous orders), jobs and watches.", &["reason:string"], &[]),
     ("agent.survival_status", "Reflex state (lava, fire, suffocation, drowning, falling), air-loop guard and recent survival events.", &[], &[]),
+    ("agent.campaign_start","Execute a survival goal or 1–128 sequential stages. Each stage has goal (route, resource, food, tools, iron, portal, eyes, dragon, credits), mission arguments and optional when conditions, stride and explore. Only observing the win screen after entering the End finishes credits.",&["goal:string","stages:array","when:array","unless:array","failurePolicy:string","retryLimit:integer","autoRespawn:boolean","maxRespawns:integer","autoShelter:boolean","seconds:integer","maxAttempts:integer","item:string","count:integer","waypoints:array","stride:integer","allowBreak:boolean","allowPlace:boolean","explore:boolean","maxSteps:integer","eyeReserve:integer"],&[]),
+    ("agent.campaign_status","Inspect stage, current mission, recovery and credits evidence.",&[],&[]),
+    ("agent.campaign_cancel","End the campaign and release its controllers.",&[],&[]),
+    ("baritone.shelter","Build three defensive walls with a clear exit and optional roof.",&["block:string","roof:boolean","timeoutSeconds:integer"],&[]),
+    ("agent.mission", "Run a bounded route or survival objective using observed evidence, safe escape and resource collection. Stops on missing capabilities.", &["goal:string","item:string","count:integer","waypoints:array","eyeReserve:integer","seconds:integer","maxSteps:integer","returnHome:boolean","allowBreak:boolean","allowPlace:boolean","retreatHealth:number","pinnedGather:boolean"], &["goal"]),
+    ("agent.mission_status", "Active step, deadline, route and latest evidence or reason for stopping.", &[], &[]),
+    ("agent.mission_cancel", "Cancel mission and its active step.", &[], &[]),
+    ("agent.progression", "Plan one evidence-backed next step for dragon, tools, food, eyes, iron, portal or resource.", &["goal:string","item:string","count:integer","eyeReserve:integer","pinnedGather:boolean","allowBreak:boolean"], &[]),
+    ("combat.configure", "Choose legit or insane, and auto or an explicit style.", &["mode:string","style:string"], &[]),
+    ("baritone.elytra", "Fly to a destination, monitoring clearance, available rockets and landing sites.", &["x:number","y:number","z:number","reserve:integer"], &["x","y","z"]),
+    ("crafting.list_recipes", "List synchronized recipes with their ingredient options.", &["item:string","limit:integer"], &[]),
+    ("crafting.craft", "Start a tracked crafting job.", &["item:string","count:integer","items:array","autoCraftingTable:boolean","cleanupPlacedTable:boolean","closeAfter:boolean","requestId:string"], &[]),
+    ("crafting.get_status", "Get workshop progress and owned station state.", &[], &[]),
+    ("crafting.cancel", "Cancel crafting.", &[], &[]),
+    ("furnace.smelt", "Start a tracked smelt, optionally in a private furnace.", &["input:string","output:string","count:integer","fuel:string","privateFurnace:boolean","cleanupAfter:boolean","requestId:string"], &["input","output","count"]),
+    ("furnace.cancel", "Cancel smelting.", &[], &[]),
+    ("station.open", "Open a station or place one if needed.", &["station:string","radius:integer","placeIfNeeded:boolean","requestId:string"], &["station"]),
+    ("station.leave", "Leave a station, optionally recovering owned equipment.", &["extract:boolean","breakOwned:boolean","requestId:string"], &[]),
+    ("station.status", "Get the current station state and placement ledger.", &[], &[]),
     ("agent.trace_tail", "Recent controller decisions.", &["limit:integer"], &[]),
     ("agent.batch", "Run several tool calls in order; stops at the first error unless continueOnError.", &["calls:array", "continueOnError:boolean"], &["calls"]),
-    ("baritone.goto", "Walk, mine, pillar, bridge and swim to a block (x,y,z), a column (x,z) or a Y level.", &["x:number", "y:number", "z:number", "radius:number", "allowBreak:boolean", "allowPlace:boolean"], &[]),
+    ("baritone.goto", "Walk, mine, pillar, bridge and swim to a block (x,y,z), a column (x,z) or a Y level.", &["x:number", "y:number", "z:number", "radius:number", "allowBreak:boolean", "allowPlace:boolean","allowWater:boolean","maxFall:integer","avoidHostiles:boolean","scaffoldReserve:integer","allowParkour:boolean","allowSprint:boolean"], &[]),
     ("baritone.follow", "Follow a player by name, keeping a distance.", &["player:string", "distance:number"], &["player"]),
-    ("baritone.mine", "Mine blocks of the given ids nearby (loaded area) until quantity are broken.", &["blocks:array", "quantity:integer"], &["blocks"]),
+    ("baritone.mine", "Mine blocks of the given ids nearby (loaded area) until quantity are broken.", &["blocks:array", "quantity:integer", "allowBreak:boolean"], &["blocks"]),
     ("baritone.clear_area", "Clear a cuboid top-down with verified server evidence (detached job via agent.job_start).", &["from:object", "to:object", "timeoutSeconds:number"], &["from", "to"]),
     ("baritone.cancel", "Stop navigation, following and mining.", &[], &[]),
     ("baritone.get_status", "Navigator state, goal, path, replans, blocks broken/placed and the area clear status.", &[], &[]),
-    ("combat.get_consent", "Target authorization: trust, consent required/granted, instruction.", &["player:string"], &[]),
-    ("combat.start", "Fight a player by name (consent-gated for trusted targets).", &["player:string", "continuous:boolean", "requestId:string", "allowAerial:boolean", "seconds:number"], &["player"]),
-    ("combat.start_entity", "Fight an entity by UUID.", &["uuid:string", "continuous:boolean", "requestId:string", "seconds:number"], &["uuid"]),
-    ("combat.engage", "One call: consent check, readiness check and combat.start.", &["player:string", "uuid:string", "continuous:boolean", "requestId:string", "requirements:object"], &[]),
+    ("combat.get_consent", "Target authorization: trust, consent required/granted, instruction.", &["player:string","uuid:string"], &[]),
+    ("combat.start", "Fight a player by name (consent-gated for trusted targets).", &["mode:string","style:string","player:string", "continuous:boolean", "requestId:string", "allowAerial:boolean", "seconds:number"], &["player"]),
+    ("combat.start_entity", "Fight an entity by UUID.", &["mode:string","style:string","uuid:string", "continuous:boolean", "requestId:string", "seconds:number"], &["uuid"]),
+    ("combat.engage", "One call: consent check, readiness check and combat.start.", &["mode:string","style:string","player:string", "uuid:string", "continuous:boolean", "requestId:string", "requirements:object"], &[]),
     ("combat.stop", "Pause the current round; cancelContinuous:true ends a continuous order.", &["cancelContinuous:boolean", "reason:string"], &[]),
     ("combat.guard", "Guard a player: fight what threatens them.", &["player:string"], &["player"]),
     ("combat.self_defense", "Turn self-defense on or off.", &["enabled:boolean"], &["enabled"]),
@@ -144,7 +184,7 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
 
 pub fn catalog() -> Vec<Json> {
     TOOLS
-        .iter()
+        .iter().chain(crate::observations::TOOLS).chain(extra::TOOLS).chain(crate::utility::TOOLS).chain(crate::expedition::TOOLS).chain(crate::builder::TOOLS).chain(modules::TOOLS)
         .map(|(name, desc, props, required)| {
             let mut p = Json::obj();
             for prop in props.iter() {
@@ -172,11 +212,21 @@ impl Brain {
             jobs: Jobs::default(),
             nav: Navigator::default(),
             nav_task: None,
+            mining: Default::default(),
             combat: Combat::default(),
             reflexes: Reflexes::new(),
             consent: CombatConsent::default(),
             chat: ChatRouter::default(),
             watches: Vec::new(),
+            modules:Default::default(),
+            campaign:None,campaign_result:Json::obj().with("active",false).with("phase","idle").with("complete",false),
+            loop_stopped:false,
+            extra:extra::Extra::default(),
+            mission:None,
+            mission_result:Json::obj().with("active",false),
+            workshop: Workshop::default(),
+            eat_job: None,
+            flight: None,
             clear: None,
             trace: VecDeque::new(),
             pending_inventory: VecDeque::new(),
@@ -286,6 +336,7 @@ impl Brain {
             );
         }
         if c.eq_ignore_ascii_case("stop") {
+            self.loop_stopped=true;
             self.stop_all("direct command");
             return "stopped".into();
         }
@@ -323,12 +374,20 @@ impl Brain {
 
     fn call_inner(&mut self, tool: &str, a: &Json, s: &Snapshot, world: &dyn BlockView) -> Json {
         let now = s.millis;
+        if let Some(result)=self.module_tool(tool,a){return result;}
+        if tool=="agent.campaign_status"{return self.campaign_status(s);}
+        if tool=="agent.campaign_cancel"{if self.campaign.is_some(){self.stop_all("cancelled");}return self.campaign_status(s);}
         let need_world = !matches!(
             tool,
-            "agent.tools" | "agent.wait" | "mineagent.bridge_status" | "agent.goal_get" | "agent.trace_tail" | "agent.job_get" | "agent.stop" | "game.get_state" | "agent.survival_status"
+            "agent.tools" | "agent.resume_loop" | "agent.wait" | "mineagent.bridge_status" | "agent.goal_get" | "agent.trace_tail" | "agent.job_get" | "agent.stop" | "game.get_state" | "agent.survival_status"
         );
         if need_world && !s.in_world {
             return err("not_in_world", "Join a world first");
+        }
+        if self.campaign.is_some() && matches!(tool,"baritone.goto"|"baritone.follow"|"baritone.elytra"|"baritone.mine"|"agent.job_start"|"agent.mission"|"baritone.build"|"baritone.farm"|"baritone.explore"){return err("campaign_busy","Cancel the active campaign first");}
+        if self.extra.busy() && matches!(tool,"baritone.goto"|"baritone.follow"|"baritone.elytra"|"baritone.mine"|"agent.job_start"|"agent.mission"){return err("busy","Cancel the active controller first");}
+        if self.mission.is_some() && matches!(tool,"baritone.goto"|"baritone.follow"|"baritone.elytra"|"baritone.mine"|"agent.job_start"|"crafting.craft"|"furnace.smelt"|"station.open"|"station.leave") {
+            return err("mission_busy","Stop the mission before replacing its current work");
         }
         match tool {
             "game.get_state" => self.state_json(s, a.b("entities").unwrap_or(true)),
@@ -339,8 +398,12 @@ impl Brain {
                 .with("player", s.player_name.as_str())
                 .with("epoch", self.events.epoch.as_str())
                 .with("cursor", self.events.cursor())
-                .with("tools", TOOLS.len()),
+                .with("tools", catalog().len()),
             "agent.tools" => discovery::discover(&catalog(), a),
+            "agent.resume_loop" => {
+                self.loop_stopped=false;
+                Json::obj().with("loopState","continue")
+            }
             "agent.wait" => {
                 let after = a.i("after").map(|v| v.max(0) as u64).unwrap_or(self.events.cursor());
                 let limit = a.i("limit").unwrap_or(32).clamp(1, 128) as usize;
@@ -350,6 +413,7 @@ impl Brain {
                     .with("epoch", self.events.epoch.as_str())
                     .with("cursor", cursor)
                     .with("events", events)
+                    .with("loopState", if self.loop_stopped {"stop"} else {"continue"})
                     .with("truncated", truncated)
                     .with("decision", self.events.has_decision_after(after))
             }
@@ -389,10 +453,21 @@ impl Brain {
                 self.goals_dirty = true;
                 r.unwrap_or_else(|e| err(e.code, e.message))
             }
-            "agent.job_start" => self.job_start(a, s),
+            "agent.campaign_start"=>self.campaign_start(a,s,world),
+            "baritone.shelter"=>match crate::shelter::plan(s,world,a) {
+                Ok(args)=>self.call_inner("baritone.build",&args,s,world).with("plan",args),
+                Err(reason)=>err("shelter_unavailable",reason)
+            },
+            "agent.mission"=>self.mission_start(a,s,world),
+            "agent.mission_status"=>self.mission_status(),
+            "agent.mission_cancel"=>{self.end_mission("cancelled",s);self.mission_status()}
+            "agent.progression" => crate::progression::plan(s,world,&self.events,a),
+            "crafting.list_recipes"|"crafting.craft"|"crafting.get_status"|"crafting.cancel"|"station.status"|"station.open"|"station.leave"|"furnace.smelt"|"furnace.cancel"=>self.work_tool(tool,a,s,world),
+            "agent.job_start" => self.job_start(a, s,world),
             "agent.job_get" => match self.jobs.get(a.s("id").unwrap_or("")) {
                 Some(j) => {
                     let mut out = j.to_json(false);
+                    if j.state==JobState::Running && self.workshop.busy() {out.set("progress",self.workshop.status(s));}
                     if j.state == JobState::Running {
                         if let Some((_, c)) = &self.clear {
                             out.set("progress", c.status(now));
@@ -408,6 +483,7 @@ impl Brain {
                 if job.state != JobState::Running {
                     return job.to_json(false);
                 }
+                self.cancel_work(s,"cancelled");
                 if let Some((jid, mut c)) = self.clear.take() {
                     c.cancel(now, "cancelled");
                     let result = c.finished.clone().unwrap_or(Json::Null);
@@ -417,6 +493,7 @@ impl Brain {
                 self.jobs.get(&id).map(|j| j.to_json(false)).unwrap_or(Json::Null)
             }
             "agent.stop" => {
+                self.loop_stopped=true;
                 self.stop_all(a.s("reason").unwrap_or("agent.stop"));
                 Json::obj().with("stopped", true)
             }
@@ -460,6 +537,10 @@ impl Brain {
                 }
                 Json::obj().with("results", out)
             }
+            "baritone.elytra" => match Flight::start(s,a) {
+                Ok(f)=>{let r=f.status();self.nav.stop();self.nav_task=None;self.flight=Some(f);r.with("started",true)}
+                Err(m)=>err("flight_unavailable",m)
+            },
             "baritone.goto" => {
                 let goal = if let Some(p) = pos_arg(a) {
                     match a.f("radius") {
@@ -473,7 +554,11 @@ impl Brain {
                 } else {
                     return err("invalid_arguments", "Give x,y,z, x,z or y");
                 };
-                let settings = NavSettings { allow_break: a.b("allowBreak").unwrap_or(true), allow_place: a.b("allowPlace").unwrap_or(true), ..NavSettings::default() };
+                let settings = NavSettings { allow_break: a.b("allowBreak").unwrap_or(self.extra.settings.allow_break), allow_place: a.b("allowPlace").unwrap_or(self.extra.settings.allow_place),
+                    allow_water:a.b("allowWater").unwrap_or(self.extra.settings.allow_water), max_fall:a.i("maxFall").unwrap_or(self.extra.settings.max_fall as i64).clamp(0,3) as i32,
+                    avoid_hostiles:a.b("avoidHostiles").unwrap_or(self.extra.settings.avoid_hostiles), scaffold_reserve:a.i("scaffoldReserve").unwrap_or(self.extra.settings.scaffold_reserve as i64).clamp(0,2304) as u32,
+                    allow_parkour:a.b("allowParkour").unwrap_or(self.extra.settings.allow_parkour), allow_sprint:a.b("allowSprint").unwrap_or(self.extra.settings.allow_sprint), ..NavSettings::default() };
+                self.flight=None;
                 self.nav.start(goal.clone(), settings);
                 self.nav_task = Some(NavTask::Goto);
                 self.event("navigation_started", Json::obj().with("goal", goal.to_json()));
@@ -484,6 +569,7 @@ impl Brain {
                 if player.is_empty() {
                     return err("invalid_arguments", "player is required");
                 }
+                self.flight=None;
                 self.nav_task = Some(NavTask::Follow { player: player.clone(), distance: a.f("distance").unwrap_or(3.0).clamp(1.0, 32.0), last_goal: None });
                 Json::obj().with("following", player)
             }
@@ -492,17 +578,27 @@ impl Brain {
                 if blocks.is_empty() {
                     return err("invalid_arguments", "blocks: one or more block ids");
                 }
+                self.flight=None;
+                self.nav.stop();
+                self.mining = mining::Search::new(a.b("allowBreak").unwrap_or(self.extra.settings.allow_break));
                 self.nav_task = Some(NavTask::Mine { blocks: blocks.clone(), quantity: a.i("quantity").unwrap_or(1).clamp(1, 4096) as u32, mined: 0, target: None, mined_at: Vec::new(), collecting: None });
                 Json::obj().with("mining", blocks)
             }
             "baritone.clear_area" => err("use_job", "Start area clearing with agent.job_start {tool:\"baritone.clear_area\", arguments:{from,to}, requestId}"),
             "baritone.cancel" => {
+                self.end_campaign("cancelled",s);
+                self.extra.cancel();
+                self.end_mission("cancelled",s);
+                self.flight=None;
                 self.nav.stop();
                 self.nav_task = None;
                 Json::obj().with("cancelled", true)
             }
             "baritone.get_status" => {
-                let mut st = self.nav.status();
+                let mut st = self.nav.status().with("paused",self.extra.paused);
+                if let Some(e)=&self.extra.expedition {st.set("expedition",e.status()); if !e.finished(){st.set("task",e.status().s("tool").unwrap_or("expedition"));st.set("state","moving");}}
+                if let Some(e)=&self.extra.builder {st.set("builder",e.status()); if !e.finished(){st.set("task","baritone.build");st.set("state","moving");}}
+                if let Some(f)=&self.flight {st.set("flight",f.status());}
                 st.set(
                     "task",
                     match &self.nav_task {
@@ -517,12 +613,11 @@ impl Brain {
                 }
                 st
             }
+            "combat.configure"=>self.combat.configure(a.s("mode"),a.s("style")).unwrap_or_else(|m|err("invalid_arguments",m)),
             "combat.get_consent" => {
                 let player = a.s("player").unwrap_or("");
-                let trusted = self.trust.trusted(Some(player), None);
-                let is_self = player.eq_ignore_ascii_case(&s.player_name);
-                let granted = self.consent.allows(now, player);
-                let auth = assess(trusted, is_self, granted);
+                let target=if let Some(id)=a.s("uuid"){TargetSpec::Entity(id.into())}else{TargetSpec::Player(player.into())};
+                let auth=self.authorize_target(&target,s);
                 Json::obj()
                     .with("player", player)
                     .with("targetTrusted", auth.target_trusted)
@@ -584,7 +679,7 @@ impl Brain {
                 if s.food >= 20 && !s.creative {
                     return Json::obj().with("ate", false).with("reason", "food bar is full");
                 }
-                let best = (0..s.inventory.len()).filter_map(|i| s.item(i).and_then(|it| inventory::food_value(&it.id).map(|(n, _)| (i, n)))).max_by_key(|(_, n)| *n);
+                let best = (0..s.inventory.len()).filter_map(|i| s.item(i).filter(|it|it.short()!="chicken").and_then(|it| inventory::food_value(&it.id).map(|(n, _)| (i, n)))).max_by_key(|(_, n)| *n);
                 let Some((i, _)) = best else { return err("no_food", "No food in the inventory") };
                 let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
                 self.pending_inventory.extend(ops);
@@ -634,6 +729,8 @@ impl Brain {
                 Json::obj().with("feet", f.arr()).with("onGround", s.on_ground).with("blocks", out)
             }
             _ => {
+                if let Some(r)=self.extra_tool(tool,a,s,world){return r;}
+                if let Some(r)=crate::observations::query(tool,a,s,world,&self.events){return r;}
                 let mut r = discovery::discover(&catalog(), &Json::obj().with("name", tool).with("compact", true));
                 r.set("error", "unknown_tool");
                 r.set("requested", tool);
@@ -646,8 +743,8 @@ impl Brain {
         let now = s.millis;
         let target = if tool == "combat.start_entity" || (tool == "combat.engage" && a.s("uuid").is_some()) {
             match a.s("uuid") {
-                Some(u) => TargetSpec::Entity(u.to_string()),
-                None => return err("invalid_arguments", "uuid is required"),
+                Some(u) if !u.trim().is_empty() => TargetSpec::Entity(if u.len()==36 {u.replace('-',"")}else{u.to_string()}),
+                _ => return err("invalid_arguments", "uuid is required"),
             }
         } else {
             match a.s("player") {
@@ -655,14 +752,9 @@ impl Brain {
                 _ => return err("invalid_arguments", "player is required"),
             }
         };
-        if let TargetSpec::Player(p) = &target {
-            let trusted = self.trust.trusted(Some(p), None);
-            let is_self = p.eq_ignore_ascii_case(&s.player_name);
-            let granted = self.consent.allows(now, p);
-            let auth = assess(trusted, is_self, granted);
-            if !auth.permitted_by_trust {
-                return Json::obj().with("error", if is_self { "invalid_target" } else { "consent_required" }).with("instruction", auth.instruction);
-            }
+        let auth=self.authorize_target(&target,s);
+        if !auth.permitted_by_trust {
+            return err(if auth.consent_required {"consent_required"} else {"invalid_target"},auth.instruction).with("instruction",auth.instruction);
         }
         if tool == "combat.engage" {
             if let Some(req) = a.get("requirements") {
@@ -678,6 +770,9 @@ impl Brain {
                 return self.combat.status_json().with("duplicate", true);
             }
         }
+        if a.get("mode").is_some() || a.get("style").is_some() {
+            if let Err(m)=self.combat.configure(a.s("mode"),a.s("style")){return err("invalid_arguments",m);}
+        }
         let order = CombatOrder {
             request_id,
             target: target.clone(),
@@ -688,19 +783,17 @@ impl Brain {
             kills: 0,
             allow_aerial: a.b("allowAerial").unwrap_or(true),
         };
-        self.nav.stop();
-        self.nav_task = None;
         self.combat.start(order);
         let cursor = self.event("combat_started", Json::obj().with("target", target.to_json()));
         self.combat.status_json().with("afterEventId", cursor.saturating_sub(1)).with("epoch", self.events.epoch.as_str())
     }
 
-    fn job_start(&mut self, a: &Json, s: &Snapshot) -> Json {
+    fn job_start(&mut self, a: &Json, s: &Snapshot,world:&dyn BlockView) -> Json {
         let tool = a.s("tool").unwrap_or("");
         let args = a.get("arguments").cloned().unwrap_or(Json::obj());
         let request_id = a.s("requestId").unwrap_or("");
         if tool != "baritone.clear_area" {
-            return err("unsupported_job", "This build runs baritone.clear_area as a job; player.eat is immediate; crafting, smelting and stations are not ported yet");
+            return self.start_work(tool,&args,request_id,s,world);
         }
         let (Some(from), Some(to)) = (corner(&args, "from"), corner(&args, "to")) else {
             return err("invalid_arguments", "from and to: {x,y,z}");
@@ -712,7 +805,8 @@ impl Brain {
                 Ok(c) => {
                     self.nav.stop();
                     self.nav_task = None;
-                    self.clear = Some((job.id.clone(), c));
+                    self.flight=None;
+                self.clear = Some((job.id.clone(), c));
                     self.event("job_started", Json::obj().with("id", job.id.as_str()).with("tool", tool));
                     job.to_json(false)
                 }
@@ -727,6 +821,12 @@ impl Brain {
     pub fn stop_all(&mut self, reason: &str) {
         self.nav.stop();
         self.nav_task = None;
+        self.flight=None;
+        self.pending_select=None;
+        self.pending_look=None;
+        self.pending_respawn=false;
+        if let Some(s)=self.last.clone(){self.end_campaign(reason,&s);self.end_mission(reason,&s);self.cancel_work(&s,reason);}
+        self.extra.cancel();
         self.combat.stop_all(reason);
         let now = self.now();
         if let Some((jid, mut c)) = self.clear.take() {
@@ -785,8 +885,11 @@ impl Brain {
     /// "leave the player's inputs alone").
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
         self.last = Some(s.clone());
+        self.campaign_tick(s,world);
         let now = s.millis;
+        if self.mission.as_ref().is_some_and(|m|m.expired(s)) { self.end_mission("timeout",s); }
         if s.in_world != self.was_in_world {
+            if !s.in_world {self.stop_all("world_left");self.workshop=Workshop::default();self.consent.clear();}
             self.was_in_world = s.in_world;
             self.event(if s.in_world { "world_joined" } else { "world_left" }, Json::obj().with("dimension", s.dimension.as_str()));
         }
@@ -796,7 +899,7 @@ impl Brain {
         if s.dead != self.was_dead {
             self.was_dead = s.dead;
             if s.dead {
-                self.nav.stop();
+                if self.campaign.is_none(){ self.stop_all("death"); }
                 self.event("danger_died", Json::obj().with("position", s.pos.arr()));
             }
         }
@@ -820,13 +923,13 @@ impl Brain {
         let mut c = self.arbitrate(s, world);
 
         // Queued one-shot actions ride along with whatever drives the player.
-        if c.inventory.is_empty() {
-            if let Some(op) = self.pending_inventory.pop_front() {
-                c.inventory.push(op);
-                c.active = true;
-            }
+        // One-shot plans must be submitted together. The adapter paces clicks
+        // across the open-menu and inventory synchronization ticks.
+        if c.inventory.is_empty() && !self.pending_inventory.is_empty() && self.reflexes.active.is_none() {
+            c.inventory.extend(self.pending_inventory.drain(..));
+            c.active = true;
         }
-        if let Some(sel) = self.pending_select.take() {
+        if c.inventory.is_empty() && let Some(sel) = self.pending_select.take() {
             c.select.get_or_insert(sel);
             c.active = true;
         }
@@ -869,6 +972,14 @@ impl Brain {
         if s.dead {
             return Controls::idle();
         }
+        // Re-resolve the target on arrival and after revocation or expiry.
+        if let Some(target)=self.combat.order.as_ref().map(|o|o.target.clone()) {
+            if !self.authorize_target(&target,s).permitted_by_trust {
+                self.combat.stop(true,"consent_required");
+                self.event("combat_consent_lost",target.to_json());
+            }
+        }
+        if let Some(c)=self.mission_escape(s,world){return c;}
         // 2. Combat.
         let combat = self.combat.tick(s, world, &TrustView(&self.trust));
         for (kind, data) in std::mem::take(&mut self.combat.events) {
@@ -881,6 +992,7 @@ impl Brain {
         if let Some((since, food, slot)) = self.eating {
             if s.food > food || now.saturating_sub(since) > 6000 {
                 self.eating = None;
+                if let Some(id)=self.eat_job.take(){self.finish_work(&id,s.food>food,Json::obj().with("ate",s.food>food).with("food",s.food));}
                 self.event(if s.food > food { "ate" } else { "eat_failed" }, Json::obj().with("food", s.food));
             } else if slot.is_some_and(|i| i != s.selected) {
                 return Controls { select: slot, active: true, ..Controls::idle() };
@@ -888,7 +1000,22 @@ impl Brain {
                 // Wait for the staged inventory swap before using the main hand.
                 return Controls { active: true, ..Controls::idle() };
             } else {
-                return Controls { use_hold: true, active: true, ..Controls::idle() };
+                // After smelting, use on the same crosshair opens the furnace again.
+                // Aim above the work surface for one tick before pressing use.
+                if s.pitch > -55.0 && !s.using_item {
+                    return Controls { pitch:Some(-65.0),active:true,..Controls::idle() };
+                }
+                return Controls { pitch:Some(-65.0),use_hold: true, active: true, ..Controls::idle() };
+            }
+        }
+        if self.workshop.busy(){return self.work_tick(s,world);}
+        if self.extra.paused {return Controls::idle();}
+        if let Some(c)=self.extra_tick(s,world){return c;}
+        if let Some(f)=&mut self.flight {
+            if !f.finished() {
+                let c=f.tick(s,world);
+                if f.finished(){let status=f.status();self.event("flight_ended",status);}
+                return c;
             }
         }
         // 4. Detached job: area clearing.
@@ -907,6 +1034,13 @@ impl Brain {
             } else {
                 return Controls::idle();
             }
+        }
+        if self.mission.is_some() {
+            self.mission_tick(s,world);
+            if self.eating.is_some() || self.workshop.busy(){return Controls::idle();}
+        }
+        if self.campaign.is_none() && self.mission.is_none() && self.nav_task.is_none() && self.combat.order.is_none() {
+            if let Some(c)=self.module_tick(s,world){return c;}
         }
         // 5. Navigation tasks.
         self.navigate(s, world)
@@ -959,9 +1093,7 @@ impl Brain {
                     };
                     if !blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) {
                         if !b.is_air() {
-                            self.nav.stop();
-                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
-                            return Controls::idle();
+                            return self.reject_mine_target(t, "source changed");
                         }
                         mined += 1;
                         mined_at.push(t);
@@ -972,14 +1104,6 @@ impl Brain {
                         self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
                         self.nav.stop();
                         return Controls::idle();
-                    }
-                    if !self.nav.active() {
-                        if let NavState::Failed(why) = &self.nav.state {
-                            let why = why.clone();
-                            self.trace("mine_target_unreachable", Json::obj().with("pos", t.arr()).with("reason", why));
-                            self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: None });
-                            return Controls::idle();
-                        }
                     }
                     return self.mine_block(s, world, t);
                 }
@@ -992,9 +1116,11 @@ impl Brain {
                 let drop = nearest_drop(s, &mined_at);
                 let gave_up = now.saturating_sub(since) > 15_000;
                 if let Some(d) = drop.filter(|_| !gave_up) {
-                    let goal = d.pos.block();
+                    // The item cell can be too low to stand in (a log under a
+                    // canopy). Approach an open neighbor within pickup range.
+                    let goal = pickup_position(world,d.pos);
                     if walking_to != Some(goal) || !self.nav.active() {
-                        self.nav.start(Goal::Block(goal), NavSettings::default());
+                        self.nav.start(Goal::Block(goal), NavSettings {allow_break:false,allow_place:false,..Default::default()});
                     }
                     self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: Some((since, Some(goal))) });
                     if matches!(self.nav.state, NavState::Failed(_)) {
@@ -1030,7 +1156,7 @@ impl Brain {
                         for dx in -24..=24 {
                             let p = f.offset(dx, dy, dz);
                             if let Some(b) = world.block(p) {
-                                if blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) {
+                                if b.breakable() && !b.dangerous && blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) && !self.mining.rejected.contains(&p) {
                                     let d = p.dist_sqr(f);
                                     if best.is_none_or(|(bd, _)| d < bd) {
                                         best = Some((d, p));
@@ -1042,9 +1168,9 @@ impl Brain {
                 }
                 match best {
                     Some((_, p)) => {
-                        self.nav.start(Goal::GetTo(p), NavSettings::default());
+                        self.nav.start(Goal::GetTo(p), self.mining.settings.clone());
                         self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: Some(p), mined_at, collecting: None });
-                        self.nav.tick(s, world)
+                        self.mine_block(s, world, p)
                     }
                     None => {
                         self.nav_task = None;
@@ -1055,34 +1181,23 @@ impl Brain {
             }
         }
     }
+}
 
-    /// Mine one block: walk into reach, then hold attack while looking at it.
-    fn mine_block(&mut self, s: &Snapshot, world: &dyn BlockView, t: BlockPos) -> Controls {
-        let eye = s.eye();
-        if t.center().distance(eye) <= 4.2 {
-            self.nav.stop();
-            let mut c = Controls { active: true, ..Controls::idle() };
-            if let Some(info) = world.block(t) {
-                if let Some(i) = inventory::best_tool_for(s, &info) {
-                    if i != s.selected as usize {
-                        let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
-                        c.select = sel;
-                        c.inventory = ops;
-                        return c;
-                    }
-                }
+fn pickup_position(world:&dyn BlockView, drop:Vec3)->BlockPos {
+    let p=drop.block();
+    let mut candidates=Vec::new();
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let q=p.offset(dx,0,dz);
+            let offset=q.bottom_center().sub(drop);
+            if offset.x.abs()<=1.25 && offset.z.abs()<=1.25
+                && world.block(q.down()).is_some_and(|b|b.standable())
+                && [q,q.up()].iter().all(|cell|world.block(*cell).is_some_and(|b|b.passable() && !b.dangerous)) {
+                candidates.push(q);
             }
-            let (yaw, pitch) = crate::geom::look_angles(eye, t.center());
-            c.yaw = Some(yaw);
-            c.pitch = Some(pitch);
-            c.attack_hold = true;
-            return c;
         }
-        if !self.nav.active() {
-            self.nav.start(Goal::GetTo(t), NavSettings::default());
-        }
-        self.nav.tick(s, world)
     }
+    candidates.into_iter().min_by(|a,b|a.bottom_center().distance_sqr(drop).total_cmp(&b.bottom_center().distance_sqr(drop))).unwrap_or(p)
 }
 
 /// A dropped item entity lying within 4 blocks of one of `mined_at`.
@@ -1121,6 +1236,9 @@ mod tests {
         assert_eq!(select.select, Some(3));
         assert!(!select.use_hold);
         sim.apply(&select);
+        let aim=b.tick(&sim.snapshot(), &sim.world);
+        assert!(!aim.use_hold && aim.pitch.is_some());
+        sim.apply(&aim);
         assert!(b.tick(&sim.snapshot(), &sim.world).use_hold);
     }
 
