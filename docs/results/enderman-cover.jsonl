@@ -1,0 +1,16 @@
+{"event":"start","kit":{"cooked_beef":12,"iron_axe":1,"iron_boots":1,"iron_chestplate":1,"iron_helmet":1,"iron_leggings":1,"iron_sword":1,"shield":1},"blazeOnly":false,"extraBlaze":false,"openField":false,"cover":true,"build":"native-7ec3f5b-e44e542c3abf"}
+{"event":"duel","pos":[-5.5,112.41999998688698,0.5],"movement":"orbiting","hp":20,"attacks":0}
+{"event":"duel","pos":[-5.5,112,0.5],"movement":"low_cover","hp":20,"attacks":1}
+{"event":"duel","pos":[-4.624138715861272,112,-0.5770188819063381],"movement":"hold_range","hp":20,"attacks":1}
+{"event":"duel","pos":[-3.917398874906751,112,-1.1055443414993569],"movement":"low_cover","hp":16.220001220703125,"attacks":2}
+{"event":"duel","pos":[-3.6600530944087817,112,-1.35144730717903],"movement":"low_cover","hp":17.220001220703125,"attacks":2}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":18.220001220703125,"attacks":2}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":19.220001220703125,"attacks":2}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":20,"attacks":3}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":20,"attacks":4}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":20,"attacks":5}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"hold_range","hp":20,"attacks":5}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"low_cover","hp":20,"attacks":6}
+{"event":"duel","pos":[-3.5780594576522855,112,-1.3945001444175849],"movement":"idle","hp":20,"attacks":7}
+{"event":"cover_duel_verified","health":20,"target":70}
+{"event":"restored","dimension":"minecraft:overworld"}

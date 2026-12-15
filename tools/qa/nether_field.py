@@ -118,6 +118,9 @@ class Trial:
         self.command("difficulty", NETHER, "The difficulty is Normal")
         emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze,
              openField=self.open_field, cover=self.cover)
+        self.spawn_mobs()
+
+    def spawn_mobs(self):
         if not self.blaze_only:
             self.summon("enderman", -8, -5)
             self.summon("enderman", -8, 5)
@@ -260,6 +263,65 @@ class Trial:
             self.cleanup()
 
 
+class CoverDuel(Trial):
+    """Direct combat regression independent of rod and pearl rolls. No eye credit."""
+    def __init__(self, epoch):
+        super().__init__(epoch, False, cover=True)
+        self.ordered = False
+
+    def spawn_mobs(self):
+        # Start outside the overhang, facing an unmodified Enderman in
+        # melee range. It is free to walk, teleport or attack.
+        self.command("tp @s -5.5 112 0.5 90 0", NETHER)
+        self.summon("enderman", -7)
+
+    def stop(self):
+        if self.ordered:
+            self.guard()
+            call("combat.stop")
+            self.ordered = False
+        super().stop()
+
+    def fight(self, seconds):
+        self.playing = True
+        self.guard(NETHER)
+        state = call("game.get_state")
+        check(state["position"][0] < -5, "must start outside the overhang")
+        targets = [e for e in state["entities"] if e["type"] == "minecraft:enderman"
+                   and not e["player"] and e["distance"] <= 9]
+        check(len(targets) == 1, targets)
+        target = targets[0]
+        prior = call("combat.get_entity_status")["attacks"]
+        self.guard(NETHER)
+        self.ordered = True
+        start = call("combat.start_entity", uuid=target["uuid"], mode="legit", seconds=seconds)
+        check(start.get("active"), start)
+        deadline = time.monotonic() + seconds
+        inside = False
+        last = None
+        while time.monotonic() < deadline:
+            self.guard(NETHER)
+            s = call("game.get_state")
+            combat = call("combat.get_entity_status")
+            x, y, z = s["position"]
+            active = combat.get("active")
+            mark = (combat.get("movementState"), s["health"], combat["attacks"] - prior)
+            if mark != last:
+                emit("duel", pos=s["position"], movement=mark[0], hp=mark[1], attacks=mark[2])
+                last = mark
+            if (active and combat.get("targetId") == target["id"] and mark[0] == "low_cover"
+                    and 112 <= y < 112.1 and -4.7 <= x < -1.3 and -6.7 <= z < 7.7):
+                inside = True
+            check(not s["dead"], "death")
+            if not active:
+                break
+            time.sleep(.05)
+        self.stop()
+        self.command(f"execute if score @s {self.objectives['enderman']} matches 1", NETHER, "Test passed")
+        check(inside, "no confirmed sheltered combat")
+        emit("cover_duel_verified", health=s["health"], target=target["id"])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epoch", required=True)
@@ -267,6 +329,12 @@ if __name__ == "__main__":
     parser.add_argument("--extra-blaze", action="store_true", help="start under pressure from a second blaze")
     parser.add_argument("--open-field", action="store_true", help="47×47 room with two additional Endermen")
     parser.add_argument("--cover", action="store_true", help="also require fighting under a two-block overhang")
+    parser.add_argument("--cover-duel", action="store_true", help="separate single-Enderman shelter test without an eye goal")
     parser.add_argument("--seconds", type=int, default=50, choices=range(10, 181), metavar="10..180")
     args = parser.parse_args()
-    Trial(args.epoch, args.blaze_only, args.extra_blaze, args.open_field, args.cover).run(args.seconds)
+    if args.cover_duel:
+        if args.blaze_only or args.extra_blaze or args.open_field or args.cover:
+            parser.error("--cover-duel is a standalone scenario")
+        CoverDuel(args.epoch).run(args.seconds)
+    else:
+        Trial(args.epoch, args.blaze_only, args.extra_blaze, args.open_field, args.cover).run(args.seconds)

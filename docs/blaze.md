@@ -37,3 +37,9 @@ For the separate one-eye milestone, omit both blaze flags and allow a longer dea
 ## One-eye field test
 
 With `--open-field --seconds 68`, a 47×47 chamber starts with one blaze and four Endermen. [Three consecutive trials](results/nether-eyes.jsonl) on the volley-jump build produced one success. The first blaze dropped no visible rod. Two Endermen overwhelmed the bot in the second run. In the third, the bot collected a rod at 15.21 seconds and a pearl at 29.16 seconds. It moved clear of another Enderman, crafted powder and finished with one verified eye, one spare powder and 20 HP at 31.86 seconds. The lab returned to the Overworld after all three trials.
+
+## Enderman cover regression
+
+Run `--cover-duel --seconds 25` with the same lab and epoch safeguards. A single unmodified Enderman starts in melee range. The bot starts outside an existing two-block-high overhang. A pass requires observed combat under that roof and a server-confirmed Enderman kill. [Live trace](results/enderman-cover.jsonl) shows the bot backing inside, taking damage to 16.22 HP and recovering to 20 HP during the fight.
+
+This direct test isolates movement. In three separate `--open-field --cover` trials on the same build, the combined requirement of a crafted eye and observed fighting under cover failed all three times. Two produced no visible rod. The other produced an eye at 40.49 seconds away from cover. The controller uses nearby overhangs and does not build a shelter.
