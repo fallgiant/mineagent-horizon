@@ -46,8 +46,25 @@ pub mod feed {
         pub crystals: Vec<(u32,[f64;3])>,
         pub eyes: Vec<(u32, [f64; 3], [f64; 3])>,
         pub players: Vec<(u32,u128,String)>,
+        pub ride: Option<Ride>,
         /// Bumped on every publish, so a reader can tell a live feed from a stale one.
         pub serial: u64,
+    }
+
+    #[derive(Clone)]
+    pub struct Ride {
+        pub dimension: String,
+        pub mounted: Option<u32>,
+        pub boats: Vec<Boat>,
+    }
+
+    #[derive(Clone)]
+    pub struct Boat {
+        pub id: u32,
+        pub kind: String,
+        pub position: [f64; 3],
+        pub velocity: [f64; 3],
+        pub yaw: f32,
     }
 
     /// The local player's air, fluid and motion state, which the mod API reads only on servers.
@@ -113,10 +130,10 @@ pub mod feed {
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>, eyes: Vec<(u32, [f64; 3], [f64; 3])>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>, eyes: Vec<(u32, [f64; 3], [f64; 3])>, ride: Option<Ride>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial, eyes });
+        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial, eyes, ride });
     }
 
     pub fn read() -> Option<Feed> {
@@ -171,6 +188,7 @@ struct State {
     inv_queue: VecDeque<InvOp>,
     /// New inventory requests wait until the feed reaches this publish.
     inv_settle_serial: u64,
+    ride_serial: u64,
     opened_inventory: bool,
     fall_start_y: Option<f64>,
     was_active: bool,
@@ -306,6 +324,7 @@ impl State {
             inv_menu: None,
             inv_queue: VecDeque::new(),
             inv_settle_serial: 0,
+            ride_serial: 0,
             opened_inventory: false,
             fall_start_y: None,
             was_active: false,
@@ -398,6 +417,53 @@ fn crafting_recipes(host: &dyn ClientHost) -> Arc<Vec<RecipeInfo>> {
     }).collect())
 }
 
+// The client tick lead publishes once per step. Ignore repeated samples and
+// dimension transitions so stale dismounts cannot trigger another use click.
+fn observe_ride(s: &mut Snapshot, f: &feed::Feed, serial: &mut u64) {
+    if f.serial == *serial { return; }
+    *serial = f.serial;
+    let Some(ride) = f.ride.as_ref().filter(|r| !s.dimension.is_empty() && r.dimension == s.dimension) else {
+        return;
+    };
+    for boat in &ride.boats {
+        let Ok(id) = i32::try_from(boat.id) else { continue };
+        let pos = Vec3::from_arr(boat.position);
+        let vel = Vec3::from_arr(boat.velocity);
+        if !pos.is_finite() || !vel.is_finite() || pos.distance(s.pos) > ENTITY_RADIUS { continue; }
+        // Prefer the current SDK pose when both channels name this hull.
+        // Ignore an old feed id already reused by a different entity.
+        if let Some(e) = s.entities.iter_mut().find(|e| e.id == id) {
+            if e.kind.is_empty() || matches!(e.kind.as_str(), "minecraft:boat" | "minecraft:chest_boat") {
+                e.kind.clone_from(&boat.kind);
+            }
+            if e.kind != boat.kind { continue; }
+            if e.width <= 0. { e.width = 1.375; }
+            if e.height <= 0. { e.height = 0.5625; }
+        } else {
+            // Vanilla AbstractBoat dimensions apply to all wood and raft variants.
+            s.entities.push(EntityInfo {
+                id, uuid: id.to_string(), kind: boat.kind.clone(), pos, vel,
+                width: 1.375, height: 0.5625, alive: true, ..Default::default()
+            });
+        }
+        if ride.mounted == Some(boat.id) {
+            s.vehicle = Some(boat.kind.clone());
+            s.vehicle_yaw = boat.yaw.is_finite().then_some(boat.yaw);
+        }
+    }
+    if let Some(mounted) = ride.mounted {
+        let Ok(id) = i32::try_from(mounted) else { return };
+        s.vehicle_id = Some(id);
+        if s.vehicle.is_none() {
+            s.vehicle = s.entity(id).map(|e| e.kind.clone()).filter(|kind| !kind.is_empty());
+        }
+        // A passenger update can precede the tracked entity. Do not infer
+        // an empty seat or borrow the identity of the nearest boat.
+        if s.vehicle.is_none() { return; }
+    }
+    s.vehicle_observed = true;
+}
+
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     let mut s = Snapshot { millis: st.wall0 + st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
     s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
@@ -406,10 +472,14 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     let screen = current.as_ref().map(|sc| sc.id.clone());
     s.screen_open = screen.is_some();
     s.screen = screen.clone();
-    let Some(player) = host.local_player() else { return s };
+    let Some(player) = host.local_player() else {
+        st.ride_serial = feed::serial();
+        return s;
+    };
     let me = player.entity();
     let Some(pos) = me.position(host) else { return s };
     s.in_world = true;
+    if st.recipe_epoch != Some(me.epoch()) { st.ride_serial = feed::serial(); }
     s.menu = menu_view(host, current.and_then(|sc| sc.menu));
     s.recipes = st.last.as_ref().filter(|l| st.recipe_epoch == Some(me.epoch()) && !l.recipes.is_empty())
         .map(|l| Arc::clone(&l.recipes)).unwrap_or_else(|| crafting_recipes(host));
@@ -582,6 +652,7 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             s.entities.push(info);
         }
         if let Some(feed)=fed.as_ref() {
+            observe_ride(&mut s, feed, &mut st.ride_serial);
             if let Some(root) = feed.dragon_id.filter(|id| *id != 0 && *id <= i32::MAX as u32 - 8) {
                 track_dragon_parts(&mut s.entities, root as i32);
             }
@@ -941,6 +1012,7 @@ impl Hooks for Mod {
             st.inv_menu = None;
             st.opened_inventory = false;
             st.last = None;
+            st.ride_serial = feed::serial();
         });
     }
 
@@ -973,7 +1045,10 @@ impl Hooks for Mod {
                             r.set("course", feed::course(action));
                         }
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
-                        r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
+                        r.set("adapter", Json::obj().with("held", held.join(","))
+                            .with("vehicleObserved", s.vehicle_observed).with("vehicle", s.vehicle.clone())
+                            .with("vehicleId", s.vehicle_id).with("vehicleYaw", s.vehicle_yaw)
+                            .with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
                             "motion",
                             format!("velY={:.2} fall={:.1} ground={} lava={} water={} fire={} air={}", s.vel.y, s.fall_distance, s.on_ground, s.in_lava, s.in_water, s.on_fire, s.air),
                         ));
@@ -1068,6 +1143,50 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ride_observation_requires_new_matching_feed_and_exact_passenger_id() {
+        let snapshot = || Snapshot { dimension: "minecraft:overworld".into(), yaw: 13., ..Default::default() };
+        let hull = |id, x, yaw| feed::Boat {
+            id, position: [x, 0., 0.], velocity: [0., 0., 0.1], yaw, kind: "minecraft:oak_boat".into(),
+        };
+        let mut f = feed::Feed {
+            serial: 1,
+            ride: Some(feed::Ride {
+                dimension: "minecraft:overworld".into(), mounted: Some(8),
+                boats: vec![hull(7, 0., 0.), hull(8, 1., -78.), hull(9, 64., 45.)],
+            }),
+            ..Default::default()
+        };
+        let mut serial = 0;
+        let mut s = snapshot();
+        s.entities.push(EntityInfo { id: 7, kind: "minecraft:boat".into(), ..Default::default() });
+        observe_ride(&mut s, &f, &mut serial);
+        assert!(s.vehicle_observed);
+        assert_eq!(s.vehicle.as_deref(), Some("minecraft:oak_boat"));
+        assert_eq!((s.vehicle_id, s.vehicle_yaw), (Some(8), Some(-78.)));
+        assert_eq!(s.entities.len(), 2);
+        assert_eq!(s.entity(7).unwrap().kind, "minecraft:oak_boat");
+        assert_eq!(s.entity(8).unwrap().width, 1.375);
+        let mut s = snapshot();
+        observe_ride(&mut s, &f, &mut serial);
+        assert!(!s.vehicle_observed && s.entities.is_empty());
+        f.serial += 1;
+        f.ride.as_mut().unwrap().mounted = Some(12);
+        let mut s = snapshot();
+        observe_ride(&mut s, &f, &mut serial);
+        assert!(!s.vehicle_observed && s.vehicle_id == Some(12) && s.vehicle_yaw.is_none());
+        f.serial += 1;
+        f.ride.as_mut().unwrap().mounted = None;
+        let mut s = snapshot();
+        observe_ride(&mut s, &f, &mut serial);
+        assert!(s.vehicle_observed && s.vehicle.is_none() && s.vehicle_id.is_none());
+        f.serial += 1;
+        f.ride.as_mut().unwrap().dimension = "minecraft:the_end".into();
+        let mut s = snapshot();
+        observe_ride(&mut s, &f, &mut serial);
+        assert!(!s.vehicle_observed && s.entities.is_empty());
+    }
 
     #[test]
     fn course_capture_is_lazy_drained_and_bounded() {

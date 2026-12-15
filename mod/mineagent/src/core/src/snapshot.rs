@@ -162,7 +162,12 @@ pub struct Snapshot {
     pub attack_strength: f32,
     /// Ticks for a full attack recharge with the held item.
     pub attack_delay: f32,
+    /// True only for a fresh client observation, including a confirmed dismount.
+    pub vehicle_observed: bool,
     pub vehicle: Option<String>,
+    pub vehicle_id: Option<i32>,
+    /// Mounted boat yaw in degrees, independent of the player's camera.
+    pub vehicle_yaw: Option<f32>,
     pub entities: Vec<EntityInfo>,
     /// Chat received since the last tick.
     pub chat: Vec<ChatLine>,

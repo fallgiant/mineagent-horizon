@@ -87,5 +87,29 @@ fn feed(game: &Game<'_>) {
             players.push((id, uuid, name));
         }
     }
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id, eyes);
+    // A nearby hull is not proof of boarding. Read the client passenger
+    // relationship directly, including an observed empty seat after leaving.
+    let ride = game.player.as_ref().map(|p| {
+        let mut boats = ::std::vec::Vec::new();
+        for b in game.boats.iter() {
+            let dx = b.position.x - p.position.x;
+            let dy = b.position.y - p.position.y;
+            let dz = b.position.z - p.position.z;
+            if dx * dx + dy * dy + dz * dz <= 48.0 * 48.0 || game.riding == Some(b.id) {
+                boats.push(mod_mineagent::feed::Boat {
+                    id: b.id,
+                    kind: b.entity_type(),
+                    position: [b.position.x, b.position.y, b.position.z],
+                    velocity: [b.velocity.x, b.velocity.y, b.velocity.z],
+                    yaw: b.yaw,
+                });
+            }
+        }
+        mod_mineagent::feed::Ride {
+            dimension: game.dim.id().to_string(),
+            mounted: game.riding,
+            boats,
+        }
+    });
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id, eyes, ride);
 }
