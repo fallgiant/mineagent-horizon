@@ -12,6 +12,8 @@ pub mod combat;
 pub mod discovery;
 pub mod fleet_policy;
 pub mod geom;
+pub mod interact;
+pub mod workshop;
 pub mod inventory;
 pub mod json;
 pub mod path;

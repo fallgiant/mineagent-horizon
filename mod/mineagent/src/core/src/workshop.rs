@@ -1,0 +1,1623 @@
+//! Workstation jobs, ported from the fleet revision's `CraftingController` and
+//! `StationController` (2026-12-15): `crafting.craft`, `furnace.smelt`, `station.open` and
+//! `station.leave`. They run in the brain's detached job lane, one at a time.
+//!
+//! Ownership: a station counts as the helper's only after a confirmed placement (a server block
+//! update at the site plus the carried stack going down by one, see `interact::Receipt`). Only
+//! owned stations are broken and picked up during cleanup; borrowed ones are left in place.
+//! `privateFurnace` skips nearby furnaces; a furnace that turns out to be occupied is closed
+//! untouched, with one fallback to a carried furnace, else `furnace_occupied_contents_preserved`.
+
+use crate::blocks::BlockView;
+use crate::geom::BlockPos;
+use crate::interact::{self, Receipt};
+use crate::inventory::normalize;
+use crate::json::Json;
+use crate::snapshot::{Action, Controls, InvOp, Item, MenuView, RecipeInfo, Snapshot};
+use std::collections::BTreeMap;
+
+pub const TOOLS: &[&str] = &["crafting.craft", "furnace.smelt", "station.open", "station.leave"];
+
+pub const STATIONS: &[&str] = &[
+    "minecraft:crafting_table",
+    "minecraft:furnace",
+    "minecraft:blast_furnace",
+    "minecraft:smoker",
+    "minecraft:stonecutter",
+    "minecraft:smithing_table",
+    "minecraft:anvil",
+    "minecraft:brewing_stand",
+    "minecraft:loom",
+    "minecraft:cartography_table",
+    "minecraft:chest",
+    "minecraft:barrel",
+];
+
+/// What one tick of a job asks for.
+pub enum Step {
+    /// Drive the player with these controls.
+    Run(Controls),
+    /// Nothing to do this tick (waiting for the server).
+    Wait,
+    /// Finished: (completed, result).
+    Done(bool, Json),
+}
+
+fn result_ok(r: &Json) -> bool {
+    r.get("failure").is_none_or(|f| *f == Json::Null)
+}
+
+// ------------------------------------------------------------------ fuel (FurnacePolicy)
+
+/// Vanilla burn times (ticks) for the fuels automatic selection may use, plus common others.
+pub fn burn_ticks(id: &str) -> Option<u32> {
+    let p = id.strip_prefix("minecraft:").unwrap_or(id);
+    Some(match p {
+        "coal" | "charcoal" => 1600,
+        "coal_block" => 16000,
+        "dried_kelp_block" => 4000,
+        "stick" => 100,
+        "bamboo" => 50,
+        "bamboo_block" | "stripped_bamboo_block" => 300,
+        "lava_bucket" => 20000,
+        "blaze_rod" => 2400,
+        _ if p.ends_with("_planks") || p.ends_with("_log") || p.ends_with("_wood") || p.ends_with("_stem") => 300,
+        _ => return None,
+    })
+}
+
+/// `FurnacePolicy.automaticFuel`: deliberately narrower than everything a furnace takes.
+pub fn automatic_fuel(id: &str, input: &str) -> bool {
+    let Some(p) = id.strip_prefix("minecraft:") else { return false };
+    if id == input {
+        return false;
+    }
+    matches!(p, "coal" | "charcoal" | "coal_block" | "dried_kelp_block" | "stick" | "bamboo" | "bamboo_block" | "stripped_bamboo_block") || p.ends_with("_planks")
+}
+
+/// Prefer covering the whole batch, then the least burn time wasted on the last item.
+pub fn fuel_score(burn: u32, count: u32, required: u32) -> u64 {
+    let capacity = burn as u64 * count as u64;
+    if capacity < required as u64 {
+        return 1_000_000_000 - capacity;
+    }
+    (required as u64).div_ceil(burn as u64) * burn as u64 - required as u64
+}
+
+pub fn choose_fuel(s: &Snapshot, input: &str, smelts: u32) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for it in s.inventory.iter().take(36).flatten() {
+        let id = normalize(&it.id);
+        if !automatic_fuel(&id, input) {
+            continue;
+        }
+        let Some(burn) = burn_ticks(&id) else { continue };
+        let score = fuel_score(burn, s.count(&id), smelts * 200);
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Room for a stack: an empty main-inventory slot or a partial stack of the same item.
+pub fn can_accept(s: &Snapshot, item: &Item) -> bool {
+    let id = normalize(&item.id);
+    s.inventory.iter().take(36).any(|slot| match slot {
+        None => true,
+        Some(it) => normalize(&it.id) == id && it.count + item.count <= 64,
+    })
+}
+
+// ------------------------------------------------------------------ recipes
+
+/// Item counts available for crafting: the inventory plus what already sits in the grid.
+fn available(s: &Snapshot) -> BTreeMap<String, u32> {
+    let mut m = BTreeMap::new();
+    for it in s.inventory.iter().take(36).flatten() {
+        *m.entry(normalize(&it.id)).or_insert(0) += it.count;
+    }
+    if let Some(menu) = s.menu.as_ref().filter(|m| m.is_crafting()) {
+        for i in 1..menu.container.min(10) {
+            if let Some(it) = menu.slot(i) {
+                *m.entry(normalize(&it.id)).or_insert(0) += it.count;
+            }
+        }
+    }
+    m
+}
+
+/// Whether one craft of the recipe can be filled (greedy: each ingredient takes the option
+/// with the most items left).
+pub fn can_craft(recipe: &RecipeInfo, have: &BTreeMap<String, u32>) -> bool {
+    let mut left = have.clone();
+    for options in &recipe.ingredients {
+        let pick = options.iter().map(|o| normalize(o)).filter(|o| left.get(o).copied().unwrap_or(0) > 0).max_by_key(|o| left[o]);
+        match pick {
+            Some(o) => *left.get_mut(&o).unwrap() -= 1,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The recipe for `item`: craftable ones first, then ones that fit the 2x2 grid.
+pub fn find_recipe<'a>(s: &'a Snapshot, item: &str) -> Option<&'a RecipeInfo> {
+    let want = normalize(item);
+    let have = available(s);
+    s.recipes.iter().filter(|r| normalize(&r.result) == want).max_by_key(|r| (can_craft(r, &have), r.fits_2x2(), std::cmp::Reverse(r.id.clone())))
+}
+
+// ------------------------------------------------------------------ one-shot clicks
+
+/// Click once: keep aiming (from `make`) until the click goes out, then only aim.
+#[derive(Default, Clone, Debug)]
+struct OnceClick {
+    clicked: bool,
+}
+
+impl OnceClick {
+    fn run(&mut self, mut c: Controls) -> Controls {
+        if self.clicked {
+            c.use_click = false;
+        } else if c.use_click {
+            self.clicked = true;
+        }
+        c
+    }
+}
+
+// ------------------------------------------------------------------ stations
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operation {
+    Open,
+    Smelt,
+    Leave,
+}
+
+impl Operation {
+    fn name(self) -> &'static str {
+        match self {
+            Operation::Open => "open",
+            Operation::Smelt => "smelt",
+            Operation::Leave => "leave",
+        }
+    }
+}
+
+/// Helper-owned stations by `dimension:x,y,z`, kept across jobs.
+#[derive(Default, Clone, Debug)]
+pub struct Ledger {
+    pub owned: BTreeMap<String, String>,
+}
+
+impl Ledger {
+    pub fn key(dimension: &str, p: BlockPos) -> String {
+        format!("{dimension}:{},{},{}", p.x, p.y, p.z)
+    }
+    pub fn mark(&mut self, dimension: &str, p: BlockPos, item: &str) {
+        self.owned.insert(Self::key(dimension, p), normalize(item));
+    }
+    pub fn owns(&self, dimension: &str, p: BlockPos) -> bool {
+        self.owned.contains_key(&Self::key(dimension, p))
+    }
+    pub fn release(&mut self, dimension: &str, p: BlockPos) {
+        self.owned.remove(&Self::key(dimension, p));
+    }
+    pub fn to_json(&self) -> Json {
+        Json::Arr(self.owned.iter().map(|(k, v)| Json::obj().with("location", k.as_str()).with("item", v.as_str())).collect())
+    }
+}
+
+fn block_is(world: &dyn BlockView, p: BlockPos, item: &str) -> bool {
+    world.block(p).is_some_and(|b| normalize(&b.id) == normalize(item))
+}
+
+fn furnace_lit(world: &dyn BlockView, p: BlockPos) -> bool {
+    world.state_string(p).is_some_and(|st| st.contains("lit=true"))
+}
+
+pub struct StationJob {
+    pub op: Operation,
+    pub phase: String,
+    phase_tick: u64,
+    ticks: u64,
+    dimension: String,
+    pub station: String,
+    pub pos: Option<BlockPos>,
+    pub placed: bool,
+    private_furnace: bool,
+    receipt: Option<Receipt>,
+    click: OnceClick,
+    extract: bool,
+    break_owned: bool,
+    input: Option<String>,
+    output: Option<String>,
+    fuel: Option<String>,
+    explicit_fuel: bool,
+    count: u32,
+    starting_output: u32,
+    loaded: bool,
+    cleaning: bool,
+    last_load: u64,
+    starting_station_count: u32,
+    radius: i32,
+    place_if_needed: bool,
+    pub failure: Option<String>,
+    pub events: Vec<(String, Json)>,
+}
+
+impl StationJob {
+    fn base(op: Operation, s: &Snapshot, station: &str) -> Self {
+        StationJob {
+            op,
+            phase: "locating".into(),
+            phase_tick: 0,
+            ticks: 0,
+            dimension: s.dimension.clone(),
+            station: normalize(station),
+            pos: None,
+            placed: false,
+            private_furnace: false,
+            receipt: None,
+            click: OnceClick::default(),
+            extract: false,
+            break_owned: false,
+            input: None,
+            output: None,
+            fuel: None,
+            explicit_fuel: false,
+            count: 0,
+            starting_output: 0,
+            loaded: false,
+            cleaning: false,
+            last_load: 0,
+            starting_station_count: 0,
+            radius: 5,
+            place_if_needed: true,
+            failure: None,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn open(s: &Snapshot, a: &Json) -> Result<Self, (String, String)> {
+        let station = normalize(a.s("station").ok_or(("invalid_arguments".to_string(), "station is required".to_string()))?);
+        if !STATIONS.contains(&station.as_str()) {
+            return Err(("invalid_arguments".into(), format!("Unsupported managed station: {station}")));
+        }
+        let mut j = Self::base(Operation::Open, s, &station);
+        j.radius = a.i("radius").unwrap_or(5).clamp(1, 8) as i32;
+        j.place_if_needed = a.b("placeIfNeeded").unwrap_or(true);
+        Ok(j)
+    }
+
+    pub fn smelt(s: &Snapshot, a: &Json) -> Result<Self, (String, String)> {
+        let input = normalize(a.s("input").ok_or(("invalid_arguments".to_string(), "input is required".to_string()))?);
+        let output = normalize(a.s("output").ok_or(("invalid_arguments".to_string(), "output is required".to_string()))?);
+        let count = a.i("count").unwrap_or(1).clamp(1, 256) as u32;
+        if s.count(&input) < count {
+            return Err(("insufficient_input".into(), format!("Need at least {count} {input}")));
+        }
+        let fuel = match a.s("fuel") {
+            Some(f) => Some(normalize(f)),
+            None => choose_fuel(s, &input, count),
+        };
+        let Some(fuel) = fuel else { return Err(("fuel_not_found".into(), "No furnace fuel found in inventory".into())) };
+        if s.count(&fuel) == 0 || burn_ticks(&fuel).is_none() {
+            return Err(("invalid_fuel".into(), format!("{fuel} is unavailable or not valid furnace fuel")));
+        }
+        let mut j = Self::base(Operation::Smelt, s, "minecraft:furnace");
+        j.explicit_fuel = a.s("fuel").is_some();
+        j.private_furnace = a.b("privateFurnace").unwrap_or(false);
+        j.extract = a.b("cleanupAfter").unwrap_or(true);
+        j.break_owned = j.extract;
+        j.starting_output = s.count(&output);
+        j.events.push(("furnace_started".into(), Json::obj().with("input", input.as_str()).with("output", output.as_str()).with("count", count).with("fuel", fuel.as_str())));
+        j.input = Some(input);
+        j.output = Some(output);
+        j.fuel = Some(fuel);
+        j.count = count;
+        Ok(j)
+    }
+
+    /// `station.leave` for the remembered station (or the open menu).
+    pub fn leave(s: &Snapshot, a: &Json, ledger: &Ledger, last: Option<(BlockPos, String)>) -> Result<Self, (String, String)> {
+        if last.is_none() && s.menu.is_none() {
+            return Err(("no_station".into(), "No managed station is open or remembered".into()));
+        }
+        let (pos, station) = last.map(|(p, st)| (Some(p), st)).unwrap_or((None, String::new()));
+        let mut j = Self::base(Operation::Leave, s, if station.is_empty() { "minecraft:air" } else { &station });
+        j.pos = pos;
+        j.placed = pos.is_some_and(|p| ledger.owns(&s.dimension, p));
+        j.break_owned = a.b("breakIfOwned").unwrap_or(true);
+        let furnace_like = ["furnace", "blast_furnace", "smoker"].iter().any(|f| j.station.ends_with(&format!(":{f}")));
+        j.extract = a.b("extractAll").unwrap_or(j.placed || furnace_like);
+        j.starting_station_count = s.count(&j.station) + if j.placed { 1 } else { 0 };
+        let phase = if s.menu.is_none() { "opening" } else if j.extract { "extracting" } else { "closing" };
+        j.enter(phase);
+        Ok(j)
+    }
+
+    /// Cleanup of a station another job placed (the crafting job's own table).
+    pub fn cleanup_owned(s: &Snapshot, pos: BlockPos, item: &str) -> Self {
+        let mut j = Self::base(Operation::Leave, s, item);
+        j.pos = Some(pos);
+        j.placed = true;
+        j.extract = true;
+        j.break_owned = true;
+        // The station item was already consumed: the verified post-pickup target is +1.
+        j.starting_station_count = s.count(item) + 1;
+        let phase = if s.menu.is_none() { "opening" } else { "extracting" };
+        j.enter(phase);
+        j
+    }
+
+    fn enter(&mut self, phase: &str) {
+        self.phase = phase.to_string();
+        self.phase_tick = self.ticks;
+        self.click = OnceClick::default();
+    }
+
+    fn since(&self) -> u64 {
+        self.ticks - self.phase_tick
+    }
+
+    pub fn status(&self, s: &Snapshot, ledger: &Ledger) -> Json {
+        Json::obj()
+            .with("active", self.phase != "done" && self.phase != "failed")
+            .with("operation", self.op.name())
+            .with("phase", self.phase.as_str())
+            .with("station", self.station.as_str())
+            .with("position", self.pos.map(|p| p.short()))
+            .with("placedByHelper", self.placed)
+            .with("input", self.input.clone())
+            .with("output", self.output.clone())
+            .with("requestedOutput", self.count)
+            .with("collectedOutput", self.output.as_ref().map(|o| s.count(o).saturating_sub(self.starting_output)).unwrap_or(0))
+            .with("ticks", self.ticks)
+            .with("failure", self.failure.clone())
+            .with("ownedStations", ledger.to_json())
+            .with("cleanupPolicy", "extract and verify contents before closing; break and verify pickup only for helper-owned stations")
+    }
+
+    fn finish(&mut self, s: &Snapshot, ledger: &Ledger, phase: &str) -> Step {
+        self.phase = phase.to_string();
+        let mut st = self.status(s, ledger);
+        st.set("active", false);
+        let kind = match (self.op, self.failure.is_none()) {
+            (Operation::Smelt, true) => "furnace_completed",
+            (Operation::Smelt, false) => "furnace_failed",
+            (_, true) => "station_completed",
+            (_, false) => "station_failed",
+        };
+        self.events.push((kind.into(), st.clone()));
+        Step::Done(self.failure.is_none(), st)
+    }
+
+    /// `StationController.fail`: a loaded or placed furnace first goes through cleanup.
+    fn fail(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &Ledger, reason: &str) -> Step {
+        let recoverable = self.op == Operation::Smelt
+            && !self.cleaning
+            && !reason.starts_with("server_refused")
+            && reason != "furnace_occupied_contents_preserved"
+            && reason != "local_player_dead"
+            && !reason.starts_with("inventory_full")
+            && (self.loaded || self.placed && self.pos.is_some_and(|p| block_is(world, p, &self.station)))
+            && !["extracting", "closing", "breaking", "pickup"].contains(&self.phase.as_str());
+        self.failure = Some(reason.to_string());
+        if recoverable {
+            self.cleaning = true;
+            self.extract = true;
+            self.break_owned = true;
+            self.enter("extracting");
+            return Step::Wait;
+        }
+        self.finish(s, ledger, "failed")
+    }
+
+    pub fn cancel(&mut self, s: &Snapshot, ledger: &Ledger, reason: &str) -> Json {
+        self.failure = Some(reason.to_string());
+        match self.finish(s, ledger, "failed") {
+            Step::Done(_, r) => r,
+            _ => Json::Null,
+        }
+    }
+
+    pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        if s.dimension != self.dimension {
+            self.failure = Some("dimension_changed".into());
+            return self.finish(s, ledger, "failed");
+        }
+        if s.dead || s.health <= 0.0 {
+            return self.fail(s, world, ledger, "local_player_dead");
+        }
+        self.ticks += 1;
+        let limit = if self.op == Operation::Smelt { self.count as u64 * 500 + 1200 } else { 1200 };
+        if self.ticks > limit {
+            return self.fail(s, world, ledger, "station_operation_timeout");
+        }
+        if let Some(r) = &mut self.receipt {
+            r.observe(s);
+        }
+        match self.phase.clone().as_str() {
+            "locating" => self.locate_or_place(s, world, ledger),
+            "awaiting_block" => {
+                let pos = self.pos.unwrap();
+                let confirmed = self.receipt.as_ref().is_some_and(|r| r.confirmed(s)) && block_is(world, pos, &self.station);
+                if confirmed {
+                    self.placed = true;
+                    ledger.mark(&self.dimension, pos, &self.station);
+                    self.receipt = None;
+                    self.enter("opening");
+                    Step::Wait
+                } else if self.since() > 40 {
+                    self.fail(s, world, ledger, "station_placement_not_observed")
+                } else {
+                    Step::Run(self.click.run(interact::place_on_floor(s, pos)))
+                }
+            }
+            "opening" => {
+                let Some(pos) = self.pos.filter(|p| block_is(world, *p, &self.station)) else {
+                    return self.fail(s, world, ledger, "station_missing");
+                };
+                if s.menu.is_some() {
+                    self.enter("awaiting_menu");
+                    return Step::Wait;
+                }
+                if !interact::reachable(s, pos) {
+                    return self.fail(s, world, ledger, "station_out_of_reach");
+                }
+                let c = self.click.run(interact::use_block(s, pos));
+                if self.click.clicked {
+                    self.enter("awaiting_menu");
+                } else if self.since() > 40 {
+                    return self.fail(s, world, ledger, "station_open_rejected");
+                }
+                Step::Run(c)
+            }
+            "awaiting_menu" => match &s.menu {
+                Some(m) => {
+                    match self.op {
+                        Operation::Open => {
+                            self.events.push(("station_opened".into(), Json::obj().with("station", self.station.as_str()).with("menu", m.kind.as_str())));
+                            return self.finish(s, ledger, "opened");
+                        }
+                        Operation::Smelt if m.is_furnace() => {
+                            let next = if self.cleaning { "extracting" } else if self.loaded { "smelting" } else { "loading" };
+                            self.enter(next);
+                        }
+                        Operation::Leave => self.enter("extracting"),
+                        _ if self.since() > 40 => return self.fail(s, world, ledger, "unexpected_station_menu"),
+                        _ => {}
+                    }
+                    Step::Wait
+                }
+                None => {
+                    if self.since() > 10 {
+                        self.enter("opening");
+                    }
+                    Step::Wait
+                }
+            },
+            "loading" => self.load(s, world, ledger),
+            "smelting" => self.smelt_tick(s, world, ledger),
+            "extracting" => self.extract_tick(s, world, ledger),
+            "closing" => {
+                let next = if self.break_owned && self.placed { "breaking" } else { "done" };
+                self.enter(next);
+                if s.menu.is_some() {
+                    return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+                }
+                Step::Wait
+            }
+            "breaking" => {
+                let pos = self.pos.unwrap();
+                if s.menu.is_some() {
+                    return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+                }
+                if !block_is(world, pos, &self.station) {
+                    ledger.release(&self.dimension, pos);
+                    self.enter("pickup");
+                    return Step::Wait;
+                }
+                let needs_pickaxe = world.block(pos).is_some_and(|b| b.tool == crate::blocks::Tool::Pickaxe);
+                if needs_pickaxe && !s.inventory.iter().take(36).flatten().any(|i| i.id.ends_with("_pickaxe")) {
+                    return self.fail(s, world, ledger, "station_recovery_tool_missing");
+                }
+                if self.since() > 200 {
+                    return self.fail(s, world, ledger, "station_break_timeout");
+                }
+                Step::Run(interact::break_block(s, world, pos))
+            }
+            "pickup" => {
+                let pos = self.pos.unwrap();
+                if s.count(&self.station) >= self.starting_station_count {
+                    ledger.release(&self.dimension, pos);
+                    self.enter("done");
+                    return Step::Wait;
+                }
+                if self.since() > 120 {
+                    return self.fail(s, world, ledger, "station_broken_but_pickup_not_verified");
+                }
+                Step::Run(interact::walk_to(s, pos.bottom_center()))
+            }
+            "done" => {
+                let phase = if self.failure.is_none() { "cleaned" } else { "failed" };
+                self.finish(s, ledger, phase)
+            }
+            other => {
+                let r = format!("unknown_phase:{other}");
+                self.fail(s, world, ledger, &r)
+            }
+        }
+    }
+
+    fn locate_or_place(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        if s.menu.is_some() {
+            return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        }
+        let nearby = if self.op == Operation::Smelt && self.private_furnace { None } else { interact::nearest_block(s, world, &self.station, self.radius) };
+        if let Some(p) = nearby {
+            self.pos = Some(p);
+            self.placed = ledger.owns(&self.dimension, p);
+            self.starting_station_count = s.count(&self.station) + if self.placed { 1 } else { 0 };
+            self.enter("opening");
+            return Step::Wait;
+        }
+        if !self.place_if_needed {
+            let r = format!("station_not_found: no {} within radius {}", self.station, self.radius);
+            return self.fail(s, world, ledger, &r);
+        }
+        match interact::hold_item(s, &self.station) {
+            Err(_) => {
+                let r = format!("station_not_found: no {} nearby and none carried", self.station);
+                return self.fail(s, world, ledger, &r);
+            }
+            Ok(Some(c)) => return Step::Run(c),
+            Ok(None) => {}
+        }
+        let Some(site) = interact::find_site(s, world, &[]) else {
+            return self.fail(s, world, ledger, "no_station_placement");
+        };
+        self.pos = Some(site);
+        self.receipt = Some(Receipt::begin(s, site, &self.station));
+        self.starting_station_count = s.count(&self.station);
+        self.enter("awaiting_block");
+        Step::Run(self.click.run(interact::place_on_floor(s, site)))
+    }
+
+    fn quick_move_player(&self, menu: &MenuView, item: &str) -> Option<Controls> {
+        let slot = menu.player_slot_with(item)?;
+        Some(Controls { inventory: vec![InvOp::QuickMoveMenu { slot }], active: true, ..Controls::idle() })
+    }
+
+    fn load(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        let Some(menu) = s.menu.as_ref().filter(|m| m.is_furnace()) else {
+            self.enter("opening");
+            return Step::Wait;
+        };
+        if !self.loaded {
+            if menu.slot(0).is_some() || menu.slot(1).is_some() || menu.slot(2).is_some() {
+                // Someone else's furnace: leave the block and every item in it alone.
+                self.pos = None;
+                self.placed = false;
+                if !self.private_furnace && s.count(&self.station) > 0 {
+                    self.private_furnace = true;
+                    self.enter("locating");
+                    return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+                }
+                let step = self.fail(s, world, ledger, "furnace_occupied_contents_preserved");
+                return match step {
+                    Step::Done(ok, r) => {
+                        // Close the screen on the way out; the job is done either way.
+                        let _ = ok;
+                        Step::Done(false, r)
+                    }
+                    other => other,
+                };
+            }
+            self.loaded = true;
+        }
+        let lit = self.pos.is_some_and(|p| furnace_lit(world, p));
+        let input = self.input.clone().unwrap();
+        let fuel = self.fuel.clone().unwrap();
+        if menu.slot(0).is_none() {
+            if let Some(c) = self.quick_move_player(menu, &input) {
+                return Step::Run(c);
+            }
+        }
+        if menu.slot(1).is_none() && !lit {
+            if let Some(c) = self.quick_move_player(menu, &fuel) {
+                return Step::Run(c);
+            }
+        }
+        if menu.slot(0).is_some() && (menu.slot(1).is_some() || lit) {
+            self.last_load = self.ticks;
+            self.enter("smelting");
+            Step::Wait
+        } else if self.since() > 40 {
+            self.fail(s, world, ledger, "furnace_load_failed")
+        } else {
+            Step::Wait
+        }
+    }
+
+    fn smelt_tick(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        let Some(menu) = s.menu.as_ref().filter(|m| m.is_furnace()) else {
+            self.enter("opening");
+            return Step::Wait;
+        };
+        let output = self.output.clone().unwrap();
+        let input = self.input.clone().unwrap();
+        if let Some(out) = menu.slot(2) {
+            if normalize(&out.id) != output {
+                return self.fail(s, world, ledger, "unexpected_furnace_output");
+            }
+            if !can_accept(s, out) {
+                return self.fail(s, world, ledger, "inventory_full_cannot_collect_furnace_output");
+            }
+            if self.ticks - self.last_load >= 5 {
+                self.last_load = self.ticks;
+                return Step::Run(Controls { inventory: vec![InvOp::QuickMoveMenu { slot: 2 }], active: true, ..Controls::idle() });
+            }
+            return Step::Wait;
+        }
+        let collected = s.count(&output).saturating_sub(self.starting_output);
+        if collected >= self.count {
+            self.cleaning = true;
+            let next = if self.extract { "extracting" } else { "closing" };
+            self.enter(next);
+            return Step::Wait;
+        }
+        // Quick-move moves one stack: refill while the last fuel still burns.
+        if menu.slot(0).is_none() && menu.slot(2).is_none() {
+            if self.ticks - self.last_load < 5 {
+                return Step::Wait;
+            }
+            self.last_load = self.ticks;
+            match self.quick_move_player(menu, &input) {
+                Some(c) => return Step::Run(c),
+                None => return self.fail(s, world, ledger, "input_exhausted_before_target"),
+            }
+        }
+        let lit = self.pos.is_some_and(|p| furnace_lit(world, p));
+        if !lit && menu.slot(1).is_none() && menu.slot(0).is_some() && self.ticks - self.last_load >= 5 {
+            let fuel = self.fuel.clone().unwrap();
+            let replacement = if self.explicit_fuel { (s.count(&fuel) > 0).then_some(fuel) } else { choose_fuel(s, &input, self.count - collected) };
+            match replacement {
+                None => return self.fail(s, world, ledger, "fuel_exhausted_before_target"),
+                Some(f) => {
+                    self.last_load = self.ticks;
+                    let c = self.quick_move_player(menu, &f);
+                    self.fuel = Some(f);
+                    if let Some(c) = c {
+                        return Step::Run(c);
+                    }
+                }
+            }
+        }
+        Step::Wait
+    }
+
+    fn extract_tick(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        let Some(menu) = &s.menu else {
+            self.enter("opening");
+            return Step::Wait;
+        };
+        if self.op == Operation::Smelt && !menu.is_furnace() {
+            return self.fail(s, world, ledger, "unexpected_station_menu");
+        }
+        if !self.extract {
+            self.enter("closing");
+            return Step::Wait;
+        }
+        let mut ops = Vec::new();
+        for i in 0..menu.container {
+            if menu.kind == "minecraft:crafting" && i == 0 {
+                continue; // a table's result slot is a preview, not contents
+            }
+            if let Some(it) = menu.slot(i) {
+                if !can_accept(s, it) {
+                    return self.fail(s, world, ledger, "inventory_full_station_contents_preserved");
+                }
+                ops.push(InvOp::QuickMoveMenu { slot: i });
+            }
+        }
+        if ops.is_empty() {
+            self.enter("closing");
+            return Step::Wait;
+        }
+        if self.since() > 40 {
+            return self.fail(s, world, ledger, "inventory_full_station_contents_preserved");
+        }
+        if self.since() % 4 != 0 {
+            return Step::Wait;
+        }
+        Step::Run(Controls { inventory: ops, active: true, ..Controls::idle() })
+    }
+}
+
+// ------------------------------------------------------------------ crafting
+
+pub struct CraftJob {
+    queue: Vec<(String, u32)>,
+    index: usize,
+    start_count: u32,
+    completed: Vec<Json>,
+    pub phase: String,
+    phase_tick: u64,
+    ticks: u64,
+    attempts: u32,
+    total_attempts: u32,
+    auto_table: bool,
+    close_after: bool,
+    pending_table: Option<Receipt>,
+    rejected: Vec<BlockPos>,
+    owned_table: Option<BlockPos>,
+    click: OnceClick,
+    cleanup: Option<StationJob>,
+    pub failure: Option<String>,
+    pub events: Vec<(String, Json)>,
+}
+
+impl CraftJob {
+    pub fn start(s: &Snapshot, world: &dyn BlockView, a: &Json) -> Result<Self, (String, String)> {
+        let mut queue = Vec::new();
+        if let Some(items) = a.get("items") {
+            let items = items.as_array().ok_or(("invalid_arguments".to_string(), "items must be an array".to_string()))?;
+            if items.is_empty() || items.len() > 32 {
+                return Err(("invalid_arguments".into(), "items must contain 1 through 32 entries".into()));
+            }
+            for (i, it) in items.iter().enumerate() {
+                let id = it.s("item").ok_or(("invalid_arguments".to_string(), format!("items[{i}] needs item")))?;
+                queue.push((normalize(id), it.i("count").unwrap_or(1).clamp(1, 256) as u32));
+            }
+        } else if let Some(id) = a.s("item") {
+            queue.push((normalize(id), a.i("count").unwrap_or(1).clamp(1, 256) as u32));
+        } else {
+            return Err(("invalid_arguments".into(), "Provide either item/count or a non-empty items array".into()));
+        }
+        if s.recipes.is_empty() {
+            return Err(("recipes_unavailable".into(), "The game has not supplied its crafting recipes yet".into()));
+        }
+        for (item, _) in &queue {
+            if !s.recipes.iter().any(|r| normalize(&r.result) == *item) {
+                return Err(("recipe_not_known".into(), format!("No crafting recipe makes {item}")));
+            }
+        }
+        let auto_table = a.b("autoCraftingTable").unwrap_or(true);
+        let needs_table = queue.iter().any(|(it, _)| find_recipe(s, it).is_some_and(|r| !r.fits_2x2()));
+        if needs_table && auto_table && interact::nearest_block(s, world, "minecraft:crafting_table", 5).is_none() && s.count("minecraft:crafting_table") == 0 && !s.menu.as_ref().is_some_and(|m| m.kind == "minecraft:crafting") {
+            return Err(("missing_table_supplies".into(), "A crafting table is needed: none is within 5 blocks and none is carried".into()));
+        }
+        let first = queue[0].0.clone();
+        let mut j = CraftJob {
+            queue,
+            index: 0,
+            start_count: s.count(&first),
+            completed: Vec::new(),
+            phase: "preparing_item".into(),
+            phase_tick: 0,
+            ticks: 0,
+            attempts: 0,
+            total_attempts: 0,
+            auto_table,
+            close_after: a.b("closeAfter").unwrap_or(true),
+            pending_table: None,
+            rejected: Vec::new(),
+            owned_table: None,
+            click: OnceClick::default(),
+            cleanup: None,
+            failure: None,
+            events: Vec::new(),
+        };
+        let items: Vec<Json> = j.queue.iter().map(|(i, c)| Json::obj().with("item", i.as_str()).with("count", *c)).collect();
+        j.events.push(("crafting_started".into(), Json::obj().with("items", items)));
+        Ok(j)
+    }
+
+    fn enter(&mut self, phase: &str) {
+        self.phase = phase.to_string();
+        self.phase_tick = self.ticks;
+        self.click = OnceClick::default();
+    }
+
+    fn since(&self) -> u64 {
+        self.ticks - self.phase_tick
+    }
+
+    pub fn status(&self, s: &Snapshot) -> Json {
+        let current = self.queue.get(self.index);
+        Json::obj()
+            .with("active", self.failure.is_none() && self.phase != "completed")
+            .with("phase", self.phase.as_str())
+            .with("current", current.map(|(i, c)| Json::obj().with("index", self.index).with("item", i.as_str()).with("count", *c).with("gained", s.count(i).saturating_sub(self.start_count))))
+            .with("ticks", self.ticks)
+            .with("requested", self.queue.iter().map(|(i, c)| Json::obj().with("item", i.as_str()).with("count", *c)).collect::<Vec<_>>())
+            .with("completed", self.completed.clone())
+            .with("ownedTable", self.owned_table.map(|p| p.short()))
+            .with("failure", self.failure.clone())
+    }
+
+    fn done(&mut self, s: &Snapshot, ledger: &Ledger, cleanup: Option<&Json>) -> Step {
+        let ok = self.failure.is_none();
+        let cleaned = cleanup.is_none_or(result_ok);
+        self.phase = match (ok, cleanup.is_some(), cleaned) {
+            (true, false, _) => "completed",
+            (true, true, true) => "completed",
+            (true, true, false) => "completed_cleanup_incomplete",
+            (false, false, _) => "failed",
+            (false, true, true) => "failed_cleaned_up",
+            (false, true, false) => "failed_cleanup_incomplete",
+        }
+        .into();
+        let mut st = self.status(s).with("active", false).with("cleanupComplete", cleaned);
+        if let Some(c) = cleanup {
+            st.set("cleanup", c.clone());
+        }
+        st.set("ownedStations", ledger.to_json());
+        self.events.push((if ok { "crafting_completed" } else { "crafting_failed" }.into(), st.clone()));
+        Step::Done(ok, st)
+    }
+
+    /// Finish (or fail) through cleanup of a table this job placed.
+    fn wrap_up(&mut self, s: &Snapshot, ledger: &Ledger, failure: Option<&str>) -> Step {
+        if let Some(f) = failure {
+            self.failure = Some(f.to_string());
+        }
+        if let Some(t) = self.owned_table.take() {
+            self.phase = if self.failure.is_none() { "cleaning_up_table" } else { "failed_cleaning_up_table" }.into();
+            self.cleanup = Some(StationJob::cleanup_owned(s, t, "minecraft:crafting_table"));
+            return Step::Wait;
+        }
+        if self.close_after && s.menu.is_some() {
+            let step = self.done(s, ledger, None);
+            return match step {
+                Step::Done(ok, r) => {
+                    // The close rides on the final tick's controls (the brain applies them).
+                    let _ = ok;
+                    Step::Done(self.failure.is_none(), r.with("closedScreen", true))
+                }
+                other => other,
+            };
+        }
+        self.done(s, ledger, None)
+    }
+
+    pub fn cancel(&mut self, s: &Snapshot, ledger: &Ledger, reason: &str) -> Json {
+        self.failure = Some(reason.to_string());
+        match self.done(s, ledger, None) {
+            Step::Done(_, r) => r,
+            _ => Json::Null,
+        }
+    }
+
+    pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        if let Some(c) = &mut self.cleanup {
+            return match c.tick(s, world, ledger) {
+                Step::Done(_, r) => {
+                    self.cleanup = None;
+                    self.done(s, ledger, Some(&r))
+                }
+                other => other,
+            };
+        }
+        if s.dead || s.health <= 0.0 {
+            self.failure = Some("local_player_dead".into());
+            return self.done(s, ledger, None);
+        }
+        self.ticks += 1;
+        if self.ticks > 2200 {
+            return self.wrap_up(s, ledger, Some("crafting_timeout"));
+        }
+        if s.action_errors.iter().any(|e| e.starts_with("place_recipe")) {
+            let e = s.action_errors.iter().find(|e| e.starts_with("place_recipe")).cloned().unwrap();
+            return self.wrap_up(s, ledger, Some(&format!("recipe_not_in_book: {e}")));
+        }
+        let (item, want) = self.queue[self.index].clone();
+        let gained = s.count(&item).saturating_sub(self.start_count);
+        if gained >= want {
+            self.completed.push(Json::obj().with("index", self.index).with("item", item.as_str()).with("requestedGain", want).with("verifiedGain", gained).with("attempts", self.attempts));
+            self.index += 1;
+            if self.index >= self.queue.len() {
+                return self.wrap_up(s, ledger, None);
+            }
+            self.start_count = s.count(&self.queue[self.index].0);
+            self.attempts = 0;
+            self.enter("preparing_item");
+            return Step::Wait;
+        }
+        let Some(recipe) = find_recipe(s, &item).cloned() else {
+            return self.wrap_up(s, ledger, Some(&format!("recipe_not_known: {item}")));
+        };
+        let menu = s.menu.clone();
+        let in_table = menu.as_ref().is_some_and(|m| m.kind == "minecraft:crafting");
+        if !recipe.fits_2x2() && !in_table {
+            if !self.auto_table {
+                return self.wrap_up(s, ledger, Some(&format!("crafting_table_required: {item}")));
+            }
+            return self.ensure_table(s, world, ledger);
+        }
+        let Some(menu) = menu else {
+            if self.phase == "opening_inventory" && self.since() > 40 {
+                return self.wrap_up(s, ledger, Some("crafting_menu_unavailable"));
+            }
+            if self.phase != "opening_inventory" {
+                self.enter("opening_inventory");
+                return Step::Run(Controls { actions: vec![Action::OpenInventory], active: true, ..Controls::idle() });
+            }
+            return Step::Wait;
+        };
+        if !menu.is_crafting() {
+            self.enter("closing_unrelated_container");
+            return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        }
+        if let Some(result) = menu.slot(0).filter(|r| normalize(&r.id) == item) {
+            if !can_accept(s, result) {
+                return self.wrap_up(s, ledger, Some("inventory_full_cannot_collect_crafting_result"));
+            }
+            if self.phase != "awaiting_collection" || self.since() >= 6 {
+                self.enter("awaiting_collection");
+                return Step::Run(Controls { inventory: vec![InvOp::QuickMoveMenu { slot: 0 }], active: true, ..Controls::idle() });
+            }
+            return Step::Wait;
+        }
+        if (self.phase == "awaiting_collection" || self.phase == "awaiting_recipe_result") && self.since() < 10 {
+            return Step::Wait;
+        }
+        if !can_craft(&recipe, &available(s)) {
+            return self.wrap_up(s, ledger, Some(&format!("missing_ingredients: {item}")));
+        }
+        self.attempts += 1;
+        self.total_attempts += 1;
+        if self.attempts > 256 || self.total_attempts > 1024 {
+            return self.wrap_up(s, ledger, Some("craft_attempt_limit"));
+        }
+        self.enter("awaiting_recipe_result");
+        Step::Run(Controls { actions: vec![Action::PlaceRecipe { recipe: recipe.id.clone(), all: false }], active: true, ..Controls::idle() })
+    }
+
+    fn ensure_table(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
+        if s.menu.as_ref().is_some_and(|m| m.kind != "minecraft:crafting") {
+            self.enter("closing_unrelated_container");
+            return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        }
+        if let Some(r) = &mut self.pending_table {
+            r.observe(s);
+            let target = r.target;
+            if r.confirmed(s) && block_is(world, target, "minecraft:crafting_table") {
+                self.owned_table = Some(target);
+                ledger.mark(&s.dimension, target, "minecraft:crafting_table");
+                self.pending_table = None;
+                self.enter("opening_table");
+                return Step::Wait;
+            }
+            if self.since() < 20 {
+                return Step::Run(self.click.run(interact::place_on_floor(s, target)));
+            }
+            self.rejected.push(target);
+            self.pending_table = None;
+            if self.rejected.len() >= 3 {
+                return self.wrap_up(s, ledger, Some("table_placement_unconfirmed"));
+            }
+        }
+        if let Some(table) = self.owned_table.or_else(|| interact::nearest_block(s, world, "minecraft:crafting_table", 5)) {
+            if self.phase == "awaiting_table_menu" {
+                if self.since() > 40 {
+                    return self.wrap_up(s, ledger, Some("table_menu_unconfirmed"));
+                }
+                return Step::Wait;
+            }
+            if self.phase != "opening_table" {
+                self.enter("opening_table");
+            }
+            let c = self.click.run(interact::use_block(s, table));
+            if self.click.clicked {
+                self.enter("awaiting_table_menu");
+            } else if self.since() > 40 {
+                return self.wrap_up(s, ledger, Some("table_open_rejected"));
+            }
+            return Step::Run(c);
+        }
+        match interact::hold_item(s, "minecraft:crafting_table") {
+            Err(_) => return self.wrap_up(s, ledger, Some("missing_table_supplies")),
+            Ok(Some(c)) => return Step::Run(c),
+            Ok(None) => {}
+        }
+        let Some(site) = interact::find_site(s, world, &self.rejected) else {
+            return self.wrap_up(s, ledger, Some("no_table_placement"));
+        };
+        self.pending_table = Some(Receipt::begin(s, site, "minecraft:crafting_table"));
+        self.enter("awaiting_table_block");
+        Step::Run(self.click.run(interact::place_on_floor(s, site)))
+    }
+}
+
+// ------------------------------------------------------------------ the lane
+
+pub enum Work {
+    Craft(CraftJob),
+    Station(StationJob),
+}
+
+/// The brain's station/crafting lane: the owned-station ledger and at most one job.
+#[derive(Default)]
+pub struct Workshop {
+    pub ledger: Ledger,
+    pub active: Option<(String, Work)>,
+    /// The last station a job used, for `station.leave`.
+    pub last_station: Option<(BlockPos, String)>,
+}
+
+/// One tick's outcome for the brain.
+pub struct Outcome {
+    pub controls: Option<Controls>,
+    pub events: Vec<(String, Json)>,
+    /// (job id, completed, result)
+    pub finished: Option<(String, bool, Json)>,
+}
+
+impl Workshop {
+    pub fn handles(tool: &str) -> bool {
+        TOOLS.contains(&tool)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Build a job for `tool`; the brain has already reserved `job_id` in its job table.
+    pub fn start(&mut self, job_id: &str, tool: &str, args: &Json, s: &Snapshot, world: &dyn BlockView) -> Result<(), (String, String)> {
+        if self.active.is_some() {
+            return Err(("station_busy".into(), "Wait for or cancel the active station operation".into()));
+        }
+        let work = match tool {
+            "crafting.craft" => Work::Craft(CraftJob::start(s, world, args)?),
+            "furnace.smelt" => Work::Station(StationJob::smelt(s, args)?),
+            "station.open" => Work::Station(StationJob::open(s, args)?),
+            "station.leave" => Work::Station(StationJob::leave(s, args, &self.ledger, self.last_station.clone())?),
+            _ => return Err(("unsupported_job".into(), tool.to_string())),
+        };
+        self.active = Some((job_id.to_string(), work));
+        Ok(())
+    }
+
+    pub fn status(&self, s: &Snapshot) -> Json {
+        match &self.active {
+            None => Json::obj().with("active", false).with("ownedStations", self.ledger.to_json()),
+            Some((id, Work::Craft(c))) => c.status(s).with("job", id.as_str()),
+            Some((id, Work::Station(st))) => st.status(s, &self.ledger).with("job", id.as_str()),
+        }
+    }
+
+    pub fn cancel(&mut self, s: &Snapshot, reason: &str) -> Option<(String, Json)> {
+        let (id, work) = self.active.take()?;
+        let r = match work {
+            Work::Craft(mut c) => c.cancel(s, &self.ledger, reason),
+            Work::Station(mut st) => st.cancel(s, &self.ledger, reason),
+        };
+        Some((id, r))
+    }
+
+    pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Outcome {
+        let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
+        let Some((id, work)) = &mut self.active else { return out };
+        let step = match work {
+            Work::Craft(c) => {
+                let st = c.tick(s, world, &mut self.ledger);
+                out.events.append(&mut c.events);
+                if let Some(t) = c.owned_table {
+                    self.last_station = Some((t, "minecraft:crafting_table".into()));
+                }
+                st
+            }
+            Work::Station(st) => {
+                let step = st.tick(s, world, &mut self.ledger);
+                out.events.append(&mut st.events);
+                if let Some(p) = st.pos {
+                    self.last_station = Some((p, st.station.clone()));
+                }
+                step
+            }
+        };
+        match step {
+            Step::Run(c) => out.controls = Some(c),
+            Step::Wait => {}
+            Step::Done(ok, r) => {
+                if r.b("closedScreen") == Some(true) {
+                    out.controls = Some(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+                }
+                if matches!(work, Work::Station(st) if st.op == Operation::Leave && ok) {
+                    self.last_station = None;
+                }
+                out.finished = Some((id.clone(), ok, r));
+                self.active = None;
+            }
+        }
+        out
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Vec3;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::Crosshair;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Screen {
+        Inventory,
+        Table,
+        Furnace(BlockPos),
+    }
+
+    /// Sim plus vanilla-like menus: a 2x2/3x3 grid with recipe-book placement, furnaces that
+    /// burn and smelt, station placement/opening by `key.use`, and instant pickup of broken
+    /// stations. Every block change is reported as a server block update.
+    struct Bench {
+        sim: Sim,
+        screen: Option<Screen>,
+        grid: Vec<Option<Item>>,
+        placed: Option<RecipeInfo>,
+        furnaces: HashMap<BlockPos, ([Option<Item>; 3], u32, u32)>,
+        stations: Vec<BlockPos>,
+        updates: Vec<(BlockPos, String)>,
+        recipes: Arc<Vec<RecipeInfo>>,
+        errors: Vec<String>,
+        opened: u32,
+    }
+
+    fn recipe(id: &str, result: &str, n: u32, ing: &[&str], w: u8, h: u8) -> RecipeInfo {
+        RecipeInfo { id: id.into(), result: result.into(), result_count: n, ingredients: ing.iter().map(|i| vec![i.to_string()]).collect(), width: w, height: h }
+    }
+
+    fn recipes() -> Vec<RecipeInfo> {
+        let p = "minecraft:oak_planks";
+        vec![
+            recipe("minecraft:oak_planks", p, 4, &["minecraft:oak_log"], 0, 0),
+            recipe("minecraft:stick", "minecraft:stick", 4, &[p, p], 1, 2),
+            recipe("minecraft:crafting_table", "minecraft:crafting_table", 1, &[p, p, p, p], 2, 2),
+            recipe("minecraft:wooden_pickaxe", "minecraft:wooden_pickaxe", 1, &[p, p, p, "minecraft:stick", "minecraft:stick"], 3, 3),
+        ]
+    }
+
+    fn inv_index(container: usize, slot: usize) -> usize {
+        let k = slot - container;
+        if k < 27 { 9 + k } else { k - 27 }
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Bench {
+                sim: Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5)),
+                screen: None,
+                grid: vec![None; 9],
+                placed: None,
+                furnaces: HashMap::new(),
+                stations: Vec::new(),
+                updates: Vec::new(),
+                recipes: Arc::new(recipes()),
+                errors: Vec::new(),
+                opened: 0,
+            }
+        }
+
+        fn container(&self) -> usize {
+            match self.screen {
+                Some(Screen::Inventory) => 9,
+                Some(Screen::Table) => 10,
+                Some(Screen::Furnace(_)) => 3,
+                None => 0,
+            }
+        }
+
+        fn result(&self) -> Option<Item> {
+            let r = self.placed.as_ref()?;
+            self.grid.iter().any(|g| g.is_some()).then(|| Item::new(&r.result, r.result_count))
+        }
+
+        fn menu(&self) -> Option<MenuView> {
+            let screen = self.screen?;
+            let mut slots: Vec<Option<Item>> = match screen {
+                Screen::Inventory => {
+                    let mut v = vec![self.result()];
+                    v.extend(self.grid[..4].iter().cloned());
+                    v.extend([None, None, None, None]);
+                    v
+                }
+                Screen::Table => {
+                    let mut v = vec![self.result()];
+                    v.extend(self.grid.iter().cloned());
+                    v
+                }
+                Screen::Furnace(p) => self.furnaces[&p].0.to_vec(),
+            };
+            slots.extend(self.sim.inventory[9..36].iter().cloned());
+            slots.extend(self.sim.inventory[0..9].iter().cloned());
+            let kind = match screen {
+                Screen::Inventory => "inventory",
+                Screen::Table => "minecraft:crafting",
+                Screen::Furnace(_) => "minecraft:furnace",
+            };
+            Some(MenuView { kind: kind.into(), slots, container: self.container(), carried: None })
+        }
+
+        fn snapshot(&mut self) -> Snapshot {
+            let mut s = self.sim.snapshot();
+            s.menu = self.menu();
+            s.screen_open = s.menu.is_some();
+            s.recipes = self.recipes.clone();
+            s.block_updates = std::mem::take(&mut self.updates);
+            s.action_errors = std::mem::take(&mut self.errors);
+            s
+        }
+
+        fn add(&mut self, mut item: Item) {
+            for slot in self.sim.inventory.iter_mut().take(36) {
+                if let Some(it) = slot {
+                    if it.id == item.id && it.count < 64 {
+                        let n = (64 - it.count).min(item.count);
+                        it.count += n;
+                        item.count -= n;
+                    }
+                }
+                if item.count == 0 {
+                    return;
+                }
+            }
+            if let Some(i) = (0..36).find(|i| self.sim.inventory[*i].is_none()) {
+                self.sim.inventory[i] = Some(item);
+            }
+        }
+
+        fn take_one(&mut self, id: &str) -> bool {
+            for slot in self.sim.inventory.iter_mut().take(36) {
+                if let Some(it) = slot.as_mut().filter(|it| it.id == id) {
+                    it.count -= 1;
+                    if it.count == 0 {
+                        *slot = None;
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn set_block(&mut self, p: BlockPos, state: &str) {
+            if self.sim.world.state(p) != state {
+                self.sim.world.set(p, state);
+                self.updates.push((p, state.to_string()));
+            }
+        }
+
+        fn close(&mut self) {
+            if matches!(self.screen, Some(Screen::Inventory | Screen::Table)) {
+                for g in std::mem::replace(&mut self.grid, vec![None; 9]).into_iter().flatten() {
+                    self.add(g);
+                }
+                self.placed = None;
+            }
+            self.screen = None;
+        }
+
+        fn quick_move(&mut self, slot: usize) {
+            let container = self.container();
+            match self.screen {
+                Some(Screen::Inventory | Screen::Table) if slot == 0 => {
+                    if let Some(r) = self.result() {
+                        self.add(r);
+                        for g in self.grid.iter_mut() {
+                            if let Some(it) = g {
+                                it.count -= 1;
+                                if it.count == 0 {
+                                    *g = None;
+                                }
+                            }
+                        }
+                        if self.grid.iter().all(|g| g.is_none()) {
+                            self.placed = None;
+                        }
+                    }
+                }
+                Some(Screen::Inventory | Screen::Table) if slot < container => {
+                    if let Some(it) = self.grid[slot - 1].take() {
+                        self.add(it);
+                    }
+                }
+                Some(Screen::Furnace(p)) if slot < 3 => {
+                    if let Some(it) = self.furnaces.get_mut(&p).unwrap().0[slot].take() {
+                        self.add(it);
+                    }
+                }
+                Some(Screen::Furnace(p)) => {
+                    let idx = inv_index(container, slot);
+                    let Some(it) = self.sim.inventory[idx].clone() else { return };
+                    let target = if it.id.starts_with("minecraft:raw_") { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
+                    let f = self.furnaces.get_mut(&p).unwrap();
+                    match &mut f.0[target] {
+                        None => f.0[target] = Some(it),
+                        Some(x) if x.id == it.id => x.count += it.count,
+                        Some(_) => return,
+                    }
+                    self.sim.inventory[idx] = None;
+                }
+                _ => {}
+            }
+        }
+
+        fn place_recipe(&mut self, id: &str) {
+            let Some(r) = self.recipes.iter().find(|r| r.id == id).cloned() else {
+                self.errors.push(format!("place_recipe: unknown {id}"));
+                return;
+            };
+            match self.screen {
+                Some(Screen::Inventory) if !r.fits_2x2() => return self.errors.push("place_recipe: too big".into()),
+                Some(Screen::Inventory | Screen::Table) => {}
+                _ => return self.errors.push("place_recipe: no crafting screen".into()),
+            }
+            if self.grid.iter().any(|g| g.is_some()) {
+                return; // vanilla clears the grid first; the job never asks with a full grid
+            }
+            let mut have: BTreeMap<String, u32> = BTreeMap::new();
+            for it in self.sim.inventory.iter().take(36).flatten() {
+                *have.entry(it.id.clone()).or_insert(0) += it.count;
+            }
+            if !can_craft(&r, &have) {
+                return; // ghost recipe only
+            }
+            for (i, opts) in r.ingredients.iter().enumerate() {
+                let id = opts[0].clone();
+                assert!(self.take_one(&id));
+                self.grid[i] = Some(Item::new(&id, 1));
+            }
+            self.placed = Some(r);
+        }
+
+        fn use_click(&mut self) {
+            let Some(Crosshair::Block { pos, face }) = self.sim.crosshair() else { return };
+            let held = self.sim.inventory[self.sim.selected as usize].clone();
+            let station = held.as_ref().filter(|h| STATIONS.contains(&h.id.as_str())).map(|h| h.id.clone());
+            let target_id = normalize(&self.sim.world.state(pos).split('[').next().unwrap().to_string());
+            if target_id == "minecraft:crafting_table" {
+                self.screen = Some(Screen::Table);
+                self.opened += 1;
+            } else if target_id == "minecraft:furnace" {
+                self.furnaces.entry(pos).or_insert(([None, None, None], 0, 0));
+                self.screen = Some(Screen::Furnace(pos));
+                self.opened += 1;
+            } else if let Some(st) = station {
+                let at = pos.offset(face[0], face[1], face[2]);
+                let state = if st == "minecraft:furnace" { "minecraft:furnace[facing=north,lit=false]".to_string() } else { st.clone() };
+                self.set_block(at, &state);
+                self.stations.push(at);
+                self.take_one(&st);
+            }
+        }
+
+        fn step(&mut self, c: &Controls) {
+            for a in &c.actions {
+                match a {
+                    Action::OpenInventory => {
+                        if self.screen.is_none() {
+                            self.screen = Some(Screen::Inventory);
+                        }
+                    }
+                    Action::CloseScreen => self.close(),
+                    Action::PlaceRecipe { recipe, .. } => self.place_recipe(recipe),
+                }
+            }
+            for op in &c.inventory {
+                if let InvOp::QuickMoveMenu { slot } = op {
+                    self.quick_move(*slot);
+                }
+            }
+            let mut c = c.clone();
+            c.inventory.retain(|op| !matches!(op, InvOp::QuickMoveMenu { .. }));
+            if self.screen.is_some() {
+                c = Controls { inventory: c.inventory, ..Controls::idle() };
+            } else if c.use_click {
+                self.use_click();
+                c.use_click = false;
+            }
+            self.sim.apply(&c);
+            // Broken stations drop and are picked up at once.
+            for p in self.stations.clone() {
+                if self.sim.world.state(p) == "minecraft:air" {
+                    self.updates.push((p, "minecraft:air".into()));
+                    let id = if self.furnaces.remove(&p).is_some() { "minecraft:furnace" } else { "minecraft:crafting_table" };
+                    self.add(Item::new(id, 1));
+                    self.stations.retain(|q| *q != p);
+                }
+            }
+            // Furnaces: 1 fuel item burns its ticks; 200 ticks per item.
+            for p in self.furnaces.keys().copied().collect::<Vec<_>>() {
+                let f = self.furnaces.get_mut(&p).unwrap();
+                let smeltable = f.0[0].is_some() && f.0[2].as_ref().is_none_or(|o| o.count < 64);
+                if f.1 == 0 && smeltable {
+                    if let Some(fuel) = f.0[1].as_mut() {
+                        f.1 = burn_ticks(&fuel.id).unwrap();
+                        fuel.count -= 1;
+                        if fuel.count == 0 {
+                            f.0[1] = None;
+                        }
+                    }
+                }
+                if f.1 > 0 {
+                    f.1 -= 1;
+                    if smeltable {
+                        f.2 += 1;
+                        if f.2 >= 200 {
+                            f.2 = 0;
+                            let input = f.0[0].as_mut().unwrap();
+                            let out = input.id.replace("raw_", "") + "_ingot";
+                            input.count -= 1;
+                            if input.count == 0 {
+                                f.0[0] = None;
+                            }
+                            match &mut f.0[2] {
+                                Some(o) => o.count += 1,
+                                None => f.0[2] = Some(Item::new(&out, 1)),
+                            }
+                        }
+                    }
+                }
+                let lit = if f.1 > 0 { "true" } else { "false" };
+                self.set_block(p, &format!("minecraft:furnace[facing=north,lit={lit}]"));
+            }
+        }
+
+        fn run(&mut self, ws: &mut Workshop, max: u32) -> (bool, Json) {
+            for _ in 0..max {
+                let s = self.snapshot();
+                let out = ws.tick(&s, &self.sim.world);
+                let c = out.controls.unwrap_or_default();
+                self.step(&c);
+                if let Some((_, ok, r)) = out.finished {
+                    return (ok, r);
+                }
+            }
+            panic!("job did not finish: {}", ws.status(&self.snapshot()));
+        }
+    }
+
+    fn start(b: &mut Bench, ws: &mut Workshop, tool: &str, args: Json) -> Result<(), (String, String)> {
+        let s = b.snapshot();
+        ws.start("job-1", tool, &args, &s, &b.sim.world)
+    }
+
+    #[test]
+    fn fuel_choice_prefers_covering_the_batch_with_least_waste() {
+        assert_eq!(fuel_score(1600, 1, 400), 1200);
+        assert_eq!(fuel_score(300, 2, 400), 200);
+        assert!(fuel_score(100, 1, 400) > 1_000_000);
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:coal", 3);
+        b.sim.give(1, "minecraft:oak_planks", 10);
+        b.sim.give(2, "minecraft:raw_iron", 2);
+        let s = b.snapshot();
+        assert_eq!(choose_fuel(&s, "minecraft:raw_iron", 2).as_deref(), Some("minecraft:oak_planks"));
+        assert_eq!(choose_fuel(&s, "minecraft:raw_iron", 8).as_deref(), Some("minecraft:coal"));
+        assert!(!automatic_fuel("minecraft:oak_planks", "minecraft:oak_planks"));
+        assert!(!automatic_fuel("minecraft:lava_bucket", "minecraft:raw_iron"));
+    }
+
+    #[test]
+    fn crafts_planks_then_sticks_in_the_inventory_grid() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_log", 2);
+        let mut ws = Workshop::default();
+        let args = Json::parse(r#"{"items":[{"item":"oak_planks","count":8},{"item":"stick","count":4}]}"#).unwrap();
+        start(&mut b, &mut ws, "crafting.craft", args).unwrap();
+        let (ok, r) = b.run(&mut ws, 400);
+        assert!(ok, "{r}");
+        let s = b.snapshot();
+        assert_eq!(s.count("minecraft:stick"), 4);
+        assert_eq!(s.count("minecraft:oak_planks"), 6);
+        assert!(s.menu.is_none(), "closeAfter closes the inventory screen");
+        assert_eq!(r.get("completed").and_then(|c| c.as_array()).map(|c| c.len()), Some(2));
+    }
+
+    #[test]
+    fn places_a_table_crafts_and_picks_the_table_back_up() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_planks", 3);
+        b.sim.give(1, "minecraft:stick", 2);
+        b.sim.give(2, "minecraft:crafting_table", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::parse(r#"{"item":"wooden_pickaxe"}"#).unwrap()).unwrap();
+        let (ok, r) = b.run(&mut ws, 1500);
+        assert!(ok, "{r}");
+        let s = b.snapshot();
+        assert_eq!(s.count("minecraft:wooden_pickaxe"), 1);
+        assert_eq!(s.count("minecraft:crafting_table"), 1, "table recovered: {r}");
+        assert_eq!(r.b("cleanupComplete"), Some(true));
+        assert!(ws.ledger.owned.is_empty());
+        assert!(b.stations.is_empty());
+    }
+
+    #[test]
+    fn borrowed_table_is_used_but_not_broken() {
+        let mut b = Bench::new();
+        b.sim.world.set(BlockPos::new(2, 64, 0), "minecraft:crafting_table");
+        b.sim.give(0, "minecraft:oak_planks", 3);
+        b.sim.give(1, "minecraft:stick", 2);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::parse(r#"{"item":"wooden_pickaxe"}"#).unwrap()).unwrap();
+        let (ok, r) = b.run(&mut ws, 600);
+        assert!(ok, "{r}");
+        assert_eq!(b.sim.world.state(BlockPos::new(2, 64, 0)), "minecraft:crafting_table");
+        assert_eq!(b.snapshot().count("minecraft:wooden_pickaxe"), 1);
+    }
+
+    #[test]
+    fn missing_table_supplies_fail_before_starting() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_planks", 3);
+        b.sim.give(1, "minecraft:stick", 2);
+        let mut ws = Workshop::default();
+        let e = start(&mut b, &mut ws, "crafting.craft", Json::parse(r#"{"item":"wooden_pickaxe"}"#).unwrap()).unwrap_err();
+        assert_eq!(e.0, "missing_table_supplies");
+    }
+
+    #[test]
+    fn private_furnace_smelts_and_is_recovered() {
+        let mut b = Bench::new();
+        // A borrowed furnace nearby must be skipped under privateFurnace.
+        b.sim.world.set(BlockPos::new(-2, 64, 0), "minecraft:furnace[facing=north,lit=false]");
+        b.sim.give(0, "minecraft:furnace", 1);
+        b.sim.give(1, "minecraft:raw_iron", 2);
+        b.sim.give(2, "minecraft:coal", 1);
+        b.sim.give(3, "minecraft:stone_pickaxe", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", Json::parse(r#"{"input":"raw_iron","output":"iron_ingot","count":2,"privateFurnace":true}"#).unwrap()).unwrap();
+        let (ok, r) = b.run(&mut ws, 2500);
+        assert!(ok, "{r}");
+        let s = b.snapshot();
+        assert_eq!(s.count("minecraft:iron_ingot"), 2);
+        assert_eq!(s.count("minecraft:furnace"), 1, "furnace recovered: {r}");
+        assert_eq!(r.s("phase"), Some("cleaned"));
+        assert!(b.stations.is_empty());
+        assert!(!b.furnaces.contains_key(&BlockPos::new(-2, 64, 0)), "the borrowed furnace was never opened");
+    }
+
+    #[test]
+    fn occupied_furnace_contents_are_preserved() {
+        let mut b = Bench::new();
+        let p = BlockPos::new(2, 64, 0);
+        b.sim.world.set(p, "minecraft:furnace[facing=north,lit=false]");
+        b.furnaces.insert(p, ([Some(Item::new("minecraft:raw_gold", 3)), None, None], 0, 0));
+        b.sim.give(1, "minecraft:raw_iron", 1);
+        b.sim.give(2, "minecraft:coal", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", Json::parse(r#"{"input":"raw_iron","output":"iron_ingot"}"#).unwrap()).unwrap();
+        let (ok, r) = b.run(&mut ws, 400);
+        assert!(!ok);
+        assert_eq!(r.s("failure"), Some("furnace_occupied_contents_preserved"));
+        assert_eq!(b.furnaces[&p].0[0].as_ref().map(|i| i.count), Some(3));
+        assert_eq!(b.snapshot().count("minecraft:raw_iron"), 1);
+        assert_eq!(b.sim.world.state(p), "minecraft:furnace[facing=north,lit=false]");
+    }
+
+    #[test]
+    fn station_open_then_leave_breaks_only_owned_stations() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:crafting_table", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "station.open", Json::parse(r#"{"station":"crafting_table"}"#).unwrap()).unwrap();
+        let (ok, r) = b.run(&mut ws, 300);
+        assert!(ok, "{r}");
+        assert_eq!(r.b("placedByHelper"), Some(true));
+        assert_eq!(b.screen, Some(Screen::Table));
+        assert_eq!(ws.ledger.owned.len(), 1);
+        start(&mut b, &mut ws, "station.leave", Json::obj()).unwrap();
+        let (ok, r) = b.run(&mut ws, 400);
+        assert!(ok, "{r}");
+        assert!(ws.ledger.owned.is_empty());
+        assert_eq!(b.snapshot().count("minecraft:crafting_table"), 1);
+    }
+}

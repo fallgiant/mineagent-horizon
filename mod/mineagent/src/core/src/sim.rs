@@ -4,7 +4,7 @@
 
 use crate::blocks::{break_ticks, classify, BlockInfo, BlockView};
 use crate::geom::{view_vector, Aabb, BlockPos, Vec3};
-use crate::snapshot::{Controls, EntityInfo, InvOp, Item, Snapshot};
+use crate::snapshot::{Controls, Crosshair, EntityInfo, InvOp, Item, Snapshot};
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -38,6 +38,9 @@ impl BlockView for GridWorld {
             return None;
         }
         Some(classify(&self.state(p)))
+    }
+    fn state_string(&self, p: BlockPos) -> Option<String> {
+        Some(self.state(p))
     }
 }
 
@@ -165,8 +168,17 @@ impl Sim {
             attack_delay: delay,
             entities: self.entities.clone(),
             difficulty: 2,
+            crosshair: self.crosshair(),
             ..Default::default()
         }
+    }
+
+    /// The block under the crosshair and the face hit (the normal toward the eye).
+    pub fn crosshair(&self) -> Option<Crosshair> {
+        let (hit, before) = self.raycast()?;
+        let face = [before.x - hit.x, before.y - hit.y, before.z - hit.z];
+        let face = if face.iter().map(|v| v.abs()).sum::<i32>() == 1 { face } else { [0, 1, 0] };
+        Some(Crosshair::Block { pos: hit, face })
     }
 
     fn raycast(&self) -> Option<(BlockPos, BlockPos)> {

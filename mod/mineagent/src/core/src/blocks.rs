@@ -94,6 +94,11 @@ pub trait BlockView {
     fn max_y(&self) -> i32 {
         320
     }
+    /// The full block state string (`minecraft:furnace[facing=north,lit=true]`) when the view
+    /// can give it.
+    fn state_string(&self, _pos: BlockPos) -> Option<String> {
+        None
+    }
 }
 
 fn strip(state: &str) -> (&str, &str) {

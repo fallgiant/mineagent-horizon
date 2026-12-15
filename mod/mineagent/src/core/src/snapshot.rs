@@ -181,6 +181,80 @@ pub struct Snapshot {
     pub entity_reach: f64,
     /// Block reach (block interaction range), 4.5 in vanilla survival.
     pub block_reach: f64,
+    /// What the crosshair is on (the game's own pick, with its reach and occlusion).
+    pub crosshair: Option<Crosshair>,
+    /// The open container menu, if any (not the player's own inventory while playing).
+    pub menu: Option<MenuView>,
+    /// Crafting recipes in force (crafting type only), cached by the adapter per world.
+    pub recipes: std::sync::Arc<Vec<RecipeInfo>>,
+    /// Refusals of last tick's `Controls::actions`, as the adapter saw them.
+    pub action_errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Crosshair {
+    /// A block and the hit face's normal, e.g. `[0, 1, 0]` for its top.
+    Block { pos: BlockPos, face: [i32; 3] },
+    Entity { id: i32 },
+}
+
+/// An open container menu in menu-slot order. `container` counts the leading slots that are
+/// not the player's inventory (furnace: 3, crafting table: 10, chest: 27 ...).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuView {
+    /// Menu type id (`minecraft:furnace`, `minecraft:crafting`, `minecraft:generic_9x3`), or
+    /// `inventory` for the player's own inventory screen.
+    pub kind: String,
+    pub slots: Vec<Option<Item>>,
+    pub container: usize,
+    pub carried: Option<Item>,
+}
+
+impl MenuView {
+    pub fn slot(&self, i: usize) -> Option<&Item> {
+        self.slots.get(i).and_then(|s| s.as_ref())
+    }
+    /// The first player-inventory slot of this menu holding `id`.
+    pub fn player_slot_with(&self, id: &str) -> Option<usize> {
+        (self.container..self.slots.len()).find(|i| self.slot(*i).is_some_and(|it| crate::inventory::normalize(&it.id) == id))
+    }
+    pub fn is_furnace(&self) -> bool {
+        self.kind.ends_with("furnace") || self.kind.ends_with("smoker")
+    }
+    pub fn is_crafting(&self) -> bool {
+        self.kind == "minecraft:crafting" || self.kind == "inventory"
+    }
+}
+
+/// One crafting recipe: its id, output, the acceptable items of each ingredient (pattern
+/// cells for shaped recipes) and the grid it needs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecipeInfo {
+    pub id: String,
+    pub result: String,
+    pub result_count: u32,
+    pub ingredients: Vec<Vec<String>>,
+    /// Shaped pattern size; (0, 0) for shapeless.
+    pub width: u8,
+    pub height: u8,
+}
+
+impl RecipeInfo {
+    /// Fits the player's 2x2 inventory grid.
+    pub fn fits_2x2(&self) -> bool {
+        if self.width == 0 { self.ingredients.len() <= 4 } else { self.width <= 2 && self.height <= 2 }
+    }
+}
+
+/// Client actions beyond keys and inventory clicks.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Place a recipe in the open crafting grid via the recipe book (`all` = Shift).
+    PlaceRecipe { recipe: String, all: bool },
+    /// Open the player's inventory screen (E).
+    OpenInventory,
+    /// Close whatever screen is open (Escape).
+    CloseScreen,
 }
 
 impl Snapshot {
@@ -256,6 +330,8 @@ pub struct Controls {
     pub interact_entity: Option<i32>,
     /// Request a respawn from the death screen.
     pub respawn: bool,
+    /// Recipe-book, screen and other client actions (applied in order).
+    pub actions: Vec<Action>,
     /// Something is driving the player this tick (otherwise the adapter leaves input alone).
     pub active: bool,
 }
