@@ -4,11 +4,14 @@
 //! server and the tests use it directly.
 
 pub mod blocks;
+pub mod combat;
 pub mod discovery;
+pub mod fleet_policy;
 pub mod geom;
 pub mod inventory;
 pub mod json;
 pub mod path;
+pub mod reflex;
 pub mod sim;
 pub mod snapshot;
 

@@ -60,6 +60,9 @@ pub struct Navigator {
     last_dist: f64,
     pub last_plan: Option<Json>,
     place_attempt_tick: u64,
+    // Target changes seen after an input. These are navigation telemetry only.
+    // Area completion and station ownership require independent server evidence.
+    pending_block: Option<Phase>,
     pub blocks_broken: u64,
     pub blocks_placed: u64,
     pub last_reason: Option<String>,
@@ -81,6 +84,7 @@ impl Default for Navigator {
             last_dist: f64::INFINITY,
             last_plan: None,
             place_attempt_tick: 0,
+            pending_block: None,
             blocks_broken: 0,
             blocks_placed: 0,
             last_reason: None,
@@ -89,6 +93,7 @@ impl Default for Navigator {
 }
 
 /// How the executor wants to deal with the current move this tick.
+#[derive(Clone, Copy)]
 enum Phase {
     Break(BlockPos),
     Place(BlockPos),
@@ -100,6 +105,7 @@ impl Navigator {
         *self = Navigator { goal: Some(goal), settings, state: NavState::Moving, ..Default::default() };
     }
     pub fn stop(&mut self) {
+        self.pending_block = None;
         self.goal = None;
         self.moves.clear();
         self.state = NavState::Idle;
@@ -152,7 +158,7 @@ impl Navigator {
             self.fruitless += 1;
         }
         if result.moves.is_empty() {
-            if goal.is_in_goal(start) {
+            if goal.is_in_goal(start) && (s.on_ground || s.in_water) {
                 self.state = NavState::Arrived;
             } else if self.fruitless >= self.settings.max_fruitless_replans {
                 self.state = NavState::Failed(format!("no_path:{}", result.reason));
@@ -160,6 +166,7 @@ impl Navigator {
         } else if self.fruitless > self.settings.max_fruitless_replans {
             self.state = NavState::Failed("no_progress".into());
         }
+        self.pending_block = None;
         self.moves = result.moves;
         self.segment_complete = result.complete;
         self.index = 0;
@@ -167,11 +174,45 @@ impl Navigator {
         self.last_dist = f64::INFINITY;
     }
 
+    // Never count a click alone, an unrelated change, or a cell unloading.
+    fn observe_block(&mut self, s: &Snapshot, world: &dyn BlockView) {
+        let Some(phase) = self.pending_block else { return };
+        let target = match phase {
+            Phase::Break(p) | Phase::Place(p) => p,
+            Phase::Walk => return,
+        };
+        let Some(block) = world.block(target) else {
+            self.pending_block = None;
+            return;
+        };
+        // A correction in the latest update wins over a stale local prediction.
+        let update = s.block_updates.iter().rev().find(|(p, _)| *p == target)
+            .map(|(_, state)| crate::blocks::classify(state));
+        let matches_target = |b: &BlockInfo| match phase {
+            Phase::Break(_) => b.is_air(),
+            Phase::Place(_) => b.standable(),
+            Phase::Walk => false,
+        };
+        if update.as_ref().is_some_and(|b| !matches_target(b)) {
+            self.pending_block = None;
+            return;
+        }
+        if !matches_target(&block) { return; }
+        match phase {
+            Phase::Break(_) => self.blocks_broken += 1,
+            Phase::Place(_) => self.blocks_placed += 1,
+            Phase::Walk => unreachable!(),
+        }
+        self.pending_block = None;
+        self.progress_tick = s.tick;
+    }
+
     /// One tick of navigation. Returns the inputs to apply (inactive when idle or finished).
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
         if self.state != NavState::Moving {
             return Controls::idle();
         }
+        self.observe_block(s, world);
         let Some(goal) = self.goal.clone() else {
             self.state = NavState::Idle;
             return Controls::idle();
@@ -191,6 +232,7 @@ impl Navigator {
         // Advance past moves we already completed (or skipped by falling/sprinting ahead).
         for i in self.index..self.moves.len().min(self.index + 6) {
             if self.moves[i].to == feet && (s.on_ground || s.in_water || self.moves[i].kind == MoveKind::Climb) {
+                self.pending_block = None;
                 self.index = i + 1;
                 self.progress_tick = s.tick;
                 self.last_dist = f64::INFINITY;
@@ -213,11 +255,20 @@ impl Navigator {
             self.last_dist = d;
             self.progress_tick = s.tick;
         }
-        if s.tick.saturating_sub(self.progress_tick) > 60 {
+        // Hard blocks can legitimately take longer than three seconds. Allow the
+        // estimated break time plus the normal grace period, without renewing it
+        // on each attack or placement attempt.
+        let phase = self.phase(&m, world);
+        let dig_ticks = match phase {
+            Phase::Break(p) => world.block(p)
+                .and_then(|b| inventory::best_break_ticks(s, &b))
+                .unwrap_or(0.0).clamp(0.0, 540.0) as u64,
+            _ => 0,
+        };
+        if s.tick.saturating_sub(self.progress_tick) > 60 + dig_ticks {
             self.replan(s, world, "stuck");
             return Controls { active: true, ..Controls::idle() };
         }
-        let phase = self.phase(&m, world);
         let mut c = Controls { active: true, ..Controls::idle() };
         match phase {
             Phase::Break(b) => self.mine(s, world, b, &mut c),
@@ -257,7 +308,7 @@ impl Navigator {
         // Keep still while digging; sneak at edges so we don't walk off.
         c.sneak = !s.in_water;
         c.attack_hold = true;
-        self.progress_tick = s.tick; // digging is progress
+        self.pending_block = Some(Phase::Break(b));
     }
 
     fn place(&mut self, s: &Snapshot, world: &dyn BlockView, m: &Move, p: BlockPos, c: &mut Controls) {
@@ -272,7 +323,6 @@ impl Navigator {
             c.inventory = ops;
             return;
         }
-        self.progress_tick = s.tick;
         match m.kind {
             MoveKind::Pillar => {
                 // Look straight down, jump, place under the feet near the jump's peak.
@@ -282,7 +332,7 @@ impl Navigator {
                 if !s.on_ground && s.pos.y >= p.y as f64 + 1.02 && s.tick > self.place_attempt_tick + 3 {
                     c.use_click = true;
                     self.place_attempt_tick = s.tick;
-                    self.blocks_placed += 1;
+                    self.pending_block = Some(Phase::Place(p));
                 }
             }
             MoveKind::Bridge => {
@@ -305,7 +355,7 @@ impl Navigator {
                     if s.tick > self.place_attempt_tick + 4 {
                         c.use_click = true;
                         self.place_attempt_tick = s.tick;
-                        self.blocks_placed += 1;
+                        self.pending_block = Some(Phase::Place(p));
                     }
                 }
             }
@@ -326,7 +376,7 @@ impl Navigator {
                 if s.tick > self.place_attempt_tick + 4 {
                     c.use_click = true;
                     self.place_attempt_tick = s.tick;
-                    self.blocks_placed += 1;
+                    self.pending_block = Some(Phase::Place(p));
                 }
             }
         }
@@ -452,7 +502,7 @@ mod tests {
             }
         }
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
-        assert!(nav.blocks_broken > 0 || sim.broken > 0);
+        assert!(nav.blocks_broken > 0 && nav.blocks_broken <= sim.broken);
     }
 
     #[test]
@@ -472,5 +522,63 @@ mod tests {
         }
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
         assert!(sim.placed >= 3);
+        assert_eq!(nav.blocks_placed, sim.placed);
     }
+
+    #[test]
+    fn rejected_breaks_cannot_keep_a_job_alive() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:diamond_pickaxe", 1);
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(BlockPos::new(0, 63, 0)), NavSettings {
+            max_fruitless_replans: 1, ..NavSettings::default()
+        });
+        let mut attacks = 0;
+        for tick in 0..250 {
+            // The player stays put, the server never removes the target.
+            sim.tick = tick;
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            if c.attack_hold { attacks += 1; }
+            if !nav.active() { break; }
+        }
+        assert!(attacks > 0);
+        assert!(matches!(nav.state, NavState::Failed(_)), "{}", nav.status());
+        assert_eq!(nav.blocks_broken, 0);
+    }
+
+    #[test]
+    fn denied_pillar_clicks_are_not_placements() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:cobblestone", 32);
+        let mut nav = Navigator::default();
+        nav.start(Goal::YLevel(65), NavSettings {
+            max_fruitless_replans: 1, ..NavSettings::default()
+        });
+        let mut attempts = 0;
+        for _ in 0..400 {
+            let mut c = nav.tick(&sim.snapshot(), &sim.world);
+            if c.use_click { attempts += 1; }
+            c.use_click = false; // server rejects placement, jumping still works
+            sim.apply(&c);
+            if !nav.active() { break; }
+        }
+        assert!(attempts > 0);
+        assert_eq!(nav.blocks_placed, 0);
+        assert!(matches!(nav.state, NavState::Failed(_)), "{}", nav.status());
+    }
+
+    #[test]
+    fn corrected_air_does_not_count_as_a_break() {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        let mut s = sim.snapshot();
+        let p = BlockPos::new(1, 64, 0);
+        let mut nav = Navigator::default();
+        nav.pending_block = Some(Phase::Break(p));
+        s.block_updates = vec![(p, "minecraft:air".into()), (p, "minecraft:stone".into())];
+        nav.observe_block(&s, &sim.world);
+        s.block_updates.clear();
+        nav.observe_block(&s, &sim.world);
+        assert_eq!(nav.blocks_broken, 0);
+    }
+
 }

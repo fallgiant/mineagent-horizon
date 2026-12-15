@@ -1,0 +1,634 @@
+//! Melee combat with vanilla inputs: exact-target orders (single or continuous), guard mode,
+//! self-defense, shield and axe timing, critical hits, reach-aware aiming, adaptive pursuit
+//! (direct footwork near the target, the navigator for distance, terrain and caves), totem
+//! hysteresis and in-fight recovery. Trust and consent are checked before any order starts.
+
+pub mod policy;
+
+use crate::blocks::BlockView;
+use crate::geom::{look_angles, BlockPos, Vec3};
+use crate::inventory;
+use crate::json::Json;
+use crate::path::executor::{NavSettings, Navigator};
+use crate::path::Goal;
+use crate::snapshot::{Controls, EntityInfo, InvOp, Snapshot, OFFHAND};
+use policy::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetSpec {
+    Player(String),
+    Entity(String),
+}
+
+impl TargetSpec {
+    pub fn matches(&self, e: &EntityInfo) -> bool {
+        match self {
+            TargetSpec::Player(name) => e.is_player && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)),
+            TargetSpec::Entity(uuid) => e.uuid.eq_ignore_ascii_case(uuid),
+        }
+    }
+    pub fn to_json(&self) -> Json {
+        match self {
+            TargetSpec::Player(n) => Json::obj().with("player", n.as_str()),
+            TargetSpec::Entity(u) => Json::obj().with("entity", u.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CombatOrder {
+    pub request_id: Option<String>,
+    pub target: TargetSpec,
+    /// Explicit repeat order: survives deaths, reconnects and recovery until cancelled.
+    pub continuous: bool,
+    pub started_ms: u64,
+    pub deadline_ms: Option<u64>,
+    pub rounds: u32,
+    pub kills: u32,
+    pub allow_aerial: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuardOrder {
+    pub ward: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crit {
+    None,
+    Rising { since: u64 },
+}
+
+pub struct Combat {
+    pub order: Option<CombatOrder>,
+    /// A paused round (`combat.stop({})`) keeps a continuous order for later.
+    pub paused: bool,
+    pub guard: Option<GuardOrder>,
+    pub self_defense: bool,
+    pub shield_enabled: bool,
+    defense: Option<(i32, u64)>,
+    cadence: AttackCadence,
+    weapons: ShieldWeaponCycle,
+    totem: TotemPolicy,
+    crit: Crit,
+    lowered_at: u64,
+    was_blocking: bool,
+    pub attacks: u64,
+    pub crits: u64,
+    pub target_id: Option<i32>,
+    target_last_seen: Option<(u64, Vec3)>,
+    target_min_health: f32,
+    pub state: &'static str,
+    pub movement: &'static str,
+    pub events: Vec<(String, Json)>,
+    nav: Navigator,
+    nav_goal_at: Option<(u64, BlockPos)>,
+    strafe_dir: f32,
+    strafe_until: u64,
+    w_tap: u8,
+}
+
+impl Default for Combat {
+    fn default() -> Self {
+        Combat {
+            order: None,
+            paused: false,
+            guard: None,
+            self_defense: true,
+            shield_enabled: true,
+            defense: None,
+            cadence: AttackCadence::default(),
+            weapons: ShieldWeaponCycle::default(),
+            totem: TotemPolicy::default(),
+            crit: Crit::None,
+            lowered_at: 0,
+            was_blocking: false,
+            attacks: 0,
+            crits: 0,
+            target_id: None,
+            target_last_seen: None,
+            target_min_health: f32::MAX,
+            state: "idle",
+            movement: "idle",
+            events: Vec::new(),
+            nav: Navigator::default(),
+            nav_goal_at: None,
+            strafe_dir: 1.0,
+            strafe_until: 0,
+            w_tap: 0,
+        }
+    }
+}
+
+/// What the brain knows about trust when combat needs it.
+pub trait Trust {
+    fn trusted_player(&self, name_or_uuid: &str) -> bool;
+}
+
+impl Combat {
+    pub fn engaged(&self) -> bool {
+        (self.order.is_some() && !self.paused) || self.guard.is_some() || self.defense.is_some()
+    }
+
+    pub fn start(&mut self, order: CombatOrder) {
+        self.order = Some(order);
+        self.paused = false;
+        self.reset_round();
+        self.events.push(("combat_started".into(), self.status_json()));
+    }
+
+    /// `combat.stop`: pause the round; `cancel_continuous` drops the order entirely.
+    pub fn stop(&mut self, cancel_continuous: bool, reason: &str) {
+        let continuous = self.order.as_ref().is_some_and(|o| o.continuous);
+        if cancel_continuous || !continuous || !continuous_retains(reason) {
+            if self.order.take().is_some() {
+                self.events.push(("combat_stopped".into(), Json::obj().with("reason", reason).with("continuousCancelled", true)));
+            }
+            self.paused = false;
+        } else {
+            self.paused = true;
+            self.events.push(("combat_paused".into(), Json::obj().with("reason", reason).with("continuousRetained", true)));
+        }
+        self.reset_round();
+    }
+
+    pub fn stop_all(&mut self, reason: &str) {
+        self.stop(true, reason);
+        self.guard = None;
+        self.defense = None;
+    }
+
+    fn reset_round(&mut self) {
+        self.cadence.reset();
+        self.weapons.reset();
+        self.crit = Crit::None;
+        self.target_id = None;
+        self.target_last_seen = None;
+        self.target_min_health = f32::MAX;
+        self.nav.stop();
+        self.nav_goal_at = None;
+        self.state = "idle";
+        self.movement = "idle";
+    }
+
+    pub fn status_json(&self) -> Json {
+        let order = self.order.as_ref().map(|o| {
+            Json::obj()
+                .with("target", o.target.to_json())
+                .with("continuous", o.continuous)
+                .with("rounds", o.rounds)
+                .with("kills", o.kills)
+                .with("requestId", o.request_id.clone())
+        });
+        Json::obj()
+            .with("active", self.engaged())
+            .with("order", order)
+            .with("paused", self.paused)
+            .with("guard", self.guard.as_ref().map(|g| Json::obj().with("ward", g.ward.as_str())))
+            .with("selfDefense", self.defense.map(|(id, _)| Json::obj().with("attacker", id)))
+            .with("targetId", self.target_id)
+            .with("attackState", self.state)
+            .with("movementState", self.movement)
+            .with("attacks", self.attacks)
+            .with("crits", self.crits)
+            .with("pursuit", self.nav.status())
+    }
+
+    /// Pick the entity to fight this tick (order, then guard, then self-defense).
+    fn choose_target<'a>(&mut self, s: &'a Snapshot, trust: &dyn Trust) -> Option<&'a EntityInfo> {
+        if let (Some(order), false) = (&self.order, self.paused) {
+            if let Some(e) = s.entities.iter().find(|e| order.target.matches(e) && e.alive) {
+                return Some(e);
+            }
+            return None;
+        }
+        if let Some(guard) = &self.guard {
+            if let Some(ward) = s.player_named(&guard.ward) {
+                let me = s.pos;
+                let best = s
+                    .entities
+                    .iter()
+                    .filter(|e| e.hostile && e.alive && !e.custom_named && !e.tamed && !e.is_player)
+                    .map(|e| (guard_score(e.pos.distance(ward.pos), e.pos.distance(me), e.fuse_lit, e.targeting_me), e))
+                    .filter(|(sc, _)| sc.is_finite())
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                if let Some((_, e)) = best {
+                    return Some(e);
+                }
+            }
+        }
+        if self.self_defense {
+            // Retain a recent attacker for 10 s; never auto-fight trusted players.
+            if let Some(a) = s.attacker {
+                if let Some(e) = s.entity(a) {
+                    let trusted = e.is_player && e.name.as_deref().is_some_and(|n| trust.trusted_player(n));
+                    if !trusted {
+                        self.defense = Some((a, s.millis + 10_000));
+                    }
+                }
+            }
+            if let Some((id, until)) = self.defense {
+                if s.millis > until {
+                    self.defense = None;
+                } else if let Some(e) = s.entity(id).filter(|e| e.alive && e.pos.distance(s.pos) < 16.0) {
+                    return Some(e);
+                } else {
+                    self.defense = None;
+                }
+            }
+            return s
+                .entities
+                .iter()
+                .filter(|e| e.hostile && e.alive && !e.is_player && (e.targeting_me || e.fuse_lit) && e.pos.distance(s.pos) < 5.0)
+                .min_by(|a, b| a.pos.distance(s.pos).partial_cmp(&b.pos.distance(s.pos)).unwrap());
+        }
+        None
+    }
+
+    /// One combat tick. Returns None when there is nothing to fight (other controllers run).
+    pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
+        if s.dead {
+            if let Some(o) = &self.order {
+                if !o.continuous {
+                    // Single fights never restart after death.
+                    self.order = None;
+                    self.events.push(("combat_ended".into(), Json::obj().with("reason", "bot_died")));
+                }
+            }
+            self.reset_round();
+            return None;
+        }
+        let target = self.choose_target(s, trust).cloned();
+        let Some(target) = target else {
+            return self.lost_target(s, world);
+        };
+        if self.target_id != Some(target.id) {
+            self.target_id = Some(target.id);
+            self.target_min_health = f32::MAX;
+            self.cadence.reset();
+        }
+        self.target_last_seen = Some((s.millis, target.pos));
+        if let Some(h) = target.health {
+            if h <= 0.0 {
+                return self.defeated(s, &target);
+            }
+            self.target_min_health = self.target_min_health.min(h);
+        }
+        let mut c = Controls { active: true, ..Controls::idle() };
+        self.totem_and_shield(s, &mut c);
+        if !c.inventory.is_empty() {
+            return Some(c);
+        }
+        let eye = s.eye();
+        let reach = if s.entity_reach > 0.0 { s.entity_reach } else { 3.0 };
+        let bbox = target.aabb();
+        let visible = |p: Vec3| line_of_sight(world, eye, p);
+        let contact = hitbox_contact(&bbox, eye, reach, visible);
+        let center = bbox.center();
+        let distance = eye.distance(bbox.clamp(eye));
+        // Aim: the contact point when we have one, else the box center.
+        let aim = contact.unwrap_or(center);
+        let (yaw, pitch) = look_angles(eye, aim);
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+
+        // Weapon choice: axe against a raised shield, else the strongest sword/axe.
+        let axe = inventory::find(s, |i| i.short().ends_with("_axe"));
+        let want_axe = self.weapons.axe(s.millis, target.blocking, axe.is_some());
+        let weapon = if want_axe { axe } else { best_weapon(s) };
+        if let Some(w) = weapon {
+            if w != s.selected as usize {
+                let (sel, ops) = inventory::hold(s, w, 1);
+                c.select = sel;
+                c.inventory = ops;
+                self.state = "equipping";
+                return Some(c);
+            }
+        }
+        let held = s.held().map(|i| i.id.clone()).unwrap_or_else(|| "minecraft:air".into());
+        let charged = s.attack_strength >= 0.95;
+        let cadence_ok = self.cadence.ready(s.millis, &held, inventory::attack_speed(&held), charged, 20.0);
+        let in_reach = contact.is_some();
+        let ready = cadence_ok && in_reach && !(s.using_item && !s.blocking);
+        let shield_available = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+
+        // Track the target lowering its shield (an opening).
+        if self.was_blocking && !target.blocking {
+            self.lowered_at = s.millis;
+        }
+        self.was_blocking = target.blocking;
+
+        // Critical hits: jump when charged and close, strike on the way down.
+        let mut attack_now = false;
+        let crit_ok = !s.in_water && !target.blocking && s.vehicle.is_none() && head_clear(world, s);
+        match self.crit {
+            Crit::None => {
+                if ready && crit_ok && s.on_ground && distance <= reach - 0.2 && !want_axe {
+                    self.crit = Crit::Rising { since: s.tick };
+                    c.jump = true;
+                    c.sprint = false;
+                    self.state = "crit_jump";
+                } else if ready {
+                    attack_now = true;
+                }
+            }
+            Crit::Rising { since } => {
+                c.sprint = false;
+                if s.on_ground && s.tick > since + 1 {
+                    self.crit = Crit::None; // landed without a window: plain hit next
+                    attack_now = ready;
+                } else if !s.on_ground && s.vel.y < -0.08 && in_reach && charged {
+                    attack_now = true;
+                    self.crits += 1;
+                    self.crit = Crit::None;
+                } else if s.tick > since + 14 || !in_reach && distance > reach + 0.5 {
+                    self.crit = Crit::None;
+                }
+            }
+        }
+        match shield_cycle(distance <= 8.0, shield_available, s.blocking, attack_now) {
+            ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
+                c.use_hold = false;
+                c.attack_click = true;
+                self.cadence.sent(s.millis);
+                self.weapons.attacked(held.ends_with("_axe"));
+                self.attacks += 1;
+                self.state = if self.crit == Crit::None && !s.on_ground { "crit" } else { "attack" };
+                self.w_tap = 2;
+            }
+            ShieldAction::Block => {
+                c.use_hold = !matches!(self.crit, Crit::Rising { .. });
+                self.state = if !in_reach { "closing_range" } else { "recharging" };
+            }
+            ShieldAction::Wait => {
+                self.state = if !in_reach { "closing_range" } else { "recharging" };
+            }
+        }
+
+        // Movement: retreat from lit creepers and at low health; direct footwork when close
+        // and visible; the navigator for distance, height and caves.
+        let separation = s.pos.horizontal().distance(target.pos.horizontal());
+        let height = target.pos.y - s.pos.y;
+        let spacing = pursuit_spacing(reach, target.is_player);
+        let retreat = target.fuse_lit || (s.health <= 6.0 && separation < 6.0);
+        let chase = direct_chase(separation, line_of_sight(world, eye, target.eye()), height);
+        if retreat {
+            self.movement = "withdrawing";
+            c.forward = -1.0;
+            c.use_hold = shield_available;
+        } else if chase && separation < 12.0 {
+            self.nav.stop();
+            self.movement = if separation > spacing + 0.4 { "closing" } else if separation < 1.5 { "spacing" } else { "orbiting" };
+            c.forward = if separation > spacing + 0.4 { 1.0 } else if separation < 1.5 { -1.0 } else { 0.0 };
+            if s.millis > self.strafe_until {
+                self.strafe_dir = -self.strafe_dir;
+                self.strafe_until = s.millis + 900 + (s.tick % 7) * 120;
+            }
+            if self.movement == "orbiting" && target.is_player {
+                c.strafe = self.strafe_dir * 0.8;
+            }
+            if separation > 4.0 && !matches!(self.crit, Crit::Rising { .. }) && s.food > 6 {
+                c.sprint = true;
+            }
+            // W-tap after a hit restores sprint knockback on the next.
+            if self.w_tap > 0 {
+                self.w_tap -= 1;
+                c.forward = 0.0;
+                c.sprint = false;
+            }
+            if s.in_water {
+                c.jump = true;
+            }
+        } else {
+            self.movement = "pursuing";
+            let goal_pos = target.pos.block();
+            let replan = self.nav_goal_at.is_none_or(|(at, p)| s.millis - at > 1500 && p.dist_sqr(goal_pos) > 4 || !self.nav.active());
+            if replan {
+                let settings = NavSettings { max_nodes: 20_000, ..NavSettings::default() };
+                self.nav.start(Goal::Near { pos: goal_pos, radius: 2.0 }, settings);
+                self.nav_goal_at = Some((s.millis, goal_pos));
+            }
+            let nc = self.nav.tick(s, world);
+            c.forward = nc.forward;
+            c.strafe = nc.strafe;
+            c.jump |= nc.jump;
+            c.sneak = nc.sneak;
+            c.sprint = nc.sprint;
+            if nc.attack_hold || nc.use_click || !nc.inventory.is_empty() {
+                // The navigator needs the hands (digging or bridging toward the target).
+                return Some(Controls { active: true, ..nc });
+            }
+            if !in_reach {
+                c.yaw = nc.yaw.or(c.yaw);
+                c.pitch = nc.pitch.or(c.pitch);
+            }
+        }
+        Some(c)
+    }
+
+    fn totem_and_shield(&mut self, s: &Snapshot, c: &mut Controls) {
+        let danger = s.entities.iter().any(|e| e.fuse_lit && e.pos.distance(s.pos) < 7.0 || e.short_kind() == "end_crystal" && e.pos.distance(s.pos) < 8.0);
+        let owned = s.offhand().is_some_and(|i| i.short() == "totem_of_undying");
+        let want_totem = self.totem.choose(s.millis, s.health as f64, danger, owned);
+        if want_totem && !owned {
+            if let Some(t) = inventory::find(s, |i| i.short() == "totem_of_undying").filter(|i| *i != OFFHAND) {
+                c.inventory.push(InvOp::Swap { index: t, hotbar: 40 });
+                return;
+            }
+        }
+        if !want_totem && self.shield_enabled && !s.offhand().is_some_and(|i| i.short() == "shield") {
+            if let Some(sh) = inventory::find(s, |i| i.short() == "shield" && i.durability_left().unwrap_or(0) > 10).filter(|i| *i != OFFHAND) {
+                c.inventory.push(InvOp::Swap { index: sh, hotbar: 40 });
+            }
+        }
+    }
+
+    fn defeated(&mut self, s: &Snapshot, target: &EntityInfo) -> Option<Controls> {
+        let info = Json::obj().with("target", target.to_json(s.pos)).with("attacks", self.attacks);
+        if let Some(o) = self.order.as_mut() {
+            if o.target.matches(target) {
+                o.kills += 1;
+                o.rounds += 1;
+                if o.continuous {
+                    self.events.push(("target_defeated".into(), info.with("continuousRetained", true)));
+                    self.reset_round();
+                    return None;
+                }
+                self.events.push(("target_defeated".into(), info));
+                self.order = None;
+                self.reset_round();
+                return None;
+            }
+        }
+        if self.defense.is_some_and(|(id, _)| id == target.id) {
+            self.defense = None;
+        }
+        self.reset_round();
+        None
+    }
+
+    fn lost_target(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<Controls> {
+        let Some(order) = self.order.clone().filter(|_| !self.paused) else {
+            self.state = "idle";
+            return None;
+        };
+        // Head for the last known position; continuous orders wait for a respawn there.
+        let Some((seen, pos)) = self.target_last_seen else {
+            self.state = "searching";
+            return None;
+        };
+        let age = s.millis.saturating_sub(seen);
+        if !order.continuous && age > 30_000 {
+            self.order = None;
+            self.events.push(("combat_ended".into(), Json::obj().with("reason", "target_lost")));
+            self.reset_round();
+            return None;
+        }
+        if s.pos.distance(pos) > 3.0 && age < 20_000 {
+            if !self.nav.active() {
+                self.nav.start(Goal::Near { pos: pos.block(), radius: 2.0 }, NavSettings::default());
+            }
+            self.state = "pursuing_last_known";
+            let c = self.nav.tick(s, world);
+            return Some(c);
+        }
+        self.state = "awaiting_target";
+        None
+    }
+}
+
+fn best_weapon(s: &Snapshot) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for i in 0..36 {
+        let Some(item) = s.item(i) else { continue };
+        if !inventory::is_weapon(&item.id) || item.durability_left().is_some_and(|d| d <= 2) {
+            continue;
+        }
+        // Damage per second, favoring swords' faster cadence slightly.
+        let dps = inventory::attack_damage(&item.id) * inventory::attack_speed(&item.id).min(1.6) + item.enchant("sharpness") as f64;
+        if best.is_none_or(|(_, b)| dps > b) {
+            best = Some((i, dps));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// No solid block between two points (sampled every 0.1 block).
+pub fn line_of_sight(world: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+    let d = to.sub(from);
+    let len = d.length();
+    let steps = (len / 0.1).ceil().max(1.0) as i32;
+    for i in 1..steps {
+        let p = from.add(d.scale(i as f64 / steps as f64)).block();
+        if world.block(p).is_some_and(|b| b.collision >= 0.5 && !b.passable()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn head_clear(world: &dyn BlockView, s: &Snapshot) -> bool {
+    let above = s.pos.add(Vec3::new(0.0, 2.2, 0.0)).block();
+    world.block(above).is_some_and(|b| b.passable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    struct NoTrust;
+    impl Trust for NoTrust {
+        fn trusted_player(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    fn zombie(id: i32, pos: Vec3) -> EntityInfo {
+        EntityInfo {
+            id,
+            uuid: format!("z-{id}"),
+            kind: "minecraft:zombie".into(),
+            pos,
+            width: 0.6,
+            height: 1.95,
+            health: Some(20.0),
+            alive: true,
+            hostile: true,
+            targeting_me: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_target_crits_and_attacks_with_cadence() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:diamond_sword", 1);
+        sim.give(40, "minecraft:shield", 1);
+        sim.entities.push(zombie(7, Vec3::new(0.5, 64.0, 3.2)));
+        let mut combat = Combat::default();
+        combat.start(CombatOrder { request_id: None, target: TargetSpec::Entity("z-7".into()), continuous: false, started_ms: 0, deadline_ms: None, rounds: 0, kills: 0, allow_aerial: false });
+        for _ in 0..200 {
+            let s = sim.snapshot();
+            let c = combat.tick(&s, &sim.world, &NoTrust).unwrap_or_default();
+            sim.apply(&c);
+        }
+        assert!(sim.attacks.len() >= 8, "attacks {}", sim.attacks.len());
+        // Attacks never come faster than the sword's 12.5-tick recharge.
+        for w in sim.attacks.windows(2) {
+            assert!(w[1].0 - w[0].0 >= 12, "{:?}", sim.attacks);
+        }
+        assert!(combat.crits > 0, "jumps for critical hits");
+        assert!(sim.attacks.iter().filter(|(_, t)| *t == Some(7)).count() >= 4, "hits land on the target");
+    }
+
+    #[test]
+    fn axe_against_raised_shield() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:diamond_sword", 1);
+        sim.give(3, "minecraft:diamond_axe", 1);
+        let mut z = zombie(9, Vec3::new(0.5, 64.0, 2.8));
+        z.kind = "minecraft:player".into();
+        z.is_player = true;
+        z.name = Some("Bob".into());
+        z.blocking = true;
+        sim.entities.push(z);
+        let mut combat = Combat::default();
+        combat.start(CombatOrder { request_id: None, target: TargetSpec::Player("Bob".into()), continuous: true, started_ms: 0, deadline_ms: None, rounds: 0, kills: 0, allow_aerial: false });
+        for _ in 0..40 {
+            let s = sim.snapshot();
+            let c = combat.tick(&s, &sim.world, &NoTrust).unwrap_or_default();
+            sim.apply(&c);
+        }
+        assert_eq!(sim.selected, 3, "holds the axe against a blocking target");
+        assert!(!sim.attacks.is_empty());
+    }
+
+    #[test]
+    fn continuous_order_survives_pause_and_kill() {
+        let mut combat = Combat::default();
+        combat.start(CombatOrder { request_id: None, target: TargetSpec::Player("Bob".into()), continuous: true, started_ms: 0, deadline_ms: None, rounds: 0, kills: 0, allow_aerial: false });
+        combat.stop(false, "round_pause");
+        assert!(combat.order.is_some() && combat.paused);
+        combat.stop(true, "explicit_stop");
+        assert!(combat.order.is_none());
+    }
+
+    #[test]
+    fn guard_picks_threat_near_ward() {
+        let mut s = Snapshot { pos: Vec3::new(0.0, 64.0, 0.0), millis: 1000, ..Default::default() };
+        let mut ward = zombie(1, Vec3::new(2.0, 64.0, 0.0));
+        ward.is_player = true;
+        ward.hostile = false;
+        ward.name = Some("Buddy".into());
+        s.entities.push(ward);
+        let mut z = zombie(2, Vec3::new(4.0, 64.0, 0.0));
+        z.targeting_me = true;
+        s.entities.push(z);
+        s.entities.push(zombie(3, Vec3::new(30.0, 64.0, 0.0)));
+        let mut combat = Combat::default();
+        combat.self_defense = false;
+        combat.guard = Some(GuardOrder { ward: "Buddy".into() });
+        assert_eq!(combat.choose_target(&s, &NoTrust).map(|e| e.id), Some(2));
+    }
+}

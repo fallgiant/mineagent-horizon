@@ -171,6 +171,16 @@ pub struct Snapshot {
     pub difficulty: u8,
     /// Players in the tab list: (uuid, name).
     pub players: Vec<(String, String)>,
+    /// The entity that last hurt us (from the damage event), if known.
+    pub attacker: Option<i32>,
+    /// Damage taken since the last tick.
+    pub damage_taken: f32,
+    /// Ticks the selected item stays on cooldown (ender pearls, shields after an axe hit).
+    pub offhand_cooldown: bool,
+    /// Entity reach (interaction range attribute), 3.0 in vanilla survival.
+    pub entity_reach: f64,
+    /// Block reach (block interaction range), 4.5 in vanilla survival.
+    pub block_reach: f64,
 }
 
 impl Snapshot {
