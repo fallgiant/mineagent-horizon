@@ -1456,13 +1456,7 @@ impl<'a> Survey<'a> {
             return None;
         }
         // Keep one flint for portal ignition until an igniter is already ready.
-        let reserve = u32::from(
-            !s.inventory
-                .iter()
-                .take(36)
-                .flatten()
-                .any(|i| matches!(i.short(), "flint_and_steel" | "fire_charge") && i.durability_left() != Some(0)),
-        );
+        let reserve = u32::from(crate::speedcast::igniter(s).is_none());
         let craft = if want_bow { "bow" } else { "arrow" };
         let r = workshop::find_recipe(s, craft)?;
         if (want_bow || stock("flint") > reserve) && !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock) {
@@ -1608,7 +1602,7 @@ impl<'a> Survey<'a> {
             || !s.integrated || s.dead || s.creative || s.gliding || s.damage_taken > 0.
             || !self.speedcast || self.survey_lakes || s.food < 16 || s.health < 16.
             || ["water_bucket","bucket","iron_ingot"].iter().any(|id| s.count(id)==0)
-            || ["fire_charge","obsidian","flint_and_steel"].iter().any(|id| s.count(id)>0)
+            || s.count("obsidian") > 0 || crate::speedcast::igniter(s).is_some()
         {return None;}
         if s.count("flint") + s.count("gravel") > 0 {
             return Some(Json::obj().with("kind","finish_ignition").with("recoverIgnition",true));
@@ -1631,7 +1625,7 @@ impl<'a> Survey<'a> {
         let returning = next.b("forFlint") == Some(true) && matches!(next.s("kind"), Some("scout" | "gather"))
             && s.count("bucket") + s.count("water_bucket") >= 2 && s.count("iron_ingot") >= 1;
         if (!returning && self.ore_trip(next).is_none()) || !self.reserve_ready(events, "ignitionReserve")
-            || ["flint", "flint_and_steel", "fire_charge", "gravel"].iter().any(|id| s.count(id) > 0)
+            || s.count("flint") > 0 || s.count("gravel") > 0 || crate::speedcast::igniter(s).is_some()
         {
             return None;
         }
@@ -1707,7 +1701,7 @@ impl<'a> Survey<'a> {
     fn lake_iron(&self) -> u32 {
         let s = self.s;
         let buckets = s.count("bucket") + s.count("water_bucket").min(1);
-        3 * 2u32.saturating_sub(buckets) + u32::from(s.count("flint_and_steel") == 0)
+        3 * 2u32.saturating_sub(buckets) + u32::from(crate::speedcast::igniter(s).is_none())
     }
 
     fn shield_board_budget(&self) -> u32 {
@@ -2238,7 +2232,7 @@ impl<'a> Survey<'a> {
 
     fn lake_ignition(&mut self) -> Json {
         // Keep the reserved ingot while a bounded survey looks for gravel.
-        let ignition = self.need("flint_and_steel", 1);
+        let ignition = self.need("flint_and_steel", self.s.count("flint_and_steel") + 1);
         if ignition.s("kind") == Some("scout") {
             ignition.with("seekLake", true)
         } else {
@@ -2274,7 +2268,7 @@ impl<'a> Survey<'a> {
                 if buckets < needed {
                     return Some(self.need("bucket", buckets + 1));
                 }
-                if s.count("flint_and_steel") == 0 {
+                if crate::speedcast::igniter(s).is_none() {
                     return Some(self.lake_ignition());
                 }
             }
@@ -2315,7 +2309,7 @@ impl<'a> Survey<'a> {
             return Some(self.need("bucket", buckets + 1));
         }
         if searching {
-            if s.count("flint_and_steel") == 0 {
+            if crate::speedcast::igniter(s).is_none() {
                 return Some(self.lake_ignition());
             }
             if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
@@ -2325,8 +2319,8 @@ impl<'a> Survey<'a> {
         if sources < 10 && !searching {
             return None;
         }
-        if s.count("flint_and_steel") == 0 {
-            return Some(self.need("flint_and_steel", 1));
+        if crate::speedcast::igniter(s).is_none() {
+            return Some(self.need("flint_and_steel", self.s.count("flint_and_steel") + 1));
         }
         if crate::inventory::throwaway_count(s) < crate::speedcast::MIN_BLOCKS {
             let blocks = self.gather(&["stone", "cobblestone", "andesite", "granite", "diorite"], "scaffold");
@@ -2347,9 +2341,7 @@ impl<'a> Survey<'a> {
             .with("observedAt", p.arr());
         }
         let s = self.s;
-        let igniter = s.inventory.iter().take(36).flatten().any(|i| {
-            matches!(i.short(), "flint_and_steel" | "fire_charge") && i.count > 0 && i.durability_left() != Some(0)
-        });
+        let igniter = crate::speedcast::igniter(s).is_some();
         let build = || {
             advice(
                 "build_portal",
@@ -3604,6 +3596,11 @@ mod tests {
             ("flint_and_steel",1),("cobblestone",40),("crafting_table",1),("stick",2)]);
         let kind = |s:&Snapshot, a:Json| next(&go(s,&w,a)).s("kind").unwrap().to_string();
         assert_eq!(kind(&s,mining("portal")), "speedcast");
+        let mut charges = s.clone();
+        charges.inventory[3] = Some(Item::new("fire_charge", 1));
+        assert_ne!(kind(&charges,mining("portal")), "speedcast");
+        charges.inventory[3] = Some(Item::new("fire_charge", 2));
+        assert_eq!(kind(&charges,mining("portal")), "speedcast");
         for flag in ["speedcast","allowPlace","allowBreak","pinnedGather"] {
             assert_ne!(kind(&s,mining("portal").with(flag,false)), "speedcast", "{flag}");
         }

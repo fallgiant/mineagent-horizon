@@ -52,7 +52,7 @@ impl LakeKit {
             has("iron_helmet"),
             has("iron_boots"),
             has("iron_pickaxe"),
-            has("flint_and_steel"),
+            crate::speedcast::igniter(s).is_some(),
             water,
             s.count("bucket") + u32::from(water) >= 2,
         ])
@@ -337,7 +337,7 @@ impl Campaign {
         }
         let has = |id: &str| s.inventory.iter().take(36).flatten().any(|i|
             i.short() == id && i.count > 0 && i.durability_left() != Some(0));
-        if !has("water_bucket") || !has("bucket") || !has("flint_and_steel") { return; }
+        if !has("water_bucket") || !has("bucket") || crate::speedcast::igniter(s).is_none() { return; }
         if self.lava_start.is_none() && self.lake_legs <= Self::DEFAULT_LAKE_LEGS {
             self.lava_start = Some(self.lake_legs);
             return;
@@ -1197,7 +1197,7 @@ impl Brain {
         c.phase = "speedcasting";
         c.next = s.millis + 50;
         if let Some(reason) = reply.s("error") {
-            c.speedcast = Default::default();
+            c.speedcast.abort();
             c.cast_after = s.millis + 120_000;
             self.campaign_failure(c, s, reason, &Json::obj().with("kind", "speedcast"));
         }
@@ -1226,7 +1226,7 @@ impl Brain {
         let has = |id:&str| s.inventory.iter().take(36).flatten()
             .any(|i| i.short()==id && i.count>0 && i.durability_left()!=Some(0));
         has("water_bucket") && has("bucket") && has("iron_ingot")
-            && !has("flint_and_steel") && !has("fire_charge") && !has("obsidian")
+            && crate::speedcast::igniter(s).is_none() && !has("obsidian")
             && s.inventory.iter().take(36).any(Option::is_none)
     }
 
@@ -1482,7 +1482,7 @@ impl Brain {
                         }
                         step
                     } else if next.s("kind") == Some("build_portal") {
-                        crate::portal::next(s, w)
+                        c.speedcast.can_light(s).then(|| crate::portal::next(s, w)).flatten()
                     } else {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
@@ -1778,7 +1778,7 @@ impl Brain {
         if !s.dead {
             // Retained supplies or a respawn inside the 160-block
             // recovery radius are not a new expedition.
-            if s.count("bucket") + s.count("water_bucket") + s.count("flint_and_steel") > 0
+            if s.count("bucket") + s.count("water_bucket") > 0 || crate::speedcast::igniter(s).is_some()
                 || c.lost_lake_kit.is_some_and(|p| p.bottom_center().sub(s.pos).horizontal_length() <= 160.)
             {
                 c.lost_lake_kit = None;

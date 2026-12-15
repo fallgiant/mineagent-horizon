@@ -52,8 +52,25 @@ fn walk(p: BlockPos) -> Step {
     )
 }
 fn held(s: &Snapshot, id: &str) -> bool {
-    s.held().is_some_and(|it| it.count > 0 && it.short() == id)
+    s.held().is_some_and(|it| it.count > 0 && it.short() == id && it.durability_left() != Some(0))
 }
+fn charges(s: &Snapshot) -> u32 {
+    s.inventory.iter().take(36).flatten()
+        .filter(|it| it.short() == "fire_charge" && it.durability_left() != Some(0))
+        .map(|it| it.count).fold(0, u32::saturating_add)
+}
+
+// The automated outbound route must leave a spare charge to relight the
+// return portal. Only count items the hotbar adapter can actually select.
+pub(crate) fn igniter(s: &Snapshot) -> Option<&'static str> {
+    if s.inventory.iter().take(36).flatten().any(|it|
+        it.count > 0 && it.short() == "flint_and_steel" && it.durability_left() != Some(0))
+    {
+        return Some("flint_and_steel");
+    }
+    (charges(s) >= 2).then_some("fire_charge")
+}
+
 fn safe(s: &Snapshot) -> bool {
     s.in_world
         && !s.dead
@@ -232,7 +249,7 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Site
         || s.in_water
         || s.count("bucket") == 0
         || s.count("water_bucket") == 0
-        || s.count("flint_and_steel") == 0
+        || igniter(s).is_none()
         || throwaway_count(s) < MIN_BLOCKS - 8
     {
         return None;
@@ -365,6 +382,8 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
 pub(crate) struct Speedcast {
     survey: search::Memory,
     run: Option<Run>,
+    // Keep an ambiguous click latched even if the run is abandoned.
+    charge: Option<(u64, u32)>,
 }
 struct Run {
     site: Site,
@@ -380,7 +399,16 @@ impl Speedcast {
     pub(crate) fn active(&self) -> bool {
         self.run.is_some()
     }
+    pub(crate) fn can_light(&self, s: &Snapshot) -> bool {
+        igniter(s).is_some_and(|id| id == "flint_and_steel" || self.charge.is_none())
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.run = None;
+    }
+
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if self.active() || !self.can_light(s) { return None; }
         let site = choose_for(s, w, plan.b("allowBreak") == Some(true))?;
         if plan.s("kind") != Some("speedcast")
             || plan.b("allowPlace") == Some(false)
@@ -390,6 +418,7 @@ impl Speedcast {
         {
             return None;
         }
+        self.charge = None;
         self.run = Some(Run {
             site,
             started: s.tick,
@@ -411,7 +440,23 @@ impl Speedcast {
         {
             return None;
         }
+        if let Some((tick, before)) = self.charge {
+            let age = s.tick.checked_sub(tick)?;
+            let lit = (1..=2).all(|x| (1..=3).all(|y|
+                w.block(r.site.p(x,y,0)).is_some_and(|b| b.id == "nether_portal")));
+            if lit && charges(s) == before - 1 {
+                self.charge = None;
+                return None;
+            }
+            if age >= 30 { return None; }
+            self.run = Some(r);
+            return Some(pause());
+        }
         let step = r.next(s, w)?;
+        if step.0 == "world.use_block" && held(s, "fire_charge") {
+            if r.index != CAST.len() || igniter(s) != Some("fire_charge") { return None; }
+            self.charge = Some((s.tick, charges(s)));
+        }
         self.run = Some(r);
         Some(step)
     }
@@ -637,7 +682,7 @@ impl Run {
             if s.feet() != stand {
                 return Some(walk(stand));
             }
-            return self.pour(s, w, p, "flint_and_steel");
+            return self.pour(s, w, p, igniter(s)?);
         };
         let p = self.site.p(x, y, 0);
         if !w
