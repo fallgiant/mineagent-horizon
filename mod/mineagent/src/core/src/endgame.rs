@@ -539,6 +539,12 @@ fn corner_ray(w: &dyn BlockView, a: Vec3, b: Vec3, cap: BlockPos) -> bool {
     true
 }
 
+fn has_cage(w:&dyn BlockView, cap:BlockPos)->bool {
+    w.block(cap).is_some_and(|b| b.id=="bedrock")
+        && [(-2,-2),(-2,2),(2,-2),(2,2)].into_iter().any(|(x,z)|
+            w.block(cap.offset(x,0,z)).is_some_and(|b|b.id=="iron_bars"))
+}
+
 /// Resolve a fully drawn bow's low arc using discrete drag and gravity. Trace
 /// the actual curve, since a straight ray can clip a spike or miss a cage.
 fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64)> {
@@ -546,9 +552,15 @@ fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64
     let origin = eye.add(Vec3::new(0., -0.1, 0.));
     let hit = Aabb::entity(crystal, 2., 2.);
     let near = origin.sub(crystal).horizontal().normalize();
-    // A lower shot from the side can enter underneath a cage, if it
-    // actually clears both the bedrock cap and the iron bars.
+    let cap=crystal.block().down();
+    let caged=has_cage(w,cap);
+    // Aim THROUGH the gap rather than at a fixed point on the crystal.
+    // At the cap plane, the last obsidian tile ends at 1.5 and our
+    // conservative iron-bar arms start at 1.91 on both axes. Centering
+    // this crossing gives room for the client's independent arrow spread.
+    let notch=crystal.add(Vec3::new(1.705*near.x.signum(),-1.,1.705*near.z.signum()));
     for (index, aim) in [
+        notch,
         crystal.add(Vec3::new(0., 1., 0.)),
         // Clear the near lip of a wide tower while keeping the full arc visible.
         crystal.add(near.scale(0.78)).add(Vec3::new(0., 1.76, 0.)),
@@ -560,7 +572,8 @@ fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64
     .into_iter()
     .enumerate()
     {
-        let corner = index >= 3;
+        if (index == 0) != caged { continue; }
+        let corner = caged || index >= 4;
         if corner
             && ((near.x.abs() - near.z.abs()).abs() > 0.1
                 || !w
@@ -821,6 +834,7 @@ pub struct Endgame {
     next_outer_pass: u64,
     next_flank: u64,
     cage_visits: Vec<(i32, BlockPos)>,
+    cage_shots: Vec<(i32, BlockPos)>,
 }
 
 impl Endgame {
@@ -830,6 +844,10 @@ impl Endgame {
 
     pub(crate) fn cycle_report(&self) -> Json {
         self.cycle.report()
+    }
+
+    fn spent_stance(&self, id:i32, pos:BlockPos) -> bool {
+        self.cage_shots.iter().any(|&(target,at)|target==id && at.dist_sqr(pos)<4)
     }
 
     fn crystals(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
@@ -870,6 +888,7 @@ impl Endgame {
             )
         });
         for e in crystals {
+            if self.spent_stance(e.id,s.feet()) { continue; }
             let Some((yaw, pitch, flight)) = bow_arc(w, s.eye(), e.pos) else {
                 continue;
             };
@@ -879,7 +898,9 @@ impl Endgame {
                     Json::obj().with("item", "bow"),
                 ));
             }
-            if wrap_degrees(yaw - s.yaw).abs() > 0.2 || (pitch - s.pitch).abs() > 0.2 {
+            let caged=has_cage(w,e.pos.block().down());
+            let tolerance=if caged {0.04}else{0.2};
+            if wrap_degrees(yaw - s.yaw).abs() > tolerance || (pitch - s.pitch).abs() > tolerance {
                 return Some((
                     "player.look".into(),
                     Json::obj()
@@ -887,9 +908,10 @@ impl Endgame {
                         .with("pitch", pitch as f64),
                 ));
             }
-            if s.using_item || s.vel.horizontal_length() > 0.03 {
+            if s.using_item || s.vel.horizontal_length() > if caged {0.005}else{0.03} {
                 return Some(observe());
             }
+            if caged {self.cage_shots.push((e.id,s.feet()));}
             self.wait_for_arrow = s.tick + 22 + flight + 4;
             let attempt = self.shots.entry(e.uuid.clone()).or_default();
             *attempt += 1;
@@ -1145,7 +1167,7 @@ impl Endgame {
                     .iter()
                     .filter(|(id, _)| *id == e.id)
                     .count()
-                    >= 2
+                    >= 3
             {
                 continue;
             }
@@ -1153,11 +1175,9 @@ impl Endgame {
             if !w.block(cap).is_some_and(|b| b.id == "bedrock") {
                 continue;
             }
-            let caged = w
-                .block(cap.offset(2, 0, 2))
-                .is_some_and(|b| b.id == "iron_bars");
+            let caged = has_cage(w,cap);
             let (offset, height) = if caged {
-                (9..=15, 11..=25)
+                (8..=15, 11..=25)
             } else if cap.y >= 92 {
                 // Tall spikes need a shallow angle. Use the diagonal of
                 // the tracked area for a longer line over the obsidian.
@@ -1180,6 +1200,9 @@ impl Endgame {
                         if !(4..=900).contains(&dist)
                             || best.is_some_and(|(cost, _, _)| cost <= dist)
                             || self.cage_visits.contains(&(e.id, q))
+                            || self.spent_stance(e.id,q)
+                            || e.pos.distance(q.bottom_center())<=14.
+                            || Self::cloud_blocks(s,s.pos,q.bottom_center())
                             || s.entities.iter().any(|p| {
                                 p.hostile && p.alive && p.pos.distance_sqr(q.center()) < 25.
                             })
@@ -2916,6 +2939,94 @@ mod tests {
             w.set(BlockPos::new(4, y, 0), "obsidian");
         }
         assert!(bow_arc(&w, eye, crystal).is_none());
+    }
+
+    // Both captured caps have 105 obsidian cells in the five loaded
+    // courses, 73 bars with inward corner arms, bedrock and central fire.
+    fn captured_cage(cap:BlockPos)->GridWorld {
+        let mut w=GridWorld::flat();
+        w.ground=55;
+        for x in -2_i32..=2 {
+            for z in -2_i32..=2 {
+                if x*x+z*z<=5 {
+                    for y in -5..0 {w.set(cap.offset(x,y,z),"obsidian");}
+                }
+                for y in 0..=3 {
+                    if x.abs()==2 || z.abs()==2 || y==3 {
+                        let state=format!("iron_bars[east={},north={},south={},waterlogged=false,west={}]",
+                            x<2&&(z.abs()==2||y==3),z> -2&&(x.abs()==2||y==3),
+                            z<2&&(x.abs()==2||y==3),x> -2&&(z.abs()==2||y==3));
+                        w.set(cap.offset(x,y,z),&state);
+                    }
+                }
+            }
+        }
+        w.set(cap,"bedrock");
+        w.set(cap.up(),"fire");
+        w
+    }
+
+    #[test]
+    fn cap_plane_centering_improves_clearance_on_both_captured_cages() {
+        use crate::geom::view_vector;
+        for (cap,eye) in [
+            (BlockPos::new(12,79,39),Vec3::new(0.47765,63.62,27.5469)),
+            (BlockPos::new(-13,82,-40),Vec3::new(-25.5,64.62,-27.5))
+        ] {
+            let w=captured_cage(cap);
+            let crystal=cap.up().bottom_center();
+            let (yaw,pitch,_)=bow_arc(&w,eye,crystal).unwrap();
+            // Independently step the flight up to the narrowest opening.
+            // Require actual clearance on both sides, not just visibility.
+            let gap=|yaw:f32,pitch:f32|{
+                let mut at=eye.add(Vec3::new(0.,-0.1,0.));
+                let mut v=view_vector(yaw,pitch).scale(3.);
+                for _ in 0..18 {
+                    let t=(cap.y as f64-at.y)/v.y;
+                    if (0.0..=1.).contains(&t){
+                        let point=at.add(v.scale(t)).sub(crystal);
+                        return [point.x.abs(),point.z.abs()].into_iter()
+                            .map(|offset|(offset-1.5).min(1.91-offset)).fold(f64::INFINITY,f64::min);
+                    }
+                    at=at.add(v);
+                    v=v.scale(0.99).sub(Vec3::new(0.,0.05,0.));
+                }
+                panic!("the arrow never reached the cap plane");
+            };
+            assert!(gap(yaw,pitch)>0.18);
+            if cap.y==79 {assert!(gap(-45.1655,-48.53898)<0.02);}
+        }
+    }
+
+    #[test]
+    fn a_surviving_caged_crystal_requires_a_different_stance() {
+        let cap=BlockPos::new(12,79,39);
+        let mut w=captured_cage(cap);
+        let mut s=player("the_end");
+        s.pos=Vec3::new(0.47765,62.,27.5469);
+        s.inventory=vec![Some(Item::new("bow",1)),Some(Item::new("arrow",177))];
+        let mut c=mob("end_crystal",149);
+        c.pos=cap.up().bottom_center();
+        s.entities.push(c);
+        let next=BlockPos::new(2,62,29);
+        for p in [s.feet(),next] {w.set(p.down(),"end_stone");}
+        let mut policy=Endgame::default();
+        let (tool,args)=policy.crystals(&s,&w).unwrap();
+        assert_eq!(tool,"player.look");
+        s.yaw=args.f("yaw").unwrap() as f32;
+        s.pitch=args.f("pitch").unwrap() as f32;
+        s.vel=Vec3::new(0.02,0.,0.);
+        assert_eq!(policy.crystals(&s,&w).unwrap().0,"game.get_state");
+        assert!(policy.cage_shots.is_empty());
+        s.vel=Vec3::ZERO;
+        assert_eq!(policy.crystals(&s,&w).unwrap().0,"player.use_item_for");
+        s.tick=policy.wait_for_arrow+1;
+        assert!(policy.crystals(&s,&w).is_none());
+        let (tool,args)=policy.cage_vantage(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!((args.i("x"),args.i("z")),(Some(2),Some(29)));
+        s.pos=next.bottom_center();
+        assert_eq!(policy.crystals(&s,&w).unwrap().0,"player.look");
     }
 
     #[test]
