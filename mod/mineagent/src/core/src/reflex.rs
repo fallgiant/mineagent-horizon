@@ -144,11 +144,19 @@ impl Reflexes {
             self.placed_water = None;
             return None;
         }
-        if self
-            .placed_water
-            .as_ref()
-            .is_some_and(|p| p.dimension != s.dimension || s.tick < p.tick || s.tick - p.tick > 60 || p.pos.dist_sqr(s.feet()) > 36)
-        {
+        if self.placed_water.as_ref().is_some_and(|p| {
+            if p.dimension != s.dimension || s.tick < p.tick || p.pos.dist_sqr(s.feet()) > 36 {
+                return true;
+            }
+            // A swimmer can spend the entire clutch timeout clearing a
+            // one-block lip. Keep a short recovery window on the original
+            // bank only while the source and empty bucket are observable.
+            // Never extend a stale claim on unrelated water.
+            let age = s.tick - p.tick;
+            age > 60 && (age > 100 || self.lava_bank(s, world) != Some(p.pos)
+                || !s.item(p.slot).is_some_and(|i| i.short() == "bucket")
+                || !water_source(world, p.pos))
+        }) {
             self.placed_water = None;
         }
         if self.slime.as_ref().is_some_and(|(pos, dim, tick)| {
@@ -393,7 +401,7 @@ impl Reflexes {
         }
         // Require both halves of the placement, including a real source, not
         // a waterlogged block or flowing water. A missed pickup can be retried.
-        let source = w.block(p.pos).is_some_and(|b| b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }));
+        let source = water_source(w, p.pos);
         // Block updates and the inventory feed can arrive on different ticks.
         // Keep the bounded claim through an incomplete placement snapshot.
         let held = s.item(p.slot).map(|i| i.short());
@@ -456,6 +464,10 @@ impl Reflexes {
 
 fn reach(s: &Snapshot) -> f64 {
     if s.block_reach > 0.0 { s.block_reach } else { 4.5 }
+}
+
+fn water_source(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }))
 }
 
 fn water_slot(s: &Snapshot) -> Option<usize> {
@@ -812,6 +824,63 @@ mod tests {
         s.tick+=1;
         assert!(r.tick(&s,&w).is_none());
         assert_eq!(r.active,None);
+    }
+
+    #[test]
+    fn slow_bank_crossing_keeps_ownership_until_grounded() {
+        let (mut s, mut w) = fall_snapshot(0., "bucket");
+        let bank = s.feet();
+        let mut r = Reflexes::new();
+        r.active = Some(Hazard::Lava);
+        r.target = Some(bank);
+        r.placed_water = Some(Pour { pos: bank, dimension: s.dimension.clone(), slot: 0, tick: 1, pickup: None });
+        w.set(bank, "water[level=0]");
+        s.in_water = true;
+        s.fall_distance = 0.;
+        s.vel.y = -0.01;
+        s.pos.x -= 0.75;
+        for tick in 60..=68 {
+            s.tick = tick;
+            let c = r.tick(&s, &w).unwrap();
+            assert!(c.forward > 0. && !c.use_click);
+            assert_eq!(r.target, Some(bank));
+        }
+        // Matching the final offset in both failed FleetLab runs.
+        s.pos = bank.bottom_center().add(Vec3::new(0.03022, 0., 0.00913));
+        s.on_ground = true;
+        s.tick = 69;
+        assert!(r.tick(&s, &w).unwrap().use_click);
+        s.tick += 1;
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+        s.inventory[0] = Some(crate::snapshot::Item::new("water_bucket", 1));
+        w.set(bank, "air");
+        s.in_water = false;
+        s.tick += 1;
+        assert!(r.tick(&s, &w).is_none());
+        assert!(r.active.is_none() && r.placed_water.is_none());
+    }
+
+    #[test]
+    fn extra_bank_time_requires_a_live_source_bucket_and_matching_target() {
+        for (age, id, item, matching) in [
+            (101, "water[level=0]", "bucket", true),
+            (61, "water[level=3]", "bucket", true),
+            (61, "water[level=0]", "water_bucket", true),
+            (61, "water[level=0]", "bucket", false),
+        ] {
+            let (mut s, mut w) = fall_snapshot(0., item);
+            let bank = s.feet();
+            let mut r = Reflexes::new();
+            r.active = Some(Hazard::Lava);
+            r.target = matching.then_some(bank);
+            r.placed_water = Some(Pour { pos: bank, dimension: s.dimension.clone(), slot: 0, tick: 0, pickup: None });
+            w.set(bank, id);
+            s.in_water = true;
+            s.on_ground = true;
+            s.tick = age;
+            assert!(r.tick(&s, &w).is_none());
+            assert!(r.placed_water.is_none());
+        }
     }
 
     #[test]
