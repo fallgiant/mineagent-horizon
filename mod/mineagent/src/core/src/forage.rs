@@ -499,6 +499,17 @@ impl Forage {
         if !s.health.is_finite() || near_threat(s, s.pos) {
             return false;
         }
+        // A second drop can still be airborne when the food search resumes.
+        // Recheck a recent local source before walking away, without spending
+        // a pickup attempt until next() revalidates and dispatches the route.
+        if self.source.as_ref().is_some_and(|src| src.animal.is_some()
+            && src.dimension == s.dimension && s.tick.checked_sub(src.tick).is_some_and(|dt| dt <= 200))
+            && s.in_world && !s.dead && !s.creative && !s.gliding && s.on_ground
+            && !s.in_water && !s.in_lava && !s.on_fire && !s.using_item
+            && !s.screen_open && s.menu.is_none() && self.pickup_target(s,w,true).is_some()
+        {
+            return true;
+        }
         let kitchen = self.can_cook_chicken(s);
         if hunt(s, w, kitchen, false).is_some() {
             return true;
@@ -1016,7 +1027,13 @@ impl Forage {
     }
 
     fn collect(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Action> {
-        let source = self.source.as_mut()?;
+        let target = self.pickup_target(s,w,false)?;
+        self.source.as_mut()?.attempts += 1;
+        Some(walk(target, 0.))
+    }
+
+    fn pickup_target(&self, s: &Snapshot, w: &dyn BlockView, food_only: bool) -> Option<BlockPos> {
+        let source = self.source.as_ref()?;
         if s.entities
             .iter()
             .any(|e| e.alive && Some(&e.uuid) == source.animal.as_ref())
@@ -1028,13 +1045,21 @@ impl Forage {
         }
         // The client doesn't expose item stack IDs here. Only collect newly
         // observed drops around a recent source. Never sweep unrelated loot.
-        let item = s
+        let expected = match source.food_drop {
+            "beef" => "Raw Beef",
+            "mutton" => "Raw Mutton",
+            "porkchop" => "Raw Porkchop",
+            "rabbit" => "Raw Rabbit",
+            "chicken" => "Raw Chicken",
+            _ => "",
+        };
+        let mut items: Vec<_> = s
             .entities
             .iter()
             .filter(|e| {
                 e.alive
                     && e.short_kind() == "item"
-                    && !e.is_player
+                    && !e.is_player && !e.custom_named
                     && !source.old_drops.contains(&e.id)
                     && e.pos.distance_sqr(source.at) <= 9.
                     && (0.8..=324.).contains(&e.pos.distance_sqr(s.pos))
@@ -1044,9 +1069,27 @@ impl Forage {
                         .iter()
                         .any(|other| other.is_player && other.pos.distance_sqr(e.pos) < 16.)
             })
-            .min_by(|a, b| a.pos.distance_sqr(source.at).total_cmp(&b.pos.distance_sqr(source.at)))?;
+            // The display label is a ranking hint only. Never use it as
+            // an inventory receipt or expand the local provenance checks.
+            .filter_map(|e| {
+                let meal = !expected.is_empty()
+                    && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(expected));
+                (!food_only || meal).then_some((!meal, e.pos.distance_sqr(source.at), e))
+            }).collect();
+        items.sort_by(|a,b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        // A closer piece of leather or wool can be over a gap. Test only
+        // a small number of alternatives and keep the original two-walk cap.
+        for (_,_,item) in items.into_iter().take(3) {
+            if let Some(target) = Self::drop_stance(s,w,item,source.animal.is_some()) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    fn drop_stance(s: &Snapshot, w: &dyn BlockView, item: &EntityInfo, animal: bool) -> Option<BlockPos> {
         let p = item.pos.block();
-        if s.health <= 6. && source.animal.is_some()
+        if s.health <= 6. && animal
             && (!quiet_shelf(s, w, p.bottom_center()) || !line_of_sight(w, s.eye(), item.pos))
         { return None; }
         let target = if line_of_sight(w, s.eye(), item.pos) && approach(s, w, p.bottom_center()) {
@@ -1072,8 +1115,7 @@ impl Forage {
         if target == s.feet() {
             return None;
         }
-        source.attempts += 1;
-        Some(walk(target, 0.))
+        Some(target)
     }
 
     pub fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<(String, Json)> {
@@ -1538,6 +1580,74 @@ mod tests {
         assert!(f.next(&s, &w).is_none());
         s.inventory[0] = Some(Item::new("beef", 1));
         assert_eq!(f.next(&s, &w).unwrap().0, "player.eat");
+    }
+
+    #[test]
+    fn late_beef_on_lower_tread_reopens_food_search_without_spending_attempts() {
+        let (mut s, mut w) = fixture();
+        s.food = 20;
+        let mut f = Forage::default();
+        s.entities = vec![entity("cow",5,2)];
+        assert_eq!(f.next(&s,&w).unwrap().0,"combat.start_entity");
+        // Leather reached inventory first. The remaining beef settles a
+        // block lower after the initial post-combat observation.
+        s.inventory[0] = Some(Item::new("leather",1));
+        s.entities = vec![EntityInfo { name:Some("Raw Beef".into()), ..entity("item",6,2) }];
+        s.tick += 50;
+        w.set(BlockPos::new(2,63,0),"air");
+        assert!(!f.hunt_available(&s,&w));
+        s.entities[0].pos.y = 63.;
+        s.tick += 12;
+        for _ in 0..3 { assert!(f.hunt_available(&s,&w)); }
+        assert_eq!(f.source.as_ref().unwrap().attempts,0);
+        let (tool,step) = f.next(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(step.i("y"),Some(63));
+        assert_eq!(step.i("maxFall"),Some(1));
+        assert_eq!(step.b("allowBreak"),Some(false));
+        assert!(f.next(&s,&w).is_some());
+        assert!(!f.hunt_available(&s,&w));
+        assert!(f.next(&s,&w).is_none());
+    }
+
+    #[test]
+    fn split_drop_prefers_food_and_skips_an_unreachable_first_hint() {
+        let (mut s, mut w) = fixture();
+        let mut f = Forage::default();
+        s.entities = vec![entity("cow",5,3)];
+        assert_eq!(f.next(&s,&w).unwrap().0,"combat.start_entity");
+        s.entities = vec![EntityInfo { name:Some("Leather".into()), ..entity("item",6,3) },
+                          EntityInfo { name:Some("Raw Beef".into()), ..entity("item",7,4) }];
+        assert_eq!(f.next(&s,&w).unwrap().1.i("x"),Some(4));
+        s.entities[1].name = None; // localized or unavailable display label
+        w.set(BlockPos::new(3,63,0),"air");
+        assert_eq!(f.next(&s,&w).unwrap().1.i("x"),Some(4));
+    }
+
+    #[test]
+    fn delayed_drop_never_redirects_for_old_unrelated_or_unsafe_loot() {
+        for case in ["old","expired","leather","threat","player","fluid","far","alive","named"] {
+            let (mut s, mut w) = fixture();
+            let mut f = Forage::default();
+            let item = EntityInfo { name:Some("Raw Beef".into()), ..entity("item",7,4) };
+            s.entities = vec![entity("cow",5,4)];
+            if case=="old" { s.entities.push(entity("item",7,4)); }
+            assert_eq!(f.next(&s,&w).unwrap().0,"combat.start_entity");
+            let mut cow = s.entities[0].clone();
+            s.entities = vec![item];
+            match case {
+                "expired" => s.tick += 201,
+                "leather" => s.entities[0].name = Some("Leather".into()),
+                "threat" => s.entities.push(EntityInfo {hostile:true, ..entity("zombie",9,9)}),
+                "player" => s.entities.push(EntityInfo {is_player:true, ..entity("player",9,5)}),
+                "fluid" => w.set(BlockPos::new(4,64,0),"water"),
+                "far" => s.entities[0].pos.x += 4.,
+                "alive" => { cow.pos.x=50.; s.entities.push(cow); },
+                "named" => s.entities[0].custom_named=true,
+                _ => {}
+            }
+            assert!(!f.hunt_available(&s,&w),"{case}");
+        }
     }
 
     #[test]
