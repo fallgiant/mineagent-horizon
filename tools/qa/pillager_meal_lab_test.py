@@ -24,6 +24,15 @@ def fixture(food=10, escape=False):
     return rows,page,damage
 
 
+def melee_fixture(food=10):
+    rows,page,hits=fixture(food)
+    x,y,z=lab.ORIGIN
+    for i,row in enumerate(rows):
+        row.update(pos=[x-min(15,i*1.4)-max(0,i-18),y,z],
+                   raider=[x+4-i*.5,y,z-1],other={32:[x+5-i*.5,y,z+1]})
+    return rows,page,hits
+
+
 class Chase(unittest.TestCase):
     def test_both_food_starts(self):
         for food in (10,13):
@@ -75,8 +84,53 @@ class Chase(unittest.TestCase):
         proof=lab.verify(rows,page,"new",hits,10)
         self.assertEqual(proof["damageTenths"],34)
 
+    def test_armored_melee_resumes_only_after_clean_meal(self):
+        self.assertIn(36,lab.kit("spider"))
+        self.assertNotIn(36,lab.kit("pillager"))
+        for pursuit in ("zombie","spider"):
+            for food in (10,13):
+                rows,page,hits=melee_fixture(food)
+                proof=lab.verify(rows,page,"new",hits,food,pursuit)
+                self.assertEqual((proof["outcome"],proof["damageTaken"],proof["serverMeals"]),
+                                 ("resumed",0,1))
+                rows[21]["phase"]="evading_mobs"
+                self.assertIsNone(lab.outcome(rows,pursuit))
+
+    def test_both_pursuers_must_follow_and_remain_identifiable(self):
+        for case in ("missing","stationary","replacement","damage","server","no_room","interrupted","idle"):
+            rows,page,hits=melee_fixture()
+            if case=="missing":
+                rows[4]["other"]={}
+            if case=="stationary":
+                for row in rows:
+                    row["other"]=rows[0]["other"]
+            if case=="replacement":
+                rows[18]["other"]={33:rows[18]["other"][32]}
+            if case=="damage":
+                rows[13]["hp"]=19
+            if case=="server":
+                hits["records"]=[dict(source="mob_attack",taken=1)]
+            if case=="no_room":
+                for i,row in enumerate(rows):
+                    row["pos"][0]+=min(4,i*.5)
+            if case=="interrupted":
+                rows[13]["eating"]=False
+            if case=="idle":
+                for row in rows[18:]:
+                    row["pos"]=rows[18]["pos"]
+            with self.subTest(case=case),self.assertRaises(RuntimeError):
+                lab.verify(rows,page,"new",hits,10,"spider")
+
+    def test_melee_server_contract(self):
+        self.live_case("spider")
+        self.live_case("zombie")
+
     def test_live_contract(self):
-        rows,page,hits=fixture()
+        self.live_case("pillager")
+
+    def live_case(self,pursuit):
+        melee=pursuit!="pillager"
+        rows,page,hits=melee_fixture() if melee else fixture()
         baseline=dict(setup=dict(available=True,possiblyTruncated=False,records=[dict(taken=1,health=19)]))
         order=[]
 
@@ -86,7 +140,7 @@ class Chase(unittest.TestCase):
 
         def command(cmd):
             order.append(cmd)
-            return "Summoned Pillager" if cmd.startswith("summon") else "Test passed. Count: 1"
+            return "Summoned "+pursuit if cmd.startswith("summon") else f"Test passed. Count: {2 if melee else 1}"
 
         with patch.object(lab.field_lab,"session"),patch.object(lab,"prepare"),patch.object(lab,"emit"), \
              patch.object(lab,"damage_baseline",return_value=baseline),patch.object(lab,"server_line",side_effect=command), \
@@ -96,7 +150,10 @@ class Chase(unittest.TestCase):
              patch.object(lab,"stopped_hurts",side_effect=lambda *a: order.append("damage") or hits), \
              patch.object(lab,"server_food") as food,patch.object(lab,"require_test") as receipt, \
              patch.object(lab,"read_data",return_value=20):
-            lab.trial(None,"new",lambda:False,10)
+            lab.trial(None,"new",lambda:False,10,pursuit)
+        if melee:
+            items.assert_any_call("iron_boots",1,slots="armor.feet")
+            self.assertEqual(sum(c.startswith("summon minecraft:"+pursuit) for c in order),2)
         i=order.index("agent.campaign_start")
         self.assertEqual(order[i:i+3],["agent.campaign_start","agent.campaign_cancel","damage"])
         audit.assert_called_once()
