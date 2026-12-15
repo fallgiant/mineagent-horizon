@@ -115,8 +115,15 @@ impl Cell {
 }
 
 enum Pending {
-    Break { air_seen: bool },
-    Place(Receipt),
+    Break {
+        air_seen: bool,
+    },
+    Place {
+        receipt: Receipt,
+        clicked: u64,
+        carried: u32,
+        elapsed: u64,
+    },
 }
 
 pub struct Builder {
@@ -126,6 +133,8 @@ pub struct Builder {
     target: Option<usize>,
     pending: Option<Pending>,
     missed_face: Option<(usize, BlockPos, u8)>,
+    // The approach or a preceding break can leave material in pickup range.
+    settled_at: Option<(BlockPos, Vec<i32>, u64)>,
     nav: Navigator,
     phase: &'static str,
     reason: Option<&'static str>,
@@ -324,6 +333,7 @@ impl Builder {
             target: None,
             pending: None,
             missed_face: None,
+            settled_at: None,
             nav: Navigator::default(),
             phase: "ready",
             reason: None,
@@ -411,7 +421,22 @@ impl Builder {
                     )
             })
             .collect::<Vec<_>>();
+        let receipt = match &self.pending {
+            Some(Pending::Place {
+                receipt,
+                clicked,
+                carried,
+                elapsed,
+            }) => Json::obj()
+                .with("clickedTick", *clicked)
+                .with("elapsedTicks", *elapsed)
+                .with("serverBlockSeen", receipt.block_seen)
+                .with("before", receipt.item_count)
+                .with("carried", *carried),
+            _ => Json::Null,
+        };
         Json::obj()
+            .with("receipt", receipt)
             .with("tool", "baritone.build")
             .with("phase", self.phase)
             .with("finished", self.finished())
@@ -449,9 +474,29 @@ impl Builder {
             let i = self.target.unwrap();
             let c = &mut self.cells[i];
             match pending {
-                Pending::Place(r) => {
+                Pending::Place {
+                    receipt: r,
+                    clicked,
+                    carried,
+                    elapsed,
+                } => {
                     r.observe(s);
+                    *carried = s.count(&r.block);
+                    *elapsed = s.tick.saturating_sub(*clicked);
                     if !r.confirmed(s) || !c.matches() {
+                        // A pickup can mask the debit permanently. Never claim
+                        // this cell or retry the click. End the request so its
+                        // owner can survey the actual site and the remaining kit.
+                        if *elapsed >= 40 {
+                            let reason = if !r.block_seen {
+                                "placement_update_missing"
+                            } else if !c.matches() {
+                                "placement_changed"
+                            } else {
+                                "placement_inventory_mismatch"
+                            };
+                            return self.stop(reason);
+                        }
                         return Controls::idle();
                     }
                     c.placed = true;
@@ -590,9 +635,48 @@ impl Builder {
         };
         if matches!(s.crosshair,Some(Crosshair::Block{pos,face}) if pos==a.support && face==a.face)
         {
+            // Loose drops from clearing headroom may arrive just after
+            // the first support. Wait out the ordinary pickup delay once
+            // per stance and set of nearby drops, not once per block.
+            if !s.creative {
+                let mut drops: Vec<_> = s
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.alive && e.short_kind() == "item" && e.pos.distance_sqr(s.pos) <= 12.25
+                    })
+                    .map(|e| e.id)
+                    .take(32)
+                    .collect();
+                drops.sort_unstable();
+                if drops.is_empty() {
+                    self.settled_at = None;
+                } else {
+                    let feet = s.feet();
+                    if self.settled_at.as_ref().is_none_or(|(q, ids, _)| {
+                        *q != feet || drops.iter().any(|id| !ids.contains(id))
+                    }) {
+                        self.settled_at = Some((feet, drops, s.tick));
+                    }
+                    if self
+                        .settled_at
+                        .as_ref()
+                        .is_some_and(|(_, _, start)| s.tick.saturating_sub(*start) < 12)
+                    {
+                        self.phase = "settling_drops";
+                        return input;
+                    }
+                }
+            }
             input.use_click = true;
             self.missed_face = None;
-            self.pending = Some(Pending::Place(Receipt::begin(s, p, &c.want)));
+            let receipt = Receipt::begin(s, p, &c.want);
+            self.pending = Some(Pending::Place {
+                clicked: s.tick,
+                carried: receipt.item_count,
+                elapsed: 0,
+                receipt,
+            });
             self.phase = "confirming";
         } else {
             let n = match self.missed_face {
@@ -694,6 +778,98 @@ mod tests {
         assert!(!b.finished());
         b.tick(&sim.snapshot(), &sim.world);
         assert_eq!(b.phase, "completed");
+    }
+
+    #[test]
+    fn nearby_ceiling_drops_settle_once_before_taking_inventory_baseline() {
+        let mut sim = sim();
+        let mut b = start(&sim, vec![cell(2, 64), cell(3, 64)]).unwrap();
+        let mut first = None;
+        let mut updates = vec![];
+        let mut clicks = vec![];
+        for _ in 0..80 {
+            let mut s = sim.snapshot();
+            s.entities.push(crate::snapshot::EntityInfo {
+                alive: true,
+                id: 158,
+                kind: "item".into(),
+                pos: s.pos.add(Vec3::new(0., 2.24, 0.)),
+                ..Default::default()
+            });
+            s.block_updates = std::mem::take(&mut updates);
+            let input = b.tick(&s, &sim.world);
+            if b.phase == "settling_drops" {
+                first.get_or_insert(s.tick);
+                assert!(!input.use_click);
+            }
+            if input.use_click {
+                clicks.push(s.tick);
+                let pos = b.cells[b.target.unwrap()].pos;
+                updates.push((pos, "minecraft:cobblestone".into()));
+            }
+            sim.apply(&input);
+            if b.finished() {
+                break;
+            }
+        }
+        assert_eq!(b.phase, "completed");
+        assert_eq!(clicks.len(), 2);
+        assert!(clicks[0] >= first.unwrap() + 12 && clicks[1] - clicks[0] < 12);
+    }
+
+    #[test]
+    fn ambiguous_second_support_stops_then_a_new_plan_preserves_the_actual_frame() {
+        for received in [false, true] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, "obsidian", 10);
+            sim.give(1, "cobblestone", 48);
+            sim.give(2, "flint_and_steel", 1);
+            let (tool, args) = crate::portal::next(&sim.snapshot(), &sim.world).unwrap();
+            let mut b = Builder::start(&tool, &args, &sim.snapshot(), &sim.world).unwrap();
+            let mut updates = vec![];
+            let mut clicked = vec![];
+            for _ in 0..120 {
+                let mut s = sim.snapshot();
+                s.block_updates = std::mem::take(&mut updates);
+                let input = b.tick(&s, &sim.world);
+                if input.use_click {
+                    let p = b.cells[b.target.unwrap()].pos;
+                    clicked.push(p);
+                    if received || clicked.len() == 1 {
+                        updates.push((p, "minecraft:cobblestone".into()));
+                    }
+                }
+                sim.apply(&input);
+                if input.use_click && clicked.len() == 2 && received {
+                    // One matching roof drop exactly replaces the debit.
+                    sim.inventory[1].as_mut().unwrap().count += 1;
+                }
+                if b.finished() {
+                    break;
+                }
+            }
+            assert_eq!(sim.placed, 2);
+            assert_eq!(clicked.len(), 2);
+            assert_eq!(
+                b.reason,
+                Some(if received {
+                    "placement_inventory_mismatch"
+                } else {
+                    "placement_update_missing"
+                })
+            );
+            assert!(b.cells[0].placed && !b.cells[1].placed);
+            let status = b.status();
+            let receipt = status.get("receipt").unwrap();
+            assert_eq!(receipt.i("before"), Some(47));
+            assert_eq!(receipt.i("elapsedTicks"), Some(40));
+            assert_eq!(receipt.b("serverBlockSeen"), Some(received));
+            assert!(!b.tick(&sim.snapshot(), &sim.world).use_click);
+            let (tool, args) = crate::portal::next(&sim.snapshot(), &sim.world).unwrap();
+            let resumed = Builder::start(&tool, &args, &sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(resumed.cells.len(), b.cells.len() - 2);
+            assert!(resumed.cells.iter().all(|c| !clicked.contains(&c.pos)));
+        }
     }
 
     #[test]
