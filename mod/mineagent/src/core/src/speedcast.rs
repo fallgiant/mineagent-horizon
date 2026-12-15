@@ -1006,4 +1006,53 @@ mod tests {
         }
         assert!(!site.accessible(&sim.snapshot(), &sim.world));
     }
+
+    #[test]
+    fn overflow_forces_water_recovery_before_another_trip() {
+        let mut sim = fixture((1, 0));
+        let s = sim.snapshot();
+        let mut active = Speedcast::default();
+        active
+            .start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
+            .unwrap();
+        let run = active.run.as_mut().unwrap();
+        let site = run.site.clone();
+        assert!(site.compact);
+        for p in site.mould() {
+            sim.world.set(p, "cobblestone")
+        }
+        let src = site.p(1, 4, 0);
+        sim.world.set(src, "water");
+        sim.world.set(site.p(1, 0, 0), "obsidian");
+        run.water = Some(src);
+        run.index = 1;
+        sim.pos = site.p(1, 2, -2).bottom_center();
+        sim.give(2, "bucket", 1);
+        sim.selected = 2;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "baritone.goto"
+        );
+        sim.world.set(site.p(1, 1, -3), "water[level=4]");
+        let aim = run.next(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(aim.0, "player.look");
+        assert_eq!(aim.1.f("x"), Some(src.center().x));
+        assert_eq!(aim.1.f("z"), Some(src.center().z));
+        sim.world.set(src, "air");
+        sim.give(2, "water_bucket", 1);
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        sim.tick += 30;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        sim.world.set(site.p(1, 1, -3), "air");
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "baritone.goto"
+        );
+    }
 }
