@@ -37,7 +37,8 @@ pub mod feed {
 
     #[derive(Default, Clone)]
     pub struct Feed {
-        pub slots: Vec<(u32, String, u32, u32)>,
+        /// Slot, item ID, count, damage and whether the stack has no extra components.
+        pub slots: Vec<(u32, String, u32, u32, bool)>,
         pub selected: u32,
         /// Network id → (health, in its death animation, species-specific flag).
         pub mob_health: HashMap<u32, (f32, bool, bool)>,
@@ -139,7 +140,7 @@ pub mod feed {
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>, eyes: Vec<(u32, [f64; 3], [f64; 3])>, frame: Option<PlayerFrame>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32, bool)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>, eyes: Vec<(u32, [f64; 3], [f64; 3])>, frame: Option<PlayerFrame>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
         *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial, eyes, frame });
@@ -377,10 +378,18 @@ impl BlockView for HostWorld<'_> {
     }
 }
 
+fn feed_item(id: &str, count: u32, damage: u32, plain: bool) -> Item {
+    let mut item = Item::new(id, count);
+    item.damage = damage;
+    item.plain_pick &= plain;
+    item
+}
+
 fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
     let id = stack.item().id(host);
     let mut item = Item::new(&id, stack.count());
     item.damage = stack.damage();
+    item.plain_pick &= stack.components().is_none() && !stack.provenance_flagged();
     if item.max_damage == 0 {
         item.max_damage = mineagent_core::inventory::default_max_damage(&id);
     }
@@ -583,12 +592,9 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     // mixin; the server read stays as a fallback for a game where the mixin did not apply.
     let fed = feed::read();
     if let Some(f) = &fed {
-        for (i, id, count, damage) in &f.slots {
+        for (i, id, count, damage, plain) in &f.slots {
             if (*i as usize) < 41 {
-                let mut item = Item::new(id, *count);
-                item.damage = *damage;
-                item.max_damage = mineagent_core::inventory::default_max_damage(id);
-                s.inventory[*i as usize] = Some(item);
+                s.inventory[*i as usize] = Some(feed_item(id, *count, *damage, *plain));
             }
         }
         s.selected = f.selected as u8;
@@ -1193,6 +1199,15 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emergency_tool_feed_preserves_damage_and_requires_plain_cheap_pick() {
+        let pick = feed_item("minecraft:stone_pickaxe", 1, 128, true);
+        assert!(pick.plain_pick);
+        assert_eq!(pick.damage, 128);
+        assert!(!feed_item("minecraft:stone_pickaxe", 1, 128, false).plain_pick);
+        assert!(!feed_item("minecraft:iron_pickaxe", 1, 248, true).plain_pick);
+    }
 
     #[test]
     fn end_clouds_are_local_fresh_nearby_and_do_not_replace_targets() {

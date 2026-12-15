@@ -469,14 +469,14 @@ impl Navigator {
         let backup=s.inventory.iter().take(36).enumerate().filter_map(|(i,slot)|{
             let it=slot.as_ref()?;
             (matches!(it.short(),"stone_pickaxe"|"wooden_pickaxe") && it.count==1
-                && it.enchantments.is_empty() && matches!(it.durability_left(),Some(1..=3)))
+                && it.plain_pick && it.enchantments.is_empty() && matches!(it.durability_left(),Some(1..=3)))
                 .then_some((it.short()=="wooden_pickaxe",i!=s.selected as usize,i))
         }).min();
         if let Some((_,_,i)) = backup { return Some(i); }
         // A final pick can break mid-step. Protect a newly selected
         // precious tool before allowing the ordinary hand fallback.
         if s.held()?.max_damage==0 {return None;}
-        (0..9).find(|&i|s.item(i).is_none_or(|it|it.max_damage==0))
+        (0..36).find(|&i|s.item(i).is_none_or(|it|it.max_damage==0))
     }
 
     fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
@@ -488,6 +488,9 @@ impl Navigator {
                 c.inventory = ops;
                 return;
             }
+        } else if self.return_cut && s.held().is_some_and(|it| it.max_damage > 0) {
+            // No confirmed bare hand or safe swap available for this cut.
+            return;
         }
         // A stair cut can expose just the top of the next block. Never
         // swing through the supporting tread to reach its hidden center.
@@ -754,11 +757,18 @@ mod tests {
         assert_eq!(nav.last_return_pick(&s,p,&rock),Some(14));
         assert_eq!(nav.last_return_pick(&s,p,&crate::blocks::classify("iron_ore")),None);
         assert_eq!(nav.last_return_pick(&s,to,&rock),None);
+        // Native stacks with a custom name or another override must be
+        // spared even when the adapter does not enumerate enchantments.
+        s.inventory[14].as_mut().unwrap().plain_pick=false;
+        assert_eq!(nav.last_return_pick(&s,p,&rock),Some(8));
+        s.inventory[14].as_mut().unwrap().plain_pick=true;
         s.inventory[14].as_mut().unwrap().enchantments.push(("unbreaking".into(),1));
         assert_eq!(nav.last_return_pick(&s,p,&rock),Some(8));
         s.inventory[8]=None;
         s.selected=2;
         assert_eq!(nav.last_return_pick(&s,p,&rock),Some(0));
+        for i in 0..9 { s.inventory[i]=s.inventory[2].clone(); }
+        assert_eq!(nav.last_return_pick(&s,p,&rock),Some(9));
         s.integrated=false;
         assert_eq!(nav.last_return_pick(&s,p,&rock),None);
         s.integrated=true;

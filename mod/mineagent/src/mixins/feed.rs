@@ -22,20 +22,20 @@ fn feed(game: &Game<'_>) {
     for (i, s) in game.inventory.iter().enumerate() {
         if let Some(s) = s {
             if s.count > 0 && i < 36 {
-                slots.push((i as u32, s.item.to_string(), s.count, s.damage));
+                slots.push((i as u32, s.item.to_string(), s.count, s.damage, s.extra.is_none()));
             }
         }
     }
     for (i, s) in game.armor.iter().enumerate() {
         if let Some(s) = s {
             if s.count > 0 {
-                slots.push(((39 - i) as u32, s.item.to_string(), s.count, s.damage));
+                slots.push(((39 - i) as u32, s.item.to_string(), s.count, s.damage, s.extra.is_none()));
             }
         }
     }
     if let Some(s) = &game.offhand {
         if s.count > 0 {
-            slots.push((40, s.item.to_string(), s.count, s.damage));
+            slots.push((40, s.item.to_string(), s.count, s.damage, s.extra.is_none()));
         }
     }
     let mut mobs = ::std::vec::Vec::new();

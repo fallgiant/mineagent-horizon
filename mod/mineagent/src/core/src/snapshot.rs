@@ -14,6 +14,9 @@ pub struct Item {
     /// Food nutrition when edible (0 otherwise).
     pub nutrition: u32,
     pub saturation: f32,
+    /// Cheap pick with no component overrides beyond damage. Native adapters
+    /// must clear this when extra metadata is present, including custom names.
+    pub plain_pick: bool,
     /// Enchantments as `id:level`.
     pub enchantments: Vec<(String, u32)>,
 }
@@ -22,6 +25,7 @@ impl Item {
     pub fn new(id: &str, count: u32) -> Self {
         let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
         let mut item = Item { id, count, ..Default::default() };
+        item.plain_pick = matches!(item.short(), "wooden_pickaxe" | "stone_pickaxe");
         item.max_damage = crate::inventory::default_max_damage(&item.id);
         item.nutrition = crate::inventory::food_value(&item.id).map(|f| f.0).unwrap_or(0);
         item.saturation = crate::inventory::food_value(&item.id).map(|f| f.1).unwrap_or(0.0);
