@@ -101,6 +101,7 @@ impl Campaign {
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
             .with("reclaim", self.reclaim.report())
+            .with("stronghold", self.endgame.stronghold_report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
             .with("dimension", s.dimension.as_str())
