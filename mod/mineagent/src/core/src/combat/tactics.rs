@@ -1297,4 +1297,78 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn live_auto_stall_at_349_closes_on_charge_and_rotates_to_axe() {
+        for mode in ["legit", "insane"] {
+            for visible in [true, false] {
+                let (mut a, mut one) = setup(3.49);
+                let (mut b, mut two) = setup(3.49);
+                b.pos = a.entities[0].pos;
+                b.yaw = 180.;
+                for (sim, bot) in [(&mut a, &mut one), (&mut b, &mut two)] {
+                    sim.health = 9.815;
+                    sim.attack_strength_ticks = 1;
+                    sim.give(0, "diamond_sword", 1);
+                    sim.give(1, "diamond_axe", 1);
+                    sim.give(40, "shield", 1);
+                    sim.entities[0].is_player = true;
+                    sim.entities[0].kind = "minecraft:player".into();
+                    sim.entities[0].health = None;
+                    bot.configure(Some(mode), Some("auto")).unwrap();
+                }
+                let mut swings = [vec![], vec![]];
+                for _ in 0..140 {
+                    a.entities[0].pos = b.pos;
+                    b.entities[0].pos = a.pos;
+                    a.entities[0].blocking = visible && b.blocking;
+                    b.entities[0].blocking = visible && a.blocking;
+                    let c1 = step(&mut one, &a);
+                    let c2 = step(&mut two, &b);
+                    for (i, c, sim) in [(0, &c1, &a), (1, &c2, &b)] {
+                        if c.attack_click {
+                            assert!(!c.use_hold && !sim.blocking);
+                            assert!(sim.snapshot().attack_strength >= 0.95);
+                            swings[i].push(sim.selected);
+                        }
+                    }
+                    a.apply(&c1);
+                    b.apply(&c2);
+                }
+                for (i, sim) in [a, b].iter().enumerate() {
+                    let n = sim.attacks.iter().filter(|(_, id)| *id == Some(1)).count();
+                    assert!(
+                        n >= 3 && swings[i].contains(&1),
+                        "{mode} visible={visible} n={n} slots={:?}",
+                        swings[i]
+                    );
+                    if !visible {
+                        assert_eq!(swings[i][..3], [0, 1, 0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observed_damage_cancels_axe_probe() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(2.6);
+            sim.give(0, "diamond_sword", 1);
+            sim.give(1, "diamond_axe", 1);
+            sim.give(40, "shield", 1);
+            sim.entities[0].is_player = true;
+            bot.configure(Some(mode), Some("auto")).unwrap();
+            let mut hits = 0;
+            for _ in 0..56 {
+                let c = step(&mut bot, &sim);
+                assert_ne!(c.select, Some(1));
+                if c.attack_click {
+                    hits += 1;
+                    sim.entities[0].health = Some(20. - 2. * hits as f32);
+                }
+                sim.apply(&c);
+            }
+            assert!(hits >= 2);
+        }
+    }
 }

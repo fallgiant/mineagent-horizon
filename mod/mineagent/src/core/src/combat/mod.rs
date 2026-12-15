@@ -76,6 +76,7 @@ pub struct Combat {
     crit: Crit,
     lowered_at: u64,
     was_blocking: bool,
+    sword_probe: Option<(u64, Option<f32>)>,
     pub attacks: u64,
     pub crits: u64,
     pub target_id: Option<i32>,
@@ -108,6 +109,7 @@ impl Default for Combat {
             crit: Crit::None,
             lowered_at: 0,
             was_blocking: false,
+            sword_probe: None,
             attacks: 0,
             crits: 0,
             target_id: None,
@@ -177,6 +179,8 @@ impl Combat {
         self.tactics.reset();
         self.motion = Default::default();
         self.was_blocking = false;
+        self.sword_probe = None;
+        self.lowered_at = 0;
         self.w_tap = 0;
         self.crit = Crit::None;
         self.target_id = None;
@@ -414,7 +418,19 @@ impl Combat {
 
         // Weapon choice: axe against a raised shield, else the strongest sword/axe.
         let axe = best_weapon_for(s, |id| id.ends_with("_axe"));
-        let want_axe = self.weapons.axe(s.millis, target.blocking, axe.is_some());
+        // A remote player can have no public blocking/health reading. A
+        // sword hit with no damage feedback warrants one axe attempt, never
+        // a claim that the shield broke. Cancel on positive damage evidence.
+        if let Some((at, hp)) = self.sword_probe {
+            if target.hurt_time > 0 || hp.zip(target.health).is_some_and(|(old, h)| h < old) || s.tick.saturating_sub(at) > 60 {
+                self.sword_probe = None;
+            }
+        }
+        let probe = self.tactics.style == Style::Auto
+            && target.is_player
+            && axe.is_some()
+            && self.sword_probe.is_some_and(|(at, _)| s.tick.saturating_sub(at) >= 6);
+        let want_axe = self.weapons.axe(s.millis, target.blocking, axe.is_some()) || probe;
         let weapon = self.tactics.preferred(s, want_axe).or_else(|| best_weapon(s));
         self.tactics.active = match weapon.and_then(|i| s.item(i)).map(|i| i.short()) {
             Some("mace") => Style::Mace,
@@ -452,7 +468,8 @@ impl Combat {
         // The integrated client consumes release-use before processing a click,
         // swallowing attacks when both arrive together. Leave an entire input
         // tick between lowering the shield and spending the charged swing.
-        if cadence_ok && in_reach && shield_available && self.last_block_tick.is_some_and(|at| s.tick.saturating_sub(at) < 3) {
+        let poised = target.is_player && distance <= reach + 1.2 && !withdraw;
+        if cadence_ok && (in_reach || poised) && shield_available && self.last_block_tick.is_some_and(|at| s.tick.saturating_sub(at) < 3) {
             self.tactics.action = "lower_shield";
             self.state = "lowering_shield";
             self.movement = "hold_range";
@@ -471,6 +488,7 @@ impl Combat {
         // Critical hits: jump when charged and close, strike on the way down.
         let mut attack_now = false;
         let crit_ok = self.tactics.style != Style::Shield
+            && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
             && !s.gliding
             && !target.blocking
@@ -527,12 +545,21 @@ impl Combat {
         } else {
             4.5
         };
-        match shield_cycle(distance <= blocking_range, shield_available, s.blocking, attack_now) {
+        // Drop our own guard ahead of the final step. Holding use until
+        // contact cuts walking speed and repeatedly re-arms the release delay.
+        let guard_now = shield_available && !(poised && cadence_ok && !attack_now);
+        match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
                 c.attack_click = true;
                 self.cadence.sent(s.millis);
                 self.weapons.attacked(held.ends_with("_axe"));
+                self.sword_probe = (target.is_player
+                    && self.tactics.style == Style::Auto
+                    && held.ends_with("_sword")
+                    && axe.is_some()
+                    && (target.health.is_some() || shield_available))
+                    .then_some((s.tick, target.health));
                 self.attacks += 1;
                 self.state = if self.crit == Crit::None && !s.on_ground {
                     "crit"
@@ -542,6 +569,8 @@ impl Combat {
                 self.w_tap = if self.tactics.mode == Mode::Insane { 1 } else { 2 };
                 self.tactics.action = if smash {
                     "smash"
+                } else if probe && !target.blocking {
+                    "axe_probe"
                 } else if want_axe {
                     "shield_break"
                 } else {

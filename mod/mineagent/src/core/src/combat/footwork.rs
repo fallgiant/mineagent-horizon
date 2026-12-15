@@ -95,7 +95,9 @@ impl Motion {
         let side_speed = t.vel.dot(left);
         let ranged = t.main_hand.as_deref().is_some_and(|i| i.ends_with("bow") || i.ends_with("trident"));
         let descending = diving(s, t);
-        let exposed = s.hurt_time > 0 || s.health + s.absorption < 10.;
+        // A charged fighter must be able to cross the reach boundary even
+        // below half health. Otherwise two shield users circle at 3.5 forever.
+        let exposed = s.attack_strength < 0.86 && (s.hurt_time > 0 || s.health + s.absorption < 10.);
         let press = self.pressing(s.tick) || t.hurt_time > 0 || ranged;
         let charging = s.attack_strength < 0.72 && !press;
         let aggressive = mode == Mode::Insane;
@@ -106,7 +108,7 @@ impl Motion {
             gap.length().clamp(8., 20.)
         } else if retreat || descending {
             6.5
-        } else if self.close_out && s.attack_strength >= 0.7 {
+        } else if (self.close_out || s.offhand().is_some_and(|i| i.short() == "shield")) && s.attack_strength >= 0.86 {
             reach - 0.65
         } else if t.blocking {
             reach - 0.85
