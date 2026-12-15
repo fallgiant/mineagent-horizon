@@ -4,6 +4,8 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 240 -- python3 -B -u tools/qa/fleece_lab.py VERSION
 
 Add --flock for two white sheep outside reach and one pinned two-bed batch.
+Use --early instead for an empty food reserve with four ingots and no shears or wool.
+It requires an actual shears craft, both pickups and resumption of food gathering.
 No game commands or additional supplies during the campaign. Never credits evidence.
 """
 import argparse
@@ -33,9 +35,11 @@ BEDS = {"white_bed", "red_bed"}
 # Two sheep guarantee 2..6 wool. Four supplied wool covers the minimum
 # roll and 20 boards leave exactly two beds after the survival reserves.
 FLOCK_KIT = dict(shears=1, white_wool=4, oak_planks=20, cooked_beef=2, ender_eye=14)
+EARLY_KIT = dict(iron_ingot=4, stone_axe=1, stone_pickaxe=1, furnace=1, crafting_table=1, oak_planks=3)
 FLOCK_TABLE = (X+2, Y, Z+3)
 GOAL = dict(goal="credits", freshWorld=True, endBeds=True, autoRespawn=False, autoShelter=False,
             allowBreak=True, allowPlace=True, maxSteps=2, seconds=60)
+EARLY_GOAL = dict(GOAL, fastStart=True, surveyLakes=True, maxSteps=8)
 STATS = dict(qa_hit="minecraft.custom:minecraft.damage_dealt",
              qa_hurt="minecraft.custom:minecraft.damage_taken",
              qa_kill="minecraft.killed:minecraft.sheep",
@@ -43,19 +47,28 @@ STATS = dict(qa_hit="minecraft.custom:minecraft.damage_dealt",
              qa_red="minecraft.crafted:minecraft.red_bed")
 
 
-def prepare(flock=False):
+def stats(early):
+    return dict(STATS, qa_shears="minecraft.crafted:minecraft.shears") if early else STATS
+
+
+def prepare(flock=False, early=False):
     table, kit = (FLOCK_TABLE, FLOCK_KIT) if flock else (TABLE, KIT)
     field.reset()
     field.cmd("gamerule minecraft:spawn_mobs false")
     require_test(f"unless entity @e[type=!minecraft:player,{PEN}]")
-    field.cmd(f"setblock {field.xyz(table)} minecraft:crafting_table")
-    field.expect(table, "crafting_table")
+    if early:
+        check(flock, "Early case requires two sheep")
+        kit = EARLY_KIT
+        field.expect(table, "air")
+    else:
+        field.cmd(f"setblock {field.xyz(table)} minecraft:crafting_table")
+        field.expect(table, "crafting_table")
     field.supply(**kit)
-    for key, stat in STATS.items():
+    for key, stat in stats(early).items():
         field.cmd(f"scoreboard objectives add {key} {stat}")
         field.cmd(f"scoreboard players set @s {key} 0")
         require_test(f"if score @s {key} matches 0")
-    for item, count in {**kit, "white_bed": 0, "red_bed": 0}.items():
+    for item, count in {"shears":0,"white_wool":0, **kit, "white_bed": 0, "red_bed": 0}.items():
         field.server_items(item, count)
     # No AI freeze, custom name, tether or protection. The floor cannot grow grass.
     animals = [(3.75, -0.1), (3.75, 1.1)] if flock else [(2.0, 0.5)]
@@ -88,14 +101,19 @@ def sample(proc, epoch, cancelled, active, flock=False):
              and abs(e["pos"][0]-X-.5) <= 8.5 and abs(e["pos"][2]-Z-.5) <= 8.5
              and Y <= e["pos"][1] <= Y+8]
     check(len(sheep) == (2 if flock else 1), ("Unexpected observable sheep", sheep))
+    result = campaign.get("lastResult") or {}
     return dict(tick=host["ticks"], screen=host["screen"], cursor=state["cursor"],
+                food=state["food"], phase=campaign.get("phase"), action=result.get("action"),
+                accepted=isinstance(result.get("reply"),dict) and "error" not in result["reply"],
                 hp=state["health"], pos=state["block"], sheep=sheep if flock else sheep[0], inventory=inv,
                 fleece=campaign["fleece"] if active else dict(clicks=0, attempts=0, woolGained=0))
 
 
-def remainder(gain, flock=False):
+def remainder(gain, flock=False, early=False):
     if flock:
         check(type(gain) is int and 2 <= gain <= 6, "Expected 2–6 wool from two sheep")
+        if early:
+            return dict(EARLY_KIT, iron_ingot=2, shears=1, white_wool=gain)
         result = dict(shears=1, white_bed=2, oak_planks=14, cooked_beef=2, ender_eye=14)
         if gain > 2:
             result["white_wool"] = gain-2
@@ -117,21 +135,23 @@ def animals(row, flock):
     return sorted((e["id"],e["uuid"]) for e in sheep)
 
 
-def fixture(start, flock):
+def fixture(start, flock, early=False):
+    if early:
+        check(flock and start["food"] == start["hp"] == 20, "Expected a full-bar early hunt")
     identities = animals(start, flock)
     sheep = start["sheep"] if flock else [start["sheep"]]
     low, high = (2.75, 4.75) if flock else (0, 2.75)
-    check(start["pos"] == [X,Y,Z] and start["inventory"] == (FLOCK_KIT if flock else KIT)
+    check(start["pos"] == [X,Y,Z] and start["inventory"] == (EARLY_KIT if early else FLOCK_KIT if flock else KIT)
           and start["screen"] == "playing" and all(low < e["distance"] <= high for e in sheep)
           and all(start["fleece"][k] == 0 for k in ("clicks","attempts","woolGained")), "Wrong fixture")
     return identities
 
 
-def verify(rows, page, epoch, flock=False):
+def verify(rows, page, epoch, flock=False, early=False):
     start, end = rows[0], rows[-1]
-    identities = fixture(start, flock)
-    supplied = start["inventory"]["white_wool"]
-    jobs = {"white_bed":2} if flock else {item:1 for item in BEDS}
+    identities = fixture(start, flock, early)
+    supplied = start["inventory"].get("white_wool",0)
+    jobs = {"shears":1} if early else {"white_bed":2} if flock else {item:1 for item in BEDS}
     n = len(identities)
     events = page["events"]
     check(page["epoch"] == epoch and page["truncated"] is False and page["cursor"] >= end["cursor"]
@@ -179,14 +199,14 @@ def verify(rows, page, epoch, flock=False):
             pickup = row
         previous = row
     gain = end["fleece"]["woolGained"]
-    expected = remainder(gain,flock)
+    expected = remainder(gain,flock,early)
     check(pickup and pickup["tick"] < end["tick"] and pickup["inventory"].get("white_bed",0) == 0
           and pickup["inventory"]["white_wool"] <= supplied + gain
           and end["screen"] == "playing" and end["inventory"] == expected, "Missing pickup or material mismatch")
     if flock:
         # Require separate pickups against the first and second click.
         # A single high roll is not evidence of two animals yielding wool.
-        check(second and pickup["tick"] < second["tick"] < end["tick"]
+        check(second and pickup["tick"] < second["tick"] and (early or second["tick"] < end["tick"])
               and pickup["pos"][0] > X and first["position"][0] > X
               and second["inventory"].get("white_bed",0) == 0
               and second["inventory"]["white_wool"] == supplied + gain
@@ -200,7 +220,11 @@ def verify(rows, page, epoch, flock=False):
                            "block_mined","block_placed","crafting_failed"), ("Unexpected activity", event))
         if kind == "mission_step_started":
             item = data["arguments"]["item"].removeprefix("minecraft:")
-            check(pending is None and data.get("endBedSupply") is True and data["tool"] == "crafting.craft"
+            authorized = (data.get("huntShears") is True and data.get("shearSupply") is True
+                          and data["arguments"].get("recipeId") == "minecraft:shears"
+                          and data["arguments"].get("autoCraftingTable") is False
+                          if early else data.get("endBedSupply") is True)
+            check(pending is None and authorized and data["tool"] == "crafting.craft"
                   and item in jobs and item not in completed and data["arguments"]["count"] == jobs[item]
                   and (not flock or bool(data["arguments"].get("recipeId"))),
                   "Unexpected mission order")
@@ -213,43 +237,69 @@ def verify(rows, page, epoch, flock=False):
             check(receipt["item"] == "minecraft:"+pending and receipt["requestedGain"] == receipt["verifiedGain"] == jobs[pending],
                   "Unverified craft")
             completed[pending], pending = event["id"], None
-    check(completed.keys() == jobs.keys() and pending is None, "Missing bed jobs")
+    check(completed.keys() == jobs.keys() and pending is None, "Missing craft jobs")
     details = dict(secondPickupTick=second["tick"], batchSize=2, receipts=receipts) if flock else {}
+    if early:
+        verified = [e["id"] for e in events if e["type"]=="mission_step_verified"
+                    and e["data"].get("huntShears") is True and e["data"].get("shearSupply") is True
+                    and e["data"]["arguments"]["item"] == "minecraft:shears"]
+        check(len(verified)==1 and completed["shears"] < verified[0] <= pickup["cursor"],
+              "Missing verified early shears craft before wool pickup")
+        check(any(r["tick"] < pickup["tick"] and r["screen"] == "playing"
+                  and r["inventory"] == dict(EARLY_KIT,iron_ingot=2,shears=1) for r in rows),
+              "No independent post-craft shears and iron observation")
+        check(all(r["food"] == 20 for r in rows)
+              and pickup["inventory"] == dict(EARLY_KIT,iron_ingot=2,shears=1,white_wool=first["woolAfter"])
+              and second["inventory"] == expected, "Unexpected early material change")
+        check(end["phase"] == "foraging" and end["accepted"] is True
+              and end["action"] in ("combat.start_entity","baritone.goto")
+              and any(r["phase"]=="shearing" and r["tick"]<end["tick"] for r in rows),
+              "No accepted post-shearing forage handoff")
+        details = dict(scenario="early", ironSpent=4-expected["iron_ingot"], receipts=receipts,
+                       secondPickupTick=second["tick"], handoff=end["action"],
+                       craftableBeds=min(gain//3, expected["oak_planks"]//3),
+                       bedsAfterSurvivalReserves=0, bedsCrafted=0)
     return dict(sheep=[uuid for _,uuid in identities] if flock else identities[0][1],
                 pickupTick=pickup["tick"], woolGained=gain, **details,
                 crafts=completed, inventory=expected, elapsedTicks=end["tick"]-start["tick"])
 
 
-def server_proof(expected, flock=False):
+def server_proof(expected, flock=False, early=False):
     n = 2 if flock else 1
-    field.expect(FLOCK_TABLE if flock else TABLE, "crafting_table")
+    field.expect(FLOCK_TABLE if flock else TABLE, "air" if early else "crafting_table")
     field.inventory(expected)
-    for item, count in {"white_wool":0,"red_wool":0,"red_bed":0,"mutton":0,**expected}.items():
+    for item, count in {"white_bed":0,"white_wool":0,"red_wool":0,"red_bed":0,"mutton":0,**expected}.items():
         field.server_items(item,count)
     field.server_items(f"shears[minecraft:damage={n}]",1)
     server_check(f"execute if entity @e[type=minecraft:sheep,tag=qa_fleece,{PEN}]", f"Test passed. Count: {n}")
     require_test(f"unless entity @e[type=minecraft:item,{PEN}]")
-    for key in STATS:
-        count = {"qa_white":n, "qa_red":int(not flock)}.get(key,0)
+    for key in stats(early):
+        count = ({"qa_shears":1} if early else {"qa_white":n, "qa_red":int(not flock)}).get(key,0)
         require_test(f"if score @s {key} matches {count}")
 
 
-def trial(proc, epoch, cancelled, flock=False):
+def trial(proc, epoch, cancelled, flock=False, early=False):
     field_lab.session(proc,epoch)
-    prepare(flock)
+    prepare(flock,early)
     field_lab.session(proc,epoch)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log","events")}
     rows = [sample(proc,epoch,cancelled,False,flock)]
-    emit("start",epoch=epoch,policy=GOAL,table=FLOCK_TABLE if flock else TABLE,flock=flock,**rows[0])
-    fixture(rows[0],flock)
-    check(mq.call("agent.campaign_start",**GOAL)["active"] is True,"Start refused")
+    policy = EARLY_GOAL if early else GOAL
+    emit("start",epoch=epoch,policy=policy,table=None if early else FLOCK_TABLE if flock else TABLE,
+         flock=flock,early=early,**rows[0])
+    fixture(rows[0],flock,early)
+    check(mq.call("agent.campaign_start",**policy)["active"] is True,"Start refused")
     deadline=time.monotonic()+28
     while time.monotonic()<deadline:
         row=sample(proc,epoch,cancelled,True,flock)
         rows.append(row)
         done=row["screen"]=="playing" and (row["inventory"].get("white_bed")==2 if flock
                                                else all(row["inventory"].get(b)==1 for b in BEDS))
-        if done:
+        if early:
+            # Cancel on the accepted food handoff, before any attack. A
+            # missed pickup or a damaged sheep fails the independent proof.
+            done = row["phase"] == "foraging"
+        elif done:
             # The inventory update may precede completion of the table
             # cleanup. Do not cancel the job while its receipt is pending.
             history = mq.call("agent.wait", after=rows[0]["cursor"], all=True, limit=128)
@@ -265,17 +315,17 @@ def trial(proc, epoch, cancelled, flock=False):
             audit(cursors)
         time.sleep(.04)
     else:
-        raise RuntimeError("Two bed crafts not observed within 28 seconds")
+        raise RuntimeError("No early forage handoff within 28 seconds" if early else "Two bed crafts not observed within 28 seconds")
     field_lab.session(proc,epoch)
     audit(cursors)
     page=mq.call("agent.wait",after=rows[0]["cursor"],all=True,limit=128)
-    proof=verify(rows,page,epoch,flock)
+    proof=verify(rows,page,epoch,flock,early)
     audit(cursors)
-    server_proof(proof["inventory"],flock)
+    server_proof(proof["inventory"],flock,early)
     return proof
 
 
-def run(version, cancelled, flock=False):
+def run(version, cancelled, flock=False, early=False):
     check(field.INSTANCE == mq.INSTANCE == NAME, "Wrong control instance")
     lab.private_display()
     folder = lab.build(version)
@@ -297,7 +347,7 @@ def run(version, cancelled, flock=False):
             try:
                 lab.wait_course(proc, cancelled)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, cancelled, flock)
+                proof = trial(proc, epoch, cancelled, flock or early, early)
                 field_lab.session(proc, epoch)
                 mq.call("agent.stop", reason="fleece complete")
             finally:
@@ -312,7 +362,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
-    parser.add_argument("--flock",action="store_true",help="Two sheep and one two-bed batch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--early",action="store_true",help="Craft shears before a food hunt and resume foraging")
+    mode.add_argument("--flock",action="store_true",help="Two sheep and one two-bed batch")
     interrupted = False
 
     def cancel(signum, frame):
@@ -323,7 +375,7 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     try:
         args = parser.parse_args()
-        print(json.dumps(run(args.version, lambda: interrupted, args.flock)), flush=True)
+        print(json.dumps(run(args.version, lambda: interrupted, args.flock, args.early)), flush=True)
     except Exception as exc:
         print(json.dumps(dict(event="verdict", passed=False, supplied=True, creditsEligible=False, reason=str(exc))), flush=True)
         sys.exit(1)

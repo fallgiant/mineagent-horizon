@@ -196,5 +196,99 @@ class Flock(TestCase):
             self.assertTrue(all("minecraft:sheep" in cmd and "NoAI" not in cmd for cmd in animals))
 
 
+def early_sample(a=1,b=2):
+    rows,page=flock_sample(a,b)
+    start, first, second, finish=rows
+    for r in rows:
+        r.update(food=20,phase="shearing",cursor=9,accepted=False,action=None)
+    start.update(inventory=lab.EARLY_KIT.copy(),phase="idle",cursor=5)
+    post=dict(start,tick=9,cursor=9,inventory=dict(lab.EARLY_KIT,iron_ingot=2,shears=1))
+    first.update(inventory=dict(post["inventory"], white_wool=a))
+    second.update(inventory=lab.remainder(a+b,True,True))
+    finish.update(inventory=second["inventory"].copy(),phase="foraging",accepted=True,action="combat.start_entity")
+    for r in finish["fleece"]["receipts"]:
+        r["woolBefore"]-=4
+        r["woolAfter"]-=4
+    req=dict(tool="crafting.craft",huntShears=True,shearSupply=True,
+             arguments=dict(item="minecraft:shears",recipeId="minecraft:shears",count=1,autoCraftingTable=False))
+    page["events"][1]["data"]=req
+    page["events"][2]["data"]["completed"]=[dict(item="minecraft:shears",requestedGain=1,verifiedGain=1)]
+    page["events"].append(dict(id=9,type="mission_step_verified",data=req))
+    page["cursor"]=9
+    return [start,post,first,second,finish],page
+
+
+class Early(TestCase):
+    def test_no_shears_to_verified_forage_handoff(self):
+        for a in range(1,4):
+            for b in range(1,4):
+                rows,page=early_sample(a,b)
+                result=lab.verify(rows,page,"local",True,True)
+                self.assertEqual(result["ironSpent"],2)
+                self.assertEqual(result["craftableBeds"],min((a+b)//3,1))
+                self.assertEqual(result["bedsAfterSurvivalReserves"],0)
+                self.assertEqual(result["bedsCrafted"],0)
+                self.assertEqual(result["woolGained"],a+b)
+                self.assertEqual(result["handoff"],"combat.start_entity")
+                rows[-1].update(action="baritone.goto")
+                self.assertEqual(lab.verify(rows,page,"local",True,True)["handoff"],"baritone.goto")
+
+    def test_incomplete_or_unverified_chain_never_passes(self):
+        for case in ("preloaded","monies","post","wool","animal","duplicate","food","verified","late",
+                     "craft","intent","handoff","error","phase","identity","history"):
+            rows,page=early_sample()
+            start,post,first,second,end=rows
+            if case=="preloaded":
+                start["inventory"]["shears"]=1
+            elif case=="monies":
+                end["inventory"]["iron_ingot"]=1
+            elif case=="post":
+                rows.pop(1)
+            elif case=="wool":
+                first["inventory"]["white_wool"]=3
+            elif case=="animal":
+                end["sheep"][0]["health"]=7
+            elif case=="duplicate":
+                end["fleece"]["receipts"][1]["uuid"]="tagged"
+            elif case=="food":
+                post["food"]=19
+            elif case=="verified":
+                page["events"][-1]["type"]="mission_ended"
+            elif case=="late":
+                post["cursor"]=first["cursor"]=8
+            elif case=="craft":
+                page["events"][2]["data"]["completed"][0]["verifiedGain"]=0
+            elif case=="intent":
+                page["events"][1]["data"]["huntShears"]=False
+            elif case=="handoff":
+                end["action"]="crafting.craft"
+            elif case=="error":
+                end["accepted"]=False
+            elif case=="phase":
+                end["phase"]="retrying"
+            elif case=="identity":
+                page["epoch"]="other"
+            else:
+                page["events"].pop(1)
+            with self.assertRaises(RuntimeError,msg=case):
+                lab.verify(rows,page,"local",True,True)
+
+    def test_only_four_ingots_no_shears_and_server_receipts(self):
+        with patch.object(lab,"field") as field, patch.object(lab,"server_check"), \
+                patch.object(lab,"require_test") as require:
+            lab.prepare(True,True)
+            field.supply.assert_called_once_with(**lab.EARLY_KIT)
+            self.assertFalse({"shears","white_wool","white_bed","ender_eye"} & lab.EARLY_KIT.keys())
+            for key,n in [("iron_ingot",4),("white_wool",0),("shears",0)]:
+                field.server_items.assert_any_call(key,n)
+            field.reset_mock()
+            require.reset_mock()
+            lab.server_proof(lab.remainder(3,True,True),True,True)
+            for key,n in [("iron_ingot",2),("white_wool",3),("shears[minecraft:damage=2]",1),("white_bed",0)]:
+                field.server_items.assert_any_call(key,n)
+            for key,n in [("qa_shears",1),("qa_white",0),("qa_hit",0),("qa_hurt",0),("qa_kill",0)]:
+                require.assert_any_call(f"if score @s {key} matches {n}")
+
+
 if __name__ == "__main__":
     main()
