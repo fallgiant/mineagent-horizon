@@ -67,6 +67,10 @@ fn anchored(w: &dyn BlockView, floor: BlockPos, cuts: &[BlockPos]) -> bool {
     false
 }
 
+fn branch(b: &BlockInfo) -> bool {
+    dry(b) && b.full() && b.standable() && b.id.ends_with("_log")
+}
+
 fn pass(b: &BlockInfo) -> bool {
     dry(b)
         && b.passable()
@@ -87,18 +91,34 @@ impl BlockView for Cleared<'_> {
             self.0.block(p)
         }
     }
+    fn state_string(&self, p: BlockPos) -> Option<String> {
+        if self.1.contains(&p) {
+            None
+        } else {
+            self.0.state_string(p)
+        }
+    }
 }
 
-fn candidate(s: &Snapshot, w: &dyn BlockView, dx: i32, dz: i32) -> Option<(bool, Move)> {
-    let from = s.feet();
-    let to = from.offset(dx, -1, dz);
+fn candidate(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    from: BlockPos,
+    (dx, dz): (i32, i32),
+    level: bool,
+) -> Option<(bool, Move)> {
+    let to = from.offset(dx, if level { 0 } else { -1 }, dz);
     let floor = to.down();
     let b = w.block(floor)?;
     if !dry(&b) || !b.full() || !b.standable() {
         return None;
     }
     let leaf = b.id.ends_with("_leaves");
-    if !leaf
+    if level && !leaf && !branch(&b) {
+        return None;
+    }
+    if !level
+        && !leaf
         && !matches!(
             b.id.as_str(),
             "grass_block"
@@ -117,7 +137,8 @@ fn candidate(s: &Snapshot, w: &dyn BlockView, dx: i32, dz: i32) -> Option<(bool,
     {
         return None;
     }
-    let swept = [to.up().up(), to.up(), to];
+    let column = [to.up().up(), to.up(), to];
+    let swept = if level { &column[1..] } else { &column[..] };
     if s.entities.iter().any(|e| {
         e.alive
             && ((e.hostile || e.targeting_me || e.fuse_lit)
@@ -129,9 +150,14 @@ fn candidate(s: &Snapshot, w: &dyn BlockView, dx: i32, dz: i32) -> Option<(bool,
     let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &ticks);
     ctx.allow_water = false;
-    let mut cost = cost::WALK_ONE_BLOCK + cost::fall_ticks(1.);
+    let mut cost = cost::WALK_ONE_BLOCK + if level { 0. } else { cost::fall_ticks(1.) };
     let mut breaks = Vec::new();
-    for p in swept {
+    let eye = if from == s.feet() {
+        s.eye()
+    } else {
+        from.bottom_center().add(s.eye().sub(s.pos))
+    };
+    for &p in swept {
         let block = w.block(p)?;
         if !dry(&block)
             || !SIDES.iter().all(|&(x, z)| {
@@ -149,11 +175,13 @@ fn candidate(s: &Snapshot, w: &dyn BlockView, dx: i32, dz: i32) -> Option<(bool,
         if extra >= cost::INF {
             return None;
         }
-        interact::exposed_hit(&Cleared(w, &breaks), s.eye(), p)?;
+        interact::exposed_hit(&Cleared(w, &breaks), eye, p)?;
         breaks.push(p);
         cost += extra;
     }
-    if !anchored(w, from.down(), &breaks) || (leaf && !anchored(w, floor, &breaks)) {
+    if (!branch(&w.block(from.down())?) && !anchored(w, from.down(), &breaks))
+        || (leaf && !anchored(w, floor, &breaks))
+    {
         return None;
     }
     Some((
@@ -161,13 +189,58 @@ fn candidate(s: &Snapshot, w: &dyn BlockView, dx: i32, dz: i32) -> Option<(bool,
         Move {
             from,
             to,
-            kind: MoveKind::Descend,
+            kind: if level {
+                MoveKind::Traverse
+            } else {
+                MoveKind::Descend
+            },
             cost,
             breaks,
             place: None,
             sprint: false,
         },
     ))
+}
+
+// A hollow crown can have air below every adjacent column. Only cross
+// the branch when a lower tread is already known. Preview earlier cuts
+// while testing later rays, but dispatch just one move per observation.
+fn sidestep(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let origin = s.feet();
+    let mut seen = vec![origin];
+    let mut queue = std::collections::VecDeque::from([(origin, None::<Move>, Vec::new(), 0)]);
+    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+        let view = Cleared(w, &cuts);
+        if let Some(step) = &first {
+            for dir in SIDES {
+                let q = at.offset(dir.0, 0, dir.1);
+                if seen.contains(&q) {
+                    continue;
+                }
+                // Keep this fallback inside a proven crown. Bare ground
+                // beyond a damaged edge belongs to the ordinary dry planner.
+                if let Some((true, _)) = candidate(s, &view, at, dir, false) {
+                    return Some(step.clone());
+                }
+            }
+        }
+        if depth >= 3 || seen.len() >= 20 {
+            continue;
+        }
+        for dir in SIDES {
+            let q = at.offset(dir.0, 0, dir.1);
+            if seen.contains(&q) {
+                continue;
+            }
+            if let Some((_, step)) = candidate(s, &view, at, dir, true) {
+                let mut next = cuts.clone();
+                next.extend_from_slice(&step.breaks);
+                seen.push(q);
+                queue.push_back((q, first.clone().or(Some(step)), next, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
@@ -201,12 +274,23 @@ pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     {
         return None;
     }
-    natural(w, from.down())?;
+    if branch(&w.block(from.down())?) {
+        // A log is only a continuation stance within a natural crown.
+        if !SIDES
+            .into_iter()
+            .any(|(x, z)| anchored(w, from.offset(x, -1, z), &[]))
+        {
+            return None;
+        }
+    } else {
+        natural(w, from.down())?;
+    }
     SIDES
         .into_iter()
-        .filter_map(|(dx, dz)| candidate(s, w, dx, dz))
+        .filter_map(|dir| candidate(s, w, from, dir, false))
         .min_by_key(|(leaf, m)| (*leaf, m.breaks.len()))
         .map(|(_, m)| m)
+        .or_else(|| sidestep(s, w))
 }
 
 #[cfg(test)]
@@ -234,6 +318,39 @@ mod tests {
             w.set(p, ORANGE);
         }
         (s, w, to)
+    }
+
+    #[test]
+    fn hollow_crown_crosses_a_branch_only_toward_a_verified_lower_tread() {
+        for (dx, dz) in SIDES {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 70., 0.5));
+            let mut s = sim.snapshot();
+            let w = &mut sim.world;
+            let f = s.feet().down();
+            let at = |n| f.offset(n * dx, 0, n * dz);
+            w.set(f, LEAF);
+            w.set(at(1), "poplar_log");
+            w.set(at(2), LEAF);
+            for p in [at(1).up(), at(2).up(), at(2).up().up(), at(3).up()] {
+                w.set(p, ORANGE);
+            }
+            w.set(at(3).down(), LEAF);
+            assert!(descent(&s, w).is_none(), "unanchored landing");
+            w.set(at(4).down(), "poplar_log");
+            let mut blocked = w.clone();
+            blocked.set(at(2).up(), "chest");
+            assert!(descent(&s, &blocked).is_none());
+            for n in 1..=3 {
+                let m = descent(&s, w).expect("newly verified branch step");
+                assert_eq!(m.to, if n == 3 { at(n) } else { at(n).up() });
+                for p in m.breaks {
+                    assert!(natural(w, p).is_some());
+                    assert_ne!(p, s.feet().down());
+                    w.set(p, "air");
+                }
+                s.pos = m.to.bottom_center();
+            }
+        }
     }
 
     #[test]
