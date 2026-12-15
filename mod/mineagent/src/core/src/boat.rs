@@ -81,6 +81,7 @@ struct Recovery {
     gone: bool,
     last_hull: Option<Vec3>,
     gone_tick: Option<u64>,
+    coast_until: Option<u64>,
     pickup_pulses: u8,
     last_pulse: Option<u64>,
     // Unidentified item telemetry, never a receipt or steering target.
@@ -578,6 +579,7 @@ impl Boat {
                     self.previous.map(|(_, _, p)| remaining(p)),
                 )
                 .with("steering", self.voyage.steering)
+                .with("pickupCoastUntil", self.recovery.coast_until)
                 .with("dismount", dismount)
                 .with("result", self.voyage.result)
         });
@@ -1616,6 +1618,48 @@ impl Boat {
         None
     }
 
+    // If already drifting toward a straight beach, let the occupied hull
+    // approach it before stepping off. Never add thrust or commit to the
+    // prediction: re-evaluate the real exit at the next observed position.
+    fn coast_for_pickup(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        pos: Vec3,
+        desired: f32,
+        drift: Vec3,
+    ) -> bool {
+        let y = self.launch.block().y;
+        let axis = (desired / 90.).round() * 90.;
+        let speed = drift.length();
+        if !(0.008..0.065).contains(&speed)
+            || drift.dot(view_vector(axis, 0.)) < 0.90 * speed
+            || self
+                .recovery
+                .coast_until
+                .is_some_and(|until| s.tick >= until)
+            || !safe_exit(s, w, pos, y, axis)
+            || straight_exit(s, w, pos, y, desired).is_some()
+        {
+            return false;
+        }
+        // Look at most six coasting ticks ahead with 0.9 drag. Ignore
+        // extrapolations through land, unknown water, traffic or hazards.
+        let mut at = pos;
+        let mut v = drift;
+        for _ in 0..6 {
+            v = v.scale(0.9);
+            at = at.add(v);
+            if !self.clear_lane(s, w, pos, at) || !safe_exit(s, w, at, y, axis) {
+                return false;
+            }
+            if straight_exit(s, w, at, y, desired).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     fn pilot(&mut self, s: &Snapshot, w: &dyn BlockView, pos: Vec3, yaw: f32) -> Controls {
         let mut c = Controls {
             active: true,
@@ -1663,6 +1707,19 @@ impl Boat {
                 .flatten()
                 .or_else(|| landing_angle(s, w, pos, water_y, desired, near_goal || self.returning))
         {
+            if recoverable
+                && !near_goal
+                && let Some((tick, _, last)) = old
+                && tick.checked_add(1) == Some(s.tick)
+                && self.coast_for_pickup(s, w, pos, desired, pos.sub(last).horizontal())
+            {
+                self.recovery
+                    .coast_until
+                    .get_or_insert(s.tick.saturating_add(6));
+                self.voyage.steering = Some("coast_for_pickup");
+                c.yaw = Some((desired / 90.).round() * 90.);
+                return c;
+            }
             self.voyage.steering = Some("align_bank");
             c.yaw = Some(landing);
             if speed < 0.065
@@ -2614,6 +2671,48 @@ mod tests {
             assert_eq!(trace.i("lastClickTick"), Some(last.unwrap() as i64));
             assert_eq!(trace.b("hullGone"), Some(true));
         }
+    }
+
+    #[test]
+    fn coast_to_a_wider_bank_before_stepping_off_only_when_clear() {
+        // ocean_entry4: 0.905 blocks of water to the bank, leaving
+        // 0.367 on land, too little for the first supported pickup pulse.
+        let (mut s, mut w, target) = shore(40);
+        let mut b = Boat::default();
+        b.start(&s, &w, target, true, true).unwrap();
+        b.phase = Phase::Sail;
+        b.id = Some(17);
+        b.recovery.deployed = b.id;
+        let pos = Vec3::new(0.5, 63.52, 39.095);
+        let drift = Vec3::new(0., 0., 0.052);
+        ride(&mut s, pos, 0.);
+        assert!(safe_exit(&s, &w, pos, 63, 0.));
+        assert!(straight_exit(&s, &w, pos, 63, 0.).is_none());
+        assert!(b.coast_for_pickup(&s, &w, pos, 0., drift));
+        assert!(!b.coast_for_pickup(&s, &w, pos, 0., Vec3::ZERO));
+        assert!(!b.coast_for_pickup(&s, &w, pos, 0., drift.scale(-1.)));
+        b.recovery.coast_until = Some(s.tick);
+        assert!(!b.coast_for_pickup(&s, &w, pos, 0., drift));
+        b.recovery.coast_until = None;
+        w.set(BlockPos::new(1, 63, 39), "lava");
+        assert!(!b.coast_for_pickup(&s, &w, pos, 0., drift));
+        w.set(BlockPos::new(1, 63, 39), "water");
+        b.previous = Some((s.tick - 1, 0., pos.sub(drift)));
+        let mut p = pos;
+        let mut v = drift;
+        for i in 0..=6 {
+            let c = b.tick(&s, &w).unwrap();
+            assert!(!c.moving());
+            if c.sneak {
+                assert!(i > 0 && straight_exit(&s, &w, p, 63, 0.).is_some());
+                break;
+            }
+            assert_eq!(b.voyage.steering, Some("coast_for_pickup"));
+            v = v.scale(0.9);
+            p = p.add(v);
+            ride(&mut s, p, 0.);
+        }
+        assert_eq!(b.phase, Phase::Land);
     }
 
     #[test]
