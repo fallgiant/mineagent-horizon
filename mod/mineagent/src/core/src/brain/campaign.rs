@@ -7,6 +7,8 @@ mod stronghold;
 mod detour;
 #[path = "return_path.rs"]
 mod return_path;
+#[path = "revisit.rs"]
+mod revisit;
 
 // A repeated planning handoff from one gravel pit is not a new lake
 // survey. Keep a separate bound for a genuinely immobile player.
@@ -120,6 +122,7 @@ pub(super) struct Campaign {
     timber_attempts: u8,
     detour: detour::Memory,
     trail: return_path::ReturnPath,
+    revisit: revisit::Revisit,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
@@ -227,6 +230,7 @@ impl Campaign {
         self.lake_recovery = Default::default();
         self.detour = Default::default();
         self.trail = Default::default();
+        self.revisit = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.timber_probe = 0;
@@ -479,6 +483,7 @@ impl Brain {
             timber_attempts: 0,
             detour: Default::default(),
             trail: Default::default(),
+            revisit: Default::default(),
             entry: None,
             casting: Default::default(),
             speedcast: Default::default(),
@@ -589,6 +594,7 @@ impl Brain {
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
                     Some("stone_stair" | "prospect_level" | "change_stair_origin")));
         c.trail.observe(s,w,recording);
+        c.revisit.observe(s);
         c.forage.observe(s);
         if c.phase == "exploring" && self.nav_task.is_some()
             && matches!(c.last.s("strategy"),Some("surface_forage" | "tree_waypoint" | "approach_trunk" | "approach_field"))
@@ -744,8 +750,12 @@ impl Brain {
             {
                 found = true;
             }
+            // Keep resurveying for exposed ore during the longer walk back.
+            let timeout = if c.last.s("strategy") == Some("revisit_iron") {
+                12000 + 300 * self.nav.moves.len().min(96) as u64
+            } else { 12000 };
             let stalled = c.travel.stalled(s, self.nav.replans)
-                .unwrap_or(self.nav.replans > 2 || s.millis > c.next + 12000);
+                .unwrap_or(self.nav.replans > 2 || s.millis > c.next + timeout);
             if found || stalled {
                 if !found {
                     let kind = if c.travel.finish(s, true) { "stronghold" } else { "scout" };
@@ -1540,9 +1550,25 @@ impl Brain {
             && nearest_tree(s, w, &ids).is_none();
         let mut surface_walk = None;
         let mut return_step = None;
+        let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
+            && next.s("kind") == Some("scout")
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+        if fresh_scout && ids.iter().any(|id| id.ends_with("_log"))
+            && (c.stair_exit.as_ref().is_some_and(|(dim, p)| *dim == s.dimension && p.y > origin.y)
+                || buried(w, origin))
+        {
+            c.revisit.remember(s, w);
+        }
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if fresh_scout && ids.iter().any(|id| matches!(*id, "iron_ore" | "deepslate_iron_ore"))
+            && let Some(moves) = c.revisit.route(s, w)
+            && let Some(last) = moves.last()
+        {
+            goal = Goal::Block(last.to);
+            surface_walk = Some(moves);
+            strategy = "revisit_iron";
         } else if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
             // The fountain is on the central island. Looking for it should
             // not send a tired player away toward the void.
@@ -1865,7 +1891,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && (!precision || strategy == "cut_workshop"),
                 allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: strategy != "leave_stone_stair" && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron") && return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -3831,6 +3857,40 @@ mod tests {
         assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), Some(start.offset(5,3,0)));
         sim.world.set(start.offset(2,0,0), "lava");
         assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), None);
+    }
+
+    #[test]
+    fn fresh_iron_scout_reuses_a_stair_after_resupplying_wood() {
+        let (mut b, mut s, mut w) = fixture();
+        let floor = s.feet();
+        for n in 1..=12 {
+            w.set(floor.offset(n,n-1,0), "stone");
+        }
+        let top = floor.offset(12,12,0);
+        s.inventory[0] = Some(Item::new("raw_iron", 2));
+        let mut pick = Item::new("stone_pickaxe", 1);
+        pick.max_damage = 131;
+        s.inventory[1] = Some(pick);
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        c.stair_exit = Some((s.dimension.clone(), top));
+        let hint = |id: &str| Json::obj().with("kind","scout").with("lookFor",vec![id]);
+        b.scout(&mut c,&s,&w,&stage,&hint("oak_log"));
+        b.nav.stop();
+        b.nav_task = None;
+        s.pos = top.bottom_center();
+        s.inventory[2] = Some(Item::new("oak_log", 3));
+        s.tick += 800;
+        s.millis += 40000;
+        c.revisit.observe(&s);
+        b.scout(&mut c,&s,&w,&stage,&hint("iron_ore"));
+        assert_eq!(c.last.s("strategy"), Some("revisit_iron"));
+        assert_eq!(b.nav.goal, Some(Goal::Block(floor)));
+        assert_eq!(b.nav.moves.len(),12);
+        assert!(b.nav.segment_complete);
+        assert!(!b.nav.settings.allow_place && !b.nav.settings.allow_break && !b.nav.settings.allow_sprint);
     }
 
     #[test]
