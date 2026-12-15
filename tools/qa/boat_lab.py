@@ -19,7 +19,7 @@ import eye_lab as eye
 from field import check
 
 HULLS = {wood + "_boat" for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
-                                      "mangrove", "cherry", "pale_oak")} | {"bamboo_raft"}
+                                      "mangrove", "cherry", "pale_oak", "poplar")} | {"bamboo_raft"}
 CASES = ("supplied", "gather", "swim")
 
 

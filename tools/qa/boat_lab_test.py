@@ -181,6 +181,16 @@ class BoatTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 list(lab.history(trial, 10, 11))
 
+    def test_poplar_boat_requires_the_actual_log_not_a_leaf_color(self):
+        rows = json.loads(json.dumps(records("gather")).replace("minecraft:oak_", "minecraft:poplar_"))
+        proof = lab.audit_result(rows)["provision"]
+        self.assertEqual(proof["craftedBoat"], "minecraft:poplar_boat")
+        self.assertEqual(proof["plankGains"], {"poplar": 12})
+        for color in ("red", "orange", "yellow"):
+            rows[9]["provision"]["logs"] = [f"minecraft:{color}_poplar_log"]
+            with self.assertRaises(RuntimeError):
+                lab.audit_result(rows)
+
     def test_two_boats_require_two_receipts_and_separate_planks(self):
         rows = records("gather")
         for row in rows[11:15]:

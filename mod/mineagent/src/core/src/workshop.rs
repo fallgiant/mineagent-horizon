@@ -201,7 +201,7 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
             && matches!(recipe.id.as_str(), "minecraft:oak_boat" | "minecraft:spruce_boat"
                 | "minecraft:birch_boat" | "minecraft:jungle_boat" | "minecraft:acacia_boat"
                 | "minecraft:dark_oak_boat" | "minecraft:mangrove_boat" | "minecraft:cherry_boat"
-                | "minecraft:pale_oak_boat" | "minecraft:bamboo_raft") => vec![1, 3, 4, 5, 6],
+                | "minecraft:pale_oak_boat" | "minecraft:poplar_boat" | "minecraft:bamboo_raft") => vec![1, 3, 4, 5, 6],
         (3, 2, 5) if stride == 3 && recipe.id == "minecraft:iron_helmet" => vec![1, 2, 3, 4, 6],
         (3, 2, 4) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:iron_boots" | "minecraft:golden_boots") => vec![1, 3, 4, 6],
         (3, 2, 3) if stride == 3 && recipe.id == "minecraft:bucket" => vec![1, 3, 5],
@@ -1985,6 +1985,7 @@ mod tests {
     #[test]
     fn boats_need_matching_boards_and_a_table() {
         for (id, board) in [("minecraft:oak_boat","minecraft:oak_planks"),
+                            ("minecraft:poplar_boat","minecraft:poplar_planks"),
                             ("minecraft:bamboo_raft","minecraft:bamboo_planks")] {
             let mut m = MenuView { kind: "minecraft:crafting".into(), container: 10,
                 slots: vec![None; 46], ..Default::default() };
@@ -2002,6 +2003,30 @@ mod tests {
             m.kind = "inventory".into();
             assert!(manual_recipe(&m,&r).is_none());
         }
+    }
+
+    #[test]
+    fn poplar_log_tag_crafts_four_planks_in_inventory() {
+        // 26.3 poplar_planks takes one #poplar_logs. Leaf color does not
+        // change the wood, and the recipe also accepts both stripped forms.
+        let inputs = ["minecraft:poplar_log", "minecraft:poplar_wood",
+                      "minecraft:stripped_poplar_log", "minecraft:stripped_poplar_wood"];
+        let boards = "minecraft:poplar_planks";
+        let mut r = recipe(boards, boards, 4, &[], 0, 0);
+        r.ingredients.push(inputs.iter().map(|id| id.to_string()).collect());
+        let mut m = MenuView { kind: "inventory".into(), container: 9,
+            slots: vec![None; 46], ..Default::default() };
+        for id in inputs {
+            m.slots[9] = Some(Item::new(id, 1));
+            assert!(can_craft(&r, &BTreeMap::from([(id.to_string(), 1)])));
+            let clicks = manual_recipe(&m, &r).unwrap();
+            assert!(matches!(clicks.as_slice(), [
+                InvOp::ClickMenu {slot: 9, right: false},
+                InvOp::ClickMenu {slot: 1, right: true},
+            ]));
+        }
+        m.slots[9] = Some(Item::new("minecraft:red_poplar_leaves", 1));
+        assert!(manual_recipe(&m, &r).is_none());
     }
 
     #[test]
