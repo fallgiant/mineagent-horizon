@@ -103,4 +103,8 @@ python3 -B tools/qa/duel.py run "$V" "$V" --modes insane legit --scenarios cross
 
 ### Wind charge retest
 
-On `native-7ec3f5b-556af9514ee4`, the server recorded one charge use by the mace player in each of eight bouts. The sword won all four open bouts and the adaptive kit won all four shield matchups. Both modes lost as the mace player. The median duration was 7.42 seconds. The launch fix succeeded, but the follow-up attack still needs work. See [all 44 scored bouts](results/duels.jsonl).
+On `native-7ec3f5b-556af9514ee4`, the server recorded one charge use by the mace player in each of eight bouts. The sword won all four open bouts and the adaptive kit won all four shield matchups. Both modes lost as the mace player. The median duration was 7.42 seconds. The launch fix succeeded, but the follow-up attack still needs work. See [the first 44 scored bouts](results/duels.jsonl).
+
+### Airborne steering retest
+
+The next build, `native-7ec3f5b-3b55d15eb5e8`, steered toward predicted contact during descent. The server recorded charge use in 8/8 bouts. The Legit mace player won one open bout and dealt 18.1 HP in one loss against the adaptive kit. Insane lost all four bouts as the mace player. Overall the mace player won 1/8 with no timeouts. This sample is too small to establish a reliable improvement. The [opening samples](results/openings.jsonl) track height above the arena floor, horizontal gap and health over the first three seconds. Each record references a one-based line in [the duel log](results/duels.jsonl). Samples come from the two clients and cannot prove the cause of a hit.
