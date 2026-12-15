@@ -11,6 +11,8 @@ mod return_path;
 mod revisit;
 #[path = "rest.rs"]
 mod rest;
+#[path = "bed_supply.rs"]
+mod bed_supply;
 
 // A repeated planning handoff from one gravel pit is not a new lake
 // survey. Keep a separate bound for a genuinely immobile player.
@@ -120,6 +122,7 @@ pub(super) struct Campaign {
     max_respawns: u32,
     shelter: bool,
     rest: rest::Rest,
+    bed_supply: bed_supply::BedSupply,
     shelter_after: u64,
     evade: Navigator,
     retry_evade: u64,
@@ -261,6 +264,7 @@ impl Campaign {
         self.trail = Default::default();
         self.revisit = Default::default();
         self.rest = Default::default();
+        self.bed_supply = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.timber_probe = 0;
@@ -347,6 +351,7 @@ impl Campaign {
             .with("lakeRearmed", self.lake_rearmed)
             .with("reclaim", self.reclaim.report())
             .with("rest", self.rest.report())
+            .with("bedSupply", self.bed_supply.report())
             .with("dayTime", s.day_time)
             .with("canSleepNow", s.can_sleep_now)
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
@@ -489,6 +494,7 @@ impl Brain {
             },
             shelter: a.b("autoShelter") == Some(true),
             rest: Default::default(),
+            bed_supply: Default::default(),
             shelter_after: 0,
             evade: Navigator::default(),
             retry_evade: 0,
@@ -638,6 +644,7 @@ impl Brain {
         c.trail.observe(s,w,recording);
         c.revisit.observe(s);
         c.rest.observe(s);
+        c.bed_supply.observe(s, w);
         c.forage.observe(s);
         if c.phase == "exploring" && self.nav_task.is_some()
             && matches!(c.last.s("strategy"),Some("surface_forage" | "tree_waypoint" | "approach_trunk" | "approach_field"))
@@ -854,10 +861,21 @@ impl Brain {
                 && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
                 && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
                 && !s.entities.iter().any(|e| e.is_player)
-                && let Some(input) = c.rest.tick(s, w)
+                && let Some(action) = c.rest.tick(s, w).map(bed_supply::Step::Input)
+                    .or_else(|| c.bed_supply.tick(s, w, &c.stages[c.index], rest_enabled))
             {
-                c.campaign_input = Some(input);
-                c.phase = "resting";
+                match action {
+                    bed_supply::Step::Input(input) => {
+                        c.campaign_input = Some(input);
+                        c.phase = "resting";
+                    }
+                    bed_supply::Step::Tool(tool, args) => {
+                        let reply = self.call_inner(tool, &args, s, w);
+                        c.last = Json::obj().with("action", tool).with("reply", reply);
+                        c.phase = "preparing_bed";
+                        c.next = s.millis + 300;
+                    }
+                }
                 None
             } else {
                 self.campaign_plan(&mut c, s, w)
