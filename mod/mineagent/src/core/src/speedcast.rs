@@ -449,20 +449,27 @@ fn point(p: BlockPos) -> Vec3 {
 fn can_collect(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     ray(s, w, p, point(p).sub(s.eye()).normalize())
 }
+// Selecting the empty bucket and aiming do not click or change the world.
+fn prepare_collection(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+    if !held(s, "bucket") {
+        return Some(ready("bucket"));
+    }
+    if !ray(s, w, p, view_vector(s.yaw, s.pitch)) {
+        let q = point(p);
+        return Some((
+            "player.look".into(),
+            Json::obj().with("x", q.x).with("y", q.y).with("z", q.z),
+        ));
+    }
+    None
+}
 impl Run {
     fn collect(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
         if s.count("bucket") == 0 {
             return None;
         }
-        if !held(s, "bucket") {
-            return Some(ready("bucket"));
-        }
-        if !ray(s, w, p, view_vector(s.yaw, s.pitch)) {
-            let q = point(p);
-            return Some((
-                "player.look".into(),
-                Json::obj().with("x", q.x).with("y", q.y).with("z", q.z),
-            ));
+        if let Some(step) = prepare_collection(s, w, p) {
+            return Some(step);
         }
         if matches!(s.crosshair, Some(Crosshair::Entity { .. })) {
             return None;
@@ -547,12 +554,25 @@ impl Run {
         ))
     }
     fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        if s.tick < self.until
-            || s.screen_open
-            || s.menu.is_some()
-            || !s.on_ground
-            || s.vel.horizontal_length() > 0.07
-        {
+        if s.screen_open || s.menu.is_some() || !s.on_ground || s.vel.horizontal_length() > 0.07 {
+            return Some(pause());
+        }
+        if s.tick < self.until {
+            // The open mould needs the water back before every bank trip.
+            // After both receipts arrive, overlap the next aim with the
+            // remaining click cooldown. Leave the pending cast intact for
+            // normal revalidation before any click, movement or advancement.
+            if !self.site.compact
+                && let Some((target, _, 1)) = self.pending
+                && s.count("lava_bucket") == 0
+                && s.count("bucket") > 0
+                && obs(w, target)
+                && let Some(src) = self.water
+                && source(w, src, true)
+                && can_collect(s, w, src)
+            {
+                return Some(prepare_collection(s, w, src).unwrap_or_else(pause));
+            }
             return Some(pause());
         }
         if self.site.light.as_ref().is_some_and(|l| {
@@ -854,6 +874,68 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn open_mould_prepares_pickup_only_after_both_receipts_and_waits_to_click() {
+        let mut sim = fixture((1, 0));
+        sim.give(0, "cobblestone", 20);
+        let s = sim.snapshot();
+        let mut policy = Speedcast::default();
+        policy
+            .start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
+            .unwrap();
+        let run = policy.run.as_mut().unwrap();
+        assert!(run.site.light.is_some() && !run.site.compact);
+        for p in run.site.mould() {
+            sim.world.set(p, "cobblestone");
+        }
+        let src = run.site.p(1, 4, 0);
+        let target = run.site.p(1, 0, 0);
+        sim.world.set(src, "water");
+        sim.pos = run.site.p(1, 2, -2).bottom_center();
+        run.water = Some(src);
+        run.pending = Some((target, 0, 1));
+        run.until = 7;
+        sim.tick = 2;
+        sim.give(2, "bucket", 1);
+        sim.selected = 0;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        sim.world.set(target, "obsidian");
+        sim.give(1, "lava_bucket", 1);
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        sim.give(1, "bucket", 1);
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "inventory.ensure_hotbar"
+        );
+        sim.selected = 1;
+        sim.tick = 3;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "player.look"
+        );
+        (sim.yaw, sim.pitch) = crate::geom::look_angles(sim.snapshot().eye(), point(src));
+        sim.tick = 6;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        assert_eq!(run.index, 0);
+        assert_eq!(run.pending, Some((target, 0, 1)));
+        sim.tick = 7;
+        assert_eq!(
+            run.next(&sim.snapshot(), &sim.world).unwrap().0,
+            "player.use_item"
+        );
+        assert_eq!(run.index, 1);
+        assert!(run.pending.is_none());
+    }
+
     #[test]
     fn losing_lava_without_confirmed_obsidian_aborts_instead_of_advancing() {
         let mut sim = fixture((0, 1));
