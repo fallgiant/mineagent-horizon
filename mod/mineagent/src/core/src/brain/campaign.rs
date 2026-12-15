@@ -2004,6 +2004,10 @@ impl Brain {
             && s.inventory.iter().take(36).flatten().any(|i|
                 i.count > 0 && !matches!(i.short(),"chicken"|"golden_apple"|"enchanted_golden_apple")
                     && inventory::food_value(&i.id).is_some());
+        // A wounded scout may need two small meals to regenerate. An
+        // attacking spider can close the entire meal gap between bites.
+        let injured_scout = solo && s.health <= 16.5 && s.food > 6;
+        let mut fast_contact = None;
         let mut only_runners = true;
         let mut runner = None;
         let mut visible_shooters = Vec::new();
@@ -2029,7 +2033,7 @@ impl Brain {
             // A sprint past a spider must clear the fast-mob meal radius,
             // even if it leaves ordinary melee range halfway through.
             let runner_kind = matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager")
-                || hungry_chase && meal_gap && e.short_kind() == "spider";
+                || (hungry_chase && meal_gap || injured_scout) && e.short_kind() == "spider";
             // Do not reacquire a distant walker mid-bite solely because
             // it was tracked on the sprint. Close pressure still interrupts.
             let tracked = runner_kind && (self.eating.is_none() || d < radius_sq)
@@ -2040,6 +2044,11 @@ impl Brain {
             if runner_kind && (tracked || d < 25. || s.millis < c.work_after
                 || e.targeting_me || s.attacker == Some(e.id))
             {
+                if injured_scout && e.short_kind() == "spider" && (tracked || d < 25.
+                    || e.targeting_me || s.attacker == Some(e.id))
+                {
+                    fast_contact = Some(e.id);
+                }
                 if tracked || runner.is_none() {
                     runner = Some((e.id,e.pos.block(),tracked));
                 }
@@ -2065,7 +2074,14 @@ impl Brain {
         // After an interrupted job a lone melee mob can already be in
         // striking distance. Do not require a second hit to start moving.
         let recovering = s.millis < c.work_after;
-        let pursuit = if (wounded || meal_gap) && s.food > 6 && !ranged && !shooter_present
+        // A mixed retreat may pass eight blocks from the spider before
+        // the shooter disappears. Remember its identity once, never its
+        // former position. Do not refresh the deadline on each observation.
+        if ranged && c.melee_runner.is_none() && let Some(id) = fast_contact {
+            c.melee_runner = Some((id, s.millis.saturating_add(14_000)));
+        }
+        let pursuit = if (wounded || meal_gap || fast_contact.is_some())
+            && s.food > 6 && !ranged && !shooter_present
             && let Some((id,p,tracked)) = runner
             && (tracked || c.melee_runner.is_none())
             && (threats.is_empty() || threats.as_slice() == [p] || meal_gap && only_runners)
@@ -2099,7 +2115,7 @@ impl Brain {
             // A scouting destination is expendable. Reassess from cover
             // instead of walking back across the line of fire after evasion.
             // Preserve explicit missions and solved endgame destinations.
-            let interrupted_forage = hungry_chase && meal_gap && c.phase == "foraging"
+            let interrupted_forage = (hungry_chase && meal_gap || injured_scout) && c.phase == "foraging"
                 && c.last.s("action") == Some("baritone.goto")
                 && c.last.get("next").and_then(|n| n.s("kind")) == Some("forage");
             if (c.phase == "exploring" || interrupted_forage) && !c.awaiting && self.mission.is_none()
@@ -4004,6 +4020,40 @@ mod tests {
         assert!(b.campaign_work_unsafe(&s));
         s.millis += 2500;
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn wounded_scout_keeps_mixed_spider_contact_before_a_second_berry() {
+        let (mut b, mut s, w) = fixture();
+        s.integrated = true;
+        start(&mut b, &s, &w, goal("credits").with("freshWorld", true));
+        s.health = 14.5;
+        s.food = 16;
+        s.inventory[0] = Some(Item::new("sweet_berries", 4));
+        s.entities.push(pressure_mob(71, "spider", 3.5, 0.5));
+        s.entities.push(pressure_mob(72, "skeleton", 12.5, 0.5));
+        assert!(b.campaign_escape(&s, &w).is_some());
+        let deadline = b.campaign.as_ref().unwrap().melee_runner.unwrap().1;
+        s.millis += 2000;
+        b.campaign_escape(&s, &w);
+        assert_eq!(b.campaign.as_ref().unwrap().melee_runner, Some((71, deadline)));
+        s.entities.pop();
+        s.millis += 6000;
+        s.entities[0].pos.x = 14.25;
+        s.food = 17;
+        assert!(b.campaign_escape(&s, &w).is_some());
+        let route = &b.campaign.as_ref().unwrap().evade;
+        assert!(matches!(&route.goal, Some(Goal::RunAway { from, distance: 16. })
+            if from == &[s.entities[0].pos.block()]));
+        assert!(!route.settings.allow_place && !route.settings.allow_break
+            && !route.settings.allow_water && route.settings.max_fall == 1);
+        assert!(b.eating.is_none());
+        s.food = 19;
+        s.millis += 100;
+        assert!(b.campaign_escape(&s, &w).is_some());
+        s.entities[0].id = 99;
+        assert!(b.campaign_escape(&s, &w).is_none());
+        assert!(!b.campaign.as_ref().unwrap().evade.active());
     }
 
     #[test]
