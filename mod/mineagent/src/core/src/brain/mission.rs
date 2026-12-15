@@ -597,6 +597,7 @@ impl Brain {
                         NavSettings {
                             allow_break: m.args.b("allowBreak").unwrap_or(false) && m.next.b("noTerrainEdits") != Some(true),
                             allow_place: m.args.b("allowPlace").unwrap_or(false) && m.next.b("noTerrainEdits") != Some(true),
+                            allow_water: false,
                             allow_parkour: false,
                             ..Default::default()
                         },
@@ -990,6 +991,7 @@ mod tests {
         brain.mission_start(&args, &sim.snapshot(), &sim.world);
         brain.mission_tick(&sim.snapshot(), &sim.world);
         assert_eq!(brain.mission.as_ref().unwrap().observed, Some(first));
+        assert!(!brain.nav.settings.allow_water);
         // Simulate a finished navigation task and exhausted ordinary
         // verification grace, without injecting success or inventory.
         brain.nav_task = None;

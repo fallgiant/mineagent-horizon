@@ -60,6 +60,7 @@ impl Search {
             settings: NavSettings {
                 allow_break,
                 allow_place: false,
+                allow_water: false,
                 allow_parkour: false,
                 ..Default::default()
             },
@@ -157,6 +158,25 @@ pub(super) fn close_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Contr
     }
 }
 
+// Match the dry planner's liquid and falling-column veto even when a
+// visible target or a lower stair tread bypasses PathContext::clear_cost.
+// The block below cannot flow uphill. Unknown inward faces fail closed.
+fn dry_cut(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.breakable() && !b.dangerous)
+        && [
+            p.up(),
+            p.offset(1, 0, 0),
+            p.offset(-1, 0, 0),
+            p.offset(0, 0, 1),
+            p.offset(0, 0, -1),
+        ]
+        .into_iter()
+        .all(|q| {
+            w.block(q)
+                .is_some_and(|b| b.fluid == crate::blocks::Fluid::None && (q != p.up() || !b.falls))
+        })
+}
+
 fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     let mut open = Vec::new();
     let mut dig = Vec::new();
@@ -192,6 +212,9 @@ fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
             let (Some(feet), Some(head)) = (world.block(p), world.block(p.up())) else {
                 continue;
             };
+            if feet.is_water() || head.is_water() {
+                continue;
+            }
             if feet.passable() && head.passable() {
                 let eye = p.bottom_center().add(Vec3::new(0., 1.62, 0.));
                 if exposed_hit(world, eye, t).is_some() {
@@ -200,9 +223,8 @@ fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
             } else if allow_break
                 && y == 0
                 && (x == 0 || z == 0)
-                && [feet, head]
-                    .iter()
-                    .all(|b| b.passable() || (b.breakable() && !b.dangerous))
+                && (feet.passable() || dry_cut(world, p))
+                && (head.passable() || dry_cut(world, p.up()))
             {
                 // A covered block can be exposed by clearing the two cells
                 // beside it. The path planner checks the actual break costs.
@@ -260,6 +282,9 @@ impl Brain {
 
     pub(super) fn mine_block(&mut self, s: &Snapshot, world: &dyn BlockView, t: BlockPos) -> Controls {
         let support = s.feet().down();
+        if s.in_water || s.eye_in_water || s.in_lava || !dry_cut(world, t) {
+            return self.reject_mine_target(t, "unsafe or unobserved mining face");
+        }
         if self.mining.stalled(s, world, t) {
             return self.reject_mine_target(t, "mining approach made no progress");
         }
@@ -308,9 +333,8 @@ impl Brain {
             && next.to != t
             && next.breaks.contains(&next.to)
             && world.block(step.to).is_some_and(|b| b.passable())
-            && world
-                .block(next.to)
-                .is_some_and(|b| !b.passable() && b.breakable() && !b.dangerous)
+            && world.block(next.to).is_some_and(|b| !b.passable())
+            && dry_cut(world, next.to)
             && let Some(hit) = exposed_hit(world, s.eye(), next.to)
         {
             return aim(s, world, next.to, hit);
@@ -338,15 +362,19 @@ impl Brain {
             }
             self.nav.start(Goal::Any(goals), settings);
         }
-        let c = self.nav.tick(s, world);
-        if c.attack_hold
-            && self
-                .nav
-                .moves
-                .get(self.nav.index)
-                .is_some_and(|m| m.breaks.contains(&support))
-        {
-            return self.reject_mine_target(t, "route would break support");
+        let mut c = self.nav.tick(s, world);
+        if c.attack_hold {
+            // A route can outlive a fluid update. Check the actual picked
+            // block too, including cover intercepted above a stair tread.
+            let Some(Crosshair::Block { pos, .. }) = s.crosshair else {
+                c.attack_hold = false;
+                return c;
+            };
+            if pos == support || pos == t || !dry_cut(world, pos)
+                || self.nav.moves.get(self.nav.index).is_none_or(|m| m.breaks.contains(&support))
+            {
+                return self.reject_mine_target(t, "unsafe approach cut or support");
+            }
         }
         c
     }
@@ -387,6 +415,99 @@ mod tests {
         assert!(sim.world.block(t).unwrap().is_air(), "{:?} {}", sim.pos, b.nav.status());
         assert_eq!(sim.broken, 1);
         assert!(b.events.events.iter().any(|e| e.kind == "mine_completed"));
+    }
+
+    #[test]
+    fn visible_ore_stops_on_live_liquid_or_falling_roof_update() {
+        for (hazard, shift) in [
+            ("water", (1, 0, 0)),
+            ("water[level=1]", (0, 1, 0)),
+            ("oak_stairs[waterlogged=true]", (0, 0, -1)),
+            ("lava", (0, 0, 1)),
+            ("gravel", (0, 1, 0)),
+        ] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            let t = BlockPos::new(2, 64, 0);
+            sim.world.set(t, "iron_ore");
+            sim.give(0, "stone_pickaxe", 1);
+            let mut b = start(&sim, "iron_ore", true);
+            let mut s = sim.snapshot();
+            s.crosshair = Some(Crosshair::Block {
+                pos: t,
+                face: [-1, 0, 0],
+            });
+            assert!(b.navigate(&s, &sim.world).attack_hold);
+            sim.world.set(t.offset(shift.0, shift.1, shift.2), hazard);
+            s.tick += 1;
+            assert!(!b.navigate(&s, &sim.world).attack_hold, "{hazard}");
+            assert!(b.mining.rejected.contains(&t));
+            assert_eq!(sim.world.state(t), "iron_ore");
+        }
+    }
+
+    #[test]
+    fn dry_search_skips_flooded_source_and_still_mines_exposed_ore() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let wet = BlockPos::new(1, 64, 0);
+        let dry = BlockPos::new(0, 64, 3);
+        sim.world.set(wet, "iron_ore");
+        sim.world.set(wet.up(), "water");
+        sim.world.set(dry, "iron_ore");
+        sim.give(0, "stone_pickaxe", 1);
+        let mut b = start(&sim, "iron_ore", true);
+        assert!(!b.mining.settings.allow_water);
+        run(&mut b, &mut sim, dry);
+        assert_eq!(sim.world.state(wet), "iron_ore");
+    }
+
+    #[test]
+    fn preclear_of_a_lower_stair_rechecks_the_aquifer_even_before_walking() {
+        use crate::path::{Move, MoveKind};
+        for flooded in [false, true] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            let f = sim.pos.block();
+            let upper = f.offset(1, 0, 0);
+            let lower = upper.down();
+            let t = f.offset(4, -2, 0);
+            sim.world.set(t, "iron_ore");
+            if flooded {
+                sim.world.set(lower.offset(0, 0, 1), "water");
+            }
+            sim.give(0, "stone_pickaxe", 1);
+            let mut b = start(&sim, "iron_ore", true);
+            b.nav.start(
+                Goal::Any(vec![Goal::Block(t.up())]),
+                b.mining.settings.clone(),
+            );
+            b.nav.moves = vec![
+                Move {
+                    from: f,
+                    to: upper,
+                    kind: MoveKind::Traverse,
+                    breaks: vec![],
+                    cost: 1.,
+                    place: None,
+                    sprint: false,
+                },
+                Move {
+                    from: upper,
+                    to: lower,
+                    kind: MoveKind::Downward,
+                    breaks: vec![lower],
+                    cost: 1.,
+                    place: None,
+                    sprint: false,
+                },
+            ];
+            let mut s = sim.snapshot();
+            s.crosshair = Some(Crosshair::Block {
+                pos: lower,
+                face: [0, 1, 0],
+            });
+            let c = b.mine_block(&s, &sim.world, t);
+            assert_eq!(c.attack_hold, !flooded);
+            assert_eq!(sim.broken, 0);
+        }
     }
 
     #[test]
