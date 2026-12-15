@@ -28,6 +28,8 @@ pub(super) enum Style {
 }
 use Style::*;
 
+const CROSSBOW_CHARGE: u64 = 27;
+
 impl Style {
     const ALL: [Self; 12] = [
         Auto, Sword, Axe, Shield, Mace, Cobweb, Fire, Crystal, Elytra, Bow, Crossbow, Trident,
@@ -60,6 +62,8 @@ pub(super) struct Tactics {
     next_place: u64,
     snare: Option<(BlockPos, u64)>,
     next_shot: u64,
+    last_bolt: Option<(u64, f32)>,
+    load_tick: Option<u64>,
     close_until: u64,
     pub(super) incoming_at: Option<u64>,
     wind_at: u64,
@@ -222,6 +226,8 @@ impl Tactics {
     pub fn reset(&mut self) {
         self.snare = None;
         self.close_until = 0;
+        self.last_bolt = None;
+        self.load_tick = None;
         self.incoming_at = None;
         self.draw = None;
         self.wind_flight = None;
@@ -714,10 +720,21 @@ impl Tactics {
         let melee_backup = t.is_player && s.inventory.iter().take(36).flatten().any(|it|
             it.count > 0 && (it.short().ends_with("_sword") || it.short().ends_with("_axe"))
                 && it.durability_left() != Some(0));
+        if let Some((tick, hp)) = self.last_bolt
+            && (s.tick.saturating_sub(tick) > 95 || t.hurt_time > 0 || t.health.is_some_and(|h| h < hp))
+        {
+            self.last_bolt = None;
+        }
+        // Avoid starting a second long reload into a sprint. Keep the
+        // sword charging when a failed volley leaves the fight in reach.
+        let rush = style == Crossbow && gap < 9. && self.last_bolt.is_some()
+            && t.vel.dot(t.pos.sub(s.pos).horizontal().normalize()) < -0.12;
         let close = melee_backup && self.draw.is_none() && matches!(style, Bow | Crossbow)
-            && (gap < 5.5 || (gap < 9. && (t.blocking || s.tick < self.close_until)));
+            && (rush || gap < 5.5 || (gap < 9. && (t.blocking || s.tick < self.close_until)));
         let max_range = if !t.is_player && t.short_kind() == "ender_dragon" && style == Bow { 48. } else { 32. };
-        if !perch && !close && matches!(style, Trident | Bow | Crossbow) && (4.0..=max_range).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
+        let loaded = style == Crossbow && self.draw.is_some_and(|(kind, start)| kind == Crossbow && s.tick.saturating_sub(start) >= CROSSBOW_CHARGE);
+        let minimum = if loaded && t.is_player { 2. } else { 4. };
+        if !perch && !close && matches!(style, Trident | Bow | Crossbow) && (minimum..=max_range).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
             if let Some(c) = self.ranged(s, t, w, style, gap) {
                 return Some(c);
             }
@@ -745,7 +762,7 @@ impl Tactics {
     fn ranged(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, style: Style, gap: f64) -> Option<Controls> {
         let slot = usable(s, style.name())?;
         let (speed, charge) = match style {
-            Crossbow => (3.15, 27),
+            Crossbow => (3.15, CROSSBOW_CHARGE),
             Trident => (2.5, 12),
             _ => (3., if self.mode == Mode::Insane && gap < 12. { 18 } else { 21 }),
         };
@@ -781,25 +798,44 @@ impl Tactics {
         if !aligned && self.draw.is_none() {
             return Some(c);
         }
+        if self.draw.is_none() {
+            self.load_tick = None;
+        }
         let (kind, start) = *self.draw.get_or_insert((style, s.tick));
         if kind != style {
             self.draw = None;
             return None;
         }
         let elapsed = s.tick.saturating_sub(start);
-        if elapsed < charge || !aligned {
+        if elapsed < charge || (!aligned && style != Crossbow) {
             c.use_hold = true;
             if gap < 7. && safe_step(w, s, c.yaw.unwrap(), -1., 0.) {
                 c.forward = -1.
             }
-        } else if style == Crossbow && elapsed == charge {
+        } else if style == Crossbow && self.load_tick.is_none() {
+            // Even when ticks were skipped, release use for a full input
+            // frame before trying to fire. Never hold use during tracking
+            // after loading, since that can fire an unaimed bolt.
+            self.load_tick = Some(s.tick);
             self.action = "load_crossbow";
+        } else if style == Crossbow && (!aligned || self.load_tick == Some(s.tick)) {
+            self.action = "align_crossbow";
+        } else if style == Crossbow && t.is_player && t.blocking && self.last_bolt.is_some()
+            && (3.8..=14.).contains(&gap) && self.load_tick.is_some_and(|at| s.tick.saturating_sub(at) < 19) && s.health > 6.
+        {
+            // The previous shot produced no observed damage. A loaded
+            // crossbow allows unrestricted movement. Approach while the
+            // guard is up, firing when it drops or the short window ends.
+            self.action = "loaded_approach";
         } else {
             c.use_click = style == Crossbow;
             self.action = "release";
             self.draw = None;
             self.releases += 1;
             self.next_shot = s.tick + 5;
+            if style == Crossbow && t.is_player {
+                self.last_bolt = t.health.map(|hp| (s.tick, hp));
+            }
             if t.is_player && matches!(style, Bow | Crossbow) && (gap < 8. || t.blocking) {
                 self.close_until = s.tick + 50;
             }
@@ -2305,6 +2341,169 @@ mod tests {
                 sim.apply(&c);
             }
             assert!(hits >= 2);
+        }
+    }
+    #[test]
+    fn loaded_crossbow_closes_on_a_repeated_guard_and_fires_when_it_drops() {
+        for mode in ["legit", "insane"] {
+            for opening in ["drop", "timeout", "damage", "bystander"] {
+                let (mut sim, mut bot) = setup(11.);
+                sim.give(0, "crossbow", 1);
+                sim.give(1, "iron_sword", 1);
+                sim.give(2, "arrow", 8);
+                sim.entities[0].is_player = true;
+                sim.entities[0].blocking = true;
+                bot.configure(Some(mode), Some("crossbow")).unwrap();
+                for start in [0, 36] {
+                    sim.tick = start;
+                    assert!(step(&mut bot, &sim).use_hold);
+                    sim.tick = start + 27;
+                    let load = step(&mut bot, &sim);
+                    assert!(!load.use_click && !load.use_hold);
+                    sim.tick += 1;
+                    let shot = step(&mut bot, &sim);
+                    if start == 0 {
+                        assert!(shot.use_click);
+                    } else {
+                        assert!(!shot.use_click && !shot.use_hold && shot.forward > 0.);
+                        assert_eq!(bot.state, "loaded_approach");
+                    }
+                }
+                sim.tick += 1;
+                match opening {
+                    "drop" => sim.entities[0].blocking = false,
+                    "timeout" => sim.tick += 19,
+                    "damage" => sim.entities[0].health = Some(17.),
+                    _ => sim.entities.push(EntityInfo {
+                        id: 9,
+                        pos: Vec3::new(0.5, 64., 5.),
+                        height: 1.8,
+                        width: 0.6,
+                        alive: true,
+                        is_player: true,
+                        ..Default::default()
+                    }),
+                }
+                let c = step(&mut bot, &sim);
+                assert_eq!(c.use_click, opening != "bystander", "{mode} {opening}");
+                assert!(!c.use_hold && !c.attack_click);
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_load_frame_and_lost_aim_do_not_fire_a_loaded_bolt() {
+        let (mut sim, mut bot) = setup(11.);
+        sim.give(0, "crossbow", 1);
+        sim.give(1, "arrow", 5);
+        sim.entities[0].is_player = true;
+        bot.configure(Some("legit"), Some("crossbow")).unwrap();
+        assert!(step(&mut bot, &sim).use_hold);
+        sim.tick = 29;
+        for tick in [29, 29, 30] {
+            sim.tick = tick;
+            sim.yaw = if tick == 30 { 160. } else { 0. };
+            let c = step(&mut bot, &sim);
+            assert!(!c.use_hold && !c.use_click);
+        }
+        sim.tick = 31;
+        sim.yaw = 0.;
+        sim.entities[0].pos.z = 3.7;
+        assert!(step(&mut bot, &sim).use_click);
+    }
+
+    #[test]
+    fn shield_chases_after_a_swing_unless_the_next_impact_is_pending() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(5.9);
+            sim.give(0, "diamond_sword", 1);
+            sim.give(40, "shield", 1);
+            sim.entities[0].is_player = true;
+            sim.entities[0].vel.z = 0.2;
+            bot.configure(Some(mode), Some("shield")).unwrap();
+            assert!(step(&mut bot, &sim).use_hold);
+            bot.last_swing_tick = Some(1);
+            sim.tick = 5;
+            sim.entities[0].pos.z += 1.;
+            let c = step(&mut bot, &sim);
+            assert!(c.forward > 0. && c.sprint && !c.use_hold);
+            sim.tick += 1;
+            sim.entities[0].main_hand = Some("minecraft:crossbow".into());
+            assert!(step(&mut bot, &sim).use_hold);
+            sim.entities[0].main_hand = None;
+            bot.tactics.incoming_at = Some(14);
+            sim.tick += 1;
+            assert!(step(&mut bot, &sim).use_hold);
+        }
+    }
+
+    #[test]
+    fn rush_after_missed_bolt_keeps_a_charged_sword_in_hand() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut bot) = setup(8.);
+            sim.give(0, "crossbow", 1);
+            sim.give(1, "iron_sword", 1);
+            sim.give(2, "arrow", 20);
+            sim.entities[0].is_player = true;
+            bot.configure(Some(mode), Some("crossbow")).unwrap();
+            step(&mut bot, &sim);
+            sim.selected = 1;
+            sim.tick = 4;
+            sim.entities[0].pos.z -= 0.9;
+            bot.tactics.draw = None;
+            bot.tactics.last_bolt = Some((0, 20.));
+            let c = step(&mut bot, &sim);
+            assert!(c.select.is_none() && c.forward > 0. && !c.use_hold);
+            sim.tick += 1;
+            sim.entities[0].pos.z -= 0.2;
+            sim.entities[0].health = Some(14.);
+            assert_eq!(step(&mut bot, &sim).select, Some(0));
+            assert!(bot.tactics.last_bolt.is_none());
+        }
+    }
+
+    #[test]
+    fn wounded_crossbow_and_healthy_guard_break_the_six_block_standoff() {
+        for mode in ["legit", "insane"] {
+            for (wounded, hp) in [(4.88, 13.8), (4.88, 20.), (1.1, 20.)] {
+                let (mut a, mut one) = setup(5.86);
+                let (mut b, mut two) = setup(5.86);
+                b.pos = a.entities[0].pos;
+                b.yaw = 180.;
+                a.health = wounded;
+                b.health = hp;
+                a.give(0, "crossbow", 1);
+                a.give(1, "iron_sword", 1);
+                a.give(2, "arrow", 20);
+                a.selected = 1;
+                b.give(0, "diamond_sword", 1);
+                b.give(40, "shield", 1);
+                one.configure(Some(mode), Some("crossbow")).unwrap();
+                two.configure(Some(mode), Some("shield")).unwrap();
+                for sim in [&mut a, &mut b] {
+                    sim.entities[0].is_player = true;
+                    sim.entities[0].kind = "minecraft:player".into();
+                }
+                for tick in 0..100 {
+                    a.entities[0].pos = b.pos;
+                    a.entities[0].health = Some(b.health);
+                    a.entities[0].blocking = b.blocking;
+                    b.entities[0].pos = a.pos;
+                    b.entities[0].health = Some(a.health);
+                    let ca = step(&mut one, &a);
+                    let cb = step(&mut two, &b);
+                    if tick == 0 {
+                        assert!(ca.forward < 0. && cb.use_hold);
+                    }
+                    a.apply(&ca);
+                    b.apply(&cb);
+                    if !a.attacks.is_empty() && !b.attacks.is_empty() { break; }
+                }
+                for sim in [&a, &b] {
+                    assert!(sim.attacks.iter().any(|(_, id)| *id == Some(1)),
+                            "{mode} {hp} {:?} {:?}", a.pos, b.pos);
+                }
+            }
         }
     }
 }

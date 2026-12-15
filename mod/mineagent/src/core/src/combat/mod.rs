@@ -421,7 +421,10 @@ impl Combat {
             }
             self.state = self.tactics.action;
             self.movement = if s.gliding { "aerial" } else { "positioning" };
-            if target.is_player && !s.gliding && !s.in_water && special.use_hold && matches!(self.tactics.action, "draw" | "recover") {
+            if target.is_player && !s.gliding && !s.in_water
+                && ((special.use_hold && matches!(self.tactics.action, "draw" | "recover"))
+                    || self.tactics.action == "loaded_approach")
+            {
                 self.movement = self
                     .motion
                     .steer(s, &target, world, &mut special, self.tactics.mode, self.tactics.action == "recover");
@@ -627,9 +630,18 @@ impl Combat {
         // contact cuts walking speed and repeatedly re-arms the release delay.
         // Advance during the reload after an observed arrow passes. A new
         // incoming projectile still preempts movement in tactics.special.
+        let impact = self.tactics.incoming_at;
+        let reloading = impact.is_some_and(|t| (2..=16).contains(&s.tick.saturating_sub(t)));
+        // Pursue a retreat after a melee exchange even if no projectile
+        // crossed our collision box. A visible ranged weapon or imminent
+        // impact still takes priority. Stop sprinting before contact.
+        let pursuit = self.last_swing_tick.is_some_and(|at| (4..=32).contains(&s.tick.saturating_sub(at)))
+            && impact.is_none_or(|t| s.tick > t.saturating_add(1))
+            && !target.main_hand.as_deref().is_some_and(|i| i.ends_with("bow") || i.ends_with("trident"))
+            && distance < 8. && target.vel.dot(target.pos.sub(s.pos).horizontal().normalize()) > 0.05;
         let advance = target.is_player && self.tactics.style == Style::Shield
             && distance > 4. && distance < 12. && !withdraw && s.health >= 10.
-            && self.tactics.incoming_at.is_some_and(|t| (2..=16).contains(&s.tick.saturating_sub(t)));
+            && (reloading || pursuit);
         let guard_now = shield_available && !advance && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {

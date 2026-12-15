@@ -83,8 +83,13 @@ impl Motion {
                 // bounce forever across the six-block retreat threshold.
                 // Reset first, then re-engage a lone target on a full charge.
                 let deficit = hp - (s.health + s.absorption);
-                deficit <= 1.5 || (deficit <= 4.5 && elapsed >= 28
-                    && s.hurt_time == 0 && s.attack_strength >= 0.95)
+                // A large deficit still needs a bounded reset in an
+                // explicitly ordered duel with no healing. Otherwise a
+                // slower pursuer and a retreating player hover at six
+                // blocks indefinitely. Wait through knockback and recharge.
+                let reset = if deficit <= 4.5 { 28 } else { 44 };
+                deficit <= 1.5 || (elapsed >= reset && s.hurt_time == 0
+                    && s.attack_strength >= 0.95 && s.on_ground)
             }
             None => elapsed >= 18,
         };
