@@ -1,0 +1,2 @@
+{"event":"sample","screen":"win","hp":20.0,"arrows":134,"beds":0,"dimension":"minecraft:the_end","seconds":977.79,"epoch":"321483-1797334353550","instance":"mineagent-lab-3","exitSeen":true,"supplied":true,"creditsEligible":false}
+{"event":"verdict","passed":true,"outcome":"supplied_end_win","version":"native-7ec3f5b-d5555fc7a7cd","suite":"end","instance":"mineagent-lab-3","epoch":"321483-1797334353550","supplied":true,"creditsEligible":false}

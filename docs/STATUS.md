@@ -321,3 +321,5 @@ On 18fd9bceffc4 the [supplied lake trial](results/portal-visible.jsonl) recorded
 The [conventional portal rerun](results/portal-visible.jsonl) on 0a85e14223fa recorded ignition at 9.675 seconds and Nether entry at 15.726 seconds. A separate [pillager pursuit](results/pillager-meal.jsonl) on that build recorded one meal, no damage and resumed travel within 112 ticks.
 
 [Supplied cycle trial 17](results/dragon/first-perch-17.jsonl) on 18fd9bceffc4 rejected the raised attempt due to a nearby Enderman. One first-perch bed hit dealt 43.06 dragon damage. Server records show 1.37 self damage before regeneration. The dragon recovered and the cycle failed. The trial stopped early by design and did not measure the conventional finish.
+
+[No-bed fallback trial 18](results/dragon/fallback-win.jsonl) on d5555fc7a7cd reached the win screen after 977.79 seconds with 20 health and 134 of 192 arrows remaining. The ordinary supplied trial passed with a clean shutdown. Its damage buffer was possibly truncated, and this mode did not check the saved kill flag. This was a supplied End start with no beds, no proof of a bed cycle and no credit toward the fresh-world streak.
