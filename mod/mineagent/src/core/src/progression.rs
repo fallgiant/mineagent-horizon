@@ -641,6 +641,77 @@ impl<'a> Survey<'a> {
             })
     }
 
+    // The first mine can be dozens of levels below its supply trees.
+    // Check a small surface ring outside arm's reach before committing.
+    // Aim at an exact trunk base, prove both dry walks and forbid route edits.
+    fn departure_trunk(&self) -> Option<Json> {
+        let s = self.s;
+        let f = s.feet();
+        let w = self.world;
+        if f.y < 48 || s.health < 18. || s.food < 18 || self.prepared_food() < TRAVEL_MINIMUM
+            || s.creative || s.gliding || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
+            || (2..=6).any(|y| w.block(f.offset(0,y,0)).is_none_or(|b| !b.passable() && !b.id.ends_with("_leaves")))
+        { return None; }
+        let dry = |p| w.block(p).is_some_and(|b| b.full() && b.standable() && !b.unsafe_floor
+            && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None
+            && !b.id.ends_with("_leaves") && !b.id.ends_with("_log"));
+        if !dry(f.down()) { return None; }
+        let mut trees = Vec::new();
+        // Sample one horizontal slice and trace a matching trunk down up
+        // to two levels. No buried targets or guesses below a canopy.
+        for x in -9..=9 {
+            for z in -9..=9 {
+                if !(4..=81).contains(&(x*x + z*z)) { continue; }
+                let at = f.offset(x,0,z);
+                let Some(block) = w.block(at) else { continue };
+                if !block.id.ends_with("_log") || !LOGS.contains(&block.id.as_str()) { continue; }
+                let mut p = at;
+                for _ in 0..2 {
+                    if !w.block(p.down()).is_some_and(|b| b.id == block.id) { break; }
+                    p = p.down();
+                }
+                if dry(p.down()) && w.block(p.up()).is_some_and(|b| b.id == block.id)
+                    && w.block(p).is_some_and(|b| b.breakable() && !b.avoid_break)
+                    && w.block(p.down()).is_some_and(|b| matches!(b.id.as_str(),
+                        "grass_block" | "podzol" | "dirt" | "coarse_dirt" | "rooted_dirt" | "mycelium"))
+                { trees.push((f.dist_sqr(p),p,block.id)); }
+            }
+        }
+        trees.sort();
+        let ticks = |_: &crate::blocks::BlockInfo| None;
+        let mut ctx = PathContext::new(w,&ticks);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = false;
+        ctx.allow_sprint = false;
+        ctx.max_fall = 1;
+        let safe = |r:&path::PlanResult| r.complete && r.moves.len() <= 10 && r.moves.iter().all(|m|
+            matches!(m.kind,path::MoveKind::Traverse | path::MoveKind::Ascend | path::MoveKind::Descend | path::MoveKind::Diagonal)
+            && m.breaks.is_empty() && m.place.is_none() && dry(m.to.down()) && (m.to.y - f.y).abs() <= 2
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(m.to.center()) < 100.));
+        for (_,p,id) in trees.into_iter().take(3) {
+            if !crate::clear_area::visible_target(w,s.eye(),p.up())
+                || ![(1,0),(-1,0),(0,1),(0,-1)].into_iter().all(|(x,z)|
+                    w.block(p.offset(x,0,z)).is_some_and(|b| !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+                || !workshop::find_recipe(s,&planks(&id)).is_some_and(|r| r.result_count == 4 && r.fits_2x2()
+                    && r.ingredients.len()==1 && r.ingredients[0].iter().any(|a| short(a)==id))
+            { continue; }
+            let leg = path::plan(&ctx,f,&Goal::GetTo(p),128);
+            let q = leg.moves.last().map_or(f,|m|m.to);
+            if q.y != p.y || q.dist_sqr(p) != 1 || !safe(&leg)
+                || interact::exposed_hit(w,q.bottom_center().add(s.eye().sub(s.pos)),p).is_none()
+                || !safe(&path::plan(&ctx,q,&Goal::Block(f),128))
+            { continue; }
+            let args = Json::obj().with("blocks",vec![normalize(&id)]).with("quantity",1);
+            return Some(gain("gather","Collect nearby timber before leaving the surface for iron.",
+                "baritone.mine",args,&id,s.count(&id)+1).with("observedAt",p.arr())
+                .with("dimension",s.dimension.as_str()).with("noTerrainEdits",true));
+        }
+        None
+    }
+
     // Only improve the next long descent with supplies already here. Never
     // start a separate survey, manufacture a station or delay a local vein.
     fn departure(&mut self, next: &Json) -> Option<Json> {
@@ -693,16 +764,30 @@ impl<'a> Survey<'a> {
         let handles = u32::from(uses < cuts && stock("stick") < 2) * 2;
         let table = u32::from(stock("crafting_table") == 0) * 4;
         let shield = u32::from(s.count("shield") == 0) * 6;
-        let furnace = if tier == 2 && fuel == 0 { 6 } else { 0 };
+        let lake = tier == 2 && self.fast_start && self.can_cast && self.lake_route();
+        let furnace = if lake {
+            // Each cold eight-ore load consumes six boards. A short final
+            // batch loses its unused burn time when recovering the station.
+            let bill = self.lake_iron() + 8 * u32::from(s.count("iron_chestplate") == 0)
+                + u32::from(shield > 0);
+            let unfunded = bill.saturating_sub(stock("iron_ingot") + 8 * fuel);
+            6 * (unfunded / 8) + (2 * (unfunded % 8)).div_ceil(3)
+        } else if tier == 2 && fuel == 0 { 6 } else { 0 };
         let boards = self.count("planks") + self.count("log") * 4;
         if boards >= handles + table + shield + furnace + 4
             || !self.world.block(feet.down()).is_some_and(|b| b.standable() && !b.falls && !b.is_water())
         { return None; }
         let log = self.gather(LOGS, "log");
-        let [x, y, z] = log.get("observedAt")?.as_array()?.as_slice() else { return None };
-        let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
-        (p.y >= feet.y && p.dist_sqr(feet) <= 16 && interact::exposed_hit(self.world, s.eye(), p).is_some())
-            .then(|| log.with("reason", "Take reachable timber for tools, equipment, fuel and return repairs."))
+        if let Some([x,y,z]) = log.get("observedAt").and_then(Json::as_array).map(|v|v.as_slice()) {
+            let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+            if p.y >= feet.y && p.dist_sqr(feet) <= 16 && interact::exposed_hit(self.world, s.eye(), p).is_some() {
+                return Some(log.with("reason", "Take reachable timber for tools, equipment, fuel and return repairs."));
+            }
+        }
+        if lake && shield > 0 && boards < shield + furnace + handles + table {
+            return self.departure_trunk();
+        }
+        None
     }
 
     // The ordinary fuel score may prefer both remaining sticks to a
@@ -1571,7 +1656,17 @@ impl<'a> Survey<'a> {
             && s.count("iron_ingot") + s.count("raw_iron") < 8
             && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 2
         {
-            if defended && s.count("raw_iron") > 0 {
+            // A single smelt cannot unlock a shield when the carried
+            // timber already falls short of its board and fuel reserve.
+            // Keep the ore for the armor load and check supplies before
+            // the next scout. A funded shield still takes priority.
+            let short_wood = self.can_cast && self.prepared_food() >= TRAVEL_MINIMUM
+                && s.health >= 18. && s.food >= 18 && s.count("crafting_table") > 0 && s.count("furnace") > 0
+                && self.count("planks") + 4 * self.count("log") < self.shield_board_budget()
+                && !s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 144.)
+                && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid));
+            if (defended || short_wood) && s.count("raw_iron") > 0 {
                 return Some(("armor", self.need("raw_iron", 8 - s.count("iron_ingot"))));
             }
             if !defended && let Some(shield) = self.early_shield()
@@ -3086,6 +3181,77 @@ mod tests {
         w.set(p, "air");
         w.set(p.offset(1,0,0), "oak_log");
         assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("forage"));
+    }
+
+    fn underfunded_lake_departure() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[("stone_pickaxe",1),("stone_axe",1),("cooked_beef",2),("stick",2),
+            ("crafting_table",1),("furnace",1),("raw_iron",1),("acacia_log",1),("acacia_planks",3)]);
+        s.recipes = vec![recipe("acacia_planks",4,&["acacia_log"],1,1),
+            recipe("shield",1,&["acacia_planks","acacia_planks","acacia_planks",
+                "acacia_planks","acacia_planks","acacia_planks","iron_ingot"],3,3)].into();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
+        (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn short_timber_keeps_small_veins_until_armor_or_a_funded_shield() {
+        let (mut s,mut w,a) = underfunded_lake_departure();
+        for (ingots,raw) in [(0,1),(1,2),(3,4)] {
+            s.inventory[6] = Some(Item::new("raw_iron",raw));
+            s.inventory[9] = (ingots>0).then(||Item::new("iron_ingot",ingots));
+            let p = go(&s,&w,a.clone());
+            assert_eq!(next(&p).get("lookFor"),Some(&Json::from(vec!["iron_ore","deepslate_iron_ore"])),"{p}");
+        }
+        w.set(BlockPos::new(2,64,0),"iron_ore");
+        assert_eq!(next(&go(&s,&w,a.clone())).s("tool"),Some("baritone.mine"));
+        w.set(BlockPos::new(2,64,0),"air");
+        s.inventory[6] = Some(Item::new("raw_iron",5));
+        // Reaching eight total now unlocks armor. Convert the spare log to
+        // finish the entire load without a partial furnace deployment.
+        assert_eq!(next(&go(&s,&w,a.clone())).get("arguments").unwrap().s("item"),Some("minecraft:acacia_planks"));
+        s.inventory[7] = None;
+        s.inventory[8] = Some(Item::new("acacia_planks",7));
+        assert_eq!(next(&go(&s,&w,a.clone())).s("tool"),Some("furnace.smelt"));
+        s.inventory[6] = Some(Item::new("raw_iron",2));
+        s.inventory[8] = Some(Item::new("acacia_planks",16));
+        assert_eq!(next(&go(&s,&w,a.clone())).get("arguments").unwrap().s("item"),Some("minecraft:shield"));
+        s.inventory[8] = Some(Item::new("acacia_planks",3));
+        for flag in ["freshWorld","fastStart"] {
+            assert_eq!(next(&go(&s,&w,a.clone().with(flag,false))).s("tool"),Some("furnace.smelt"));
+        }
+    }
+
+    #[test]
+    fn iron_departure_secures_a_visible_dry_trunk_without_terrain_edits() {
+        let (mut s,mut w,a) = underfunded_lake_departure();
+        let root = s.feet().offset(7,0,1);
+        w.set(root.down(),"grass_block");
+        w.set(root,"acacia_log");
+        w.set(root.up(),"acacia_log");
+        let plan1 = go(&s,&w,a.clone());
+        let step = next(&plan1);
+        assert_eq!(step.b("noTerrainEdits"),Some(true),"{plan1}");
+        assert_eq!(step.b("departureSupply"),Some(true));
+        assert_eq!(step.get("observedAt"),Some(&Json::from(root.arr())));
+        assert_eq!(step.get("verify").unwrap().as_array().unwrap()[0].i("count"),Some(2));
+        let mut events = EventStore::new("departure".into());
+        events.push("mission_ended",0,Json::obj().with("next",step.clone()));
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("scout"));
+        for hazard in ["water","lava"] {
+            let mut wet = w.clone();
+            wet.set(root.offset(1,0,0),hazard);
+            assert_eq!(next(&go(&s,&wet,a.clone())).s("kind"),Some("scout"));
+        }
+        let mut gap = w.clone();
+        for z in -10..=10 {
+            gap.set(BlockPos::new(4,63,z),"water");
+        }
+        assert_eq!(next(&go(&s,&gap,a.clone())).s("kind"),Some("scout"));
+        let mut blocked = w.clone();
+        blocked.set(s.feet().offset(2,1,0),"stone");
+        assert_eq!(next(&go(&s,&blocked,a.clone())).s("kind"),Some("scout"));
+        s.inventory[7] = Some(Item::new("acacia_log",4));
+        assert_eq!(next(&go(&s,&w,a)).s("tool"),Some("furnace.smelt"));
     }
 
     #[test]
