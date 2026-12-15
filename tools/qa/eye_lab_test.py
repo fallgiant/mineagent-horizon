@@ -1,5 +1,7 @@
 """Offline eye benchmark tests. No client, control socket or existing saves."""
 from argparse import Namespace
+from copy import deepcopy
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,7 +10,7 @@ from unittest.mock import Mock, patch
 import eye_lab as lab
 
 
-CHAT = "The nearest minecraft:stronghold is at [-100, ~, 333] (348 blocks away)"
+CHAT = "The nearest minecraft:stronghold is at [-100, ~, 333] (347 blocks away)"
 
 
 class EyeTests(unittest.TestCase):
@@ -24,6 +26,7 @@ class EyeTests(unittest.TestCase):
         self.trial = lab.Trial(Mock(), self.game, 42)
         self.trial.guard = Mock(return_value=dict(gamemode="survival"))
         self.events = []
+        self.records = []
         self.trial.control = Mock(side_effect=self.control)
         self.trial.native = Mock(side_effect=self.native)
         self.active = self.stuck = False
@@ -32,12 +35,16 @@ class EyeTests(unittest.TestCase):
         self.frame = 0
         for obj, key, func in [
             (lab, "read_dat", lambda path: {"Data": self.level, "data": self.settings}),
-            (lab, "emit", lambda event, **kw: self.events.append(event)),
+            (lab, "emit", self.record),
             (lab.time, "sleep", lambda _: None),
         ]:
             p = patch.object(obj, key, side_effect=func)
             p.start()
             self.addCleanup(p.stop)
+
+    def record(self, event, **kw):
+        self.events.append(event)
+        self.records.append(json.loads(json.dumps(dict(event=event, **kw))))
 
     def control(self, cmd, *args, **kwargs):
         if cmd == "command":
@@ -72,8 +79,43 @@ class EyeTests(unittest.TestCase):
 
     def test_first_solution_frozen_before_cancel_and_reference(self):
         self.assertEqual(self.trial.measure(5), 5)
-        self.assertEqual(self.events, ["eye", "survey", "eye", "eye", "eye", "survey",
-                                       "frozen", "cancel", "stopped", "locate", "score"])
+        self.assertEqual(self.events, ["eye", "progress", "survey", "eye", "eye", "eye", "survey",
+                                       "frozen", "cancel", "stopped", "locate", "reference", "score"])
+
+    def test_replay_recomputes_first_solution_and_requires_clean_exit(self):
+        self.record("trial", seed="42", version="unit", kit=lab.KIT, seconds=5, maxError=5)
+        self.assertEqual(self.trial.measure(5), 5)
+        self.record("shutdown", exitCode=0)
+        self.record("passed", errorBlocks=5)
+        self.assertEqual(lab.audit_result(self.records)["errorBlocks"], 5)
+        for index, replacement in [(-1, dict(errorBlocks=4)), (-2, dict(exitCode=9)),
+                                   (-3, dict(reference=[1, 2])), (-4, dict(command="locate")),
+                                   (-5, dict(trace={"events": -1})), (-6, dict(target=[1, 2])),
+                                   (0, dict(maxError=4))]:
+            rows = deepcopy(self.records)
+            rows[index].update(replacement)
+            with self.subTest(index=index), self.assertRaises(RuntimeError):
+                lab.audit_result(rows)
+        for index in (-2, -7):
+            rows = deepcopy(self.records)
+            del rows[index]
+            with self.assertRaises(RuntimeError):
+                lab.audit_result(rows)
+
+    def test_locate_floors_negative_coordinates_and_distance(self):
+        origin = [-103.2, 65, 330.9]
+        self.assertEqual(lab.reference([CHAT.replace("347", "5")], origin), (-100, 333))
+        with self.assertRaisesRegex(RuntimeError, "distance"):
+            lab.reference([CHAT.replace("347", "4")], origin)
+
+    def test_progress_uses_horizontal_baseline(self):
+        state = dict(position=[15, 80, 9], navigation="moving", health=20, food=16)
+        status = dict(steps=20, phase="mission", stronghold=dict(
+            shots=[dict(origin=[10, 3], direction=[1, 0])]))
+        data = lab.progress(state, status, [10, 0, 3], [12, 50, 5])
+        self.assertEqual(data["sinceLast"], 5)
+        self.assertEqual(data["lateralBaseline"], 6)
+        self.assertEqual(data["navigation"], "moving")
 
     def test_no_reference_if_cancel_ineffective(self):
         self.stuck = True
@@ -135,7 +177,7 @@ class EyeTests(unittest.TestCase):
                 lab.solution(dict(active=True, stronghold=self.data), {1, 2})
         for chat in ([], [CHAT, CHAT], [CHAT.replace("stronghold", "fortress")]):
             with self.assertRaises(RuntimeError):
-                lab.reference(chat)
+                lab.reference(chat, [7,65,2])
 
     def test_trace_rejects_external_input_and_gaps(self):
         for event in (dict(seq=1, origin="agent", kind="command"), dict(seq=2)):
@@ -155,6 +197,7 @@ class EyeTests(unittest.TestCase):
                     patch.object(lab.subprocess, "Popen") as launch, \
                     patch.object(lab, "wait_title", side_effect=RuntimeError("test stop")), \
                     self.assertRaisesRegex(RuntimeError, "test stop"):
+                launch.return_value.returncode = 0
                 lab.run(args)
             stop.assert_called_once_with(launch.return_value, lab.NAME)
             env = launch.call_args.kwargs["env"]

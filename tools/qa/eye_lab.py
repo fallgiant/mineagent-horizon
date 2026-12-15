@@ -6,6 +6,7 @@ For a watch-only private agentdesk, add --agent-display after agentdesk env.
 Run once per seed. Keeps JSONL only. Scores the first native solution against
 the stronghold structure start nearest the first throw, not the portal room.
 An unavailable reference or missing evidence fails the run.
+Offline verification: python3 -B tools/qa/eye_lab.py --audit trial.jsonl
 """
 import argparse
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -69,12 +71,46 @@ def solution(status, flights):
     return dict(target=point(data["target"], 2), readings=count, uncertainty=uncertainty)
 
 
-def reference(chat):
+def locate_command(origin):
+    x, y, z = origin
+    return (f"execute positioned {x:.6f} {y:.6f} {z:.6f} run "
+            "locate structure minecraft:stronghold")
+
+
+def reference(chat, origin):
     matches = [m for line in chat if (m := re.fullmatch(
         r"The nearest (?:minecraft:)?stronghold is at \[(-?\d+), (?:~|-?\d+), (-?\d+)\]"
-        r" \(\d+ blocks? away\)", line))]
+        r" \((\d+) blocks? away\)", line))]
     check(len(matches) == 1, ("Expected one stronghold result", chat))
-    return point(list(map(int, matches[0].groups())), 2)
+    x, z, reported = map(int, matches[0].groups())
+    # Pinned cmd_locate floors the positioned source, then floors horizontal distance.
+    ox, oz = [math.floor(float(f"{origin[i]:.6f}")) for i in (0, 2)]
+    check(math.isqrt((x-ox)**2 + (z-oz)**2) == reported, "Incorrect server locate distance")
+    return point([x, z], 2)
+
+
+def flight(flights, moving, ident, player, pos):
+    check(type(ident) is int and ident > 0, "Invalid eye network ID")
+    _, first = flights.setdefault(ident, (player, pos))
+    if math.hypot(pos[0]-first[0], pos[2]-first[2]) >= 1:
+        moving.add(ident)
+
+
+def progress(state, status, origin, prior):
+    player = point(state["position"], 3)
+    distance = math.hypot(player[0]-origin[0], player[2]-origin[2])
+    moved = math.hypot(player[0]-prior[0], player[2]-prior[2])
+    shots = status["stronghold"].get("shots", [])
+    lateral = None
+    if shots:
+        x, z = point(shots[0]["origin"], 2)
+        dx, dz = point(shots[0]["direction"], 2)
+        check(abs(math.hypot(dx, dz)-1) < 1e-4, "Invalid bearing direction")
+        lateral = round(abs((player[0]-x)*dz - (player[2]-z)*dx), 3)
+    return dict(player=player, navigation=state.get("navigation"), health=state.get("health"),
+                food=state.get("food"), phase=status.get("phase"), steps=status.get("steps"),
+                failures=status.get("failureCount"), job=(state.get("job") or {}).get("tool"),
+                displacement=round(distance, 3), sinceLast=round(moved, 3), lateralBaseline=lateral)
 
 
 class Trial:
@@ -146,37 +182,44 @@ class Trial:
         start = audit_at = time.monotonic()
         flights = {}
         moving = set()
-        previous = None
+        previous = prior = None
+        trace_at = start
         try:
             self.native("agent.campaign_start", goal="dragon", sightLimitedStronghold=True,
                         allowBreak=False, allowPlace=False)
             while time.monotonic() - start < seconds:
                 now = time.monotonic()
                 if now >= audit_at:
-                    self.guard()
+                    check(self.guard()["gamemode"] == "survival", "Left survival")
                     self.audit(cursors)
                     audit_at = now + 1
                 state = self.native("game.get_state")
                 check(state["instance"] == NAME and state["inWorld"] and not state["dead"]
                       and not state["creative"] and state["dimension"] == OVERWORLD, "Invalid player")
+                player = point(state["position"], 3)
                 for entity in state["entities"]:
                     if entity["type"].removeprefix("minecraft:") == "eye_of_ender":
-                        player = point(state["position"], 3)
                         pos = point(entity["pos"], 3)
-                        _, first = flights.setdefault(entity["id"], (player, pos))
-                        if math.hypot(pos[0]-first[0], pos[2]-first[2]) >= 1:
-                            moving.add(entity["id"])
-                        emit("eye", elapsed=now-start, id=entity["id"], player=player, pos=pos)
+                        flight(flights, moving, entity["id"], player, pos)
+                        emit("eye", elapsed=time.monotonic()-start, id=entity["id"], player=player, pos=pos)
                 status = self.native("agent.campaign_status")
                 survey = status["stronghold"]
-                progress = (status.get("phase"), survey.get("readings"), survey.get("inFlight"))
-                if previous != progress:
-                    emit("survey", elapsed=time.monotonic()-start, phase=progress[0], stronghold=survey)
-                    previous = progress
+                now = time.monotonic()
+                if now >= trace_at:
+                    base = next(iter(flights.values()))[0] if flights else player
+                    emit("progress", elapsed=now-start, **progress(state, status, base, prior or player))
+                    prior, trace_at = player, now + 5
+                change = (survey.get("readings"), survey.get("inFlight"),
+                          survey.get("target"), survey.get("rejected"))
+                if previous != change:
+                    emit("survey", elapsed=now-start, phase=status.get("phase"), stronghold=survey)
+                    previous = change
+                check(now-start <= seconds, "Timed out waiting for native triangulation")
                 prediction = solution(status, moving)
                 if prediction:
+                    check(next(iter(flights)) in moving, "First eye has no flight evidence")
                     origin, _ = next(iter(flights.values()))
-                    emit("frozen", elapsed=time.monotonic()-start, origin=origin, **prediction)
+                    emit("frozen", elapsed=now-start, origin=origin, movingIds=sorted(moving), **prediction)
                     break
                 time.sleep(.1)
             else:
@@ -187,13 +230,13 @@ class Trial:
         verify_save(self.game, self.seed)
         check(self.guard()["gamemode"] == "survival" and
               self.native("agent.campaign_status")["active"] is False, "Campaign still running")
-        emit("stopped")
-        x, y, z = origin
-        reply = self.control("command", f"execute positioned {x:.6f} {y:.6f} {z:.6f} run "
-                             "locate structure minecraft:stronghold", timeout=120)
-        actual = reference(reply["chat"])
+        emit("stopped", trace=cursors)
+        command = locate_command(origin)
+        reply = self.control("command", command, timeout=120)
+        emit("reference", command=command, chat=reply["chat"])
+        actual = reference(reply["chat"], origin)
         error = math.dist(prediction["target"], actual)
-        emit("score", reference=actual, errorBlocks=error, **prediction)
+        emit("score", reference=actual, errorBlocks=error, provisional=True, **prediction)
         return error
 
 
@@ -236,11 +279,68 @@ def run(args):
                 shutdown(proc, NAME)
             finally:
                 mq.RUN = previous
+                emit("shutdown", exitCode=proc.returncode)
         check(proc.returncode == 0, "Client shutdown failed")
         check(error <= args.max_error, "Prediction exceeded error budget")
+    return error
+
+
+def audit_result(rows):
+    """Replay scoring from one JSONL file. This checks consistency, not authenticity."""
+    check(len(rows) >= 8 and rows[0]["event"] == "trial", "Missing trial header")
+    trial = rows[0]
+    check(trial["kit"] == KIT and trial["seconds"] > 0 and math.isfinite(trial["maxError"]),
+          "Invalid trial policy")
+    frozen, stopped, ref, score, shutdown_row, passed = rows[-6:]
+    check([r["event"] for r in rows[-6:]] ==
+          ["frozen", "stopped", "reference", "score", "shutdown", "passed"],
+          "Incomplete or unordered score evidence")
+    check(type(shutdown_row["exitCode"]) is int and shutdown_row["exitCode"] == 0,
+          "Client shutdown failed")
+    check(all(type(stopped["trace"].get(k)) is int and stopped["trace"][k] >= 0
+              for k in ("input-log", "events")), "Missing input audit cursors")
+    flights, moving = {}, set()
+    first = None
+    elapsed = 0
+    for row in rows[1:-6]:
+        check(first is None and elapsed <= row["elapsed"] <= trial["seconds"],
+              "Late or reordered solution")
+        elapsed = row["elapsed"]
+        if row["event"] == "eye":
+            flight(flights, moving, row["id"], point(row["player"], 3), point(row["pos"], 3))
+        elif row["event"] == "survey":
+            first = solution(dict(active=True, stronghold=row["stronghold"]), moving)
+        else:
+            check(row["event"] == "progress", "Unexpected trial event")
+            point(row["player"], 3)
+    check(first is not None and next(iter(flights)) in moving and frozen["movingIds"] == sorted(moving)
+          and elapsed == frozen["elapsed"], "Missing frozen solution or moving eyes")
+    origin = next(iter(flights.values()))[0]
+    check(point(frozen["origin"], 3) == origin and ref["command"] == locate_command(origin),
+          "Reference command not at first throw")
+    actual = reference(ref["chat"], origin)
+    for row in (frozen, score):
+        check(point(row["target"], 2) == first["target"] and row["readings"] == first["readings"]
+              and row["uncertainty"] == first["uncertainty"], "Prediction changed after freeze")
+    error = math.dist(first["target"], actual)
+    check(point(score["reference"], 2) == actual and score["provisional"] is True
+          and score["errorBlocks"] == passed["errorBlocks"] == error <= trial["maxError"],
+          "Incorrect final score or exceeded budget")
+    return dict(seed=trial["seed"], version=trial["version"], errorBlocks=error,
+                target=first["target"], reference=actual, seconds=elapsed)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--audit":
+        offline = argparse.ArgumentParser(description="Recompute a single finished EyeLab JSONL score")
+        offline.add_argument("--audit", type=Path, required=True)
+        try:
+            with offline.parse_args().audit.open() as records:
+                emit("verified", **audit_result([json.loads(line) for line in records]))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+            emit("invalid", reason=str(exc))
+            raise SystemExit(1)
+        raise SystemExit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--agent-display", action="store_true")
@@ -249,8 +349,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-error", default=32, type=float, help="Horizontal blocks")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        run(parser.parse_args())
+        error = run(parser.parse_args())
     except (Exception, KeyboardInterrupt) as exc:
         emit("failed", reason=str(exc))
         raise SystemExit(1)
-    emit("passed")
+    emit("passed", errorBlocks=error)
