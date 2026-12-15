@@ -78,6 +78,15 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
     }
     // Sweep the horizon with interleaved samples. Keep cardinal and
     // diagonal lines stable. Rotate intermediate lines between observations.
+    // Keep the level deck sample on every scan. Interleave the other
+    // heights so a one-block-thick span between bands is not invisible
+    // forever. This still costs nine probes per column.
+    let heights = [
+        [-1, 1, 4, 8, 12, 16, -5, -9, -13],
+        [-1, 0, 3, 7, 11, 15, -4, -8, -12],
+        [-1, 2, 6, 10, 14, -3, -7, -11, -15],
+        [-1, 5, 9, 13, 17, -2, -6, -10, -14],
+    ][(phase % 4) as usize];
     let mut checks = 0;
     'rings: for r in (20..=80).step_by(4) {
         for i in 0..40 {
@@ -92,7 +101,7 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
                 0,
                 (z * f64::from(r)).round() as i32,
             );
-            for y in [-1, 1, 4, 8, 12, 16, -5, -9, -13] {
+            for y in heights {
                 let p = col.offset(0, y, 0);
                 if !masonry(w, p) {
                     continue;
@@ -135,11 +144,28 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
     bearings
 }
 
+// An endpoint can be clear even if the approach runs directly through
+// a group of mobs. Avoid committing to that bearing. The navigator still
+// checks the actual path for moving threats and terrain detours.
+fn exposed(s: &Snapshot, to: BlockPos) -> bool {
+    let leg = to.center().sub(s.pos);
+    let length_sq = leg.length_sqr().max(0.001);
+    s.entities.iter().any(|e| {
+        if !e.alive || !(e.hostile || e.fuse_lit || e.targeting_me) || !e.pos.is_finite() {
+            return false;
+        }
+        let t = (e.pos.sub(s.pos).dot(leg) / length_sq).clamp(0., 1.);
+        e.pos.distance_sqr(to.center()) < 64.
+            || e.pos.distance_sqr(s.pos.add(leg.scale(t))) < 25.
+    })
+}
+
 impl Endgame {
     pub(super) fn fortress_leg(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if s.dimension.trim_start_matches("minecraft:") != "the_nether"
             || !s.on_ground
             || s.in_lava
+            || s.on_fire
             || s.in_water
             || s.health <= 6.
             || !s.pos.is_finite()
@@ -161,11 +187,7 @@ impl Endgame {
                         if !dry(w, q)
                             || self.visited.iter().any(|v| v.dist_sqr(q) < 20)
                             || self.trail.iter().rev().take(8).any(|v| v.dist_sqr(q) < 16)
-                            || s.entities.iter().any(|e| {
-                                e.alive
-                                    && (e.hostile || e.fuse_lit || e.targeting_me)
-                                    && e.pos.distance_sqr(q.center()) < 64.
-                            })
+                            || exposed(s, q)
                         {
                             continue;
                         }
@@ -193,8 +215,18 @@ impl Endgame {
                 }
                 attempts[tier] += 1;
                 if let Some(step) = nether_leg(s, w, q, false) {
-                    self.visit(q);
-                    self.last_survey = Some(q);
+                    // The planner truncates long detours to 18 moves.
+                    // Check and remember the actual stopping point.
+                    let dest = BlockPos::new(
+                        step.1.i("x")? as i32,
+                        step.1.i("y")? as i32,
+                        step.1.i("z")? as i32,
+                    );
+                    if dest != q && (exposed(s, dest) || self.visited.contains(&dest)) {
+                        continue;
+                    }
+                    self.visit(dest);
+                    self.last_survey = Some(dest);
                     return Some(step);
                 }
             }
@@ -314,6 +346,45 @@ mod tests {
         }
         assert!(landmarks(&s, &w, 0).is_empty());
     }
+    #[test]
+    fn thin_span_between_scan_heights_is_discovered_on_a_later_sweep() {
+        let (s, mut w) = valley();
+        for x in -2..=2 {
+            for z in 52..=64 {
+                w.set(BlockPos::new(x, 70, z), "nether_bricks");
+            }
+        }
+        assert!(landmarks(&s, &w, 0).is_empty());
+        let mut policy = Endgame {
+            nether_bearing: 2,
+            ..Default::default()
+        };
+        let q = step(&mut policy, &s, &w);
+        assert!(q.z >= 13 && q.y == 64, "{q:?}");
+    }
+
+    #[test]
+    fn route_skirts_a_threat_even_when_the_direct_arrival_is_clear() {
+        let (mut s, mut w) = valley();
+        deck(&mut w);
+        let straight = BlockPos::new(0, 64, 16);
+        s.entities.push(EntityInfo {
+            kind: "minecraft:wither_skeleton".into(),
+            alive: true,
+            hostile: true,
+            pos: Vec3::new(0.5, 64., 8.5),
+            ..Default::default()
+        });
+        assert!(s.entities[0].pos.distance_sqr(straight.center()) >= 64.);
+        assert!(exposed(&s, straight));
+        let q = step(&mut Endgame::default(), &s, &w);
+        assert!(!exposed(&s, q) && q.z > 0 && q.x.abs() >= 5, "{q:?}");
+        s.entities[0].alive = false;
+        assert!(!exposed(&s, straight));
+        s.on_fire = true;
+        assert!(Endgame::default().fortress_leg(&s, &w).is_none());
+    }
+
     #[test]
     fn lava_shelf_blocks_all_bearings() {
         let (s, mut w) = valley();
