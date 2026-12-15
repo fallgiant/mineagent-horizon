@@ -646,6 +646,9 @@ impl Brain {
         c.rest.observe(s);
         c.bed_supply.observe(s, w);
         c.forage.observe(s);
+        if c.forage.allow_kitchen && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+            c.forage.observe_timber(s, w);
+        }
         if c.phase == "exploring" && self.nav_task.is_some()
             && matches!(c.last.s("strategy"),Some("surface_forage" | "tree_waypoint" | "approach_trunk" | "approach_field"))
             && (matches!(c.scout_hint.s("kind"),Some("forage" | "select_food"))

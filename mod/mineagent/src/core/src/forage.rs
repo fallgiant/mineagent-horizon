@@ -25,6 +25,7 @@ type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockP
 pub struct Forage {
     source: Option<Source>,
     banks: banks::Memory,
+    timber: trees::Memory,
     desert: desert::Survey,
     herd: herds::Detour,
     herd_probe: Option<(u64, u64)>,
