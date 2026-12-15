@@ -1288,6 +1288,8 @@ mod tests {
                 assert_eq!(kind(key), Some("boolean"), "{name}.{key}");
             }
             let campaign = name == "agent.campaign_start";
+            assert_eq!(kind("endBeds"), campaign.then_some("boolean"), "{name}");
+            assert_eq!(kind("suppliedBedCycle"), None);
             assert_eq!(kind("lakeSearchLegs"), campaign.then_some("integer"), "{name}");
             assert_eq!(kind("pinnedGather"), (!campaign).then_some("boolean"), "{name}");
             let executes = name != "agent.progression";

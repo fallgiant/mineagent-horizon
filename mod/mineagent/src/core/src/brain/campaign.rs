@@ -422,6 +422,16 @@ impl Brain {
             _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
         };
         for (i, stage) in stages.iter().enumerate() {
+            for key in ["endBeds", "suppliedBedCycle"] {
+                if stage.get(key).is_some() && stage.b(key).is_none() {
+                    return err("invalid_arguments", "Expected boolean endBeds or suppliedBedCycle");
+                }
+            }
+            if stage.b("suppliedBedCycle") == Some(true)
+                && (!s.integrated || !s.fleet_lab || stage.b("freshWorld") == Some(true))
+            {
+                return err("invalid_arguments", "Supplied bed trials require a separate local FleetLab");
+            }
             if stage.get("lakeSearchLegs").is_some()
                 && !stage.f("lakeSearchLegs").is_some_and(|n| n.fract() == 0. && (0.0..=256.0).contains(&n))
             {
@@ -3820,6 +3830,8 @@ mod tests {
             goal("credits").with("unless", vec![Json::obj().with("kind", "health")]),
             goal("credits").with("autoRespawn", "true"),
             goal("credits").with("maxRespawns", 6),
+            goal("credits").with("endBeds", "false"),
+            goal("credits").with("suppliedBedCycle", true),
             goal("food").with("retryLimit", -1),
             goal("food").with("retryLimit", 1.5),
             goal("food").with("failurePolicy", "discard"),

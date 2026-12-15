@@ -502,6 +502,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      respawns=campaign.get("respawns", 0), health=state["player"]["health"], food=state["player"]["food"],
                      onGround=observed.get("onGround"), inWater=observed.get("inWater"),
                      eyeInWater=observed.get("eyeInWater"), air=observed.get("air"),
+                     dragonCycle=campaign.get("dragonCycle"), dragonPhase=campaign.get("dragonPhase"),
+                     fleece=campaign.get("fleece"), bedSupply=campaign.get("bedSupply"),
                      lakeLegs=campaign.get("lakeLegs"), lakeStalls=campaign.get("lakeStalls"),
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
