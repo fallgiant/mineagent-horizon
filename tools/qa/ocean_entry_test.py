@@ -116,6 +116,63 @@ class Tests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ocean.audit_result(rows)
 
+    def supply(self, *screens):
+        trial = ocean.Ocean(Mock(), None, 1)
+        trial.control = Mock(side_effect=AssertionError("Unexpected control input"))
+        trial.audit = Mock()
+        trial.guard = Mock(side_effect=[dict(screen=screen, gamemode="survival", paused=False,
+            player=dict(position=STOP, health=20, flying=False)) for screen in screens])
+        trial.native = Mock(return_value=dict(active=True, creativeSeen=False, respawns=0,
+            phase="boat_supply", lastResult=dict(action="crafting.craft")))
+        return trial
+
+    def test_supply_transition_rechecks_play_and_trace(self):
+        trial = self.supply("inventory", "container", "playing")
+        cursors = {"input-log": 1}
+        with patch.object(ocean.time, "sleep"), patch.object(ocean.time, "monotonic", return_value=0):
+            self.assertEqual(trial.wait_playing(60,cursors), ["inventory","container"])
+        self.assertEqual(trial.audit.call_count, 3)
+        self.assertTrue(all(c.args == (cursors,) for c in trial.audit.call_args_list))
+        self.assertEqual([c.args for c in trial.native.call_args_list], [("agent.campaign_status",)]*2)
+
+    def test_no_retry_on_invalid_guard_or_trace(self):
+        with patch.object(ocean.time, "sleep") as sleep, patch.object(ocean.time, "monotonic", return_value=0):
+            for fields in (dict(screen="dead"), dict(gamemode="creative"), dict(paused=True),
+                           dict(player=dict(health=0)), dict(player=dict(health=20, flying=True))):
+                trial = self.supply("inventory","playing")
+                state = trial.guard()
+                state.update(fields)
+                trial.guard = Mock(return_value=state)
+                with self.subTest(fields=fields), self.assertRaises(RuntimeError):
+                    trial.wait_playing(60,{})
+            for fields in (dict(active=False), dict(phase="endgame"), dict(creativeSeen=True),
+                           dict(respawns=1), dict(lastResult=dict(action="baritone.mine"))):
+                trial = self.supply("inventory","playing")
+                trial.native.return_value.update(fields)
+                with self.subTest(fields=fields), self.assertRaises(RuntimeError):
+                    trial.wait_playing(60,{})
+            trial = self.supply("container","playing")
+            trial.audit.side_effect = RuntimeError("External input")
+            with self.assertRaisesRegex(RuntimeError,"External input"):
+                trial.wait_playing(60,{})
+            sleep.assert_not_called()
+
+    def test_menu_limits_and_no_interpolation(self):
+        trial = self.supply(*(["container"] * (ocean.MENU_LIMIT+1)))
+        with patch.object(ocean.time, "sleep"), patch.object(ocean.time, "monotonic", return_value=0):
+            with self.assertRaisesRegex(RuntimeError,"persistent"):
+                trial.wait_playing(60,{})
+        for deadline, end in ((60, ocean.MENU_SECONDS+1), (1, 2)):
+            trial = self.supply("inventory","playing")
+            with patch.object(ocean.time,"sleep"), patch.object(ocean.time,"monotonic",side_effect=[0,0,end]):
+                with self.assertRaisesRegex(RuntimeError,"expired"):
+                    trial.wait_playing(deadline,{})
+        for i in (9, -14):
+            rows = log()
+            rows[i]["supplyMenus"] = ["inventory"]
+            with self.assertRaises(RuntimeError):
+                ocean.audit_result(rows)
+
     def test_hold_observes_100_ticks_without_control_wait(self):
         trial=ocean.Ocean(Mock(),None,1)
         trial.start,trial.seconds,trial.cursors,trial.entry=0,60,{},STOP

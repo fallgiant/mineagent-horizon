@@ -28,6 +28,9 @@ CHECKS = [
     f"execute if predicate {PIECE} positioned ~ ~1 ~ if predicate {PIECE}",
     "execute if biome ~ 62 ~ #minecraft:is_ocean if block ~ 62 ~ water if block ~ 61 ~ water",
 ]
+MENU_LIMIT = 20
+MENU_SECONDS = 8
+MENU_SCREENS = ("inventory", "container")
 BANK_STEPS = 160  # endgame/ocean.rs horizontal_work, integer X/Z cells
 ENTRY_RADIUS = 128  # Existing Euclidean bound on sampled room and final stop
 BRICKS = {"stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks",
@@ -77,6 +80,13 @@ class Journey:
         t = row["elapsed"]
         check(self.last is None or self.last < t, "Reordered ocean observations")
         check(type(row["health"]) in (float, int) and 0 < row["health"] <= 20, "Invalid health")
+        if "supplyMenus" in row:
+            menus = row["supplyMenus"]
+            check(isinstance(menus, list) and 0 < len(menus) <= MENU_LIMIT
+                  and all(screen in MENU_SCREENS for screen in menus), "Invalid supply interruption")
+            # No continuity credit through a menu, even for a single short
+            # transition between otherwise matching observations.
+            self.dry_since = self.bank_since = self.ride.last = None
         self.ride.observe(row)
         pos = eye.point(row["player"], 3)
         d = eye.remaining(pos, self.target)
@@ -134,15 +144,47 @@ class Ocean(boat.trial_type("supplied")):
                                   for b in nearby["blocks"] if b["block"] in BRICKS]
         return row
 
+    def wait_playing(self, deadline, cursors):
+        """Never count a crafting menu as a travel or arrival observation."""
+        menus = []
+        while True:
+            state = self.guard()
+            screen, player = state["screen"], state["player"]
+            status = self.native("agent.campaign_status") if screen in MENU_SCREENS else None
+            self.audit(cursors)
+            check(time.monotonic() < deadline, f"Travel observation expired on {screen}")
+            check(state["gamemode"] == "survival" and state["paused"] is False
+                  and type(player["health"]) in (int, float) and 0 < player["health"] <= 20
+                  and player["flying"] is False,
+                  f"Invalid travel state: screen={screen}, mode={state['gamemode']}, "
+                  f"health={player.get('health')}, flying={player.get('flying')}, paused={state['paused']}")
+            if screen == "playing":
+                eye.verified_player(state)
+                return menus
+            eye.point(player["position"], 3)
+            check(screen in MENU_SCREENS and len(menus) < MENU_LIMIT,
+                  f"Unexpected or persistent travel screen: {screen}")
+            if not menus:
+                deadline = min(deadline, time.monotonic() + MENU_SECONDS)
+            action = (status.get("lastResult") or {}).get("action")
+            check(status["active"] is True and status["creativeSeen"] is False
+                  and status["respawns"] == 0 and status["phase"] == "boat_supply"
+                  and action == "crafting.craft",
+                  f"Unverified travel menu: {screen}, phase={status.get('phase')}, action={action}")
+            menus.append(screen)
+            time.sleep(.15)
+
     def reach(self, target, start, seconds, cursors):
         self.target = target
         self.journey = Journey(target)
         self.start, self.seconds, self.cursors = start, seconds, cursors
         while time.monotonic() - start < seconds:
-            eye.verified_player(self.guard())
-            self.audit(cursors)
+            menus = self.wait_playing(start + seconds, cursors)
             row = self.sample(True)
+            if menus:
+                row["supplyMenus"] = menus
             row["elapsed"] = time.monotonic()-start
+            check(row["elapsed"] <= seconds, "Ocean observation exceeded trial limit")
             hit = self.journey.observe(row)
             eye.emit("ocean", **row, milestones=self.journey.milestones,
                      dryBank=self.journey.bank)
