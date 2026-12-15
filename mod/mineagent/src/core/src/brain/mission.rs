@@ -25,6 +25,7 @@ pub(super) struct Mission {
     pickup_until: Option<u64>,
     alcove: Option<(BlockPos, BlockPos)>,
     tried_split_cut: bool,
+    split_origin: Option<BlockPos>,
 }
 
 impl Mission {
@@ -126,6 +127,7 @@ impl Brain {
             pickup_until: None,
             alcove: None,
             tried_split_cut: false,
+            split_origin: None,
         };
         let status = mission.status();
         self.mission = Some(mission);
@@ -269,6 +271,22 @@ impl Brain {
 
     pub(super) fn mission_tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let mut m = self.mission.take()?;
+        if m.next.s("kind") == Some("return_to_split") {
+            if !m.expired(s) && s.dimension == m.dimension && s.millis < m.next_check
+                && !self.campaign_work_unsafe(s) && !m.escape.active()
+                && let Some(origin) = m.split_origin
+                && let Some(input) = crate::workshop::split_return_step(s, w, origin)
+            {
+                self.mission = Some(m);
+                return Some(input);
+            }
+            // Already centered, timed out, or no longer safe. Replan once
+            // from actual terrain and stock without replaying the return.
+            m.split_origin = None;
+            m.next = Json::Null;
+            m.next_check = 0;
+            m.phase = "planning";
+        }
         if let Some((origin, site)) = m.alcove {
             if s.dimension != m.dimension || s.feet() != origin || !s.on_ground
                 || m.expired(s) || !safe_cut(s, w, site)
@@ -533,6 +551,27 @@ impl Brain {
                 replanned = Some(alternative);
             } else {
                 self.event("mission_step_verified", m.next.clone());
+                if let Some(origin) = m.split_origin.take()
+                    && m.next.b("secondFurnace") == Some(true) && m.steps < m.max_steps
+                    && !self.campaign_work_unsafe(s) && !m.escape.active()
+                    && crate::workshop::split_sites(s, w).is_none()
+                    && crate::workshop::split_return_step(s, w, origin).is_some()
+                {
+                    let mut centered = s.clone();
+                    centered.pos = origin.bottom_center();
+                    let preview = crate::progression::plan(&centered, w, &self.events, &m.args);
+                    if preview.get("next").and_then(|n| n.b("splitFurnace")) == Some(true) {
+                        m.split_origin = Some(origin);
+                        m.tried_split_cut = true; // one recovery only, never excavate a new pair
+                        m.next = Json::obj().with("kind", "return_to_split").with("position", origin.arr());
+                        m.phase = "returning_to_furnaces";
+                        m.step_deadline = 0;
+                        m.next_check = s.millis + 1500;
+                        m.safe_ticks = 0;
+                        self.event("mission_split_return", m.next.clone());
+                        return None;
+                    }
+                }
             }
         }
         m.pickup_until = None;
@@ -741,6 +780,9 @@ impl Brain {
                         return Some("job_rejected");
                     }
                     m.job = r.s("id").map(str::to_owned);
+                    if tool == "crafting.craft" && m.next.b("secondFurnace") == Some(true) {
+                        m.split_origin = Some(s.feet());
+                    }
                     m.phase = match tool {
                         "crafting.craft" => "crafting",
                         "furnace.smelt" => "smelting",
@@ -1528,6 +1570,74 @@ mod tests {
             .with("allowBreak", true).with("allowPlace", true).with("surveyLakes", true)
             .with("fastStart", true).with("freshWorld", true);
         (s, sim.world, args, site)
+    }
+
+    fn retrieved_second_furnace() -> (Brain, Snapshot, GridWorld, BlockPos) {
+        let (mut s, mut w, args, p) = iron_pocket();
+        let center = s.feet();
+        for q in [p, p.up()] { w.set(q, "air"); }
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(&args, &s, &w);
+        b.mission_tick(&s, &w);
+        let m = b.mission.as_ref().unwrap();
+        assert_eq!(m.split_origin, Some(center), "{}", m.status());
+        let id = m.job.clone().unwrap();
+        // Simulate the completed table cleanup that moved us onto its drop.
+        b.workshop = Default::default();
+        b.finish_work(&id, true, Json::obj());
+        s.inventory[2].as_mut().unwrap().count = 2;
+        s.inventory[6].as_mut().unwrap().count -= 8;
+        s.pos = center.offset(1,0,0).bottom_center();
+        s.millis += 300;
+        (b, s, w, center)
+    }
+
+    #[test]
+    fn split_return_rechecks_the_center_after_collecting_the_table() {
+        let (mut b, mut s, w, center) = retrieved_second_furnace();
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+        let input = b.mission_tick(&s, &w).unwrap();
+        assert!(input.forward > 0. && !input.jump && !input.sprint && !input.attack_hold && !input.use_click);
+        assert!(b.jobs.running().is_none() && b.nav_task.is_none());
+        s.pos = center.bottom_center();
+        s.millis += 500;
+        b.mission_tick(&s, &w);
+        let status = b.mission_status();
+        assert_eq!(status.s("phase"), Some("smelting"), "{status}");
+        assert_eq!(status.get("next").unwrap().b("splitFurnace"), Some(true), "{status}");
+        assert_eq!(status.i("steps"), Some(2));
+    }
+
+    #[test]
+    fn split_return_never_moves_without_verified_supply_or_through_changed_terrain() {
+        let (mut b, mut s, w, center) = retrieved_second_furnace();
+        for (p, id) in [(center, "water"), (center.down(),"air"), (s.feet().up(),"gravel"),
+                        (center.offset(-1,0,0),"stone")] {
+            let mut changed = w.clone();
+            changed.set(p,id);
+            assert!(crate::workshop::split_return_step(&s,&changed,center).is_none(), "{p:?} {id}");
+        }
+        let mut hurt = s.clone();
+        hurt.hurt_time = 10;
+        assert!(crate::workshop::split_return_step(&hurt,&w,center).is_none());
+        s.inventory[2].as_mut().unwrap().count = 1;
+        b.mission_tick(&s, &w);
+        assert_ne!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+        assert!(b.jobs.running().is_none());
+    }
+
+    #[test]
+    fn split_return_times_out_to_an_ordinary_smelt_without_looping() {
+        let (mut b, mut s, w, _) = retrieved_second_furnace();
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+        s.millis += 1600;
+        b.mission_tick(&s, &w);
+        let status = b.mission_status();
+        assert_eq!(status.s("phase"), Some("smelting"), "{status}");
+        assert_ne!(status.get("next").unwrap().b("splitFurnace"), Some(true));
+        assert!(b.mission.as_ref().unwrap().split_origin.is_none());
     }
 
     #[test]

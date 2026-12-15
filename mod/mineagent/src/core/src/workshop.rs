@@ -1693,6 +1693,34 @@ impl CraftJob {
 mod split;
 pub(crate) use split::split_sites;
 
+// A private table pickup can end on one of the planned furnace cells.
+// Never navigate or excavate to recover an optional speedup. Recheck the
+// exact one-cell aisle and both prospective placements on every input.
+pub(crate) fn split_return_step(s: &Snapshot, w: &dyn BlockView, origin: BlockPos) -> Option<Controls> {
+    let f = s.feet();
+    if f.y != origin.y || f.dist_sqr(origin) > 1 || !s.pos.is_finite() || !s.vel.is_finite()
+        || (s.pos.y - origin.y as f64).abs() > 0.02 || s.vel.horizontal_length() > 0.35
+        || s.count("furnace") < 2 || s.count("raw_iron") < 8
+        || ![f,origin].into_iter().all(|p| dry_stance(w, p)
+            && w.block(p.down()).is_some_and(|b| !b.dangerous && !b.unsafe_floor))
+        || s.entities.iter().any(|e| e.alive && !e.kind.ends_with("item")
+            && e.pos.distance_sqr(origin.bottom_center()) < 1.0)
+        || !s.inventory.iter().take(36).flatten().any(|it| it.id.ends_with("_planks")
+            && it.count >= 6 && burn_ticks(&it.id) == Some(300))
+    { return None; }
+    let mut centered = s.clone();
+    centered.pos = origin.bottom_center();
+    let sites = split_sites(&centered, w)?;
+    if f != origin && !sites.contains(&f) { return None; }
+    if centered.pos.sub(s.pos).horizontal_length() <= 0.22 {
+        return (s.vel.horizontal_length() > 0.06).then(Controls::idle);
+    }
+    let mut c = interact::walk_to(s, centered.pos);
+    c.forward = 1.;
+    c.sneak = f == origin;
+    Some(c)
+}
+
 pub enum Work {
     Split(Box<split::Pair>),
     Craft(CraftJob),
