@@ -66,7 +66,21 @@ KITS.update({
     'elytra': {**ARMOR, 'armor.chest': 'elytra', 'hotbar.0': 'diamond_sword'},
     'mace': {**ARMOR, 'hotbar.0': 'mace', 'hotbar.1': 'wind_charge'},
 })
-STACKS = {'arrow': 24, 'cobweb': 4, 'wind_charge': 3}
+# Specialist kits need a matching arena and opponent. Keep --kits and
+# historical schedules unchanged, and expose them via --scenarios only.
+MIRRORS = tuple(KITS)
+DIAMOND = {slot: item.replace('iron_', 'diamond_') for slot, item in ARMOR.items()}
+KITS.update({
+    'crystal': {**DIAMOND, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'end_crystal',
+                'weapon.offhand': 'totem_of_undying'},
+    'high-bow': {**DIAMOND, 'hotbar.0': 'bow', 'hotbar.1': 'diamond_sword',
+                 'hotbar.2': 'arrow', 'weapon.offhand': 'totem_of_undying'},
+    'fire': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'flint_and_steel'},
+    'shield-meal': {**ARMOR, 'hotbar.0': 'diamond_sword', 'hotbar.1': 'golden_apple',
+                    'weapon.offhand': 'shield'},
+})
+STYLES = {'recovery': 'sword', 'high-bow': 'bow', 'shield-meal': 'shield'}
+STACKS = {'arrow': 24, 'cobweb': 4, 'wind_charge': 3, 'end_crystal': 2}
 SLOTS = {'hotbar.0': 0, 'hotbar.1': 1, 'hotbar.2': 2, 'armor.head': 39, 'armor.chest': 38,
          'armor.legs': 37, 'armor.feet': 36, 'weapon.offhand': 40}
 
@@ -97,12 +111,16 @@ SCENARIOS = {t.scenario: t for t in (
     Trial('web-rush', ('cobweb', 'sword'), (0, 0), 5),
     Trial('heal-turn', ('recovery', 'recovery'), (50, -50), 12),
     Trial('elytra-dive', ('elytra', 'bow'), (0, 0), 22),
+    Trial('crystal-ledge', ('crystal', 'high-bow'), (0, 0), 4),
+    Trial('fire-rush', ('fire', 'auto'), (0, 0), 4),
+    Trial('guard-volley', ('crossbow', 'shield'), (0, 110), 16),
+    Trial('guard-recovery', ('axe', 'shield-meal'), (0, -90), 5),
     Trial('adaptive', ('auto', 'sword'), (45, -45), 10),
 )}
 
 
 def mirror(kit):
-    require(kit in KITS, 'Invalid kit')
+    require(kit in MIRRORS, 'Invalid mirror kit')
     return Trial(kit, (kit, kit), (0, 0), 10)
 
 
@@ -125,6 +143,10 @@ STATS = {'deaths': 'deathCount', 'kills': 'playerKillCount',
          'wind_uses': 'minecraft.used:minecraft.wind_charge',
          'web_uses': 'minecraft.used:minecraft.cobweb',
          'apple_uses': 'minecraft.used:minecraft.golden_apple',
+         'crystal_uses': 'minecraft.used:minecraft.end_crystal',
+         'totem_uses': 'minecraft.used:minecraft.totem_of_undying',
+         'fire_uses': 'minecraft.used:minecraft.flint_and_steel',
+         'shield_blocked': 'minecraft.custom:minecraft.damage_blocked_by_shield',
          'flight_cm': 'minecraft.custom:minecraft.aviate_one_cm'}
 
 
@@ -181,6 +203,7 @@ class Server:
     def __init__(self, path):
         self.lines = queue.Queue()
         self.path = path
+        self.needs_rinse = False
         (path / 'server.properties').write_text(PROPERTIES)
         (path / 'whitelist.json').write_text(json.dumps(whitelist()))
         self.proc = subprocess.Popen(
@@ -323,7 +346,17 @@ def joined(clients):
 
 
 def spawn_height(kit):
-    return 103 if kit == 'elytra' else 100
+    return {'elytra': 103, 'high-bow': 101}.get(kit, 100)
+
+
+def crystal_ledge(trial, sides):
+    # The high ground and lip follow the defender through every role and
+    # side swap. The low player's eye sees the top of the lip at range 3.
+    high = sides[trial.kits.index('high-bow')]
+    sign = 1 if high > 0 else -1
+    lo, hi = sorted((sign, 6*sign))
+    return (f'fill {lo} 100 -2 {hi} 100 2 obsidian',
+            [f'execute if block {x} 100 0 minecraft:obsidian' for x in (sign, sign*2)])
 
 
 def fixture(server, trial, sides):
@@ -336,6 +369,17 @@ def fixture(server, trial, sides):
     # Before each start clear the previous bout's projectiles, webs and
     # lingering effects. Keep the containment wall above wind-charge height.
     commands = ['kill @e[type=!minecraft:player]', 'fill -14 100 -14 14 104 14 air']
+    # A surviving player can still be burning. Extinguish both before
+    # the next reset, never grant resistance or change a running bout.
+    if server.needs_rinse is True:
+        server.batch([*commands, 'fill -14 99 -14 14 99 14 stone',
+                      'fill -14 100 -14 14 100 14 water',
+                      *(f'tp {n} {x} 100 0.5' for n, x in zip(NAMES, (-2.5, 3.5)))])
+        time.sleep(1)
+    server.needs_rinse = trial.scenario in ('fire-rush', 'crystal-ledge')
+    if trial.scenario == 'crystal-ledge':
+        ledge, checks = crystal_ledge(trial, sides)
+        commands.extend(['fill -14 99 -14 14 99 14 obsidian', ledge])
     for n, x, yaw, kit in zip(NAMES, sides, trial.yaws(sides), trial.kits):
         if kit == 'elytra':
             # A three-block drop allows ordinary descent or a glide. No launch
@@ -358,6 +402,10 @@ def fixture(server, trial, sides):
                   for n, x, yaw, kit in zip(NAMES, sides, trial.yaws(sides), trial.kits)])
     time.sleep(.6)
     server.batch([f'effect clear {n}' for n in NAMES])
+    if trial.scenario == 'crystal-ledge':
+        out = server.batch(checks)
+        require(len(re.findall(r'Test passed\s*$', out, re.M)) == len(checks),
+                'Missing server confirmation of raised crystal fixture')
     require(all(not any(row.values()) for row in server.scores().values()), 'Dirty scores')
     for n, x, target, yaw, kit in zip(NAMES, sides, reversed(NAMES), trial.yaws(sides), trial.kits):
         s = state(n)
@@ -374,8 +422,15 @@ def fixture(server, trial, sides):
                 f'Target unavailable for {n}')
 
 
-def outcome(scores):
+def outcome(scores, scenario=None):
     a, b = (scores[n] for n in NAMES)
+    if scenario in ('crystal-ledge', 'fire-rush'):
+        # Burning or an explosion can kill without player attribution.
+        # Preserve the death but never infer a winner from the survivor.
+        require(all(type(p[k]) is int and p[k] in (0, 1) for p in (a, b) for k in ('kills', 'deaths'))
+                and a['kills'] <= b['deaths'] and b['kills'] <= a['deaths'], 'Invalid hazard scores')
+        if a['kills'] != b['deaths'] or b['kills'] != a['deaths']:
+            return 'unattributed_death'
     require(a['kills'] == b['deaths'] and b['kills'] == a['deaths']
             and max(a['kills'], b['kills']) <= 1, 'Unattributed death or extra kill')
     if a['kills'] == b['kills']:
@@ -480,7 +535,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
         sent = time.monotonic()
         kit = trial.kits[NAMES.index(n)]
         r = call(n, 'combat.start', player=target, mode=modes[NAMES.index(n)],
-                 style='sword' if kit == 'recovery' else kit,
+                 style=STYLES.get(kit, kit),
                  continuous=False, seconds=seconds)
         require(r['active'], f'Rejected order {r}')
         return sent, r
@@ -525,7 +580,8 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
             call(n, 'agent.stop')
     time.sleep(.4)
     scores = server.scores()
-    result = outcome(scores)
+    check_metrics(trial, scores)
+    result = outcome(scores, trial.scenario)
     for i, n in enumerate(NAMES):
         row = scores[n]
         initial = starts[i][1]
@@ -561,9 +617,13 @@ def movement_stats(players):
 
 def technique_usage(players):
     result = {}
-    for kit, score in [('mace', 'wind_uses'), ('cobweb', 'web_uses'),
-                       ('recovery', 'apple_uses'), ('elytra', 'flight_cm')]:
-        counts = [p[score] for p in players if p['kit'] == kit and score in p]
+    for score, kits in {
+            'wind_uses': ('mace',), 'web_uses': ('cobweb',),
+            'apple_uses': ('recovery', 'shield-meal'), 'flight_cm': ('elytra',),
+            'crystal_uses': ('crystal',), 'fire_uses': ('fire',),
+            'totem_uses': ('crystal', 'high-bow'),
+            'shield_blocked': ('shield', 'shield-meal', 'auto')}.items():
+        counts = [p[score] for p in players if p['kit'] in kits and score in p]
         if counts:
             result[score] = dict(eligible=len(counts), observed=sum(c > 0 for c in counts),
                                  total=sum(counts))
@@ -582,6 +642,7 @@ def summarize(rows, planned):
                     p['kit'] == 'mace' and p['wind_uses'] > 0 for p in r['players'].values())
                 for r in group),
             timeouts=sum(r['outcome'] == 'timeout' for r in group),
+            unattributed_deaths=sum(r['outcome'] == 'unattributed_death' for r in group),
             double_ko=sum(r['outcome'] == 'double_ko' for r in group),
             median_seconds=round(median(r['seconds'] for r in group), 3),
             max_start_skew_ms=max(r['start_skew_ms'] for r in group),
@@ -604,6 +665,33 @@ def summarize(rows, planned):
                 matchups={name: stats(group) for name, group in groups.items()})
 
 
+SCENARIO_METRICS = {'crystal-ledge': ('crystal_uses', 'totem_uses'),
+               'fire-rush': ('fire_uses', 'shield_blocked'),
+               'guard-volley': ('shield_blocked',),
+               'guard-recovery': ('shield_blocked', 'apple_uses')}
+
+
+def check_metrics(trial, players):
+    require(set(players) == set(NAMES), 'Unexpected players')
+    for n, kit in zip(NAMES, trial.kits):
+        p = players[n]
+        for key in SCENARIO_METRICS.get(trial.scenario, ()):
+            require(type(p.get(key)) is int and p[key] >= 0, f'Missing or invalid {n} {key}')
+            item = {'crystal_uses': 'end_crystal', 'fire_uses': 'flint_and_steel',
+                    'totem_uses': 'totem_of_undying', 'apple_uses': 'golden_apple',
+                    'shield_blocked': 'shield'}[key]
+            require(not p[key] or item in KITS[kit].values(), f'Unexpected {n} {key}')
+            if key in ('crystal_uses', 'totem_uses', 'apple_uses'):
+                require(p[key] <= STACKS.get(item, 1), f'Impossible {n} {key}')
+
+
+def check_coverage(rows):
+    for scenario, score in [('crystal-ledge', 'crystal_uses'), ('fire-rush', 'fire_uses')]:
+        subset = [r for r in rows if r['scenario'] == scenario]
+        require(not subset or any(p[score] > 0 for r in subset for p in r['players'].values()),
+                f'No server-recorded {score} in {scenario}')
+
+
 def read_run(path):
     """Validate every fixture of a finished local results file without launching a game."""
     folder = Path(path)
@@ -611,13 +699,14 @@ def read_run(path):
     require(cfg.command == 'run' and 1 <= cfg.pairs <= 100 and 5 <= cfg.seconds <= 180
             and not (cfg.scenarios and cfg.kits)
             and all(k in SCENARIOS for k in cfg.scenarios or ())
-            and all(k in KITS for k in cfg.kits or ()), 'Invalid duel configuration')
+            and all(k in MIRRORS for k in cfg.kits or ()), 'Invalid duel configuration')
     rows = [json.loads(l) for l in (folder / 'results.jsonl').read_text().splitlines()]
     expected = list(schedule(cfg))
     require(len(rows) == len(expected) and rows, 'Incomplete or extra bouts')
     for index, ((pair, trial, sides), row) in enumerate(zip(expected, rows)):
         players = row['players']
-        require(set(players) == set(NAMES) and row['outcome'] == outcome(players)
+        check_metrics(trial, players)
+        require(set(players) == set(NAMES) and row['outcome'] == outcome(players, trial.scenario)
                 and row['pair'] == pair and row['scenario'] == trial.scenario
                 and row['gap'] == trial.gap and 0 < row['seconds'] < cfg.seconds + 5,
                 f'Invalid outcome or scenario in bout {index}')
@@ -629,6 +718,7 @@ def read_run(path):
                     and p['kills'] in (0, 1) and p['deaths'] in (0, 1)
                     and math.isfinite(p['damage_hp']) and p['damage_hp'] >= 0,
                     f'Invalid side, loadout, score or mode in bout {index}')
+    check_coverage(rows)
     return cfg, rows
 
 
@@ -695,6 +785,7 @@ def run(args):
                     tmp.replace(path / 'summary.json')
             stats = report['overall']
             print(json.dumps({'summary': stats}), flush=True)
+            check_coverage(rows)
             require(not stats['wind_open_bouts'] or stats['wind_open_with_use'],
                     'No server-recorded wind charge use in wind-open bouts')
         finally:
@@ -716,7 +807,7 @@ if __name__ == '__main__':
     play.add_argument('b')
     play.add_argument('--modes', nargs=2, choices=['legit', 'insane'], default=['legit', 'legit'])
     suite = play.add_mutually_exclusive_group()
-    suite.add_argument('--kits', nargs='+', choices=list(KITS), help='Mirrors, default sword auto')
+    suite.add_argument('--kits', nargs='+', choices=MIRRORS, help='Mirrors, default sword auto')
     suite.add_argument('--scenarios', nargs='+', choices=list(SCENARIOS),
                        help='Counterbalanced role and side swaps, four bouts per scenario')
     play.add_argument('--pairs', type=int, default=1)

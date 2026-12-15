@@ -235,6 +235,106 @@ class DuelTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Invalid starting state'):
                     duel.fixture(server, trial, sides)
 
+    def test_crystal_lip_and_totems_follow_both_roles_and_require_server_checks(self):
+        server = Mock()
+        server.scores.return_value = {n: dict.fromkeys(duel.STATS, 0) for n in duel.NAMES}
+        plan = duel.schedule(Mock(pairs=1, kits=None, scenarios=['crystal-ledge']))
+        for _, trial, sides in plan:
+            clients = {}
+            attacker = trial.kits.index('crystal')
+            sign = 1 if sides[attacker] < 0 else -1
+            for i, n in enumerate(duel.NAMES):
+                kit = trial.kits[i]
+                items = [dict(slot=duel.SLOTS[slot], item='minecraft:' + item,
+                              count=duel.STACKS.get(item, 1)) for slot, item in duel.KITS[kit].items()]
+                clients[n] = dict(dead=False, health=20, food=20, onGround=True, selected=0,
+                                  inventory=items, position=[sides[i], 100 if i == attacker else 101, .5],
+                                  yaw=trial.yaws(sides)[i], pitch=0,
+                                  entities=[dict(player=True, name=duel.NAMES[1-i])])
+            with patch('duel.call', return_value={'permittedByTrust': True}), \
+                    patch('duel.time.sleep'), patch('duel.mq.ctl'), \
+                    patch('duel.state', side_effect=clients.__getitem__):
+                server.batch.return_value = '[Server thread/INFO]: Test passed\n' * 2
+                duel.fixture(server, trial, sides)
+                commands = server.batch.call_args_list[-4].args[0]
+                checks = server.batch.call_args.args[0]
+                self.assertEqual(checks, [f'execute if block {x} 100 0 minecraft:obsidian'
+                                          for x in [sign, sign*2]])
+                self.assertIn('fill -14 99 -14 14 99 14 obsidian', commands)
+                self.assertIn(f'fill {min(sign,6*sign)} 100 -2 {max(sign,6*sign)} 100 2 obsidian', commands)
+                self.assertIn(f'item replace entity {duel.NAMES[attacker]} hotbar.1 with minecraft:end_crystal 2', commands)
+                self.assertEqual(sum('totem_of_undying' in c for c in commands), 2)
+                self.assertFalse(any('summon' in c for c in commands))
+                server.batch.return_value = 'Test passed\nTest failed'
+                with self.assertRaisesRegex(RuntimeError, 'confirmation'):
+                    duel.fixture(server, trial, sides)
+                self.assertIn('fill -14 100 -14 14 100 14 water',
+                              server.batch.call_args_list[-5].args[0])
+        with self.assertRaisesRegex(RuntimeError, 'mirror'):
+            duel.mirror('crystal')
+
+    def test_specialist_coverage_requires_real_role_appropriate_scores(self):
+        a, b = duel.NAMES
+        for scenario, score in [('crystal-ledge', 'crystal_uses'), ('fire-rush', 'fire_uses')]:
+            trial = duel.SCENARIOS[scenario]
+            scores = {n: dict.fromkeys(duel.STATS, 0) for n in duel.NAMES}
+            rows = [dict(scenario=scenario, players=scores)]
+            scores[a]['utilityClicks'] = 8
+            with self.assertRaisesRegex(RuntimeError, 'No server-recorded'):
+                duel.check_coverage(rows)
+            scores[a][score] = 1
+            duel.check_metrics(trial, scores)
+            duel.check_coverage(rows)
+            scores[b][score] = 1
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected'):
+                duel.check_metrics(trial, scores)
+            scores[b][score] = 0
+            for v in (-1, True, None, 0.1):
+                scores[a][score] = v
+                with self.assertRaisesRegex(RuntimeError, 'invalid'):
+                    duel.check_metrics(trial, scores)
+        scores[a]['crystal_uses'] = 3
+        with self.assertRaisesRegex(RuntimeError, 'Impossible'):
+            duel.check_metrics(duel.SCENARIOS['crystal-ledge'], scores)
+
+    def test_hazard_deaths_cannot_become_unearned_wins(self):
+        a, b = duel.NAMES
+        scores = {n: dict(kills=0, deaths=int(n == a)) for n in duel.NAMES}
+        for scenario in ['crystal-ledge', 'fire-rush']:
+            self.assertEqual(duel.outcome(scores, scenario), 'unattributed_death')
+        with self.assertRaises(RuntimeError):
+            duel.outcome(scores, 'guard-volley')
+        scores[b]['kills'] = 1
+        self.assertEqual(duel.outcome(scores, 'fire-rush'), b)
+        scores[a]['kills'] = 1
+        with self.assertRaises(RuntimeError):
+            duel.outcome(scores, 'crystal-ledge')
+
+    def test_defensive_and_specialist_roles_remain_autonomous(self):
+        for name, styles in [('guard-volley', ('crossbow', 'shield')),
+                             ('guard-recovery', ('axe', 'shield')),
+                             ('fire-rush', ('fire', 'auto')),
+                             ('crystal-ledge', ('crystal', 'bow'))]:
+            trial = duel.SCENARIOS[name]
+            server = Mock()
+            server.scores.return_value = {n: dict.fromkeys(duel.STATS, 0) for n in duel.NAMES}
+            a, b = duel.NAMES
+            if 'shield' in styles:
+                server.scores.return_value[b]['shield_blocked'] = 65
+            server.scores.return_value[a]['kills'] = server.scores.return_value[b]['deaths'] = 1
+            with patch('duel.fixture'), patch('duel.time.sleep'), \
+                    patch('duel.state', side_effect=lambda n: dict(
+                        position=[0, 100, .5], health=10 if n == a else 0, dead=n == b)), \
+                    patch('duel.call', return_value=dict(active=True, attacks=0)) as call:
+                row = duel.bout(server, trial, (.5-trial.gap/2, .5+trial.gap/2), 15)
+            for i, style in enumerate(styles):
+                call.assert_any_call(duel.NAMES[i], 'combat.start', player=duel.NAMES[1-i],
+                                     mode='legit', style=style, continuous=False, seconds=15)
+            self.assertEqual(server.method_calls, [unittest.mock.call.scores()])
+            if 'shield' in styles:
+                usage = duel.technique_usage([row['players'][b]])
+                self.assertEqual(usage['shield_blocked'], dict(eligible=1, observed=1, total=65))
+
     def test_asymmetric_modes_keep_referee_read_only_during_fight(self):
         a, b = duel.NAMES
         server = Mock()
