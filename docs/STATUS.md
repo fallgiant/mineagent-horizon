@@ -186,3 +186,7 @@ On 5373545da6ec, the [two-boat island route](results/stronghold/990671-island.js
 ```bash
 python3 -B tools/qa/boat_lab.py --audit docs/results/stronghold/990671-island.jsonl --min-ride 256
 ```
+
+### Mountain start on seed 5007809380212213014
+
+[First observed inventory milestones](results/ridge-bootstrap.jsonl) compare two Normal starts with empty inventories and commands disabled. At 165 seconds, 56c96266ef30 had no pickaxe. On 5373545da6ec the first wooden pick appeared at 34.50 seconds, stone at 106.54 and raw iron at 157.39. The run had a shield by 357.16 seconds, buckets by 522.68 and ignition by 633.11. These are elapsed times from launch, including world creation. Multiple changes landed between builds, so this comparison cannot isolate a single cause. Both excerpts end before Nether entry and provide no evidence of a credits win.
