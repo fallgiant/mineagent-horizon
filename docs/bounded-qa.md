@@ -30,3 +30,55 @@ The wrapper accepts other wrapper jobs and direct `mineagent-*.service` jobs wit
 For example, one 2336 MiB visible trial and one 1536 MiB headless trial leave only 224 MiB, below the 256 MiB minimum. Wait for a job to finish before rotating in a replacement. Confirm the next reservation with `--check`. A preflight is a snapshot and holds no reservation.
 
 Each job needs at least 4 GiB free on the disk volume containing `~/.cache/horizon-mineagent/tmp`. Temporary files and Cargo targets use a private subdirectory with two build jobs. Copy any required artifacts out before the command exits. Avoid overriding TMPDIR or the Cargo target directory. Ctrl+C, SIGTERM and SIGHUP revoke the launch permit and stop only the printed transient service, retrying if registration is still pending. The main process receives SIGTERM first and has up to 90 seconds for shutdown. Save-aware runners need their own SIGTERM handler. The wrapper removes its own workspace on exit. After a hard kill, confirm the printed service has stopped before removing any leftover job directory.
+
+## Keep concurrent clients visible
+
+Use one private agentdesk for the windows you want to watch together. In each launching shell for that session, run `eval "$(agentdesk env)"` before starting the wrapper. Give each trial its own disposable game directory, runtime sockets and instance identity. Check the actual budget of each new job after the preceding service starts. If two 2336 MiB jobs are required, run them in sequence. Tiling cannot increase the 4096 MiB reservation limit.
+
+Once both windows exist, inspect the private desk and tile the focused container horizontally.
+
+```sh
+agentdesk windows
+agentdesk sway 'layout splith'
+agentdesk screenshot
+```
+
+Check that both clients appear side by side on the visible workspace. A tabbed parent, fullscreen window or different workspace may still hide a client. Keep hands off the game during audited trials. After changing the layout, check each runner's timestamps, tick progression and control timeouts independently.
+
+In the pinned Horizon source, `game/interface/pointer_capture.rs` checks `--no-pause` when deciding whether to open the pause menu on focus loss. A compositor can still withhold redraws for covered windows. In `game/runtime/window_handler.rs`, the idle loop polls control requests and can synthesize missed frames for ordinary windows. This fallback requires the loop to keep running. MineAgent drains its own requests in `client_tick_pre` in `mod/mineagent/src/lib.rs`. A stalled render or event loop can delay replies even while the socket exists. A timeout alone cannot identify the cause. If tiling fails to restore progress, inspect the runner's stderr, save activity, CPU contention, slice pressure and memory events. Preserve timeout failures in the results.
+
+## Rotate jobs and inspect residual file cache
+
+Let the runner save and exit. If a job needs to stop, interrupt its wrapper and wait for shutdown. For an orphan, verify the exact service name printed at launch and its process tree with `systemctl --user status "$unit"` before using `systemctl --user stop "$unit"`. Check `systemctl --user status mineagentqa.slice` for remaining workers. Leave other services, saved trials and their logs intact.
+
+The wrapper already discounts cold file cache. Reclaim is optional and cannot free a reservation or repair an oversized working set. When all workers have exited and excess file cache remains charged to the slice, pause new launches and inspect the following from the repository root. This example defaults to inspection only. Set `reclaim = True` for one targeted request once the estimate justifies it.
+
+```sh
+PYTHONPATH=tools/qa python3 -B - <<'PY'
+import os
+import bounded as qa
+
+reclaim = False
+group = qa.group_path()
+qa.limits(group)
+def idle():
+    events = dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())
+    return events["populated"] == "0" and not any(p.is_dir() for p in group.iterdir())
+
+qa.require(idle(), "Wait for QA services to finish")
+for name in ("memory.events", "memory.pressure", "memory.swap.current"):
+    print(name, (group / name).read_text().strip())
+current = int((group / "memory.current").read_text())
+cold = max(0, current - qa.working_set(group))
+print(group, "charged MiB", current // qa.MIB, "estimated cold file MiB", cold // qa.MIB)
+if reclaim:
+    qa.require(cold >= 512 * qa.MIB and idle(), "Skip reclaim")
+    fd = os.open(group / "memory.reclaim", os.O_WRONLY)
+    try:
+        os.write(fd, b"268435456 swappiness=0\n")
+    finally:
+        os.close(fd)
+PY
+```
+
+This requests 256 MiB from `mineagentqa.slice` with a per-request preference for file cache. The thresholds are conservative examples. The kernel chooses pages and can reclaim more or less than requested. See the [kernel cgroup v2 memory controller documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files). If the file is absent, permission is denied, the kernel rejects the option or returns `EAGAIN`, stop and recheck the counters. Avoid global cache drops, system-wide swap changes, and retries without the option. Repeat the wrapper's `--check` for the next job's actual budget before launching.
