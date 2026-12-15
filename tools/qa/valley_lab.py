@@ -35,8 +35,11 @@ def verify(rows):
     goal = None
     start = None
     previous = rows[0]
-    check(previous["pos"] == [X, Y, Z], "Missing ridge start")
+    check(previous["pos"] == [X, Y, Z] and previous["screen"] == "playing", "Missing ridge start")
     for row in rows:
+        check(row["screen"] == "playing" or (row["screen"] == "inventory"
+              and goal is None and not row["strategy"] and row["pos"] == [X, Y, Z]
+              and row["tick"] - rows[0]["tick"] <= 100), "Unexpected menu during survey")
         check(row["health"] == 20 and row["wet"] is False and row["air"] == 300
               and row["broken"] == 0 and 0 <= row["tick"]-previous["tick"] <= 18
               and abs(row["pos"][0]-previous["pos"][0]) <= 6
@@ -55,6 +58,35 @@ def verify(rows):
           and sum((x-y)**2 for x, y in zip(goal, end["pos"])) <= 1, "Missing dry arrival")
     return dict(strategy=STRATEGY, destination=goal, arrival=end["pos"],
                 elapsedTicks=end["tick"]-start, samples=len(rows))
+
+
+def sample(proc, epoch, cancelled, running):
+    # Record the equipment transition instead of waiting for the inventory
+    # to close. The host supplies the tick and position in the same frame.
+    check(not cancelled() and lab.owns_control(proc, NAME), "Interrupted or lost client")
+    server = mq.ctl("status", instance=NAME, timeout=5)["server"]
+    bridge = mq.call("mineagent.bridge_status", instance=NAME, timeout=5)
+    status = mq.call("agent.campaign_status")
+    nav = mq.call("baritone.get_status")
+    state = mq.call("game.get_state")
+    host = mq.ctl("state", instance=NAME, timeout=5)
+    check(host["world"] == lab.WORLD and host["dimension"] == server["dimension"] == lab.credits.OVERWORLD
+          and server["address"] == "local" and server["players"] == ["CourseQA2"]
+          and server["name"] == bridge["player"] == "CourseQA2"
+          and bridge["instance"] == NAME and bridge["inWorld"] is True
+          and epoch and bridge["epoch"] == epoch, "Changed valley session")
+    check(host["gamemode"] == "survival" and host["screen"] in ("inventory", "playing")
+          and state["health"] == host["player"]["health"] == 20, "Lost healthy survival")
+    check(status["active"] is running and (not running or
+          (not status["creativeSeen"] and status["respawns"] == 0)), "Unexpected campaign state")
+    last = (status.get("lastResult") or {}) if running else {}
+    row = dict(tick=host["ticks"], strategy=last.get("strategy"), checked=last.get("surfaceWalk"),
+               goal=last.get("destination"), legs=status["lakeLegs"] if running else 0,
+               pos=host["player"]["block_pos"], health=host["player"]["health"],
+               wet=state["inWater"], air=state["air"], ground=state["onGround"],
+               broken=nav["blocksBroken"], screen=host["screen"])
+    print(json.dumps(dict(event="sample", supplied=True, creditsEligible=False, **row)), flush=True)
+    return row, bridge["cursor"]
 
 
 def trial(proc, epoch, cancelled):
@@ -86,34 +118,15 @@ def trial(proc, epoch, cancelled):
     for item in ("flint", "flint_and_steel", "gravel"):
         field.server_items(item, 0)
     guard()
-    check(not mq.call("agent.campaign_status")["active"], "Busy campaign")
-    start = guard()
-    player = field.player()
-    state = mq.call("game.get_state")
-    rows = [dict(tick=start, strategy=None, pos=player["block_pos"], health=player["health"],
-                 air=state["air"], wet=state["inWater"], ground=state["onGround"],
-                 broken=mq.call("baritone.get_status")["blocksBroken"])]
-    after = mq.call("mineagent.bridge_status")["cursor"]
+    initial, after = sample(proc, epoch, cancelled, False)
+    rows = [initial]
     check(mq.call("agent.campaign_start", **GOAL)["active"] is True, "Campaign refused")
     deadline = time.monotonic()+30
     while time.monotonic() < deadline:
-        tick = guard()
-        status = mq.call("agent.campaign_status")
-        check(status["active"] and not status["creativeSeen"] and status["respawns"] == 0,
-              "Interrupted trial")
-        last = status.get("lastResult") or {}
-        state = mq.call("game.get_state")
-        player = field.player()
-        nav = mq.call("baritone.get_status")
-        row = dict(tick=tick, strategy=last.get("strategy"), checked=last.get("surfaceWalk"),
-                   goal=last.get("destination"), legs=status["lakeLegs"], pos=player["block_pos"],
-                   health=player["health"], wet=state["inWater"], air=state["air"],
-                   ground=state["onGround"], broken=nav["blocksBroken"])
+        row, _ = sample(proc, epoch, cancelled, True)
         rows.append(row)
-        print(json.dumps(dict(event="sample", supplied=True, creditsEligible=False, **row)), flush=True)
         if row["ground"] and bank(row["pos"]):
             break
-        time.sleep(.08)
     guard()
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still active")
     proof = verify(rows)
