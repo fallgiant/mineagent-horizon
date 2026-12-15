@@ -32,6 +32,54 @@ def log():
 
 
 class Tests(unittest.TestCase):
+    def test_ocean_sample_copies_only_diagnostics_without_extra_calls(self):
+        trial = ocean.Ocean(Mock(), None, 1)
+        trial.epoch = "test"
+        state = dict(instance=ocean.eye.NAME, inWorld=True, dead=False, creative=False,
+                     dimension=ocean.eye.OVERWORLD, health=20, position=[10, 63, 1],
+                     onGround=True, air=300, navigation="moving")
+        diag = dict(surface=63, entrance=[1, 63, 2], pending=[2, 62, 2], cuts=1)
+        status = dict(active=True, stronghold=dict(ocean=diag, shots=["excluded"]))
+        bridge = dict(instance=ocean.eye.NAME, epoch=trial.epoch, inWorld=True,
+                      adapter=dict(motion="water=false lava=false fire=false", vehicleObserved=True,
+                                   vehicle=None, vehicleId=None, vehicleYaw=None))
+        trial.native = Mock(side_effect=[state, status, bridge, state, dict(active=True), bridge])
+        self.assertEqual(trial.sample(True)["stronghold"], dict(ocean=diag))
+        self.assertNotIn("stronghold", trial.sample(True))
+        self.assertEqual(trial.native.call_count, 6)
+
+    def test_bank_warnings_do_not_restart_on_retries_or_count_unreached_cuts(self):
+        watch = ocean.BankWatch()
+        def sample_at(t, phase, p=(-2.2, 63, 4), **diag):
+            row = dict(foot(t, p), phase=phase, stronghold=dict(ocean=diag))
+            return [w["reason"] for w in watch.observe(row, None if t < 10 else {})]
+        self.assertEqual(sample_at(2, "exploring"), [])
+        for t, phase in [(10, "exploring"), (11, "mission"), (12, "exploring"),
+                         (13, "exploring"), (14, "mission")]:
+            self.assertEqual(sample_at(t, phase), [])
+        self.assertEqual(sample_at(15, "exploring"), ["repeated_bank_approach"])
+        self.assertEqual(sample_at(23, "endgame", cuts=1, pending=[-3, 62, 4]), [])
+        self.assertEqual(sample_at(25, "mission", cuts=1, pending=[-3, 62, 4],
+                                   interruptions=2), ["no_cut_progress"])
+        self.assertEqual(sample_at(26, "mission", cuts=1, pending=[-3, 62, 4]), [])
+        self.assertEqual(sample_at(27, "endgame", [-2.2, 62, 4], cuts=1, pending=[-3, 62, 4]), [])
+        self.assertEqual(sample_at(40, "endgame", cuts=2, pending=[-2, 61, 4]), [])
+        self.assertEqual(sample_at(42, "mission", cuts=2, pending=[-2, 61, 4]), ["no_cut_progress"])
+        self.assertEqual(sample_at(70, "endgame", cuts=2, roomSearch=1), [])
+
+    def test_native_setbacks_warn_and_diagnostics_have_no_score_effect(self):
+        row = dict(foot(10, [13, 63, 2]), stronghold=dict(ocean=dict(setbacks=2)))
+        warning = ocean.BankWatch().observe(row, {})
+        self.assertEqual(warning[0]["reason"], "repeated_bank_approach")
+        rows = log()
+        score = ocean.audit_result(rows)
+        for r in rows[7:-7]:
+            r.update(stronghold=row["stronghold"], bankWarnings=warning)
+        self.assertEqual(ocean.audit_result(rows), score)
+        rows[-14]["masonry"] = []
+        with self.assertRaises(RuntimeError):
+            ocean.audit_result(rows)
+
     def test_offset_room_not_surface_radius(self):
         score = ocean.audit_result(log())
         self.assertEqual(score["entrySeconds"],31)

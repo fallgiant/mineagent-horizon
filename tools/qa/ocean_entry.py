@@ -8,6 +8,8 @@ column is diagnostic only. A successful stop requires an actual stronghold
 piece below ocean water within the existing 128-block entry limit.
 The first sustained dry surface within the planner's 160 cardinal steps
 is diagnostic only. Neither a bank nor a surface arrival proves entry.
+Live rows include stronghold.ocean and optional bankWarnings. These never
+change scores, issue commands, add events or shorten the trial.
 """
 import argparse
 import math
@@ -116,6 +118,54 @@ class Journey:
         return False
 
 
+class BankWatch:
+    """Advisory only, independent of Journey and the evidence validator."""
+    def __init__(self):
+        self.since = None
+        self.best = self.returns = 0
+        self.previous = None
+        self.warned = set()
+
+    def observe(self, row, bank):
+        if bank is None:
+            return []
+        t = row["elapsed"]
+        data = (row.get("stronghold") or {}).get("ocean")
+        data = data if isinstance(data, dict) else {}
+        def count(key):
+            n = data.get(key)
+            return n if type(n) is int and n >= 0 else 0
+
+        if count("roomSearch") or row.get("vehicle") is not None:
+            return []
+        if self.since is None:
+            self.since = t
+        # A dispatched cut does not mean we reached its tread. Count the
+        # pending one only when the player's dry feet match that exact cell.
+        pending = data.get("pending")
+        arrived = dry(row) and pending == list(map(math.floor, row["player"]))
+        progress = max(0, count("cuts") - int(pending is not None and not arrived))
+        if progress > self.best:
+            self.best, self.since, self.returns = progress, t, 0
+            self.warned.clear()
+        phase = row.get("phase")
+        if phase != self.previous and phase in ("exploring", "swimming_ashore"):
+            self.returns += 1
+        self.previous = phase
+        elapsed = t - self.since
+        warnings = []
+        for reason, stalled in (
+            ("repeated_bank_approach", self.best == 0 and (
+                self.returns >= 3 or count("setbacks") >= 2 or count("interruptions") >= 2)),
+            ("no_cut_progress", elapsed >= 15),
+        ):
+            if stalled and reason not in self.warned:
+                self.warned.add(reason)
+                warnings.append(dict(reason=reason, seconds=round(elapsed, 2),
+                                     completedTreads=self.best, returns=self.returns))
+        return warnings
+
+
 class Ocean(boat.trial_type("supplied")):
     kit = dict(eye.KIT, oak_boat=1, diamond_pickaxe=1)
     policy = dict(eye.Trial.policy, freshWorld=True, allowBreak=True, allowPlace=True)
@@ -137,6 +187,9 @@ class Ocean(boat.trial_type("supplied")):
                    inWater="water=false" not in motion, boat=status.get("boat"),
                    hazard="lava=false" not in motion or "fire=false" not in motion,
                    **{k: adapter[k] for k in ("vehicleObserved", "vehicleId", "vehicle", "vehicleYaw")})
+        stronghold = status.get("stronghold")
+        if isinstance(stronghold, dict) and isinstance(stronghold.get("ocean"), dict):
+            row["stronghold"] = dict(ocean=stronghold["ocean"])
         if dry(row) and row["player"][1] <= 54 and eye.remaining(row["player"], self.target) <= ENTRY_RADIUS:
             nearby = self.native("world.inspect_movement", radius=2)
             if nearby["feet"] == list(map(math.floor, row["player"])):
@@ -177,6 +230,7 @@ class Ocean(boat.trial_type("supplied")):
     def reach(self, target, start, seconds, cursors):
         self.target = target
         self.journey = Journey(target)
+        watch = BankWatch()
         self.start, self.seconds, self.cursors = start, seconds, cursors
         while time.monotonic() - start < seconds:
             menus = self.wait_playing(start + seconds, cursors)
@@ -186,6 +240,8 @@ class Ocean(boat.trial_type("supplied")):
             row["elapsed"] = time.monotonic()-start
             check(row["elapsed"] <= seconds, "Ocean observation exceeded trial limit")
             hit = self.journey.observe(row)
+            if not hit and (warnings := watch.observe(row, self.journey.bank)):
+                row["bankWarnings"] = warnings
             eye.emit("ocean", **row, milestones=self.journey.milestones,
                      dryBank=self.journey.bank)
             if hit:
