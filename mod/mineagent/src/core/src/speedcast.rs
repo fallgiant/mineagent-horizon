@@ -1,0 +1,729 @@
+//! Cast a frame against a solid mould. Verify every conversion before
+//! fetching another bucket. No diamond pick or pre-existing obsidian needed.
+use crate::{
+    Json,
+    blocks::{BlockView, Fluid},
+    geom::{Aabb, BlockPos, Vec3, view_vector},
+    inventory::{is_throwaway, throwaway_count},
+    snapshot::{Crosshair, Snapshot},
+};
+type Step = (String, Json);
+const DIR: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+// Each triple gives the frame cell and the column carrying the water.
+// Keep the final source on the spare corner until the lintel has set.
+const CAST: [(i32, i32, i32); 10] = [
+    (1, 0, 1),
+    (0, 1, 1),
+    (0, 2, 1),
+    (0, 3, 1),
+    (2, 0, 2),
+    (3, 1, 2),
+    (3, 2, 2),
+    (3, 3, 2),
+    (1, 4, 2),
+    (2, 4, 3),
+];
+fn xyz(p: BlockPos) -> Json {
+    Json::obj().with("x", p.x).with("y", p.y).with("z", p.z)
+}
+fn pause() -> Step {
+    ("game.get_state".into(), Json::obj())
+}
+fn ready(item: &str) -> Step {
+    (
+        "inventory.ensure_hotbar".into(),
+        Json::obj().with("item", item),
+    )
+}
+fn walk(p: BlockPos) -> Step {
+    (
+        "baritone.goto".into(),
+        xyz(p)
+            .with("allowBreak", false)
+            .with("allowPlace", false)
+            .with("allowWater", false)
+            .with("allowParkour", false)
+            .with("maxFall", 2),
+    )
+}
+fn held(s: &Snapshot, id: &str) -> bool {
+    s.held().is_some_and(|it| it.count > 0 && it.short() == id)
+}
+fn safe(s: &Snapshot) -> bool {
+    s.in_world
+        && !s.dead
+        && !s.creative
+        && !s.in_lava
+        && !s.on_fire
+        && s.health > 10.
+        && s.pos.is_finite()
+        && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.alive && e.hostile && e.pos.distance(s.pos) < 7.)
+}
+fn air(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.is_air())
+}
+fn solid(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == Fluid::None)
+}
+fn source(w: &dyn BlockView, p: BlockPos, water: bool) -> bool {
+    w.block(p).is_some_and(|b| {
+        if water {
+            b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. })
+        } else {
+            b.id == "lava" && b.fluid == Fluid::Lava { source: true }
+        }
+    })
+}
+fn obs(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.id == "obsidian")
+}
+fn occupied(s: &Snapshot, p: BlockPos) -> bool {
+    let bounds = Aabb::block(p);
+    bounds.intersects(&Aabb::entity(s.pos, 0.6, 1.8))
+        || s.entities
+            .iter()
+            .any(|e| e.alive && e.short_kind() != "item" && bounds.intersects(&e.aabb()))
+}
+#[derive(Clone)]
+struct Site {
+    base: BlockPos,
+    rear: (i32, i32),
+    bank: BlockPos,
+    pool: Vec<BlockPos>,
+}
+impl Site {
+    fn p(&self, x: i32, y: i32, z: i32) -> BlockPos {
+        let (a, b) = self.rear;
+        self.base.offset(x * b + z * a, y, -x * a + z * b)
+    }
+    fn face(&self) -> &'static str {
+        match self.rear {
+            (1, 0) => "west",
+            (-1, 0) => "east",
+            (0, 1) => "north",
+            _ => "south",
+        }
+    }
+    fn mould(&self) -> Vec<BlockPos> {
+        let mut v = Vec::with_capacity(36);
+        // Build rear access stairs first, so the builder can see the upper faces.
+        for y in 0..3 {
+            for x in y..3 {
+                v.push(self.p(x, y, 2))
+            }
+        }
+        for y in 0..5 {
+            for x in [2, 1, 3, 0] {
+                v.push(self.p(x, y, 1))
+            }
+        }
+        for x in [-1, 4] {
+            v.push(self.p(x, 0, 0))
+        }
+        for x in 0..4 {
+            v.push(self.p(x, 0, -1))
+        }
+        for y in 0..2 {
+            for x in [1, 2] {
+                v.push(self.p(x, y, -2))
+            }
+        }
+        v
+    }
+    fn clear_site(&self, w: &dyn BlockView) -> bool {
+        (-1..=4).all(|x| {
+            (-3..=2).all(|z| {
+                let p = self.p(x, 0, z);
+                solid(w, p.down()) && (0..=5).all(|y| air(w, p.offset(0, y, 0)))
+            })
+        })
+    }
+}
+fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
+    if !safe(s)
+        || !s.on_ground
+        || s.in_water
+        || s.count("bucket") == 0
+        || s.count("water_bucket") == 0
+        || s.count("flint_and_steel") == 0
+        || throwaway_count(s) < 36
+    {
+        return None;
+    }
+    let f = s.feet();
+    let mut banks = vec![];
+    for dx in -9..=9 {
+        for dz in -9..=9 {
+            let p = f.offset(dx, -1, dz);
+            if !source(w, p, false) || !air(w, p.up()) {
+                continue;
+            }
+            for (a, b) in DIR {
+                let bank = p.offset(a, 1, b);
+                if solid(w, bank.down()) && air(w, bank) && air(w, bank.up()) {
+                    banks.push((f.dist_sqr(bank), bank, (a, b)));
+                }
+            }
+        }
+    }
+    banks.sort_by_key(|v| v.0);
+    for (_, bank, (a, b)) in banks.into_iter().take(12) {
+        let mut pool = vec![];
+        for depth in 1..=3 {
+            for side in [0, -1, 1, -2, 2, -3, 3] {
+                let p = bank.offset(side * b - depth * a, -1, -side * a - depth * b);
+                if source(w, p, false) && air(w, p.up()) && (side.abs() <= 1 || depth <= 2) {
+                    pool.push(p);
+                }
+            }
+        }
+        if pool.len() < 10 {
+            continue;
+        }
+        for distance in [9, 10, 11] {
+            for shift in [-1, -2, 0, -3] {
+                let base = bank.offset(distance * a + shift * b, 0, distance * b - shift * a);
+                let site = Site {
+                    base,
+                    rear: (a, b),
+                    bank,
+                    pool: pool.clone(),
+                };
+                if site.clear_site(w) {
+                    return Some(site);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
+    let site = choose(s, w)?;
+    Some(
+        Json::obj()
+            .with("kind", "speedcast")
+            .with("observedAt", site.bank.arr())
+            .with("base", site.base.arr())
+            .with("sources", site.pool.len()),
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct Speedcast {
+    run: Option<Run>,
+}
+struct Run {
+    site: Site,
+    started: u64,
+    progress: u64,
+    builds: u8,
+    index: usize,
+    water: Option<BlockPos>,
+    until: u64,
+    pending: Option<(BlockPos, u64)>,
+}
+impl Speedcast {
+    pub(crate) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+    pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        let site = choose(s, w)?;
+        if plan.s("kind") != Some("speedcast")
+            || plan.b("allowPlace") == Some(false)
+            || plan.get("base") != Some(&Json::from(site.base.arr()))
+            || plan.get("observedAt") != Some(&Json::from(site.bank.arr()))
+        {
+            return None;
+        }
+        self.run = Some(Run {
+            site,
+            started: s.tick,
+            progress: s.tick,
+            builds: 0,
+            index: 0,
+            water: None,
+            until: 0,
+            pending: None,
+        });
+        self.resume(s, w)
+    }
+    pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let mut r = self.run.take()?;
+        if !safe(s)
+            || s.tick < r.started
+            || s.tick - r.started > 5600
+            || s.tick.saturating_sub(r.progress) > 1300
+        {
+            return None;
+        }
+        let step = r.next(s, w)?;
+        self.run = Some(r);
+        Some(step)
+    }
+}
+fn ray(s: &Snapshot, w: &dyn BlockView, p: BlockPos, dir: Vec3) -> bool {
+    let reach = if s.block_reach > 0. {
+        s.block_reach.min(4.5)
+    } else {
+        4.5
+    };
+    for i in 0..=(reach * 32.) as i32 {
+        let point = s.eye().add(dir.scale(i as f64 / 32.));
+        let cell = point.block();
+        if cell == p {
+            if point.y < p.y as f64 + 0.83 {
+                return true;
+            }
+            continue;
+        }
+        if !w.block(cell).is_some_and(|b| {
+            b.is_air()
+                || matches!(
+                    b.fluid,
+                    Fluid::Water { source: false, .. } | Fluid::Lava { source: false }
+                )
+        }) {
+            return false;
+        }
+    }
+    false
+}
+fn point(p: BlockPos) -> Vec3 {
+    p.bottom_center().add(Vec3::new(0., 0.55, 0.))
+}
+fn can_collect(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    ray(s, w, p, point(p).sub(s.eye()).normalize())
+}
+impl Run {
+    fn collect(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+        if s.count("bucket") == 0 {
+            return None;
+        }
+        if !held(s, "bucket") {
+            return Some(ready("bucket"));
+        }
+        if !ray(s, w, p, view_vector(s.yaw, s.pitch)) {
+            let q = point(p);
+            return Some((
+                "player.look".into(),
+                Json::obj().with("x", q.x).with("y", q.y).with("z", q.z),
+            ));
+        }
+        if matches!(s.crosshair, Some(Crosshair::Entity { .. })) {
+            return None;
+        }
+        self.until = s.tick + 7;
+        Some(("player.use_item".into(), Json::obj().with("item", "bucket")))
+    }
+    fn pour(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos, item: &str) -> Option<Step> {
+        if s.count(item) == 0 || occupied(s, p) {
+            return None;
+        }
+        if !held(s, item) {
+            return Some(ready(item));
+        }
+        let (a, b) = self.site.rear;
+        let support = p.offset(a, 0, b);
+        if !solid(w, support) {
+            return None;
+        }
+        let args = xyz(support).with("face", self.site.face());
+        let (reply, c) = crate::utility::command("world.use_block", &args, s, w)?;
+        if reply.get("error").is_some() {
+            return None;
+        }
+        if !c.use_click {
+            return Some((
+                "player.look".into(),
+                Json::obj().with("yaw", c.yaw?).with("pitch", c.pitch?),
+            ));
+        }
+        self.until = s.tick + 7;
+        if item == "water_bucket" {
+            self.water = Some(p)
+        } else if item == "lava_bucket" {
+            self.pending = Some((p, s.tick))
+        }
+        Some(("world.use_block".into(), args))
+    }
+    fn build(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let mut blocks = s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .filter(|i| is_throwaway(&i.id))
+            .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(36) as usize));
+        let mut cells = vec![];
+        for p in self.site.mould() {
+            if solid(w, p) && w.block(p).is_some_and(|b| is_throwaway(&b.id)) {
+                continue;
+            }
+            if !air(w, p) {
+                return None;
+            }
+            cells.push(xyz(p).with("block", blocks.next()?));
+        }
+        if cells.is_empty() || self.builds >= 3 {
+            return None;
+        }
+        self.builds += 1;
+        self.progress = s.tick;
+        Some((
+            "baritone.build".into(),
+            Json::obj().with("cells", cells).with("timeoutSeconds", 90),
+        ))
+    }
+    fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if s.tick < self.until
+            || s.screen_open
+            || s.menu.is_some()
+            || !s.on_ground
+            || s.vel.horizontal_length() > 0.07
+        {
+            return Some(pause());
+        }
+        if self.site.mould().iter().any(|&p| !solid(w, p)) {
+            return if self.index == 0 && self.water.is_none() {
+                self.build(s, w)
+            } else {
+                None
+            };
+        }
+        if let Some((p, t)) = self.pending {
+            if obs(w, p) && s.count("lava_bucket") == 0 {
+                self.pending = None;
+                self.index += 1;
+                self.progress = s.tick;
+            } else if s.tick - t < 24 {
+                return Some(pause());
+            } else if s.count("lava_bucket") > 0 {
+                self.pending = None
+            } else {
+                return None;
+            }
+        }
+        let target = CAST.get(self.index).copied();
+        let desired = target.map(|(_, _, x)| self.site.p(x, 4, 0));
+        let stand = self.site.p(if self.index < 4 { 1 } else { 2 }, 2, -2);
+        if let Some(src) = self.water {
+            if !source(w, src, true) {
+                if s.count("water_bucket") == 0 {
+                    return None;
+                }
+                self.water = None;
+                self.until = s.tick + 12;
+                return Some(pause());
+            }
+            if Some(src) != desired {
+                if !can_collect(s, w, src) {
+                    return (s.feet() != stand).then(|| walk(stand));
+                }
+                return self.collect(s, w, src);
+            }
+        }
+        let Some((x, y, wx)) = target else {
+            if CAST.iter().any(|&(x, y, _)| !obs(w, self.site.p(x, y, 0))) {
+                return None;
+            }
+            let p = self.site.p(2, 1, 0);
+            if w.block(p).is_some_and(|b| b.id == "nether_portal") {
+                return None;
+            }
+            if !(1..=2).all(|x| (1..=3).all(|y| air(w, self.site.p(x, y, 0)))) {
+                return Some(pause());
+            }
+            if s.feet() != stand {
+                return Some(walk(stand));
+            }
+            return self.pour(s, w, p, "flint_and_steel");
+        };
+        let p = self.site.p(x, y, 0);
+        if !w
+            .block(p)
+            .is_some_and(|b| b.is_air() || matches!(b.fluid, Fluid::Water { source: false, .. }))
+        {
+            return None;
+        }
+        if self.water.is_none() {
+            if s.feet() != stand {
+                return Some(walk(stand));
+            }
+            let src = desired?;
+            if !air(w, src) {
+                return Some(pause());
+            }
+            return self.pour(s, w, src, "water_bucket");
+        }
+        if s.count("lava_bucket") == 0 {
+            let pick = self
+                .site
+                .pool
+                .iter()
+                .copied()
+                .filter(|&q| source(w, q, false) && can_collect(s, w, q))
+                .min_by_key(|&q| q.dist_sqr(s.feet()));
+            if let Some(q) = pick {
+                return self.collect(s, w, q);
+            }
+            let bank = self.site.bank;
+            for side in [0, -1, 1, -2, 2] {
+                let (a, b) = self.site.rear;
+                let at = bank.offset(b * side, 0, -a * side);
+                if at == s.feet() || !solid(w, at.down()) || !air(w, at) || !air(w, at.up()) {
+                    continue;
+                }
+                let mut preview = s.clone();
+                preview.pos = at.bottom_center();
+                if self
+                    .site
+                    .pool
+                    .iter()
+                    .any(|&q| source(w, q, false) && can_collect(&preview, w, q))
+                {
+                    return Some(walk(at));
+                }
+            }
+            return None;
+        }
+        if s.feet() != stand {
+            return Some(walk(stand));
+        }
+        let coolant = if x == wx {
+            p.up()
+        } else {
+            self.site.p(wx, y, 0)
+        };
+        if !w.block(coolant).is_some_and(|b| b.id == "water") {
+            return Some(pause());
+        }
+        self.pour(s, w, p, "lava_bucket")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        builder::Builder,
+        sim::{GridWorld, Sim},
+    };
+    fn fixture((dx, dz): (i32, i32)) -> Sim {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for d in 2..=5 {
+            for side in -2..=2 {
+                sim.world.set(
+                    BlockPos::new(dx * d - side * dz, 63, dz * d + side * dx),
+                    "lava",
+                );
+            }
+        }
+        for (i, (it, n)) in [
+            ("cobblestone", 40),
+            ("bucket", 1),
+            ("water_bucket", 1),
+            ("flint_and_steel", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(i, it, n)
+        }
+        sim
+    }
+    #[test]
+    fn rejects_incomplete_kit_small_pools_and_stale_bank() {
+        let mut sim = fixture((0, 1));
+        let s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        let mut run = Speedcast::default();
+        assert!(
+            run.start(&s, &sim.world, &plan.clone().with("allowPlace", false))
+                .is_none()
+        );
+        for i in 0..4 {
+            let mut state = s.clone();
+            state.inventory[i] = None;
+            assert!(hint(&state, &sim.world).is_none());
+        }
+        for x in -2..=2 {
+            for z in 2..=4 {
+                sim.world.set(BlockPos::new(x, 63, z), "lava[level=1]")
+            }
+        }
+        assert!(hint(&s, &sim.world).is_none());
+        assert!(run.start(&s, &sim.world, &plan).is_none());
+        assert!(!run.active())
+    }
+
+    #[test]
+    fn builder_can_construct_the_mould_from_flat_ground() {
+        let mut sim = fixture((1, 0));
+        let s = sim.snapshot();
+        let mut r = Speedcast::default();
+        let (t, a) = r
+            .start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
+            .unwrap();
+        let mut b = Builder::start(&t, &a, &s, &sim.world).unwrap();
+        let mut updates = vec![];
+        for _ in 0..1500 {
+            let mut state = sim.snapshot();
+            state.block_updates = std::mem::take(&mut updates);
+            let c = b.tick(&state, &sim.world);
+            if b.finished() {
+                break;
+            }
+            let before = sim.placed;
+            sim.apply(&c);
+            if before != sim.placed {
+                for p in r.run.as_ref().unwrap().site.mould() {
+                    if solid(&sim.world, p) {
+                        updates.push((p, sim.world.state(p)))
+                    }
+                }
+            }
+        }
+        let status = b.status();
+        assert_eq!(
+            status.b("completed"),
+            Some(true),
+            "placed {} at {:?}, target {:?}, reason {:?}",
+            sim.placed,
+            sim.pos,
+            status.get("target"),
+            status.s("reason")
+        );
+        assert_eq!(sim.placed, 36);
+    }
+
+    #[test]
+    fn every_frame_cell_can_be_faced_from_the_dry_work_platform() {
+        for dir in DIR {
+            let mut sim = fixture(dir);
+            let site = choose(&sim.snapshot(), &sim.world).unwrap();
+            for p in site.mould() {
+                sim.world.set(p, "cobblestone")
+            }
+            sim.give(1, "lava_bucket", 1);
+            sim.selected = 1;
+            let mut run = Run {
+                site: site.clone(),
+                started: 0,
+                progress: 0,
+                builds: 1,
+                index: 0,
+                water: None,
+                until: 0,
+                pending: None,
+            };
+            for (i, (x, y, wx)) in CAST.into_iter().enumerate() {
+                sim.pos = site.p(if i < 4 { 1 } else { 2 }, 2, -2).bottom_center();
+                let src = site.p(wx, 4, 0);
+                sim.world.set(src, "water");
+                assert!(
+                    can_collect(&sim.snapshot(), &sim.world, src),
+                    "pickup {dir:?} {i}"
+                );
+                for h in 0..4 {
+                    let q = site.p(wx, h, 0);
+                    if air(&sim.world, q) {
+                        sim.world.set(q, "water[level=8]")
+                    }
+                }
+                run.water = Some(src);
+                run.index = i;
+                run.pending = None;
+                run.until = 0;
+                let p = site.p(x, y, 0);
+                let (tool, args) = run
+                    .next(&sim.snapshot(), &sim.world)
+                    .unwrap_or_else(|| panic!("no aim for {dir:?} {i}"));
+                assert_eq!(tool, "player.look", "{dir:?} {i}");
+                sim.yaw = args.f("yaw").unwrap() as f32;
+                sim.pitch = args.f("pitch").unwrap() as f32;
+                let click = run.next(&sim.snapshot(), &sim.world).unwrap();
+                assert_eq!(click.0, "world.use_block", "{dir:?} {i}");
+                assert_eq!(run.pending.unwrap().0, p);
+                sim.world.set(p, "obsidian");
+                for h in 0..=4 {
+                    let q = site.p(wx, h, 0);
+                    if !obs(&sim.world, q) {
+                        sim.world.set(q, "air")
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn losing_lava_without_confirmed_obsidian_aborts_instead_of_advancing() {
+        let mut sim = fixture((0, 1));
+        let mut r = Speedcast::default();
+        let s = sim.snapshot();
+        r.start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
+            .unwrap();
+        let run = r.run.as_mut().unwrap();
+        for p in run.site.mould() {
+            sim.world.set(p, "cobblestone")
+        }
+        run.pending = Some((run.site.p(1, 0, 0), 0));
+        sim.tick = 12;
+        assert_eq!(
+            r.resume(&sim.snapshot(), &sim.world).unwrap().0,
+            "game.get_state"
+        );
+        sim.tick = 30;
+        assert!(r.resume(&sim.snapshot(), &sim.world).is_none());
+        assert!(!r.active())
+    }
+    #[test]
+    fn reachable_from_wall_top_and_back_to_pool_without_breaking_or_jumping_gaps() {
+        use crate::path::{Goal, PathContext, plan};
+        for dir in DIR {
+            let mut sim = fixture(dir);
+            let site = choose(&sim.snapshot(), &sim.world).unwrap();
+            for p in site.mould() {
+                sim.world.set(p, "cobblestone")
+            }
+            let stand = site.p(1, 2, -2);
+            let mut ctx = PathContext::new(&sim.world, &|_| None);
+            ctx.allow_parkour = false;
+            ctx.allow_place = false;
+            ctx.allow_break = false;
+            ctx.allow_water = false;
+            ctx.max_fall = walk(stand).1.i("maxFall").unwrap() as i32;
+            assert_eq!(ctx.max_fall, 2);
+            for x in 0..=3 {
+                let path = plan(&ctx, site.p(x, 5, 1), &Goal::Block(stand), 1200);
+                assert!(path.complete, "{dir:?} from {x} {}", path.reason);
+            }
+            assert!(plan(&ctx, stand, &Goal::Block(site.bank), 1200).complete);
+            assert!(plan(&ctx, site.bank, &Goal::Block(stand), 1200).complete);
+        }
+    }
+
+    #[test]
+    fn ten_distinct_sources_reachable_without_stepping_into_lava() {
+        for dir in DIR {
+            let mut sim = fixture(dir);
+            let site = choose(&sim.snapshot(), &sim.world).unwrap();
+            sim.pos = site.bank.bottom_center();
+            for i in 0..10 {
+                let s = sim.snapshot();
+                let p = site
+                    .pool
+                    .iter()
+                    .copied()
+                    .filter(|&p| source(&sim.world, p, false) && can_collect(&s, &sim.world, p))
+                    .min_by_key(|p| p.dist_sqr(s.feet()))
+                    .unwrap_or_else(|| panic!("{dir:?} empty at {i}"));
+                sim.world.set(p, "lava[level=2]");
+            }
+        }
+    }
+}
