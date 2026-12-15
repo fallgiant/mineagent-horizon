@@ -783,12 +783,18 @@ mod tests {
     #[test]
     fn nearby_ceiling_drops_settle_once_before_taking_inventory_baseline() {
         let mut sim = sim();
-        let mut b = start(&sim, vec![cell(2, 64), cell(3, 64)]).unwrap();
+        // Collinear supports at +2 and +3 occlude the second pick, forcing
+        // navigation to a new stance where a second delay is intentional.
+        // Both opposite supports are reachable from the same stance.
+        let feet = sim.pos.block();
+        let mut b = start(&sim, vec![cell(2, 64), cell(-2, 64)]).unwrap();
+        let mut waiting = 0;
         let mut first = None;
         let mut updates = vec![];
         let mut clicks = vec![];
         for _ in 0..80 {
             let mut s = sim.snapshot();
+            assert_eq!(s.feet(), feet);
             s.entities.push(crate::snapshot::EntityInfo {
                 alive: true,
                 id: 158,
@@ -799,6 +805,7 @@ mod tests {
             s.block_updates = std::mem::take(&mut updates);
             let input = b.tick(&s, &sim.world);
             if b.phase == "settling_drops" {
+                waiting += 1;
                 first.get_or_insert(s.tick);
                 assert!(!input.use_click);
             }
@@ -814,7 +821,9 @@ mod tests {
         }
         assert_eq!(b.phase, "completed");
         assert_eq!(clicks.len(), 2);
-        assert!(clicks[0] >= first.unwrap() + 12 && clicks[1] - clicks[0] < 12);
+        assert_eq!(waiting, 12);
+        assert!(clicks[0] >= first.unwrap() + 12);
+        assert!(clicks[1] - clicks[0] < 12);
     }
 
     #[test]
