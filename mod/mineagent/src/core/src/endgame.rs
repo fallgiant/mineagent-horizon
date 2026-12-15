@@ -323,6 +323,8 @@ fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64
     // actually clears both the bedrock cap and the iron bars.
     for aim in [
         crystal.add(Vec3::new(0., 1., 0.)),
+        // Clear the near lip of a wide tower while keeping the full arc visible.
+        crystal.add(near.scale(0.78)).add(Vec3::new(0., 1.76, 0.)),
         crystal.add(near.scale(0.83)).add(Vec3::new(0., 0.16, 0.)),
     ] {
         let d = aim.sub(origin);
@@ -619,10 +621,11 @@ impl Endgame {
     // and neck against both their network IDs and their measured pose.
     fn dragon_attack(s: &Snapshot, uuid: &str) -> Option<Step> {
         let root = s.entity_by_uuid(uuid)?;
-        let fallback = fight(s, "ender_dragon", Some(uuid), None)?;
-        if root.pos.horizontal_length() < 12.
-            && root.pos.y < s.pos.y + 14.
-            && let Some(head) = root.id.checked_add(1).and_then(|id| s.entity(id))
+        let (tool, args) = fight(s, "ender_dragon", Some(uuid), None)?;
+        if root.pos.horizontal_length() >= 12. || root.pos.y >= s.pos.y + 14. {
+            return None;
+        }
+        if let Some(head) = root.id.checked_add(1).and_then(|id| s.entity(id))
             && let Some(neck) = root.id.checked_add(2).and_then(|id| s.entity(id))
             && [head, neck].iter().all(|p| {
                 p.short_kind() == "ender_dragon"
@@ -640,7 +643,9 @@ impl Endgame {
         {
             return Some((tool, args.with("seconds", 6)));
         }
-        Some(fallback)
+        // A landing dragon can change from flight to the perched pose in
+        // just a few ticks. Never pin a long combat order to its root.
+        Some((tool, args.with("seconds", 2)))
     }
 
     // The entity feed has a finite radius. Survey the ring from the inside
@@ -683,7 +688,7 @@ impl Endgame {
                 self.sector += 1;
                 return Some(observe());
             }
-            return attack;
+            return attack.or_else(|| Some(observe()));
         }
         let target = s
             .pos
@@ -1433,6 +1438,28 @@ mod tests {
         assert_eq!(island_landing(&s, &w, &next).unwrap().1.i("x"), Some(93));
     }
     #[test]
+    fn elevated_near_face_shot_over_a_tall_spike() {
+        let mut w = GridWorld::flat();
+        for x in -4..=4 {
+            for z in -4..=4 {
+                if x * x + z * z <= 17 {
+                    for y in 64..94 {
+                        w.set(BlockPos::new(x, y, z), "obsidian");
+                    }
+                }
+            }
+        }
+        w.set(BlockPos::new(0, 94, 0), "bedrock");
+        let eye = Vec3::new(37.5, 65.62, 0.5);
+        let crystal = Vec3::new(0.5, 95., 0.5);
+        assert!(bow_arc(&w, eye, crystal).is_some());
+        for y in 94..=99 {
+            w.set(BlockPos::new(4, y, 0), "obsidian");
+        }
+        assert!(bow_arc(&w, eye, crystal).is_none());
+    }
+
+    #[test]
     fn shoots_under_the_cage_without_passing_through_bedrock() {
         let mut w = GridWorld::flat();
         let crystal = Vec3::new(0.5, 86., 0.5);
@@ -1543,6 +1570,21 @@ mod tests {
         assert_eq!(
             Endgame::dragon_attack(&s, "288").unwrap().1.s("uuid"),
             Some("288")
+        );
+    }
+
+    #[test]
+    fn recheck_dragon_during_landing_and_never_follow_it_over_the_void() {
+        let mut s = player("the_end");
+        s.entities = vec![mob("ender_dragon", 225)];
+        s.entities[0].pos = Vec3::new(-4., 101., 1.);
+        assert!(Endgame::dragon_attack(&s, "225").is_none());
+        s.entities[0].pos = Vec3::new(65., 68., 1.);
+        assert!(Endgame::dragon_attack(&s, "225").is_none());
+        s.entities[0].pos = Vec3::new(3.2, 70.2, 0.);
+        assert_eq!(
+            Endgame::dragon_attack(&s, "225").unwrap().1.i("seconds"),
+            Some(2)
         );
     }
 
