@@ -51,6 +51,20 @@ def confirmations(roof):
             f"execute positioned {x} {y-1} {z} if predicate {ocean.PIECE}", *ocean.CHECKS]
 
 
+def settled(row):
+    """Bracket the slower room inspection with two independent engine states."""
+    before, after = row.get("approach", {}), row.get("latest", {})
+    a, b = before.get("tick"), after.get("tick")
+    check(type(a) is int and type(b) is int and 0 <= a <= b, "Missing or rewound approach clock")
+    start, end = eye.point(before["position"], 3), eye.point(after["position"], 3)
+    player = row["player"]
+    # The navigator may report moving while actually paused in a doorway,
+    # or idle while coasting. Require observed calm and clearance for drag.
+    return (2 <= b-a <= 12 and ocean.same_cell(start, player) and ocean.same_cell(end, player)
+            and max(math.dist(start, player), math.dist(end, player), math.dist(start, end)) <= .04
+            and all(abs(v-round(v)) >= .12 for v in end[::2]))
+
+
 class Ingress:
     def __init__(self):
         self.roof = self.entry = self.last = None
@@ -72,7 +86,7 @@ class Ingress:
             if floor and steps <= 1 and not ocean.room(row):
                 self.roof = (x,y,z)
             return False
-        if steps and y < self.roof[1] and ocean.room(row):
+        if steps and y < self.roof[1] and ocean.room(row) and settled(row):
             self.entry = row["player"]
             return True
         return False
@@ -109,6 +123,12 @@ class Roof(ocean.Ocean):
               "Unexpected start or kit")
         eye.emit("gallery", origin=pos, epoch=self.epoch)
 
+    def probe(self):
+        state = self.control("state")
+        check(state["world"] == eye.WORLD and state["dimension"] == eye.OVERWORLD
+              and state["paused"] is False, "Invalid approach state")
+        return dict(tick=state["ticks"], position=list(eye.verified_player(state)))
+
     def reach(self, target, start, seconds, cursors):
         check(list(target) == TARGET, "Eye solution outside fixture")
         self.target, self.start, self.seconds, self.cursors = target, start, seconds, cursors
@@ -119,17 +139,21 @@ class Roof(ocean.Ocean):
                 eye.verified_player(self.guard())
                 self.audit(cursors)
                 audit_at = time.monotonic()+1
+            before = self.probe() if self.trace.roof else None
             row = self.sample(True)
             status = self.native("agent.campaign_status")
             check(status["active"] is True and status["stronghold"]["target"] == list(target),
                   "Lost original solution")
+            if before and ocean.room(row):
+                row.update(approach=before, latest=self.probe())
             row.update(roofSteps=status["stronghold"]["roofSteps"], elapsed=time.monotonic()-start)
             eye.emit("descent", **row)
             check(row["elapsed"] <= seconds, "Late descent")
             if self.trace.observe(row):
                 self.entry = self.trace.entry
                 return
-            time.sleep(.06)
+            if "latest" not in row:
+                time.sleep(.06)
         raise RuntimeError(f"No dry ingress from {self.trace.roof} after {self.trace.steps} roof steps")
 
     def after_stop(self, target):
@@ -179,6 +203,7 @@ def audit_result(rows):
     check(trace.entry and ocean.same_cell(pos, trace.entry)
           and stopped["remaining"] == eye.remaining(pos, TARGET), "Missing entry")
     elapsed, tick = trace.last, None
+    check(rows[stop-6]["tick"] >= rows[stop-7]["latest"]["tick"], "Hold predates arrival")
     for row in rows[stop-6:stop]:
         check(row["event"] == "hold" and row["elapsed"] > elapsed and type(row["tick"]) is int
               and row["tick"] >= 0 and (tick is None or row["tick"]-tick >= 20), "Invalid hold")

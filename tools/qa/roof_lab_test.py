@@ -33,7 +33,8 @@ def log():
                              player=[x, -13, lab.START[2]], pos=[x, -11, -1335-j]))
     rows += [dict(event="survey", elapsed=5, stronghold=solution),
              dict(event="frozen", elapsed=5, movingIds=[1,2], origin=lab.START, **solution),
-             sample(10,ROOF,0,True), sample(11,ENTRY,3)]
+             sample(10,ROOF,0,True), dict(sample(11,ENTRY,3),
+                 approach=dict(tick=215,position=ENTRY),latest=dict(tick=220,position=ENTRY))]
     rows.extend(dict(sample(t,ENTRY,3),event="hold",observed=ENTRY,tick=t*20) for t in range(12,18))
     rows.append(dict(event="stopped", player=ENTRY, remaining=lab.eye.remaining(ENTRY,lab.TARGET),
                      trace={"events":7,"input-log":9}))
@@ -95,6 +96,46 @@ class RoofLab(unittest.TestCase):
             row.update(change)
             with self.subTest(change=change), self.assertRaises((RuntimeError,TypeError)):
                 lab.audit_result(rows)
+
+    def test_moving_corridor_is_skipped_until_calm_on_both_bearings(self):
+        for axis in (0, 2):
+            for sign in (-1, 1):
+                rows = log()
+                idx = next(i for i,r in enumerate(rows) if r["event"]=="descent" and r["roofSteps"])
+                point = list(ENTRY)
+                point[axis] += sign * .24
+                moving = dict(rows[idx], elapsed=10.5, navigation="moving",
+                              approach=dict(position=ENTRY,tick=207), latest=dict(position=point,tick=212))
+                rows.insert(idx,moving)
+                self.assertEqual(lab.audit_result(rows)["entrySeconds"], 11)
+                del rows[idx+1]
+                with self.assertRaises(RuntimeError):
+                    lab.audit_result(rows)
+
+    def test_stop_needs_real_tick_progress_and_room_to_coast(self):
+        for tick, delta in [(215,0), (216,0), (229,0), (220,.44), (220,-.44), (220,1)]:
+            rows = log()
+            row = next(r for r in rows if r["event"]=="descent" and r["roofSteps"])
+            p = list(ENTRY)
+            p[0] += delta
+            row.update(player=p,approach=dict(position=p,tick=215),latest=dict(position=p,tick=tick))
+            with self.subTest(tick=tick,delta=delta), self.assertRaises(RuntimeError):
+                lab.audit_result(rows)
+        rows = log()
+        del next(r for r in rows if r["event"]=="descent" and r["roofSteps"])["latest"]
+        with self.assertRaises(RuntimeError):
+            lab.audit_result(rows)
+
+    def test_read_only_probe_preserves_player_and_world_checks(self):
+        trial = lab.Roof(Mock(),None,lab.SEED)
+        state = dict(world=lab.eye.WORLD,dimension=lab.eye.OVERWORLD,paused=False,ticks=42,
+                     gamemode="survival", screen="playing",player=dict(health=20,flying=False,position=ENTRY))
+        with patch.object(trial, "control", return_value=state) as control:
+            self.assertEqual(trial.probe(),dict(tick=42,position=ENTRY))
+            control.assert_called_once_with("state")
+            state["paused"] = True
+            with self.assertRaises(RuntimeError):
+                trial.probe()
 
     def test_no_membership_query_until_campaign_is_stopped(self):
         trial = lab.Roof(Mock(),None,lab.SEED)
