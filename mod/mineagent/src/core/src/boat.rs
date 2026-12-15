@@ -70,6 +70,8 @@ const RECOVERY_TICKS: u64 = 68;
 struct Fetch {
     started: u64,
     axis: Vec3,
+    // Fixed once at launch. Zero for a straight pickup.
+    shift: Vec3,
     returning: bool,
 }
 
@@ -96,6 +98,7 @@ struct Recovery {
     drop_rejected: bool,
     fetch: Option<Fetch>,
     nearby_item: Option<(i32, Vec3)>,
+    item_tick: Option<u64>,
     settling: bool,
     status: Option<&'static str>,
 }
@@ -615,6 +618,9 @@ impl Boat {
                         .with("lastHull", self.recovery.last_hull.map(Vec3::arr))
                         .with("pickupPulses", self.recovery.pickup_pulses)
                         .with("surfaceFetchTick", self.recovery.fetch.map(|f| f.started))
+                        .with("surfaceOffset", self.recovery.fetch.map(|f| f.shift.arr()))
+                        .with("dropId", self.recovery.drop_id)
+                        .with("dropRejected", self.recovery.drop_rejected)
                         .with("anchor", self.recovery.anchor.arr())
                         .with(
                             "nearbyItem",
@@ -1343,7 +1349,9 @@ impl Boat {
             r.nearby_item = None;
             return;
         }
+        let previous = r.nearby_item.zip(r.item_tick);
         r.nearby_item = item.map(|e| (e.id, e.pos));
+        r.item_tick = Some(s.tick);
         // The attack guard excluded all other entities around the hull.
         // Never acquire a new target after the removal window, even if the
         // original disappears. A second item invalidates the approach.
@@ -1372,9 +1380,11 @@ impl Boat {
             return;
         }
         let yaw = yaw_of(delta);
-        // Give dry pickup the full ten-tick item delay. If the drop moved
-        // offshore, verify a cardinal lane back to the original dry stance.
-        if (10..=18).contains(&s.tick.saturating_sub(since))
+        // A rapidly drifting drop can leave the pickup lane before the
+        // ten-tick pickup delay. Get into position early only on measured
+        // outward motion of the same fresh item and a verified wider bank.
+        let age = s.tick.saturating_sub(since);
+        if (1..=18).contains(&age)
             && let Some(e) = item.filter(|e| Some(e.id) == r.drop_id)
             && r.permitted
             && s.held().is_none()
@@ -1386,17 +1396,36 @@ impl Boat {
             && !s.gliding
         {
             let axis = view_vector((yaw / 90.).round() * 90., 0.);
+            let shift = previous.and_then(|((id, pos), tick)| {
+                let dt = s.tick.checked_sub(tick)?;
+                if id != e.id || !(1..=3).contains(&dt) { return None; }
+                let side = Vec3::new(-axis.z, 0., axis.x);
+                let lateral = e.pos.sub(r.anchor).dot(side);
+                let velocity = e.pos.sub(pos).dot(side) / dt as f64;
+                let drift = e.pos.sub(pos).dot(axis) / dt as f64;
+                (lateral.abs() >= 0.30 && velocity * lateral.signum() >= 0.045
+                    && drift >= 0. && e.pos.distance(pos) <= 0.45 * dt as f64)
+                    .then(|| side.scale(lateral.signum() * 0.95))
+            });
             if offshore(e.pos, r.anchor, axis)
                 && fetch_lane(w, r.anchor, axis)
                 && !hazard(s, r.anchor.add(axis.scale(2.5)))
             {
-                r.fetch = Some(Fetch {
-                    started: s.tick,
-                    axis,
-                    returning: false,
+                let shift = shift.filter(|v| {
+                    side_lane(w, r.anchor, axis, *v)
+                        && !hazard(s, r.anchor.add(*v))
+                        && !hazard(s, r.anchor.add(*v).add(axis.scale(2.5)))
                 });
-                c.yaw = Some(yaw_of(axis));
-                return;
+                if age >= 10 || shift.is_some() {
+                    r.fetch = Some(Fetch {
+                        started: s.tick,
+                        axis,
+                        shift: shift.unwrap_or(Vec3::ZERO),
+                        returning: false,
+                    });
+                    c.yaw = Some(yaw_of(axis));
+                    return;
+                }
             }
         }
         c.yaw = Some(yaw);
@@ -1442,8 +1471,8 @@ impl Boat {
         self.end_recovery(s, "collected")
     }
 
-    // Never attack or dive during a fetch. Keep the original line instead
-    // of following item drift. Once we turn back the decision is final.
+    // Never attack or dive during a fetch. Keep the fixed intercept
+    // instead of chasing drift. Once we turn back the decision is final.
     fn fetch_drop(&mut self, s: &Snapshot, w: &dyn BlockView, id: i32, mut f: Fetch) -> Controls {
         let r = &self.recovery;
         let home = r.anchor;
@@ -1452,6 +1481,14 @@ impl Boat {
         let count = s.count(&self.item);
         let ahead = delta.dot(f.axis);
         let land = s.on_ground && !s.in_water && pickup_support(w, s.pos);
+        let lateral = delta.horizontal().sub(f.axis.scale(ahead));
+        let wide = f.shift.length_sqr() > 0.;
+        let off_lane = if wide {
+            !(-0.20..=1.15).contains(&lateral.dot(f.shift.normalize()))
+                || !side_lane(w, home, f.axis, f.shift)
+        } else {
+            lateral.length() > 0.22
+        };
         let clear = s.vehicle_observed
             && s.vehicle_id.is_none()
             && s.vehicle.is_none()
@@ -1472,7 +1509,7 @@ impl Boat {
         if !clear
             || elapsed > 72
             || delta.horizontal_length() > 3.
-            || delta.horizontal().sub(f.axis.scale(ahead)).length() > 0.22
+            || off_lane
             || !(-1.75..=1.5).contains(&delta.y)
             || !fetch_lane(w, home, f.axis)
             || hazard(s, home)
@@ -1491,7 +1528,7 @@ impl Boat {
             .next()
             .filter(|e| Some(e.id) == r.drop_id && items.next().is_none());
         let found = count == self.count && r.drop_id.is_some_and(|drop| s.entity(drop).is_none());
-        let valid = item.is_some_and(|e| offshore(e.pos, home, f.axis));
+        let valid = item.is_some_and(|e| offshore(e.pos, home.add(f.shift), f.axis));
         f.returning |= found
             || !valid
             || elapsed >= 30
@@ -1499,6 +1536,7 @@ impl Boat {
             || s.air < 240
             || hazard(s, s.pos)
             || hazard(s, home.add(f.axis.scale(2.5)))
+            || wide && hazard(s, home.add(f.shift).add(f.axis.scale(2.5)))
             || count + 1 != self.count;
         if f.returning && land && delta.horizontal_length() <= 0.65 {
             return if found {
@@ -1516,6 +1554,8 @@ impl Boat {
         });
         let yaw = if f.returning {
             yaw_of(home.sub(s.pos))
+        } else if wide && s.in_water {
+            yaw_of(f.axis.scale(1.95).add(f.shift).sub(delta).horizontal())
         } else {
             yaw_of(f.axis)
         };
@@ -2141,6 +2181,15 @@ fn offshore(pos: Vec3, home: Vec3, axis: Vec3) -> bool {
     (1.4..=3.1).contains(&along)
         && (-1.65..=0.8).contains(&delta.y)
         && delta.horizontal().sub(axis.scale(along)).length() <= 0.75
+}
+
+// Check the full width between the cardinal entry and the fixed intercept.
+// Revalidate on every sample, including the direct diagonal return.
+fn side_lane(w: &dyn BlockView, home: Vec3, axis: Vec3, shift: Vec3) -> bool {
+    [0.5, 1.].into_iter().all(|fraction| {
+        let start = home.add(shift.scale(fraction));
+        fetch_lane(w, start, axis)
+    })
 }
 
 // Both sides of a player-width strip must go directly from stable bank
@@ -3175,6 +3224,64 @@ mod tests {
         s.entities[0].pos = s.pos.sub(Vec3::new(0.2, 1.15, 2.3));
         s.tick += 10;
         (b, s, w)
+    }
+
+    #[test]
+    fn drifting_drop_starts_early_then_tracks_a_fixed_intercept_and_returns() {
+        for sign in [-1., 1.] {
+            let (mut b, mut s, w) = offshore_fixture();
+            let home = s.pos;
+            // Observed relative offsets from a hull breaking on a straight
+            // bank. By tick ten the drop has left the original strip.
+            s.tick -= 8;
+            s.entities[0].pos = home.add(Vec3::new(sign * 0.45, 0.24, -1.46));
+            s.yaw = b.tick(&s, &w).unwrap().yaw.unwrap();
+            let f = b.recovery.fetch.unwrap();
+            assert!(f.shift.x * sign > 0.9 && !f.returning);
+            s.tick += 1;
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.forward > 0. && !c.attack_click && !c.use_click);
+            s.tick += 6;
+            s.on_ground = false;
+            s.in_water = true;
+            s.pos = home.sub(Vec3::new(0., 0.4, 1.1));
+            s.entities[0].pos = home.add(Vec3::new(sign * 1.17, -0.99, -1.78));
+            let c = b.tick(&s, &w).unwrap();
+            assert!(!b.recovery.fetch.unwrap().returning);
+            assert!(view_vector(c.yaw.unwrap(), 0.).x * sign > 0.);
+            s.tick += 4;
+            s.pos = home.add(Vec3::new(sign * 0.5, -0.92, -1.65));
+            s.entities.clear();
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            let c = b.tick(&s, &w).unwrap();
+            assert!(c.jump && b.recovery.fetch.unwrap().returning);
+            assert!(b.last_recovery.is_none());
+            s.tick += 12;
+            s.on_ground = true;
+            s.in_water = false;
+            s.pos = home;
+            b.tick(&s, &w).unwrap();
+            assert!(b.last_recovery.is_some());
+        }
+    }
+
+    #[test]
+    fn early_fetch_needs_fresh_outward_motion_and_a_clear_side_strip() {
+        for why in ["stale", "toward_bank", "still", "changed_id", "obstructed", "current"] {
+            let (mut b, mut s, mut w) = offshore_fixture();
+            s.tick -= 8;
+            s.entities[0].pos = s.pos.add(Vec3::new(-0.45, 0.24, -1.46));
+            match why {
+                "stale" => s.tick += 3,
+                "toward_bank" => b.recovery.nearby_item.as_mut().unwrap().1.z -= 0.3,
+                "still" => b.recovery.nearby_item.as_mut().unwrap().1 = s.entities[0].pos,
+                "changed_id" => s.entities[0].id += 1,
+                "obstructed" => w.set(BlockPos::new(-1, 64, 39), "stone"),
+                _ => w.set(BlockPos::new(-1, 63, 38), "bubble_column"),
+            }
+            let c = b.tick(&s, &w).unwrap();
+            assert!(!c.attack_click && !c.use_click && b.recovery.fetch.is_none(), "{why}");
+        }
     }
 
     #[test]
