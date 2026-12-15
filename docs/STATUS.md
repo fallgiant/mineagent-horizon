@@ -225,3 +225,9 @@ The [paired trial](results/split-furnace.jsonl) on def8d6477e14 started with two
 ```bash
 python3 -B tools/qa/bank_descent_lab.py --audit docs/results/stronghold/bank-descent.jsonl
 ```
+
+The [island crossing log](results/boat-recovery/island-reuse.jsonl) records a supplied oak boat on seed 990671, build def8d6477e14. The first boat traveled 39.2 blocks before dismount. The native receipt shows inventory rising from zero boats to one, then another vehicle ID traveled 14.1 blocks. Sampled preparation and timber counters stayed at zero. The log has no independent pickup statistic or continuous crafting history. The bot later stalled after four shore cuts and the operator stopped the trial. This is evidence of reuse only. Stronghold entry failed and the supplied run is ineligible for credits.
+
+```sh
+python3 -B tools/qa/voyage.py --audit-reuse docs/results/boat-recovery/island-reuse.jsonl
+```
