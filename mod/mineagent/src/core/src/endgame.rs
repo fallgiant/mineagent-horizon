@@ -161,6 +161,134 @@ pub(crate) fn stronghold_visible(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -
             ))
 }
 
+// A frame without an eye is shorter than one full block. The adapter's
+// floored feet can be inside that frame even when the player stands on it.
+fn portal_feet(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    if !s.on_ground
+        || s.in_lava
+        || s.in_water
+        || s.on_fire
+        || s.vehicle.is_some()
+        || !s.pos.is_finite()
+    {
+        return None;
+    }
+    let mut f = s.feet();
+    if s.pos.y - f.y as f64 >= 0.8 && w.block(f)?.id == "end_portal_frame" {
+        f = f.up();
+    }
+    dry(w, f).then_some(f)
+}
+
+// The aperture can have lava immediately below it. Pathfind only to
+// supported perches, never into the aperture or across the unfinished ring.
+fn portal_walk(s: &Snapshot, w: &dyn BlockView, mut stops: Vec<BlockPos>) -> Option<Step> {
+    use crate::path::{self, Goal, PathContext};
+    let f = portal_feet(s, w)?;
+    stops.sort_unstable();
+    stops.dedup();
+    let goals: Vec<_> = stops
+        .into_iter()
+        .filter(|&p| p != f && dry(w, p))
+        .map(Goal::Block)
+        .collect();
+    if goals.is_empty() {
+        return None;
+    }
+    let mut ctx = PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    let route = path::plan(&ctx, f, &Goal::Any(goals), 640);
+    if !route.complete
+        || route.moves.iter().any(|m| {
+            !dry(w, m.to)
+                || !m.breaks.is_empty()
+                || m.place.is_some()
+                || (m.to.y - m.from.y).abs() > 1
+                || s.entities
+                    .iter()
+                    .any(|e| e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 4.)
+        })
+    {
+        return None;
+    }
+    let (tool, args) = travel(route.end()?);
+    Some((tool, args.with("allowSprint", false)))
+}
+
+fn portal_entry(s: &Snapshot, w: &dyn BlockView, anchor: BlockPos, sight: bool) -> Option<Step> {
+    if w.block(anchor)?.id != "end_portal" || (sight && !stronghold_visible(s, w, anchor)) {
+        return None;
+    }
+    if w.block(s.feet()).is_some_and(|b| b.id == "end_portal") {
+        return Some(observe());
+    }
+    let f = portal_feet(s, w)?;
+    let mut stops = Vec::new();
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            let p = anchor.offset(dx, 0, dz);
+            if !w.block(p).is_some_and(|b| b.id == "end_portal")
+                || (sight && !stronghold_visible(s, w, p))
+                || !w
+                    .block(p.up())
+                    .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+            {
+                continue;
+            }
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                for y in 0..=1 {
+                    let q = p.offset(x, y, z);
+                    if y == 1
+                        && !w
+                            .block(p.up().up())
+                            .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+                    {
+                        continue;
+                    }
+                    if q == f {
+                        return Some((
+                            "walk".into(),
+                            xyz(p)
+                                .with("enterEnd", true)
+                                .with("allowBreak", false)
+                                .with("allowPlace", false),
+                        ));
+                    }
+                    stops.push(q);
+                }
+            }
+        }
+    }
+    portal_walk(s, w, stops)
+}
+
+fn socket_args(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Json> {
+    // Utility aims at a unit cube's face centre. An empty frame is only
+    // 13/16 high, so a grazing top ray can sail over the far edge. Ask
+    // for a reachable side or change stance rather than retry that ray.
+    let eye = s.eye();
+    let offset = eye.sub(p.center());
+    let rise = offset.y - 0.501;
+    let top_hits = rise > 0. && offset.x.abs().max(offset.z.abs()) * 0.1885 < 0.49 * rise;
+    for face in ["up", "north", "south", "west", "east", "down"] {
+        if face == "up" && !top_hits {
+            continue;
+        }
+        let args = xyz(p).with("face", face);
+        if crate::utility::command("world.use_block", &args, s, w)
+            .is_some_and(|(r, _)| r.get("error").is_none())
+        {
+            return Some(args);
+        }
+    }
+    None
+}
+
 fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     let sockets = plan.get("emptySockets")?.as_array()?;
     if sockets.is_empty() || s.count("ender_eye") < sockets.len() as u32 {
@@ -181,19 +309,35 @@ fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         })
         .collect();
     cells.sort_by_key(|p| p.dist_sqr(s.feet()));
-    for &p in &cells {
-        let args = xyz(p);
-        // Dry-run the same visibility, reach and crosshair checks as call_inner.
-        if crate::utility::command("world.use_block", &args, s, w)?
-            .0
-            .get("error")
-            .is_none()
-        {
-            return Some(ready_eye(s).unwrap_or_else(|| ("world.use_block".into(), args)));
+    // A changed or obscured ring needs another observation before any
+    // click. A failed use request is never permission to throw an eye.
+    if cells.len() != sockets.len() {
+        return None;
+    }
+    if let Some(args) = cells.iter().find_map(|&p| socket_args(s, w, p)) {
+        return Some(ready_eye(s).unwrap_or_else(|| ("world.use_block".into(), args)));
+    }
+    // Approach from a position with a verified usable face. A radius
+    // around the frame can terminate behind a wall or above the lava.
+    let mut stance = s.clone();
+    let mut stops = Vec::new();
+    for p in cells {
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                for dy in 0..=1 {
+                    let q = p.offset(dx, dy, dz);
+                    if !dry(w, q) {
+                        continue;
+                    }
+                    stance.pos = q.bottom_center();
+                    if socket_args(&stance, w, p).is_some() {
+                        stops.push(q);
+                    }
+                }
+            }
         }
     }
-    let p = *cells.first()?;
-    (p.dist_sqr(s.feet()) > 4).then(|| approach(p, 2.0))
+    portal_walk(s, w, stops)
 }
 
 // Item entities do not expose their stack to the native adapter. Follow
@@ -646,6 +790,7 @@ pub struct Endgame {
     survey: Survey,
     retry_after: u64,
     eye_aim: Option<(BlockPos, u8)>,
+    frame_views: Vec<BlockPos>,
     old_eye_drops: std::collections::BTreeSet<i32>,
     destination: Option<Vec3>,
     triangulated: bool,
@@ -1968,6 +2113,60 @@ impl Endgame {
         (self.room_search < depth * 9).then(observe)
     }
 
+    fn inspect_frames(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        anchor: BlockPos,
+    ) -> Option<Step> {
+        if w.block(anchor)?.id != "end_portal_frame"
+            || (self.sight_survey && !stronghold_visible(s, w, anchor))
+        {
+            return None;
+        }
+        let f = portal_feet(s, w)?;
+        self.frame_views.retain(|&p| p.dist_sqr(anchor) <= 100);
+        if !self.frame_views.contains(&f) {
+            self.frame_views.push(f);
+        }
+        if self.frame_views.len() >= 24 {
+            return None;
+        }
+        let mut high = Vec::new();
+        let mut sides = Vec::new();
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                let p = anchor.offset(dx, 0, dz);
+                if !w.block(p).is_some_and(|b| b.id == "end_portal_frame")
+                    || (self.sight_survey && !stronghold_visible(s, w, p))
+                {
+                    continue;
+                }
+                for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    for dy in [1, 0] {
+                        let q = p.offset(x, dy, z);
+                        if self.frame_views.contains(&q) || !dry(w, q) {
+                            continue;
+                        }
+                        if dy == 1 {
+                            high.push(q);
+                        } else {
+                            sides.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        let step = portal_walk(s, w, high).or_else(|| portal_walk(s, w, sides))?;
+        let args = &step.1;
+        self.frame_views.push(BlockPos::new(
+            args.i("x")? as i32,
+            args.i("y")? as i32,
+            args.i("z")? as i32,
+        ));
+        Some(step)
+    }
+
     fn locate(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if let Some(dest) = self.destination {
             let delta = dest.sub(s.pos).horizontal();
@@ -2143,23 +2342,22 @@ impl Endgame {
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
             ("the_nether", "return") => Some(self.return_home(s, w).unwrap_or_else(observe)),
             ("overworld", "enter_end") => {
-                let p = position(plan.get("observedAt")?)?;
-                if self.sight_survey && !stronghold_visible(s, w, p) {
-                    return None;
-                }
-                enter(s, w, p, "end_portal")
+                portal_entry(s, w, position(plan.get("observedAt")?)?, self.sight_survey)
             }
-            ("overworld", "activate_portal") if self.sight_survey => {
-                fill(s, w, &plan.clone().with("sightLimitedStronghold", true))
+            ("overworld", "activate_portal") => {
+                self.frame_views.clear();
+                fill(
+                    s,
+                    w,
+                    &plan
+                        .clone()
+                        .with("sightLimitedStronghold", self.sight_survey),
+                )
             }
-            ("overworld", "activate_portal") => fill(s, w, plan),
             ("overworld", "inspect_frames") => {
-                let p = position(plan.get("observedAt")?)?;
-                if self.sight_survey && !stronghold_visible(s, w, p) {
-                    return None;
-                }
-                (p.dist_sqr(s.feet()) > 4).then(|| approach(p, 2.))
+                self.inspect_frames(s, w, position(plan.get("observedAt")?)?)
             }
+            ("overworld", "observe") if plan.get("frameCenter").is_some() => Some(observe()),
             ("overworld", _)
                 if self.flight.is_some()
                     || kind == "locate"
@@ -3061,6 +3259,122 @@ mod tests {
     }
 
     #[test]
+    fn partial_view_repositions_before_eye_use_then_enters_only_a_live_portal() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 63., 0.5);
+        let mut w = GridWorld::flat();
+        w.ground = 63;
+        let c = BlockPos::new(4, 64, 0);
+        w.set(BlockPos::new(1, 63, 0), "stone_bricks");
+        for i in -1..=1 {
+            for (x, z, facing) in [
+                (i, -2, "south"),
+                (i, 2, "north"),
+                (-2, i, "east"),
+                (2, i, "west"),
+            ] {
+                let p = c.offset(x, 0, z);
+                w.set(p.down(), "stone_bricks");
+                let eye = x != 2 || z != 0;
+                w.set(
+                    p,
+                    &format!("minecraft:end_portal_frame[facing={facing},eye={eye}]"),
+                );
+            }
+            for j in -1..=1 {
+                w.set(c.offset(i, -1, j), "lava");
+            }
+        }
+        let planner = |s: &Snapshot, w: &GridWorld| {
+            crate::progression::plan(
+                s,
+                w,
+                &crate::agent::EventStore::new("qa".into()),
+                &Json::obj()
+                    .with("goal", "dragon")
+                    .with("sightLimitedStronghold", true),
+            )
+            .get("next")
+            .unwrap()
+            .clone()
+        };
+        let mut policy = sight_policy(&s);
+        let inspect = planner(&s, &w);
+        assert_eq!(inspect.s("kind"), Some("inspect_frames"), "{inspect}");
+        let (tool, args) = policy.next(&s, &w, &inspect).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let perch = checked_destination(&args);
+        assert_eq!(perch.y, 65);
+        s.pos = perch.bottom_center();
+        let fill = planner(&s, &w);
+        assert_eq!(fill.s("kind"), Some("activate_portal"), "{fill}");
+        let (tool, args) = policy.next(&s, &w, &fill).unwrap();
+        assert_eq!(tool, "world.use_block");
+        assert_eq!(args.i("x"), Some(6));
+        w.set(c.offset(2, 0, 0), "end_portal_frame[facing=west,eye=true]");
+        assert!(policy.next(&s, &w, &fill).is_none());
+        let waiting = planner(&s, &w);
+        assert_eq!(policy.next(&s, &w, &waiting).unwrap().0, "game.get_state");
+        for x in -1..=1 {
+            for z in -1..=1 {
+                w.set(c.offset(x, 0, z), "end_portal");
+            }
+        }
+        let enter = planner(&s, &w);
+        assert_eq!(enter.s("kind"), Some("enter_end"));
+        let (tool, args) = policy.next(&s, &w, &enter).unwrap();
+        assert_eq!(tool, "walk");
+        assert_eq!(args.b("enterEnd"), Some(true));
+        assert_eq!(args.i("x"), Some(3));
+        assert_eq!(args.i("y"), Some(64));
+        w.set(position(enter.get("observedAt").unwrap()).unwrap(), "air");
+        assert!(policy.next(&s, &w, &enter).is_none());
+    }
+
+    #[test]
+    fn portal_stages_on_solid_rim_and_rechecks_headroom() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(4, 64, 0);
+        let rim = p.offset(-1, 0, 0);
+        w.set(p, "end_portal");
+        w.set(p.down(), "lava");
+        w.set(rim, "end_portal_frame[eye=true,facing=east]");
+        let (tool, args) = portal_entry(&s, &w, p, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(checked_destination(&args), rim.up());
+        s.pos = rim.bottom_center().add(Vec3::new(0., 0.8125, 0.));
+        assert_eq!(portal_entry(&s, &w, p, true).unwrap().0, "walk");
+        w.set(p.up(), "stone");
+        assert!(portal_entry(&s, &w, p, true).is_none());
+        w.set(p.up(), "air");
+        s.pos = p.bottom_center();
+        assert_eq!(portal_entry(&s, &w, p, true).unwrap().0, "game.get_state");
+    }
+
+    #[test]
+    fn socket_approach_checks_use_reach_and_rejects_changed_plan() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(8, 64, 0);
+        let q = p.offset(0, 0, 1);
+        for target in [p, q] {
+            w.set(target, "end_portal_frame[eye=false,facing=west]");
+        }
+        let plan = hint("activate_portal")
+            .with("emptySockets", vec![p.arr(), q.arr()])
+            .with("sightLimitedStronghold", true);
+        let (tool, args) = fill(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        s.pos = checked_destination(&args).bottom_center();
+        assert_eq!(fill(&s, &w, &plan).unwrap().0, "world.use_block");
+        w.set(q, "stone");
+        assert!(fill(&s, &w, &plan).is_none());
+    }
+
+    #[test]
     fn only_use_empty_socket_after_selecting_eye() {
         let mut s = player("overworld");
         let mut w = GridWorld::flat();
@@ -3074,7 +3388,9 @@ mod tests {
             "inventory.ensure_hotbar"
         );
         s.selected = 0;
-        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "world.use_block");
+        let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "world.use_block");
+        assert_eq!(args.s("face"), Some("west"));
         w.set(p, "minecraft:end_portal_frame[eye=true,facing=west]");
         assert!(policy.next(&s, &w, &plan).is_none());
     }
