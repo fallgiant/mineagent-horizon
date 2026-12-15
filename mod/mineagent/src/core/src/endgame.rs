@@ -2112,6 +2112,10 @@ impl Endgame {
         ctx.allow_parkour = false;
         ctx.allow_sprint = false;
         ctx.max_fall = 1;
+        // At the edge of a stair the centre and top of a waist-high
+        // brick can both be hidden by its cap. Only use a wall as a cue
+        // when an actual short pick ray hits an exposed part of its face.
+        let exposed = |p| crate::interact::exposed_hit(w, s.eye(), p).is_some();
         let mut choices = Vec::new();
         ctx.neighbours(f, &mut choices);
         let m = choices.into_iter().filter(|m| {
@@ -2121,12 +2125,15 @@ impl Endgame {
                 && (q.x - f.x).abs() + (q.z - f.z).abs() == 1 && m.place.is_none()
                 && !self.room_steps.iter().any(|v| v.x == q.x && v.z == q.z && v.y.abs_diff(q.y) <= 4)
                 && w.block(q.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
-                    && b.fluid == Fluid::None && !b.id.starts_with("infested_"))
+                    && b.fluid == Fluid::None && !b.id.starts_with("infested_")
+                    // A plank deck over a mineshaft is a different structure.
+                    // Do not leave the roof stair for a suspended timber floor.
+                    && !b.id.ends_with("_planks"))
                 && m.breaks.iter().all(|&p| p.x == q.x && p.z == q.z && p.y >= q.y
                     && w.block(p).is_some_and(|b| !b.falls && !b.avoid_break && (brick(&b.id)
                         || matches!(b.id.as_str(), "stone" | "deepslate" | "andesite" | "diorite"
                             | "granite" | "tuff" | "calcite" | "dirt"))))
-                && (m.breaks.is_empty() || m.breaks.iter().any(|&p| stronghold_visible(s,w,p)))
+                && (m.breaks.is_empty() || m.breaks.iter().any(|&p| exposed(p)))
                 && (-1..=2).all(|dy| [(0,0),(1,0),(-1,0),(0,1),(0,-1)].iter().all(|&(x,z)|
                     w.block(q.offset(x,dy,z)).is_some_and(|b| !b.dangerous && b.fluid == Fluid::None
                         && !b.climbable && !matches!(b.id.as_str(), "end_portal" | "end_portal_frame"
@@ -2137,7 +2144,7 @@ impl Endgame {
             // around the corner before cutting into ordinary rock. Keep
             // an open dry descent ahead of either kind of excavation.
             let wall = m.breaks.iter().any(|&p|
-                w.block(p).is_some_and(|b| brick(&b.id)) && stronghold_visible(s,w,p));
+                w.block(p).is_some_and(|b| brick(&b.id)) && exposed(p));
             (m.to.y, !m.breaks.is_empty(), !wall, m.breaks.len(),
                 m.to.x - f.x != f.x - prev.x || m.to.z - f.z != f.z - prev.z)
         })?;
@@ -4212,6 +4219,70 @@ mod tests {
         assert_eq!(walk.i("y"),Some((f.y-3) as i64),"{walk}");
         assert!(walk.i("z").unwrap() < f.z as i64,"{walk}");
         assert!(policy.roof_steps <= 6);
+    }
+
+    #[test]
+    fn capped_wall_face_is_visible_from_offset_landings_in_all_directions() {
+        // Third landing in the recorded gallery, translated and rotated.
+        // The closest wall has a deepslate cap. Even with solid rock
+        // straight ahead (no timber veto) follow the witnessed wall.
+        for (dx, dz) in [(1,0), (0,1), (-1,0), (0,-1)] {
+            let mut s = player("overworld");
+            s.inventory.push(Some(Item::new("diamond_pickaxe", 1)));
+            let f = BlockPos::new(0, 40, 0);
+            let at = |x, y, z| f.offset(x*dx-z*dz, y, x*dz+z*dx);
+            let prev = at(0,1,-1);
+            s.pos = f.bottom_center().add(Vec3::new(
+                0.11365*dx as f64 - 0.2*dz as f64, 0.,
+                0.11365*dz as f64 + 0.2*dx as f64,
+            ));
+            let mut w = GridWorld::flat();
+            for x in -5..=2 {
+                for z in -3..=2 {
+                    for y in -4..=3 {
+                        let id = match (x,y,z) {
+                            (0,0..=2,0) | (0,1..=3,-1) => "air",
+                            (_, -4, -3..=-1) | (_, 0, -3..=-1) => "stone_bricks",
+                            (_, -3..=-1, -3..=-1) | (0..=1, -3..=-2, 0) => "air",
+                            (-3, 0, 0) => "infested_stone_bricks",
+                            (-2, 0, 0) => "cracked_stone_bricks",
+                            (_, -3..=0, 0) => "mossy_stone_bricks",
+                            _ => "deepslate",
+                        };
+                        w.set(at(x,y,z),id);
+                    }
+                }
+            }
+            let face = at(-1,0,0);
+            assert!(!stronghold_visible(&s,&w,face));
+            assert!(crate::interact::exposed_hit(&w,s.eye(),face).is_some());
+            let mut policy = sight_policy(&s);
+            policy.room_steps.push(prev);
+            policy.sight_corridor = true;
+            policy.roof_steps = 3;
+            policy.roof_edge = Some((s.tick, crate::path::Move {
+                from: prev, to: f, kind: crate::path::MoveKind::Descend,
+                breaks: vec![], place: None, cost: 1., sprint: false,
+            }));
+            let plan = hint("locate").with("sightLimitedStronghold",true)
+                .with("freshWorld",true).with("allowBreak",true);
+            for i in 1..=2 {
+                let q = at(-i,-i,0);
+                let (_,args) = policy.next(&s,&w,&plan).unwrap();
+                let m = policy.roof_move(&s,q).unwrap_or_else(|| panic!("{dx},{dz}: {args}"));
+                for p in m.breaks {
+                    assert_ne!(p,s.feet().down());
+                    assert_ne!(p,q.down());
+                    w.set(p,"air");
+                }
+                assert!(dry(&w,q) && dry(&w,s.feet()));
+                s.tick += 60;
+                s.pos = q.bottom_center();
+            }
+            let (_,walk) = policy.next(&s,&w,&plan).unwrap();
+            assert_eq!(walk.b("allowBreak"),Some(false),"{walk}");
+            assert_eq!(walk.i("y"),Some((f.y-3) as i64),"{walk}");
+        }
     }
 
     #[test]
