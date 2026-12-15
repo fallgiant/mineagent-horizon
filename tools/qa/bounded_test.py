@@ -1,5 +1,6 @@
 """CPU-only unit tests. No service, build or client is launched."""
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest import mock
@@ -158,6 +159,94 @@ class Admission(unittest.TestCase):
         self.assertIn("--setenv=DISPLAY", cmd)
         self.assertIn("--setenv=WAYLAND_DISPLAY=", cmd)
         self.assertIn("--setenv=SWAYSOCK=", cmd)
+
+    def service(self, unit, suffix=""):
+        (self.proc / "self/cgroup").write_text(f"0::/user.slice/{b.SLICE}/{unit}{suffix}\n")
+
+    def test_lost_launcher_preserves_claim_until_service_cleanup(self):
+        with mock.patch.object(b, "CACHE", self.group), mock.patch.object(b.subprocess, "Popen") as popen:
+            child = popen.return_value.__enter__.return_value
+
+            def lose_launcher(timeout):
+                cmd = popen.call_args.args[0]
+                unit = next(a.split("=")[1] for a in cmd if a.startswith("--unit="))
+                post = next(a.split("=", 2)[2] for a in cmd if a.startswith("--property=ExecStopPost="))
+                self.assertEqual(shlex.split(post), [b.sys.executable, "-B", str(Path(b.__file__).resolve()),
+                                                     "--cleanup", unit])
+                self.service(unit)
+                folder = b.workspace(unit)
+                with mock.patch.dict(b.os.environ, TMPDIR=str(folder)):
+                    b.claim_workspace(unit, self.proc)
+                    b.check_workspace(unit, claimed=True)
+                (folder / "scratch").write_text("running")
+                return 143
+
+            child.wait.side_effect = lose_launcher
+            self.assertEqual(b.run(512, 60, ["true"]), 143)
+            folder, = self.group.glob("job-*")
+            self.assertEqual((folder / "scratch").read_text(), "running")
+            unit = next(folder.glob("*.claimed")).stem
+            saved = self.group / "untouched"
+            saved.write_text("keep")
+            (folder / "external").symlink_to(saved)
+            self.service(unit, "/.control")
+            with mock.patch.dict(b.os.environ, TMPDIR=str(folder)):
+                b.cleanup_worker(unit, self.proc)
+                b.cleanup_worker(unit, self.proc)
+            self.assertFalse(folder.exists())
+            self.assertEqual(saved.read_text(), "keep")
+
+    def test_private_workspace_guards_and_cancellation(self):
+        with mock.patch.object(b, "CACHE", self.group):
+            folder = b.workspace(self.unit)
+            folder.mkdir(mode=0o700)
+            permit = folder / self.unit
+            permit.touch(mode=0o600)
+            self.service(self.unit.replace("0", "1"))
+            with mock.patch.dict(b.os.environ, TMPDIR=str(folder)):
+                with self.assertRaisesRegex(RuntimeError, "outside"):
+                    b.claim_workspace(self.unit, self.proc)
+                self.service(self.unit)
+                b.release_unclaimed(permit)
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    b.claim_workspace(self.unit, self.proc)
+                b.cleanup_worker(self.unit, self.proc)
+                self.assertTrue(folder.is_dir())
+
+    def test_foreign_path_unit_or_marker_never_removed(self):
+        with mock.patch.object(b, "CACHE", self.group):
+            self.service(self.unit)
+            folder = b.workspace(self.unit)
+            folder.mkdir(mode=0o700)
+            other = self.group / "job-other"
+            other.mkdir(mode=0o700)
+            marker = folder / (self.unit + ".claimed")
+            with mock.patch.dict(b.os.environ, TMPDIR=str(folder)):
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    b.cleanup_worker(self.unit, self.proc)
+                (other / "save").touch(mode=0o600)
+                marker.symlink_to(other / "save")
+                with self.assertRaisesRegex(RuntimeError, "marker"):
+                    b.cleanup_worker(self.unit, self.proc)
+                marker.unlink()
+                marker.touch(mode=0o600)
+                self.service(self.unit.replace("0", "1"))
+                with self.assertRaisesRegex(RuntimeError, "outside"):
+                    b.cleanup_worker(self.unit, self.proc)
+                self.service(self.unit)
+                with self.assertRaisesRegex(RuntimeError, "Invalid"):
+                    b.cleanup_worker("../" + self.unit, self.proc)
+                with mock.patch.dict(b.os.environ, TMPDIR=str(other)), self.assertRaises(RuntimeError):
+                    b.cleanup_worker(self.unit, self.proc)
+                self.assertTrue(folder.is_dir())
+                self.assertTrue((other / "save").exists())
+
+    def test_spawn_refusal_reclaims_unclaimed_workspace(self):
+        with mock.patch.object(b, "CACHE", self.group), \
+                mock.patch.object(b.subprocess, "Popen", side_effect=OSError("launch failed")):
+            with self.assertRaisesRegex(OSError, "launch failed"):
+                b.run(512, 60, ["true"])
+            self.assertFalse(list(self.group.glob("job-*")))
 
     def test_job_teardown_and_status(self):
         args = ["echo", "a b", "$VAR"]

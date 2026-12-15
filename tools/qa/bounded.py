@@ -1,5 +1,6 @@
 """Run one foreground build/test inside the shared MineAgent systemd slice."""
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+import stat
 import uuid
 
 SLICE = "mineagentqa.slice"
@@ -130,9 +131,14 @@ def disk_cache():
 
 
 def launch_args(unit, mib, runtime, folder, argv):
+    # ExecStopPost belongs to the service manager, not to the terminal.
+    # Keep the actual payload as MainPID so KillMode=mixed still lets it save.
+    cleanup = [sys.executable, "-B", str(Path(__file__).resolve()), "--cleanup", unit]
+    post = " ".join(json.dumps(arg, ensure_ascii=False) for arg in cleanup)
     return [
         "systemd-run", "--user", "--wait", "--collect", "--quiet", "--pipe", "--same-dir",
         "--expand-environment=no", "--service-type=exec", "--slice=" + SLICE, "--unit=" + unit,
+        "--property=ExecStopPost=" + post,
         "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
         f"--property=RuntimeMaxSec={runtime}s", f"--property=MemoryMax={mib}M",
         "--property=MemorySwapMax=64M", "--property=OOMPolicy=kill", "--property=UMask=0077",
@@ -144,18 +150,62 @@ def launch_args(unit, mib, runtime, folder, argv):
     ]
 
 
-def check_workspace(unit):
-    folder = Path(os.environ["TMPDIR"])
-    require(folder.parent == CACHE and folder.name.startswith("job-") and folder.resolve() == folder
+def workspace(unit):
+    require(UNIT.fullmatch(unit), "Invalid QA unit")
+    return CACHE / ("job-" + unit.removeprefix("mineagentqa-").removesuffix(".service"))
+
+
+def check_workspace(unit, *, claimed=False):
+    folder = workspace(unit)
+    marker = folder / (unit + ".claimed" if claimed else unit)
+    require(Path(os.environ["TMPDIR"]) == folder and folder.resolve() == folder
             and folder.is_dir() and folder.stat().st_uid == os.getuid()
-            and not folder.stat().st_mode & 0o077 and (folder / unit).is_file(),
+            and not folder.stat().st_mode & 0o077 and marker.is_file(),
             "Job was cancelled or lost its private workspace")
+    info = marker.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077 and info.st_nlink == 1, "Unsafe workspace marker")
+    return marker
+
+
+def verify_service(unit, proc):
+    require(UNIT.fullmatch(unit), "Invalid QA unit")
+    membership = (proc / "self/cgroup").read_text().strip()
+    require(membership.startswith("0::/")
+            and membership.removesuffix("/.control").endswith(f"/{SLICE}/{unit}"),
+            "Worker is outside its assigned service")
+
+
+def claim_workspace(unit, proc=Path("/proc")):
+    # Atomic with respect to the launcher's revocation. A losing worker
+    # must never start the payload after its scratch has been withdrawn.
+    verify_service(unit, proc)
+    permit = check_workspace(unit)
+    permit.rename(permit.with_suffix(".service.claimed"))
+
+
+def release_unclaimed(permit):
+    try:
+        permit.rename(permit.with_suffix(".service.revoked"))
+    except FileNotFoundError:
+        pass
+
+
+def cleanup_worker(unit, proc=Path("/proc")):
+    # Do not re-run admission: the slice may be at its limit or the disk full.
+    # No cache sweep, and no references to another job or the user's saves.
+    folder = workspace(unit)
+    verify_service(unit, proc)
+    if not folder.exists() or (folder / (unit + ".revoked")).exists():
+        return
+    check_workspace(unit, claimed=True)
+    shutil.rmtree(folder)
 
 
 def stop_job(child, unit, permit):
     # A signal can arrive before systemd-run registers its service. Revoke
     # permission to exec, then retry stop until the unit or launcher settles.
-    permit.unlink(missing_ok=True)
+    release_unclaimed(permit)
     while True:
         try:
             stopped = subprocess.run(["systemctl", "--user", "stop", unit], timeout=100)
@@ -183,9 +233,15 @@ def run(mib, runtime, argv):
 
     previous = {sig: signal.signal(sig, interrupt) for sig in STOP_SIGNALS}
     try:
-        with tempfile.TemporaryDirectory(prefix="job-", dir=CACHE) as folder:
-            permit = Path(folder) / unit
+        folder = workspace(unit)
+        folder.mkdir(mode=0o700)
+        permit = folder / unit
+        try:
             permit.touch(mode=0o600, exist_ok=False)
+        except OSError:
+            folder.rmdir()
+            raise
+        try:
             cmd = launch_args(unit, mib, runtime, folder, argv)
             if cancelled:
                 return 130
@@ -199,6 +255,12 @@ def run(mib, runtime, argv):
                         cancelled = True
                 stop_job(child, unit, permit)
                 return 130
+        finally:
+            # A launcher exit need not imply a service exit. Only remove
+            # scratch here when no service could have claimed it.
+            release_unclaimed(permit)
+            if permit.with_suffix(".service.revoked").is_file():
+                shutil.rmtree(folder)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -210,18 +272,26 @@ def main():
     parser.add_argument("--seconds", type=int, default=15000, help="Outer wall-clock limit, including cleanup")
     parser.add_argument("--check", action="store_true", help="Check admission without starting a job")
     parser.add_argument("--inside", help=argparse.SUPPRESS)
+    parser.add_argument("--cleanup", help=argparse.SUPPRESS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     argv = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.cleanup:
+        require(not argv and not args.inside and not args.check, "Unexpected cleanup options")
+        cleanup_worker(args.cleanup)
+        return 0
     require(1 <= args.seconds <= 86400, "Expected --seconds between 1 and 86400")
     require(bool(argv) != args.check, "Use --check or provide -- COMMAND [ARG ...]")
+    if args.inside:
+        require(not args.check, "Unexpected worker options")
+        claim_workspace(args.inside)
     admission(group_path(), args.mib * MIB, args.inside)
     disk_cache()
     if args.check:
         print(f"{SLICE} can admit {args.mib} MiB")
         return 0
     if args.inside:
-        check_workspace(args.inside)
+        check_workspace(args.inside, claimed=True)
         os.execvp(argv[0], argv)
     return run(args.mib, args.seconds, argv)
 
