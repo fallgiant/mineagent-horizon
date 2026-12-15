@@ -1,0 +1,1022 @@
+//! Minecraft combat profiles. Both modes issue ordinary Controls, keeping
+//! inventory, reach, terrain and cooldown checks in the same controller.
+use super::*;
+use crate::geom::{Aabb, approach_angle, wrap_degrees};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Mode {
+    #[default]
+    Legit,
+    Insane,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Style {
+    #[default]
+    Auto,
+    Sword,
+    Axe,
+    Shield,
+    Mace,
+    Cobweb,
+    Fire,
+    Crystal,
+    Elytra,
+    Bow,
+    Crossbow,
+    Trident,
+}
+use Style::*;
+
+impl Style {
+    const ALL: [Self; 12] = [
+        Auto, Sword, Axe, Shield, Mace, Cobweb, Fire, Crystal, Elytra, Bow, Crossbow, Trident,
+    ];
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Auto => "auto",
+            Sword => "sword",
+            Axe => "axe",
+            Shield => "shield",
+            Mace => "mace",
+            Cobweb => "cobweb",
+            Fire => "fire",
+            Crystal => "crystal",
+            Elytra => "elytra",
+            Bow => "bow",
+            Crossbow => "crossbow",
+            Trident => "trident",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Tactics {
+    pub mode: Mode,
+    pub style: Style,
+    pub active: Style,
+    pub action: &'static str,
+    draw: Option<(Style, u64)>,
+    next_use: u64,
+    boost_at: u64,
+    crystal: Option<(BlockPos, u64)>,
+    pub uses: u64,
+    pub releases: u64,
+    meal: Option<Meal>,
+    eat_at: u64,
+    meals: u64,
+    dodges: u64,
+}
+
+#[derive(Debug)]
+struct Meal {
+    item: String,
+    initial_count: u32,
+    started: u64,
+}
+
+impl Combat {
+    /// Validate both fields before updating either. Settings persist across
+    /// rounds, while queued uses and draw timers belong to one target only.
+    pub fn configure(&mut self, mode: Option<&str>, style: Option<&str>) -> Result<Json, String> {
+        let mode = match mode {
+            None => self.tactics.mode,
+            Some("legit") => Mode::Legit,
+            Some("insane") => Mode::Insane,
+            _ => return Err("mode must be legit or insane".into()),
+        };
+        let style = match style {
+            None => self.tactics.style,
+            Some(name) => Style::ALL
+                .into_iter()
+                .find(|v| v.name() == name)
+                .ok_or_else(|| format!("style must be one of {}", Style::ALL.map(Style::name).join(", ")))?,
+        };
+        if (self.tactics.mode, self.tactics.style) != (mode, style) {
+            self.tactics.mode = mode;
+            self.tactics.style = style;
+            self.tactics.reset();
+            self.crit = Crit::None;
+            self.weapons.reset();
+        }
+        Ok(self.status_json())
+    }
+}
+
+fn usable(s: &Snapshot, name: &str) -> Option<usize> {
+    (0..36).find(|&i| {
+        s.item(i)
+            .is_some_and(|v| v.count > 0 && v.short() == name && v.durability_left().is_none_or(|d| d > 2))
+    })
+}
+
+fn select(s: &Snapshot, c: &mut Controls, i: usize) -> bool {
+    if i == s.selected as usize {
+        return true;
+    }
+    let (slot, ops) = inventory::hold(s, i, inventory::staging_slot(s));
+    c.select = slot;
+    c.inventory = ops;
+    false
+}
+
+fn collidable(e: &EntityInfo) -> bool {
+    e.alive
+        && !matches!(
+            e.short_kind(),
+            "item" | "experience_orb" | "arrow" | "spectral_arrow" | "wind_charge" | "firework_rocket" | "trident"
+        )
+}
+
+pub(super) fn clear_entity_ray(s: &Snapshot, id: i32, point: Vec3) -> bool {
+    let ray = point.sub(s.eye());
+    let distance = ray.length();
+    let dir = ray.normalize();
+    !s.entities
+        .iter()
+        .any(|e| e.id != id && collidable(e) && e.aabb().ray_hit(s.eye(), dir).is_some_and(|d| d + 0.001 < distance))
+}
+
+fn open(world: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+    let delta = to.sub(from);
+    let steps = (delta.length() * 8.0).ceil().clamp(1.0, 512.0) as i32;
+    (1..=steps).all(|i| {
+        world
+            .block(from.add(delta.scale(i as f64 / steps as f64)).block())
+            .is_some_and(|b| b.passable())
+    })
+}
+
+// Direct combat footwork has no A* segment to check for us. Inspect both
+// feet at the projected edge and reject movement into void, fire or lava.
+pub(super) fn safe_step(world: &dyn BlockView, s: &Snapshot, yaw: f32, forward: f32, strafe: f32) -> bool {
+    if !s.on_ground || s.in_water || s.gliding {
+        return true;
+    }
+    let dir = view_vector(yaw, 0.0)
+        .scale(forward as f64)
+        .add(view_vector(yaw - 90.0, 0.0).scale(strafe as f64))
+        .normalize();
+    let axis = Vec3::new(-dir.z, 0.0, dir.x);
+    [-0.29, 0.29].into_iter().all(|side| {
+        let p = s.pos.add(dir.scale(0.77)).add(axis.scale(side)).block();
+        world.block(p).is_some_and(|b| b.passable())
+            && world.block(p.up()).is_some_and(|b| b.passable())
+            && (world.block(p.down()).is_some_and(|b| b.standable())
+                || (world.block(p.down()).is_some_and(|b| b.passable()) && world.block(p.down().down()).is_some_and(|b| b.standable())))
+    })
+}
+
+impl Tactics {
+    pub fn reset(&mut self) {
+        self.draw = None;
+        self.crystal = None;
+        self.meal = None;
+        self.active = Auto;
+        self.action = "idle";
+    }
+    pub fn status(&self, j: Json) -> Json {
+        j.with("mode", if self.mode == Mode::Legit { "legit" } else { "insane" })
+            .with("style", self.style.name())
+            .with("activeStyle", self.active.name())
+            .with("tactic", if self.action.is_empty() { "idle" } else { self.action })
+            .with("styleOptions", Style::ALL.map(Style::name).to_vec())
+            .with("foodConsumed", self.meals)
+            .with("projectileResponses", self.dodges)
+            .with("utilityClicks", self.uses)
+            .with("rangedReleases", self.releases)
+    }
+    pub fn aim(&self, s: &Snapshot, c: &mut Controls, point: Vec3) -> bool {
+        let (yaw, pitch) = look_angles(s.eye(), point);
+        let (turn, tilt) = if self.mode == Mode::Legit { (34., 24.) } else { (180., 180.) };
+        let y = approach_angle(s.yaw, yaw, turn);
+        let p = approach_angle(s.pitch, pitch, tilt).clamp(-90., 90.);
+        c.yaw = Some(y);
+        c.pitch = Some(p);
+        wrap_degrees(yaw - y).abs() < 0.1 && (pitch - p).abs() < 0.1
+    }
+    pub fn preferred(&self, s: &Snapshot, axe: bool) -> Option<usize> {
+        if axe || self.style == Axe {
+            return best_weapon_for(s, |id| id.ends_with("_axe"));
+        }
+        if self.style == Mace || (self.style == Auto && s.fall_distance > 1.5 && !s.gliding) {
+            return usable(s, "mace");
+        }
+        if self.style == Trident {
+            return usable(s, "trident");
+        }
+        if matches!(self.style, Sword | Shield) {
+            return best_weapon_for(s, |id| id.ends_with("_sword"));
+        }
+        None
+    }
+
+    // Consider incoming projectiles, not just their shooter. A projectile that is
+    // stationary or moving away must not freeze combat when it sticks in a wall.
+    fn projectile(&mut self, s: &Snapshot, w: &dyn BlockView, shield: bool) -> Option<Controls> {
+        let body = Aabb::entity(s.pos, 0.92, 1.95);
+        let (threat, _) = s
+            .entities
+            .iter()
+            .filter_map(|e| {
+                if !matches!(
+                    e.short_kind(),
+                    "arrow" | "spectral_arrow" | "trident" | "small_fireball" | "fireball" | "wither_skull" | "shulker_bullet"
+                ) || !e.alive
+                {
+                    return None;
+                }
+                let relative = e.vel.sub(s.vel);
+                let speed = relative.length();
+                if e.vel.length() < 0.1 || speed < 0.1 || e.pos.distance(s.pos) > 18. {
+                    return None;
+                }
+                let eta = body.ray_hit(e.pos, relative.normalize())? / speed;
+                if eta < 0.05 || eta > 8. || !line_of_sight(w, s.eye(), e.pos) {
+                    return None;
+                }
+                Some((e, eta))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        self.aim(s, &mut c, threat.pos);
+        let yaw = c.yaw.unwrap_or(s.yaw);
+        c.use_hold = shield && !s.offhand_cooldown && s.offhand().is_some_and(|v| v.short() == "shield");
+        c.strafe = [1., -1.].into_iter().find(|d| safe_step(w, s, yaw, 0., *d)).unwrap_or(0.);
+        if !c.use_hold && c.strafe == 0. {
+            return None;
+        }
+        self.dodges += 1;
+        if c.use_hold {
+            self.active = Shield;
+            self.action = "projectile_block";
+        } else {
+            self.action = "projectile_dodge";
+        }
+        Some(c)
+    }
+
+    // Recovery owns a bounded use window. An item count change is the only
+    // success signal. A hotbar switch or a new close threat cancels the attempt.
+    fn recover(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> Option<Controls> {
+        if let Some(meal) = &self.meal {
+            let consumed = s.count(&meal.item) < meal.initial_count;
+            if consumed || s.tick.saturating_sub(meal.started) > 48 || s.held().is_none_or(|it| it.id != meal.item) {
+                if consumed {
+                    self.meals += 1
+                }
+                self.meal = None;
+                self.eat_at = s.tick + if consumed { 80 } else { 20 };
+                return None;
+            }
+        }
+        if s.tick < self.eat_at
+            || s.gliding
+            || s.in_lava
+            || s.in_water
+            || t.fuse_lit
+            || gap < 3.75
+            || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance(s.pos) < 3.75)
+        {
+            if self.meal.take().is_some() {
+                self.eat_at = s.tick + 20
+            }
+            return None;
+        }
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        if self.meal.is_none() {
+            if gap < 6. || (s.health > 12. && s.food > 6) || s.using_item {
+                return None;
+            }
+            let (slot, _) = (0..36)
+                .filter_map(|idx| {
+                    let it = s.item(idx)?;
+                    let (nutrition, saturation) = inventory::food_value(&it.id)?;
+                    let priority = match it.short() {
+                        "enchanted_golden_apple" if s.health <= 6. => 100,
+                        "golden_apple" if s.health <= 12. => 90,
+                        "enchanted_golden_apple" | "golden_apple" | "chicken" => return None,
+                        _ if s.food >= 18 => return None,
+                        _ => nutrition + saturation as u32,
+                    };
+                    Some((idx, priority))
+                })
+                .max_by_key(|(_, p)| *p)?;
+            self.action = "prepare_food";
+            if !select(s, &mut c, slot) {
+                return Some(c);
+            }
+            let item = s.item(slot)?.id.clone();
+            self.meal = Some(Meal {
+                initial_count: s.count(&item),
+                item,
+                started: s.tick,
+            });
+        }
+        self.action = "recover";
+        self.aim(s, &mut c, t.eye());
+        if gap < 10. && safe_step(w, s, c.yaw.unwrap_or(s.yaw), -1., 0.) {
+            c.forward = -1.
+        }
+        c.use_hold = true;
+        Some(c)
+    }
+
+    pub fn special(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, allow_aerial: bool, shield: bool) -> Option<Controls> {
+        self.action = "melee";
+        self.active = Auto;
+        let gap = s.pos.distance(t.pos);
+        if self.draw.is_none() && !s.gliding && gap.is_finite() {
+            if let Some(c) = self.projectile(s, w, shield) {
+                self.meal = None;
+                return Some(c);
+            }
+            if let Some(c) = self.recover(s, t, w, gap) {
+                return Some(c);
+            }
+        }
+        if t.fuse_lit || s.health <= 6.0 || !gap.is_finite() {
+            self.draw = None;
+            self.crystal = None;
+            return None;
+        }
+        // Gliding is always opt-in per order. Only boost along clear flight paths.
+        if allow_aerial
+            && self.style == Elytra
+            && s.item(38)
+                .is_some_and(|i| i.short() == "elytra" && i.durability_left().is_none_or(|n| n > 8))
+            && gap > 4.
+        {
+            let mut c = Controls {
+                active: true,
+                ..Default::default()
+            };
+            if !s.gliding && !s.on_ground && s.vel.y < -0.1 && s.fall_distance > 0.5 && s.tick % 2 == 0 {
+                self.active = Elytra;
+                self.action = "open_wings";
+                c.jump = true;
+                return Some(c);
+            }
+            if s.gliding {
+                self.active = Elytra;
+                let predicted = t.pos.add(t.vel.scale(3.)).add(Vec3::new(0., 1.2, 0.));
+                let flight = predicted.sub(s.eye()).normalize();
+                let clear = [0., -0.65, 0.5].iter().all(|dy| {
+                    let p = s.eye().add(Vec3::new(0., *dy, 0.));
+                    open(w, p, p.add(flight.scale(gap.min(8.))))
+                });
+                let aim = if clear {
+                    predicted
+                } else {
+                    s.eye().add(flight.horizontal()).add(Vec3::new(0., 1.5, 0.))
+                };
+                let aligned = self.aim(s, &mut c, aim);
+                self.action = if clear { "glide_intercept" } else { "pull_up" };
+                if aligned && clear && gap > 18. && s.tick >= self.boost_at && s.vel.length() < 1.1 {
+                    if let Some(i) = usable(s, "firework_rocket") {
+                        if select(s, &mut c, i) {
+                            c.use_click = true;
+                            self.boost_at = s.tick + 40;
+                            self.uses += 1;
+                            self.action = "boost";
+                        }
+                    }
+                }
+                return Some(c);
+            }
+        }
+        if self.style == Mace
+            && s.on_ground
+            && !s.in_water
+            && (1.3..=2.8).contains(&gap)
+            && usable(s, "mace").is_some()
+            && s.tick >= self.boost_at
+            && !t.blocking
+            && (0..=7).all(|y| w.block(s.feet().offset(0, y, 0)).is_some_and(|b| b.passable()))
+            && w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable())
+        {
+            if let Some(i) = usable(s, "wind_charge") {
+                let mut c = Controls {
+                    active: true,
+                    ..Default::default()
+                };
+                self.active = Mace;
+                self.action = "wind_launch";
+                if self.aim(s, &mut c, s.pos) && select(s, &mut c, i) {
+                    c.use_click = true;
+                    self.uses += 1;
+                    self.boost_at = s.tick + 80;
+                }
+                return Some(c);
+            }
+        }
+        if self.style == Crystal {
+            if let Some(c) = self.crystal_followup(s, t, w) {
+                return Some(c);
+            }
+        }
+        // Area-changing actions require a specific style. Auto never lights
+        // fixtures, places webs or crystals, or consumes wind charges.
+        if matches!(self.style, Crystal | Fire | Cobweb) && s.tick >= self.next_use && (1.7..=5.5).contains(&gap) {
+            if let Some(c) = self.place(s, t, w) {
+                return Some(c);
+            }
+        }
+        let ammo = ["arrow", "spectral_arrow", "tipped_arrow"].iter().any(|id| s.count(id) > 0);
+        let style = match self.style {
+            Auto if ammo && gap >= 7.0 && usable(s, "bow").is_some() => Bow,
+            Auto if ammo && gap >= 7.0 && usable(s, "crossbow").is_some() => Crossbow,
+            Trident if usable(s, "trident").is_some() => Trident,
+            Bow | Crossbow if ammo || self.draw.is_some() => self.style,
+            _ => Auto,
+        };
+        if matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_use && !s.in_lava {
+            if let Some(c) = self.ranged(s, t, w, style, gap) {
+                return Some(c);
+            }
+        }
+        if self.draw.take().is_some() {
+            // Changing slots cancels item use if a bystander moves into the line.
+            let mut c = Controls {
+                active: true,
+                ..Default::default()
+            };
+            c.select = Some((s.selected + 1) % 9);
+            self.action = "cancel_draw";
+            return Some(c);
+        }
+        None
+    }
+
+    fn ranged(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, style: Style, gap: f64) -> Option<Controls> {
+        let slot = usable(s, style.name())?;
+        let (speed, charge) = match style {
+            Crossbow => (3.15, 27),
+            Trident => (2.5, 12),
+            _ => (3., if self.mode == Mode::Insane && gap < 12. { 18 } else { 21 }),
+        };
+        let mut flight = gap / speed;
+        for _ in 0..3 {
+            flight = s.eye().distance(t.aabb().center().add(t.vel.scale(flight))) / speed
+        }
+        let aim = t
+            .aabb()
+            .center()
+            .add(t.vel.scale(flight))
+            .add(Vec3::new(0., 0.025 * flight * flight, 0.));
+        if !open(w, s.eye(), aim) || !clear_entity_ray(s, t.id, aim) || !clear_entity_ray(s, t.id, t.aabb().center()) {
+            return None;
+        }
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        self.active = style;
+        self.action = "draw";
+        let aligned = self.aim(s, &mut c, aim);
+        if !select(s, &mut c, slot) {
+            self.draw = None;
+            return Some(c);
+        }
+        if !aligned && self.draw.is_none() {
+            return Some(c);
+        }
+        let (kind, start) = *self.draw.get_or_insert((style, s.tick));
+        if kind != style {
+            self.draw = None;
+            return None;
+        }
+        let elapsed = s.tick.saturating_sub(start);
+        if elapsed < charge || !aligned {
+            c.use_hold = true;
+            if gap < 7. && safe_step(w, s, c.yaw.unwrap(), -1., 0.) {
+                c.forward = -1.
+            }
+        } else if style == Crossbow && elapsed == charge {
+            self.action = "load_crossbow";
+        } else {
+            c.use_click = style == Crossbow;
+            self.action = "release";
+            self.draw = None;
+            self.releases += 1;
+            self.next_use = s.tick + 5;
+        }
+        Some(c)
+    }
+
+    fn place(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
+        let item = match self.style {
+            Cobweb => "cobweb",
+            Fire => "flint_and_steel",
+            Crystal => "end_crystal",
+            _ => return None,
+        };
+        let slot = usable(s, item)?;
+        let cell = t.pos.add(t.vel.horizontal().scale(2.)).block();
+        let step = s.pos.sub(t.pos).horizontal();
+        let (dx, dz) = if step.x.abs() > step.z.abs() {
+            (step.x.signum() as i32, 0)
+        } else {
+            (0, step.z.signum() as i32)
+        };
+        let cells = [cell, cell.offset(dx, 0, dz), cell.offset(-dz, 0, dx), cell.offset(dz, 0, -dx)];
+        for p in cells {
+            let pos = p.bottom_center();
+            if pos.distance(s.pos) < 1.45
+                || pos.distance(s.eye()) > if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 }
+                || !w.block(p).is_some_and(|b| b.is_air())
+                || !w.block(p.down()).is_some_and(|b| b.full() && b.standable())
+                || !open(w, s.eye(), pos.add(Vec3::new(0., 0.01, 0.)))
+                || !clear_entity_ray(s, -1, pos)
+            {
+                continue;
+            }
+            if self.style == Crystal
+                && (!w.block(p.down()).is_some_and(|b| matches!(b.id.as_str(), "obsidian" | "bedrock"))
+                    || !w.block(p.up()).is_some_and(|b| b.is_air())
+                    || !crystal_safe(s, t, w, pos)
+                    || s.entities
+                        .iter()
+                        .any(|e| e.alive && (e.aabb().intersects(&Aabb::block(p)) || e.aabb().intersects(&Aabb::block(p.up())))))
+            {
+                continue;
+            }
+            if self.style == Fire && !fire_safe(s, t, w, p) {
+                continue;
+            }
+            if s.entities.iter().any(|e| e.id != t.id && collidable(e) && e.pos.distance(pos) < 2.) {
+                continue;
+            }
+            let mut c = Controls {
+                active: true,
+                ..Default::default()
+            };
+            self.active = self.style;
+            self.action = "aim_placement";
+            if self.aim(s, &mut c, pos) && select(s, &mut c, slot) {
+                c.use_click = true;
+                self.uses += 1;
+                self.action = "place";
+                self.next_use = s.tick + if self.mode == Mode::Insane { 24 } else { 46 };
+                if self.style == Crystal {
+                    self.crystal = Some((p, s.tick))
+                }
+            }
+            return Some(c);
+        }
+        None
+    }
+
+    fn crystal_followup(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
+        let (p, start) = self.crystal?;
+        if s.tick.saturating_sub(start) > 16 || !crystal_safe(s, t, w, p.bottom_center()) {
+            self.crystal = None;
+            return None;
+        }
+        let crystal = s
+            .entities
+            .iter()
+            .find(|e| e.short_kind() == "end_crystal" && e.alive && e.pos.distance(p.bottom_center()) < 0.7)?;
+        let point = hitbox_contact(
+            &crystal.aabb(),
+            s.eye(),
+            if s.entity_reach > 0. { s.entity_reach.min(3.) } else { 3. },
+            |q| open(w, s.eye(), q) && clear_entity_ray(s, crystal.id, q),
+        )?;
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        self.active = Crystal;
+        self.action = "crystal_followup";
+        if self.aim(s, &mut c, point) {
+            c.attack_click = true;
+            self.crystal = None
+        }
+        Some(c)
+    }
+}
+
+// Only consider a protected position behind a one-block obsidian lip.
+// An exposed flat arena is never accepted for this style.
+fn crystal_safe(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, p: Vec3) -> bool {
+    if s.health + s.absorption < 16.
+        || t.pos.distance(p) > 3.5
+        || p.y < s.pos.y + 0.9
+        || s.pos.distance(p) < 2.5
+        || s.entities
+            .iter()
+            .any(|e| e.id != t.id && (e.is_player || e.tamed || e.custom_named) && e.pos.distance(p) < 12.)
+    {
+        return false;
+    }
+    let low = s.pos.add(Vec3::new(0., 0.35, 0.));
+    let dir = p.sub(low);
+    (1..12).any(|n| {
+        w.block(low.add(dir.scale(n as f64 / 12.)).block())
+            .is_some_and(|b| matches!(b.id.as_str(), "obsidian" | "bedrock"))
+    })
+}
+
+fn fire_safe(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, p: BlockPos) -> bool {
+    if s.in_water || t.pos.distance(p.bottom_center()) > 1.75 || s.pos.distance(p.bottom_center()) < 2. {
+        return false;
+    }
+    for x in -2..=2 {
+        for z in -2..=2 {
+            for y in -1..=2 {
+                if !w.block(p.offset(x, y, z)).is_some_and(|b| {
+                    b.is_air()
+                        || matches!(
+                            b.id.as_str(),
+                            "stone"
+                                | "cobblestone"
+                                | "deepslate"
+                                | "stone_bricks"
+                                | "obsidian"
+                                | "bedrock"
+                                | "sand"
+                                | "dirt"
+                                | "gravel"
+                                | "glass"
+                        )
+                }) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    struct TrustAlice;
+    impl Trust for TrustAlice {
+        fn trusted_player(&self, key: &str) -> bool {
+            key == "alice-uuid"
+        }
+    }
+    fn setup(gap: f64) -> (Sim, Combat) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.entities.push(EntityInfo {
+            id: 1,
+            kind: "minecraft:zombie".into(),
+            uuid: "test-target".into(),
+            health: Some(20.),
+            pos: Vec3::new(0.5, 64., gap + 0.5),
+            height: 1.95,
+            width: 0.6,
+            alive: true,
+            ..Default::default()
+        });
+        let mut b = Combat::default();
+        b.start(CombatOrder {
+            request_id: None,
+            target: TargetSpec::Entity("test-target".into()),
+            continuous: false,
+            started_ms: 0,
+            deadline_ms: None,
+            rounds: 0,
+            kills: 0,
+            allow_aerial: true,
+        });
+        (sim, b)
+    }
+
+    fn step(b: &mut Combat, sim: &Sim) -> Controls {
+        b.tick(&sim.snapshot(), &sim.world, &TrustAlice).unwrap_or_default()
+    }
+
+    #[test]
+    fn profile_update_is_atomic_and_persists_across_rounds() {
+        let (_, mut b) = setup(2.);
+        assert_eq!(b.status_json().s("mode"), Some("legit"));
+        assert!(b.configure(Some("insane"), Some("typo")).is_err());
+        assert_eq!(b.status_json().s("mode"), Some("legit"));
+        b.configure(Some("insane"), Some("axe")).unwrap();
+        assert!(b.configure(Some("invalid"), Some("auto")).is_err());
+        b.stop_all("agent_stopped");
+        assert_eq!(b.status_json().s("mode"), Some("insane"));
+        assert_eq!(b.status_json().s("style"), Some("axe"));
+    }
+
+    #[test]
+    fn legit_turns_before_attacking_and_insane_tracks_immediately() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(2.);
+            sim.yaw = 175.;
+            b.configure(Some(mode), None).unwrap();
+            let c = step(&mut b, &sim);
+            let turn = (c.yaw.unwrap() - sim.yaw).abs();
+            if mode == "legit" {
+                assert_eq!(turn, 34.);
+                assert!(!c.attack_click && !c.jump);
+            } else {
+                assert!(turn > 170.);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_styles_choose_requested_tool_with_fallback() {
+        for mode in ["legit", "insane"] {
+            for (style, index) in [("sword", 1), ("axe", 2), ("mace", 3), ("trident", 4)] {
+                let (mut sim, mut b) = setup(2.5);
+                sim.give(1, "netherite_sword", 1);
+                sim.give(2, "iron_axe", 1);
+                sim.give(3, "mace", 1);
+                sim.give(4, "trident", 1);
+                b.configure(Some(mode), Some(style)).unwrap();
+                let c = step(&mut b, &sim);
+                assert_eq!(c.select, Some(index), "{style}");
+                sim.inventory[index as usize] = None;
+                assert_ne!(step(&mut b, &sim).select, Some(index));
+            }
+        }
+    }
+
+    #[test]
+    fn shield_is_raised_while_cooling_down() {
+        let (mut sim, mut b) = setup(2.);
+        sim.give(0, "diamond_sword", 1);
+        sim.give(40, "shield", 1);
+        b.configure(None, Some("shield")).unwrap();
+        let c = step(&mut b, &sim);
+        assert!(c.use_hold && !c.attack_click);
+        assert_eq!(b.status_json().s("activeStyle"), Some("shield"));
+    }
+
+    #[test]
+    fn melee_and_draw_reject_an_intervening_player() {
+        for d in [2.5, 12.] {
+            let (mut sim, mut b) = setup(d);
+            sim.give(0, if d > 3. { "bow" } else { "diamond_sword" }, 1);
+            sim.give(2, "arrow", 8);
+            sim.entities.push(EntityInfo {
+                id: 2,
+                kind: "minecraft:player".into(),
+                uuid: "alice-uuid".into(),
+                is_player: true,
+                alive: true,
+                pos: Vec3::new(0.5, 64., 1.5),
+                width: 1.,
+                height: 2.,
+                ..Default::default()
+            });
+            for i in 0..35 {
+                sim.tick = i;
+                let c = step(&mut b, &sim);
+                assert!(!c.attack_click && !c.use_hold && !c.attack_hold);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_defense_rechecks_uuid_when_retaining_an_attacker() {
+        let (mut sim, mut b) = setup(2.);
+        b.stop_all("agent_stopped");
+        let mut s = sim.snapshot();
+        s.attacker = Some(1);
+        s.entities[0].is_player = true;
+        assert!(b.choose_target(&s, &TrustAlice).is_some());
+        s.attacker = None;
+        s.entities[0].uuid = "alice-uuid".into();
+        assert!(b.choose_target(&s, &TrustAlice).is_none());
+        sim.entities[0].tamed = true;
+        s = sim.snapshot();
+        s.attacker = Some(1);
+        assert!(b.choose_target(&s, &TrustAlice).is_none());
+    }
+
+    #[test]
+    fn crouching_over_void_does_not_step_back_into_it() {
+        let (mut sim, mut b) = setup(1.);
+        for x in -1..=1 {
+            for y in 60..64 {
+                sim.world.set(BlockPos::new(x, y, -1), "air");
+            }
+        }
+        sim.health = 5.;
+        let c = step(&mut b, &sim);
+        assert_eq!(c.forward, 0.);
+        assert_eq!(b.movement, "avoid_edge");
+    }
+
+    #[test]
+    fn bow_crossbow_and_trident_have_separate_release_sequences() {
+        for mode in ["legit", "insane"] {
+            for (style, hold) in [("bow", 21), ("crossbow", 27), ("trident", 12)] {
+                let (mut sim, mut b) = setup(14.);
+                sim.give(0, style, 1);
+                sim.give(1, "arrow", 8);
+                sim.entities[0].vel = Vec3::new(0.12, 0., 0.);
+                b.configure(Some(mode), Some(style)).unwrap();
+                for tick in 0..hold {
+                    sim.tick = tick;
+                    let c = step(&mut b, &sim);
+                    assert!(c.use_hold && !c.attack_click && c.yaw.unwrap() < 0., "{mode} {style} {tick}");
+                }
+                sim.tick = hold;
+                let release = step(&mut b, &sim);
+                assert!(!release.use_hold && !release.use_click);
+                if style == "crossbow" {
+                    sim.tick += 1;
+                    assert!(step(&mut b, &sim).use_click);
+                }
+                assert_eq!(b.tactics.releases, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_draw_is_cancelled_without_using_another_item() {
+        let (mut sim, mut b) = setup(9.);
+        sim.give(0, "bow", 1);
+        sim.give(1, "arrow", 5);
+        assert!(step(&mut b, &sim).use_hold);
+        sim.world.set(BlockPos::new(0, 65, 3), "stone");
+        sim.tick += 1;
+        let c = step(&mut b, &sim);
+        assert_eq!(c.select, Some(1));
+        assert!(!c.use_click && !c.use_hold && !c.attack_click);
+        assert_eq!(b.tactics.releases, 0);
+    }
+
+    #[test]
+    fn wind_launch_requires_headroom_and_mace() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(2.);
+            sim.give(0, "wind_charge", 4);
+            sim.give(1, "mace", 1);
+            b.configure(Some(mode), Some("mace")).unwrap();
+            sim.pitch = 90.;
+            sim.world.set(BlockPos::new(0, 68, 0), "stone");
+            assert!(!step(&mut b, &sim).use_click);
+            sim.world.set(BlockPos::new(0, 68, 0), "air");
+            sim.yaw = 0.;
+            assert!(step(&mut b, &sim).use_click);
+            assert!(!step(&mut b, &sim).use_click);
+        }
+    }
+
+    #[test]
+    fn utility_placements_use_reachable_top_faces_and_cooldowns() {
+        for mode in ["legit", "insane"] {
+            for (style, item) in [("cobweb", "cobweb"), ("fire", "flint_and_steel")] {
+                let (mut sim, mut b) = setup(3.);
+                sim.pitch = 35.;
+                sim.give(0, item, 2);
+                b.configure(Some(mode), Some(style)).unwrap();
+                let c = step(&mut b, &sim);
+                assert!(c.use_click, "{mode} {style}");
+                assert!(!step(&mut b, &sim).use_click);
+                assert_eq!(b.tactics.uses, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fire_rejects_nearby_wood_and_auto_never_places() {
+        let (mut sim, mut b) = setup(3.);
+        sim.give(0, "flint_and_steel", 1);
+        sim.pitch = 35.;
+        b.configure(Some("insane"), Some("fire")).unwrap();
+        sim.world.set(BlockPos::new(1, 64, 3), "oak_planks");
+        assert!(!step(&mut b, &sim).use_click);
+        sim.world.set(BlockPos::new(1, 64, 3), "air");
+        b.configure(None, Some("auto")).unwrap();
+        assert!(!step(&mut b, &sim).use_click);
+    }
+
+    #[test]
+    fn crystal_requires_cover_and_new_placement_then_observed_entity() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(4.);
+            sim.give(0, "end_crystal", 3);
+            b.configure(Some(mode), Some("crystal")).unwrap();
+            sim.entities[0].pos.y += 1.;
+            assert!(!step(&mut b, &sim).use_click);
+            sim.world.set(BlockPos::new(0, 64, 3), "obsidian");
+            assert!(step(&mut b, &sim).use_click);
+            sim.tick += 1;
+            assert!(!step(&mut b, &sim).attack_click);
+            sim.entities.push(EntityInfo {
+                id: 8,
+                kind: "minecraft:end_crystal".into(),
+                alive: true,
+                pos: Vec3::new(0.5, 65., 3.5),
+                width: 2.,
+                height: 2.,
+                ..Default::default()
+            });
+            sim.tick += 1;
+            assert!(step(&mut b, &sim).attack_click);
+            assert_eq!(b.tactics.action, "crystal_followup");
+        }
+    }
+
+    #[test]
+    fn crystal_suppressed_for_bystanders_and_low_health() {
+        let (mut sim, mut b) = setup(4.);
+        sim.give(0, "end_crystal", 3);
+        b.configure(Some("insane"), Some("crystal")).unwrap();
+        sim.entities[0].pos.y += 1.;
+        sim.world.set(BlockPos::new(0, 64, 3), "obsidian");
+        sim.health = 12.;
+        assert!(!step(&mut b, &sim).use_click);
+        sim.health = 20.;
+        sim.entities.push(EntityInfo {
+            id: 2,
+            alive: true,
+            is_player: true,
+            pos: Vec3::new(3., 64., 4.),
+            ..Default::default()
+        });
+        assert!(!step(&mut b, &sim).use_click);
+    }
+
+    #[test]
+    fn gliding_boost_requires_aerial_order_clear_path_and_cooldown() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(22.);
+            sim.give(38, "elytra", 1);
+            sim.give(0, "firework_rocket", 3);
+            b.configure(Some(mode), Some("elytra")).unwrap();
+            let mut s = sim.snapshot();
+            s.gliding = true;
+            s.on_ground = false;
+            b.order.as_mut().unwrap().allow_aerial = false;
+            assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().use_click);
+            b.order.as_mut().unwrap().allow_aerial = true;
+            sim.world.set(BlockPos::new(0, 65, 4), "stone");
+            assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().use_click);
+            sim.world.set(BlockPos::new(0, 65, 4), "air");
+            assert!(b.tick(&s, &sim.world, &TrustAlice).unwrap().use_click);
+            assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().use_click);
+        }
+    }
+
+    #[test]
+    fn emergency_meal_requires_observed_consumption_and_safe_separation() {
+        let (mut sim, mut b) = setup(9.);
+        sim.health = 6.;
+        sim.give(0, "golden_apple", 2);
+        assert!(step(&mut b, &sim).use_hold);
+        assert_eq!(b.tactics.action, "recover");
+        assert_eq!(b.tactics.meals, 0);
+        sim.tick = 32;
+        sim.give(0, "golden_apple", 1);
+        assert!(!step(&mut b, &sim).use_hold);
+        assert_eq!(b.tactics.meals, 1);
+        sim.tick = 120;
+        assert!(step(&mut b, &sim).use_hold);
+        sim.entities[0].pos.z = 2.5;
+        assert!(!step(&mut b, &sim).use_hold);
+        assert_eq!(b.tactics.meals, 1);
+    }
+
+    #[test]
+    fn incoming_projectile_triggers_a_response_without_changing_target() {
+        let (mut sim, mut b) = setup(10.);
+        sim.give(40, "shield", 1);
+        sim.entities.push(EntityInfo {
+            id: 7,
+            kind: "minecraft:arrow".into(),
+            alive: true,
+            pos: Vec3::new(0.5, 65.5, 6.),
+            vel: Vec3::new(0., 0., -1.3),
+            ..Default::default()
+        });
+        let c = step(&mut b, &sim);
+        assert!(c.use_hold && c.strafe != 0. && !c.attack_click);
+        assert_eq!(b.tactics.action, "projectile_block");
+        assert_eq!(b.target_id, Some(1));
+        sim.inventory[40] = None;
+        assert_ne!(step(&mut b, &sim).strafe, 0.);
+        assert_eq!(b.tactics.action, "projectile_dodge");
+        sim.entities[1].vel.z = 1.3;
+        step(&mut b, &sim);
+        assert_eq!(b.tactics.dodges, 2);
+    }
+
+    #[test]
+    fn deadline_stops_continuous_order_even_without_target() {
+        let (mut sim, mut b) = setup(2.);
+        sim.entities.clear();
+        b.order.as_mut().unwrap().continuous = true;
+        b.order.as_mut().unwrap().deadline_ms = Some(100);
+        sim.tick = 2;
+        assert!(!step(&mut b, &sim).active);
+        assert!(!b.engaged());
+    }
+}

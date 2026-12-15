@@ -247,7 +247,7 @@ impl TotemPolicy {
         if self.safe_since == 0 {
             self.safe_since = now_ms.max(1);
         }
-        now_ms - self.safe_since < 3000
+        now_ms.saturating_sub(self.safe_since) < 3000
     }
 }
 
