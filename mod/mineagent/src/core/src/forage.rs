@@ -32,6 +32,7 @@ struct Source {
     tick: u64,
     at: Vec3,
     animal: Option<String>,
+    food_drop: &'static str,
     old_drops: Vec<i32>,
     attempts: u8,
     uses: u8,
@@ -219,7 +220,7 @@ fn cook(s: &Snapshot) -> Option<Action> {
 
 // Horizon reports the live bounding box, not an age flag. Exclude undersized,
 // unknown, custom named, hostile or pet entities before considering distance.
-fn prey(e: &EntityInfo, can_cook: bool) -> Option<(&'static str, u32)> {
+fn prey(s: &Snapshot, e: &EntityInfo, can_cook: bool) -> Option<(&'static str, u32)> {
     let (drop, worth, width, height) = match e.short_kind() {
         "cow" => ("beef", 8, 0.85, 1.32),
         "pig" => ("porkchop", 8, 0.85, 0.85),
@@ -245,7 +246,7 @@ fn prey(e: &EntityInfo, can_cook: bool) -> Option<(&'static str, u32)> {
     {
         return None;
     }
-    Some((drop, worth))
+    workshop::can_accept(s, &Item::new(drop, 1)).then_some((drop, worth))
 }
 
 fn same_id(a: &str, b: &str) -> bool {
@@ -256,19 +257,18 @@ fn same_id(a: &str, b: &str) -> bool {
         .eq(b.bytes().filter(|c| *c != b'-').map(normalize))
 }
 
-fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
+fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<(&'a EntityInfo, &'static str)> {
     let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
     let mut candidates: Vec<_> = s
         .entities
         .iter()
         .filter_map(|e| {
-            let (drop, value) = prey(e, can_cook)?;
+            let (drop, value) = prey(s, e, can_cook)?;
             let d = e.pos.distance(s.pos);
             if d > 32.
                 || near_threat(s, e.pos)
                 || !safe(w, e.pos.block())
                 || same_id(&e.uuid, &s.player_uuid)
-                || !workshop::can_accept(s, &Item::new(drop, 1))
                 || s.players.iter().any(|(id, _)| same_id(id, &e.uuid))
                 || s.entities.iter().any(|other| {
                     !std::ptr::eq(e, other)
@@ -291,27 +291,27 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
             {
                 return None;
             }
-            Some((e, d - value as f64 * 0.4))
+            Some((e, d - value as f64 * 0.4, drop))
         })
         .collect();
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     // Keep a walk to a feeding ground separate from permission to swing.
     // Long approaches can go around trees or hills. At close range require
     // a fresh direct sightline and a safe pursuit on observed terrain.
-    for (e, _) in candidates.iter().take(8) {
+    for &(e, _, drop) in candidates.iter().take(8) {
         if line_of_sight(w, s.eye(), e.eye()) && approach(s, w, e.pos) {
-            return Some(e);
+            return Some((e, drop));
         }
     }
     let ctx = dry_context(w);
-    for (e, _) in candidates
+    for (e, _, drop) in candidates
         .into_iter()
-        .filter(|(e, _)| e.pos.distance(s.pos) > 5.)
+        .filter(|(e, _, _)| e.pos.distance(s.pos) > 5.)
         .take(3)
     {
         let plan = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(e.pos.block()), 420);
         if safe_route(s, w, &plan) {
-            return Some(e);
+            return Some((e, drop));
         }
     }
     None
@@ -321,7 +321,11 @@ pub(crate) fn hunt_available(s: &Snapshot, w: &dyn BlockView) -> bool {
     s.health >= 6. && !near_threat(s, s.pos) && hunt(s, w).is_some()
 }
 
-fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(BlockPos, BlockPos)> {
+fn berries(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    skip: Option<BlockPos>,
+) -> Option<(BlockPos, BlockPos, &'static str)> {
     let feet = s.feet();
     let mut best = None;
     // Fixed local survey, only on a mission decision, never per render frame.
@@ -360,14 +364,14 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
                     let gap = if feet.dist_sqr(p) > 49 { 2 } else { 1 };
                     let side = p.offset(dx * gap, 0, dz * gap);
                     let dist = feet.dist_sqr(side);
-                    if best.is_none_or(|(_, _, old)| dist < old) && approach(s, w, side.bottom_center()) {
-                        best = Some((p, side, dist));
+                    if best.is_none_or(|(_, _, _, old)| dist < old) && approach(s, w, side.bottom_center()) {
+                        best = Some((p, side, fruit, dist));
                     }
                 }
             }
         }
     }
-    best.map(|(p, side, _)| (p, side))
+    best.map(|(p, side, fruit, _)| (p, side, fruit))
 }
 
 fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
@@ -513,7 +517,7 @@ impl Forage {
             .entities
             .iter()
             .filter(|e| {
-                prey(e, can_cook).is_some()
+                prey(s, e, can_cook).is_some()
                     // A rabbit beyond hunting range can lead us in circles
                     // across an entire dune while the wood goal is pending.
                     && !(desert && e.short_kind() == "rabbit" && e.pos.distance_sqr(s.pos) > 32. * 32.)
@@ -650,12 +654,13 @@ impl Forage {
         Some(p)
     }
 
-    fn remember(&mut self, s: &Snapshot, at: Vec3, animal: Option<String>) {
+    fn remember(&mut self, s: &Snapshot, at: Vec3, animal: Option<String>, food_drop: &'static str) {
         self.source = Some(Source {
             dimension: s.dimension.clone(),
             tick: s.tick,
             at,
             animal,
+            food_drop,
             attempts: 0,
             uses: 0,
             old_drops: s
@@ -706,7 +711,7 @@ impl Forage {
         {
             return None;
         }
-        if source.attempts >= 2 || s.inventory.iter().take(36).all(Option::is_some) {
+        if source.attempts >= 2 || !workshop::can_accept(s, &Item::new(source.food_drop, 1)) {
             return None;
         }
         // The client doesn't expose item stack IDs here. Only collect newly
@@ -807,7 +812,7 @@ impl Forage {
             .as_ref()
             .filter(|r| r.animal.is_none() && r.uses >= 3)
             .map(|r| r.at.block());
-        if let Some((p, side)) = berries(s, w, skip) {
+        if let Some((p, side, fruit)) = berries(s, w, skip) {
             if !interact::reachable(s, p) || s.feet().dist_sqr(p) > 4 {
                 if s.health < 6. || side == s.feet() {
                     return None;
@@ -822,7 +827,7 @@ impl Forage {
                 .as_ref()
                 .is_none_or(|r| r.animal.is_some() || r.at.block() != p)
             {
-                self.remember(s, p.center(), None);
+                self.remember(s, p.center(), None, fruit);
             }
             if let Some(source) = self.source.as_mut() {
                 source.uses += 1;
@@ -832,11 +837,11 @@ impl Forage {
         if s.health < 6. {
             return None;
         }
-        let animal = hunt(s, w)?;
+        let (animal, drop) = hunt(s, w)?;
         if animal.pos.distance(s.pos) > 5. {
             return Some(walk(animal.pos.block(), 3.));
         }
-        self.remember(s, animal.pos, Some(animal.uuid.clone()));
+        self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
         Some((
             "combat.start_entity".into(),
             Json::obj()
@@ -882,12 +887,16 @@ mod tests {
     #[test]
     fn visible_adult_hunt_is_exact_bounded_and_never_continuous() {
         let (mut s, w) = fixture();
-        for kind in ["cow", "pig", "sheep", "rabbit"] {
+        for (kind, name, width, height) in [
+            ("cow", "Cow", 0.9, 1.4),
+            ("pig", "Pig", 0.9, 0.9),
+            ("sheep", "Sheep", 0.9, 1.3),
+            ("rabbit", "Rabbit", 0.4, 0.5),
+        ] {
             let mut target = entity(kind, 22, 3);
-            if kind == "rabbit" {
-                target.width = 0.4;
-                target.height = 0.5;
-            }
+            target.name = Some(name.into());
+            target.width = width;
+            target.height = height;
             s.entities = vec![target];
             let (tool, args) = decision(&s, &w).unwrap();
             assert_eq!(tool, "combat.start_entity");
@@ -1048,6 +1057,31 @@ mod tests {
         assert!(f.next(&s, &w).is_none());
         s.inventory[0] = Some(Item::new("beef", 1));
         assert_eq!(f.next(&s, &w).unwrap().0, "player.eat");
+    }
+
+    #[test]
+    fn full_storage_only_follows_and_collects_food_that_can_stack() {
+        let (mut s, w) = fixture();
+        s.inventory[..36].fill(Some(Item::new("cobblestone", 64)));
+        let mut cow = entity("cow", 5, -54);
+        cow.name = Some("Cow".into());
+        s.entities.push(cow);
+        let mut f = Forage::default();
+        let blocked = f.frontier(&s, &w, 0, 16., None).unwrap();
+        s.entities.clear();
+        assert_eq!(Forage::default().frontier(&s, &w, 0, 16., None), Some(blocked));
+
+        s.entities.push(entity("cow", 5, 4));
+        assert!(!hunt_available(&s, &w));
+        s.inventory[0] = Some(Item::new("beef", 63));
+        s.food = 20;
+        assert_eq!(f.next(&s, &w).unwrap().0, "combat.start_entity");
+        s.entities[0].alive = false;
+        s.entities.push(entity("item", 6, 4));
+        s.inventory[0] = Some(Item::new("beef", 64));
+        assert!(f.next(&s, &w).is_none());
+        s.inventory[0] = Some(Item::new("beef", 63));
+        assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
     }
 
     #[test]
@@ -1394,10 +1428,15 @@ mod tests {
         let (mut s, w) = fixture();
         let mut f = Forage::default();
         let first = f.frontier(&s, &w, 0, 16., None).unwrap();
-        assert_eq!(first, s.feet().offset(16, 0, 0));
-        s.pos = s.feet().offset(6, 0, 0).bottom_center();
+        // Rounding radial samples can favor a diagonal on flat ground.
+        // Interrupt the actual leg, then supply a conflicting heading.
+        let outbound = first.bottom_center().sub(s.pos).normalize();
+        s.pos = s.pos.add(outbound.scale(6.)).block().bottom_center();
+        assert!(s.feet().dist_sqr(first) > 4);
         let next = f.frontier(&s, &w, 4, 16., None).unwrap();
-        assert_eq!(next, s.feet().offset(16, 0, 0));
+        let resumed = next.bottom_center().sub(s.pos);
+        assert!(resumed.dot(outbound) > 14., "{first:?} {next:?}");
+        assert!(resumed.normalize().dot(outbound) > 0.98, "{first:?} {next:?}");
     }
 
     #[test]
