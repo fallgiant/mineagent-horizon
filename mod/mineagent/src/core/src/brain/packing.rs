@@ -245,6 +245,16 @@ impl Packing {
 }
 
 impl Brain {
+    fn discard_spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> bool {
+        let Some(index) = self.packing.spoil(args, s, free) else {
+            return false;
+        };
+        self.pending_inventory.push_back(InvOp::Throw { index, all: true });
+        self.event("packing_discard_requested", Json::obj()
+            .with("item", s.item(index).unwrap().id.as_str()).with("slot", index).with("count", 64));
+        true
+    }
+
     pub(super) fn pack_supplies(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
         if args.s("goal") != Some("dragon")
             || args.b("pinnedGather") != Some(true)
@@ -252,7 +262,6 @@ impl Brain {
             || !s.on_ground
             || s.creative
             || s.dead
-            || s.health < 14.
             || s.food <= 14
             || s.screen_open
             || s.menu.is_some()
@@ -270,6 +279,12 @@ impl Brain {
             return false;
         }
         let free = (0..36).filter(|&j| s.item(j).is_none()).count();
+        // With no room to pick up food, an injured player can get stuck
+        // below the packing threshold. Only free one slot, then resume foraging.
+        if s.health < 14. {
+            let retreat = args.f("retreatHealth").unwrap_or(9.).clamp(9., 20.) as f32;
+            return free == 0 && s.health > retreat && self.discard_spoil(args, s, free);
+        }
         self.packing.reconcile(s);
         if free <= 3
             && let Some(ops) = self.packing.merge(s)
@@ -283,10 +298,7 @@ impl Brain {
             self.event("packing_offhand_requested", Json::obj().with("free", free as u32));
             return true;
         }
-        if let Some(index) = self.packing.spoil(args, s, free) {
-            self.pending_inventory.push_back(InvOp::Throw { index, all: true });
-            self.event("packing_discard_requested", Json::obj()
-                .with("item", s.item(index).unwrap().id.as_str()).with("slot", index).with("count", 64));
+        if self.discard_spoil(args, s, free) {
             return true;
         }
         if s.millis < self.packing.craft_after {
@@ -341,6 +353,53 @@ mod tests {
         s.millis += 5001;
         s.inventory[9] = None;
         assert_eq!(pack.spoil(&args, &s, 1), None);
+    }
+
+    #[test]
+    fn healthy_campaign_reports_a_queued_drop_before_continuing_work() {
+        let mut s = full();
+        s.inventory[9..13].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[34..36].fill(None);
+        let args = Json::obj()
+            .with("goal", "dragon")
+            .with("pinnedGather", true)
+            .with("freshWorld", true)
+            .with("discardSurplus", true);
+        let mut b = Brain::new("test", "epoch".into());
+        assert!(b.pack_supplies(&args, &s, &GridWorld::flat()));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw { index: 9, all: true }));
+    }
+
+    #[test]
+    fn full_pit_pack_can_make_one_food_slot_while_recovering() {
+        let mut s = full();
+        s.health = 10.38;
+        s.food = 15;
+        s.inventory[9..12].fill(Some(Item::new("cobbled_deepslate", 64)));
+        s.inventory[12] = Some(Item::new("cobbled_deepslate", 20));
+        s.inventory[13..20].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[20] = Some(Item::new("cobblestone", 32));
+        s.inventory[21] = Some(Item::new("leather", 2));
+        s.inventory[22..24].fill(Some(Item::new("sand", 20)));
+        let mut b = Brain::new("test", "epoch".into());
+        let w = GridWorld::flat();
+        let args = Json::obj().with("goal", "dragon").with("pinnedGather", true);
+        assert!(!b.pack_supplies(&args.clone().with("freshWorld", true), &s, &w));
+        assert!(!b.pack_supplies(&args.clone().with("discardSurplus", true), &s, &w));
+        let args = args.with("freshWorld", true).with("discardSurplus", true);
+        assert!(!b.pack_supplies(&args.clone().with("retreatHealth", 11), &s, &w));
+        s.health = 9.;
+        assert!(!b.pack_supplies(&args, &s, &w));
+        s.health = 10.38;
+        s.on_fire = true;
+        assert!(!b.pack_supplies(&args, &s, &w));
+        s.on_fire = false;
+        assert!(b.pack_supplies(&args, &s, &w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw { index: 13, all: true }));
+        assert!(b.pending_inventory.is_empty());
+        s.inventory[13] = None;
+        s.millis += 5001;
+        assert!(!b.pack_supplies(&args, &s, &w));
     }
 
     #[test]
