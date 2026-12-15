@@ -10,6 +10,7 @@ use crate::{
     workshop,
 };
 
+mod desert;
 mod fields;
 mod trees;
 
@@ -18,6 +19,8 @@ type Action = (String, Json);
 #[derive(Default)]
 pub struct Forage {
     source: Option<Source>,
+    desert: desert::Survey,
+    previous_origin: Option<BlockPos>,
     surveys: std::collections::VecDeque<BlockPos>,
     survey_dimension: String,
     last_choice: Option<BlockPos>,
@@ -47,6 +50,7 @@ fn walk(p: BlockPos, radius: f64) -> Action {
             .with("allowPlace", false)
             .with("allowWater", false)
             .with("allowParkour", false)
+            .with("allowSprint", false)
             .with("maxFall", 1)
             .with("avoidHostiles", true),
     )
@@ -384,6 +388,8 @@ impl Forage {
         if self.survey_dimension != s.dimension {
             self.survey_dimension.clone_from(&s.dimension);
             self.surveys.clear();
+            self.desert = desert::Survey::default();
+            self.previous_origin = None;
             self.last_choice = None;
             self.bearing = None;
         }
@@ -410,6 +416,15 @@ impl Forage {
             return None;
         }
         self.record_survey(s);
+        let desert = w
+            .block(origin.down())
+            .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
+        let previous = self.previous_origin.replace(origin);
+        if desert && let Some(q) = self.desert.leg(s, w, span, &self.surveys) {
+            self.last_choice = Some(q);
+            self.bearing = Some(q.bottom_center().sub(origin.bottom_center()).horizontal().normalize());
+            return Some(q);
+        }
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
         let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
@@ -418,6 +433,9 @@ impl Forage {
             .iter()
             .filter(|e| {
                 prey(e, can_cook).is_some()
+                    // A rabbit beyond hunting range can lead us in circles
+                    // across an entire dune while the wood goal is pending.
+                    && !(desert && e.short_kind() == "rabbit" && e.pos.distance_sqr(s.pos) > 32. * 32.)
                     && e.pos.distance_sqr(s.pos) <= 80. * 80.
                     && (e.pos.y - s.pos.y).abs() < 15.
                     && !near_threat(s, e.pos)
@@ -425,12 +443,13 @@ impl Forage {
             })
             .min_by_key(|e| e.pos.block().dist_sqr(origin))
             .map(|e| e.pos);
-        let desert = w
-            .block(origin.down())
-            .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
         // Hold the original bearing through switchbacks and short legs.
         // Replacing it with every local detour can trace a loop around a ridge.
-        if self.last_choice.is_some_and(|p| p.dist_sqr(origin) > 4) {
+        // The campaign periodically interrupts a long leg to resurvey.
+        // Keep the bearing when we are still making progress toward it.
+        let partial = desert && previous.is_some_and(|prev|
+            self.last_choice.is_some_and(|p| origin.dist_sqr(p) < prev.dist_sqr(p)));
+        if !partial && self.last_choice.is_some_and(|p| p.dist_sqr(origin) > 4) {
             self.bearing = None;
         }
         let direction = self.bearing;
@@ -506,6 +525,11 @@ impl Forage {
                         let distance = previous.bottom_center().sub(d).horizontal_length();
                         cost += (24. - distance).max(0.).powi(2);
                     }
+                    if desert {
+                        // Prefer traversing a contour to repeated jumps up
+                        // steep ridges, particularly on a depleted food bar.
+                        cost += f64::from(dy.max(0)) * if s.food <= 14 { 13. } else { 6. };
+                    }
                     if let Some(animal) = herd {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
                     }
@@ -523,11 +547,18 @@ impl Forage {
             }
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let ctx = dry_context(w);
+        let mut ctx = dry_context(w);
+        if desert {
+            ctx.allow_sprint = false;
+        }
         // Reserve checks for shorter legs. A narrow dune or loaded edge
         // may have no path to any of the highly scored distant waypoints.
         let mut checked = [0u8; 3];
-        for (_, p) in candidates {
+        let mut best: Option<(f64, BlockPos)> = None;
+        for (cost, p) in candidates {
+            if best.is_some_and(|(score, _)| cost >= score) {
+                break;
+            }
             let radius = p.bottom_center().sub(origin.bottom_center()).horizontal_length();
             let tier = if radius > 12. {
                 0
@@ -542,14 +573,20 @@ impl Forage {
             checked[tier] += 1;
             let path = crate::path::plan(&ctx, origin, &crate::path::Goal::Block(p), 360);
             if safe_route(s, w, &path) {
-                self.bearing.get_or_insert_with(|| {
-                    p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
-                });
-                self.last_choice = Some(p);
-                return Some(p);
+                // A ridge between two level endpoints still costs hunger.
+                let jumps = path.moves.iter().filter(|m| m.to.y > m.from.y).count();
+                let score = cost + if desert && s.food <= 14 { 12. * jumps as f64 } else { 0. };
+                if best.is_none_or(|(prev, _)| score < prev) {
+                    best = Some((score, p));
+                }
             }
         }
-        None
+        let (_, p) = best?;
+        self.bearing.get_or_insert_with(|| {
+            p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
+        });
+        self.last_choice = Some(p);
+        Some(p)
     }
 
     fn remember(&mut self, s: &Snapshot, at: Vec3, animal: Option<String>) {
