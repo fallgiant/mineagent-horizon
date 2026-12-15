@@ -641,6 +641,19 @@ impl<'a> Survey<'a> {
             })
     }
 
+    // A cooked sheep and a second raw mutton fund the ordinary iron
+    // scout. In that narrow window prefer one reversible timber stop to
+    // descending without boards and burning the last handles for one ore.
+    // nutrition counts raw food at its edible value and excludes chicken.
+    fn timber_meal_ready(&self) -> bool {
+        let ready = self.prepared_food();
+        ready >= TRAVEL_MINIMUM || (ready >= 6 && self.nutrition >= TRAVEL_MINIMUM
+            && self.s.health >= 20. && self.s.food == 20 && self.tier == 2
+            && self.count("log") + self.count("planks") == 0
+            && self.s.count("stick") <= 2 && self.s.count("coal") + self.s.count("charcoal") == 0
+            && self.s.count("crafting_table") > 0 && self.s.count("furnace") > 0)
+    }
+
     // The first mine can be dozens of levels below its supply trees.
     // Check a small surface ring outside arm's reach before committing.
     // Aim at an exact trunk base, prove both dry walks and forbid route edits.
@@ -648,7 +661,7 @@ impl<'a> Survey<'a> {
         let s = self.s;
         let f = s.feet();
         let w = self.world;
-        if f.y < 48 || s.health < 18. || s.food < 18 || self.prepared_food() < TRAVEL_MINIMUM
+        if f.y < 48 || s.health < 18. || s.food < 18 || !self.timber_meal_ready()
             || s.creative || s.gliding || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
             || (2..=6).any(|y| w.block(f.offset(0,y,0)).is_none_or(|b| !b.passable() && !b.id.ends_with("_leaves")))
         { return None; }
@@ -1851,7 +1864,7 @@ impl<'a> Survey<'a> {
             // timber already falls short of its board and fuel reserve.
             // Keep the ore for the armor load and check supplies before
             // the next scout. A funded shield still takes priority.
-            let short_wood = self.can_cast && self.prepared_food() >= TRAVEL_MINIMUM
+            let short_wood = self.can_cast && self.timber_meal_ready()
                 && s.health >= 18. && s.food >= 18 && s.count("crafting_table") > 0 && s.count("furnace") > 0
                 && self.count("planks") + 4 * self.count("log") < self.shield_board_budget()
                 && !s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
@@ -3645,6 +3658,40 @@ mod tests {
         for flag in ["freshWorld","fastStart"] {
             assert_eq!(next(&go(&s,&w,a.clone().with(flag,false))).s("tool"),Some("furnace.smelt"));
         }
+    }
+
+    #[test]
+    fn last_handles_and_a_mixed_sheep_meal_favor_local_timber_over_an_unusable_ingot() {
+        let (mut s, mut w, a) = underfunded_lake_departure();
+        s.inventory[2] = Some(Item::new("cooked_mutton", 1));
+        s.inventory[6] = None;
+        s.inventory[7] = Some(Item::new("mutton", 1));
+        s.inventory[8] = None;
+        let scout = go(&s, &w, a.clone());
+        assert_eq!(next(&scout).s("kind"), Some("scout"), "{scout}");
+        let root = s.feet().offset(7, 0, 1);
+        w.set(root.down(), "grass_block");
+        w.set(root, "acacia_log");
+        w.set(root.up(), "acacia_log");
+        for ore in [0, 1] {
+            s.inventory[6] = (ore > 0).then(|| Item::new("raw_iron", ore));
+            let p = go(&s, &w, a.clone());
+            assert_eq!(next(&p).b("departureSupply"), Some(true), "{p}");
+            assert_eq!(next(&p).get("observedAt"), Some(&Json::from(root.arr())));
+            assert_eq!(next(&p).b("noTerrainEdits"), Some(true));
+        }
+        let mut vein = w.clone();
+        let iron = s.feet().offset(2, 0, 0);
+        vein.set(iron, "iron_ore");
+        let p = go(&s, &vein, a.clone());
+        assert_eq!(next(&p).get("observedAt"), Some(&Json::from(iron.arr())), "{p}");
+        // No second approach after one log, no reliance on unsafe meat.
+        s.inventory[6] = None;
+        s.inventory[8] = Some(Item::new("acacia_log", 1));
+        assert_ne!(next(&go(&s, &w, a.clone())).b("departureSupply"), Some(true));
+        s.inventory[8] = None;
+        s.inventory[7] = Some(Item::new("chicken", 1));
+        assert_ne!(next(&go(&s, &w, a)).b("departureSupply"), Some(true));
     }
 
     #[test]
