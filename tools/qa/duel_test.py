@@ -25,6 +25,34 @@ class DuelTest(unittest.TestCase):
                 self.assertNotIn('HORIZON_SESSION_FILE', env)
                 self.assertEqual(Path(env['HOME']), Path(tmp) / name)
 
+    def test_only_candidate_gets_private_display(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('duel.subprocess.Popen') as spawn, \
+                patch('duel.private_display', return_value={'WAYLAND_DISPLAY': '/desk/wayland-4'}) as desk:
+            for name in duel.NAMES:
+                duel.launch(Path(tmp), name, Path('/fake-build'), agent_display=True)
+                argv = spawn.call_args.args[0]
+                env = spawn.call_args.kwargs['env']
+                self.assertEqual('--headless' in argv, name == duel.NAMES[0])
+                self.assertEqual('WAYLAND_DISPLAY' in env, name == duel.NAMES[1])
+                self.assertEqual(env['XDG_RUNTIME_DIR'], str(duel.mq.RUN.parent))
+                self.assertEqual(Path(env['HOME']), Path(tmp)/name)
+            desk.assert_called_once_with()
+            self.assertIn('--width', argv)
+            self.assertEqual(env['WAYLAND_DISPLAY'], '/desk/wayland-4')
+
+    def test_visible_duel_audit(self):
+        with patch.object(duel.mq, 'ctl', return_value=dict(last=18)) as ctl:
+            self.assertEqual(duel.watch_events(), 18)
+            ctl.assert_called_once_with('events', instance=duel.NAMES[1], timeout=5)
+            ctl.return_value = dict(last=19, events=[dict(seq=19, event='world')])
+            self.assertEqual(duel.watch_events(18), 19)
+            for response in (dict(last=19, events=[dict(seq=19, event='user-input')]),
+                             dict(last=20, events=[dict(seq=20, event='world')]),
+                             dict(last=19, events=[]), dict(error='unavailable')):
+                ctl.return_value = response
+                with self.assertRaises(RuntimeError):
+                    duel.watch_events(18)
+
     def test_eula_gate(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(duel, 'ROOT', Path(tmp)), \
                 patch('duel.build'), patch('duel.subprocess.Popen') as spawn:
@@ -90,9 +118,9 @@ class DuelTest(unittest.TestCase):
 
     def test_offline_comparison_crosses_modes_and_rejects_mismatches(self):
         a, b = duel.NAMES
-        def write(path, modes, locked=False):
+        def write(path, modes, locked=False, visible=False):
             cfg = dict(command='run', a='old', b='new', modes=modes,
-                       pairs=1, seconds=15, scenarios=['web-rush'], kits=None)
+                       pairs=1, seconds=15, scenarios=['web-rush'], kits=None, agent_display=visible)
             if locked:
                 digest = duel.lock_plan(path, argparse.Namespace(**cfg), list(duel.schedule(Mock(**cfg))))
             else:
@@ -108,6 +136,8 @@ class DuelTest(unittest.TestCase):
                                  players=players, pair=pair, seconds=6, start_skew_ms=.1))
                 if locked:
                     rows[-1].update(plan_sha256=digest, arena=duel.arena(trial))
+                    if visible:
+                        rows[-1]['display_events'] = [len(rows)-1, len(rows)]
             (path / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
             return rows
 
@@ -155,6 +185,16 @@ class DuelTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'plan mismatch'):
                 duel.compare(left, right)
 
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            left, right = Path(first), Path(second)
+            write(left, ['legit', 'insane'], locked=True, visible=True)
+            rows = write(right, ['insane', 'legit'], locked=True, visible=True)
+            self.assertEqual(duel.compare(left, right)['rendered_client'], b)
+            rows[-1]['display_events'] = [0, 1]
+            (right / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            with self.assertRaisesRegex(RuntimeError, 'Broken display event audit'):
+                duel.compare(left, right)
+
     def test_preflight_plan_is_exclusive_and_binds_roles(self):
         cfg = argparse.Namespace(command='run', a='old', b='new', pairs=1, seconds=30,
                                  modes=['insane', 'legit'], scenarios=['crystal-ledge', 'elytra-dive'],
@@ -167,6 +207,9 @@ class DuelTest(unittest.TestCase):
         self.assertEqual({f['arena'] for f in data['fixtures']}, {'obsidian-ledge', 'stone-drop'})
         self.assertEqual(data['fixtures'][0]['players'][duel.NAMES[1]]['spawn'][1], 101)
         self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan[::-1])[1])
+        cfg.agent_display = True
+        self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan)[1])
+        cfg.agent_display = False
         cfg.modes.reverse()
         self.assertEqual(digest, duel.benchmark_plan(cfg, plan)[1])
         with tempfile.TemporaryDirectory() as tmp:

@@ -17,6 +17,7 @@ import time
 import uuid
 
 import mq
+from qa_display import private_display
 
 ROOT = Path.home() / '.local/state/horizon-duels'
 VERSIONS = Path.home() / '.local/share/horizon-launcher/versions'
@@ -298,18 +299,37 @@ def parse_scores(out):
     return scores
 
 
-def launch(path, name, folder):
+def launch(path, name, folder, agent_display=False):
     home = path / name
     home.mkdir()
     env = dict(HOME=str(home), INST_DIR=str(home), MINEAGENT_INSTANCE=name,
                HORIZON_HOME=str(home), XDG_RUNTIME_DIR=str(mq.RUN.parent),
                LD_LIBRARY_PATH=str(folder), PATH='/usr/bin', LANG='C.UTF-8')
+    graphics = ['--headless']
+    if agent_display and name == NAMES[1]:
+        env.update(private_display())
+        graphics = ['--width', '854', '--height', '480']
     with (home / 'client.log').open('w') as log:
         return subprocess.Popen(
-            [folder / 'horizon-client', '--headless', '--no-pause', '--game-dir', home,
+            [folder / 'horizon-client', *graphics, '--no-pause', '--game-dir', home,
              '--resources', RESOURCES, '--render-distance', '5', '--name', name,
              '--control-socket', mq.RUN / f'{name}.control.sock', '--server', ADDRESS],
             cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+
+def watch_events(previous=None):
+    """Reject manual intervention on the visible client, including between bouts."""
+    args = () if previous is None else ('--since', previous)
+    reply = mq.ctl('events', *args, instance=NAMES[1], timeout=5)
+    require(isinstance(reply, dict) and reply.get('ok', True) and not reply.get('error')
+            and type(reply.get('last')) is int and reply['last'] >= 0, 'Missing display events')
+    if previous is not None:
+        for event in reply['events']:
+            previous += 1
+            require(event['seq'] == previous, 'Display event gap')
+            require(event['event'] != 'user-input', 'Manual intervention during visible duel')
+        require(previous == reply['last'], 'Missing display event evidence')
+    return reply['last']
 
 
 def call(name, tool, **args):
@@ -712,6 +732,8 @@ def benchmark_plan(cfg, schedule_rows):
                 server_properties_sha256=hashlib.sha256(PROPERTIES.encode()).hexdigest(),
                 loadouts={k: {slot: [item, STACKS.get(item, 1)] for slot, item in KITS[k].items()}
                           for k in sorted({k for _, trial, _ in schedule_rows for k in trial.kits})})
+    if getattr(cfg, 'agent_display', False):
+        data['rendered_client'] = NAMES[1]
     payload = (json.dumps(data, sort_keys=True, allow_nan=False, indent=2) + '\n').encode()
     return payload, hashlib.sha256(payload).hexdigest()
 
@@ -754,7 +776,15 @@ def read_run(path):
     rows = [json.loads(l) for l in (folder / 'results.jsonl').read_text().splitlines()]
     expected = list(schedule(cfg))
     require(len(rows) == len(expected) and rows, 'Incomplete or extra bouts')
-    verify_plan(folder, cfg, rows, expected)
+    digest = verify_plan(folder, cfg, rows, expected)
+    if getattr(cfg, 'agent_display', False):
+        require(digest, 'Missing visible duel plan')
+        previous = None
+        for row in rows:
+            start, end = row['display_events']
+            require(type(start) is int and type(end) is int and 0 <= start <= end
+                    and (previous is None or previous == start), 'Broken display event audit')
+            previous = end
     for index, ((pair, trial, sides), row) in enumerate(zip(expected, rows)):
         players = row['players']
         check_metrics(trial, players)
@@ -813,6 +843,7 @@ def compare(first, second):
                                   for label in sorted({r['scenario'] for r in left})},
                 plan_sha256=digest,
                 scenario_arenas={r['scenario']: r['arena'] for r in left} if digest else None,
+                rendered_client=NAMES[1] if getattr(a, 'agent_display', False) else None,
                 verified_holdout=False,
                 caveat='Builds stay on fixed clients. Position and HP samples cannot attribute hits or input.')
 
@@ -822,6 +853,9 @@ def run(args):
     eula = ROOT / 'eula.txt'
     require(eula.is_file() and not eula.is_symlink() and eula.read_text().strip() == 'eula=true',
             f'Manual EULA decision required, see docs/duel.md and {eula}')
+    visible = getattr(args, 'agent_display', False)
+    if visible:
+        private_display()
     plan = list(schedule(args))
     if args.expect_plan is not None:
         require(benchmark_plan(args, plan)[1] == args.expect_plan, 'Unexpected benchmark plan digest')
@@ -837,13 +871,18 @@ def run(args):
         try:
             server.ready()
             for name, folder in zip(NAMES, folders):
-                clients.append(launch(path, name, folder))
+                clients.append(launch(path, name, folder, visible))
             joined(clients)
+            event_seq = watch_events() if visible else None
             rows = []
             with (path / 'results.jsonl').open('x', buffering=1) as out:
                 for pair, trial, sides in plan:
                     row = dict(pair=pair, plan_sha256=digest, arena=arena(trial),
                                **bout(server, trial, sides, args.seconds, args.modes))
+                    if visible:
+                        end_seq = watch_events(event_seq)
+                        row['display_events'] = [event_seq, end_seq]
+                        event_seq = end_seq
                     line = json.dumps(row)
                     print(line, file=out)
                     print(line, flush=True)
@@ -874,6 +913,8 @@ if __name__ == '__main__':
     play = sub.add_parser('run')
     play.add_argument('a')
     play.add_argument('b')
+    play.add_argument('--agent-display', action='store_true',
+                      help='Watch only candidate B on the private agentdesk. Use for both runs.')
     play.add_argument('--modes', nargs=2, choices=['legit', 'insane'], default=['legit', 'legit'])
     suite = play.add_mutually_exclusive_group()
     suite.add_argument('--kits', nargs='+', choices=MIRRORS, help='Mirrors, default sword auto')

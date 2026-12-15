@@ -18,7 +18,6 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import struct
@@ -32,6 +31,7 @@ import credits_resume
 from credits import check, emit
 from duel import RESOURCES, build, stop
 import mq
+from qa_display import USER_RUNTIME, private_display
 
 
 class Tee:
@@ -59,36 +59,6 @@ def trial_directory(name):
     return Path(tempfile.mkdtemp(prefix="run-", dir=root/name))
 
 
-USER_RUNTIME = Path("/run/user") / str(os.getuid())
-
-
-def private_display():
-    """Only accept the live, private Sway desk described by agentdesk env."""
-    sway = Path(os.environ.get("SWAYSOCK", ""))
-    desk = sway.parent
-    check(desk.parent == USER_RUNTIME/"agentdesk" and desk.name.isdecimal()
-          and int(desk.name) >= 2 and sway.name == "sway.sock" and desk.resolve() == desk
-          and desk.stat().st_uid == os.getuid() and not desk.stat().st_mode & 0o077,
-          "Expected private agentdesk environment")
-    metadata = desk/"env.json"
-    check(metadata.is_file() and not metadata.is_symlink() and metadata.stat().st_uid == os.getuid(),
-          "Invalid agentdesk metadata")
-    info = json.loads(metadata.read_text())
-    display = os.environ.get("DISPLAY", "")
-    wayland = os.environ.get("WAYLAND_DISPLAY", "")
-    check(info.get("desk") == desk.name and info.get("SWAYSOCK") == str(sway)
-          and re.fullmatch(r":[0-9]+", display) and display == info.get("DISPLAY")
-          and re.fullmatch(r"wayland-[0-9]+", wayland) and wayland == info.get("WAYLAND_DISPLAY"),
-          "Display does not match private agentdesk")
-    for path in (sway, USER_RUNTIME/wayland):
-        check(path.is_socket() and not path.is_symlink() and path.stat().st_uid == os.getuid(),
-              "Missing private agentdesk socket")
-    # An absolute Wayland socket preserves the client's isolated XDG_RUNTIME_DIR.
-    return dict(WAYLAND_DISPLAY=str(USER_RUNTIME/wayland), DISPLAY=display,
-                XDG_SESSION_TYPE="wayland", LP_NUM_THREADS="2", RAYON_NUM_THREADS="2",
-                LIBGL_ALWAYS_SOFTWARE="1")
-
-
 def launch(folder, game, name, runtime, evidence, resume, agent_display=False):
     check(name in credits.ISOLATED and game.parent == credits.LAB_ROOT/name
           and game.resolve() == game and game.name.startswith("run-"), "Invalid credits home")
@@ -106,7 +76,7 @@ def launch(folder, game, name, runtime, evidence, resume, agent_display=False):
                LD_LIBRARY_PATH=str(folder), PATH="/usr/bin", LANG="C.UTF-8")
     graphics = ["--headless"]
     if agent_display:
-        env.update(private_display())
+        env.update(private_display(USER_RUNTIME))
         graphics = ["--width", "854", "--height", "480"]
     with (evidence/"client.log").open("x") as log:
         return subprocess.Popen(
@@ -167,7 +137,7 @@ def run(args):
     check(args.seconds > 0 and (args.seed is None or 0 < args.seed < 1 << 63),
           "Use positive seconds and an optional positive signed 64-bit seed")
     if getattr(args, "agent_display", False):
-        private_display()  # Refuse before creating or resuming a trial.
+        private_display(USER_RUNTIME)  # Refuse before creating or resuming a trial.
     folder = build(args.version)
     check((RESOURCES/"horizon-resources.json").is_file(), "Missing pinned 26.3 resources")
     if args.resume is not None:
