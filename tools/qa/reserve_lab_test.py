@@ -51,6 +51,29 @@ class Reserve(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 r.verify("lab", 10, page, pickup, row)
 
+    def test_equipping_skips_only_inventory_frames_and_keeps_identity_checks(self):
+        server = dict(address="local", players=["CourseQA2"], name="CourseQA2",
+                      dimension=r.lab.credits.OVERWORLD)
+        bridge = dict(instance=r.NAME, inWorld=True, player="CourseQA2", epoch="lab")
+        host = dict(gamemode="survival", player=dict(health=20), world=r.lab.WORLD,
+                    dimension=r.lab.credits.OVERWORLD, screen="inventory", ticks=15)
+        playing = dict(host, screen="playing", ticks=20)
+
+        def observe(frame=host, link=bridge, peer=server):
+            with patch.object(r.lab, "owns_control", return_value=True), \
+                    patch.object(r.mq, "ctl", side_effect=[frame, dict(server=peer), playing, dict(server=server)]), \
+                    patch.object(r.mq, "call", side_effect=[link, bridge]), patch.object(r.time, "sleep"):
+                return r.playing_tick(Mock(), "lab", lambda: False)
+
+        self.assertEqual(observe(), 20)
+        for changes in [dict(frame=dict(host, screen="container")), dict(frame=dict(host, world="other")),
+                        dict(frame=dict(host, gamemode="creative")), dict(link=dict(bridge, epoch="other")),
+                        dict(peer=dict(server, players=["CourseQA2","Other"]))]:
+            with self.assertRaises(RuntimeError):
+                observe(**changes)
+        with patch.object(r.time, "monotonic", side_effect=[0, 6]), self.assertRaises(RuntimeError):
+            observe()
+
     def test_lost_evidence_still_disposes_the_private_world(self):
         with tempfile.TemporaryDirectory() as home:
             cache = Path(home)

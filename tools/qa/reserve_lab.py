@@ -56,13 +56,31 @@ def verify(epoch, after, page, pickup, final):
                 ironTick=final["tick"], mineEvents=[e["id"] for e in mined])
 
 
+def playing_tick(proc, epoch, cancelled):
+    # Equipping the supplied chestplate and shield opens the player's
+    # inventory. Validate identity throughout, but score only playing frames.
+    deadline = time.monotonic() + 5
+    while True:
+        check(not cancelled() and lab.owns_control(proc, NAME), "Interrupted or lost client")
+        host = mq.ctl("state", instance=NAME, timeout=5)
+        server = mq.ctl("status", instance=NAME, timeout=5)["server"]
+        bridge = mq.call("mineagent.bridge_status", instance=NAME, timeout=5)
+        check(host["world"] == lab.WORLD and host["dimension"] == server["dimension"] == lab.credits.OVERWORLD
+              and server["address"] == "local" and server["players"] == ["CourseQA2"]
+              and server["name"] == bridge["player"] == "CourseQA2"
+              and bridge["instance"] == NAME and bridge["inWorld"] is True
+              and epoch and bridge["epoch"] == epoch, "Changed reserve session")
+        check(host["gamemode"] == "survival" and host["player"]["health"] > 0, "Lost survival")
+        if host["screen"] == "playing":
+            return host["ticks"]
+        check(host["screen"] == "inventory" and time.monotonic() < deadline,
+              ("Unexpected or persistent reserve screen", host["screen"]))
+        time.sleep(.1)
+
+
 def trial(proc, epoch, cancelled):
     def guard():
-        check(not cancelled(), "Interrupted")
-        field_lab.session(proc, epoch)
-        host = mq.ctl("state")
-        check(host["gamemode"] == "survival" and host["player"]["health"] > 0, "Lost survival")
-        return host["ticks"]
+        return playing_tick(proc, epoch, cancelled)
 
     field_lab.session(proc, epoch)
     field.reset()
@@ -81,6 +99,8 @@ def trial(proc, epoch, cancelled):
     check(not mq.call("agent.campaign_status")["active"], "Busy campaign")
     after = mq.call("mineagent.bridge_status")["cursor"]
     check(mq.call("agent.campaign_start", **GOAL)["active"] is True, "Campaign refused")
+    print(json.dumps(dict(event="reserve_start", supplied=True, creditsEligible=False,
+                          ironScout=scout["lookFor"])), flush=True)
     deadline = time.monotonic() + 45
     pickup = None
     while time.monotonic() < deadline:
