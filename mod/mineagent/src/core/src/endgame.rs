@@ -1,6 +1,7 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
 mod fortress;
+mod ocean;
 mod triangulation;
 use crate::{
     Json,
@@ -778,6 +779,7 @@ pub struct Endgame {
     ranged_targets: Vec<(&'static str, String)>,
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
+    ocean: Option<ocean::Approach>,
     room_target: Option<BlockPos>,
     sight_survey: bool,
     sight_corridor: bool,
@@ -1296,6 +1298,12 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if self.ocean.is_some() && (s.dead || !s.in_world
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
+        {
+            self.ocean = None;
+            self.room_steps.clear();
+        }
         if !s.in_world || s.dead || !s.pos.is_finite() {
             return;
         }
@@ -2189,6 +2197,22 @@ impl Endgame {
                     Baseline::Blocked => return None,
                     Baseline::Throw => {}
                 }
+            } else if self.room_search == 0 && self.ocean.as_ref()
+                .is_some_and(|a| delta.length() <= 6. && s.feet().y <= a.surface - 6)
+            {
+                // Keep the original bearing solution. Resume the ordinary
+                // corridor survey only after a dry arrival below the beach.
+                if s.in_water || s.eye_in_water || !s.on_ground || !dry(w, s.feet()) {
+                    return None;
+                }
+                self.ocean = None;
+            } else if self.room_search == 0 && (self.ocean.is_some()
+                || (plan.b("allowBreak") == Some(true) && self.shore_approach(s, w)))
+            {
+                if plan.b("allowBreak") != Some(true) {
+                    return None;
+                }
+                return self.sea_step(s, w, dest);
             } else if delta.length() > 6. && self.room_search == 0 {
                 let p = s.pos.add(delta.normalize().scale(delta.length().min(128.)));
                 return Some((
@@ -2304,6 +2328,7 @@ impl Endgame {
             self.sight_survey = true;
             self.room_target = None;
             self.room_steps.clear();
+            self.ocean = None;
             self.room_search = 0;
             self.destination = None;
             self.survey = Survey::default();
