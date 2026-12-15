@@ -89,6 +89,40 @@ fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
         && supported(w, p.down())
 }
 
+/// The player can stop with the center above air and the heel still on
+/// a ledge. Recenter over the block actually bearing the player's weight.
+pub(crate) fn ledge_support(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    let f = s.feet();
+    if !s.on_ground || s.in_water || s.in_lava || !s.pos.is_finite()
+        || (s.pos.y - f.y as f64).abs() > 0.01
+        || !w.block(f.down()).is_some_and(|b| b.is_air())
+    {
+        return None;
+    }
+    let mut best = None;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let q = f.offset(dx,0,dz);
+            let delta = q.bottom_center().sub(s.pos);
+            if q == f || delta.x.abs() >= 0.799 || delta.z.abs() >= 0.799
+                || !safe(w,q) || near_threat(s,q.center())
+            {
+                continue;
+            }
+            if dx != 0 && dz != 0 && [f.offset(dx,0,0), f.offset(0,0,dz)].iter()
+                .any(|&p| [p,p.up()].iter().any(|&a| !w.block(a).is_some_and(|b| b.is_air())))
+            {
+                continue;
+            }
+            let d = delta.horizontal_length();
+            if best.is_none_or(|(prev,_)| d < prev) {
+                best = Some((d,q));
+            }
+        }
+    }
+    best.map(|(_,q)| q)
+}
+
 fn safe_route(s: &Snapshot, w: &dyn BlockView, route: &crate::path::PlanResult) -> bool {
     route.complete
         && route

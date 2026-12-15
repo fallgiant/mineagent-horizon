@@ -870,7 +870,10 @@ impl Brain {
             })
             && nearest_tree(s, w).is_none();
         let mut return_step = None;
-        if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
+        if let Some(support) = crate::forage::ledge_support(s,w) {
+            goal = Goal::Block(support);
+            strategy = "recover_footing";
+        } else if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
             // The fountain is on the central island. Looking for it should
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
@@ -961,7 +964,7 @@ impl Brain {
             || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
             || matches!(
                 strategy,
-                "relocate_portal"
+                "recover_footing" | "relocate_portal"
                     | "change_mining_face"
                     | "approach_resource"
                     | "find_fountain"
@@ -1009,7 +1012,7 @@ impl Brain {
             NavSettings {
                 allow_break: allow_break && !precision,
                 allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
-                allow_sprint: !stair && !food_search,
+                allow_sprint: !stair && !food_search && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -1808,6 +1811,33 @@ mod tests {
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
         sim.world.set(roof.up(),"lava");
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
+    }
+
+    #[test]
+    fn desert_edge_returns_to_the_existing_support_without_editing() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.495,64.,0.891));
+        let f = sim.snapshot().feet();
+        sim.world.set(f.down(),"air");
+        let lip = f.offset(0,0,1);
+        sim.world.set(lip.down(),"sand");
+        let mut b = Brain::new("qa","session".into());
+        let stage = goal("credits");
+        start(&mut b,&sim.snapshot(),&sim.world,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        b.scout(&mut c,&sim.snapshot(),&sim.world,&stage,&Json::obj().with("kind","forage"));
+        assert_eq!(c.last.s("strategy"),Some("recover_footing"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_sprint);
+        for _ in 0..15 {
+            let controls = b.tick(&sim.snapshot(),&sim.world);
+            assert!(!controls.attack_hold && !controls.use_click);
+            sim.apply(&controls);
+            if sim.snapshot().feet() == lip { break; }
+        }
+        assert_eq!(sim.snapshot().feet(),lip);
+        sim.pos=Vec3::new(0.495,64.,0.891);
+        sim.world.set(lip.down().down(),"air");
+        assert!(crate::forage::ledge_support(&sim.snapshot(),&sim.world).is_none());
     }
 
     #[test]
