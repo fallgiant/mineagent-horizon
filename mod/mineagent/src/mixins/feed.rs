@@ -114,6 +114,12 @@ fn feed(game: &Game<'_>) {
         mod_mineagent::feed::PlayerFrame {
             dimension: game.dim.id().to_string(),
             // The display clock may be overridden by local visual settings.
+            // ClientHost's DragonRef is server-only. Read only the synced
+            // phase of the tracked local dragon, never a destination.
+            dragon_phase: if game.integrated.is_some() && dragon_id.is_some() && game.dim.id() == "minecraft:the_end" {
+                game.dragon_status().get("dragon").and_then(|d| d.get("phase"))
+                    .and_then(|p| p.as_u64()).and_then(|p| u8::try_from(p).ok())
+            } else { None },
             integrated: game.integrated.is_some(),
             fleet_lab: game.integrated.as_ref().is_some_and(|server| server.world_name == "FleetLab"),
             day_time: game.world.day_time,

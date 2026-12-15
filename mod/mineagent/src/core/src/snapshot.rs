@@ -131,6 +131,8 @@ pub struct Snapshot {
     /// From a fresh same-dimension client frame. Both default to false.
     pub integrated: bool,
     pub fleet_lab: bool,
+    /// Fresh local End dragon phase, absent when untracked.
+    pub dragon_phase: Option<u8>,
     /// Unmodified level clock modulo 24,000. None on a stale or missing player frame.
     pub day_time: Option<u32>,
     /// Dimension and weather/time rule only. Does not check bed geometry or nearby mobs.

@@ -55,6 +55,7 @@ pub mod feed {
     pub struct PlayerFrame {
         pub integrated: bool,
         pub fleet_lab: bool,
+        pub dragon_phase: Option<u8>,
         pub dimension: String,
         pub day_time: i64,
         pub can_sleep_now: bool,
@@ -433,6 +434,9 @@ fn observe_player_frame(s: &mut Snapshot, f: &feed::Feed, serial: &mut u64) {
     };
     s.integrated = frame.integrated;
     s.fleet_lab = frame.integrated && frame.fleet_lab;
+    if s.integrated && s.dimension == "minecraft:the_end" {
+        s.dragon_phase = frame.dragon_phase.filter(|p| *p <= 10);
+    }
     s.day_time = Some(frame.day_time.rem_euclid(24_000) as u32);
     s.can_sleep_now = Some(frame.can_sleep_now);
     s.sleeping_head = frame.sleeping_head.map(|[x, y, z]| BlockPos::new(x, y, z));
@@ -1169,7 +1173,7 @@ mod tests {
             serial: 1,
             frame: Some(feed::PlayerFrame {
                 dimension: "minecraft:overworld".into(), mounted: None, boats: vec![],
-                integrated: true, fleet_lab: false,
+                integrated: true, fleet_lab: false, dragon_phase: None,
                 day_time: 38_500, can_sleep_now: true, sleeping_head: Some([-12, 64, 3]),
             }),
             ..Default::default()
@@ -1210,7 +1214,7 @@ mod tests {
             serial: 1,
             frame: Some(feed::PlayerFrame {
                 dimension: "minecraft:overworld".into(), mounted: Some(8),
-                integrated: true, fleet_lab: false,
+                integrated: true, fleet_lab: false, dragon_phase: None,
                 day_time: 0, can_sleep_now: false, sleeping_head: None,
                 boats: vec![hull(7, 0., 0.), hull(8, 1., -78.), hull(9, 3., 45.), hull(10, 64., 45.)],
             }),
