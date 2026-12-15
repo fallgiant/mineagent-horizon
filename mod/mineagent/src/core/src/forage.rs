@@ -382,6 +382,29 @@ fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
         && safe(w, s.feet())
 }
 
+fn roofed(w: &dyn BlockView, p: BlockPos) -> bool {
+    (2..=7).any(|y| {
+        w.block(p.offset(0, y, 0)).is_none_or(|b| {
+            matches!(
+                b.id.as_str(),
+                "stone"
+                    | "sandstone"
+                    | "red_sandstone"
+                    | "sand"
+                    | "red_sand"
+                    | "granite"
+                    | "diorite"
+                    | "andesite"
+                    | "deepslate"
+                    | "tuff"
+                    | "dirt"
+                    | "grass_block"
+                    | "podzol"
+            )
+        })
+    })
+}
+
 impl Forage {
     fn record_survey(&mut self, s: &Snapshot) {
         let origin = s.feet();
@@ -401,6 +424,57 @@ impl Forage {
         }
     }
 
+    // The radial samples can all miss a winding bank or a short staircase.
+    // Search from known footing, then verify the route the navigator will plan.
+    fn local_leg(&self, s: &Snapshot, w: &dyn BlockView, span: f64, climbing: bool) -> Option<BlockPos> {
+        use std::collections::{HashSet, VecDeque};
+        let start = s.feet();
+        let mut ctx = dry_context(w);
+        ctx.allow_sprint = false;
+        let mut queue = VecDeque::from([start]);
+        let mut seen = HashSet::from([start]);
+        let mut moves = Vec::new();
+        let mut choices = Vec::new();
+        while let Some(p) = queue.pop_front() {
+            if seen.len() >= 192 {
+                break;
+            }
+            ctx.neighbours(p, &mut moves);
+            for m in &moves {
+                let q = m.to;
+                let delta = q.bottom_center().sub(start.bottom_center());
+                let distance = delta.horizontal_length();
+                if distance > span.min(9.)
+                    || (climbing && q.y < start.y)
+                    || !seen.insert(q)
+                    || !safe(w, q)
+                    || near_threat(s, q.center())
+                {
+                    continue;
+                }
+                queue.push_back(q);
+                if self.last_choice == Some(q)
+                    || self.surveys.iter().any(|v| *v == q || (!climbing && v.dist_sqr(q) <= 4))
+                    || w.block(q.down()).is_none_or(|b| b.id.ends_with("_leaves"))
+                {
+                    continue;
+                }
+                if climbing {
+                    if q.y > start.y {
+                        choices.push((distance - 12. * delta.y, q));
+                    }
+                } else if distance >= 3. && !roofed(w, q) {
+                    let forward = self.bearing.map_or(0., |dir| dir.dot(delta));
+                    choices.push((-distance - 0.5 * forward, q));
+                }
+            }
+        }
+        choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+        choices.into_iter().take(3).map(|(_, q)| q).find(|&q| {
+            safe_route(s, w, &crate::path::plan(&ctx, start, &crate::path::Goal::Block(q), 192))
+        })
+    }
+
     /// Keep moving out of a depleted patch even when nearby hills repeatedly
     /// invalidate the preferred bearing. Only record actual survey positions.
     pub(crate) fn frontier(
@@ -416,6 +490,13 @@ impl Forage {
             return None;
         }
         self.record_survey(s);
+        // A high cave ceiling can look like open sky at the sampled endpoint.
+        // Leave excavation to the campaign and only offer rising dry walks here.
+        if origin.y < 48 || roofed(w, origin) {
+            let q = self.local_leg(s, w, span, true)?;
+            self.last_choice = Some(q);
+            return Some(q);
+        }
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
@@ -447,8 +528,9 @@ impl Forage {
         // Replacing it with every local detour can trace a loop around a ridge.
         // The campaign periodically interrupts a long leg to resurvey.
         // Keep the bearing when we are still making progress toward it.
-        let partial = desert && previous.is_some_and(|prev|
-            self.last_choice.is_some_and(|p| origin.dist_sqr(p) < prev.dist_sqr(p)));
+        let partial = previous.is_some_and(|prev| {
+            self.last_choice.is_some_and(|p| origin.dist_sqr(p) < prev.dist_sqr(p))
+        });
         if !partial && self.last_choice.is_some_and(|p| p.dist_sqr(origin) > 4) {
             self.bearing = None;
         }
@@ -495,28 +577,7 @@ impl Forage {
                     };
                     // Stay on natural land. A roof of solid rock distinguishes
                     // a cave from spruce branches in the observed taiga.
-                    if floor.id.ends_with("_leaves")
-                        || (2..=7).any(|y| {
-                            w.block(p.offset(0, y, 0)).is_none_or(|b| {
-                                matches!(
-                                    b.id.as_str(),
-                                    "stone"
-                                        | "sandstone"
-                                        | "red_sandstone"
-                                        | "sand"
-                                        | "red_sand"
-                                        | "granite"
-                                        | "diorite"
-                                        | "andesite"
-                                        | "deepslate"
-                                        | "tuff"
-                                        | "dirt"
-                                        | "grass_block"
-                                        | "podzol"
-                                )
-                            })
-                        })
-                    {
+                    if floor.id.ends_with("_leaves") || roofed(w, p) {
                         continue;
                     }
                     let d = p.bottom_center();
@@ -548,7 +609,7 @@ impl Forage {
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut ctx = dry_context(w);
-        if desert {
+        if desert || s.food <= 14 {
             ctx.allow_sprint = false;
         }
         // Reserve checks for shorter legs. A narrow dune or loaded edge
@@ -575,13 +636,13 @@ impl Forage {
             if safe_route(s, w, &path) {
                 // A ridge between two level endpoints still costs hunger.
                 let jumps = path.moves.iter().filter(|m| m.to.y > m.from.y).count();
-                let score = cost + if desert && s.food <= 14 { 12. * jumps as f64 } else { 0. };
+                let score = cost + if s.food <= 14 { 12. * jumps as f64 } else { 0. };
                 if best.is_none_or(|(prev, _)| score < prev) {
                     best = Some((score, p));
                 }
             }
         }
-        let (_, p) = best?;
+        let p = best.map(|(_, p)| p).or_else(|| self.local_leg(s, w, span, false))?;
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
@@ -1326,6 +1387,43 @@ mod tests {
             }
         }
         assert_eq!(scout(&w), None);
+    }
+
+    #[test]
+    fn interrupted_grassland_leg_keeps_its_bearing() {
+        let (mut s, w) = fixture();
+        let mut f = Forage::default();
+        let first = f.frontier(&s, &w, 0, 16., None).unwrap();
+        assert_eq!(first, s.feet().offset(16, 0, 0));
+        s.pos = s.feet().offset(6, 0, 0).bottom_center();
+        let next = f.frontier(&s, &w, 4, 16., None).unwrap();
+        assert_eq!(next, s.feet().offset(16, 0, 0));
+    }
+
+    #[test]
+    fn short_loaded_bank_between_samples_needs_continuous_footing() {
+        let (s, mut w) = fixture();
+        w.limit = 4;
+        w.ground = 50;
+        for x in 0..=4 {
+            w.set(s.feet().offset(x, -1, 0), "grass_block");
+        }
+        let leg = |w: &GridWorld| Forage::default().frontier(&s, w, 0, 16., None);
+        assert_eq!(leg(&w), Some(s.feet().offset(4, 0, 0)));
+        w.set(s.feet().offset(2, -1, 0), "lava");
+        assert_eq!(leg(&w), None);
+    }
+
+    #[test]
+    fn deep_cavern_requires_an_actual_climb_even_with_high_ceiling() {
+        let (mut s, mut w) = fixture();
+        w.ground = 10;
+        s.pos.y = 10.;
+        let mut f = Forage::default();
+        assert_eq!(f.frontier(&s, &w, 1, 16., None), None);
+        let step = s.feet().offset(3, 0, 1);
+        w.set(step, "stone");
+        assert_eq!(f.frontier(&s, &w, 2, 16., None), Some(step.up()));
     }
 
     #[test]
