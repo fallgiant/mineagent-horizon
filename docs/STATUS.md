@@ -213,3 +213,7 @@ The five-profile launcher selected build `native-7ec3f5b-65721f40d554` after thr
 Earlier builds timed out after too few hits, rejected an ambiguous observation just before pickup, or stood beyond item reach. The recovery controller checks the previously deployed boat ID and observed empty seats in an integrated world. It stops if landing support, health, identity or nearby traffic make collection unsafe.
 
 In the [first furnace interruption trial](results/furnace_defense1.jsonl) on e3c063e33836, the server applied six damage during an iron smelt. The bot closed the menu on its first attempt and remained alive through 77 observed ticks. This was controlled damage. The test does not measure a fight against the mob that killed the bot in its first random series.
+
+### Parallel iron smelting
+
+The [paired trial](results/split-furnace.jsonl) on def8d6477e14 started with two furnaces, eight raw iron and eight birch planks. One furnace finished in 83.87 seconds (1,679 ticks). Two finished in 48.35 seconds (970 ticks). Both produced eight ingots, consumed six planks, returned both furnaces and left no station or loose drop. The 35.52 seconds saved exclude acquiring or crafting a second furnace. The live comparison used a supplied kit and a flat work site.
