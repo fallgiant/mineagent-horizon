@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Volley {
     last_seen: Option<u64>,
     holding: bool,
-    previous: Option<(u64, u32)>,
+    previous: Option<(u64, f32)>,
     ticks: u64,
     fire_ticks: u64,
     hits: u64,
@@ -79,17 +79,18 @@ impl Volley {
         if self.previous.is_some_and(|(tick, _)| s.tick == tick) {
             return;
         }
-        let old_hurt = match self.previous {
-            Some((tick, hurt)) if tick + 1 == s.tick => hurt,
+        let hp = s.health + s.absorption;
+        let old_hp = match self.previous {
+            Some((tick, last)) if s.tick.saturating_sub(tick) == 1 => last,
             _ => {
                 self.reset();
-                0
+                hp
             }
         };
-        self.previous = Some((s.tick, s.hurt_time));
+        self.previous = Some((s.tick, hp));
         self.ticks += 1;
         self.fire_ticks += u64::from(s.on_fire);
-        self.hits += u64::from(s.hurt_time > old_hurt);
+        self.hits += u64::from(hp < old_hp);
         if !c.active
             || c.sneak
             || c.attack_hold
@@ -232,12 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn counts_hurt_edges_and_burn_ticks_once_per_snapshot() {
+    fn counts_health_losses_and_burn_ticks_once_per_snapshot() {
         let (mut s, w, c) = arena();
         let mut v = Volley::default();
-        for (i, hurt) in [0, 10, 9, 8, 10, 9].into_iter().enumerate() {
+        for (i, hp) in [20, 16, 16, 17, 12, 12].into_iter().enumerate() {
             s.tick = i as u64;
-            s.hurt_time = hurt;
+            s.health = hp as f32;
             s.on_fire = i >= 2;
             v.apply(&s, &w, &mut c.clone());
             v.apply(&s, &w, &mut c.clone());
