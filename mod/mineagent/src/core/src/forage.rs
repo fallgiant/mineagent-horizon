@@ -27,6 +27,7 @@ pub struct Forage {
     banks: banks::Memory,
     desert: desert::Survey,
     herd: herds::Detour,
+    herd_probe: Option<(u64, u64)>,
     pub(crate) allow_kitchen: bool,
     pending_leg: Option<(BlockPos, BlockPos)>,
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
@@ -370,8 +371,42 @@ impl Forage {
             }))
     }
 
-    pub(crate) fn hunt_available(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
-        s.health >= 6. && !near_threat(s, s.pos) && hunt(s, w, self.can_cook_chicken(s)).is_some()
+    pub(crate) fn hunt_available(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if !s.health.is_finite() || s.health < 6. || near_threat(s, s.pos) {
+            return false;
+        }
+        let kitchen = self.can_cook_chicken(s);
+        if hunt(s, w, kitchen).is_some() {
+            return true;
+        }
+        // A herd can enter the entity feed and disappear again during a
+        // single outbound food survey. Only interrupt a diverging walk if
+        // a full dry route exists. Probe without spending a detour leg.
+        // next() must check live animals and the actual detour budget again.
+        let Some((_, goal)) = self.pending_leg else { return false };
+        let ahead = goal.bottom_center().sub(s.pos).horizontal();
+        if self.survey_dimension != s.dimension || ahead.length() < 4.
+            || self.herd_probe.is_some_and(|(at, delay)| s.tick >= at && s.tick - at < delay)
+            || !s.entities.iter().any(|e| {
+                let delta = e.pos.sub(s.pos);
+                (32.0..=64.0).contains(&delta.length()) && ahead.dot(delta) <= 0.
+                    && prey(s, e, kitchen).is_some()
+            })
+        {
+            return false;
+        }
+        self.herd_probe = Some((s.tick, 60));
+        let Some((_, step)) = herds::Detour::default().approach(s, w, kitchen) else {
+            return false;
+        };
+        let (Some(x), Some(z)) = (step.i("x"), step.i("z")) else { return false };
+        let toward = Vec3::new(x as f64 + 0.5, s.pos.y, z as f64 + 0.5).sub(s.pos);
+        if ahead.dot(toward) > 0. {
+            return false;
+        }
+        // At most one forced resurvey in the herd manager's 45-second window.
+        self.herd_probe = Some((s.tick, 900));
+        true
     }
 }
 
@@ -474,6 +509,7 @@ impl Forage {
         if self.survey_dimension != s.dimension {
             self.survey_dimension.clone_from(&s.dimension);
             self.surveys.clear();
+            self.herd_probe = None;
             self.desert = desert::Survey::default();
             self.pending_leg = None;
             self.stalled.clear();
@@ -1413,6 +1449,53 @@ mod tests {
         s.entities[0].pos.y = 122.;
         let step = Forage::default().frontier(&s, &w, 0, 16., None).unwrap();
         assert!(step.x < -10 && step.y < 120, "{step:?}");
+    }
+
+    #[test]
+    fn a_passing_herd_can_redirect_an_outbound_food_leg_only_after_a_dry_route_check() {
+        let (mut s, mut w) = fixture();
+        s.food = 20;
+        let mut f = Forage::default();
+        let dest = f.frontier(&s, &w, 0, 16., None).unwrap();
+        assert!(dest.x > 10);
+        s.pos.x += 3.;
+        s.entities = vec![entity("pig", 2, 59), entity("pig", 3, 61)];
+        assert!(!f.hunt_available(&s, &w)); // already approaching
+        s.entities = vec![entity("pig", 2, -53), entity("pig", 3, -55)];
+        for z in -32..=32 {
+            w.set(BlockPos::new(-8, 63, z), "lava");
+        }
+        assert!(!f.hunt_available(&s, &w));
+        w.blocks.clear();
+        s.tick += 60;
+        s.entities[1].custom_named = true;
+        assert!(!f.hunt_available(&s, &w));
+        s.tick += 60;
+        s.entities[1].custom_named = false;
+        assert!(f.hunt_available(&s, &w));
+        assert!(!f.hunt_available(&s, &w)); // no repeated interruption
+        let (tool, args) = f.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!(args.i("x").unwrap() < 0);
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert_eq!(args.b("allowWater"), Some(false));
+    }
+
+    #[test]
+    fn herd_resurvey_never_authorizes_a_stale_target_or_leaves_a_stocked_route() {
+        let (mut s, w) = fixture();
+        let mut f = Forage::default();
+        f.frontier(&s, &w, 0, 16., None).unwrap();
+        s.food = 20;
+        s.entities = vec![entity("pig", 2, -56), entity("pig", 3, -58)];
+        s.inventory[0] = Some(Item::new("cooked_beef", 1));
+        assert!(!f.hunt_available(&s, &w));
+        s.inventory[0] = None;
+        s.tick += 60;
+        assert!(f.hunt_available(&s, &w));
+        s.entities.clear();
+        assert!(f.next(&s, &w).is_none());
     }
 
     #[test]
