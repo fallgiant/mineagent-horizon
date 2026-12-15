@@ -283,8 +283,10 @@ fn grazing_step(w: &dyn BlockView, origin: BlockPos, x: i32, z: i32) -> bool {
     }
     let lower = q.down();
     let pad = |p: BlockPos| {
+        // safe() checks each layer down to a solid base. A broad supported
+        // dune tread is as usable here as it is on a level approach.
         safe(w, p)
-            && w.block(p.down()).is_some_and(|b| b.full() && !b.falls && !b.id.ends_with("_leaves"))
+            && w.block(p.down()).is_some_and(|b| b.full() && !b.id.ends_with("_leaves"))
             && w.block(p.up().up()).is_some_and(|b| b.passable() && b.fluid == Fluid::None)
     };
     pad(lower) && pad(lower.offset(x, 0, z))
@@ -1803,6 +1805,35 @@ mod tests {
         for id in ["air", "magma_block", "powder_snow", "lava"] {
             w.set(BlockPos::new(4, 62, 2), id);
             assert!(decision(&s, &w).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn dune_rabbit_requires_verified_support_across_the_whole_runout() {
+        for sand in ["sand", "red_sand"] {
+            let (mut s, mut w) = fixture();
+            s.food = 20;
+            s.entities = vec![EntityInfo { width: 0.4, height: 0.5, ..entity("rabbit", 8, 4) }];
+            for x in 3..=5 {
+                for z in 1..=2 {
+                    w.set(BlockPos::new(x, 63, z), "air");
+                    for y in 60..=62 {
+                        w.set(BlockPos::new(x, y, z), sand);
+                    }
+                    w.set(BlockPos::new(x, 59, z), "sandstone");
+                }
+            }
+            assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+            for (x, z) in [(4, 1), (4, 2), (3, 1), (5, 1)] {
+                let base = BlockPos::new(x, 59, z);
+                for bad in ["air", "lava", "water", "gravel", "magma_block", "oak_leaves"] {
+                    w.set(base, bad);
+                    assert!(decision(&s, &w).is_none(), "{sand} {bad} {base:?}");
+                }
+                w.set(base, "sandstone");
+            }
+            s.entities[0].custom_named = true;
+            assert!(decision(&s, &w).is_none());
         }
     }
 
