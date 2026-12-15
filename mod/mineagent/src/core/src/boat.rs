@@ -365,6 +365,13 @@ fn walk(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
 
 // Count carried log-tag members for crafting, but only target natural
 // unstripped trunks in the world. Each matching log yields four planks.
+// Match workshop::available: neither the offhand nor armor slots can
+// supply a recipe. Keep hull ownership checks on the whole inventory.
+fn supply_count(s: &Snapshot, id: &str) -> u32 {
+    s.inventory.iter().take(36).flatten()
+        .filter(|item| item.short() == id).map(|item| item.count).sum()
+}
+
 fn usable_logs(s: &Snapshot, wood: &str) -> u32 {
     if wood == "bamboo" {
         return 0;
@@ -372,18 +379,18 @@ fn usable_logs(s: &Snapshot, wood: &str) -> u32 {
     ["log", "wood"]
         .iter()
         .map(|kind| {
-            s.count(&format!("{wood}_{kind}")) + s.count(&format!("stripped_{wood}_{kind}"))
+            supply_count(s, &format!("{wood}_{kind}")) + supply_count(s, &format!("stripped_{wood}_{kind}"))
         })
         .sum()
 }
 fn board_supply(s: &Snapshot, wood: &str) -> u32 {
-    s.count(&format!("{wood}_planks")) + 4 * usable_logs(s, wood)
+    supply_count(s, &format!("{wood}_planks")) + 4 * usable_logs(s, wood)
 }
 
 fn enough_wood(s: &Snapshot) -> bool {
     let counts = WOOD.iter().map(|wood| board_supply(s, wood));
     counts.clone().max().unwrap_or_default() >= 5
-        && (s.count("crafting_table") > 0 || counts.sum::<u32>() >= 9)
+        && (supply_count(s, "crafting_table") > 0 || counts.sum::<u32>() >= 9)
 }
 
 // A trunk with leaves nearby is evidence for natural wood. Do not
@@ -430,32 +437,32 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
                 .with("cleanupPlacedTable", true),
         ))
     };
-    let table = s.count("crafting_table") > 0
+    let table = supply_count(s, "crafting_table") > 0
         || crate::interact::nearest_block(s, w, "crafting_table", 4).is_some();
+    // Finish a funded hull before converting any other species. A log
+    // stack is a compact mixed-use reserve, not the same as ready planks.
+    if table {
+        for &wood in WOOD {
+            if supply_count(s, &format!("{wood}_planks")) < 5 { continue; }
+            let boat = if wood == "bamboo" { "bamboo_raft".into() } else { format!("{wood}_boat") };
+            if let Some(job) = craft(&boat) { return Some(job); }
+        }
+    } else if enough_wood(s) && let Some(job) = craft("crafting_table") {
+        // Spend loose planks first. Converting two logs before making a
+        // table from four spare boards can split the five matching planks.
+        return Some(job);
+    }
     let mut species = WOOD.to_vec();
-    species.sort_by_key(|wood| std::cmp::Reverse(board_supply(s, wood)));
+    species.sort_by_key(|wood| {
+        let available = board_supply(s, wood);
+        let ready = supply_count(s, &format!("{wood}_planks"));
+        // Prefer one finishing conversion over two on a larger log stack.
+        (available < 5, 5u32.saturating_sub(ready).div_ceil(4), std::cmp::Reverse(available))
+    });
     for wood in species {
         let planks = format!("{wood}_planks");
-        let boat = if wood == "bamboo" {
-            "bamboo_raft".into()
-        } else {
-            format!("{wood}_boat")
-        };
-        if table && let Some(job) = craft(&boat) {
-            return Some(job);
-        }
-        if wood == "bamboo" {
-            continue;
-        }
-        if !table
-            && enough_wood(s)
-            && s.count(&planks) >= 5
-            && let Some(job) = craft("crafting_table")
-        {
-            return Some(job);
-        }
         if usable_logs(s, wood) > 0
-            && s.count(&planks) < if table { 5 } else { 9 }
+            && supply_count(s, &planks) < if table { 5 } else { 9 }
             && let Some(job) = craft(&planks)
         {
             return Some(job);
@@ -852,7 +859,7 @@ impl Boat {
         // table plus hull. Extend only a productive trip. A failed walk
         // or an unconfirmed pickup must not refresh either budget.
         let final_walk = self.detours == 2 && self.gathered == 2
-            && s.count("crafting_table") == 0
+            && supply_count(s, "crafting_table") == 0
             && WOOD.iter().map(|wood| board_supply(s, wood)).sum::<u32>() == 8;
         if self.detours >= 2 && !final_walk {
             return None;
@@ -2987,6 +2994,43 @@ mod tests {
         }
         assert!(b.start(&s, &w, target, true, true).is_none());
         assert!(!b.active());
+    }
+
+    #[test]
+    fn use_ready_hull_boards_or_one_finishing_log_before_unpacking_reserves() {
+        let (mut s, w, _) = shore(60);
+        let mut oak = craft("oak_planks", "oak_log", 1);
+        let mut birch = craft("birch_planks", "birch_log", 1);
+        oak.result_count = 4;
+        birch.result_count = 4;
+        s.recipes = vec![oak,birch,craft("birch_boat","birch_planks",5),
+            craft("crafting_table","birch_planks",4)].into();
+        s.inventory = vec![Some(Item::new("oak_log", 3)), Some(Item::new("birch_planks",5)),
+            Some(Item::new("crafting_table",1))];
+        assert_eq!(prepare(&s,&w,true).unwrap().1.s("item"),Some("minecraft:birch_boat"));
+        s.inventory[1]=Some(Item::new("birch_planks",1));
+        s.inventory.push(Some(Item::new("birch_log",1)));
+        assert_eq!(prepare(&s,&w,true).unwrap().1.s("item"),Some("minecraft:birch_planks"));
+        s.inventory = vec![Some(Item::new("oak_log",2)),Some(Item::new("birch_planks",4))];
+        assert_eq!(prepare(&s,&w,true).unwrap().1.s("item"),Some("minecraft:crafting_table"));
+    }
+
+    #[test]
+    fn bamboo_can_fund_both_table_and_raft_but_offhand_cannot_fund_a_recipe() {
+        let (mut s,w,_) = shore(60);
+        s.recipes = vec![craft("crafting_table","bamboo_planks",4),
+            craft("bamboo_raft","bamboo_planks",5)].into();
+        s.inventory=vec![None;41];
+        s.inventory[0]=Some(Item::new("bamboo_planks",9));
+        assert_eq!(prepare(&s,&w,true).unwrap().1.s("item"),Some("minecraft:crafting_table"));
+        s.inventory[0]=Some(Item::new("bamboo_planks",5));
+        s.inventory[40]=Some(Item::new("crafting_table",1));
+        assert!(!enough_wood(&s));
+        assert!(prepare(&s,&w,false).is_none());
+        s.inventory.swap(1,40);
+        assert_eq!(prepare(&s,&w,false).unwrap().1.s("item"),Some("minecraft:bamboo_raft"));
+        s.inventory.swap(0,40);
+        assert!(!enough_wood(&s));
     }
 
     #[test]
