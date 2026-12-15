@@ -1,0 +1,501 @@
+//! Movement generation: from a feet position, every reachable neighbour with its cost in ticks,
+//! the blocks that must be broken first and the block that must be placed.
+
+use super::cost::{self, INF};
+use crate::blocks::{BlockInfo, BlockView, Fluid};
+use crate::geom::BlockPos;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoveKind {
+    Traverse,
+    Diagonal,
+    Ascend,
+    Descend,
+    Fall,
+    Downward,
+    Pillar,
+    Bridge,
+    Parkour,
+    Swim,
+    Climb,
+}
+
+impl MoveKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            MoveKind::Traverse => "traverse",
+            MoveKind::Diagonal => "diagonal",
+            MoveKind::Ascend => "ascend",
+            MoveKind::Descend => "descend",
+            MoveKind::Fall => "fall",
+            MoveKind::Downward => "downward",
+            MoveKind::Pillar => "pillar",
+            MoveKind::Bridge => "bridge",
+            MoveKind::Parkour => "parkour",
+            MoveKind::Swim => "swim",
+            MoveKind::Climb => "climb",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Move {
+    pub from: BlockPos,
+    pub to: BlockPos,
+    pub kind: MoveKind,
+    pub cost: f64,
+    /// Blocks to break before (or while) moving, in order.
+    pub breaks: Vec<BlockPos>,
+    /// A block to place (scaffold) to make the move possible.
+    pub place: Option<BlockPos>,
+    /// Sprinting is worthwhile for this move.
+    pub sprint: bool,
+}
+
+/// Region (inclusive corners) the planner must never break or place in (another worker's area,
+/// a protected build...).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub min: BlockPos,
+    pub max: BlockPos,
+}
+
+impl Region {
+    pub fn new(a: BlockPos, b: BlockPos) -> Self {
+        Region {
+            min: BlockPos::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)),
+            max: BlockPos::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)),
+        }
+    }
+    pub fn contains(&self, p: BlockPos) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y && p.z >= self.min.z && p.z <= self.max.z
+    }
+}
+
+pub struct PathContext<'a> {
+    pub world: &'a dyn BlockView,
+    pub allow_break: bool,
+    pub allow_place: bool,
+    pub allow_parkour: bool,
+    pub allow_sprint: bool,
+    pub allow_water: bool,
+    /// Highest fall onto solid ground (3 is damage-free).
+    pub max_fall: i32,
+    /// Highest fall into water.
+    pub max_fall_water: i32,
+    /// Scaffold blocks carried; 0 disables placement moves.
+    pub throwaway: u32,
+    /// Ticks to break a block with the best carried tool (None = cannot).
+    pub break_ticks: &'a dyn Fn(&BlockInfo) -> Option<f64>,
+    pub no_break: Vec<Region>,
+    /// Extra ticks for a node next to lava or fire.
+    pub hazard_penalty: f64,
+    /// A block the move into the current node placed: solid for this expansion.
+    pub virtual_solid: std::cell::Cell<Option<BlockPos>>,
+}
+
+impl<'a> PathContext<'a> {
+    pub fn new(world: &'a dyn BlockView, break_ticks: &'a dyn Fn(&BlockInfo) -> Option<f64>) -> Self {
+        PathContext {
+            world,
+            allow_break: true,
+            allow_place: true,
+            allow_parkour: true,
+            allow_sprint: true,
+            allow_water: true,
+            max_fall: 3,
+            max_fall_water: 23,
+            throwaway: 64,
+            break_ticks,
+            no_break: Vec::new(),
+            hazard_penalty: 40.0,
+            virtual_solid: std::cell::Cell::new(None),
+        }
+    }
+
+    fn get(&self, p: BlockPos) -> Option<BlockInfo> {
+        if self.virtual_solid.get() == Some(p) {
+            return Some(crate::blocks::classify("minecraft:cobblestone"));
+        }
+        if p.y < self.world.min_y() || p.y >= self.world.max_y() {
+            return if p.y < self.world.min_y() { None } else { Some(BlockInfo::air()) };
+        }
+        self.world.block(p)
+    }
+
+    /// The body may be in this cell: air-like, or water when swimming is allowed.
+    pub fn occupiable(&self, p: BlockPos) -> bool {
+        match self.get(p) {
+            Some(b) => b.passable() && (self.allow_water || !b.is_water()),
+            None => false,
+        }
+    }
+
+    pub fn standable(&self, p: BlockPos) -> bool {
+        self.get(p).is_some_and(|b| b.standable() && b.collision <= 1.0)
+    }
+
+    fn is_water(&self, p: BlockPos) -> bool {
+        self.get(p).is_some_and(|b| b.is_water())
+    }
+
+    fn climbable(&self, p: BlockPos) -> bool {
+        self.get(p).is_some_and(|b| b.climbable)
+    }
+
+    /// Ticks to make `p` occupiable: 0 if it already is, the break time if it may be mined,
+    /// INF otherwise. Refuses breaks that would release lava/water into the path or drop a
+    /// falling column on the player.
+    pub fn clear_cost(&self, p: BlockPos) -> f64 {
+        let Some(b) = self.get(p) else { return INF };
+        if b.passable() && (self.allow_water || !b.is_water()) {
+            return 0.0;
+        }
+        if !self.allow_break || !b.breakable() || self.no_break.iter().any(|r| r.contains(p)) {
+            return INF;
+        }
+        // Liquid next to the cell would flow in once it is opened.
+        for n in [p.up(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)] {
+            match self.get(n) {
+                Some(nb) if nb.is_lava() => return INF,
+                Some(nb) if nb.is_water() && !self.allow_water => return INF,
+                None => return INF,
+                _ => {}
+            }
+        }
+        let Some(ticks) = (self.break_ticks)(&b) else { return INF };
+        let mut total = ticks + cost::BREAK_ADDITIONAL;
+        // A falling block above refills the cell: budget for digging the column (bounded).
+        let mut above = p.up();
+        let mut n = 0;
+        while n < 8 {
+            match self.get(above) {
+                Some(ab) if ab.falls => {
+                    total += (self.break_ticks)(&ab).unwrap_or(INF) + cost::BREAK_ADDITIONAL;
+                    above = above.up();
+                    n += 1;
+                }
+                _ => break,
+            }
+        }
+        total
+    }
+
+    fn hazard(&self, p: BlockPos) -> f64 {
+        let mut c = 0.0;
+        for n in [p.down(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1), p.up().up()] {
+            if self.get(n).is_some_and(|b| b.is_lava() || b.id.ends_with("fire")) {
+                c += self.hazard_penalty;
+            }
+        }
+        c
+    }
+
+    /// Can a scaffold block be placed at `p` (replaceable, with a solid neighbour to click)?
+    pub fn placeable(&self, p: BlockPos) -> bool {
+        if !self.allow_place || self.throwaway == 0 || self.no_break.iter().any(|r| r.contains(p)) {
+            return false;
+        }
+        let Some(b) = self.get(p) else { return false };
+        if !(b.collision <= 0.0 && !b.is_lava() && !b.dangerous) {
+            return false;
+        }
+        [p.down(), p.up(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)]
+            .iter()
+            .any(|n| self.get(*n).is_some_and(|nb| nb.full()))
+    }
+
+    fn walk_cost(&self, from: BlockPos, to: BlockPos) -> (f64, bool) {
+        if self.is_water(from) || self.is_water(to) || self.is_water(to.up()) {
+            (cost::WALK_IN_WATER, false)
+        } else if self.get(to.down()).is_some_and(|b| b.id == "soul_sand" || b.id.contains("honey")) {
+            (cost::WALK_ONE_BLOCK * 2.0, false)
+        } else if self.allow_sprint {
+            (cost::SPRINT_ONE_BLOCK, true)
+        } else {
+            (cost::WALK_ONE_BLOCK, false)
+        }
+    }
+
+    /// Supported here: on a standable floor, in water, or on a climbable.
+    pub fn supported(&self, p: BlockPos) -> bool {
+        self.standable(p.down()) || self.is_water(p) || self.climbable(p) || self.is_water(p.down())
+    }
+
+    /// Every move out of `p`.
+    /// Every move out of `p`; `placed` is the scaffold the move into `p` put down.
+    pub fn neighbours_after(&self, p: BlockPos, placed: Option<BlockPos>, out: &mut Vec<Move>) {
+        self.virtual_solid.set(placed);
+        self.neighbours(p, out);
+        self.virtual_solid.set(None);
+    }
+
+    pub fn neighbours(&self, p: BlockPos, out: &mut Vec<Move>) {
+        out.clear();
+        let in_water = self.is_water(p);
+        let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        for (dx, dz) in dirs {
+            let n = p.offset(dx, 0, dz);
+            self.traverse_family(p, n, in_water, out);
+            self.ascend(p, n.up(), out);
+            if self.allow_parkour && !in_water {
+                self.parkour(p, dx, dz, out);
+            }
+        }
+        for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            self.diagonal(p, dx, dz, out);
+        }
+        self.vertical(p, in_water, out);
+    }
+
+    fn push(&self, out: &mut Vec<Move>, mut m: Move) {
+        if m.cost < INF {
+            m.cost += self.hazard(m.to);
+            out.push(m);
+        }
+    }
+
+    fn traverse_family(&self, p: BlockPos, n: BlockPos, in_water: bool, out: &mut Vec<Move>) {
+        let clear = self.clear_cost(n) + self.clear_cost(n.up());
+        if clear >= INF {
+            return;
+        }
+        let mut breaks = Vec::new();
+        for c in [n.up(), n] {
+            if self.clear_cost(c) > 0.0 {
+                breaks.push(c);
+            }
+        }
+        let (walk, sprint) = self.walk_cost(p, n);
+        if self.standable(n.down()) || self.is_water(n) || self.climbable(n) {
+            let kind = if in_water || self.is_water(n) { MoveKind::Swim } else { MoveKind::Traverse };
+            self.push(out, Move { from: p, to: n, kind, cost: walk + clear, breaks, place: None, sprint: sprint && clear == 0.0 });
+            return;
+        }
+        // No floor: fall, or bridge.
+        if breaks.is_empty() {
+            let mut landed = None;
+            let mut y = n.y - 1;
+            let limit = self.max_fall.max(self.max_fall_water);
+            while n.y - y <= limit {
+                let c = BlockPos::new(n.x, y, n.z);
+                match self.get(c) {
+                    None => break,
+                    Some(b) if b.is_water() => {
+                        if n.y - y <= self.max_fall_water {
+                            landed = Some((c, true));
+                        }
+                        break;
+                    }
+                    Some(b) if b.passable() => {
+                        if self.standable(c.down()) {
+                            if n.y - c.y <= self.max_fall {
+                                landed = Some((c, false));
+                            }
+                            break;
+                        }
+                        y -= 1;
+                    }
+                    Some(_) => break,
+                }
+            }
+            if let Some((to, _water)) = landed {
+                let h = (n.y - to.y) as f64;
+                let kind = if h <= 1.0 { MoveKind::Descend } else { MoveKind::Fall };
+                self.push(out, Move {
+                    from: p,
+                    to,
+                    kind,
+                    cost: cost::WALK_ONE_BLOCK * 0.8 + cost::fall_ticks(h) + if h > 3.0 { 2.0 * h } else { 0.0 },
+                    breaks: Vec::new(),
+                    place: None,
+                    sprint: false,
+                });
+            }
+        }
+        if !in_water && self.standable(p.down()) && self.placeable(n.down()) {
+            self.push(out, Move {
+                from: p,
+                to: n,
+                kind: MoveKind::Bridge,
+                cost: cost::SNEAK_ONE_BLOCK + cost::PLACE_ONE_BLOCK + clear,
+                breaks,
+                place: Some(n.down()),
+                sprint: false,
+            });
+        }
+    }
+
+    fn ascend(&self, p: BlockPos, to: BlockPos, out: &mut Vec<Move>) {
+        if !(self.standable(p.down()) || self.is_water(p) || self.climbable(p)) {
+            return;
+        }
+        let floor = to.down();
+        let head_room = self.clear_cost(p.up().up());
+        let clear = head_room + self.clear_cost(to) + self.clear_cost(to.up());
+        if clear >= INF {
+            return;
+        }
+        let mut breaks: Vec<BlockPos> = [p.up().up(), to.up(), to].into_iter().filter(|c| self.clear_cost(*c) > 0.0).collect();
+        let mut place = None;
+        let mut extra = 0.0;
+        if !self.standable(floor) {
+            // The floor of the step is the neighbour at our feet level; it must be solid or placed.
+            match self.get(floor) {
+                Some(b) if b.collision > 1.0 => return, // fences/walls can't be stepped onto
+                _ => {}
+            }
+            if self.placeable(floor) {
+                place = Some(floor);
+                extra = cost::PLACE_ONE_BLOCK;
+            } else {
+                return;
+            }
+        }
+        breaks.dedup();
+        let (walk, _) = self.walk_cost(p, to);
+        self.push(out, Move {
+            from: p,
+            to,
+            kind: MoveKind::Ascend,
+            cost: walk + cost::jump_one_block() + clear + extra,
+            breaks,
+            place,
+            sprint: false,
+        });
+    }
+
+    fn diagonal(&self, p: BlockPos, dx: i32, dz: i32, out: &mut Vec<Move>) {
+        let to = p.offset(dx, 0, dz);
+        let (a, b) = (p.offset(dx, 0, 0), p.offset(0, 0, dz));
+        let side_clear = |c: BlockPos| self.occupiable(c) && self.occupiable(c.up());
+        if !(self.occupiable(to) && self.occupiable(to.up()) && side_clear(a) && side_clear(b)) {
+            return;
+        }
+        if !(self.standable(to.down()) || self.is_water(to)) {
+            return;
+        }
+        let (walk, sprint) = self.walk_cost(p, to);
+        self.push(out, Move {
+            from: p,
+            to,
+            kind: if self.is_water(to) { MoveKind::Swim } else { MoveKind::Diagonal },
+            cost: walk * std::f64::consts::SQRT_2,
+            breaks: Vec::new(),
+            place: None,
+            sprint,
+        });
+    }
+
+    fn parkour(&self, p: BlockPos, dx: i32, dz: i32, out: &mut Vec<Move>) {
+        if !self.standable(p.down()) || !self.occupiable(p.up().up()) {
+            return;
+        }
+        let first = p.offset(dx, 0, dz);
+        // Only a gap starts a jump: the next floor must be missing and not water.
+        if self.standable(first.down()) || self.is_water(first.down()) || self.is_water(first) {
+            return;
+        }
+        let max = if self.allow_sprint { 4 } else { 3 };
+        for k in 1..=max {
+            let c = p.offset(dx * k, 0, dz * k);
+            if !(self.occupiable(c) && self.occupiable(c.up()) && self.occupiable(c.up().up())) {
+                return;
+            }
+            if k >= 2 && self.standable(c.down()) {
+                let sprint = k == 4;
+                self.push(out, Move {
+                    from: p,
+                    to: c,
+                    kind: MoveKind::Parkour,
+                    cost: cost::SPRINT_ONE_BLOCK * k as f64 + cost::jump_one_block() + if sprint { 5.0 } else { 2.0 },
+                    breaks: Vec::new(),
+                    place: None,
+                    sprint: true,
+                });
+                return;
+            }
+            // Ascending parkour: a 1-gap jump onto a block one higher.
+            if k == 2 {
+                let up = c.up();
+                if self.standable(c) && self.occupiable(up) && self.occupiable(up.up()) {
+                    self.push(out, Move {
+                        from: p,
+                        to: up,
+                        kind: MoveKind::Parkour,
+                        cost: cost::SPRINT_ONE_BLOCK * 2.0 + cost::jump_one_block() * 2.0 + 4.0,
+                        breaks: Vec::new(),
+                        place: None,
+                        sprint: true,
+                    });
+                }
+            }
+        }
+    }
+
+    fn vertical(&self, p: BlockPos, in_water: bool, out: &mut Vec<Move>) {
+        let up = p.up();
+        let head = up.up();
+        // Swim or climb up.
+        if (in_water || self.climbable(p)) && self.occupiable(up) {
+            let c = self.clear_cost(head);
+            if c < INF || self.is_water(up) {
+                self.push(out, Move {
+                    from: p,
+                    to: up,
+                    kind: if in_water { MoveKind::Swim } else { MoveKind::Climb },
+                    cost: if in_water { cost::WALK_IN_WATER } else { cost::LADDER_UP_ONE } + c.min(INF - 1.0),
+                    breaks: if c > 0.0 && c < INF { vec![head] } else { Vec::new() },
+                    place: None,
+                    sprint: false,
+                });
+            }
+        } else if self.standable(p.down()) && self.placeable(p) {
+            // Pillar: jump and place under ourselves.
+            let c = self.clear_cost(head);
+            if c < INF {
+                self.push(out, Move {
+                    from: p,
+                    to: up,
+                    kind: MoveKind::Pillar,
+                    cost: cost::jump_one_block() + cost::PLACE_ONE_BLOCK + c + 2.0,
+                    breaks: if c > 0.0 { vec![head] } else { Vec::new() },
+                    place: Some(p),
+                    sprint: false,
+                });
+            }
+        }
+        let down = p.down();
+        // Swim or climb down.
+        if (in_water && self.occupiable(down)) || self.climbable(down) {
+            self.push(out, Move {
+                from: p,
+                to: down,
+                kind: if in_water { MoveKind::Swim } else { MoveKind::Climb },
+                cost: if in_water { cost::WALK_IN_WATER } else { cost::LADDER_DOWN_ONE },
+                breaks: Vec::new(),
+                place: None,
+                sprint: false,
+            });
+        } else if !in_water && self.get(down).is_some_and(|b| b.breakable() && !b.passable()) {
+            // Mine straight down onto the block below it (or into water).
+            let below = down.down();
+            if self.standable(below) || self.is_water(below) {
+                let c = self.clear_cost(down);
+                self.push(out, Move {
+                    from: p,
+                    to: down,
+                    kind: MoveKind::Downward,
+                    cost: c + cost::fall_ticks(1.0),
+                    breaks: vec![down],
+                    place: None,
+                    sprint: false,
+                });
+            }
+        }
+    }
+
+    pub fn fluid_at(&self, p: BlockPos) -> Fluid {
+        self.get(p).map(|b| b.fluid).unwrap_or(Fluid::None)
+    }
+}

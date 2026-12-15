@@ -1,0 +1,476 @@
+//! Turns a planned path into per-tick vanilla inputs: look, walk, sprint, jump, sneak, mine the
+//! blocks in the way with the best tool, and place scaffolding for bridges and pillars. It
+//! watches its own progress, re-plans when knocked off the path or stuck, and continues
+//! segment by segment until the goal is reached.
+
+use super::astar::{plan, PlanResult};
+use super::goals::Goal;
+use super::moves::{Move, MoveKind, PathContext, Region};
+use crate::blocks::{BlockInfo, BlockView};
+use crate::geom::{approach_angle, look_angles, yaw_of, BlockPos, Vec3};
+use crate::inventory;
+use crate::json::Json;
+use crate::snapshot::{Controls, Snapshot};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavState {
+    Idle,
+    Moving,
+    Arrived,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct NavSettings {
+    pub allow_break: bool,
+    pub allow_place: bool,
+    pub allow_parkour: bool,
+    pub allow_sprint: bool,
+    pub max_nodes: usize,
+    pub no_break: Vec<Region>,
+    /// Give up after this many re-plans without getting closer.
+    pub max_fruitless_replans: u32,
+}
+
+impl Default for NavSettings {
+    fn default() -> Self {
+        NavSettings {
+            allow_break: true,
+            allow_place: true,
+            allow_parkour: true,
+            allow_sprint: true,
+            max_nodes: 40_000,
+            no_break: Vec::new(),
+            max_fruitless_replans: 6,
+        }
+    }
+}
+
+pub struct Navigator {
+    pub goal: Option<Goal>,
+    pub settings: NavSettings,
+    pub state: NavState,
+    pub moves: Vec<Move>,
+    pub index: usize,
+    pub segment_complete: bool,
+    pub replans: u32,
+    fruitless: u32,
+    best_h: f64,
+    progress_tick: u64,
+    last_dist: f64,
+    pub last_plan: Option<Json>,
+    place_attempt_tick: u64,
+    pub blocks_broken: u64,
+    pub blocks_placed: u64,
+    pub last_reason: Option<String>,
+}
+
+impl Default for Navigator {
+    fn default() -> Self {
+        Navigator {
+            goal: None,
+            settings: NavSettings::default(),
+            state: NavState::Idle,
+            moves: Vec::new(),
+            index: 0,
+            segment_complete: false,
+            replans: 0,
+            fruitless: 0,
+            best_h: f64::INFINITY,
+            progress_tick: 0,
+            last_dist: f64::INFINITY,
+            last_plan: None,
+            place_attempt_tick: 0,
+            blocks_broken: 0,
+            blocks_placed: 0,
+            last_reason: None,
+        }
+    }
+}
+
+/// How the executor wants to deal with the current move this tick.
+enum Phase {
+    Break(BlockPos),
+    Place(BlockPos),
+    Walk,
+}
+
+impl Navigator {
+    pub fn start(&mut self, goal: Goal, settings: NavSettings) {
+        *self = Navigator { goal: Some(goal), settings, state: NavState::Moving, ..Default::default() };
+    }
+    pub fn stop(&mut self) {
+        self.goal = None;
+        self.moves.clear();
+        self.state = NavState::Idle;
+    }
+    pub fn active(&self) -> bool {
+        self.state == NavState::Moving
+    }
+
+    pub fn status(&self) -> Json {
+        let state = match &self.state {
+            NavState::Idle => "idle".to_string(),
+            NavState::Moving => "moving".into(),
+            NavState::Arrived => "arrived".into(),
+            NavState::Failed(r) => format!("failed:{r}"),
+        };
+        Json::obj()
+            .with("state", state)
+            .with("goal", self.goal.as_ref().map(Goal::to_json))
+            .with("pathLength", self.moves.len())
+            .with("index", self.index)
+            .with("segmentComplete", self.segment_complete)
+            .with("replans", self.replans)
+            .with("blocksBroken", self.blocks_broken)
+            .with("blocksPlaced", self.blocks_placed)
+            .with("next", self.moves.get(self.index).map(|m| Json::obj().with("kind", m.kind.name()).with("to", m.to.arr())))
+            .with("lastPlan", self.last_plan.clone())
+            .with("lastReason", self.last_reason.clone())
+    }
+
+    fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
+        let Some(goal) = self.goal.clone() else { return };
+        let start = standing_pos(s, world);
+        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
+        let mut ctx = PathContext::new(world, &bt);
+        ctx.allow_break = self.settings.allow_break;
+        ctx.allow_place = self.settings.allow_place;
+        ctx.allow_parkour = self.settings.allow_parkour;
+        ctx.allow_sprint = self.settings.allow_sprint && s.food > 6;
+        ctx.throwaway = if self.settings.allow_place { inventory::throwaway_count(s) } else { 0 };
+        ctx.no_break = self.settings.no_break.clone();
+        let result: PlanResult = plan(&ctx, start, &goal, self.settings.max_nodes);
+        self.replans += 1;
+        self.last_reason = Some(reason.to_string());
+        self.last_plan = Some(result.summary().with("reason", reason).with("start", start.arr()));
+        let h = result.end().map(|e| goal.heuristic(e)).unwrap_or(f64::INFINITY);
+        if h + 1.0 < self.best_h {
+            self.best_h = h;
+            self.fruitless = 0;
+        } else {
+            self.fruitless += 1;
+        }
+        if result.moves.is_empty() {
+            if goal.is_in_goal(start) {
+                self.state = NavState::Arrived;
+            } else if self.fruitless >= self.settings.max_fruitless_replans {
+                self.state = NavState::Failed(format!("no_path:{}", result.reason));
+            }
+        } else if self.fruitless > self.settings.max_fruitless_replans {
+            self.state = NavState::Failed("no_progress".into());
+        }
+        self.moves = result.moves;
+        self.segment_complete = result.complete;
+        self.index = 0;
+        self.progress_tick = s.tick;
+        self.last_dist = f64::INFINITY;
+    }
+
+    /// One tick of navigation. Returns the inputs to apply (inactive when idle or finished).
+    pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
+        if self.state != NavState::Moving {
+            return Controls::idle();
+        }
+        let Some(goal) = self.goal.clone() else {
+            self.state = NavState::Idle;
+            return Controls::idle();
+        };
+        let feet = standing_pos(s, world);
+        if goal.is_in_goal(feet) && (s.on_ground || s.in_water) {
+            self.state = NavState::Arrived;
+            self.moves.clear();
+            return Controls::idle();
+        }
+        if self.index >= self.moves.len() {
+            self.replan(s, world, if self.moves.is_empty() { "start" } else { "segment_end" });
+            if self.state != NavState::Moving || self.moves.is_empty() {
+                return Controls::idle();
+            }
+        }
+        // Advance past moves we already completed (or skipped by falling/sprinting ahead).
+        for i in self.index..self.moves.len().min(self.index + 6) {
+            if self.moves[i].to == feet && (s.on_ground || s.in_water || self.moves[i].kind == MoveKind::Climb) {
+                self.index = i + 1;
+                self.progress_tick = s.tick;
+                self.last_dist = f64::INFINITY;
+            }
+        }
+        if self.index >= self.moves.len() {
+            return self.tick(s, world);
+        }
+        let m = self.moves[self.index].clone();
+        // Off the path: neither at the move's start, its end, nor between them.
+        let near_from = horiz_dist(s.pos, m.from) < 1.6 && (s.pos.y - m.from.y as f64).abs() < 2.5;
+        let near_to = horiz_dist(s.pos, m.to) < 1.6 && (s.pos.y - m.to.y as f64).abs() < 3.5;
+        if !near_from && !near_to && !(matches!(m.kind, MoveKind::Fall | MoveKind::Parkour) && !s.on_ground) {
+            self.replan(s, world, "off_path");
+            return Controls { active: true, ..Controls::idle() };
+        }
+        // Progress watchdog (3 s without getting closer to the current move's end).
+        let d = s.pos.distance(m.to.bottom_center());
+        if d + 0.05 < self.last_dist {
+            self.last_dist = d;
+            self.progress_tick = s.tick;
+        }
+        if s.tick.saturating_sub(self.progress_tick) > 60 {
+            self.replan(s, world, "stuck");
+            return Controls { active: true, ..Controls::idle() };
+        }
+        let phase = self.phase(&m, world);
+        let mut c = Controls { active: true, ..Controls::idle() };
+        match phase {
+            Phase::Break(b) => self.mine(s, world, b, &mut c),
+            Phase::Place(p) => self.place(s, world, &m, p, &mut c),
+            Phase::Walk => walk(s, world, &m, &mut c),
+        }
+        c
+    }
+
+    fn phase(&self, m: &Move, world: &dyn BlockView) -> Phase {
+        for b in &m.breaks {
+            if world.block(*b).is_some_and(|bi| !bi.passable() && !bi.is_water()) {
+                return Phase::Break(*b);
+            }
+        }
+        if let Some(p) = m.place {
+            if !world.block(p).is_some_and(|bi| bi.standable()) {
+                return Phase::Place(p);
+            }
+        }
+        Phase::Walk
+    }
+
+    fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
+        let info = world.block(b).unwrap_or_else(BlockInfo::air);
+        if let Some(i) = inventory::best_tool_for(s, &info) {
+            let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
+            if sel != Some(s.selected) || !ops.is_empty() {
+                c.select = sel;
+                c.inventory = ops;
+                return;
+            }
+        }
+        let (yaw, pitch) = look_angles(s.eye(), b.center());
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+        // Keep still while digging; sneak at edges so we don't walk off.
+        c.sneak = !s.in_water;
+        c.attack_hold = true;
+        self.progress_tick = s.tick; // digging is progress
+    }
+
+    fn place(&mut self, s: &Snapshot, world: &dyn BlockView, m: &Move, p: BlockPos, c: &mut Controls) {
+        // Hold a scaffold block.
+        let Some(i) = inventory::find(s, |it| inventory::is_throwaway(&it.id)) else {
+            self.replan(s, world, "no_scaffold");
+            return;
+        };
+        if i != s.selected as usize {
+            let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
+            c.select = sel;
+            c.inventory = ops;
+            return;
+        }
+        self.progress_tick = s.tick;
+        match m.kind {
+            MoveKind::Pillar => {
+                // Look straight down, jump, place under the feet near the jump's peak.
+                c.yaw = Some(s.yaw);
+                c.pitch = Some(90.0);
+                c.jump = true;
+                if !s.on_ground && s.pos.y >= p.y as f64 + 1.02 && s.tick > self.place_attempt_tick + 3 {
+                    c.use_click = true;
+                    self.place_attempt_tick = s.tick;
+                    self.blocks_placed += 1;
+                }
+            }
+            MoveKind::Bridge => {
+                // Back toward the edge while sneaking, facing where we came from, then click the
+                // side face of the block we stand on.
+                let dir = Vec3::new((m.to.x - m.from.x) as f64, 0.0, (m.to.z - m.from.z) as f64);
+                let support = m.from.down();
+                let face = support.center().add(dir.scale(0.5)).add(Vec3::new(0.0, -0.25, 0.0));
+                let past_edge = s.pos.sub(m.from.bottom_center()).dot(dir);
+                c.sneak = true;
+                let back_yaw = yaw_of(dir.scale(-1.0));
+                if past_edge < 0.35 {
+                    c.yaw = Some(back_yaw);
+                    c.pitch = Some(75.0);
+                    c.forward = -1.0; // walking backwards moves us toward the gap
+                } else {
+                    let (yaw, pitch) = look_angles(s.eye(), face);
+                    c.yaw = Some(yaw);
+                    c.pitch = Some(pitch);
+                    if s.tick > self.place_attempt_tick + 4 {
+                        c.use_click = true;
+                        self.place_attempt_tick = s.tick;
+                        self.blocks_placed += 1;
+                    }
+                }
+            }
+            _ => {
+                // Place onto the top of the block below the target (ascend with scaffold).
+                let support = [p.down(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)]
+                    .into_iter()
+                    .find(|q| world.block(*q).is_some_and(|b| b.full()));
+                let Some(q) = support else {
+                    self.replan(s, world, "no_support");
+                    return;
+                };
+                let face = q.center().add(Vec3::new((p.x - q.x) as f64, (p.y - q.y) as f64, (p.z - q.z) as f64).scale(0.5));
+                let (yaw, pitch) = look_angles(s.eye(), face);
+                c.yaw = Some(yaw);
+                c.pitch = Some(pitch);
+                c.sneak = true;
+                if s.tick > self.place_attempt_tick + 4 {
+                    c.use_click = true;
+                    self.place_attempt_tick = s.tick;
+                    self.blocks_placed += 1;
+                }
+            }
+        }
+    }
+}
+
+fn horiz_dist(p: Vec3, b: BlockPos) -> f64 {
+    p.sub(b.bottom_center()).horizontal_length()
+}
+
+/// The block the player counts as standing in: feet cell, unless that is a solid block we
+/// are standing on top of (slabs, path blocks).
+pub fn standing_pos(s: &Snapshot, world: &dyn BlockView) -> BlockPos {
+    let f = s.feet();
+    if world.block(f).is_some_and(|b| b.collision > 0.0 && !b.passable() && b.collision < 1.0 && s.pos.y - f.y as f64 > 0.0) {
+        return f;
+    }
+    f
+}
+
+fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
+    let target = m.to.bottom_center();
+    let to = target.sub(s.pos);
+    let horizontal = to.horizontal_length();
+    let want_yaw = if horizontal > 0.05 { yaw_of(to) } else { s.yaw };
+    c.yaw = Some(approach_angle(s.yaw, want_yaw, 35.0));
+    c.pitch = Some(if m.kind == MoveKind::Downward { 90.0 } else { 15.0 });
+    let aligned = (crate::geom::wrap_degrees(want_yaw - s.yaw)).abs() < 45.0;
+    if horizontal > 0.15 {
+        c.forward = if aligned { 1.0 } else { 0.3 };
+    }
+    c.sprint = m.sprint && aligned && horizontal > 1.0 && s.food > 6 && !s.in_water;
+    match m.kind {
+        MoveKind::Ascend => {
+            c.jump = s.on_ground && horizontal < 1.3 || s.in_water;
+        }
+        MoveKind::Parkour => {
+            c.sprint = true;
+            // Jump at the edge of the take-off block.
+            let along = s.pos.sub(m.from.bottom_center()).dot(Vec3::new(
+                (m.to.x - m.from.x).signum() as f64,
+                0.0,
+                (m.to.z - m.from.z).signum() as f64,
+            ));
+            c.jump = s.on_ground && along > 0.2;
+        }
+        MoveKind::Pillar | MoveKind::Climb if m.to.y > m.from.y => {
+            c.jump = true;
+            if m.kind == MoveKind::Climb {
+                c.forward = 1.0;
+            }
+        }
+        MoveKind::Swim => {
+            if m.to.y >= m.from.y || s.eye_in_water && s.air < s.max_air / 2 {
+                c.jump = true;
+            } else {
+                c.sneak = true;
+            }
+        }
+        MoveKind::Climb => {
+            c.sneak = false;
+            c.forward = 0.0;
+        }
+        MoveKind::Downward => {
+            c.forward = 0.0;
+        }
+        _ => {
+            // Bump over small obstacles (stairs/slabs) and keep afloat.
+            let ahead = s.feet().offset((to.x.signum()) as i32, 0, (to.z.signum()) as i32);
+            if s.on_ground && world.block(ahead).is_some_and(|b| b.collision > 0.0 && b.collision <= 1.0 && !b.passable()) && horizontal < 1.2 {
+                c.jump = true;
+            }
+            if s.in_water {
+                c.jump = true;
+            }
+        }
+    }
+    if horizontal < 0.15 && matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal) {
+        c.forward = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn walks_to_goal_in_simulation() {
+        let w = GridWorld::flat();
+        let mut sim = Sim::new(w, Vec3::new(0.5, 64.0, 0.5));
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(BlockPos::new(12, 64, 5)), NavSettings::default());
+        for _ in 0..400 {
+            let snap = sim.snapshot();
+            let c = nav.tick(&snap, &sim.world);
+            sim.apply(&c);
+            if nav.state == NavState::Arrived {
+                break;
+            }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn mines_through_wall_in_simulation() {
+        let mut w = GridWorld::flat();
+        for z in -30..=30 {
+            for y in 64..70 {
+                w.set(BlockPos::new(4, y, z), "minecraft:stone");
+            }
+        }
+        let mut sim = Sim::new(w, Vec3::new(0.5, 64.0, 0.5));
+        sim.give(0, "minecraft:diamond_pickaxe", 1);
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(BlockPos::new(8, 64, 0)), NavSettings::default());
+        for _ in 0..1200 {
+            let snap = sim.snapshot();
+            let c = nav.tick(&snap, &sim.world);
+            sim.apply(&c);
+            if nav.state != NavState::Moving {
+                break;
+            }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+        assert!(nav.blocks_broken > 0 || sim.broken > 0);
+    }
+
+    #[test]
+    fn pillars_up_in_simulation() {
+        let w = GridWorld::flat();
+        let mut sim = Sim::new(w, Vec3::new(0.5, 64.0, 0.5));
+        sim.give(1, "minecraft:cobblestone", 32);
+        let mut nav = Navigator::default();
+        nav.start(Goal::YLevel(67), NavSettings::default());
+        for _ in 0..600 {
+            let snap = sim.snapshot();
+            let c = nav.tick(&snap, &sim.world);
+            sim.apply(&c);
+            if nav.state != NavState::Moving {
+                break;
+            }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+        assert!(sim.placed >= 3);
+    }
+}
