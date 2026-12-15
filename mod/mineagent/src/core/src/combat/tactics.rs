@@ -60,6 +60,7 @@ pub(super) struct Tactics {
     next_place: u64,
     next_shot: u64,
     wind_at: u64,
+    wind_flight: Option<(u64, i32)>,
     boost_at: u64,
     crystal: Option<(BlockPos, u64)>,
     pub uses: u64,
@@ -208,6 +209,7 @@ fn wind_site(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> bool 
 impl Tactics {
     pub fn reset(&mut self) {
         self.draw = None;
+        self.wind_flight = None;
         self.crystal = None;
         self.meal = None;
         self.active = Auto;
@@ -374,10 +376,89 @@ impl Tactics {
         Some(c)
     }
 
+    // A ground route cannot steer a launch above the navigator's direct
+    // chase height. Predict the horizontal miss at the first descending
+    // reach window instead. Keep aim on the actual box for a close hit.
+    fn wind_follow(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
+        let (at, ground) = self.wind_flight?;
+        let elapsed = s.tick.saturating_sub(at);
+        if elapsed > 42 || (s.on_ground && elapsed > 4) || s.in_water || s.in_lava || s.gliding || self.style != Mace || !t.is_player {
+            self.wind_flight = None;
+            return None;
+        }
+        let Some(slot) = usable(s, "mace") else {
+            self.wind_flight = None;
+            return None;
+        };
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        let held = select(s, &mut c, slot);
+        if held && !s.on_ground && s.vel.y < -0.05 && s.fall_distance > 1.5 {
+            let reach = if s.entity_reach > 0. { s.entity_reach } else { 3. };
+            if hitbox_contact(&t.aabb(), s.eye(), reach, |p| {
+                line_of_sight(w, s.eye(), p) && clear_entity_ray(s, t.id, p)
+            })
+            .is_some()
+            {
+                // Reuse the regular reach, alignment, cadence and swing checks.
+                return None;
+            }
+        }
+        self.active = Mace;
+        self.action = "wind_intercept";
+        self.aim(s, &mut c, t.eye());
+        let yaw = c.yaw.unwrap_or(s.yaw);
+        let mut height = s.pos.y - t.pos.y;
+        let mut vy = s.vel.y;
+        let mut ticks = 0;
+        while ticks < 20 && (vy >= 0. || height > 2.2) {
+            height += vy;
+            vy = (vy - 0.08) * 0.98;
+            ticks += 1;
+        }
+        let lead = (ticks as f64).clamp(1., 6.);
+        let miss = t
+            .pos
+            .sub(s.pos)
+            .horizontal()
+            .add(t.vel.horizontal().scale(lead))
+            .sub(s.vel.horizontal().scale(lead * 0.78));
+        if miss.length() > 0.38 {
+            let dir = miss.normalize();
+            let front = view_vector(yaw, 0.);
+            let left = view_vector(yaw - 90., 0.);
+            let axis = |dot: f64| if dot.abs() > 0.38 { dot.signum() as f32 } else { 0. };
+            let f = axis(dir.dot(front));
+            let l = axis(dir.dot(left));
+            let step = front.scale(f as f64).add(left.scale(l as f64)).normalize();
+            // Never accelerate toward an unknown or hazardous landing lane.
+            let safe = [0.6, 1.2, 1.8].into_iter().all(|d| {
+                let p = s.pos.add(step.scale(d)).block();
+                let p = BlockPos::new(p.x, ground, p.z);
+                w.block(p.down()).is_some_and(|b| b.standable() && b.full())
+                    && [p, p.up()].into_iter().all(|q| w.block(q).is_some_and(|b| b.is_air()))
+            });
+            if safe {
+                c.forward = f;
+                c.strafe = l;
+                c.sprint = f > 0. && s.food > 6 && miss.length() > 1.65;
+            }
+        }
+        Some(c)
+    }
+
     pub fn special(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, allow_aerial: bool, shield: bool) -> Option<Controls> {
         self.action = "melee";
         self.active = Auto;
         let gap = s.pos.distance(t.pos);
+        if self.wind_flight.is_some() {
+            let follow = self.wind_follow(s, t, w);
+            if self.wind_flight.is_some() {
+                return follow;
+            }
+        }
         if self.style == Crystal && self.crystal.is_some() {
             // Stay behind cover while waiting for a server entity. Blind
             // pursuit through a pending position can hit our own crystal.
@@ -466,10 +547,23 @@ impl Tactics {
             let pitch = if self.mode == Mode::Legit { (s.pitch + 24.).min(90.) } else { 90. };
             c.yaw = Some(s.yaw);
             c.pitch = Some(pitch);
+            // Carry forward momentum into the vertical blast against a
+            // moving player. Stop the run-up before crossing the target.
+            if t.is_player
+                && gap > 2.6
+                && view_vector(s.yaw, 0.).dot(t.pos.sub(s.pos).horizontal().normalize()) > 0.85
+                && safe_step(w, s, s.yaw, 1., 0.)
+            {
+                c.forward = 1.;
+                c.sprint = s.food > 6;
+            }
             if select(s, &mut c, i) && pitch == 90. {
                 c.use_click = true;
                 self.uses += 1;
                 self.wind_at = s.tick + 80;
+                if t.is_player {
+                    self.wind_flight = Some((s.tick, s.feet().y));
+                }
             }
             return Some(c);
         }
@@ -1015,6 +1109,89 @@ mod tests {
             assert!(equipped);
             assert_eq!(b.tactics.uses, 1);
         }
+    }
+
+    #[test]
+    fn wind_duel_steers_above_chase_height_and_rejoins_melee_at_reach() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(4.);
+            sim.entities[0].is_player = true;
+            sim.entities[0].kind = "minecraft:player".into();
+            sim.give(0, "mace", 1);
+            sim.give(1, "wind_charge", 3);
+            sim.selected = 1;
+            sim.pitch = 90.;
+            b.configure(Some(mode), Some("mace")).unwrap();
+            let launch = step(&mut b, &sim);
+            assert!(launch.use_click && launch.forward > 0. && launch.sprint);
+            let mut s = sim.snapshot();
+            s.tick = 1;
+            s.on_ground = false;
+            s.vel.y = 0.9;
+            s.pos.y = 64.9;
+            let equip = b.tick(&s, &sim.world, &TrustAlice).unwrap();
+            assert_eq!(equip.select, Some(0));
+            assert!(equip.forward > 0. && !equip.attack_click);
+            s.selected = 0;
+            for tick in 2..12 {
+                s.tick = tick;
+                b.tick(&s, &sim.world, &TrustAlice);
+            }
+            s.tick = 12;
+            s.pos.y = 70.;
+            s.vel.y = 0.02;
+            s.pitch = 55.;
+            s.entities[0].vel.x = 0.6;
+            let c = b.tick(&s, &sim.world, &TrustAlice).unwrap();
+            assert_eq!(b.state, "wind_intercept");
+            assert!(c.forward > 0. && c.strafe > 0. && !c.attack_click && !b.nav.active());
+            s.tick = 18;
+            s.pos.y = 66.;
+            s.vel.y = -0.65;
+            s.fall_distance = 4.;
+            s.attack_strength = 0.45;
+            s.pos.z = 3.;
+            s.entities[0].vel = Vec3::ZERO;
+            let hit = b.tick(&s, &sim.world, &TrustAlice).unwrap();
+            assert!(hit.attack_click && !hit.use_click);
+            assert_eq!(b.tactics.action, "smash");
+            s.tick += 1;
+            assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().attack_click);
+            s.on_ground = true;
+            s.pos.y = 64.;
+            s.tick += 3;
+            b.tick(&s, &sim.world, &TrustAlice);
+            assert!(b.tactics.wind_flight.is_none());
+        }
+    }
+
+    #[test]
+    fn wind_air_control_rejects_unknown_landings_and_blocked_hits() {
+        let (mut sim, mut b) = setup(4.);
+        sim.entities[0].is_player = true;
+        sim.give(0, "mace", 1);
+        sim.give(1, "wind_charge", 3);
+        sim.selected = 1;
+        sim.pitch = 90.;
+        b.configure(Some("insane"), Some("mace")).unwrap();
+        assert!(step(&mut b, &sim).use_click);
+        let mut s = sim.snapshot();
+        s.selected = 0;
+        s.tick = 10;
+        s.pos.y = 70.;
+        s.on_ground = false;
+        sim.world.set(BlockPos::new(0, 63, 1), "lava");
+        assert_eq!(b.tick(&s, &sim.world, &TrustAlice).unwrap().forward, 0.);
+        s.tick = 19;
+        s.pos.y = 66.;
+        s.pos.z = 2.7;
+        s.fall_distance = 4.;
+        s.vel.y = -0.7;
+        for y in 64..=68 {
+            sim.world.set(BlockPos::new(0, y, 3), "stone");
+        }
+        assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().attack_click);
+        assert_eq!(b.state, "wind_intercept");
     }
 
     #[test]
