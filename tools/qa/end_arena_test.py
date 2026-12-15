@@ -16,6 +16,29 @@ class CycleSetup(unittest.TestCase):
                 arena.setup('session', iron_kit=True)
             verify.assert_not_called()
 
+    def test_minimal_setup_and_supply_receipts(self):
+        with patch.object(arena, 'verify') as verify:
+            with self.assertRaisesRegex(RuntimeError, 'requires ordinary End'):
+                arena.setup('session', cycle=True, minimal_kit=True)
+            verify.assert_not_called()
+        inventory = dict(armor=[dict(part=k,item='minecraft:'+v) for k,v in arena.IRON_ARMOR.items()],
+                         hotbar=[dict(item='minecraft:'+item,count=n) for item,n in arena.MINIMAL_KIT])
+        stock = dict(arena.MINIMAL_KIT, arrow=24, cobblestone=64)
+        stock.update(dict.fromkeys(arena.IRON_ARMOR.values(),1))
+        state = dict(gamemode='survival', player=dict(health=20, food=20, effects=[], block_pos=[100,49,0]))
+        def command(text):
+            return dict(ok=True, chat=['The difficulty is Normal' if text=='difficulty' else 'spawn true'])
+        with patch.multiple(arena, verify=Mock(return_value=state), cmd=Mock(side_effect=command),
+                            expect=Mock(), until=Mock(), server_items=Mock(), emit=Mock(),
+                            counts=Mock(return_value=stock), ctl=Mock(return_value=inventory)):
+            arena.setup('session', minimal_kit=True)
+            self.assertEqual([c.args for c in arena.server_items.call_args_list],
+                             [('arrow',24), ('cooked_beef',2), ('cobblestone',64)])
+            arena.cmd.assert_any_call('give @s minecraft:arrow 24')
+            arena.cmd.assert_any_call('item replace entity @s hotbar.0 with minecraft:stone_axe 1')
+            self.assertIs(arena.emit.call_args.kwargs['minimalKit'], True)
+            self.assertIs(arena.emit.call_args.kwargs['bedCycle'], False)
+
     def test_cycle_equipment_and_server_receipt(self):
         for iron, material, beds in ((False, 'diamond', 8), (True, 'iron', 6)):
             armor = {slot:material+'_'+part for slot,part in

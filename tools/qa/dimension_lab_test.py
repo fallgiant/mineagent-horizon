@@ -37,6 +37,15 @@ def evidence(suite):
             dict(event="summary", case=case, trials=1, outcomes={"rng_miss": 1})]
 
 
+def minimal_rows():
+    rows = evidence("end")
+    rows[0].update(minimalKit=True, bedCycle=False, inventory=dict(arrow=24, bow=1, cobblestone=64,
+                   cooked_beef=2, iron_boots=1, iron_chestplate=1, iron_helmet=1, iron_leggings=1,
+                   crafting_table=1, stone_axe=1, iron_pickaxe=1, shield=1, water_bucket=1))
+    rows[-2]["campaign"].update(creativeSeen=False, respawns=0)
+    return rows
+
+
 def cycle_rows(pre=False):
     opening, win, result, restored = evidence("end")
     opening.update(bedCycle=True, inventory={"arrow":192, "white_bed":8})
@@ -257,7 +266,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -279,6 +288,7 @@ class DimensionTests(unittest.TestCase):
                                                bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
             self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
+                             + (["--minimal-kit"] if minimal else [])
                              + (["--iron-kit"] if iron else [])
                              + (["--elevated-cycle"] if elevated else [])
                              + (["--stop-failed-cycle"] if quick else []))
@@ -295,7 +305,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
@@ -316,6 +326,40 @@ class DimensionTests(unittest.TestCase):
             self.assertTrue(trial[0]["elevatedRequested"])
             with self.assertRaisesRegex(RuntimeError, "Unexpected elevated"):
                 self.simulate("cycle", events=rows, iron=True)
+
+    def test_minimal_end_scope_and_saved_receipts(self):
+        with patch.object(lab.course, "build") as build:
+            for suite in ("cycle", "blaze", "bastion", "barter"):
+                with self.assertRaisesRegex(RuntimeError, "requires --suite end"):
+                    lab.run("version", lambda: False, suite, minimal_kit=True)
+            build.assert_not_called()
+        with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)) as saved:
+            trial = self.simulate("end", events=minimal_rows(), minimal=True)
+            self.assertEqual([c.args[-1] for c in saved.call_args_list], [False, True])
+            self.assertTrue(trial[-1]["minimalKit"])
+            self.assertEqual(trial[-1]["outcome"], "supplied_minimal_end_win")
+            self.assertEqual(trial[-2]["event"], "minimal_audit")
+            self.assertTrue(all(r["supplied"] and not r["creditsEligible"] for r in trial))
+            for minimal, rows in ((True, evidence("end")), (False, minimal_rows())):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected minimal kit"):
+                    self.simulate("end", events=rows, minimal=minimal)
+
+    def test_minimal_replay_rejects_changed_kit_and_survival(self):
+        for change in [{"white_bed":1}, {"cooked_beef":3}, {"arrow":192}, {"bow":True},
+                       {"diamond_sword":1}, {"cobblestone":63}]:
+            rows = minimal_rows()
+            rows[0]["inventory"].update(change)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected minimal End inventory"):
+                lab.verify(rows, "end", "session")
+        for change in [{"respawns":1}, {"creativeSeen":True}]:
+            rows = minimal_rows()
+            rows[-2]["campaign"].update(change)
+            with self.assertRaisesRegex(RuntimeError, "Invalid minimal End trial"):
+                lab.verify(rows, "end", "session")
+        rows = iron_rows()
+        rows[0]["minimalKit"] = True
+        with self.assertRaisesRegex(RuntimeError, "Unexpected minimal cycle"):
+            lab.verify(rows, "cycle", "session")
 
     def test_iron_scope_and_disposal(self):
         with patch.object(lab.course, "build") as build:

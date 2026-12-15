@@ -45,6 +45,24 @@ IRON_KIT = [(item.replace('diamond_', 'iron_'), n) for item, n in BED_KIT]
 IRON_ARMOR = {slot: item.replace('diamond_', 'iron_') for slot, item in ARMOR.items()}
 
 
+# A supplied stress case. Progression accepts a stone axe, opportunistically
+# crafts toward 24 arrows and targets 8–16 nutrition. It does not guarantee
+# any particular haul at the portal. Two half stacks keep the hotbar full.
+MINIMAL_ARROWS = 24
+MINIMAL_KIT = [('stone_axe', 1), ('bow', 1), ('iron_pickaxe', 1), ('water_bucket', 1),
+               ('cooked_beef', 2), ('cobblestone', 32), ('cobblestone', 32),
+               ('crafting_table', 1), ('shield', 1)]
+
+
+def verify_minimal_stock(stock):
+    expected = dict(arrow=MINIMAL_ARROWS)
+    for item, n in MINIMAL_KIT:
+        expected[item] = expected.get(item, 0) + n
+    expected.update(dict.fromkeys(IRON_ARMOR.values(), 1))
+    check(stock == expected and all(type(n) is int for n in stock.values()),
+          'Unexpected minimal End inventory')
+
+
 def verify_iron_stock(stock):
     # Horizon inventory counts include the four equipped pieces.
     expected = dict(arrow=192, white_bed=IRON_BEDS-1)
@@ -275,11 +293,13 @@ def verify_crystals(epoch, remaining):
     emit('server_check', crystals=receipt, absent=absent, spectatorProbe=probe, beds=remaining)
 
 
-def setup(epoch, cycle=False, iron_kit=False, elevated=False):
+def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+    check(not minimal_kit or not cycle, '--minimal-kit requires ordinary End')
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(not iron_kit or cycle, '--iron-kit requires --bed-cycle')
-    kit = IRON_KIT if iron_kit else BED_KIT if cycle else KIT
-    armor = IRON_ARMOR if iron_kit else ARMOR
+    kit = MINIMAL_KIT if minimal_kit else IRON_KIT if iron_kit else BED_KIT if cycle else KIT
+    armor = IRON_ARMOR if iron_kit or minimal_kit else ARMOR
+    arrows = MINIMAL_ARROWS if minimal_kit else 192
     beds = IRON_BEDS if iron_kit else BEDS
     def run(command):
         verify(epoch)
@@ -294,7 +314,11 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False):
         run(f'item replace entity @s hotbar.{i} with minecraft:{item} {n}')
     for slot, item in armor.items():
         run(f'item replace entity @s armor.{slot} with minecraft:{item}')
-    run('give @s minecraft:arrow 192')
+    run(f'give @s minecraft:arrow {arrows}')
+    if minimal_kit:
+        server_items('arrow', arrows)
+        server_items('cooked_beef', 2)
+        server_items('cobblestone', 64)
     if cycle:
         run(f'give @s minecraft:white_bed {beds-1}')
         server_items('white_bed', beds)
@@ -307,7 +331,7 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False):
           == {slot:'minecraft:' + item for slot, item in armor.items()}
           and [(s['item'], s.get('count')) for s in inventory['hotbar']]
           == [('minecraft:' + item, n) for item, n in kit]
-          and counts().get('arrow') == 192, inventory)
+          and counts().get('arrow') == arrows, inventory)
     check(run('difficulty')['chat'][-1] == 'The difficulty is Normal', 'difficulty')
     check(run('gamerule minecraft:spawn_mobs')['chat'][-1].endswith(' true'), 'mob spawning')
     expect(PORTAL, 'air')
@@ -326,7 +350,10 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False):
     stock = counts()
     if iron_kit:
         verify_iron_stock(stock)
+    if minimal_kit:
+        verify_minimal_stock(stock)
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+         **({'minimalKit': True} if minimal_kit else {}),
          **({'ironKit': True} if iron_kit else {}), **({'elevatedRequested': True} if elevated else {}))
 
 
@@ -675,6 +702,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bed-cycle', action='store_true')
     parser.add_argument('--elevated-cycle', action='store_true')
+    parser.add_argument('--minimal-kit', action='store_true',
+                        help='Ordinary End only. Supply iron armor, stone axe, 24 arrows and two steaks.')
     parser.add_argument('--iron-kit', action='store_true',
                         help='Only for --bed-cycle. Supply full iron armor, iron sword and pickaxe, and six beds.')
     parser.add_argument('--stop-failed-cycle', action='store_true',
@@ -682,6 +711,8 @@ def main():
     parser.add_argument('--epoch', required=True)
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
+    if args.minimal_kit and args.bed_cycle:
+        parser.error('--minimal-kit requires ordinary End')
     if args.elevated_cycle and not args.bed_cycle:
         parser.error('--elevated-cycle requires --bed-cycle')
     if args.iron_kit and not args.bed_cycle:
@@ -702,7 +733,7 @@ def main():
     won = False
     started = False
     try:
-        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle)
+        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit)
         baseline = damage_baseline(epoch)
         started = True
         if not args.bed_cycle:

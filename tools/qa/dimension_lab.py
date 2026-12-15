@@ -10,6 +10,10 @@ The default remains 90 seconds. To compare longer supplied no-bed runs, use
 This leaves room for world startup, the 240-second runner allowance and cleanup.
 Save each JSONL stream separately, then run dragon_compare.py BASELINE CANDIDATE.
 Compare the same duration when measuring totals. A timeout is still a failure.
+Add --minimal-kit to --suite end for a separate supplied survival stress case.
+It assumes full iron, an iron pick, a stone axe, shield, water, crafting table,
+64 cobble, two steaks, bow and 24 arrows. Real arrivals can have less or no bow.
+Compare like kits only. This is a modeled loadout, not a measured fresh arrival.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
 Add --stop-failed-cycle to end failed attempts after collecting window evidence.
 Cycle requires all ten crystals after the win plus persisted fight evidence.
@@ -144,6 +148,7 @@ def verify_cycle(rows, epoch):
           ["result", "cycle_trace", "server_check", "restored"], "Missing cycle receipts")
     opening, result, trace, server = rows[0], rows[-4], rows[-3]["trace"], rows[-2]
     check("cycleFailure" not in result, "Cycle failure was latched")
+    check(opening.get("minimalKit", False) is False, "Unexpected minimal cycle kit")
     iron = opening.get("ironKit", False)
     check(type(iron) is bool, "Invalid cycle kit tag")
     if iron:
@@ -182,14 +187,24 @@ def verify(rows, suite, epoch):
               and rows[-2]["item"] == "blaze_rod" and rows[-2]["inventory"]["blaze_rod"] == 1,
               "Missing blaze kill or rod evidence")
         return "blaze_rod"
+    minimal = rows[0].get("minimalKit", False)
+    check(type(minimal) is bool, "Invalid minimal kit tag")
+    if minimal:
+        end_arena.verify_minimal_stock(rows[0]["inventory"])
+        check(rows[0].get("bedCycle") is False and rows[0].get("ironKit", False) is False
+              and rows[0].get("elevatedRequested", False) is False
+              and type(rows[-2]["campaign"].get("respawns")) is int
+              and rows[-2]["campaign"]["respawns"] == 0
+              and rows[-2]["campaign"].get("creativeSeen") is False,
+              "Invalid minimal End trial")
     check(suite == "end" and events[0] == "platform" and events[-2:] == ["result", "restored"]
           and all(e in ("sample", "inventory_gain", "cleared_cap") for e in events[1:-2])
-          and rows[0]["inventory"]["arrow"] == 192 and rows[0]["difficulty"] == "normal"
+          and rows[0]["inventory"]["arrow"] == (end_arena.MINIMAL_ARROWS if minimal else 192) and rows[0]["difficulty"] == "normal"
           and events[-3] == "sample" and rows[-3]["dimension"] == "minecraft:the_end"
           and rows[-3]["screen"] == "win" and rows[-2]["ok"] is True
           and all(rows[-2]["campaign"][key] is True for key in ("complete", "creditsSeen", "visitedEnd")),
           "Missing supplied End win evidence")
-    return "supplied_end_win"
+    return "supplied_minimal_end_win" if minimal else "supplied_end_win"
 
 
 def emit(row, suite, epoch):
@@ -199,7 +214,8 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False):
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+    check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
     check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
@@ -209,6 +225,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
                PATH="/usr/bin", LANG="C.UTF-8")
     args = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name(script),
             "--epoch", epoch, "--seconds", str(seconds), *options]
+    if minimal_kit:
+        args.append("--minimal-kit")
     if iron_kit:
         args.append("--iron-kit")
     if elevated:
@@ -247,6 +265,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         finally:
             stop(runner)
     guard(proc, name, epoch)
+    check(rows and rows[0].get("minimalKit", False) is minimal_kit, "Unexpected minimal kit")
     if suite == "cycle":
         check(rows and rows[0].get("elevatedRequested", False) is elevated, "Unexpected elevated cycle setting")
         check(rows and rows[0].get("ironKit", False) is iron_kit, "Unexpected cycle kit")
@@ -258,7 +277,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and 15 <= seconds <= maximum
 
 
-def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+    check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
     check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
@@ -275,7 +295,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
             tempfile.TemporaryDirectory(prefix="dim-", dir="/tmp") as tmp:
         game, runtime = Path(home), Path(tmp)
         course.copy_world(game)
-        if suite == "cycle":
+        if suite == "cycle" or minimal_kit:
             saved_cycle(game, False)
         check(not cancelled(), "Interrupted")
         # course.launch and wait_course use NAME. SOURCE stays pinned to lab 2.
@@ -288,10 +308,12 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
+            if minimal_kit:
+                emit(dict(event="minimal_audit", **saved_cycle(game, True)), suite, epoch)
             if suite == "cycle":
                 save = saved_cycle(game, True)
                 emit(dict(event="cycle_audit", outcome=outcome, **save), suite, epoch)
@@ -299,6 +321,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
         finally:
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
+              **({"minimalKit": True} if minimal_kit else {}),
               **({"ironKit": True} if iron_kit else {})), suite, epoch)
 
 
@@ -307,6 +330,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--elevated-cycle", action="store_true", help="Request an experimental raised bed in the supplied End trial.")
+    parser.add_argument("--minimal-kit", action="store_true",
+                        help="Only for --suite end. Iron armor, stone axe, 24 arrows, two steaks, no beds.")
     parser.add_argument("--iron-kit", action="store_true",
                         help="Only for --suite cycle. Supply iron armor, sword, pickaxe and six beds.")
     parser.add_argument("--stop-failed-cycle", action="store_true",
@@ -323,6 +348,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")
