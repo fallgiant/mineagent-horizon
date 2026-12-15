@@ -197,6 +197,11 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
         }
         (3, 3, 8) if stride == 3 && recipe.id == "minecraft:iron_chestplate" => vec![1, 3, 4, 5, 6, 7, 8, 9],
         (3, 3, 7) if stride == 3 && recipe.id == "minecraft:iron_leggings" => vec![1, 2, 3, 4, 6, 7, 9],
+        (3, 2, 5) if stride == 3 && recipe.id == recipe.result
+            && matches!(recipe.id.as_str(), "minecraft:oak_boat" | "minecraft:spruce_boat"
+                | "minecraft:birch_boat" | "minecraft:jungle_boat" | "minecraft:acacia_boat"
+                | "minecraft:dark_oak_boat" | "minecraft:mangrove_boat" | "minecraft:cherry_boat"
+                | "minecraft:pale_oak_boat" | "minecraft:bamboo_raft") => vec![1, 3, 4, 5, 6],
         (3, 2, 5) if stride == 3 && recipe.id == "minecraft:iron_helmet" => vec![1, 2, 3, 4, 6],
         (3, 2, 4) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:iron_boots" | "minecraft:golden_boots") => vec![1, 3, 4, 6],
         (3, 2, 3) if stride == 3 && recipe.id == "minecraft:bucket" => vec![1, 3, 5],
@@ -1975,6 +1980,28 @@ mod tests {
         assert_eq!(choose_fuel(&s, "minecraft:raw_iron", 8).as_deref(), Some("minecraft:coal"));
         assert!(!automatic_fuel("minecraft:oak_planks", "minecraft:oak_planks"));
         assert!(!automatic_fuel("minecraft:lava_bucket", "minecraft:raw_iron"));
+    }
+
+    #[test]
+    fn boats_need_matching_boards_and_a_table() {
+        for (id, board) in [("minecraft:oak_boat","minecraft:oak_planks"),
+                            ("minecraft:bamboo_raft","minecraft:bamboo_planks")] {
+            let mut m = MenuView { kind: "minecraft:crafting".into(), container: 10,
+                slots: vec![None; 46], ..Default::default() };
+            let r = recipe(id, id, 1, &[board; 5], 3, 2);
+            m.slots[10] = Some(Item::new(board, 4));
+            m.slots[11] = Some(Item::new("minecraft:birch_planks", 1));
+            assert!(manual_recipe(&m,&r).is_none());
+            m.slots[11] = Some(Item::new(board, 1));
+            let mut cells = manual_recipe(&m,&r).unwrap().into_iter().filter_map(|op| match op {
+                InvOp::ClickMenu { slot, right: true } => Some(slot),
+                _ => None,
+            }).collect::<Vec<_>>();
+            cells.sort();
+            assert_eq!(cells, [1,3,4,5,6]);
+            m.kind = "inventory".into();
+            assert!(manual_recipe(&m,&r).is_none());
+        }
     }
 
     #[test]

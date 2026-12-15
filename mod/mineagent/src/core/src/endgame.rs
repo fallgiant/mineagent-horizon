@@ -1272,6 +1272,16 @@ impl Endgame {
         attack
     }
 
+    #[cfg(test)]
+    pub(crate) fn solved_for_test(destination: Vec3) -> Self {
+        Self { destination: Some(destination), triangulated: true, ..Self::default() }
+    }
+
+    // Do not divert dungeon exploration back to the original ocean crossing.
+    pub(crate) fn approach_target(&self) -> Option<Vec3> {
+        self.destination.filter(|p| self.triangulated && self.room_search == 0 && p.is_finite())
+    }
+
     pub(crate) fn stronghold_report(&self) -> Json {
         self.survey.report(
             self.destination.filter(|_| self.triangulated),

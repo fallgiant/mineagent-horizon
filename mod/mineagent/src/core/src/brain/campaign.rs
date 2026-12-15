@@ -75,6 +75,8 @@ pub(super) struct Campaign {
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
+    boat: crate::boat::Boat,
+    boat_probe: u64,
     detour: detour::Memory,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
@@ -96,6 +98,8 @@ impl Campaign {
     fn reset_stage_routes(&mut self) {
         self.lake_recovery = Default::default();
         self.detour = Default::default();
+        self.boat = Default::default();
+        self.boat_probe = 0;
         self.barter = Default::default();
         self.bastion = Default::default();
         self.gold = Default::default();
@@ -103,9 +107,10 @@ impl Campaign {
         self.shore = None;
         self.gold_pin = None;
     }
-    // A gold offer never authorizes a search for a second vein or movement
-    // to a different mining stance. Revalidate immediately before every hit.
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if self.boat.active() {
+            return Some(self.boat.tick(s,w).unwrap_or_else(Controls::idle));
+        }
         if let Some((p, until)) = self.entry {
             if s.tick < until && let Some(input) = entry_step(s, w, p) {
                 return Some(input);
@@ -119,6 +124,7 @@ impl Campaign {
             return Some(super::shore::swim(s,w,self.shore));
         }
         if let Some(ctrl) = self.gravel.tick(s,w) { return Some(ctrl); }
+        // A gold offer authorizes only this vein and this mining stance.
         let (p, until) = self.gold_pin?;
         if s.tick < until && crate::gold::safe_ore(s, w, p)
             && let Some(hit) = crate::interact::exposed_hit(w, s.eye(), p)
@@ -128,6 +134,17 @@ impl Campaign {
         self.gold_pin = None;
         self.next = s.millis + 300;
         Some(Controls::idle())
+    }
+
+    fn ocean_target(&self, s: &Snapshot) -> Option<Vec3> {
+        let stage = self.stages.get(self.index)?;
+        if !matches!(stage.s("goal"), Some("dragon" | "credits"))
+            || !stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || !s.in_world || s.dead || s.screen_open || !s.pos.is_finite()
+        { return None; }
+        let p = self.endgame.approach_target()?;
+        Some(Vec3::new(p.x, s.pos.y, p.z))
     }
 
     fn report(&self, s: &Snapshot) -> Json {
@@ -141,6 +158,7 @@ impl Campaign {
             .with("lakeStalls", self.lake_recovery.retries)
             .with("reclaim", self.reclaim.report())
             .with("stronghold", self.endgame.stronghold_report())
+            .with("boat", self.boat.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
             .with("dimension", s.dimension.as_str())
@@ -300,6 +318,8 @@ impl Brain {
             gravel: Default::default(),
             endgame: Default::default(),
             travel: Default::default(),
+            boat: Default::default(),
+            boat_probe: 0,
             detour: Default::default(),
             entry: None,
             casting: Default::default(),
@@ -398,6 +418,11 @@ impl Brain {
             c.phase = "in_portal";
         }
         c.endgame.observe(s, w);
+        let stage = &c.stages[c.index];
+        c.forage.allow_kitchen = stage.s("goal") == Some("credits")
+            && stage.b("freshWorld") == Some(true)
+            && stage.b("allowBreak").unwrap_or(true)
+            && stage.b("allowPlace").unwrap_or(true);
         c.forage.observe(s);
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
@@ -456,6 +481,27 @@ impl Brain {
             self.nav.stop();
             self.nav_task = None;
         }
+        // A long solved leg can hit shore between mission handoffs. Only
+        // interrupt this walk if the controller can prepare a crossing.
+        if c.phase == "endgame" && matches!(self.nav_task, Some(NavTask::Goto))
+            && s.tick >= c.boat_probe && !self.extra.paused
+        {
+            c.boat_probe = s.tick.saturating_add(3);
+            if let Some(target) = c.ocean_target(s)
+                && c.boat.wants(s,w,target)
+            {
+                self.nav.stop();
+                self.nav_task = None;
+                c.travel.finish(s,false);
+                c.phase = "shoreline";
+                c.next = s.millis;
+            }
+        }
+        // A rejected pinned tree must never turn into an area search.
+        if c.phase == "boat_supply" && matches!(self.nav_task, Some(NavTask::Mine { target: None, mined: 0, .. })) {
+            self.nav.stop();
+            self.nav_task = None;
+        }
         // navigate() clears the task on both failure and arrival. Record
         // terminal failures before the next mission can replace the goal.
         if self.nav_task.is_none() || c.phase != "endgame" {
@@ -510,7 +556,7 @@ impl Brain {
                 && c.last.s("strategy") == Some("surface_forage")
                 && matches!(c.scout_hint.s("kind"), Some("forage" | "select_food"))
                 && s.on_ground
-                && crate::forage::hunt_available(s, w)
+                && c.forage.hunt_available(s, w)
             {
                 found = true;
             }
@@ -542,6 +588,7 @@ impl Brain {
             || s.menu.is_some()
             || !s.pos.is_finite()
             || c.gold_pin.is_some()
+            || c.boat.active()
             || c.evade.active()
             || c.gravel.active()
             || s.millis < c.next
@@ -608,6 +655,38 @@ impl Brain {
                 }
             }
             c.entered = true;
+        }
+        if !c.awaiting && let Some(target) = c.ocean_target(s) {
+            let gather = stage.b("freshWorld") == Some(true)
+                && stage.b("allowBreak").unwrap_or(credits);
+            if let Some((tool, mut args)) = c.boat.start(s, w, target, gather, true) {
+                c.phase = "boat_supply";
+                c.next = s.millis + 100;
+                c.last.set("action", tool.as_str());
+                if tool == "baritone.mine" {
+                    let Some([x,y,z]) = args.get("observedAt").and_then(Json::as_array).map(|a|a.as_slice())
+                        else { return None };
+                    let (Some(x),Some(y),Some(z)) = (x.as_i64(),y.as_i64(),z.as_i64()) else { return None };
+                    let p = BlockPos::new(x as i32,y as i32,z as i32);
+                    if !gather || !w.block(p).is_some_and(|b| b.id.ends_with("_log") && b.breakable()
+                        && !b.dangerous && args.get("blocks").and_then(Json::as_array).is_some_and(|ids|
+                            ids.iter().any(|id|id.as_str().is_some_and(|s|s.trim_start_matches("minecraft:")==b.id))))
+                        || !crate::clear_area::visible_target(w,s.eye(),p) { return None; }
+                    args.set("quantity",1);
+                    args.set("allowBreak",false);
+                    let reply = self.call_inner(&tool,&args,s,w);
+                    if let Some(NavTask::Mine { target, .. }) = &mut self.nav_task {
+                        *target = Some(p);
+                    }
+                    c.last.set("reply",reply);
+                } else if tool == "game.get_state" {
+                    c.phase = "boating";
+                } else {
+                    let reply = self.call_inner(&tool,&args,s,w);
+                    c.last.set("reply",reply);
+                }
+                return None;
+            }
         }
         if c.barter.active() {
             if let Some((tool, args)) = c.barter.next(s, w, &Json::Null) {
@@ -2239,6 +2318,31 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn solved_crossing_takes_over_only_an_authorized_leg_and_resets_on_dimension_change() {
+        for allowed in [false, true] {
+            let (mut b, mut s, mut w) = fixture();
+            for x in -5..=5 {
+                for z in 1..72 { w.set(BlockPos::new(x,63,z), "water"); }
+            }
+            s.inventory[0] = Some(Item::new("minecraft:oak_boat",1));
+            s.vehicle_observed = true;
+            start(&mut b,&s,&w,goal("dragon").with("allowPlace",allowed).with("allowBreak",false));
+            let c = b.campaign.as_mut().unwrap();
+            c.endgame = crate::endgame::Endgame::solved_for_test(Vec3::new(0.5,64.,160.5));
+            c.phase = "endgame";
+            c.entered = true;
+            b.nav.start(Goal::Xz { x: 0, z: 130 },NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.campaign_tick(&s,&w);
+            assert_eq!(b.campaign.as_ref().unwrap().boat.active(), allowed);
+            assert_eq!(b.nav_task.is_none(), allowed);
+            s.dimension = "minecraft:the_nether".into();
+            b.campaign_tick(&s,&w);
+            assert!(!b.campaign.as_ref().unwrap().boat.active());
+        }
+    }
+
     #[test]
     fn solved_leg_progress_outlives_scout_timeout_and_stalls_take_different_dry_routes() {
         let (mut b, mut s, w) = fixture();

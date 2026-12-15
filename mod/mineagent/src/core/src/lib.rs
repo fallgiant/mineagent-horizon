@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod blocks;
+pub mod boat;
 pub mod brain;
 pub mod chat;
 pub mod clear_area;
