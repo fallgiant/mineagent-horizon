@@ -63,6 +63,34 @@ fn portal_near(s: &Snapshot, w: &dyn BlockView, id: &str, radius: i32) -> Option
     best
 }
 
+// The combat orbit extends beyond the player-centred search. Check the
+// loaded fountain columns directly, including after a knockback up a slope.
+// Never walk to a predicted portal or grant credit for merely finding one.
+fn arena_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+    let f = s.feet();
+    let mut exit = None;
+    if s.pos.horizontal_length() <= 36. {
+        for x in -4..=4 {
+            for z in -4..=4 {
+                for dy in -12..=12 {
+                    let p = BlockPos::new(x, f.y + dy, z);
+                    if w.block(p).is_some_and(|b| b.id == "end_portal")
+                        && exit.is_none_or(|q| f.dist_sqr(p) < f.dist_sqr(q))
+                    {
+                        exit = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let p = exit.or_else(|| portal_near(s, w, "end_portal", 16))?;
+    let (tool, args) = enter(s, w, p, "end_portal")?;
+    if tool == "baritone.goto" {
+        return Some((tool, args.with("allowBreak", false).with("allowPlace", false)));
+    }
+    Some((tool, args))
+}
+
 fn enter(s: &Snapshot, w: &dyn BlockView, p: BlockPos, id: &str) -> Option<Step> {
     if w.block(p)?.id != id {
         return None;
@@ -859,6 +887,16 @@ impl Endgame {
         Some(travel(q))
     }
 
+    fn bow_reserve(s: &Snapshot, health: Option<f32>) -> bool {
+        health
+            .is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
+            && s.inventory.iter().flatten().any(|i| {
+                i.short() == "bow"
+                    && i.count > 0
+                    && i.durability_left().is_none_or(|n| n >= s.count("arrow"))
+            })
+    }
+
     // Allow one short tracking draw against a close, passing dragon.
     // Back off before it can drag a ground pursuit toward the void.
     fn volley(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -884,7 +922,14 @@ impl Endgame {
             return None;
         }
         let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
-        self.next_volley = s.tick.saturating_add(64);
+        // Recheck the pass when the two-second order ends. A longer
+        // cooldown can miss the remainder of an unobstructed flyby.
+        let cooldown = if Self::bow_reserve(s, head.health) && s.hurt_time == 0 {
+            40
+        } else {
+            64
+        };
+        self.next_volley = s.tick.saturating_add(cooldown);
         Some((tool, args.with("seconds", 2)))
     }
 
@@ -935,14 +980,7 @@ impl Endgame {
         }
         // Do not cross a breath lane to force a melee hit when the
         // remaining bow supply comfortably covers the observed health.
-        let reserve = head
-            .health
-            .is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
-            && s.inventory.iter().flatten().any(|i| {
-                i.short() == "bow"
-                    && i.count > 0
-                    && i.durability_left().is_none_or(|n| n >= s.count("arrow"))
-            });
+        let reserve = Self::bow_reserve(s, head.health);
         if s.tick < self.next_flank || reserve {
             return None;
         }
@@ -1741,16 +1779,12 @@ impl Endgame {
                     e.short_kind() == "ender_dragon" && e.alive && e.health != Some(0.)
                 }) =>
             {
-                enter(s, w, portal_near(s, w, "end_portal", 12)?, "end_portal")
+                arena_exit(s, w)
             }
             ("the_end", "observe") if self.witnessed_death => {
                 // Do not manufacture a combat receipt or victory here. We can
                 // follow an actual open exit and let the screen prove credits.
-                if let Some(exit) = portal_near(s, w, "end_portal", 16) {
-                    enter(s, w, exit, "end_portal")
-                } else {
-                    self.arena(s, w, plan)
-                }
+                arena_exit(s, w).or_else(|| self.arena(s, w, plan))
             }
             ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
@@ -2086,6 +2120,59 @@ mod tests {
         s.tick += 101;
         s.entities.push(mob("end_crystal", 40));
         assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn stocked_flyby_rechecks_visibility_at_order_expiry() {
+        let w = GridWorld::flat();
+        let mut s = player("the_end");
+        let plan = hint("dragon").with("uuid", "159");
+        let mut head = mob("ender_dragon", 159);
+        head.pos = Vec3::new(15., 80., 0.);
+        head.health = Some(24.5);
+        s.entities.push(head);
+        s.inventory
+            .extend([Some(Item::new("bow", 1)), Some(Item::new("arrow", 136))]);
+        let mut policy = Endgame::default();
+        assert!(policy.volley(&s, &w, &plan).is_some());
+        s.tick += 39;
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.tick += 1;
+        s.entities[0].pos.y = 65.;
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.entities[0].pos.y = 80.;
+        s.entities[0].health = None;
+        assert!(policy.volley(&s, &w, &plan).is_some());
+        s.tick += 40;
+        assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn orbit_to_exit_requires_a_loaded_aperture_and_death_evidence() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(-5., 64., -18.);
+        let mut policy = Endgame::default();
+        let p = BlockPos::new(-1, 65, -1);
+        w.set(p, "end_portal");
+        assert!(policy.next(&s, &w, &hint("observe")).is_none());
+        let mut dragon = mob("ender_dragon", 159);
+        dragon.health = Some(24.5);
+        s.entities.push(dragon);
+        assert!(policy.next(&s, &w, &hint("done")).is_none());
+        s.entities[0].alive = false;
+        s.entities[0].health = Some(0.);
+        policy.observe(&s, &w);
+        s.entities.clear();
+        for kind in ["observe", "done"] {
+            let (tool, args) = policy.next(&s, &w, &hint(kind)).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("z"), Some(-1));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+        }
+        w.set(p, "air");
+        assert!(policy.next(&s, &w, &hint("done")).is_none());
     }
 
     #[test]
