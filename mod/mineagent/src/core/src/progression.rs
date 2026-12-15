@@ -15,6 +15,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod bed_stock;
+pub(crate) mod deep_supply;
 pub(crate) mod fleece;
 
 const LOGS: &[&str] = &[
@@ -2798,6 +2799,11 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 && e.data.get("next").is_some_and(|n| n.b("handleReserve") == Some(true)
                     || n.b("departureSupply") == Some(true)))
         {
+            if args.b("creditsRun") == Some(true)
+                && let Some(step) = survey.deep_pick(&next, events)
+            {
+                next = step.with("departureSupply", true);
+            }
             survey.reserve_handles(&mut next);
             if args.b("splitFurnace") != Some(false) && let Some(step) = survey.split_iron(&next, events) {
                 next = step;
