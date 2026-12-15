@@ -814,6 +814,9 @@ pub struct Endgame {
     live_dragon_parts: Vec<(i32, String)>,
     witnessed_death: bool,
     next_volley: u64,
+    // Head identity, observed health and the tick of its last change.
+    steady_dragon: Option<(i32, f32, u64)>,
+    next_outer_pass: u64,
     next_flank: u64,
     cage_visits: Vec<(i32, BlockPos)>,
 }
@@ -1083,14 +1086,39 @@ impl Endgame {
             return None;
         }
         let head = s.entity_by_uuid(plan.s("uuid")?)?;
-        if head.pos.y < s.pos.y + 11.
-            || head.pos.distance(s.pos) > 40.
-            || head.pos.horizontal_length() > 36.
-            || !crate::combat::line_of_sight(w, s.eye(), head.aabb().center())
-        {
+        let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
+        if !crate::combat::line_of_sight(w, s.eye(), head.aabb().center()) {
             return None;
         }
-        let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
+        let ordinary = head.pos.y >= s.pos.y + 11.
+            && head.pos.distance(s.pos) <= 40.
+            && head.pos.horizontal_length() <= 36.;
+        if !ordinary {
+            // Long damage plateaus can coincide with a low or wide orbit.
+            // Check the same head's projected lane through draw completion.
+            // The ordinary combat controller still owns tracking and release.
+            let hp = head.health?;
+            if s.tick < self.next_outer_pass || !self.steady_dragon.is_some_and(|(id,hp0,since)|
+                id == head.id && hp0 == hp && s.tick.saturating_sub(since) >= 600)
+                || !head.hostile || !(0.9..=1.1).contains(&head.width)
+                || !head.vel.is_finite() || head.vel.length() > 1.2
+                || s.health < 18. || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0.
+                || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
+                || !Self::bow_reserve(s, Some(hp)) || !dry(w,s.feet())
+                || s.entities.iter().any(|e| e.alive && e.id != head.id &&
+                    (e.is_player || e.tamed || e.custom_named
+                        || (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && e.pos.distance_sqr(s.pos) < 144.))
+            { return None; }
+            for ticks in [0., 12., 24.] {
+                let p = head.pos.add(head.vel.scale(ticks));
+                if p.y < s.pos.y + 7. || p.horizontal_length() < 15.
+                    || p.distance(s.pos) > 45.
+                    || !crate::combat::line_of_sight(w,s.eye(),p.add(Vec3::new(0.,0.5,0.)))
+                { return None; }
+            }
+            self.next_outer_pass = s.tick.saturating_add(160);
+        }
         // Recheck the pass when the two-second order ends. A longer
         // cooldown can miss the remainder of an unobstructed flyby.
         let cooldown = if Self::bow_reserve(s, head.health) && s.hurt_time == 0 {
@@ -1328,6 +1356,8 @@ impl Endgame {
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
             self.live_dragon_parts.clear();
+            self.steady_dragon = None;
+            self.next_outer_pass = 0;
             return;
         }
         // Action handoffs may skip next() for most of a flight.
@@ -1360,6 +1390,13 @@ impl Endgame {
                 if e.uuid.is_empty() || !e.health.is_some_and(|h| h.is_finite() && h > 0.) {
                     continue;
                 }
+                if e.hostile && (0.9..=1.1).contains(&e.width)
+                    && let Some(hp) = e.health
+                    && self.steady_dragon.is_none_or(|(id,old,since)|
+                        id != e.id || old != hp || since > s.tick)
+                {
+                    self.steady_dragon = Some((e.id, hp, s.tick));
+                }
                 if let Some(part) = self.live_dragon_parts.get_mut(count) {
                     part.0 = e.id;
                     part.1.clone_from(&e.uuid);
@@ -1389,6 +1426,8 @@ impl Endgame {
             self.last_arena_health = s.health;
         } else {
             self.live_dragon_parts.clear();
+            self.steady_dragon = None;
+            self.next_outer_pass = 0;
             self.witnessed_death = false;
             self.last_arena_health = 0.;
             self.arena_hurt = None;
@@ -2970,6 +3009,82 @@ mod tests {
         assert!(policy.volley(&s, &w, &plan).is_some());
         s.tick += 40;
         assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn low_circling_head_only_opens_an_extra_pass_after_a_damage_plateau() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(0.5,64.,0.5);
+        w.set(s.feet().down(),"end_stone");
+        s.inventory.extend([Some(Item::new("bow",1)),Some(Item::new("arrow",136))]);
+        let mut head = mob("ender_dragon", 248);
+        head.pos = Vec3::new(29.,73.,0.);
+        head.width = 1.;
+        head.height = 1.;
+        head.hostile = true;
+        head.health = Some(24.5);
+        s.entities.push(head);
+        let hint = hint("dragon").with("uuid","248");
+        let mut policy = Endgame::default();
+        policy.observe(&s,&w);
+        s.tick += 599;
+        policy.observe(&s,&w);
+        assert!(policy.volley(&s,&w,&hint).is_none());
+        s.tick += 1;
+        let (tool, args) = policy.next(&s,&w,&hint).unwrap();
+        assert_eq!(tool,"combat.start_entity");
+        assert_eq!(args.s("uuid"),Some("248"));
+        assert_eq!(args.i("seconds"),Some(2));
+        s.tick += 40;
+        assert!(policy.volley(&s,&w,&hint).is_none());
+        s.entities[0].pos.y = 80.;
+        assert!(policy.volley(&s,&w,&hint).is_some(), "ordinary shots still available");
+        s.tick += 120;
+        s.entities[0].pos = Vec3::new(42.,79.,0.);
+        s.entities[0].vel = Vec3::new(0.5,0.,0.);
+        assert!(policy.volley(&s,&w,&hint).is_none(), "leaves range during the draw");
+        s.entities[0].vel = Vec3::new(-0.5,0.,0.);
+        assert!(policy.volley(&s,&w,&hint).is_some());
+        s.tick += 200;
+        s.entities[0].health = Some(20.);
+        policy.observe(&s,&w);
+        assert!(policy.volley(&s,&w,&hint).is_none(), "observed progress resets the timer");
+    }
+
+    #[test]
+    fn extra_pass_protects_the_perch_and_reserves_and_checks_the_predicted_lane() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(0.5,64.,0.5);
+        s.inventory.extend([Some(Item::new("bow",1)),Some(Item::new("arrow",136))]);
+        let mut head = mob("ender_dragon", 248);
+        head.pos = Vec3::new(25.,73.,0.5);
+        head.width = 1.;
+        head.height = 1.;
+        head.hostile = true;
+        head.health = Some(24.5);
+        s.entities.push(head);
+        let plan = hint("dragon").with("uuid","248");
+        let mut policy = Endgame::default();
+        policy.observe(&s,&w);
+        s.tick += 650;
+        s.entities[0].vel = Vec3::new(-0.6,0.,0.);
+        assert!(policy.volley(&s,&w,&plan).is_none(), "heading to the perch");
+        s.entities[0].vel = Vec3::new(0.,0.,0.5);
+        w.set(BlockPos::new(24,73,12),"obsidian");
+        assert!(policy.volley(&s,&w,&plan).is_none(), "tower blocks the predicted lane");
+        w.set(BlockPos::new(24,73,12),"air");
+        s.inventory.last_mut().unwrap().as_mut().unwrap().count = 15;
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.inventory.last_mut().unwrap().as_mut().unwrap().count = 136;
+        s.entities.push(mob("end_crystal",300));
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.entities.pop();
+        s.damage_taken = 1.;
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.damage_taken = 0.;
+        assert!(policy.volley(&s,&w,&plan).is_some());
     }
 
     #[test]
