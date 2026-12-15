@@ -889,6 +889,7 @@ impl Brain {
     /// One client tick. The adapter applies the returned controls (an inactive result means
     /// "leave the player's inputs alone").
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
+        self.combat.observe_exposure(s);
         self.last = Some(s.clone());
         self.campaign_tick(s,world);
         let now = s.millis;

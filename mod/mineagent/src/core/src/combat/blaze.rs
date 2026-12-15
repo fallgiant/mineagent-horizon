@@ -6,6 +6,7 @@ pub(super) struct Volley {
     last_seen: Option<u64>,
     holding: bool,
     previous: Option<(u64, f32)>,
+    previous_input: Option<u64>,
     ticks: u64,
     fire_ticks: u64,
     hits: u64,
@@ -60,6 +61,14 @@ fn safe_jump(s: &Snapshot, w: &dyn BlockView, c: &Controls) -> bool {
     true
 }
 
+impl Combat {
+    // Reflexes and mission escapes can preempt combat for a whole burn.
+    // Count actual observations before arbitration, even on those ticks.
+    pub(crate) fn observe_exposure(&mut self, s: &Snapshot) {
+        self.volley.observe(s);
+    }
+}
+
 impl Volley {
     pub(super) fn reset(&mut self) {
         self.last_seen = None;
@@ -68,14 +77,19 @@ impl Volley {
 
     pub(super) fn status(&self) -> Json {
         Json::obj()
-            .with("combatTicks", self.ticks)
+            .with("observedTicks", self.ticks)
             .with("burningTicks", self.fire_ticks)
             .with("hurtEvents", self.hits)
             .with("pressureTicks", self.pressure)
             .with("jumpStarts", self.takeoffs)
     }
 
-    pub(super) fn apply(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+    fn observe(&mut self, s: &Snapshot) {
+        if !s.in_world {
+            self.previous = None;
+            self.reset();
+            return;
+        }
         if self.previous.is_some_and(|(tick, _)| s.tick == tick) {
             return;
         }
@@ -91,6 +105,16 @@ impl Volley {
         self.ticks += 1;
         self.fire_ticks += u64::from(s.on_fire);
         self.hits += u64::from(hp < old_hp);
+    }
+
+    pub(super) fn apply(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        if self
+            .previous_input
+            .is_none_or(|tick| s.tick.saturating_sub(tick) != 1)
+        {
+            self.reset();
+        }
+        self.previous_input = Some(s.tick);
         if !c.active
             || c.sneak
             || c.attack_hold
@@ -234,14 +258,14 @@ mod tests {
 
     #[test]
     fn counts_health_losses_and_burn_ticks_once_per_snapshot() {
-        let (mut s, w, c) = arena();
+        let (mut s, _, _) = arena();
         let mut v = Volley::default();
         for (i, hp) in [20, 16, 16, 17, 12, 12].into_iter().enumerate() {
             s.tick = i as u64;
             s.health = hp as f32;
             s.on_fire = i >= 2;
-            v.apply(&s, &w, &mut c.clone());
-            v.apply(&s, &w, &mut c.clone());
+            v.observe(&s);
+            v.observe(&s);
         }
         assert_eq!((v.hits, v.fire_ticks, v.ticks), (2, 4, 6));
     }
