@@ -6,6 +6,8 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/q
 Watch only. Barter and bastion score verified trades, including non-pearl rolls.
 Nether cases allow 15..180 seconds. End allows 15..1200 seconds for a full
 encounter. Set the outer deadline at least 300 seconds beyond the case limit.
+Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
+Cycle requires all ten crystals after the win plus persisted fight evidence.
 End requires the supplied encounter's audited win. Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
 """
@@ -26,6 +28,7 @@ from credits import OVERWORLD
 from credits_lab import owns_control, shutdown
 from duel import stop
 from field import check
+import end_arena
 import mq
 from nether_field import rod_failure
 
@@ -36,6 +39,7 @@ SUITES = {
     "barter": (NETHER, "barter_lab.py", ("--case", "trade")),
     "bastion": (NETHER, "barter_lab.py", ("--case", "bastion")),
     "end": (END, "end_arena.py", ()),
+    "cycle": (END, "end_arena.py", ("--bed-cycle",)),
 }
 
 
@@ -115,8 +119,40 @@ def blaze_diagnostic(rows, epoch):
     return reason if r.get("reason") == reason else "conflicting_evidence"
 
 
+def saved_cycle(game, won):
+    """Read persisted server facts before launch and after normal process exit."""
+    world = game/"saves"/course.WORLD
+    fight = world/"dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
+    players = list((world/"players/data").glob("*.dat"))
+    check(players and not fight.is_symlink() and all(not p.is_symlink() for p in players),
+          "Invalid save layout")
+    killed = fight.exists() and course.credits.read_dat(fight)["data"]["dragon_killed"] == 1
+    records = [course.credits.read_dat(p) for p in players]
+    seen = any(r["seenCredits"] == 1 for r in records)
+    check(killed == seen == won and all(r["playerGameType"] == 0 for r in records),
+          "Saved dragon kill, credits or survival mismatch")
+    return dict(dragonKilled=killed, seenCredits=seen)
+
+
+def verify_cycle(rows, epoch):
+    check(len(rows) >= 6 and [r["event"] for r in rows[-4:]] ==
+          ["result", "cycle_trace", "server_check", "restored"], "Missing cycle receipts")
+    opening, result, trace, server = rows[0], rows[-4], rows[-3]["trace"], rows[-2]
+    check(opening["bedCycle"] is True and opening["inventory"]["white_bed"] == end_arena.BEDS
+          and result["campaign"]["respawns"] == 0 and result["campaign"]["creativeSeen"] is False
+          and rows[-5]["beds"] == server["beds"] and server["absent"] == ["Test passed"],
+          "Missing supplied bed, survival or server receipt")
+    verify(rows[:-3]+rows[-1:], "end", epoch)
+    outcome = end_arena.classify(trace, result["campaign"], server["beds"], result["clearedCaps"])
+    if server["crystals"] != ["Test passed. Count: 10"]:
+        return "crystal_clearance" if result["clearedCaps"] else "unverified_crystals"
+    return outcome
+
+
 def verify(rows, suite, epoch):
     events = [r["event"] for r in rows]
+    if suite == "cycle":
+        return verify_cycle(rows, epoch)
     opening = "platform" if suite == "end" else "start"
     check(events.count(opening) == events.count("restored") == 1
           and rows[events.index(opening)]["epoch"] == epoch
@@ -194,7 +230,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch):
 
 
 def valid_duration(suite, seconds):
-    return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite == "end" else 180)
+    return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite in ("end", "cycle") else 180)
 
 
 def run(version, cancelled, suite, seconds=90):
@@ -211,6 +247,8 @@ def run(version, cancelled, suite, seconds=90):
             tempfile.TemporaryDirectory(prefix="dim-", dir="/tmp") as tmp:
         game, runtime = Path(home), Path(tmp)
         course.copy_world(game)
+        if suite == "cycle":
+            saved_cycle(game, False)
         check(not cancelled(), "Interrupted")
         # course.launch and wait_course use NAME. SOURCE stays pinned to lab 2.
         previous = course.NAME, mq.RUN
@@ -226,6 +264,10 @@ def run(version, cancelled, suite, seconds=90):
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
+            if suite == "cycle":
+                save = saved_cycle(game, True)
+                emit(dict(event="cycle_audit", outcome=outcome, **save), suite, epoch)
+                check(outcome in ("zero_cycle", "one_cycle"), f"Failed cycle: {outcome}")
         finally:
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version), suite, epoch)
@@ -236,7 +278,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--suite", choices=SUITES, required=True)
-    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for end")
+    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for end or cycle")
     args = parser.parse_args()
     interrupted = False
 

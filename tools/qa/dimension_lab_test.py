@@ -19,6 +19,8 @@ def evidence(suite):
                 dict(event="kill_check", mob="blaze", chat=["Test passed"]),
                 dict(event="verified", item="blaze_rod", inventory={"blaze_rod": 1},
                      inventoryChat=["Test passed. Count: 1"]), restored]
+    if suite == "cycle":
+        return cycle_rows()
     if suite == "end":
         return [dict(event="platform", epoch="session", supplied=True, inventory={"arrow": 192}, difficulty="normal"),
                 dict(event="sample", dimension="minecraft:the_end", screen="win"),
@@ -33,6 +35,113 @@ def evidence(suite):
             dict(event="result", routed=True, spent=1, receipts=[loot], total=loot,
                  completed=False, outcome="rng_miss"), restored,
             dict(event="summary", case=case, trials=1, outcomes={"rng_miss": 1})]
+
+
+def cycle_rows(pre=False):
+    opening, win, result, restored = evidence("end")
+    opening.update(bedCycle=True, inventory={"arrow":192, "white_bed":8})
+    win.update(beds=4)
+    report = dict(placed=4, uses=4, confirmed=4, beforePerch=4 if pre else 3,
+                  firstPerch=0 if pre else 1, bossDamage=199 if pre else 200, failures=0)
+    result["campaign"].update(creativeSeen=False, respawns=0, dragonCycle=report)
+    result.update(clearedCaps=[])
+    trace = []
+    for i in range(4):
+        phase = 3 if i < 3 or pre else 6
+        trace.append(dict(tick=i*11, boss=51, hp=200-50*i, phase=phase, y=64, dying=0,
+                          beds=[[3,64,0],[4,64,0]]))
+        trace.append(dict(tick=i*11+4, boss=51, hp=150-50*i+int(i==3 and pre),
+                          phase=9 if i==3 and pre else phase, y=64, dying=0, beds=[]))
+    return [opening, win, result, dict(event="cycle_trace", trace=trace),
+            dict(event="server_check", crystals=["Test passed. Count: 10"], absent=["Test passed"], beds=4),
+            restored]
+
+
+class Cycle(unittest.TestCase):
+    def test_window(self):
+        for pre, outcome in [(True, "zero_cycle"),(False, "one_cycle")]:
+            self.assertEqual(lab.verify(cycle_rows(pre), "cycle", "session"), outcome)
+
+    def test_reject_fallback_and_crystals(self):
+        for delta, outcome in [(dict(confirmed=0),"normal_fallback"),(dict(failures=1),"conflicting_receipts"),
+                               (dict(beforePerch=4),"conflicting_receipts")]:
+            rows=cycle_rows()
+            rows[2]["campaign"]["dragonCycle"].update(delta)
+            self.assertEqual(lab.verify(rows,"cycle","session"),outcome)
+        rows=cycle_rows()
+        rows[-2]["crystals"]=["Test passed. Count: 9"]
+        self.assertEqual(lab.verify(rows,"cycle","session"),"unverified_crystals")
+        rows[2]["clearedCaps"]=[44]
+        self.assertEqual(lab.verify(rows,"cycle","session"),"crystal_clearance")
+
+    def test_reject_forged_success(self):
+        for i,delta in [(0,dict(bedCycle=False)),(1,dict(screen="dead")),(2,dict(ok=False)),
+                        (-2,dict(absent=[])),(-2,dict(beds=3)),(-1,dict(dimension="minecraft:the_end"))]:
+            rows=cycle_rows()
+            rows[i].update(delta)
+            with self.subTest(delta=delta), self.assertRaises(RuntimeError):
+                lab.verify(rows,"cycle","session")
+        for index,delta in [(0,dict(hp=100)),(3,dict(boss=52)),(2,dict(beds=None)),(3,dict(beds=None)),
+                            (2,dict(tick=111)),(3,dict(phase=4)),(7,dict(hp=10)),(4,dict(phase=6))]:
+            rows=cycle_rows()
+            rows[3]["trace"][index].update(delta)
+            with self.subTest(delta=delta):
+                self.assertNotIn(lab.verify(rows,"cycle","session"),("zero_cycle","one_cycle"))
+
+    def test_server_probe(self):
+        for probe in (False, True):
+            arena = lab.end_arena
+            crystals = ["Test passed. Count: 10"]
+            calls = []
+            def command(line):
+                calls.append(line)
+                if 'end_crystal' in line:
+                    return dict(chat=[] if probe and len(calls)==1 else crystals)
+                return dict(chat=["Test passed"])
+            with patch.object(arena, "verify"), patch.object(arena, "cmd", side_effect=command), \
+                    patch.object(arena, "guard"), patch.object(arena, "until"), patch.object(arena, "emit") as emit, \
+                    patch.object(arena, "server_items") as items, patch.object(arena.time, "sleep"):
+                arena.verify_crystals("session", 3)
+                items.assert_called_once_with("white_bed", 3)
+                emit.assert_called_once_with("server_check", crystals=crystals, absent=["Test passed"],
+                                             beds=3, spectatorProbe=probe)
+                self.assertIn("execute in minecraft:the_end",calls[0])
+                self.assertEqual("gamemode spectator @s" in calls,probe)
+                if probe:
+                    self.assertEqual(calls[-1],"gamemode survival @s")
+
+    def test_bed_witness_requires_loaded_podium(self):
+        arena = lab.end_arena
+        def status(tick):
+            return dict(dimension=arena.END,creative=False,ticks=tick,player={"position":[1,64,0]},
+                        fight=dict(dragon=dict(phase=3, id=12, health=200)))
+        block = [3,64,0,"minecraft:white_bed[part=foot]"]
+        stop = Mock()
+        stop.is_set.side_effect=[False,False,True]
+        with patch.object(arena, "ctl", side_effect=[status(1),dict(blocks=[block]),status(2),
+                                                      dict(blocks=[[0,63,0,"minecraft:bedrock"],block])]):
+            rows=arena.witness(stop)
+            self.assertIsNone(rows[0]["beds"])
+            self.assertEqual(rows[1]["beds"],[[3,64,0]])
+
+    def test_saved_facts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            game=Path(folder)
+            root=game/"saves"/lab.course.WORLD
+            player=root/"players/data/p.dat"
+            fight=root/"dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
+            for p in (player,fight):
+                p.parent.mkdir(parents=True)
+                p.touch()
+            for killed,seen,mode in [(0,0,0),(0,1,0),(1,0,0),(1,1,1),(1,1,0)]:
+                records={player:dict(seenCredits=seen,playerGameType=mode),fight:dict(data=dict(dragon_killed=killed))}
+                with patch.object(lab.course.credits,"read_dat",side_effect=records.__getitem__):
+                    for won in (False,True):
+                        if killed==seen==won and not mode:
+                            self.assertIs(lab.saved_cycle(game,won)["dragonKilled"],won)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                lab.saved_cycle(game,won)
 
 
 class DimensionTests(unittest.TestCase):
@@ -128,7 +237,7 @@ class DimensionTests(unittest.TestCase):
         runner = Mock(returncode=code)
         runner.poll.return_value = code
         original = lab.course.NAME, lab.mq.RUN
-        name = lab.END if suite == "end" else lab.NETHER
+        name = lab.END if suite in ("end", "cycle") else lab.NETHER
         paths = []
 
         def launch(game, folder, runtime):
@@ -141,9 +250,9 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths[1]))
             self.assertEqual(args[4:8], ["--epoch", "session", "--seconds", "90"])
             self.assertEqual(args[3].name, dict(blaze="nether_field.py", barter="barter_lab.py",
-                                               bastion="barter_lab.py", end="end_arena.py")[suite])
+                                               bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
             self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
-                                            bastion=["--case", "bastion"], end=[])[suite])
+                                            bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite])
             stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
             stdout.flush()
             return runner
@@ -167,6 +276,20 @@ class DimensionTests(unittest.TestCase):
                 if code or tail or cancel or exit_code:
                     self.assertNotIn('"verdict"', out.getvalue())
         return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_cycle_disposal(self):
+        with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)) as audit:
+            result=self.simulate("cycle")
+            self.assertEqual([call.args[1] for call in audit.call_args_list],[False,True])
+            self.assertEqual(result[-1]["outcome"], "one_cycle")
+            self.assertTrue(all(row["supplied"] and not row["creditsEligible"] for row in result))
+            for delta in (dict(exit_code=1),dict(code=1),dict(events=cycle_rows()[:-1])):
+                with self.assertRaises(RuntimeError):
+                    self.simulate("cycle",**delta)
+            rows=cycle_rows()
+            rows[2]["clearedCaps"]=[12]
+            with self.assertRaisesRegex(RuntimeError,"crystal_clearance"):
+                self.simulate("cycle",events=rows)
 
     def test_disposable_runs(self):
         for suite, outcome in dict(blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
