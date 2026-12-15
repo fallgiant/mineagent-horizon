@@ -317,3 +317,7 @@ The [supplied worn-tool escape](results/worn-stair.jsonl) on 18fd9bceffc4 spent 
 Both [no-bed End trials](results/dragon/no-beds.jsonl) timed out after 20 minutes. Trial 15 first observed 100 or less dragon health at 1,186.98 s and finished at 97.5. Trial 16 reached that milestone at 638.1 s and finished at 50.75. Both used supplied gear and food. These are different live fights with different landing timings. The two observations do not establish a reliable time improvement.
 
 On 18fd9bceffc4 the [supplied lake trial](results/portal-visible.jsonl) recorded ignition at 66.82 seconds and Nether entry at 72.88 seconds. The entire test took 84.939 seconds. A separate conventional portal trial on the same build lit the frame but failed transit, ending on top of the frame. Neither test counts toward the fresh-world streak.
+
+The [conventional portal rerun](results/portal-visible.jsonl) on 0a85e14223fa recorded ignition at 9.675 seconds and Nether entry at 15.726 seconds. A separate [pillager pursuit](results/pillager-meal.jsonl) on that build recorded one meal, no damage and resumed travel within 112 ticks.
+
+[Supplied cycle trial 17](results/dragon/first-perch-17.jsonl) on 18fd9bceffc4 rejected the raised attempt due to a nearby Enderman. One first-perch bed hit dealt 43.06 dragon damage. Server records show 1.37 self damage before regeneration. The dragon recovered and the cycle failed. The trial stopped early by design and did not measure the conventional finish.
