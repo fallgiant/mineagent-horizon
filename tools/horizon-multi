@@ -15,7 +15,13 @@ while (($#)); do
       case "$1" in
         --server) server=$2 ;;
         --world) world=$2 ;;
-        --accounts) read -ra accounts <<<"$2" ;;
+        --accounts)
+          [[ $2 != *$'\n'* && $2 != *$'\r'* ]] || die 'Supply accounts on one line'
+          read -ra accounts <<<"$2"
+          (( ${#accounts[@]} > 0 )) || die 'Supply one account per game'
+          for account in "${accounts[@]}"; do
+            [[ $account != -* ]] || die 'Invalid account name'
+          done ;;
       esac
       shift 2 ;;
     --status) exec "$HOME/.local/bin/mineagent-horizon-mcp" --list-instances ;;
@@ -31,10 +37,14 @@ if [[ -n $server && $count -gt 1 ]]; then
   [[ ${#accounts[@]} == "$count" && $(printf '%s\n' "${accounts[@]}" | sort -fu | wc -l) == "$count" ]] || die 'Use distinct accounts for simultaneous server connections'
 fi
 state="$HOME/.local/state/horizon-mineagent"
+[[ -r "$state/native-version" ]] || die "Missing MineAgent version at $state/native-version"
 version=$(<"$state/native-version")
 [[ $version =~ ^native-7ec3f5b-[a-f0-9]+$ ]] || die 'Invalid MineAgent version'
 sockdir="${XDG_RUNTIME_DIR:?}/horizon-mineagent"
 logdir="$HOME/.local/state/horizon-multi"
+for tool in horizon-ctl horizon-launcher flock; do
+  command -v "$tool" >/dev/null || die "Missing required command: $tool"
+done
 mkdir -p "$sockdir" "$logdir"
 exec 9>"$logdir/launch.lock"
 flock -n 9 || die 'Another launch is in progress'
@@ -44,6 +54,13 @@ for ((i=1;i<=count;i++)); do
   if horizon-ctl --socket "$sock" --timeout 2 state >/dev/null 2>&1; then
     echo "$inst already running"; continue
   fi
+  # The control socket may not answer until well after the batch lock
+  # expires. Let each new process inherit only its own profile lock.
+  exec 8>"$logdir/$inst.lock"
+  if ! flock -n 8; then
+    exec 8>&-
+    echo "$inst already running or starting"; continue
+  fi
   args=(play --instance "$inst" --version "$version" --arg --control-socket --arg "$sock")
   [[ -z $world ]] || args+=(--world "$world")
   [[ -z $server ]] || args+=(--server "$server")
@@ -51,6 +68,7 @@ for ((i=1;i<=count;i++)); do
   echo "Starting $inst ($version)"
   nohup horizon-launcher "${args[@]}" </dev/null >"$logdir/$inst.log" 2>&1 9>&- &
   pid=$!
+  exec 8>&-
   sleep 2
   kill -0 "$pid" 2>/dev/null || wait "$pid" || die "Launch failed. Check $logdir/$inst.log"
 done
