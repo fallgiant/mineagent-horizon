@@ -2,6 +2,9 @@
 
 python3 -B -u tools/qa/ocean_entry.py VERSION --agent-display > ocean.jsonl
 python3 -B tools/qa/ocean_entry.py --audit ocean.jsonl
+python3 -B tools/qa/ocean_entry.py VERSION --agent-display --probe-membership
+
+The probe uses a separate disposable fixed-seed fixture, never the travel trial.
 
 A dry approach below the seabed is valid. Surface arrival at the predicted
 column is diagnostic only. A successful stop requires an actual stronghold
@@ -27,8 +30,13 @@ from field import check
 # structures field checks getStructureWithPieceAt, not the enclosing start box.
 PIECE = '{"type":"minecraft:location_check","predicate":{"structures":"minecraft:stronghold"}}'
 CHECKS = [
-    f"execute if predicate {PIECE} positioned ~ ~1 ~ if predicate {PIECE}",
-    "execute if biome ~ 62 ~ #minecraft:is_ocean if block ~ 62 ~ water if block ~ 61 ~ water",
+    # A failing nonterminal condition drops the command source silently in
+    # Horizon. Give each condition its own terminal receipt.
+    f"execute if predicate {PIECE}",
+    f"execute positioned ~ ~1 ~ if predicate {PIECE}",
+    "execute if biome ~ 62 ~ #minecraft:is_ocean",
+    "execute if block ~ 62 ~ water",
+    "execute if block ~ 61 ~ water",
 ]
 MENU_LIMIT = 20
 MENU_SECONDS = 8
@@ -67,7 +75,24 @@ def room(row):
               and max(abs(a-x), abs(c-z)) <= 2 and -2 <= b-y <= 3, "Invalid masonry sample")
         check((a, b, c) not in marks, "Repeated masonry cell")
         marks.add((a, b, c))
-    return (x, y-1, z) in marks and len(marks) >= 3
+    # A mined stair can stop on a masonry roof with solid blocks on
+    # every side. Require a walkable three-tile line through our feet
+    # before cancelling. Only the server can certify piece membership.
+    if "occupied" not in row:
+        return False
+    occupied = set()
+    for cell in row["occupied"]:
+        a, b, c = eye.point(cell, 3)
+        check(all(type(n) is int for n in (a, b, c)) and abs(a-x) <= 2 and abs(c-z) <= 2
+              and b in (y, y+1) and (a, b, c) not in occupied, "Invalid room obstruction")
+        occupied.add((a, b, c))
+
+    def open_floor(a, c):
+        return ((a, y-1, c) in marks and (a, y, c) not in occupied and (a, y+1, c) not in occupied
+                and (a, y, c) not in marks and (a, y+1, c) not in marks)
+
+    return any(all(open_floor(x+dx*i, z+dz*i) for i in range(first, first+3))
+               for dx, dz in ((1, 0), (0, 1)) for first in (-2, -1, 0))
 
 
 class Journey:
@@ -195,6 +220,9 @@ class Ocean(boat.trial_type("supplied")):
             if nearby["feet"] == list(map(math.floor, row["player"])):
                 row["masonry"] = [dict(pos=b["pos"], block=b["block"])
                                   for b in nearby["blocks"] if b["block"] in BRICKS]
+                if row["masonry"]:
+                    y = nearby["feet"][1]
+                    row["occupied"] = [b["pos"] for b in nearby["blocks"] if b["pos"][1] in (y,y+1)]
         return row
 
     def wait_playing(self, deadline, cursors):
@@ -321,9 +349,11 @@ def audit_result(rows):
           and all(type(trial["campaign"][k]) is type(v) for k,v in Ocean.policy.items()),
           "Wrong ocean policy")
     freeze = next((i for i, row in enumerate(rows) if row["event"] == "frozen"), None)
-    check(freeze and len(rows) > freeze+14, "Incomplete ocean evidence")
-    stopped, *checks = rows[-7:-4]
-    check([r["event"] for r in [stopped, *checks]] == ["stopped","membership","membership"],
+    stop_index = len(rows) - len(CHECKS) - 5
+    hold_index = stop_index - 6
+    check(freeze and hold_index > freeze + 1, "Incomplete ocean evidence")
+    stopped, *checks = rows[stop_index:-4]
+    check([r["event"] for r in [stopped, *checks]] == ["stopped"] + ["membership"] * len(CHECKS),
           "Missing server checks after cancellation")
     # Project just the triangulation and reference records onto EyeLab's
     # solver-only audit. Actual travel and room geometry are checked below.
@@ -332,7 +362,7 @@ def audit_result(rows):
     check(all(v % 16 == 0 for v in score["target"]), "Expected chunk corner")
     journey = Journey(score["target"])
     candidate = False
-    for row in rows[freeze+1:-13]:
+    for row in rows[freeze+1:hold_index]:
         check(not candidate and row["event"] == "ocean" and score["seconds"] <= row["elapsed"]
               <= trial["seconds"], "Reordered ocean samples")
         candidate = journey.observe(row)
@@ -342,8 +372,8 @@ def audit_result(rows):
     check(candidate, "No dry entry after a mounted crossing")
     player = eye.point(stopped["player"], 3)
     check(eye.remaining(player, score["target"]) == stopped["remaining"] <= ENTRY_RADIUS
-          and same_cell(player, rows[-14]["player"]), "Unexpected stronghold")
-    hold = rows[-13:-7]
+          and same_cell(player, rows[hold_index-1]["player"]), "Unexpected stronghold")
+    hold = rows[hold_index:stop_index]
     last = journey.last
     previous = None
     for row in hold:
@@ -354,7 +384,7 @@ def audit_result(rows):
         validate_hold(row, trial["seconds"], player)
         last = row["elapsed"]
     check(last - hold[0]["elapsed"] >= 4, "Survival interval too short")
-    for text, row in zip(CHECKS, checks):
+    for text, row in zip(CHECKS, checks, strict=True):
         check(row["command"] == text, "Wrong membership predicate")
         verify_membership(text, row["chat"], eye.point(row["player"], 3), player)
     return dict(score, case="ocean_entry", supplied=True, creditsEligible=False, kit=Ocean.kit,
@@ -362,11 +392,55 @@ def audit_result(rows):
                 entrySeconds=journey.last, survivedSeconds=last-hold[0]["elapsed"], player=player)
 
 
+class MembershipProbe(eye.Trial):
+    """Check command semantics on a fresh copy of the original failed seed."""
+    kit = {}
+    header = dict(case="membership_probe", supplied=True, creditsEligible=False)
+
+    def measure(self, seconds, reach=False):
+        check(not reach and self.seed == 990671, "Probe requires the fixed control seed")
+        check(self.native("agent.campaign_status")["active"] is False, "Unexpected campaign")
+        self.guard()
+        self.control("command", "gamemode creative @s")
+        self.control("wait", 10)
+        check(self.guard()["gamemode"] == "creative", "Probe requires creative fixture")
+        self.control("command", "tp @s -333.5 68 -1375.5")
+        self.control("wait", 60)
+        state = self.guard()
+        check(state["gamemode"] == "creative"
+              and eye.remaining(state["player"]["position"], [-333.5, -1375.5]) < 8,
+              "Did not load control column")
+
+        def query(text):
+            text = "execute positioned -333.5 -18 -1375.5 " + text.removeprefix("execute ")
+            reply = self.control("command", text)
+            chat = reply["chat"]
+            eye.emit("probe", command=text, chat=chat)
+            check(chat[-1:] in (["Test passed"], ["Test failed"]), "No terminal response")
+            return chat[-1] == "Test passed"
+
+        # First establish loaded terrain and the ocean above it. The fixture
+        # column was chosen from the *failed* run and is never a travel goal.
+        check(query("execute if block ~ -19 ~ stone_bricks"), "Missing control floor")
+        surface = [query(text) for text in CHECKS[2:]]
+        check(not query(f"execute positioned ~ 120 ~ if predicate {PIECE}"), "Sky matched stronghold")
+        feet, head = (query(text) for text in CHECKS[:2])
+        inside = [y for y in range(-32, -14)
+                  if query(f"execute positioned ~ {y} ~ if predicate {PIECE}")]
+        eye.emit("probe_column", matchedY=inside, feet=feet, head=head, surface=surface)
+        check(feet == (-18 in inside) and head == (-17 in inside), "Inconsistent relative checks")
+        check(any(y+1 in inside for y in inside), "No positive two-cell control")
+        check(all(surface), "Control column is not ocean below open water")
+        return 0
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", nargs="?")
-    parser.add_argument("--audit", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--audit", type=Path)
+    modes.add_argument("--probe-membership", action="store_true")
     parser.add_argument("--agent-display", action="store_true")
     parser.add_argument("--seed", type=int, default=990671)
     parser.add_argument("--seconds", type=int, default=1800)
@@ -378,6 +452,12 @@ def main():
         return
     check(args.version, "A pinned version is required")
     signal.signal(signal.SIGTERM, eye.interrupt)
+    if args.probe_membership:
+        check(args.seed == 990671, "Probe requires the fixed control seed")
+        args.reach = False
+        eye.run(args, trial_type=MembershipProbe)
+        eye.emit("probe_complete", supplied=True, creditsEligible=False)
+        return
     error = eye.run(args, trial_type=Ocean)
     eye.emit("passed", errorBlocks=error)
 

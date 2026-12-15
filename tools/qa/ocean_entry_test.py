@@ -11,7 +11,7 @@ STOP = [49.5, 31, 0.5]
 
 def foot(t, player):
     return dict(sample(t, 0, True), player=player, health=20, air=300, hazard=False, onGround=True,
-                inWater=False, masonry=[dict(pos=[x,30,0], block="stone_bricks") for x in (48,49,50)])
+                inWater=False, occupied=[], masonry=[dict(pos=[x,30,0], block="stone_bricks") for x in (48,49,50)])
 
 
 def log():
@@ -73,10 +73,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(warning[0]["reason"], "repeated_bank_approach")
         rows = log()
         score = ocean.audit_result(rows)
-        for r in rows[7:-7]:
+        for r in rows[7:-10]:
             r.update(stronghold=row["stronghold"], bankWarnings=warning)
         self.assertEqual(ocean.audit_result(rows), score)
-        rows[-14]["masonry"] = []
+        rows[-17]["masonry"] = []
         with self.assertRaises(RuntimeError):
             ocean.audit_result(rows)
 
@@ -91,7 +91,7 @@ class Tests(unittest.TestCase):
 
     def test_tunnel_does_not_require_sailing_over_the_prediction(self):
         rows = log()
-        for r in rows[7:-13]:
+        for r in rows[7:-16]:
             r["milestones"].pop("surfaceArrival",None)
             if r["elapsed"] in (6,7):
                 r["player"]=[50,63,0]
@@ -100,7 +100,7 @@ class Tests(unittest.TestCase):
     def test_bank_work_uses_floored_cells_and_never_scores_as_a_room(self):
         for x, z, expected in [(-128, 0, 160), (-128.01, 0, 161), (122, 90, 180)]:
             rows = log()
-            for row in rows[7:-13]:
+            for row in rows[7:-16]:
                 row["milestones"].pop("surfaceArrival", None)
                 if row["elapsed"] in (6, 7):
                     row["player"] = [x, 63, z]
@@ -124,10 +124,10 @@ class Tests(unittest.TestCase):
     def test_bank_evidence_is_recomputed_for_legacy_and_new_logs(self):
         rows = log()
         bank = ocean.audit_result(rows)["dryBank"]
-        for row in rows[7:-13]:
+        for row in rows[7:-16]:
             row["dryBank"] = bank if row["elapsed"] >= 7 else None
         self.assertEqual(ocean.audit_result(rows)["dryBank"], bank)
-        rows[-14]["dryBank"] = dict(bank, cardinalSteps=160)
+        rows[-17]["dryBank"] = dict(bank, cardinalSteps=160)
         with self.assertRaises(RuntimeError):
             ocean.audit_result(rows)
 
@@ -136,10 +136,10 @@ class Tests(unittest.TestCase):
                 (0, dict(supplied=1)), (0, dict(creditsEligible=0)), (0, dict(seconds=float("inf"))),
                 (0, dict(kit=dict(ocean.Ocean.kit, oak_boat=True))),
                 (0, dict(campaign=dict(ocean.Ocean.policy, freshWorld=1))),
-                (0, dict(version="")), (0, dict(seed="0")), (-13, dict(health=21)),
-                (-13, dict(vehicleYaw=30)), (-12, dict(boat=dict(active=True))),
-                (-12, dict(elapsed=32)), (-11, dict(health=float("inf"))),
-                (-10, dict(masonry=foot(0,STOP)["masonry"]*2))]:
+                (0, dict(version="")), (0, dict(seed="0")), (-16, dict(health=21)),
+                (-16, dict(vehicleYaw=30)), (-15, dict(boat=dict(active=True))),
+                (-15, dict(elapsed=32)), (-14, dict(health=float("inf"))),
+                (-13, dict(masonry=foot(0,STOP)["masonry"]*2))]:
             rows = log()
             rows[index].update(fields)
             with self.subTest(index=index,fields=fields), self.assertRaises(RuntimeError):
@@ -147,10 +147,10 @@ class Tests(unittest.TestCase):
 
     def test_incomplete_misleading_or_unhealthy_entry_fails(self):
         for index, changes in [(0,dict(kit=ocean.eye.KIT)),(7,dict(vehicleObserved=False)),
-                (-14,dict(player=[49,63,0])),(-14,dict(masonry=[])),(-14,dict(inWater=True)),
-                (-14,dict(air=5)),(-14,dict(vehicleId=2)),(-13,dict(onGround=False)),
-                (-12,dict(health=0)),(-11,dict(hazard=True)),(-10,dict(observed=[0,0,0])),
-                (-9,dict(elapsed=31)),(-11,dict(tick=660)),(-8,dict(vehicleObserved=False)),(-7,dict(remaining=0)),
+                (-17,dict(player=[49,63,0])),(-17,dict(masonry=[])),(-17,dict(inWater=True)),
+                (-17,dict(air=5)),(-17,dict(vehicleId=2)),(-16,dict(onGround=False)),
+                (-15,dict(health=0)),(-14,dict(hazard=True)),(-13,dict(observed=[0,0,0])),
+                (-12,dict(elapsed=31)),(-14,dict(tick=660)),(-11,dict(vehicleObserved=False)),(-10,dict(remaining=0)),
                 (-6,dict(command="locate structure minecraft:stronghold")),
                 (-6,dict(chat=["Test failed"])),(-5,dict(chat=["Test failed"])),
                 (-5,dict(player=[12,13,14])),(-2,dict(exitCode=1))]:
@@ -158,7 +158,7 @@ class Tests(unittest.TestCase):
             rows[index].update(changes)
             with self.subTest(index=index,changes=changes), self.assertRaises(RuntimeError):
                 ocean.audit_result(rows)
-        for i in (-14,-13,-7,-6,-5,-2):
+        for i in (-17,-16,-10,-6,-5,-2):
             rows=log()
             rows.pop(i)
             with self.assertRaises(RuntimeError):
@@ -215,7 +215,7 @@ class Tests(unittest.TestCase):
             with patch.object(ocean.time,"sleep"), patch.object(ocean.time,"monotonic",side_effect=[0,0,end]):
                 with self.assertRaisesRegex(RuntimeError,"expired"):
                     trial.wait_playing(deadline,{})
-        for i in (9, -14):
+        for i in (9, -17):
             rows = log()
             rows[i]["supplyMenus"] = ["inventory"]
             with self.assertRaises(RuntimeError):
@@ -238,6 +238,65 @@ class Tests(unittest.TestCase):
             trial.validate_stop([32,0],STOP)
         self.assertEqual([r.kwargs["tick"] for r in emit.call_args_list],list(range(100,201,20)))
         self.assertEqual(trial.audit.call_count,6)
+
+    def test_solid_roof_and_single_tile_shaft_are_not_an_entry(self):
+        row = foot(30, STOP)
+        self.assertTrue(ocean.room(row))
+        for cells in ([[48,31,0]], [[50,32,0]], [[49,31,0]]):
+            self.assertFalse(ocean.room(dict(row, occupied=cells)))
+        row.pop("occupied")
+        self.assertFalse(ocean.room(row))
+
+    def test_failed_shaft_with_bricks_on_every_side_requires_walkable_floor(self):
+        x, y, z = -334, -18, -1376
+        row = foot(30, [x+.5, y, z+.5])
+        row["masonry"] = [dict(pos=[x+i,y-1,z+j], block="stone_bricks")
+                          for i in range(-2,3) for j in range(-2,2)]
+        row["occupied"] = [[x+i,y+1,z+j] for i in range(-2,3) for j in range(-2,2) if i or j]
+        self.assertFalse(ocean.room(row))
+        for i in (1,2):
+            row["occupied"].remove([x+i,y+1,z])
+        self.assertTrue(ocean.room(row))
+        row["masonry"].append(dict(pos=[x+1,y,z], block="stone_bricks"))
+        self.assertFalse(ocean.room(row))
+
+    def test_probe_requires_positive_and_negative_controls_and_never_starts_a_campaign(self):
+        for scenario in ("roof", "always", "never", "silent", "missing_water"):
+            trial = ocean.MembershipProbe(Mock(), None, 990671)
+            trial.native = Mock(return_value=dict(active=False))
+            trial.guard = Mock(return_value=dict(gamemode="creative",
+                                player=dict(position=[-333.5,63,-1375.5])))
+            def control(action, text):
+                if action != "command" or not text.startswith("execute "):
+                    return {}
+                if "predicate" in text:
+                    if scenario == "silent":
+                        return dict(chat=[])
+                    matched = scenario == "always" or (scenario != "never" and any(
+                        f"positioned ~ {y} ~" in text for y in range(-27,-18)))
+                else:
+                    matched = not (scenario == "missing_water" and "water" in text)
+                return dict(chat=["Test passed" if matched else "Test failed"])
+            trial.control = control
+            with self.subTest(scenario=scenario), patch.object(ocean.eye, "emit"):
+                if scenario == "roof":
+                    self.assertEqual(trial.measure(60),0)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        trial.measure(60)
+                trial.native.assert_called_once_with("agent.campaign_status")
+        with self.assertRaises(RuntimeError):
+            ocean.MembershipProbe(Mock(), None, 123).measure(60)
+
+    def test_each_server_condition_needs_one_terminal_receipt(self):
+        self.assertEqual(len(ocean.CHECKS), 5)
+        self.assertTrue(all(text.count(" if ") == 1 for text in ocean.CHECKS))
+        for i in range(len(ocean.CHECKS)):
+            for reply in ([], ["Test failed"]):
+                rows = log()
+                rows[-4-len(ocean.CHECKS)+i]["chat"] = reply
+                with self.assertRaises(RuntimeError):
+                    ocean.audit_result(rows)
 
     def test_server_commands_require_cancelled_campaign(self):
         trial=ocean.Ocean(Mock(),None,1)
