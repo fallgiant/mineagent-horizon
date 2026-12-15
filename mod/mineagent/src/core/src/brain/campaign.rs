@@ -1390,6 +1390,8 @@ impl Brain {
         }
         let mut threats = Vec::new();
         let mut ranged = false;
+        let mut shooter_near_or_multiple = false;
+        let mut shooter_present = false;
         let mut close = false;
         let mut engaged = s.hurt_time > 0 || s.damage_taken > 0.;
         for e in &s.entities {
@@ -1399,9 +1401,13 @@ impl Brain {
             { continue; }
             let d = e.pos.distance_sqr(s.pos);
             let shooter = matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "witch");
-            if d >= (if shooter { 256. } else { 64. })
-                || !crate::combat::line_of_sight(w, s.eye(), e.eye())
-            { continue; }
+            // A pursuer often moves several blocks during a retreat. Keep
+            // observing beyond the initial contact radius until clear.
+            let radius_sq = if shooter && c.evade.active() { 361. } else if shooter { 256. } else { 64. };
+            if d >= radius_sq { continue; }
+            shooter_present |= shooter;
+            if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
+            shooter_near_or_multiple |= shooter && (d < 100. || ranged);
             ranged |= shooter;
             close |= !shooter;
             engaged |= e.targeting_me || s.attacker == Some(e.id) || d < 16.;
@@ -1414,23 +1420,46 @@ impl Brain {
         // After an interrupted job a lone melee mob can already be in
         // striking distance. Do not require a second hit to start moving.
         let recovering = s.millis < c.work_after;
-        let pressure = ranged && (wounded || close && engaged) || recovering && (close || ranged);
+        // A lone archer already firing or within ten blocks is sufficient.
+        // Waiting for the health threshold used to send automatic defense
+        // towards a shooter even after the player had taken the first hit.
+        let pressure = ranged && (wounded || engaged || shooter_near_or_multiple || c.evade.active())
+            || recovering && (close || ranged);
         if pressure {
             let quiet = if s.health < 5. { 6000 } else { 2500 };
             c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
+            // A scouting destination is expendable. Reassess from cover
+            // instead of walking back across the line of fire after evasion.
+            // Preserve explicit missions and solved endgame destinations.
+            if c.phase == "exploring" && !c.awaiting && self.mission.is_none()
+                && matches!(self.nav_task, Some(NavTask::Goto))
+            {
+                self.nav.stop();
+                self.nav_task = None;
+                c.phase = "replanning";
+                c.last.set("interrupted", "mob_pressure");
+            }
         }
-        if !ranged && !(recovering && close) && s.on_ground {
+        // Brief occlusion may be a single tree. Finish the existing dry
+        // retreat during the quiet interval without tracking through walls.
+        let coast = recovering && shooter_present && matches!(&c.evade.goal,
+            Some(Goal::RunAway { distance, .. }) if *distance > 16.);
+        if !ranged && !(recovering && close) && !coast && s.on_ground {
             c.evade.stop();
             return None;
         }
-        if pressure && s.on_ground && s.millis >= c.retry_evade && !c.evade.active() {
+        // Refresh only for a materially displaced or new visible threat,
+        // preserving the navigator's stall watchdog on a stationary scene.
+        let stale = ranged && matches!(&c.evade.goal, Some(Goal::RunAway { from, distance })
+            if *distance <= 16. || threats.iter().any(|p| from.iter().all(|q| p.dist_sqr(*q) >= 16)));
+        if pressure && s.on_ground && s.millis >= c.retry_evade && (!c.evade.active() || stale) {
             threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
             threats.truncate(12);
             c.reclaim = Default::default();
             c.reclaim_input = None;
             c.entry = None;
             c.evade.start(
-                Goal::RunAway { from: threats, distance: if ranged { 17. } else { 9. } },
+                Goal::RunAway { from: threats, distance: if ranged { 21. } else { 9. } },
                 NavSettings {
                     allow_break: false, allow_place: false, allow_water: false,
                     allow_parkour: false, allow_sprint: s.food > 6, max_fall: 1,
@@ -2856,6 +2885,47 @@ mod tests {
         assert!(b.campaign_work_unsafe(&s));
         s.millis += 2500;
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn visible_archer_interrupts_scout_before_damage_and_cover_does_not_resume_old_leg() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        b.campaign.as_mut().unwrap().phase = "exploring";
+        b.nav.start(Goal::Block(s.feet().offset(15,0,0)), NavSettings::default());
+        b.nav_task = Some(NavTask::Goto);
+        s.entities.push(pressure_mob(1, "skeleton", 9.5, 0.5));
+        assert!(b.mission_escape(&s,&w).is_some());
+        assert!(b.nav_task.is_none() && b.nav.goal.is_none());
+        let initial = b.campaign.as_ref().unwrap().evade.goal.clone();
+        w.set(s.feet().offset(3,1,0), "stone");
+        s.millis += 100;
+        assert!(b.mission_escape(&s,&w).is_some());
+        assert_eq!(b.campaign.as_ref().unwrap().evade.goal, initial);
+        s.millis += 2600;
+        assert!(b.mission_escape(&s,&w).is_none());
+        assert!(!b.campaign_work_unsafe(&s) && b.nav_task.is_none());
+    }
+
+    #[test]
+    fn first_hit_starts_retreat_and_displaced_shooter_refreshes_at_bounded_rate() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        s.entities.push(pressure_mob(1, "skeleton", 13.5, 0.5));
+        assert!(b.mission_escape(&s,&w).is_none());
+        s.health = 16.64;
+        s.damage_taken = 3.36;
+        assert!(b.mission_escape(&s,&w).is_some());
+        let initial = b.campaign.as_ref().unwrap().evade.goal.clone();
+        s.damage_taken = 0.;
+        s.entities[0].pos = Vec3::new(8.5,64.,0.5);
+        s.millis += 500;
+        assert!(b.mission_escape(&s,&w).is_some());
+        assert_eq!(b.campaign.as_ref().unwrap().evade.goal, initial);
+        s.millis += 800;
+        assert!(b.mission_escape(&s,&w).is_some());
+        assert!(matches!(&b.campaign.as_ref().unwrap().evade.goal,
+            Some(Goal::RunAway{from,distance}) if from == &[s.entities[0].pos.block()] && *distance > 19.));
     }
 
     #[test]
