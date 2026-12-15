@@ -16,6 +16,7 @@ pub(super) struct Mission {
     patrol: bool,
     escape: Navigator,
     danger_until: u64,
+    safety_since: Option<u64>,
     observed: Option<BlockPos>,
     job: Option<String>,
     phase: &'static str,
@@ -113,6 +114,7 @@ impl Brain {
             next: Json::Null,
             escape: Navigator::default(),
             danger_until: 0,
+            safety_since: None,
             observed: None,
             job: None,
             phase: "planning",
@@ -146,30 +148,79 @@ impl Brain {
     // Escapes own a separate route so an interrupted trip retains its destination.
     pub(super) fn mission_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let m = self.mission.as_mut()?;
-        if self.workshop.busy() || s.screen_open || self.combat.order.is_some() {
+        if self.workshop.busy()
+            || s.screen_open
+            || self.combat.order.is_some()
+            || s.dead
+            || !s.in_world
+            || s.dimension != m.dimension
+            || m.expired(s)
+        {
             return None;
         }
-        let threats: Vec<_> = s
-            .entities
-            .iter()
-            .filter(|e| e.hostile && e.alive && !e.is_player && e.pos.distance_sqr(s.pos) < 64.)
-            .map(|e| e.pos.block())
-            .take(12)
-            .collect();
-        let flee = s.health <= m.args.f("retreatHealth").unwrap_or(9.).clamp(1., 20.) as f32
-            || threats.len() >= 3;
-        if flee && !threats.is_empty() && s.millis >= m.danger_until {
+        let mut threats = Vec::new();
+        let mut close = false;
+        let mut fuse = false;
+        for e in &s.entities {
+            if !e.hostile
+                || !e.alive
+                || e.is_player
+                || e.short_kind() == "player"
+                || !e.pos.is_finite()
+                || e.health.is_some_and(|v| v <= 0.)
+            {
+                continue;
+            }
+            let d = e.pos.distance_sqr(s.pos);
+            if d < 64. {
+                close |= d < 25.;
+                fuse |= e.fuse_lit;
+                threats.push(e.pos.block());
+            }
+        }
+        // The progression planner pauses for even one mob within five
+        // blocks. Give transient contacts time to pass, then leave even if
+        // healthy. Never convert a proximity report into an attack order.
+        if !close || m.next.s("kind") != Some("escape") {
+            m.safety_since = None;
+        }
+        let stalled = m
+            .safety_since
+            .is_some_and(|t| s.millis.saturating_sub(t) >= 1000);
+        let urgent = fuse
+            || threats.len() >= 3
+            || s.health <= m.args.f("retreatHealth").unwrap_or(9.).clamp(1., 20.) as f32;
+        if threats.is_empty() && m.escape.active() && s.on_ground {
+            m.escape.stop();
+            m.next_check = s.millis;
+        }
+        if (urgent || stalled)
+            && !threats.is_empty()
+            && s.millis >= m.danger_until
+            && (!m.escape.active() || urgent)
+            && s.on_ground
+            && !s.in_lava
+            && !s.in_water
+        {
+            threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
+            threats.truncate(12);
             m.escape.start(
                 Goal::RunAway {
                     from: threats,
-                    distance: 10.,
+                    // A short retreat can actually fit inside a mine and
+                    // clears the planner's danger radius without consuming
+                    // the route or overwriting a pinned gathering target.
+                    distance: if urgent { 10. } else { 7. },
                 },
                 NavSettings {
                     allow_break: false,
                     allow_place: false,
+                    allow_water: false,
                     allow_parkour: false,
+                    allow_sprint: urgent && s.food > 6,
                     max_fall: 1,
                     max_nodes: 1800,
+                    max_fruitless_replans: 2,
                     ..Default::default()
                 },
             );
@@ -482,6 +533,7 @@ impl Brain {
             let Some(tool) = m.next.s("tool") else {
                 if m.next.s("kind") == Some("escape") {
                     m.phase = "waiting_for_safety";
+                    m.safety_since.get_or_insert(s.millis);
                     m.next_check = s.millis + 500;
                     return None;
                 }
@@ -644,6 +696,148 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    fn waiting_mission() -> (Brain, Sim) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.health = 15.45;
+        sim.food = 16;
+        sim.entities.push(crate::snapshot::EntityInfo {
+            id: 21,
+            uuid: "hostile".into(),
+            kind: "minecraft:zombie".into(),
+            alive: true,
+            hostile: true,
+            health: Some(20.),
+            width: 0.6,
+            height: 1.9,
+            pos: Vec3::new(3.5, 64., 0.5),
+            ..Default::default()
+        });
+        let mut b = Brain::new("trial", "epoch".into());
+        let args = Json::obj()
+            .with("goal", "dragon")
+            .with("pinnedGather", true)
+            .with("allowBreak", true);
+        b.mission_start(&args, &sim.snapshot(), &sim.world);
+        b.mission_tick(&sim.snapshot(), &sim.world);
+        assert_eq!(b.mission_status().s("phase"), Some("waiting_for_safety"));
+        (b, sim)
+    }
+
+    #[test]
+    fn single_persistent_pocket_threat_releases_the_wait_without_a_fight() {
+        let (mut b, mut sim) = waiting_mission();
+        // A narrow dry mine, with a protected wall between the mob and us.
+        for x in -10..=1 {
+            for z in [-1, 1] {
+                for y in 64..=65 {
+                    sim.world.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        for y in 64..=65 {
+            sim.world.set(BlockPos::new(1, y, 0), "stone");
+        }
+        let mut fled = false;
+        for _ in 0..120 {
+            let c = b.tick(&sim.snapshot(), &sim.world);
+            if sim.tick < 20 {
+                assert!(!c.moving());
+            }
+            assert!(!c.attack_click && !c.attack_hold && !c.use_click && !c.use_hold);
+            fled |= c.moving();
+            sim.apply(&c);
+            if b.mission.is_none() {
+                break;
+            }
+        }
+        assert!(fled);
+        assert!(sim.pos.x < -2.0, "{:?}", sim.pos);
+        assert_eq!(sim.broken + sim.placed, 0);
+        assert!(!b.mission_status().b("complete").unwrap());
+        assert_eq!(b.mission_status().s("phase"), Some("needs_assistance"));
+        assert_eq!(
+            b.mission_status().get("next").unwrap().s("kind"),
+            Some("scout")
+        );
+    }
+
+    #[test]
+    fn transient_contact_and_player_identity_never_authorize_mission_actions() {
+        let (mut b, mut sim) = waiting_mission();
+        sim.tick = 12;
+        sim.entities.clear();
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
+        assert!(b.mission.as_ref().unwrap().safety_since.is_none());
+        let (mut b, mut sim) = waiting_mission();
+        sim.entities[0].is_player = true;
+        sim.entities[0].fuse_lit = true;
+        sim.tick = 50;
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
+        assert!(b.combat.order.is_none());
+        sim.entities[0].is_player = false;
+        sim.entities[0].kind = "minecraft:player".into();
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
+        assert!(b.combat.order.is_none());
+    }
+
+    #[test]
+    fn immediate_fuse_escape_preserves_existing_travel_and_terrain() {
+        let (mut b, mut sim) = waiting_mission();
+        sim.entities[0].kind = "minecraft:creeper".into();
+        sim.entities[0].fuse_lit = true;
+        let destination = BlockPos::new(12, 64, 0);
+        b.nav
+            .start(Goal::Block(destination), NavSettings::default());
+        b.nav_task = Some(NavTask::Goto);
+        let c = b.mission_escape(&sim.snapshot(), &sim.world).unwrap();
+        assert!(!c.attack_hold && !c.attack_click);
+        let route = &b.mission.as_ref().unwrap().escape;
+        assert!(
+            !route.settings.allow_water
+                && !route.settings.allow_place
+                && !route.settings.allow_break
+                && !route.settings.allow_parkour
+        );
+        assert!(matches!(b.nav.goal,Some(Goal::Block(p)) if p==destination));
+        sim.entities.clear();
+        sim.tick = 1;
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_none());
+        assert!(!b.mission.as_ref().unwrap().escape.active());
+        assert!(matches!(b.nav_task, Some(NavTask::Goto)));
+    }
+
+    #[test]
+    fn trapped_wait_retries_only_after_cooldown_and_never_crosses_fluids() {
+        let (mut b, mut sim) = waiting_mission();
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if x == 0 && z == 0 {
+                    continue;
+                }
+                sim.world.set(
+                    BlockPos::new(x, 64, z),
+                    if x < 0 { "water" } else { "lava" },
+                );
+            }
+        }
+        sim.tick = 20;
+        for _ in 0..12 {
+            let c = b
+                .mission_escape(&sim.snapshot(), &sim.world)
+                .unwrap_or_else(Controls::idle);
+            assert!(!c.moving() && !c.attack_hold && !c.attack_click && !c.use_hold);
+            sim.tick += 1;
+        }
+        assert!(matches!(
+            b.mission.as_ref().unwrap().escape.state,
+            NavState::Failed(_)
+        ));
+        sim.world.set(BlockPos::new(-1, 64, 0), "air");
+        sim.tick = 45;
+        assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_some());
+        assert!(b.mission.as_ref().unwrap().escape.active());
+    }
 
     fn pinned_iron(extra: bool) -> (Brain, Sim, Json, BlockPos) {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
