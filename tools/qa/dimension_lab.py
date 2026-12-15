@@ -1,0 +1,221 @@
+"""One supplied dimension fixture on a disposable FleetLab copy. Never credits evidence.
+
+eval "$(agentdesk env)"
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/dimension_lab.py VERSION --suite blaze
+
+Watch only. Barter and bastion score verified trades, including non-pearl rolls.
+End requires the supplied encounter's audited win. Only the final verdict after
+restoration and client exit can pass. No retries or attachment to a running lab.
+"""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from barter_lab import REWARDS
+import course_lab as course
+from credits import OVERWORLD
+from credits_lab import owns_control, shutdown
+from duel import stop
+from field import check
+import mq
+
+NETHER = "mineagent-lab-4"
+END = "mineagent-lab-3"
+SUITES = {
+    "blaze": (NETHER, "nether_field.py", ("--blaze-only",)),
+    "barter": (NETHER, "barter_lab.py", ("--case", "trade")),
+    "bastion": (NETHER, "barter_lab.py", ("--case", "bastion")),
+    "end": (END, "end_arena.py", ()),
+}
+
+
+def guard(proc, name, epoch=None):
+    check(owns_control(proc, name), "Lost disposable client")
+    state = mq.ctl("state", instance=name)
+    server = mq.ctl("status", instance=name)["server"]
+    bridge = mq.call("mineagent.bridge_status", instance=name)
+    current = bridge["epoch"]
+    check(isinstance(current, str) and current.strip() and (epoch is None or epoch == current)
+          and bridge["instance"] == name and bridge["inWorld"] is True
+          and server["address"] == "local" and server["players"] == ["CourseQA2"]
+          and server["name"] == bridge["player"] == "CourseQA2"
+          and state["world"] == course.WORLD and state["dimension"] == server["dimension"] == OVERWORLD
+          and state["screen"] == "playing" and state["gamemode"] == "survival"
+          and mq.call("agent.campaign_status", instance=name)["active"] is False,
+          "Expected idle solo FleetLab survival session with unchanged epoch")
+    return current
+
+
+def verify_trade(rows, suite):
+    case = "trade" if suite == "barter" else "bastion"
+    trial, start, *play, result, restored, summary = rows
+    check(summary["event"] == "summary" and trial["event"] == "trial"
+          and trial["case"] == summary["case"] == case
+          and trial["trial"] == summary["trials"] == 1 and trial["gold"] == 4
+          and start["event"] == "start" and start["kit"]["gold_ingot"] == 4
+          and start["kit"]["blaze_powder"] == 1 and result["event"] == "result"
+          and restored["event"] == "restored",
+          "Wrong trade fixture or incomplete trial")
+    receipts = []
+    totals = Counter()
+    pending = False
+    sample = None
+    for row in play:
+        if row["event"] == "sample":
+            sample = row
+        elif row["event"] == "offer":
+            check(not pending and row["spent"] == len(receipts)+1, "Unmatched offer")
+            pending = True
+        else:
+            check(row["event"] == "receipt" and pending and row["delayTicks"] >= 80
+                  and len(row["loot"]) == 1, "Unmatched receipt")
+            item, count = next(iter(row["loot"].items()))
+            check(item in REWARDS and type(count) is int and count > 0, "Invalid reward")
+            receipts.append(row["loot"])
+            totals.update(row["loot"])
+            pending = False
+    eye = bool(totals["ender_pearl"])
+    outcome = "eye" if eye else "rng_miss"
+    check(sample and sample["health"] > 0 and not pending and result["routed"] is True
+          and sample["inventory"].get("gold_ingot", 0) == 4 - len(receipts)
+          and sample["inventory"].get("ender_eye", 0) == int(eye)
+          and 1 <= len(receipts) == result["spent"] <= 4 and receipts == result["receipts"]
+          and dict(totals) == result["total"] and result["completed"] is eye
+          and result["outcome"] == outcome and summary["outcomes"] == {outcome: 1},
+          "Missing trade or route evidence")
+    return outcome
+
+
+def verify(rows, suite, epoch):
+    events = [r["event"] for r in rows]
+    opening = "platform" if suite == "end" else "start"
+    check(events.count(opening) == events.count("restored") == 1
+          and rows[events.index(opening)]["epoch"] == epoch
+          and rows[events.index("restored")]["dimension"] == OVERWORLD,
+          "Missing session or restoration evidence")
+    if suite in ("barter", "bastion"):
+        return verify_trade(rows, suite)
+    if suite == "blaze":
+        check(events[0] == "start" and rows[0]["blazeOnly"] is True
+              and not rows[0]["kit"].get("blaze_rod") and "tick" in events
+              and all(e in ("tick", "damage_taken", "jump") for e in events[1:-4])
+              and events[-4:] == ["exposure", "kill_check", "verified", "restored"]
+              and rows[-4]["minimumHealth"] > 0 and rows[-4]["loot"]["blaze_rod"] == 1
+              and rows[-3]["mob"] == "blaze" and rows[-3]["chat"][-1:] == ["Test passed"]
+              and rows[-2]["item"] == "blaze_rod" and rows[-2]["inventory"]["blaze_rod"] == 1,
+              "Missing blaze kill or rod evidence")
+        return "blaze_rod"
+    check(suite == "end" and events[0] == "platform" and events[-2:] == ["result", "restored"]
+          and all(e in ("sample", "inventory_gain", "cleared_cap") for e in events[1:-2])
+          and rows[0]["inventory"]["arrow"] == 192 and rows[0]["difficulty"] == "normal"
+          and events[-3] == "sample" and rows[-3]["dimension"] == "minecraft:the_end"
+          and rows[-3]["screen"] == "win" and rows[-2]["ok"] is True
+          and all(rows[-2]["campaign"][key] is True for key in ("complete", "creditsSeen", "visitedEnd")),
+          "Missing supplied End win evidence")
+    return "supplied_end_win"
+
+
+def emit(row, suite, epoch):
+    tags = dict(suite=suite, instance=SUITES[suite][0], epoch=epoch, supplied=True, creditsEligible=False)
+    check(all(k not in row or (type(row[k]) is type(v) and row[k] == v) for k, v in tags.items()),
+          "Conflicting evidence scope")
+    print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
+
+
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch):
+    name, script, options = SUITES[suite]
+    env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=name,
+               PATH="/usr/bin", LANG="C.UTF-8")
+    args = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name(script),
+            "--epoch", epoch, "--seconds", str(seconds), *options]
+    rows = []
+    deadline = time.monotonic() + seconds + 240
+    # Spool outside the game directory so a verbose runner cannot block on stdout.
+    with tempfile.TemporaryFile(dir=course.CACHE) as spool:
+        runner = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=spool)
+        try:
+            offset, pending = 0, b""
+            while True:
+                check(not cancelled() and proc.poll() is None and time.monotonic() < deadline,
+                      "Interrupted, timed out or lost client")
+                done = runner.poll() is not None
+                chunk = os.pread(spool.fileno(), 65536, offset)
+                offset += len(chunk)
+                check(offset <= 32*2**20, "Oversized trial evidence")
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    row = json.loads(line)
+                    check(isinstance(row, dict) and row.get("event") != "verdict", "Invalid event")
+                    emit(row, suite, epoch)
+                    rows.append(row)
+                if not chunk:
+                    if done:
+                        break
+                    time.sleep(.25)
+            check(not pending and runner.returncode == 0, "Incomplete or unsuccessful trial")
+        finally:
+            stop(runner)
+    guard(proc, name, epoch)
+    return verify(rows, suite, epoch)
+
+
+def run(version, cancelled, suite, seconds=90):
+    check(suite in SUITES and type(seconds) is int and 15 <= seconds <= 180, "Invalid trial")
+    name = SUITES[suite][0]
+    course.private_display()
+    folder = course.build(version)
+    check((course.RESOURCES/"horizon-resources.json").is_file(), "Missing pinned resources")
+    cache = course.CACHE
+    cache.mkdir(mode=0o700, exist_ok=True, parents=True)
+    check(cache.resolve() == cache and cache.stat().st_uid == os.getuid()
+          and not cache.stat().st_mode & 0o022, "Unsafe workspace")
+    with tempfile.TemporaryDirectory(prefix="dimension-", dir=cache) as home, \
+            tempfile.TemporaryDirectory(prefix="dim-", dir="/tmp") as tmp:
+        game, runtime = Path(home), Path(tmp)
+        course.copy_world(game)
+        check(not cancelled(), "Interrupted")
+        # course.launch and wait_course use NAME. SOURCE stays pinned to lab 2.
+        previous = course.NAME, mq.RUN
+        course.NAME, mq.RUN = name, runtime/"horizon-mineagent"
+        try:
+            mq.RUN.mkdir(mode=0o700)
+            proc = course.launch(game, folder, runtime)
+            try:
+                course.wait_course(proc, cancelled)
+                epoch = guard(proc, name)
+                check(not cancelled(), "Interrupted")
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch)
+            finally:
+                shutdown(proc, name)
+            check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
+        finally:
+            course.NAME, mq.RUN = previous
+    emit(dict(event="verdict", passed=True, outcome=outcome, version=version), suite, epoch)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("--suite", choices=SUITES, required=True)
+    parser.add_argument("--seconds", type=int, default=90, choices=range(15, 181), metavar="15..180")
+    args = parser.parse_args()
+    interrupted = False
+
+    def cancel(signum, frame):
+        global interrupted
+        interrupted = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, cancel)
+    try:
+        run(args.version, lambda: interrupted, args.suite, args.seconds)
+    except Exception as exc:
+        sys.exit(f"Dimension trial failed: {exc}")
