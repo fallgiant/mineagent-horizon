@@ -1,0 +1,241 @@
+"""Destructive, isolated FleetLab Nether milestone. Never a full-run result.
+
+MQ_INSTANCE=mineagent-lab-4 python3 -B tools/qa/nether_field.py --epoch CURRENT_EPOCH
+The setup replaces a Nether room, inventory, and effects. Only the native
+campaign acts between the opening summon and the end of the trial. Ordinary
+zero-drop rolls count as unsuccessful trials. No gameplay commands or retries
+during a fight. Teardown restores the peaceful Overworld lab.
+"""
+import argparse
+import json
+import time
+from uuid import uuid4
+
+from field import check, counts, ticks, until
+from mq import INSTANCE, call, ctl
+
+OVER = "minecraft:overworld"
+NETHER = "minecraft:the_nether"
+DROPS = ("blaze_rod", "ender_pearl", "blaze_powder", "ender_eye")
+
+
+def emit(event, **data):
+    print(json.dumps(dict(event=event, **data)), flush=True)
+
+
+class Trial:
+    def __init__(self, epoch, blaze_only, extra_blaze=False):
+        check(INSTANCE == "mineagent-lab-4", f"refusing {INSTANCE}")
+        self.epoch = epoch
+        self.blaze_only = blaze_only
+        self.extra_blaze = extra_blaze
+        self.objectives = {}
+        self.damage_objective = None
+        self.tag = "nqa" + uuid4().hex[:8]
+        self.playing = False
+
+    def guard(self, dimension=None):
+        b = call("mineagent.bridge_status")
+        check(b.get("instance") == INSTANCE and b.get("epoch") == self.epoch and b.get("inWorld"),
+              "wrong bridge, stale epoch or offline")
+        s = ctl("state")
+        server = ctl("status")["server"]
+        check(s["world"] == "FleetLab" and server["address"] == "local"
+              and server["players"] == [server["name"]] == [b["player"]]
+              and s["dimension"] == server["dimension"] and s["dimension"] in (OVER, NETHER)
+              and (dimension is None or dimension == s["dimension"]), "wrong world, player or dimension")
+        return s
+
+    def command(self, text, dimension=None, expected=None):
+        check(not self.playing, "no server commands during play")
+        self.guard(dimension)
+        reply = ctl("command", text)
+        check(isinstance(reply, dict) and reply.get("ok"), (text, reply))
+        if expected:
+            check(reply.get("chat", [])[-1:] == [expected], (text, reply))
+        return reply.get("chat", [])
+
+    def transfer(self, start, end, pos):
+        self.command(f"execute in {end} run tp @s {pos}", start)
+        until("dimension transfer", lambda: ctl("state"), lambda s: s.get("dimension") == end, 20)
+        ticks(8)
+        self.guard(end)
+
+    def setup(self):
+        self.command("gamemode spectator @s", OVER)
+        self.transfer(OVER, NETHER, "0.5 112 0.5")
+        for text in (
+            "fill -12 111 -8 12 117 8 obsidian hollow",
+            "fill -11 116 -7 11 116 7 shroomlight",
+            "kill @e[type=minecraft:item,x=-12,y=111,z=-8,dx=24,dy=6,dz=16]",
+            "tp @s 0.5 112 0.5 -90 0",
+            "gamemode survival @s", "clear @s", "effect clear @s",
+            "effect give @s instant_health 1 10 true", "effect give @s saturation 1 20 true",
+            "item replace entity @s armor.head with iron_helmet",
+            "item replace entity @s armor.chest with iron_chestplate",
+            "item replace entity @s armor.legs with iron_leggings",
+            "item replace entity @s armor.feet with iron_boots",
+            "item replace entity @s weapon.offhand with shield",
+            "item replace entity @s hotbar.0 with iron_sword",
+            "item replace entity @s hotbar.1 with iron_axe",
+            "item replace entity @s hotbar.2 with cooked_beef 12",
+        ):
+            self.command(text, NETHER)
+        ticks(22)
+        s = self.guard(NETHER)
+        check(s["gamemode"] == "survival" and s["player"]["block_pos"] == [0, 112, 0]
+              and not s["player"]["effects"] and s["player"]["health"] == 20, s["player"])
+        for item in DROPS:
+            self.command(f"execute unless items entity @s container.* {item}", NETHER, "Test passed")
+        for slot, item in (("armor.chest", "iron_chestplate"), ("hotbar.0", "iron_sword")):
+            self.command(f"execute if items entity @s {slot} {item}", NETHER, "Test passed. Count: 1")
+        for mob in (["blaze"] if self.blaze_only else ["blaze", "enderman"]):
+            name = self.tag + mob[0]
+            chat = self.command(f"scoreboard objectives add {name} minecraft.killed:minecraft.{mob}", NETHER)
+            check(chat and "Created" in chat[-1], chat)
+            self.objectives[mob] = name
+        dmg = self.tag + "d"
+        chat = self.command(f"scoreboard objectives add {dmg} minecraft.custom:minecraft.damage_taken", NETHER)
+        check(chat and "Created" in chat[-1], chat)
+        self.damage_objective = dmg
+        self.command(f"scoreboard players set @s {dmg} 0", NETHER)
+        self.command("difficulty normal", NETHER)
+        self.command("difficulty", NETHER, "The difficulty is Normal")
+        emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze)
+        if not self.blaze_only:
+            self.summon("enderman", -8, -5)
+            self.summon("enderman", -8, 5)
+        if self.extra_blaze:
+            self.summon("blaze", 10, -6)
+        self.summon("blaze", 6)
+
+    def summon(self, mob, x, z=0):
+        chat = self.command(f'summon {mob} {x}.5 112 {z}.5 {{Tags:["{self.tag}"]}}', NETHER)
+        check(chat and "Summoned" in chat[-1], chat)
+
+    def fight(self, seconds):
+        self.playing = True
+        before = call("combat.get_entity_status").get("blazeDefense", {})
+        low = 20
+        start = time.monotonic()
+        self.guard(NETHER)
+        result = call("agent.campaign_start", stages=[dict(goal="eyes", count=1)], seconds=seconds)
+        check(result.get("active"), result)
+        previous = None
+        last_log = -3
+        missing_since = None
+        while time.monotonic() - start <= seconds + 2:
+            self.guard(NETHER)
+            s = call("game.get_state")
+            low = min(low, s["health"])
+            state = call("agent.campaign_status")
+            loot = {i["item"].split(":")[-1]: i["count"] for i in s["inventory"]
+                    if i["item"].split(":")[-1] in DROPS}
+            mobs = [e for e in s["entities"] if e["type"] in ("minecraft:blaze", "minecraft:enderman", "minecraft:item")]
+            mark = [state["phase"], s["health"], s["combat"], loot, len(mobs)]
+            elapsed = round(time.monotonic() - start, 2)
+            if previous != mark or elapsed >= last_log + 3:
+                emit("tick", seconds=elapsed, mark=mark, pos=s["position"], mobs=mobs[:3],
+                     last={k: v for k, v in (state.get("lastResult") or {}).items()
+                           if k in ("phase", "next", "action", "strategy")})
+                previous = mark
+                last_log = elapsed
+            if s["dead"]:
+                break
+            if self.blaze_only and loot.get("blaze_rod"):
+                break
+            if not state["active"]:
+                break
+            # No more mobs can spawn inside the lit room. A zero-drop roll
+            # is still a failed trial, but no search can recover this run.
+            needed = None
+            if not loot and not any(e["type"] == "minecraft:blaze" for e in mobs):
+                needed = "blaze_rod"
+            elif (not self.blaze_only and not loot.get("ender_eye") and not loot.get("ender_pearl")
+                  and not any(e["type"] == "minecraft:enderman" for e in mobs)):
+                needed = "ender_pearl"
+            if needed and not any(e["type"] == "minecraft:item" for e in mobs):
+                if missing_since is None:
+                    missing_since = elapsed
+                elif elapsed - missing_since > 4:
+                    emit("no_source_visible", missing=needed)
+                    break
+            else:
+                missing_since = None
+            time.sleep(.18)
+        self.stop()
+        after = call("combat.get_entity_status").get("blazeDefense", {})
+        if not s["dead"]:
+            damage = self.command(f"scoreboard players get @s {self.damage_objective}", NETHER)
+            emit("damage_taken", server=damage)
+        emit("exposure", minimumHealth=low, finalHealth=s["health"], seconds=elapsed,
+             combat={k: after[k] - before[k] for k in before}, loot=loot)
+        check(not s["dead"], "death")
+        for mob, objective in self.objectives.items():
+            chat = self.command(f"execute if score @s {objective} matches 1..", NETHER)
+            emit("kill_check", mob=mob, chat=chat)
+            check(chat[-1:] == ["Test passed"], ("kill not confirmed", mob, chat))
+        check(self.blaze_only or (state["complete"] and not state["active"]), state["phase"])
+        expected = "blaze_rod" if self.blaze_only else "ender_eye"
+        self.command(f"execute if items entity @s container.* {expected}", NETHER, "Test passed. Count: 1")
+        emit("verified", item=expected, inventory=counts(), seconds=elapsed)
+
+    def stop(self):
+        self.guard()
+        if call("agent.campaign_status")["active"]:
+            call("agent.campaign_cancel")
+        ticks()
+        check(not call("agent.campaign_status")["active"], "campaign still active")
+        self.playing = False
+
+    def cleanup(self):
+        self.stop()
+        if call("game.get_state")["dead"]:
+            self.guard()
+            ctl("respawn")
+            until("respawn", lambda: ctl("state"), lambda s: s["screen"] == "playing")
+        if self.guard()["screen"] != "playing":
+            ctl("close")
+        self.command("difficulty peaceful")
+        if self.damage_objective:
+            self.command(f"scoreboard objectives remove {self.damage_objective}")
+        for name in self.objectives.values():
+            self.command(f"scoreboard objectives remove {name}")
+        self.command("gamemode spectator @s")
+        if self.guard()["dimension"] == NETHER:
+            self.transfer(NETHER, OVER, "-30.5 124 0.5")
+        else:
+            self.command("tp @s -30.5 124 0.5", OVER)
+        self.command("clear @s", OVER)
+        self.command("effect clear @s", OVER)
+        self.command("gamemode survival @s", OVER)
+        self.command("effect give @s instant_health 1 10 true", OVER)
+        self.command("effect give @s saturation 1 20 true", OVER)
+        ticks(22)
+        s = self.guard(OVER)
+        check(s["gamemode"] == "survival" and s["player"]["block_pos"] == [-31, 124, 0], s["player"])
+        emit("restored", dimension=OVER)
+
+    def run(self, seconds):
+        s = self.guard(OVER)
+        game = call("game.get_state")
+        check(s["screen"] == "playing" and s["gamemode"] == "survival" and not s["busy"]
+              and not game["job"] and game["combat"] == "idle" and not call("agent.campaign_status")["active"],
+              "expected idle solo Overworld lab")
+        self.command("difficulty", OVER, "The difficulty is Peaceful")
+        self.command("execute if block -31 123 0 smooth_stone", OVER, "Test passed")
+        try:
+            self.setup()
+            self.fight(seconds)
+        finally:
+            self.cleanup()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epoch", required=True)
+    parser.add_argument("--blaze-only", action="store_true")
+    parser.add_argument("--extra-blaze", action="store_true", help="start under pressure from a second blaze")
+    parser.add_argument("--seconds", type=int, default=50, choices=range(10, 181), metavar="10..180")
+    args = parser.parse_args()
+    Trial(args.epoch, args.blaze_only, args.extra_blaze).run(args.seconds)
