@@ -1634,7 +1634,10 @@ impl Brain {
             let radius_sq = if known && c.evade.active() { 24. * 24. }
                 else if known { 21. * 21. } else if shooter { 16. * 16. } else { 64. };
             let walking = matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager");
-            let tracked = walking && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
+            // Do not reacquire a distant walker mid-bite solely because
+            // it was tracked on the sprint. Close pressure still interrupts.
+            let tracked = walking && (self.eating.is_none() || d < radius_sq)
+                && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
             if d >= radius_sq && !(tracked && d < 16.*16.) { continue; }
             shooter_present |= shooter;
             if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
@@ -1768,6 +1771,15 @@ impl Brain {
         } else {
             c.evade.tick(s, w)
         };
+        // The navigator measures full blocks. It can arrive just inside
+        // the continuous tracking radius. Hand off on this same tick so
+        // a paused child cannot start a generic meal without the gap checks.
+        if pursuit && meal_gap && !c.evade.active()
+            && c.evade.goal.as_ref().is_some_and(|g| g.is_in_goal(s.feet()))
+        {
+            c.retry_evade = 0;
+            return self.retreat_meal(s,w);
+        }
         // If boxed in, leave the ordinary defensive controller available.
         c.evade.active().then_some(controls)
     }

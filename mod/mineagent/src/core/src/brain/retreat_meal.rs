@@ -174,7 +174,7 @@ mod tests {
         assert!(b.mission.is_some());
         assert_eq!(b.campaign_status(&s).s("phase"), Some("evading_mobs"));
         assert!(b.campaign.as_ref().unwrap().evade.settings.allow_sprint);
-        for i in 1..=6 {
+        for i in 1..=5 {
             s.millis += 1000;
             s.pos.x -= 4.;
             for e in &mut s.entities {
@@ -188,7 +188,12 @@ mod tests {
         for e in &mut s.entities {
             e.pos.x -= 2.1;
         }
+        // Block separation reaches 16 while physical distance is still
+        // 15.73. The guarded handoff must win over ordinary mission eating.
+        let separation = s.pos.distance_sqr(s.entities[0].pos);
+        assert!((225.0..256.0).contains(&separation));
         assert_eq!(b.tick(&s, &w).select, Some(3));
+        assert!(b.events.events.iter().any(|e| e.kind == "retreat_meal"));
         assert!(b.mission.is_some());
         s.millis += 50;
         s.selected = 3;
