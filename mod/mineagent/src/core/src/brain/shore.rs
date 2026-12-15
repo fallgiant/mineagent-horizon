@@ -79,12 +79,56 @@ pub(super) fn bank(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
     best.map(|(_, p)| p)
 }
 
+// A horizontal flow under a two-high ceiling pins a jumping swimmer.
+// Move one cell against it only when the next column has both a breathing
+// space and a verified side exit. Re-evaluate after every movement tick.
+fn pocket_exit(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    let f = s.feet();
+    if !s.in_water
+        || s.in_lava
+        || s.air < s.max_air / 2
+        || !w.block(f)?.is_water()
+        || clear(w, f.up().up())
+    {
+        return None;
+    }
+    let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    for (x, z) in dirs {
+        let q = f.offset(x, 0, z);
+        if ![q, q.up()]
+            .into_iter()
+            .all(|p| w.block(p).is_some_and(|b| b.is_water() && !b.dangerous))
+            || !clear(w, q.up().up())
+            || !w
+                .block(q.down())
+                .is_some_and(|b| b.full() && b.standable() && !b.unsafe_floor)
+        {
+            continue;
+        }
+        if dirs
+            .iter()
+            .any(|&(dx, dz)| landing(s, w, q.up().offset(dx, 0, dz)))
+        {
+            return Some(q);
+        }
+    }
+    None
+}
+
 pub(super) fn swim(s: &Snapshot, w: &dyn BlockView, at: Option<BlockPos>) -> Controls {
     let mut c = Controls {
         active: true,
         jump: s.in_water || s.eye_in_water,
         ..Controls::idle()
     };
+    if at.is_none()
+        && let Some(p) = pocket_exit(s, w)
+    {
+        c.yaw = Some(crate::geom::yaw_of(p.bottom_center().sub(s.pos)));
+        c.pitch = Some(0.);
+        c.forward = 1.;
+        return c;
+    }
     if let Some(p) = at.filter(|&q| landing(s, w, q)) {
         let to = p.bottom_center().sub(s.pos);
         if to.horizontal_length() > 0.25 && !s.eye_in_water {
@@ -100,6 +144,37 @@ pub(super) fn swim(s: &Snapshot, w: &dyn BlockView, at: Option<BlockPos>) -> Con
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+    #[test]
+    fn escape_flow_under_ceiling_requires_breath_and_dry_turn() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.2, 0.5));
+            let mut s = sim.snapshot();
+            s.in_water = true;
+            s.on_ground = false;
+            let f = s.feet();
+            let q = f.offset(x, 0, z);
+            let ledge = q.up().offset(-z, 0, x);
+            for p in [f, q, q.up()] {
+                sim.world.set(p, "water");
+            }
+            for p in [f.up().up(), ledge.down()] {
+                sim.world.set(p, "stone");
+            }
+            assert!(bank(&s, &sim.world).is_none());
+            assert_eq!(pocket_exit(&s, &sim.world), Some(q));
+            let c = swim(&s, &sim.world, None);
+            assert!(c.jump && c.forward > 0. && c.yaw.is_some());
+            s.air = 10;
+            assert!(pocket_exit(&s, &sim.world).is_none());
+            s.air = s.max_air;
+            sim.world.set(ledge, "stone");
+            assert!(pocket_exit(&s, &sim.world).is_none());
+            sim.world.set(ledge, "air");
+            sim.world.set(q.up().up(), "stone");
+            assert!(pocket_exit(&s, &sim.world).is_none());
+        }
+    }
+
     #[test]
     fn surface_before_crossing_and_avoid_a_low_roof() {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 61., 0.5));

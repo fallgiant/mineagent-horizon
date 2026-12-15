@@ -133,7 +133,8 @@ impl Campaign {
             return Some(input);
         }
         if self.phase == "swimming_ashore" && !s.in_lava && !s.dead {
-            return Some(super::shore::swim(s,w,self.shore));
+            return Some(self.endgame.surface_swim(s,w,self.shore)
+                .unwrap_or_else(|| super::shore::swim(s,w,self.shore)));
         }
         if let Some(ctrl) = self.gravel.tick(s,w) { return Some(ctrl); }
         // A gold offer authorizes only this vein and this mining stance.
@@ -789,7 +790,7 @@ impl Brain {
             && (s.in_water || s.eye_in_water || (c.phase == "swimming_ashore" && !s.on_ground))
             && !s.in_lava && s.vehicle.is_none() && !s.gliding
         {
-            c.shore = super::shore::bank(s,w);
+            c.shore = c.endgame.surface_bank(s,w).or_else(|| super::shore::bank(s,w));
             c.phase = "swimming_ashore";
             c.next = s.millis + 450;
             return None;
@@ -1476,7 +1477,7 @@ impl Brain {
                 surface_walk = Some(moves);
                 strategy = if ids[0]=="gravel" { "approach_gravel" } else { "approach_bank" };
             } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
-                .then(|| if seek_bank && !food_search {
+                .then(|| if (seek_bank || (seek_lake && ids.contains(&"lava"))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
                 } else {
                     c.forage.frontier(s, w, c.heading, span, exit)

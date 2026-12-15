@@ -864,6 +864,8 @@ impl Brain {
             .with("yaw", s.yaw as f64)
             .with("pitch", s.pitch as f64)
             .with("onGround", s.on_ground)
+            .with("inWater", s.in_water)
+            .with("eyeInWater", s.eye_in_water)
             .with("health", s.health as f64)
             .with("maxHealth", s.max_health as f64)
             .with("food", s.food)
