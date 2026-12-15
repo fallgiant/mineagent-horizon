@@ -73,25 +73,60 @@ class Offshore(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(RuntimeError):
                 replay(rows)
 
+    def test_grounded_edge_collection_matches_sampled_drift(self):
+        # Translate the measured offshore2 motions relative to this fixture's
+        # bank. Six ticks from the fetch decision to the collection receipt.
+        rows = trial()
+        del rows[18]
+        for row in rows[17:]:
+            row["boat"]["recoveryTrace"]["anchor"] = [10,170,-97.5847768]
+            if row["boat"].get("lastRecovery"):
+                row["boat"]["lastRecovery"]["tick"] = 237
+        rows[17]["player"] = [10,170,-97.5257772]
+        rows[17]["boat"]["recoveryTrace"]["nearbyItem"]["position"] = [9.479,170.203,-96.151]
+        rows[18].update(player=[10,170,-97.1935458], inWater=False, onGround=True)
+        proof = replay(rows)
+        self.assertIsNone(proof.wet)
+        self.assertEqual(proof.edge,rows[18]["elapsed"])
+        for fault in ("water","airborne","outside","no_stock","late","loss","untracked"):
+            events = deepcopy(rows)
+            if fault=="water": events[18]["inWater"] = True
+            if fault=="airborne": events[18]["onGround"] = False
+            if fault=="outside": events[18]["player"][2] = -96.9
+            if fault=="no_stock": events[18]["oakBoats"] = 0
+            if fault=="late": events[-1]["boat"]["lastRecovery"]["tick"] = 304
+            if fault=="loss": events[-1]["oakBoats"] = 0
+            if fault=="untracked": events[17]["boat"]["recoveryTrace"]["nearbyItem"] = None
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                replay(events)
+
     def test_budget_and_fail_closed(self):
-        args = SimpleNamespace(trials=2, seconds=150)
-        for outcomes, expected in [([None,231],2),([231],1),([None,None],None),(["failure"],None)]:
+        for required, outcomes, expected in [
+                ("swim",["dry","swim"],2), ("swim",["swim"],1),
+                ("swim",["edge","swim"],2), ("swim",["edge","edge"],None),
+                ("edge",["edge"],1), ("edge",["dry","dry"],None),
+                ("edge",["swim","edge"],2), ("swim",["failure"],None)]:
+            args = SimpleNamespace(trials=2, seconds=150, require=required)
             calls = []
             def run(args, trial_type):
                 i = len(calls)
                 calls.append(trial_type.header["attempt"])
                 t = trial_type(None,None,lab.course.SEED)
-                t.proof = SimpleNamespace(fetch=outcomes[i],drop=235,wet=9.14)
+                t.proof = SimpleNamespace(fetch=None if outcomes[i]=="dry" else 231,drop=235,
+                                          wet=9.14 if outcomes[i]=="swim" else None,
+                                          edge=9.14 if outcomes[i]=="edge" else None)
                 t.measure(150,True)
                 if outcomes[i]=="failure": raise RuntimeError("Client shutdown failed")
                 return 0
-            with patch.object(lab.eye,"run",run),patch.object(lab.eye,"emit"), \
+            with patch.object(lab.eye,"run",run),patch.object(lab.eye,"emit") as emit, \
                     patch.object(lab.RecoveryCourse,"measure",return_value=0):
                 if expected is None:
                     with self.assertRaises(RuntimeError): lab.run(args)
                 else:
                     self.assertEqual(lab.run(args), expected)
                 self.assertEqual(calls, list(range(1,len(outcomes)+1)))
+                self.assertEqual([c.kwargs["outcome"] for c in emit.call_args_list],
+                                 [lab.OUTCOME.get(name,"dry_only") for name in outcomes if name!="failure"])
         for n in (0,9):
             with self.assertRaises(RuntimeError):
                 lab.run(SimpleNamespace(trials=n,seconds=150))
