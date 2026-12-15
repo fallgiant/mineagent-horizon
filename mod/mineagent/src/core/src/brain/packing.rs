@@ -24,6 +24,7 @@ pub(super) struct Packing {
     overflow: Option<String>,
     offhand_after: u64,
     discard_after: u64,
+    last_spoil: Option<(String, u32, BlockPos)>,
 }
 
 fn regular(i: &Item) -> bool {
@@ -97,6 +98,19 @@ fn exact(r: &RecipeInfo, source: &str, n: usize, output: u32) -> bool {
             .all(|a| a.len() == 1 && inventory::normalize(&a[0]) == inventory::normalize(source))
 }
 
+// A furnace, its output and two new drops can consume four free
+// slots. The extra margin is limited to opted-in solo credits runs.
+fn early_room(args: &Json, s: &Snapshot) -> bool {
+    args.b("creditsRun") == Some(true)
+        && args.b("freshWorld") == Some(true)
+        && args.b("discardSurplus") == Some(true)
+        && s.in_world && s.integrated && s.health >= 16. && s.food >= 16
+        && s.pos.is_finite() && !s.gliding && s.vehicle.is_none()
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+}
+
 impl Packing {
     fn merge(&mut self, s: &Snapshot) -> Option<Vec<InvOp>> {
         for from in (9..36).chain(0..9) {
@@ -119,6 +133,11 @@ impl Packing {
                     };
                     room += 64 - v.count;
                     if room >= i.count {
+                        // An early merge never needs to displace equipment
+                        // from a full hotbar while there is still room.
+                        if !across && s.inventory.iter().take(36).filter(|i|i.is_none()).count() >= 4
+                            && !(0..36).any(|j| (j<9)!=(from<9) && j!=s.selected as usize && s.item(j).is_none())
+                        { continue; }
                         // An unchanged quantity and stack count after a click can
                         // indicate invisible component differences. Don't spin.
                         self.tried.push(key);
@@ -194,7 +213,7 @@ impl Packing {
     // Keep three full stacks of the same material even after a drop.
     fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
-            || free > 2 || s.millis < self.discard_after
+            || free > 4 || (free > 2 && !early_room(args,s)) || s.millis < self.discard_after
         {
             return None;
         }
@@ -205,7 +224,16 @@ impl Packing {
                     .filter(|other| regular(other) && other.id == it.id)
                     .map(|other| other.count).sum::<u32>() >= 256
         }))?;
-        // A wall may bounce a dropped stack right back to the player.
+        // A refused click or an immediate pickup leaves the quantity
+        // unchanged. Don't keep dropping into the same wall. Emergency
+        // packing stays available under its original, stricter slot gate.
+        if free > 2 && self.last_spoil.as_ref().is_some_and(|(id,before,at)|
+            s.count(id).saturating_add(64) > *before && at.dist_sqr(s.feet()) < 36)
+        {
+            return None;
+        }
+        let id = &s.item(slot)?.id;
+        self.last_spoil = Some((id.clone(), s.count(id), s.feet()));
         self.discard_after = s.millis.saturating_add(5000);
         Some(slot)
     }
@@ -289,7 +317,7 @@ impl Brain {
             return free == 0 && s.health > retreat && self.discard_spoil(args, s, free);
         }
         self.packing.reconcile(s);
-        if free <= 3
+        if (free <= 3 || (free == 4 && early_room(args,s)))
             && let Some(ops) = self.packing.merge(s)
         {
             self.pending_inventory.extend(ops);
@@ -356,6 +384,78 @@ mod tests {
         s.millis += 5001;
         s.inventory[9] = None;
         assert_eq!(pack.spoil(&args, &s, 1), None);
+    }
+
+    fn credits_spoil() -> (Snapshot, Json) {
+        let mut s = full();
+        s.integrated = true;
+        s.inventory[9..16].fill(Some(Item::new("cobblestone",64)));
+        s.inventory[16] = Some(Item::new("cobblestone",36));
+        s.inventory[17..21].fill(Some(Item::new("dirt",64)));
+        s.inventory[32..36].fill(None);
+        let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
+            .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
+        (s,args)
+    }
+
+    #[test]
+    fn early_spoil_waits_for_observed_loss_or_relocation_after_a_refusal() {
+        let (mut s,args) = credits_spoil();
+        let mut b=Brain::new("test","epoch".into());
+        let w=GridWorld::flat();
+        s.inventory[32]=Some(Item::new("coal",3));
+        assert_eq!(s.count("cobblestone"),484);
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        s.millis+=10_000;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.pos.x+=7.;
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        s.inventory[9]=None;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.millis+=5001;
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:10,all:true}));
+        s.inventory[10]=None;
+        s.millis+=5001;
+        assert!(!b.pack_supplies(&args,&s,&w));
+    }
+
+    #[test]
+    fn early_room_respects_opt_in_and_protects_tools_dirt_and_partial_stacks() {
+        let (mut s,args) = credits_spoil();
+        let w=GridWorld::flat();
+        let mut b=Brain::new("test","epoch".into());
+        for flag in ["creditsRun","pinnedGather","freshWorld","discardSurplus"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false),&s,&w));
+        }
+        s.integrated=false;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.integrated=true;
+        s.players.push(("other".into(),"guest".into()));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.players.clear();
+        s.inventory[12..16].fill(Some(Item::new("iron_pickaxe",1)));
+        s.inventory[9].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        assert!(b.pending_inventory.is_empty());
+        s.inventory[12]=Some(Item::new("cobblestone",64));
+        s.inventory[13]=Some(Item::new("cobblestone",64));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:10,all:true}));
+    }
+
+    #[test]
+    fn early_merge_saves_a_slot_before_any_surplus_throw() {
+        let (mut s,args) = credits_spoil();
+        let w=GridWorld::flat();
+        let mut b=Brain::new("test","epoch".into());
+        s.inventory[1]=Some(Item::new("cobblestone",20));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::QuickMove{index:16}));
+        assert!(b.pending_inventory.is_empty());
+        assert!(b.packing.last_spoil.is_none());
     }
 
     #[test]
