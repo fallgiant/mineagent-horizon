@@ -103,7 +103,11 @@ fn property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
 
 // Horizon 7ec3f5b's client accepts a uniformly inward or outward ring.
 // Unloaded, incomplete and mixed-facing rings never lower the eye budget.
-fn frame_ring(world: &dyn BlockView, anchor: BlockPos) -> Option<(BlockPos, Vec<[i32; 3]>)> {
+fn frame_ring(
+    world: &dyn BlockView,
+    anchor: BlockPos,
+    visible: impl Fn(BlockPos) -> bool,
+) -> Option<(BlockPos, Vec<[i32; 3]>)> {
     let sides = (-1..=1)
         .flat_map(|i| {
             [(i, -2, "south", "north"), (i, 2, "north", "south"), (-2, i, "east", "west"), (2, i, "west", "east")]
@@ -115,6 +119,9 @@ fn frame_ring(world: &dyn BlockView, anchor: BlockPos) -> Option<(BlockPos, Vec<
         let mut direction = None;
         for &(dx, dz, inward, outward) in &sides {
             let cell = center.offset(dx, 0, dz);
+            if !visible(cell) {
+                continue 'centers;
+            }
             let Some(state) = world.state_string(cell) else { continue 'centers };
             if short(state.split('[').next().unwrap_or("")) != "end_portal_frame" {
                 continue 'centers;
@@ -151,6 +158,7 @@ struct Survey<'a> {
     speedcast: bool,
     survey_lakes: bool,
     fast_start: bool,
+    sight_limited_stronghold: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -195,11 +203,16 @@ impl<'a> Survey<'a> {
             speedcast: false,
             survey_lakes: false,
             fast_start: false,
+            sight_limited_stronghold: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
             stock,
         }
+    }
+
+    fn stronghold_visible(&self, p: BlockPos) -> bool {
+        !self.sight_limited_stronghold || crate::endgame::stronghold_visible(self.s, self.world, p)
     }
 
     // On-demand only. Restrict candidates to a sphere inside the scan so a
@@ -222,6 +235,9 @@ impl<'a> Survey<'a> {
                         continue;
                     };
                     if block.is_air() {
+                        continue;
+                    }
+                    if matches!(block.id.as_str(), "end_portal" | "end_portal_frame") && !self.stronghold_visible(p) {
                         continue;
                     }
                     if self.pinned
@@ -1040,6 +1056,13 @@ impl<'a> Survey<'a> {
             first.get_or_insert(("combat", "shield", 1));
         }
         let Some((stage, item, cost)) = first else {
+            // With defense covered, carry a small find into the next iron
+            // search only if we still need ore for even the first bucket.
+            // A smaller remaining bill (including ignition alone) wins.
+            let held = s.count("iron_ingot") + s.count("raw_iron");
+            if lean && lake && s.count("raw_iron") > 0 && held < due.min(3) {
+                return Some(("iron", self.need("raw_iron", due.min(3) - s.count("iron_ingot"))));
+            }
             // Keep the final local pickup eligible for the full-stomach
             // exception below. Food still wins over a long iron scout.
             return (lake && s.count("iron_ingot") < due).then(|| ("iron", self.need("iron_ingot", due)));
@@ -1316,6 +1339,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             .with("deficits", Json::arr());
     }
     let mut survey = Survey::new(s, world);
+    survey.sight_limited_stronghold = args.b("sightLimitedStronghold") == Some(true);
     survey.pinned = args.b("pinnedGather") == Some(true);
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
@@ -1489,7 +1513,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && goal == "dragon"
         && let Some(frame) = survey.near("end_portal_frame")
     {
-        match frame_ring(world, frame) {
+        match frame_ring(world, frame, |p| survey.stronghold_visible(p)) {
             Some((center, empty)) if empty.len() as u32 > eyes => {
                 ("eyes", survey.eyes(empty.len() as u32).with("frameCenter", center.arr()).with("emptySockets", empty))
             }
@@ -2102,6 +2126,34 @@ mod tests {
     }
 
     #[test]
+    fn defended_fast_start_carries_small_finds_only_until_a_bucket_or_final_payment() {
+        let mut s = lake_runner();
+        s.inventory[12] = Some(Item::new("raw_iron", 1));
+        s.inventory[13] = Some(Item::new("furnace", 1));
+        s.inventory[14] = Some(Item::new("coal", 1));
+        s.inventory[15] = Some(Item::new("iron_ingot", 1));
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true).with("fastStart", true);
+        let mut w = GridWorld::flat();
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).s("kind"), Some("scout"), "{plan}");
+        assert_eq!(next(&plan).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])));
+        w.set(BlockPos::new(2, 64, 0), "iron_ore");
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("gather"));
+        w.set(BlockPos::new(2, 64, 0), "air");
+        s.inventory[12] = Some(Item::new("raw_iron", 2));
+        assert_eq!(next(&go(&s, &w, a.clone())).get("arguments").unwrap().i("count"), Some(2));
+        s.inventory[12] = Some(Item::new("raw_iron", 1));
+        s.inventory[15] = None;
+        s.inventory[7] = None;
+        let shield = go(&s, &w, a.clone());
+        assert_eq!(shield.s("stage"), Some("combat"));
+        assert_eq!(next(&shield).s("tool"), Some("furnace.smelt"));
+        s.inventory[7] = Some(Item::new("shield", 1));
+        s.inventory[16] = Some(Item::new("bucket", 2));
+        assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("furnace.smelt"));
+    }
+
+    #[test]
     fn lake_budget_batches_across_gear_and_bucket_recipes_with_partial_fallback() {
         let mut s = lake_runner();
         s.inventory[6] = None; // Boots still required before travel.
@@ -2429,6 +2481,23 @@ mod tests {
         assert_eq!(go(&s, &Unavailable, args("eyes")).b("complete"), Some(false));
     }
     #[test]
+    fn sight_limited_discovery_ignores_portals_and_frames_behind_a_wall() {
+        let mut w = GridWorld::flat();
+        let s = snapshot(&[("bread", 8)]);
+        for y in 64..=67 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(1, y, z), "stone");
+            }
+        }
+        let a = args("dragon").with("sightLimitedStronghold", true);
+        for id in ["end_portal", "end_portal_frame"] {
+            w.set(BlockPos::new(2, 64, 0), id);
+            assert_eq!(go(&s, &w, args("dragon")).s("stage"), Some("stronghold"));
+            assert_eq!(go(&s, &w, a.clone()).s("stage"), Some("tools"));
+        }
+    }
+
+    #[test]
     fn valid_portal_room_reduces_needed_eyes_only_for_a_complete_ring() {
         let mut w = GridWorld::flat();
         let mut s = snapshot(&[("ender_eye", 1), ("bread", 8)]);
@@ -2443,6 +2512,8 @@ mod tests {
         assert_eq!(next(&r).s("kind"), Some("activate_portal"), "{r}");
         assert_eq!(next(&r).get("emptySockets").unwrap().as_array().unwrap(), &vec![Json::from([5, 64, 0])]);
         assert_eq!(r.b("complete"), Some(false));
+        let hidden = c.offset(2, 0, 0);
+        assert!(frame_ring(&w, c.offset(-2, 0, 0), |p| p != hidden).is_none());
         s.inventory[0] = None;
         assert_eq!(go(&s, &w, args("dragon")).s("stage"), Some("eyes"));
         for invalid in ["end_portal_frame[facing=east,eye=true]", "end_portal_frame", "air"] {
