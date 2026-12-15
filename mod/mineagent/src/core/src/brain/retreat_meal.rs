@@ -6,6 +6,7 @@ impl Brain {
     pub(super) fn retreat_meal(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let c = self.campaign.as_ref()?;
         let stage = c.stages.get(c.index)?;
+        let ration = c.pillager_gap.filter(|&(_,until)| s.food <= 13 && s.millis < until);
         // A sustained sprint may have carried us past the normal quiet
         // interval. Do not turn this into a general-purpose auto-eater.
         if stage.s("goal") != Some("credits")
@@ -52,7 +53,7 @@ impl Brain {
             || s.blocking
             || s.hurt_time > 0
             || s.damage_taken > 0.
-            || !(0.0 < s.health && s.health <= 16.5 && s.health < s.max_health)
+            || !(0.0 < s.health && (ration.is_some() || s.health <= 16.5 && s.health < s.max_health))
             || s.food > 17
             || !w.block(s.feet().down()).is_some_and(|b| b.standable())
             || ![s.feet(), s.feet().up()]
@@ -64,6 +65,10 @@ impl Brain {
         // A corner can hide an approaching mob for a single frame. Count
         // concealed threats too, and allow more room for fast/ranged mobs.
         for e in s.entities.iter().filter(|e| e.hostile && e.alive) {
+            // Only this recently observed pursuer can be screened by the wall.
+            // Other shooters retain the full margin, even behind terrain.
+            if ration.is_some_and(|(id,_)| e.id==id) && e.short_kind()=="pillager"
+                && protected_gap(w,s.pos,e.eye()) { continue; }
             let radius = match e.short_kind() {
                 "zombie" | "zombie_villager" | "husk" if e.height >= 1.7 => 9.,
                 "skeleton" | "stray" | "bogged" | "pillager" | "witch" | "drowned" => 21.,
