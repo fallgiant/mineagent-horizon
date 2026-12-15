@@ -15,6 +15,7 @@ import re
 
 import credits
 import credits_resume
+import fresh_end_trace
 import credits_streak as streak
 from credits import check
 
@@ -162,8 +163,18 @@ def report(path):
         else:
             check(stop is None or streak.exact(stop,{"failed":n}), "Unexpected result")
             check(i+2>=len(journal),"Continuation after unsuccessful trial")
+        # The sidecar never changes the saved-win or method decision.
+        sidecar = game/fresh_end_trace.FILE
+        diagnostic = dict(status="absent")
+        try:
+            if sidecar.exists():
+                creation = next(e for e in events if e["event"]=="creating")
+                diagnostic = fresh_end_trace.review(read(sidecar),creation["world"],policy["instance"])
+        except (OSError,TypeError,KeyError,ValueError,IndexError,AttributeError,RuntimeError,
+                OverflowError,StopIteration):
+            diagnostic = dict(status="unverified")
         trials.append(dict(ordinal=n, result="credits" if won else "failed" if stop else "unfinished",
-                           **classify(events,won)))
+                           endTrace=diagnostic, **classify(events,won)))
         i += 2
     complete = i<len(journal)
     if complete:

@@ -2,6 +2,9 @@
 
 MQ_INSTANCE=mineagent-qa python3 -B tools/qa/credits.py --seconds 14400
 
+MINEAGENT_END_TRACE=1 enables an optional read-only end-trace.jsonl for new
+managed credits_lab or credits_streak trials only. It never determines a win.
+
 Creates one new random world and retains it for inspection. Does not quit, join
 an existing save, issue game commands or grant items. The audit covers Horizon's
 control/input trace, world events, native campaign and persisted saves. It assumes
@@ -473,6 +476,10 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     picks = PickTelemetry()
     deadline = time.monotonic()+seconds
     started = False
+    # Optional supplementary observations only, never part of the win gate.
+    from fresh_end_trace import Observer
+    witness = Observer(game if lab_game_dir is not None and resume is None else None,
+                       name, INSTANCE, epoch, START, control)
     try:
         native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
                autoShelter=True, autoRespawn=recovery and remaining > 0, maxRespawns=max(remaining, 1), fastStart=fast_start)
@@ -537,8 +544,9 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             check(campaign["active"] and not campaign["complete"],
                   f"Campaign stopped before confirmed credits: {str(campaign.get('lastResult'))[:240]}")
             check(time.monotonic() < deadline, f"Timeout in {campaign['phase']}")
-            time.sleep(1)
+            witness.pause(state,campaign)
     finally:
+        witness.close()
         if started:
             guard(name, epoch)
             if native("agent.campaign_status")["active"]:
