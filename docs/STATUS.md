@@ -277,3 +277,15 @@ An earlier trial left the animal at 0.368 health after a partially charged hit. 
 ### Crafting through dawn
 
 The [supplied craft-to-dawn trial](results/bed-craft-dawn.jsonl) passed on 608979f83000. Three red wool and 17 oak planks became a placed bed and 14 planks. The borrowed table remained in place. The controller used three clicks across opening the table, placing the bed and sleeping. The lab observed 23 sleeping samples over 93 ticks and confirmed morning at 24002. The test stopped the campaign at wake-up before inspecting inventory and both bed halves. Ordinary use can set the respawn point even if sleep fails. The controller leaves the bed in place.
+
+### Preparing for the End
+
+Series five stopped after repeated failed surveys above a gravel layer. A [supplied reconstruction](results/gravel-pocket.jsonl) on fcfa2b27c7a4 reproduced the pocket and placed ore outside the starting survey. The bot made a level cut, descended nine blocks and collected one raw iron in 1,009 ticks. Server checks confirmed the old stair support and the next selected ore were intact.
+
+For fresh local solo credits campaigns, `endBeds` defaults to true. Set it to false to skip optional End bed preparation and cycle attempts. The planner budgets spare iron for shears, checks ordinary nearby sheep and uses available color-matched wool and planks to prepare up to six beds when inventory allows. It can reserve string for a bow. Once pearls, rods or eyes are carried, it keeps the last portable bed for the End.
+
+A [supplied shearing and crafting trial](results/shears-to-beds.jsonl) on fcfa2b27c7a4 began with two white wool, three red wool, boards, shears, food, eyes and a nearby table. The bot sheared a sheep once and crafted one white and one red bed. Both survived without damage. Another attempt collected two wool but reported one. A bounded settling interval now accounts for separate item arrivals.
+
+Use `python3 -B tools/qa/dimension_lab.py VERSION --suite cycle --seconds 1200` on the private desktop inside the bounded QA runner. The supplied kit has eight beds and diamond armor. The test separates kills before the first perch from kills during the first perch and requires independent evidence of the win and intact crystals. Ordinary completion after crystal cleanup fails the cycle benchmark. No supplied trial qualifies for the three-win series.
+
+The first supplied cycle trial on fcfa2b27c7a4 died after 163.65 seconds. The first observed landing approach occurred after the original waiting budget expired. It used no beds and did not establish a cycle. The subsequent policy starts its clock on arrival at the ring and can wait up to 240 seconds when well supplied.
