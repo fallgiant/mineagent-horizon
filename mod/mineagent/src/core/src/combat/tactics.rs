@@ -1,5 +1,6 @@
 //! Minecraft combat profiles. Both modes issue ordinary Controls, keeping
 //! inventory, reach, terrain and cooldown checks in the same controller.
+mod dragon_bow;
 use super::*;
 use crate::geom::{Aabb, approach_angle, wrap_degrees};
 
@@ -62,6 +63,7 @@ pub(super) struct Tactics {
     next_place: u64,
     snare: Option<(BlockPos, u64)>,
     next_shot: u64,
+    pub(super) order_deadline: Option<u64>,
     last_bolt: Option<(u64, f32)>,
     load_tick: Option<u64>,
     close_until: u64,
@@ -766,8 +768,9 @@ impl Tactics {
         };
         // Landing and perched heads present a melee opportunity. The
         // sitting dragon deflects arrows even with a clear line of sight.
-        let perch = !t.is_player && t.short_kind() == "ender_dragon" && t.pos.horizontal_length() < 12.
-            && t.pos.y < s.pos.y + 9.;
+        let perch = !t.is_player && t.short_kind() == "ender_dragon" &&
+            (matches!(s.dragon_phase, Some(5..=7 | 9)) ||
+                (t.pos.horizontal_length() < 12. && t.pos.y < s.pos.y + 9.));
         // Repeatedly drawing while backing up at six blocks gives a
         // shield user unlimited time to block. Finish an existing shot,
         // then commit to closing for a melee exchange if equipped.
@@ -828,29 +831,40 @@ impl Tactics {
 
     fn ranged(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, style: Style, gap: f64) -> Option<Controls> {
         let slot = usable(s, style.name())?;
-        let (speed, charge) = match style {
-            Crossbow => (3.15, CROSSBOW_CHARGE),
-            Trident => (2.5, 12),
-            _ => (3., if self.mode == Mode::Insane && gap < 12. { 18 } else { 21 }),
-        };
-        // At short range a single interpolation tick and the shooter's
-        // own strafe are a large fraction of a moving player's hitbox.
-        let duel = style == Bow && t.is_player && gap <= 12.;
-        let speed = if duel && charge == 18 { 2.61 } else { speed };
-        let relative = if duel { t.vel.sub(s.vel.horizontal()) } else { t.vel };
-        let origin = if duel {
-            t.aabb().center().add(t.vel.horizontal().scale(1.25))
+        let (aim,charge) = if style == Bow && !t.is_player && t.short_kind() == "ender_dragon" {
+            // A second draw in a two-second flyby otherwise ends with an
+            // undercharged arrow when the order expires. Leave one input
+            // frame to cancel a held draw if tracking or the lane changes.
+            if self.order_deadline.is_some_and(|end|
+                end.saturating_sub(s.millis) < if self.draw.is_some() {100} else {1200})
+            { return None; }
+            (dragon_bow::aim(s,t,w)?,21)
         } else {
-            t.aabb().center()
+            let (speed, charge) = match style {
+                Crossbow => (3.15, CROSSBOW_CHARGE),
+                Trident => (2.5, 12),
+                _ => (3., if self.mode == Mode::Insane && gap < 12. { 18 } else { 21 }),
+            };
+            // At short range a single interpolation tick and the shooter's
+            // own strafe are a large fraction of a moving player's hitbox.
+            let duel = style == Bow && t.is_player && gap <= 12.;
+            let speed = if duel && charge == 18 { 2.61 } else { speed };
+            let relative = if duel { t.vel.sub(s.vel.horizontal()) } else { t.vel };
+            let origin = if duel {
+                t.aabb().center().add(t.vel.horizontal().scale(1.25))
+            } else {
+                t.aabb().center()
+            };
+            let mut flight = gap / speed;
+            for _ in 0..3 {
+                flight = s.eye().distance(origin.add(relative.scale(flight))) / speed
+            }
+            let aim = origin.add(relative.scale(flight)).add(Vec3::new(0., 0.025 * flight * flight, 0.));
+            if !open(w, s.eye(), aim) || !clear_entity_ray(s, t.id, aim) || !clear_entity_ray(s, t.id, t.aabb().center()) {
+                return None;
+            }
+            (aim,charge)
         };
-        let mut flight = gap / speed;
-        for _ in 0..3 {
-            flight = s.eye().distance(origin.add(relative.scale(flight))) / speed
-        }
-        let aim = origin.add(relative.scale(flight)).add(Vec3::new(0., 0.025 * flight * flight, 0.));
-        if !open(w, s.eye(), aim) || !clear_entity_ray(s, t.id, aim) || !clear_entity_ray(s, t.id, t.aabb().center()) {
-            return None;
-        }
         let mut c = Controls {
             active: true,
             ..Default::default()

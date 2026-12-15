@@ -508,6 +508,7 @@ impl Combat {
             return Some(c);
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
+        self.tactics.order_deadline = self.order.as_ref().and_then(|o| o.deadline_ms);
         if !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
