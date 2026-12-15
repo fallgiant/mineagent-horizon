@@ -129,7 +129,7 @@ fn collidable(e: &EntityInfo) -> bool {
     e.alive
         && !matches!(
             e.short_kind(),
-            "item" | "experience_orb" | "arrow" | "spectral_arrow" | "wind_charge" | "firework_rocket" | "trident"
+            "item" | "experience_orb" | "area_effect_cloud" | "arrow" | "spectral_arrow" | "wind_charge" | "firework_rocket" | "trident"
         )
 }
 
@@ -137,9 +137,17 @@ pub(super) fn clear_entity_ray(s: &Snapshot, id: i32, point: Vec3) -> bool {
     let ray = point.sub(s.eye());
     let distance = ray.length();
     let dir = ray.normalize();
-    !s.entities
-        .iter()
-        .any(|e| e.id != id && collidable(e) && e.aabb().ray_hit(s.eye(), dir).is_some_and(|d| d + 0.001 < distance))
+    // The 1x1 dragon head overlaps the 3x3 neck. A normal click can
+    // connect with either part of that same mob. Every other obstruction,
+    // especially another player, must still veto the swing.
+    let head = s.entity(id).filter(|e| !e.is_player && e.short_kind() == "ender_dragon"
+        && e.hostile && e.width <= 1.01 && e.alive);
+    !s.entities.iter().any(|e| {
+        let neck = head.is_some_and(|h| h.id.checked_add(1) == Some(e.id)
+            && e.short_kind() == "ender_dragon" && !e.hostile && !e.is_player && !e.custom_named && !e.tamed
+            && h.pos.distance_sqr(e.pos) <= 2.25);
+        e.id != id && !neck && collidable(e) && e.aabb().ray_hit(s.eye(), dir).is_some_and(|d| d + 0.001 < distance)
+    })
 }
 
 fn open(world: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
@@ -1178,6 +1186,23 @@ mod tests {
         let c = step(&mut b, &sim);
         assert_eq!(c.forward, 0.);
         assert_eq!(b.movement, "avoid_edge");
+    }
+
+    #[test]
+    fn neck_overlaps_head_but_a_bystander_still_blocks_the_swing() {
+        let (sim, _) = setup(2.8);
+        let mut s = sim.snapshot();
+        s.pos = Vec3::new(2.38, 64., -7.72);
+        let head = EntityInfo { kind:"minecraft:ender_dragon".into(), id:246, hostile:true,
+            pos:Vec3::new(1.0,64.8,-5.4), width:1., height:1., alive:true, ..Default::default() };
+        let neck = EntityInfo { id:247, hostile:false, pos:Vec3::new(0.9,64.8,-4.4),
+            width:3., height:3., ..head.clone() };
+        s.entities = vec![head.clone(), neck];
+        let aim = head.aabb().center();
+        assert!(clear_entity_ray(&s,246,aim));
+        s.entities.push(EntityInfo { id:35, kind:"minecraft:player".into(), is_player:true, alive:true,
+            pos:Vec3::new(1.7,64.,-6.6), width:0.6, height:1.8, ..Default::default() });
+        assert!(!clear_entity_ray(&s,246,aim));
     }
 
     #[test]

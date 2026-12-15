@@ -598,6 +598,10 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             let near = |max: f64, ranged: bool| {
                 s.entities
                     .iter()
+                    // A dragon's lingering breath cloud can hurt several
+                    // seconds after the hit. Speculative self-defense here
+                    // overrides the campaign's escape order for ten seconds.
+                    .filter(|e| e.short_kind() != "ender_dragon")
                     .filter(|e| e.hostile && e.alive && !e.is_player && (!ranged || matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "blaze" | "ghast" | "witch" | "drowned")))
                     .map(|e| (e.pos.distance(s.pos), e.id))
                     .filter(|(d, _)| *d <= max)
