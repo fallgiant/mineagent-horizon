@@ -1372,7 +1372,8 @@ impl Endgame {
             || s.food < 14
             || s.count("arrow") <= 12
             || s.count("bow") == 0
-            || s.pos.horizontal_length() > 22.
+            || s.pos.horizontal_length() > 29.
+            || matches!(s.dragon_phase, Some(5..=7 | 9))
             || s.entities
                 .iter()
                 .any(|e| e.alive && e.short_kind() == "end_crystal")
@@ -1387,7 +1388,31 @@ impl Endgame {
         let ordinary = head.pos.y >= s.pos.y + 11.
             && head.pos.distance(s.pos) <= 40.
             && head.pos.horizontal_length() <= 36.;
-        if !ordinary {
+        // Both the crystal survey and a charge dodge end outside the
+        // inner firing radius. Take a passing shot from solid island
+        // ground before walking back, only if the draw stays in range.
+        let outside = s.pos.horizontal_length() > 22.;
+        if outside {
+            if !ordinary || !matches!(s.dragon_phase, Some(0..=2))
+                || !head.hostile || !(0.9..=1.1).contains(&head.width)
+                || !head.vel.is_finite() || head.vel.length() > 1.2
+                || s.health < 18. || s.food < 16 || s.damage_taken > 0. || s.hurt_time > 0
+                || s.using_item || s.count("arrow") < 32 || s.tick < self.next_outer_pass
+                || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
+                || !dry(w,s.feet()) || !w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+                || s.entities.iter().any(|e| e.alive && e.id != head.id &&
+                    (e.is_player || e.tamed || e.custom_named || Self::incoming_fireball(s,e)
+                        || (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && e.pos.distance_sqr(s.pos) < 144.))
+            { return None; }
+            for ticks in [12., 24.] {
+                let p = head.pos.add(head.vel.scale(ticks));
+                if p.y < s.pos.y + 10. || p.distance(s.pos) > 40.
+                    || !crate::combat::line_of_sight(w,s.eye(),p.add(Vec3::new(0.,0.5,0.)))
+                { return None; }
+            }
+            self.next_outer_pass = s.tick.saturating_add(160);
+        } else if !ordinary {
             // Long damage plateaus can coincide with a low or wide orbit.
             // Check the same head's projected lane through draw completion.
             // The ordinary combat controller still owns tracking and release.
@@ -1580,10 +1605,13 @@ impl Endgame {
         }
         let head = s.entity_by_uuid(plan.s("uuid")?)?;
         let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
+        let perched = matches!(s.dragon_phase, Some(5..=7));
         if !head.hostile
             || head.width > 1.1
             || !(4.0..9.5).contains(&head.pos.horizontal_length())
-            || (head.pos.y - s.pos.y).abs() > 3.
+            // The jaw can be over three blocks above the feet on a
+            // sloping island. Actual reach is measured from the eye below.
+            || (head.pos.y - s.pos.y).abs() > if perched { 4.5 } else { 3. }
             || head.pos.distance(s.pos) > 14.
             || s.entities.iter().any(|e| {
                 e.alive
@@ -1598,7 +1626,6 @@ impl Endgame {
         {
             return None;
         }
-        let perched = matches!(s.dragon_phase, Some(5..=7));
         let reach = if s.entity_reach > 0. { s.entity_reach.min(3.) } else { 3. };
         let neck = head.id.checked_add(1).and_then(|id|s.entity(id)).filter(|e|
             perched && e.short_kind()=="ender_dragon" && e.alive && !e.hostile && !e.is_player
@@ -1619,12 +1646,20 @@ impl Endgame {
         // Do not cross a breath lane to force a melee hit when the
         // remaining bow supply comfortably covers the observed health.
         let reserve = Self::bow_reserve(s, head.health);
-        if s.tick < self.next_flank || reserve || head.vel.length()>0.18 {
+        // A full quiver still permits a few checked steps beside an
+        // already close, exposed neck during the scan or roar. Never
+        // initiate this short approach during the flame phase.
+        let short_opening = matches!(s.dragon_phase, Some(6 | 7))
+            && s.health >= 20. && s.food >= 18 && s.damage_taken == 0. && !s.using_item
+            && neck.is_some_and(|n| s.eye().distance(n.aabb().clamp(s.eye())) < 6.)
+            && !s.entities.iter().any(|e| e.alive && (e.is_player || e.tamed || e.custom_named
+                || Self::incoming_fireball(s,e) || e.short_kind() == "end_crystal"));
+        if s.tick < self.next_flank || (reserve && !short_opening) || head.vel.length()>0.18 {
             return None;
         }
         let out = head.pos.horizontal().normalize();
         let tangent = Vec3::new(-out.z, 0., out.x);
-        let mut best = None;
+        let mut lanes = Vec::new();
         // The 3x3 neck projects outside the jaw. Stop on the first
         // reachable side tile rather than walking into the dragon's body.
         for side in [-4., 4., -3.25, 3.25, -2.35, 2.35] {
@@ -1633,37 +1668,44 @@ impl Endgame {
                 .add(tangent.scale(side))
                 .add(out.scale(if neck.is_some() && side.abs() >= 3. { 1.6 } else { 0.65 }))
                 .block();
-            for dy in [0, -1, -2, 1] {
+            for dy in [0, -1, -2, 1, -3, -4] {
+                if dy < -2 && !perched { continue; }
                 let p = column.offset(0, dy, 0);
                 let eye = p.center().add(Vec3::new(0., 1.12, 0.));
                 let cost = p.dist_sqr(s.feet());
                 // The eye-to-hitbox distance below includes vertical reach.
                 // A seated jaw two blocks above the floor is still hittable.
-                if cost > 144
-                    || best.is_some_and(|(d, _)| d <= cost)
+                if cost > if reserve { 16 } else { 144 }
+                    || lanes.contains(&(cost, p))
                     || !w.block(p.down()).is_some_and(|b| b.id == "end_stone")
                     || !dry(w, p)
                     || !reachable(eye, 0.35)
                 {
                     continue;
                 }
-                best = Some((cost, p));
+                lanes.push((cost, p));
             }
         }
-        let (_, p) = best?;
-        let mut step=if perched {
-            if self.flank_miss.is_some_and(|(from, dest, until)|
-                from == s.feet() && dest == p && s.tick < until)
-            { return None; }
-            self.flank_miss = Some((s.feet(), p, s.tick.saturating_add(20)));
-            checked_leg(s,w,p,false,|route|route.moves.len()<=14 && route.moves.iter().all(|m|{
-                let at=m.to.bottom_center();
-                at.horizontal_length()>=5. && !self.interrupt_for_breath(s,m.to)
-                    && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
-                    && !s.entities.iter().any(|e|e.alive && e.id!=head.id
-                        && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
-            }))?
-        } else { travel(p) };
+        lanes.sort_by_key(|&(cost, _)| cost);
+        // If the nearer shoulder is obstructed, try the other side before
+        // returning to the orbit. Bound path checks even on broken terrain.
+        let blocked = self.flank_miss;
+        let (p, mut step) = lanes.into_iter().filter(|&(_, p)| !perched ||
+            !blocked.is_some_and(|(from, dest, until)|
+                from == s.feet() && dest == p && s.tick < until))
+            .take(3).find_map(|(_, p)| {
+                if !perched { return Some((p, travel(p))); }
+                self.flank_miss = Some((s.feet(), p, s.tick.saturating_add(20)));
+                let limit = if reserve { 4 } else { 14 };
+                let step = checked_leg(s,w,p,false,|route|route.moves.len()<=limit && route.moves.iter().all(|m|{
+                    let at=m.to.bottom_center();
+                    at.horizontal_length()>=5. && !self.interrupt_for_breath(s,m.to)
+                        && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
+                        && !s.entities.iter().any(|e|e.alive && e.id!=head.id
+                            && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
+                }))?;
+                Some((p, step))
+            })?;
         // A failed approach is not an attack. Recheck the jaw after
         // a short reposition instead of losing six seconds of the perch.
         if perched {
@@ -3691,6 +3733,52 @@ mod tests {
     }
 
     #[test]
+    fn raised_perch_rechecks_eye_reach_and_uses_a_second_shoulder() {
+        let (mut s,w,plan) = ordinary_perch();
+        s.pos = Vec3::new(11.5,64.,0.5);
+        s.entities[0].pos.y = 67.325;
+        let mut neck = mob("ender_dragon",228);
+        neck.width = 3.;
+        neck.height = 3.;
+        neck.pos = Vec3::new(5.5,67.325,0.5);
+        s.entities.push(neck);
+        let mut policy = Endgame::default();
+        let (_, args) = policy.flank(&s,&w,&plan).unwrap();
+        let first = checked_destination(&args);
+        policy.next_flank = 0;
+        policy.flank_miss = Some((s.feet(), first, s.tick + 20));
+        let (_, args) = policy.flank(&s,&w,&plan).unwrap();
+        let second = checked_destination(&args);
+        assert_ne!(first, second);
+        s.pos = second.bottom_center();
+        assert_eq!(policy.perch_contact(&s,&w,second).unwrap().0, "combat.start_entity");
+        s.entity_reach = 1.5;
+        assert!(policy.flank_action(&s,&w,&plan,true).is_none());
+    }
+
+    #[test]
+    fn surplus_arrows_allow_only_a_short_verified_scan_flank() {
+        let (mut s,w,plan) = surplus_perch();
+        s.pos = Vec3::new(10.5,64.,3.5);
+        let mut neck = mob("ender_dragon",228);
+        neck.width = 3.;
+        neck.height = 3.;
+        neck.pos = Vec3::new(5.5,66.2,0.5);
+        assert!(Endgame::default().flank(&s,&w,&plan).is_none());
+        s.entities.push(neck);
+        let (_,args) = Endgame::default().flank(&s,&w,&plan).unwrap();
+        assert!(checked_destination(&args).dist_sqr(s.feet()) <= 16);
+        s.dragon_phase = Some(5);
+        assert!(Endgame::default().flank(&s,&w,&plan).is_none());
+        s.dragon_phase = Some(7);
+        s.health = 19.;
+        assert!(Endgame::default().flank(&s,&w,&plan).is_none());
+        s.health = 20.;
+        s.pos.x = 15.5;
+        assert!(Endgame::default().flank(&s,&w,&plan).is_none());
+    }
+
+    #[test]
     fn a_turning_jaw_accepts_verified_neck_contact_and_keeps_the_head_order() {
         let (mut s,w,plan)=ordinary_perch();
         s.pos=Vec3::new(5.5,64.,4.5);
@@ -4003,6 +4091,37 @@ mod tests {
         s.tick += 101;
         s.entities.push(mob("end_crystal", 40));
         assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn an_outer_survey_can_draw_once_on_a_clear_inbound_pass() {
+        let (mut s,mut w,plan) = surplus_perch();
+        s.pos = Vec3::new(-20.5,64.,12.5);
+        s.dragon_phase = Some(2);
+        s.entities[0].pos = Vec3::new(-7.5,87.,10.);
+        s.entities[0].vel = Vec3::new(-0.3,0.,0.);
+        s.entities[0].health = Some(180.);
+        let mut policy = Endgame::default();
+        let (tool,args) = policy.volley(&s,&w,&plan).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"),Some(2));
+        assert_eq!(args.b("allowAerial"),Some(false));
+        s.tick += 80;
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.tick += 80;
+        for phase in [3, 5, 6, 7, 8, 9] {
+            s.dragon_phase = Some(phase);
+            assert!(policy.volley(&s,&w,&plan).is_none());
+        }
+        s.dragon_phase = Some(0);
+        s.entities[0].vel = Vec3::new(1.,0.,0.);
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.entities[0].vel = Vec3::ZERO;
+        s.entities.push(mob("end_crystal",500));
+        assert!(policy.volley(&s,&w,&plan).is_none());
+        s.entities.pop();
+        w.set(s.feet().down(),"air");
+        assert!(policy.volley(&s,&w,&plan).is_none());
     }
 
     #[test]
