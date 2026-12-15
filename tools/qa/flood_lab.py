@@ -104,6 +104,29 @@ def verify(rows, turns):
     return dict(swimming=swim, dry=dry, arrived=prior, minAir=min(r["air"] for r in rows))
 
 
+def settle(turns):
+    # A control-socket wait is itself audited input. Preserve the original
+    # twelve-tick hold even when the client is lagging or paused.
+    start = time.monotonic()
+    first = prior = None
+    while True:
+        state = field.guard()
+        player = eye.verified_player(state)
+        tick = state["ticks"]
+        check(type(tick) is int and tick >= 0 and (prior is None or tick >= prior)
+              and state["paused"] is False, "Interrupted settlement clock")
+        check(cell(list(player), turns) == END and state["player"]["on_ground"]
+              and state["player"]["health"] == 20, "Not settled on the far dry floor")
+        prior = tick
+        if first is None:
+            first = tick
+        elapsed = time.monotonic() - start
+        check(elapsed <= 8, "Settlement timed out")
+        if elapsed >= .65 and tick-first >= 12:
+            return player, tick-first
+        time.sleep(.08)
+
+
 class Flood(eye.Trial):
     # Reuse EyeLab's exact contiguous input/event audit with FleetLab ownership.
     def control(self, *args):
@@ -169,17 +192,7 @@ class Flood(eye.Trial):
                 mq.call("agent.campaign_cancel")
         self.audit(cursors)
         score = verify(rows,turns)
-        # A control-socket wait creates an input record. Sample the player
-        # continuously instead and retain the same strict event audit.
-        settled = time.monotonic()
-        while True:
-            state = field.guard()
-            player = eye.verified_player(state)
-            check(cell(list(player),turns) == END and state["player"]["on_ground"]
-                  and state["player"]["health"] == 20, "Not settled on the far dry floor")
-            if time.monotonic() - settled >= .65:
-                break
-            time.sleep(.08)
+        player,score["settledTicks"] = settle(turns)
         self.audit(cursors)
         identity(self.proc,self.epoch)
         verify_profile(turns)

@@ -60,8 +60,26 @@ class FloodTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify(trace(1),3)
 
+    def test_settle_uses_only_reads_and_waits_for_tick_progress(self):
+        def state(tick):
+            return dict(ticks=tick, paused=False, gamemode="survival", screen="playing",
+                        player=dict(position=trace(0)[-1]["player"], flying=False,
+                                    on_ground=True, health=20))
+        with patch.object(lab.field, "guard", side_effect=[state(10),state(17),state(22)]), \
+             patch.object(lab.field, "ticks", side_effect=AssertionError("External input")), \
+             patch.object(lab.time, "monotonic", side_effect=[0.,.1,.8,1.1]), \
+             patch.object(lab.time, "sleep"):
+            self.assertEqual(lab.settle(0)[1],12)
+        with patch.object(lab.field, "guard", return_value=state(10)), \
+             patch.object(lab.time, "monotonic", side_effect=[0.,8.1]), self.assertRaises(RuntimeError):
+            lab.settle(0)
+
     def test_audit_blocks_user_input_teleports_and_death(self):
         t = lab.Flood(Mock(),None,None)
+        t.control=Mock(return_value=dict(last=4,events=[dict(seq=4,origin="agent",
+                                                           kind="command",line="wait 12")]))
+        with self.assertRaisesRegex(RuntimeError, "External input"):
+            t.audit({"input-log":3})
         for kind in ("teleport","death","user-input","world","dimension"):
             t.control=Mock(return_value=dict(last=4,events=[dict(seq=4,event=kind)]))
             with self.assertRaises(RuntimeError):
