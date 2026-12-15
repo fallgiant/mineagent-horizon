@@ -1,0 +1,157 @@
+//! Dimension 10 passive samples, relative to the intended cap head.
+//! Each was read across a 2–4 tick bracket. Rotation and repeated passes
+//! are synthetic input tests, never evidence of live placement or damage.
+use super::*;
+
+type Pair = [[f64; 6]; 2];
+// [relative x,y,z, velocity x,y,z], head then neck, rounded to 4 decimals.
+const INBOUND_1685: Pair = [
+    [5.1092, 6.6718, -1.2198, -0.6384, -0.162, 1.6036],
+    [4.3231, 6.8075, -1.8228, -0.5135, -0.1613, 1.2685],
+];
+const REVERSAL_1689: Pair = [
+    [-1.7166, 6.0174, -0.3618, -1.7529, -0.1613, -0.4485],
+    [-1.36, 6.1557, -1.2858, -1.4616, -0.161, -0.4146],
+];
+const RETURN_1695: Pair = [
+    [-2.096, 5.173, 0.0072, 0.3724, -0.1189, 0.3646],
+    [-1.7164, 5.3023, -0.9089, 0.3023, -0.1221, 0.3298],
+];
+const NECK_ONLY_1700: Pair = [
+    [1.0166, 4.5224, 2.4487, 0.3852, -0.1011, 0.3438],
+    [0.8227, 4.633, 1.474, 0.3121, -0.1041, 0.3532],
+];
+const RECEDING_1704: Pair = [
+    [1.0411, 4.2143, 3.9535, 0.014, -0.1023, 0.4986],
+    [0.8231, 4.3182, 2.9831, 0.005, -0.1043, 0.5003],
+];
+
+fn sample(s: &mut Snapshot, site: Site, pair: Pair) {
+    let out = site.outward();
+    // Original approach faces north. Rotate velocity with position.
+    let rotate = |x, y, z| Vec3::new(-out.z * x - out.x * z, y, out.x * x - out.z * z);
+    for (part, [x, y, z, vx, vy, vz]) in s.entities.iter_mut().zip(pair) {
+        part.pos = site.head.center().add(rotate(x, y, z));
+        part.vel = rotate(vx, vy, vz);
+    }
+}
+
+fn facing(dx: i32, dz: i32, dir: &'static str) -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut c, mut s, mut w, stage) = raised_ready();
+    s.dragon_phase = Some(2);
+    c.tick(&s, &w, &stage).unwrap(); // confirm the second support before rotating
+    let mut site = c.site.unwrap();
+    for y in 1..=2 {
+        w.set(site.stand.offset(0, -y, 0), "air");
+    }
+    site.head = site.foot.offset(dx, 0, dz);
+    site.stand = site.foot.offset(-dx, -2, -dz);
+    site.facing = dir;
+    for y in 1..=2 {
+        w.set(site.stand.offset(0, -y, 0), "cobblestone");
+    }
+    c.site = Some(site);
+    s.pos = site.stand.bottom_center();
+    s.dragon_phase = Some(3);
+    (c, s, w, stage)
+}
+
+// Synthetic server receipt. Aim and launch still go through the real
+// controller and the simulator's block ray, including the jump apex.
+fn prime(c: &mut Cycle, s: &mut Snapshot, w: &mut GridWorld, stage: &Json) {
+    let site = c.site.unwrap();
+    sample(s, site, INBOUND_1685);
+    let launch = c.tick(s, w, stage).unwrap();
+    assert!(launch.jump && !launch.use_click);
+    s.tick += 4;
+    s.on_ground = false;
+    s.pos.y += 1.17;
+    pick(s, w, launch);
+    sample(s, site, REVERSAL_1689);
+    assert!(c.tick(s, w, stage).unwrap().use_click);
+    assert!(!c.waiting);
+    for (p, part) in [(site.foot, "foot"), (site.head, "head")] {
+        w.set(p, &format!("red_bed[facing={},part={part}]", site.facing));
+    }
+    s.inventory[s.selected as usize] = None;
+    s.tick += 1;
+    c.observe(s, w);
+    let aim = c.tick(s, w, stage).unwrap();
+    assert!(!aim.use_click);
+    s.tick += 5;
+    s.pos.y = site.stand.y as f64;
+    s.on_ground = true;
+    sample(s, site, RETURN_1695);
+    s.crosshair = None;
+    let aim = c.tick(s, w, stage).unwrap();
+    pick(s, w, aim);
+    assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
+}
+
+#[test]
+fn pre_perch_velocity_reversal_and_neck_only_contact_rotate_together() {
+    for (dx, dz, dir) in [
+        (0, -1, "north"),
+        (1, 0, "east"),
+        (0, 1, "south"),
+        (-1, 0, "west"),
+    ] {
+        let (mut c, mut s, mut w, stage) = facing(dx, dz, dir);
+        prime(&mut c, &mut s, &mut w, &stage);
+        let site = c.site.unwrap();
+        // In range next tick, but receding too quickly to use the bed.
+        s.tick += 2;
+        sample(&mut s, site, RECEDING_1704);
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 1;
+        sample(&mut s, site, NECK_ONLY_1700);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.phase, Some(3));
+        assert_eq!((c.uses, c.confirmed), (1, 0));
+    }
+}
+
+#[test]
+fn rapid_pre_perch_repeats_wait_for_each_separate_health_receipt() {
+    let (mut c, mut s, mut w, stage) = facing(0, -1, "north");
+    for n in 0..5 {
+        s.selected = n;
+        prime(&mut c, &mut s, &mut w, &stage);
+        s.tick += 2;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!(c.confirmed, n as u32);
+        let waiting = c.tick(&s, &w, &stage).unwrap();
+        assert!(!waiting.jump && !waiting.use_click);
+        s.tick += 1;
+        for p in &mut s.entities[..2] {
+            p.health = Some(p.health.unwrap() - 30.);
+        }
+        c.observe(&s, &w);
+        assert_eq!(
+            (c.placed, c.uses, c.confirmed),
+            (n as u32 + 1, n as u32 + 1, n as u32 + 1)
+        );
+    }
+    assert_eq!((c.pre, c.first, c.damage), (5, 0, 150.));
+}
+
+#[test]
+fn fast_early_landing_waits_for_cooldown_and_takeoff_closes_the_window() {
+    let (mut c, mut s, mut w, stage) = facing(0, -1, "north");
+    prime(&mut c, &mut s, &mut w, &stage);
+    // A jump ending early cannot override the independent use deadline.
+    c.uses = 1;
+    c.confirmed = 1;
+    c.use_tick = s.tick - 10;
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    s.tick += 1;
+    s.dragon_phase = Some(4);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert_eq!(c.status, Some("window_closed"));
+}

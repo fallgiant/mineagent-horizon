@@ -1025,6 +1025,7 @@ impl Cycle {
 
 #[cfg(test)]
 mod tests {
+    mod timing;
     use super::*;
     use crate::sim::GridWorld;
 
