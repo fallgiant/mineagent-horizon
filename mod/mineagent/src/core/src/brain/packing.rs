@@ -359,6 +359,36 @@ mod tests {
     }
 
     #[test]
+    fn full_survival_pack_retains_worn_tools_with_unverified_components() {
+        // The live feed projects only slot, id, count and damage. Even an
+        // empty enchantments list cannot establish that a tool is ordinary.
+        let mut s = full();
+        for (slot, damage) in (9..14).zip([128, 128, 128, 128, 130]) {
+            s.inventory[slot].as_mut().unwrap().damage = damage;
+        }
+        let mut wood = Item::new("wooden_pickaxe", 1);
+        wood.damage = 57;
+        s.inventory[14] = Some(wood);
+        s.inventory[13].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(), 1));
+        let args = Json::obj().with("goal", "dragon").with("pinnedGather", true)
+            .with("freshWorld", true).with("discardSurplus", true);
+        let mut b = Brain::new("test", "epoch".into());
+        let world = GridWorld::flat();
+        for food in [20, 13] {
+            s.food = food;
+            s.millis += 5001;
+            assert!(!b.pack_supplies(&args, &s, &world));
+            assert!(b.pending_inventory.is_empty());
+        }
+        // A permitted alternative still frees a slot and retains three stacks.
+        s.inventory[15..19].fill(Some(Item::new("cobblestone", 64)));
+        s.millis += 5001;
+        assert!(b.pack_supplies(&args, &s, &world));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw { index: 15, all: true }));
+        assert!(b.pending_inventory.is_empty());
+    }
+
+    #[test]
     fn healthy_campaign_reports_a_queued_drop_before_continuing_work() {
         let mut s = full();
         s.inventory[9..13].fill(Some(Item::new("cobblestone", 64)));
