@@ -3,7 +3,9 @@
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 240 -- python3 -B -u tools/qa/rest_lab.py VERSION
 
-The arena, bed and initial night are supplied. Require exit 0 and the final verdict.
+By default the arena, bed and initial night are supplied. Add --craft to
+supply a borrowed table and ingredients instead of a bed. Require exit 0
+and the final verdict. Neither fixture counts toward credits.
 """
 import argparse
 import json
@@ -32,18 +34,30 @@ def emit(event, **values):
                      allow_nan=False), flush=True)
 
 
-def setup():
+TABLE = [X-3, Y, Z]
+KIT = dict(red_wool=3, oak_planks=17)
+REMAINDER = dict(oak_planks=14)
+CRAFT_POLICY = dict(POLICY, allowPlace=True, allowBreak=False)
+
+
+def setup(craft=False):
     field.reset()
     field.cmd("weather clear")
     field.cmd("gamerule minecraft:advance_time true")
     field.cmd("gamerule minecraft:players_sleeping_percentage 100")
-    # Strict placement avoids neighbor updates destroying the first half.
-    for pos, part in ((FOOT, "foot"), (HEAD, "head")):
-        block = f"red_bed[facing=east,occupied=false,part={part}]"
-        field.cmd(f"setblock {field.xyz(pos)} minecraft:{block} strict")
+    if craft:
+        field.cmd(f"setblock {field.xyz(TABLE)} minecraft:crafting_table")
+        field.expect(TABLE, "crafting_table")
+        field.supply(**KIT)
+        field.server_items("red_bed", 0)
+    else:
+        # Strict placement avoids neighbor updates destroying the first half.
+        for pos, part in ((FOOT, "foot"), (HEAD, "head")):
+            block = f"red_bed[facing=east,occupied=false,part={part}]"
+            field.cmd(f"setblock {field.xyz(pos)} minecraft:{block} strict")
     for pos, part in ((FOOT, "foot"), (HEAD, "head")):
         x, y, z = pos
-        field.expect(pos, f"red_bed[facing=east,occupied=false,part={part}]")
+        field.expect(pos, "air" if craft else f"red_bed[facing=east,occupied=false,part={part}]")
         field.expect((x, y-1, z), "smooth_stone")
         field.expect((x, y+1, z), "air")
     field.cmd("time set 18000")
@@ -76,13 +90,50 @@ def sample(proc, epoch, cancelled):
           and state["gamemode"] == "survival" and state["paused"] is False
           and state["player"]["health"] > 0, "Lost solo Survival session")
     return dict(tick=state["ticks"], clock=state["time"]["day_time"], sleeping=state["sleeping"],
-                uses=bridge["adapter"]["useClicks"])
+                uses=bridge["adapter"]["useClicks"], cursor=bridge["cursor"])
 
 
-def verify(start, rows):
+def craft_history(epoch, cursor, until):
+    receipt = None
+    while cursor < until:
+        page = mq.call("agent.wait", after=cursor, all=True, limit=min(128, until-cursor))
+        check(page["epoch"] == epoch and page["truncated"] is False and page["events"],
+              "Lost workshop history")
+        for e in page["events"]:
+            cursor += 1
+            check(type(e["id"]) is int and e["id"] == cursor <= until
+                  and e["type"] != "crafting_failed", "Incomplete or failed workshop job")
+            if e["type"] != "crafting_completed":
+                continue
+            data = e["data"]
+            check(receipt is None and data["phase"] == "completed" and data["cleanupComplete"] is True
+                  and data["failure"] is None and data["ownedTable"] is None
+                  and len(data["completed"]) == 1, "Unexpected workshop receipt")
+            item = data["completed"][0]
+            check(item["item"] == "minecraft:red_bed" and item["requestedGain"] == item["verifiedGain"] == 1,
+                  "No verified red bed craft")
+            receipt = dict(eventId=cursor, item=item["item"], verifiedGain=item["verifiedGain"])
+    check(receipt is not None, "No workshop completion before placement")
+    return receipt
+
+
+def check_bed():
+    # Independent server checks after cancellation. Preserve the borrowed table.
+    field.expect(TABLE, "crafting_table")
+    for pos, part in ((FOOT, "foot"), (HEAD, "head")):
+        field.expect(pos, f"red_bed[facing=east,occupied=false,part={part}]")
+    field.inventory(REMAINDER)
+    for item, count in (("red_wool", 0), ("red_bed", 0), ("oak_planks", 14)):
+        field.server_items(item, count)
+    emit("server_bed", head=HEAD, foot=FOOT, table=TABLE, inventory=REMAINDER)
+
+
+def verify(start, rows, craft=False):
     check(18000 <= start["clock"] % 24000 < 18200 and start["sleeping"] is None,
           "Expected an awake nighttime start")
     dawn = (start["clock"] // 24000 + 1) * 24000
+    # One opening click on the borrowed table, one placement and one sleep.
+    expected_uses = 3 if craft else 1
     previous = start
     sleep = []
     woke = None
@@ -93,8 +144,21 @@ def verify(start, rows):
               "Discontinuous or unsafe sample")
         check(previous["clock"] <= clock and row["sleeping"] in (None, HEAD)
               and row["sleepingHead"] in (None, HEAD) and rest["refusals"] == 0
-              and 0 <= rest["clicks"] <= 1 and 0 <= row["uses"] - start["uses"] <= 1,
+              and 0 <= rest["clicks"] <= 1 and 0 <= row["uses"] - start["uses"] <= expected_uses,
               "Unexpected clock, bed or use action")
+        if craft:
+            supply = row["bedSupply"]
+            counts = [supply[k] for k in ("crafts", "clicks", "placements")]
+            check(all(type(n) is int and 0 <= n <= 1 for n in counts)
+                  and counts[0] >= counts[1] >= counts[2]
+                  and supply["ownedHead"] == (HEAD if supply["placements"] else None)
+                  and row["cursor"] >= previous["cursor"]
+                  and row["uses"] >= previous["uses"]
+                  and all(n >= previous.get("bedSupply", {}).get(k, 0)
+                          for k, n in zip(("crafts","clicks","placements"), counts)),
+                  "Inconsistent bed preparation")
+            if rest["sleeps"] or clock >= dawn:
+                check(counts == [1,1,1] and supply["status"] == "placed", "Missing owned bed")
         if clock < dawn:
             check(abs((clock-start["clock"]) - (tick-start["tick"])) <= 10,
                   "Unexplained nighttime clock change")
@@ -103,7 +167,7 @@ def verify(start, rows):
             if (row["sleeping"] == row["sleepingHead"] == rest["head"] == HEAD
                     and rest["status"] == "sleeping" and row["canSleepNow"] is True
                     and type(row["dayTime"]) is int and abs(row["dayTime"] - clock % 24000) <= 10):
-                check(rest["clicks"] == rest["sleeps"] == row["uses"]-start["uses"] == 1
+                check(rest["clicks"] == rest["sleeps"] == 1 and row["uses"]-start["uses"] == expected_uses
                       and rest["mornings"] == 0, "Missing native bed interaction")
                 sleep.append(tick)
         else:
@@ -112,7 +176,7 @@ def verify(start, rows):
             if (row["sleepingHead"] is None and row["canSleepNow"] is False
                     and type(row["dayTime"]) is int and abs(row["dayTime"] - (clock-dawn)) <= 10
                     and rest["status"] == "morning" and rest["clicks"] == rest["sleeps"] == rest["mornings"] == 1
-                    and row["uses"] == start["uses"]+1):
+                    and row["uses"] == start["uses"]+expected_uses):
                 woke = tick
         previous = row
     check(woke is not None and woke == previous["tick"] and len(sleep) >= 4
@@ -122,16 +186,18 @@ def verify(start, rows):
                 wakeTick=woke, morningClock=previous["clock"])
 
 
-def trial(proc, epoch, cancelled):
+def trial(proc, epoch, cancelled, craft=False):
     field_lab.session(proc, epoch)
     check(not cancelled(), "Interrupted")
-    setup()
+    setup(craft)
     field_lab.session(proc, epoch)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     start = sample(proc, epoch, cancelled)
-    emit("start", epoch=epoch, head=HEAD, policy=POLICY, **start)
+    policy = CRAFT_POLICY if craft else POLICY
+    emit("start", epoch=epoch, head=HEAD, policy=policy, craft=craft,
+         kit=KIT if craft else {}, table=TABLE if craft else None, **start)
     check(start["sleeping"] is None and 18000 <= start["clock"] % 24000 < 18200, "Bad fixture")
-    check(mq.call("agent.campaign_start", **POLICY).get("active") is True, "Cannot start campaign")
+    check(mq.call("agent.campaign_start", **policy).get("active") is True, "Cannot start campaign")
     # After handoff only read observations until the morning receipt.
     rows = []
     deadline = time.monotonic()+24
@@ -141,6 +207,8 @@ def trial(proc, epoch, cancelled):
         status = mq.call("agent.campaign_status")
         row.update({key: status[key] for key in
                     ("rest", "active", "respawns", "creativeSeen", "sleepingHead", "canSleepNow", "dayTime")})
+        if craft:
+            row["bedSupply"] = status["bedSupply"]
         emit("sample", **row)
         rows.append(row)
         check(row["active"] is True and not row["rest"]["refusals"], "Campaign or bed refused")
@@ -148,10 +216,15 @@ def trial(proc, epoch, cancelled):
             break
     field_lab.session(proc, epoch)
     audit(cursors)
-    return dict(cursors=cursors, **verify(start, rows))
+    proof = verify(start, rows, craft)
+    if craft:
+        placed = next(r for r in rows if r["bedSupply"]["placements"] == 1)
+        proof["recipe"] = craft_history(epoch, start["cursor"], placed["cursor"])
+        audit(cursors)
+    return dict(cursors=cursors, craft=craft, **proof)
 
 
-def run(version, cancelled):
+def run(version, cancelled, craft=False):
     check(field.INSTANCE == mq.INSTANCE == NAME, "Wrong control instance")
     lab.private_display()
     folder = lab.build(version)
@@ -173,9 +246,15 @@ def run(version, cancelled):
             try:
                 lab.wait_course(proc, cancelled)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, cancelled)
+                proof = trial(proc, epoch, cancelled, craft)
                 field_lab.session(proc, epoch)
                 mq.call("agent.stop", reason="rest lab complete")
+                if craft:
+                    field_lab.session(proc, epoch)
+                    check(not cancelled() and mq.call("agent.campaign_status")["active"] is False,
+                          "Campaign did not stop")
+                    audit(proof["cursors"])
+                    check_bed()
             finally:
                 lab.shutdown(proc, NAME)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown")
@@ -188,6 +267,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--craft", action="store_true")
     interrupted = False
 
     def cancel(signum, frame):
@@ -197,7 +277,8 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        emit("verdict", **run(parser.parse_args().version, lambda: interrupted))
+        args = parser.parse_args()
+        emit("verdict", **run(args.version, lambda: interrupted, args.craft))
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
         sys.exit(1)

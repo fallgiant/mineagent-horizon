@@ -94,5 +94,94 @@ class Rest(unittest.TestCase):
             self.assertFalse(list(cache.glob("rest-*")))
 
 
+def crafted_trace():
+    rows = trace()
+    for r in rows:
+        r.update(cursor=8, uses=6, bedSupply=dict(crafts=1, clicks=1, placements=1,
+                                               ownedHead=a.HEAD, status="placed"))
+    return rows
+
+
+def completion():
+    return dict(id=8, type="crafting_completed", data=dict(
+        phase="completed", failure=None, cleanupComplete=True, ownedTable=None,
+        completed=[dict(item="minecraft:red_bed", requestedGain=1, verifiedGain=1)]))
+
+
+class CraftBed(unittest.TestCase):
+    def test_only_ingredients_and_table_supplied(self):
+        with patch.multiple(a.field, reset=Mock(), cmd=Mock(), expect=Mock(), ticks=Mock(),
+                            supply=Mock(), server_items=Mock()):
+            a.setup(True)
+            a.field.supply.assert_called_once_with(red_wool=3, oak_planks=17)
+            a.field.server_items.assert_called_once_with("red_bed", 0)
+            self.assertFalse(any("_bed" in c.args[0] for c in a.field.cmd.call_args_list))
+            a.field.expect.assert_any_call(a.TABLE, "crafting_table")
+            for p in (a.HEAD, a.FOOT):
+                a.field.expect.assert_any_call(p, "air")
+
+    def test_no_sleep_credit_without_owned_site_and_clicks(self):
+        start = dict(START, cursor=7)
+        self.assertEqual(a.verify(start, crafted_trace(), True)["head"], a.HEAD)
+        for fault in ("crafts", "clicks", "placements", "ownedHead", "status", "uses", "cursor"):
+            rows = crafted_trace()
+            if fault in ("uses", "cursor"):
+                rows[5][fault] -= 1
+            else:
+                rows[5]["bedSupply"][fault] = 0
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                a.verify(start, rows, True)
+        with self.assertRaises(RuntimeError):
+            a.verify(start, crafted_trace())
+
+    def test_verified_gain_and_fresh_history_required(self):
+        for fault in (None, "gap", "wrong_epoch", "truncated", "empty", "failed", "wrong_item",
+                      "no_gain", "duplicate", "unclean"):
+            event = completion()
+            page = dict(epoch="epoch", truncated=False, events=[event])
+            if fault=="gap": event["id"] = 7
+            if fault=="wrong_epoch": page["epoch"] = "old"
+            if fault=="truncated": page["truncated"] = True
+            if fault=="empty": page["events"] = []
+            if fault=="failed": event["type"] = "crafting_failed"
+            if fault=="wrong_item": event["data"]["completed"][0]["item"] = "minecraft:yellow_bed"
+            if fault=="no_gain": event["data"]["completed"][0]["verifiedGain"] = 0
+            if fault=="duplicate": page["events"].append(dict(completion(), id=9))
+            if fault=="unclean": event["data"]["cleanupComplete"] = False
+            with patch.object(a.mq, "call", return_value=page), self.subTest(fault=fault):
+                if fault is None:
+                    self.assertEqual(a.craft_history("epoch", 7, 8)["eventId"], 8)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        a.craft_history("epoch", 7, 9 if fault=="duplicate" else 8)
+
+    def test_read_only_through_dawn_and_receipt(self):
+        rows = crafted_trace()[:-1]
+        events = dict(epoch="epoch", truncated=False, events=[completion()])
+        with patch.object(a.field_lab, "session"), patch.object(a, "setup"), \
+                patch.object(a, "sample", side_effect=[dict(START,cursor=7)]+rows), \
+                patch.object(a, "emit"), patch.object(a.time, "sleep"), \
+                patch.object(a.mq, "call", side_effect=[dict(active=True)]+rows+[events]) as call, \
+                patch.object(a.mq, "ctl", return_value=dict(last=0, events=[])) as ctl:
+            result = a.trial(Mock(), "epoch", lambda: False, True)
+            self.assertTrue(result["craft"])
+            self.assertEqual(result["recipe"]["verifiedGain"], 1)
+            self.assertEqual([c.args[0] for c in call.call_args_list],
+                             ["agent.campaign_start"]+["agent.campaign_status"]*len(rows)+["agent.wait"])
+            self.assertEqual([c.args[0] for c in ctl.call_args_list], ["input-log", "events"]*3)
+
+    def test_poststop_world_and_materials(self):
+        with patch.multiple(a.field, expect=Mock(), inventory=Mock(), server_items=Mock()), \
+                patch.object(a, "emit"):
+            a.check_bed()
+            for pos, part in ((a.HEAD,"head"), (a.FOOT,"foot")):
+                a.field.expect.assert_any_call(pos, f"red_bed[facing=east,occupied=false,part={part}]")
+            a.field.expect.assert_any_call(a.TABLE, "crafting_table")
+            a.field.inventory.assert_called_once_with({"oak_planks":14})
+            a.field.server_items.assert_any_call("red_wool",0)
+            a.field.server_items.assert_any_call("red_bed",0)
+            a.field.server_items.assert_any_call("oak_planks",14)
+
+
 if __name__ == "__main__":
     unittest.main()
