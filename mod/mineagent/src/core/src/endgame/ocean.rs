@@ -16,6 +16,10 @@ pub(super) struct Approach {
     pub(super) surface: i32,
     origin: BlockPos,
     steps: usize,
+    pending_cut: Option<(BlockPos, u64)>,
+    interrupted: u8,
+    setback: Option<u64>,
+    setbacks: u8,
 }
 
 // Keep a fixed offshore bearing between surveys. Re-selecting the nearest
@@ -254,17 +258,22 @@ fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
     ctx.max_fall = 1;
     let mut goals = Vec::new();
     let dir = s.pos.sub(dest).horizontal().normalize();
-    for r in 2..=10 {
-        for side in [0., -2., 2.] {
+    // A long sand spit can hide the stable ground along either flank.
+    // Test a bounded fan inland, including raised grass terraces.
+    for r in 2..=18 {
+        for side in [0., -2., 2., -5., 5., -9., 9.] {
             let q = s
                 .pos
                 .add(dir.scale(r as f64))
                 .add(Vec3::new(dir.z * side, 0., -dir.x * side))
                 .block();
-            for y in [0, 1, -1, 2, 3] {
+            for y in [0, 1, -1, 2, 3, 4, 5] {
                 let p = q.offset(0, y, 0);
-                if dry(w, p)
+                let work = horizontal_work(p, dest.block());
+                if work <= BANK_RANGE
+                    && dry(w, p)
                     && footing(w, p)
+                    && pick(s, 3 * work + 12)
                     && w.block(p.down().down())
                         .is_some_and(|b| b.full() && b.standable() && !b.falls)
                 {
@@ -278,7 +287,17 @@ fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
         return None;
     }
     let route = path::plan(&ctx, s.feet(), &Goal::Any(goals), 320);
-    if !route.complete || route.moves.iter().any(|m| !footing(w, m.to)) {
+    if !route.complete
+        || route.moves.len() > 26
+        || route.moves.iter().any(|m| {
+            !footing(w, m.to)
+                || s.entities.iter().any(|e| {
+                    e.alive
+                        && (e.hostile || e.targeting_me || e.fuse_lit)
+                        && e.pos.distance_sqr(m.to.center()) < 49.
+                })
+        })
+    {
         return None;
     }
     let (tool, args) = travel(route.end()?);
@@ -542,12 +561,7 @@ impl Endgame {
 
     pub(super) fn sea_step(&mut self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
         let f = s.feet();
-        if !healthy(s)
-            || !footing(w, f)
-            || !pick(s, 10)
-            || f.y <= w.min_y() + 8
-            || self.room_steps.last() == Some(&f)
-        {
+        if !healthy(s) || !footing(w, f) || !pick(s, 10) || f.y <= w.min_y() + 8 {
             return None;
         }
         if self.ocean.is_none() {
@@ -559,19 +573,53 @@ impl Endgame {
                 surface,
                 origin: f,
                 steps: 0,
+                pending_cut: None,
+                interrupted: 0,
+                setback: None,
+                setbacks: 0,
             });
-            if !dry(w, f) {
-                return inland(s, w, dest);
-            }
         }
-        let a = self.ocean.as_ref()?;
+        let a = self.ocean.as_mut()?;
+        // room_cut records the departure cell when dispatching a goto.
+        // If navigation was interrupted before moving, that cell isn't a
+        // completed tread. Retire only our own outstanding dispatch. Its
+        // attempt still counts against MAX_STEPS, and room_cut must recheck
+        // every block from the new snapshot before it can issue another.
+        if self.room_steps.last() == Some(&f) {
+            let (from, at) = a.pending_cut?;
+            if from != f
+                || self.ocean_cuts == 0
+                || a.interrupted >= 3
+                || s.tick.saturating_sub(at) < 120
+            {
+                return None;
+            }
+            self.room_steps.pop();
+            self.ocean_cuts -= 1;
+            a.interrupted += 1;
+        }
+        a.pending_cut = None;
+        if !dry(w, f) {
+            // A cancelled walk on sand hasn't reached the tunnel mouth.
+            // Retry only at the surface, never inside a cut or after a fall.
+            if self.ocean_cuts != 0
+                || f.y.abs_diff(a.surface) > 3
+                || a.setbacks >= 3
+                || horizontal_work(f, a.origin) > 26
+                || a.setback.is_some_and(|at| s.tick.saturating_sub(at) < 120)
+            {
+                return None;
+            }
+            a.setbacks += 1;
+            a.setback = Some(s.tick);
+            return inland(s, w, dest);
+        }
         let depth = a.surface - f.y;
         let remaining = horizontal_work(f, dest.block());
         if a.steps >= MAX_STEPS
             || self.ocean_cuts >= MAX_STEPS
             || horizontal_work(a.origin, f) > MAX_STEPS as u32
             || remaining > (MAX_STEPS - a.steps) as u32 + 6
-            || !dry(w, f)
             || !pick(
                 s,
                 2 * remaining + remaining.min((44 - depth).max(0) as u32) + 12,
@@ -606,6 +654,7 @@ impl Endgame {
         self.ocean.as_mut()?.steps += 1;
         if step.is_some() {
             self.ocean_cuts += 1;
+            self.ocean.as_mut()?.pending_cut = Some((f, s.tick));
         }
         step
     }
@@ -940,6 +989,77 @@ mod tests {
         );
         s.eye_in_water = true;
         assert!(policy.locate(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn interrupted_cut_retries_are_delayed_and_charge_the_work_budget() {
+        let (mut s, w, mut policy, plan) = beach();
+        let (_, step) = policy.locate(&s, &w, &plan).unwrap();
+        let expected = destination(&step);
+        for retry in 1..=3 {
+            s.tick += 119;
+            assert!(policy.locate(&s, &w, &plan).is_none());
+            s.tick += 1;
+            let (_, step) = policy.locate(&s, &w, &plan).unwrap();
+            assert_eq!(destination(&step), expected);
+            assert_eq!(policy.ocean_cuts, 1);
+            assert_eq!(policy.room_steps, vec![s.feet()]);
+            assert_eq!(policy.ocean.as_ref().unwrap().steps, retry + 1);
+        }
+        s.tick += 1000;
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        assert_eq!(policy.room_steps, vec![s.feet()]);
+    }
+
+    #[test]
+    fn failed_second_tread_rechecks_the_actual_return_before_reissuing() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        let from = s.feet();
+        let (_, step) = policy.locate(&s, &w, &plan).unwrap();
+        let q = destination(&step);
+        for y in q.y..=from.y + 1 {
+            w.set(BlockPos::new(q.x, y, q.z), "air");
+        }
+        s.pos = q.bottom_center();
+        let (_, second) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(policy.room_steps, vec![from, q]);
+        s.tick += 140;
+        w.set(from, "water");
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        assert_eq!(policy.room_steps, vec![from]);
+        assert_eq!(policy.ocean_cuts, 1);
+        w.set(from, "air");
+        let (_, retry) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&retry), destination(&second));
+        assert_eq!(policy.room_steps, vec![from, q]);
+    }
+
+    #[test]
+    fn broad_beach_rechecks_a_cancelled_walk_and_never_digs_from_sand() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        for x in -11..=0 {
+            for z in -10..=10 {
+                w.set(BlockPos::new(x, 63, z), "sand");
+            }
+        }
+        let (_, first) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(first.b("allowBreak"), Some(false));
+        assert_eq!(first.b("allowWater"), Some(false));
+        let q = destination(&first);
+        assert!(q.x <= -12 && dry(&w, q));
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        s.tick += 140;
+        w.set(q.down(), "sand");
+        let (_, retry) = policy.locate(&s, &w, &plan).unwrap();
+        let other = destination(&retry);
+        assert_ne!(other, q);
+        assert!(dry(&w, other));
+        assert_eq!(retry.b("allowBreak"), Some(false));
+        assert_eq!(policy.ocean_cuts, 0);
+        s.pos = other.bottom_center();
+        let (_, start) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&start).y, other.y - 1);
+        assert_eq!(policy.ocean_cuts, 1);
     }
 
     #[test]
