@@ -72,6 +72,7 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
 pub(super) struct Memory {
     probe: Option<u64>,
     logs: Vec<Witness>,
+    pub(super) empty_dunes: std::collections::VecDeque<(u64, BlockPos)>,
 }
 
 struct Witness {
@@ -262,6 +263,34 @@ impl Forage {
                     best = Some((cost, q, remembered));
                 }
             }
+        }
+        // Only mark an actual unsuccessful first-wood survey. A full pack,
+        // a later resupply, or a food order must keep ordinary priorities.
+        let misses = &mut self.timber.empty_dunes;
+        if best.is_none()
+            && self.allow_kitchen
+            && s.integrated
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && s.health >= 16.
+            && s.food >= 16
+            && s.inventory.iter().take(36).flatten().all(|i| i.count == 0)
+            && w.block(origin.down()).is_some_and(|b| {
+                sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone")
+            })
+        {
+            misses.retain(|&(t, _)| s.tick >= t && s.tick - t < 2400);
+            if let Some((tick, p)) = misses.back_mut()
+                && p.dist_sqr(origin) < 25
+            {
+                *tick = s.tick;
+            } else {
+                if misses.len() == 20 {
+                    misses.pop_front();
+                }
+                misses.push_back((s.tick, origin));
+            }
+        } else {
+            misses.clear();
         }
         let (_, q, remembered) = best?;
         if let Some(i) = remembered {

@@ -651,19 +651,20 @@ impl Forage {
     }
 
     // A 24-block revisit penalty misses parallel tracks across the same
-    // valley. Track only recent, unsuccessful food searches. The furthest
+    // valley. Track only recent misses for the active search. The furthest
     // projection onto each compass axis approximates the surveyed boundary
     // without probing unobserved blocks. From inside a loop prefer legs
     // that reduce the distance to an edge, even before they cross it.
-    fn empty_boundary(&self, s: &Snapshot) -> Option<[(Vec3, f64); 16]> {
-        if self.empty_ground.len() < 6 || self.empty_ground.back()?.0 != s.tick {
+    fn empty_boundary(s: &Snapshot, misses: &std::collections::VecDeque<(u64, BlockPos)>)
+        -> Option<[(Vec3, f64); 16]> {
+        if misses.len() < 6 || misses.back()?.0 != s.tick {
             return None;
         }
         let origin = s.feet().bottom_center();
         Some(std::array::from_fn(|i| {
             let angle = i as f64 * std::f64::consts::TAU / 16.;
             let axis = Vec3::new(angle.cos(), 0., angle.sin());
-            let extent = self.empty_ground.iter()
+            let extent = misses.iter()
                 .map(|(_, p)| axis.dot(p.bottom_center().sub(origin)))
                 .fold(0., f64::max);
             (axis, extent)
@@ -791,6 +792,12 @@ impl Forage {
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
         let food_search = coverage.is_none() && self.food_miss == Some(s.tick);
+        // Visible desert landmarks and reachable trees have already had
+        // priority. On prolonged empty wood searches do not chase rabbits
+        // back across a parallel track of dunes. No extra terrain probes.
+        let wood_edge = if desert && coverage.is_none() && !food_search {
+            Self::empty_boundary(s, &self.timber.empty_dunes)
+        } else { None };
         let wounded = food_search && s.health <= 6.;
         if wounded {
             // Even a visible herd can be unusable from a cliff or across
@@ -802,7 +809,7 @@ impl Forage {
             .entities
             .iter()
             .filter(|e| {
-                prey(s, e, can_cook).is_some()
+                wood_edge.is_none() && prey(s, e, can_cook).is_some()
                     // Don't keep steering back to stock that already
                     // failed its close-range safety checks. The live local
                     // decision always runs first and can still take a meal.
@@ -825,9 +832,9 @@ impl Forage {
             .map(|e| e.pos);
         let boundary = if herd.is_none() && !desert && food_search {
             if !wounded { self.missed_food(s); }
-            self.empty_boundary(s)
+            Self::empty_boundary(s, &self.empty_ground)
         } else {
-            None
+            wood_edge
         };
         // Interrupted legs keep their bearing while still making progress.
         let direction = self.bearing;
@@ -1936,6 +1943,62 @@ mod tests {
     }
 
     #[test]
+    fn first_wood_leaves_empty_dunes_instead_of_following_rabbits_back() {
+        // Revisit the open side of a broad arc facing into the swept area.
+        // The rabbit is visible but there is no food order and no missing HP.
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let (mut s, _) = fixture();
+            s.integrated = true;
+            s.food = 20;
+            let w = Dunes::default();
+            let mut f = Forage::default();
+            f.allow_kitchen = true;
+            let origin = s.feet();
+            for (x, z) in [(0,-48), (24,-48), (48,-24), (48,24), (24,48), (0,48), (0,0)] {
+                s.tick += 100;
+                s.pos = origin.offset(x * dx - z * dz, 0, x * dz + z * dx).bottom_center();
+                f.record_survey(&s);
+                assert!(f.tree_waypoint(&s, &w, &["oak_log"], 16., None).is_none());
+            }
+            let mut rabbit = entity("rabbit", 42, 0);
+            rabbit.pos = origin.offset(dx * 24, 0, dz * 24).bottom_center();
+            s.entities.push(rabbit);
+            f.bearing = Some(Vec3::new(dx as f64, 0., dz as f64));
+            let q = f.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(q.x * dx + q.z * dz <= -12, "{dx} {dz} {q:?}");
+            // The same footprint cannot redirect food orders or later jobs.
+            s.tick += 1;
+            assert!(Forage::empty_boundary(&s, &f.timber.empty_dunes).is_none());
+            f.food_miss = Some(s.tick);
+            let food = f.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(food.x * dx + food.z * dz >= 12, "{dx} {dz} {food:?}");
+        }
+    }
+
+    #[test]
+    fn first_wood_coverage_requires_distinct_empty_healthy_survey_stances() {
+        let (mut s, _) = fixture();
+        s.integrated = true;
+        s.food = 20;
+        let w = Dunes::default();
+        let mut f = Forage::default();
+        f.allow_kitchen = true;
+        for _ in 0..6 {
+            s.tick += 100;
+            assert!(f.tree_waypoint(&s, &w, &["oak_log"], 16., None).is_none());
+        }
+        assert_eq!(f.timber.empty_dunes.len(), 1);
+        s.inventory[0] = Some(Item::new("oak_log", 1));
+        s.tick += 100;
+        assert!(f.tree_waypoint(&s, &w, &["oak_log"], 16., None).is_none());
+        assert!(f.timber.empty_dunes.is_empty());
+        s.inventory[0] = None;
+        s.food = 12;
+        assert!(f.tree_waypoint(&s, &w, &["oak_log"], 16., None).is_none());
+        assert!(f.timber.empty_dunes.is_empty());
+    }
+
+    #[test]
     fn supported_dunes_hold_an_outbound_bearing_for_multiple_legs() {
         let (mut s, _) = fixture();
         let w = Dunes::default();
@@ -2182,7 +2245,7 @@ mod tests {
             assert_eq!(f.food_miss, Some(s.tick));
             let q = f.frontier(&s, &w, 0, 16., None).unwrap();
             assert!(q.x * sign <= -12, "{q:?}");
-            assert!(f.empty_boundary(&s).is_some());
+            assert!(Forage::empty_boundary(&s, &f.empty_ground).is_some());
             // Close-range authorization is never suppressed by this memory.
             w.blocks.clear();
             s.tick += 1;
@@ -2224,7 +2287,7 @@ mod tests {
         for z in -40..=40 { w.set(BlockPos::new(-2, 63, z), "lava"); }
         assert!(f.frontier(&s, &w, 0, 16., None).is_none_or(|q| q.x > -2));
         s.tick += 1;
-        assert!(f.empty_boundary(&s).is_none()); // another job's survey
+        assert!(Forage::empty_boundary(&s, &f.empty_ground).is_none()); // another job's survey
         s.inventory[0] = Some(Item::new("bread", 1));
         let _ = f.next(&s, &w);
         assert!(f.empty_ground.is_empty());
@@ -2234,7 +2297,7 @@ mod tests {
     fn stale_or_stationary_food_observations_do_not_drive_departure() {
         let (mut s, w) = fixture();
         let mut f = empty_clearing(&mut s, &w, 1, 0);
-        assert!(f.empty_boundary(&s).is_some());
+        assert!(Forage::empty_boundary(&s, &f.empty_ground).is_some());
         s.tick += 2400;
         for _ in 0..10 {
             f.missed_food(&s);
