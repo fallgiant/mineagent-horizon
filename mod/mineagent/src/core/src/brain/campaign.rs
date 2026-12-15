@@ -1109,7 +1109,7 @@ impl Brain {
                         // A generic shortest path may dig out the block under us.
                         // Bind a checked ocean tread to this exact dispatch tick.
                         let tread = if t == "baritone.goto" && args.b("oceanCut") == Some(true) {
-                            let Some(m) = pos_arg(&args).and_then(|p| c.endgame.ocean_move(s, p)) else {
+                            let Some(m) = pos_arg(&args).and_then(|p| c.endgame.ocean_move(s, p).or_else(|| c.endgame.roof_move(s, p))) else {
                                 c.phase = "replanning";
                                 return None;
                             };
