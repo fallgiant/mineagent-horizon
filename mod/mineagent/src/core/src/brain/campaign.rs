@@ -21,6 +21,8 @@ pub(super) struct Campaign {
     entered: bool,
     last_failure: String,
     death: Option<(u64, bool)>,
+    reclaim: super::reclaim::Reclaim,
+    reclaim_input: Option<Controls>,
     respawns: u32,
     max_respawns: u32,
     shelter: bool,
@@ -72,6 +74,9 @@ impl Campaign {
     // A gold offer never authorizes a search for a second vein or movement
     // to a different mining stance. Revalidate immediately before every hit.
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if let Some(input) = self.reclaim_input.take() {
+            return Some(input);
+        }
         if self.phase == "swimming_ashore" && !s.in_lava && !s.dead {
             return Some(super::shore::swim(s,w,self.shore));
         }
@@ -95,6 +100,7 @@ impl Campaign {
             .with("steps", self.steps)
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
+            .with("reclaim", self.reclaim.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
             .with("dimension", s.dimension.as_str())
@@ -222,6 +228,8 @@ impl Brain {
             entered: false,
             last_failure: String::new(),
             death: None,
+            reclaim: Default::default(),
+            reclaim_input: None,
             respawns: 0,
             max_respawns: if a.b("autoRespawn") == Some(true) {
                 a.i("maxRespawns").unwrap_or(2) as u32
@@ -307,7 +315,10 @@ impl Brain {
         let Some(mut c) = self.campaign.take() else {
             return;
         };
+        // Higher-priority reflexes can consume a tick. Never replay skipped movement.
+        c.reclaim_input = None;
         if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
+            c.reclaim = Default::default();
             // Absolute navigation targets and outstanding clicks belong to
             // the previous world. Keep the campaign and its portal memory.
             self.stop_all("dimension_changed");
@@ -487,7 +498,13 @@ impl Brain {
         {
             None
         } else {
-            self.campaign_plan(&mut c, s, w)
+            if c.reclaim.active() && let Some(input) = c.reclaim.tick(s, w) {
+                c.reclaim_input = Some(input);
+                c.phase = "retrieving_drops";
+                None
+            } else {
+                self.campaign_plan(&mut c, s, w)
+            }
         };
         self.campaign = Some(c);
         if let Some(reason) = reason {
@@ -932,6 +949,10 @@ impl Brain {
             if c.respawns >= c.max_respawns {
                 return Some("respawn_limit");
             }
+            let recover = c.stages.get(c.index).is_some_and(|stage|
+                stage.b("freshWorld") == Some(true) && stage.b("explore") != Some(false)
+                    && matches!(stage.s("goal"), Some("credits" | "dragon")));
+            c.reclaim.record(s, recover);
             c.death = Some((s.millis, false));
             c.phase = "awaiting_respawn";
         }
@@ -1004,6 +1025,8 @@ impl Brain {
         if pressure && s.on_ground && s.millis >= c.retry_evade && !c.evade.active() {
             threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
             threats.truncate(12);
+            c.reclaim = Default::default();
+            c.reclaim_input = None;
             c.evade.start(
                 Goal::RunAway { from: threats, distance: 17. },
                 NavSettings {
@@ -2354,6 +2377,30 @@ mod tests {
         dead(&mut s);
         assert!(!tick(&mut b, &mut s, &w, 1000).respawn);
         assert_eq!(b.campaign_status(&s).s("phase"), Some("respawn_limit"));
+    }
+
+    #[test]
+    fn fresh_survival_reclaims_drops_only_until_a_dimension_change() {
+        for enabled in [false, true] {
+            let (mut b, mut s, w) = fixture();
+            start(&mut b, &s, &w, goal("credits").with("autoRespawn", true).with("freshWorld", enabled));
+            dead(&mut s);
+            tick(&mut b, &mut s, &w, 50);
+            assert_eq!(b.campaign.as_ref().unwrap().reclaim.active(), enabled);
+            assert!(tick(&mut b, &mut s, &w, 1000).respawn);
+            s.dead = false;
+            s.screen_open = false;
+            s.screen = None;
+            s.health = 20.;
+            s.pos.x += 6.;
+            tick(&mut b, &mut s, &w, 50);
+            tick(&mut b, &mut s, &w, 1050);
+            assert_eq!(b.campaign_status(&s).s("phase") == Some("retrieving_drops"), enabled);
+            s.dimension = "minecraft:the_nether".into();
+            tick(&mut b, &mut s, &w, 50);
+            let c = b.campaign.as_ref().unwrap();
+            assert!(!c.reclaim.active() && c.reclaim_input.is_none());
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod mission;
 mod mining;
 mod packing;
 mod prospect;
+mod reclaim;
 mod shore;
 mod campaign;
 mod modules;
