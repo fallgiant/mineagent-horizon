@@ -44,6 +44,7 @@ pub mod feed {
         pub dragon_id: Option<u32>,
         pub breath: Option<Breath>,
         pub crystals: Vec<(u32,[f64;3])>,
+        pub eyes: Vec<(u32, [f64; 3], [f64; 3])>,
         pub players: Vec<(u32,u128,String)>,
         /// Bumped on every publish, so a reader can tell a live feed from a stale one.
         pub serial: u64,
@@ -63,13 +64,59 @@ pub mod feed {
         pub fall_distance: f64,
     }
 
+    // The tick lead and the native hook both run on the client game thread.
+    // A client_frame or the adapter snapshot's tick is not evidence of an
+    // advancing world tick. Keep the unmodified values used by ctl state.
+    pub struct CourseFrame {
+        pub tick: u64,
+        pub position: [f64; 3],
+        pub velocity: [f64; 3],
+        pub health: f32,
+        pub grounded: bool,
+        pub effects: bool,
+    }
+
+    thread_local! {
+        static COURSE: std::cell::RefCell<Option<Vec<CourseFrame>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn course_sample(read: impl FnOnce() -> Option<CourseFrame>) {
+        COURSE.with_borrow_mut(|slot| {
+            let Some(frames) = slot else { return };
+            // Fail closed on lost scope, overflow or abandoned capture.
+            if frames.len() < 64 && let Some(frame) = read() {
+                frames.push(frame);
+            } else {
+                *slot = None;
+            }
+        });
+    }
+
+    pub(super) fn course(action: &str) -> Option<Vec<super::Json>> {
+        COURSE.with_borrow_mut(|slot| match action {
+            "start" => {
+                *slot = Some(Vec::new());
+                Some(Vec::new())
+            }
+            "read" => Some(slot.as_mut()?.drain(..).map(|f| {
+                super::Json::obj().with("tick", f.tick).with("position", f.position)
+                    .with("velocity", f.velocity).with("health", f.health)
+                    .with("on_ground", f.grounded).with("effects", f.effects)
+            }).collect()),
+            _ => {
+                *slot = None;
+                None
+            }
+        })
+    }
+
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>, eyes: Vec<(u32, [f64; 3], [f64; 3])>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial });
+        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying, flag)| (id, (hp, dying, flag))).collect(), breath, crystals, players, serial, eyes });
     }
 
     pub fn read() -> Option<Feed> {
@@ -548,6 +595,18 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
                     s.entities.push(EntityInfo{id:id as i32,uuid:id.to_string(),kind:"minecraft:end_crystal".into(),pos,width:2.,height:2.,alive:true,..Default::default()});
                 }
             }
+            for &(id, xyz, velocity) in &feed.eyes {
+                let pos = Vec3::from_arr(xyz);
+                let vel = Vec3::from_arr(velocity);
+                if id > 0 && id <= i32::MAX as u32 && pos.is_finite() && vel.is_finite()
+                    && pos.distance(s.pos) <= ENTITY_RADIUS && s.entity(id as i32).is_none()
+                {
+                    s.entities.push(EntityInfo {
+                        id: id as i32, uuid: id.to_string(), kind: "minecraft:eye_of_ender".into(),
+                        pos, vel, width: 0.25, height: 0.25, alive: true, ..Default::default()
+                    });
+                }
+            }
             for (id,uuid,name) in &feed.players {
                 let uid=format!("{uuid:032x}");
                 s.players.push((uid.clone(),name.clone()));
@@ -876,6 +935,7 @@ impl Mod {
 impl Hooks for Mod {
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut mod_api::ClientDisconnectingEvent) {
         self.with_state(|st| {
+            let _ = feed::course("stop");
             st.brain.stop_all("world_left");
             st.inv_queue.clear();
             st.inv_menu = None;
@@ -886,7 +946,11 @@ impl Hooks for Mod {
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         self.with_state(|st| {
+            let prior_epoch = st.recipe_epoch;
             let s = snapshot(st, host);
+            if !s.in_world || prior_epoch != st.recipe_epoch {
+                let _ = feed::course("stop");
+            }
             // Chat lines first (they may start or stop work), then tool calls, then the tick.
             let level = host.local_player().and_then(|p| p.level(host));
             let controls = {
@@ -902,6 +966,12 @@ impl Hooks for Mod {
                         st.inv_settle_serial=0;
                     }
                     if req.tool == "mineagent.bridge_status" {
+                        if let Some(action) = req.args.s("course")
+                            && s.in_world
+                            && matches!(st.brain.instance.as_str(), "mineagent-qa" | "mineagent-lab-2" | "mineagent-lab-3" | "mineagent-lab-4" | "mineagent-lab-5")
+                        {
+                            r.set("course", feed::course(action));
+                        }
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
                         r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
                             "motion",
@@ -998,6 +1068,28 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn course_capture_is_lazy_drained_and_bounded() {
+        let sample = || Some(feed::CourseFrame {
+            tick: 41, position: [0.; 3], velocity: [0.; 3],
+            health: 20., grounded: true, effects: false,
+        });
+        feed::course_sample(|| panic!("idle capture read the world"));
+        assert!(feed::course("start").unwrap().is_empty());
+        feed::course_sample(sample);
+        assert_eq!(feed::course("read").unwrap()[0].i("tick"), Some(41));
+        assert!(feed::course("read").unwrap().is_empty());
+        feed::course_sample(sample);
+        feed::course_sample(|| None);
+        assert!(feed::course("read").is_none());
+        assert!(feed::course("start").is_some());
+        for _ in 0..65 {
+            feed::course_sample(sample);
+        }
+        assert!(feed::course("read").is_none());
+        feed::course_sample(|| panic!("expired capture read the world"));
+    }
 
     #[test]
     fn inventory_indices_follow_the_open_menu() {

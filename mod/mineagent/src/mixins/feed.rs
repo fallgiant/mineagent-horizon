@@ -1,4 +1,23 @@
 fn feed(game: &Game<'_>) {
+    // The existing tick lead runs once per unpaused game step, even when a
+    // single rendered frame contains several steps. No capture outside QA.
+    mod_mineagent::feed::course_sample(|| {
+        if !game.integrated.as_ref().is_some_and(|server| server.world_name == "FleetLab")
+            || game.dim.id() != "minecraft:overworld"
+            || game.mode != horizon_client::command::args::GameMode::Survival
+        {
+            return None;
+        }
+        let p = game.player.as_ref()?;
+        Some(mod_mineagent::feed::CourseFrame {
+            tick: game.ticks,
+            position: [p.position.x, p.position.y, p.position.z],
+            velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
+            health: p.health.health(),
+            grounded: p.ground.on_ground,
+            effects: !game.potions.effects.list.is_empty(),
+        })
+    });
     let mut slots = ::std::vec::Vec::with_capacity(41);
     for (i, s) in game.inventory.iter().enumerate() {
         if let Some(s) = s {
@@ -48,11 +67,21 @@ fn feed(game: &Game<'_>) {
     for c in game.crystals.iter() {
         crystals.push((c.id, [c.position.x,c.position.y,c.position.z]));
     }
+    // Use only the eye's network position, never its target or client-side
+    // extrapolation. Integrated games also have a remote connection.
+    let mut eyes = ::std::vec::Vec::new();
+    if let Some(remote) = game.remote.as_ref() {
+        for (id, _, velocity, _) in game.end.eyes_tracked() {
+            if let Some(("minecraft:eye_of_ender", position)) = remote.tracked_entity(id as i32) {
+                eyes.push((id, position, velocity));
+            }
+        }
+    }
     let mut players = ::std::vec::Vec::new();
     for (id, name) in game.remote_player_names() {
         if let Some(uuid) = game.remote_player_uuid(id) {
             players.push((id, uuid, name));
         }
     }
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id);
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id, eyes);
 }

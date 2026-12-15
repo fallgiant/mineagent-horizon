@@ -5,6 +5,7 @@ starts on narrow jumps, or give individual names from --list. The offset is
 a starting position, never an injected velocity or midair intervention.
 """
 import json
+import math
 import sys
 import time
 
@@ -85,28 +86,71 @@ def precision(log, name):
           "start heading changed")
     log.update(start=p["position"], offset=offset, target=target, landings=[], lowHealth=20,
                maxSampleGap=0, peakAirOffset=0, peakSideSpeed=0)
-    before = initial["ticks"]
-    started = time.monotonic()
-    result = call("baritone.goto", x=target[0], y=HEIGHT, z=Z, allowBreak=False,
-                  allowPlace=False, allowWater=False, allowParkour=True, allowSprint=True, maxFall=0)
-    check(result.get("started"), result)
-    airborne = False
-    stable = 0
-    previous = before
+    capture = call("mineagent.bridge_status", course="start")
+    check(capture.get("instance") == INSTANCE and capture.get("inWorld"), "Unexpected bridge")
+    native = "course" in capture
+    log.update(sampleSource="game_tick" if native else "control_state", longestHoldTicks=0,
+               maxBatch=0)
+    try:
+        started = time.monotonic()
+        result = call("baritone.goto", x=target[0], y=HEIGHT, z=Z, allowBreak=False,
+                      allowPlace=False, allowWater=False, allowParkour=True, allowSprint=True, maxFall=0)
+        check(result.get("started"), result)
+        samples = movement_samples(log, initial, capture, started)
+        observe_jumps(log, initial["ticks"], pads, started, samples)
+    finally:
+        if native:
+            call("mineagent.bridge_status", course="stop")
+    status = call("baritone.get_status")
+    final = guard()
+    p = final["player"]
+    log.update(status=status, finalLateralError=round(p["position"][2]-Z-.5, 4))
+    check(status["state"] == "arrived" and not status["blocksPlaced"] and not status["blocksBroken"],
+          "arrival or terrain check failed")
+    check(final["gamemode"] == "survival" and p["block_pos"] == target and p["on_ground"]
+          and p["health"] == 20 and not p["effects"], "control state disagrees with landing")
+    check(abs(p["position"][2]-Z-.5) <= .2, "player width extends past the landing")
+    expect((target[0], HEIGHT-1, Z), "stone")
+
+
+def movement_samples(log, initial, capture, started):
     while time.monotonic() - started < 12:
-        state = ctl("state")
-        tick = state["ticks"]
-        check(state["world"] == "FleetLab" and state["dimension"] == initial["dimension"]
-              and state["gamemode"] == "survival" and tick >= previous, "session changed")
-        if tick == previous:
-            time.sleep(.01)
+        if "course" in capture:
+            reply = call("mineagent.bridge_status", course="read", timeout=3)
+            check(reply.get("instance") == INSTANCE and reply.get("inWorld")
+                  and reply.get("epoch") == capture["epoch"], "Course session changed")
+            frames = reply.get("course")
+            check(isinstance(frames, list), "Insufficient telemetry: buffer expired or left survival FleetLab")
+            log["maxBatch"] = max(log["maxBatch"], len(frames))
+            for p in frames:
+                p["block_pos"] = [math.floor(v) for v in p["position"]]
+                yield p["tick"], p
+        else:
+            # Older builds expose only the currently rendered state. Never
+            # invent ticks between observations or silently downgrade a capture.
+            state = ctl("state")
+            check(state["world"] == "FleetLab" and state["dimension"] == initial["dimension"]
+                  and state["gamemode"] == "survival", "session changed")
+            yield state["ticks"], state["player"]
+
+
+def observe_jumps(log, before, pads, started, samples):
+    target = log["target"]
+    airborne = False
+    hold = []
+    previous = None
+    for tick, p in samples:
+        check(type(tick) is int and tick >= before and (previous is None or tick >= previous),
+              "Course tick reversed")
+        if previous == tick:
             continue
-        p = state["player"]
+        gap = tick - previous if previous is not None else 1
+        if log["sampleSource"] == "game_tick":
+            check(gap == 1, f"Insufficient telemetry: missing game ticks {previous} to {tick}")
         x, y, z = p["position"]
-        log.update(maxSampleGap=max(log["maxSampleGap"], tick - previous),
+        log.update(maxSampleGap=max(log["maxSampleGap"], gap),
                    lowHealth=min(log["lowHealth"], p["health"]), end=p["block_pos"],
                    elapsedTicks=tick-before, seconds=round(time.monotonic()-started, 3))
-        gap = tick - previous
         previous = tick
         check(y >= HEIGHT - .01 and p["health"] == 20 and not p["effects"], ("fell or damaged", p))
         if not p["on_ground"]:
@@ -131,18 +175,20 @@ def precision(log, name):
         if len(log["landings"]) == len(pads):
             check(p["block_pos"] == target and p["on_ground"], ("unstable landing", p))
             # Count consecutive observations, never give credit for missing ticks.
-            stable = stable + 1 if gap == 1 else 1
-            if stable >= 9:
-                break
-        time.sleep(.01)
-    else:
-        raise RuntimeError("missing observed jump, landing or eight-tick hold")
-    status = call("baritone.get_status")
-    log.update(status=status, finalLateralError=round(z-Z-.5, 4))
-    check(status["state"] == "arrived" and not status["blocksPlaced"] and not status["blocksBroken"],
-          "arrival or terrain check failed")
-    check(abs(z-Z-.5) <= .2, "player width extends past the landing")
-    expect((target[0], HEIGHT-1, Z), "stone")
+            if gap != 1:
+                hold.clear()
+            hold.append(dict(tick=tick, position=p["position"], onGround=p["on_ground"],
+                             health=p["health"], effects=bool(p["effects"])))
+            log["longestHoldTicks"] = max(log["longestHoldTicks"], len(hold)-1)
+            if len(hold) == 9:
+                log["hold"] = hold
+                return
+    if len(log["landings"]) == len(pads):
+        raise RuntimeError(f"Insufficient telemetry for eight-tick hold: longest observed "
+                           f"{log['longestHoldTicks']} ticks, largest gap {log['maxSampleGap']}, "
+                           f"source {log['sampleSource']}")
+    raise RuntimeError(f"Observed {len(log['landings'])}/{len(pads)} landings, "
+                       f"largest sample gap {log['maxSampleGap']} ticks")
 
 
 def restore_precision():

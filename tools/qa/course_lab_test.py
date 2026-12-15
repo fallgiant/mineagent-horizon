@@ -43,8 +43,10 @@ class CourseTests(unittest.TestCase):
                 row = dict(case=case, passed=True, instance=lab.NAME, status=dict(state="arrived"),
                            lowHealth=20, target=[1, 2, 3], end=[1, 2, 3], visited=[[1, 2, 3]])
                 if suite == "precision":
-                    landing = dict(airborneTicks=6, peakHeight=128, position=[1, 126, 3])
+                    landing = dict(airborneTicks=6, peakHeight=1.25, position=[1, 126, 3])
                     row.update(landings=[landing]*(2 if case.startswith("recover") else 1),
+                               hold=[dict(tick=i, position=[1.5, 2., 3.5], onGround=True,
+                                          health=20, effects=False) for i in range(9)],
                                finalLateralError=0.1)
                 if suite == "speedbridge":
                     blocks = 6 if case == "tower" else 12 if case.startswith("straight") else 16
@@ -99,6 +101,7 @@ class CourseTests(unittest.TestCase):
 
     def test_unsubstantiated_success_is_rejected(self):
         for suite, change in (("rescue", dict(source=False)), ("precision", dict(landings=[])),
+                              ("precision", dict(hold=[])),
                               ("navigation", dict(visited=[])), ("speedbridge", dict(falls=1)),
                               ("parkour", dict(end=[0, 0, 0]))):
             rows = self.mock_results(suite)

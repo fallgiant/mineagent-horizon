@@ -9,6 +9,7 @@ Watch only. Stdout contains per-case JSONL. The original profile is never launch
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -121,9 +122,15 @@ def verify_case(suite, row, expected):
               and len(row["target"]) == 3 and row["end"] == row["target"], "Missing arrival evidence")
         if suite == "precision":
             check(len(row["landings"]) == (2 if expected.startswith("recover") else 1)
-                  and all(p["airborneTicks"] > 0 and p["peakHeight"] > parkour.HEIGHT + .5
+                  and all(p["airborneTicks"] > 0 and p["peakHeight"] > .5
                           and len(p["position"]) == 3 for p in row["landings"])
                   and abs(row["finalLateralError"]) <= .2, "Missing precision landing")
+            samples = row["hold"]
+            check(len(samples) == 9 and all(
+                type(p["tick"]) is int and p["tick"] == samples[0]["tick"] + i
+                and p["onGround"] is True and p["health"] == 20 and p["effects"] is False
+                and [math.floor(x) for x in p["position"]] == row["target"]
+                for i, p in enumerate(samples)), "Missing continuous eight-tick landing hold")
         elif suite == "speedbridge":
             start, end = speedbridge.CASES[expected]
             blocks = sum(abs(a-b) for a, b in zip(start, end))
