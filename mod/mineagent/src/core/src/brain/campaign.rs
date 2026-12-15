@@ -643,9 +643,10 @@ impl Brain {
         }
         // A newly planned path could include a vertical dig. Stop and
         // resurvey before allowing a replacement route to issue inputs.
-        if c.phase == "exploring"
+        if ((c.phase == "endgame" && c.last.b("oceanCut") == Some(true))
+            || (c.phase == "exploring"
             && (matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop" | "leave_canopy"))
-                || c.last.b("surfaceWalk") == Some(true))
+                || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
                 || self.nav.moves.get(self.nav.index).is_some_and(|m| {
@@ -1068,13 +1069,28 @@ impl Brain {
                             return None;
                         }
                         let t = if tool == "walk" { "baritone.goto" } else { &tool };
+                        // A generic shortest path may dig out the block under us.
+                        // Bind a checked ocean tread to this exact dispatch tick.
+                        let tread = if t == "baritone.goto" && args.b("oceanCut") == Some(true) {
+                            let Some(m) = pos_arg(&args).and_then(|p| c.endgame.ocean_move(s, p)) else {
+                                c.phase = "replanning";
+                                return None;
+                            };
+                            Some(m)
+                        } else { None };
                         let r = self.call_inner(t, &args, s, w);
                         c.last.set("action", t);
                         c.last.set("reply", r.clone());
                         if let Some(error) = r.s("error") {
                             rejected = Some(error.to_string());
                         } else {
-                            if (forage || before_mining) && t == "baritone.goto"
+                            if let Some(m) = tread {
+                                let floor = m.from.down();
+                                self.nav.settings.no_break.push(crate::path::moves::Region::new(floor, floor));
+                                self.nav.moves = vec![m];
+                                self.nav.segment_complete = true;
+                                c.last.set("oceanCut", true);
+                            } else if (forage || before_mining) && t == "baritone.goto"
                                 && let Some(p) = c.detour.prepare(s, w, &mut self.nav)
                             {
                                 c.last.set("detour", p.arr());
@@ -4315,6 +4331,23 @@ mod tests {
         assert_eq!(c.last.s("strategy"), Some("change_stair_origin"));
         assert!(matches!(b.nav.goal,Some(Goal::Block(q)) if q.dist_sqr(s.feet())>=9));
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+    }
+
+    #[test]
+    fn ocean_tread_stops_on_replan_without_interrupting_normal_travel() {
+        for cut in [true, false] {
+            let (mut b, s, w) = fixture();
+            start(&mut b, &s, &w, goal("dragon").with("freshWorld", true));
+            let c = b.campaign.as_mut().unwrap();
+            c.phase = "endgame";
+            c.next = s.millis + 500;
+            c.last = Json::obj().with("oceanCut", cut);
+            b.nav.start(Goal::Block(s.feet().offset(0,-1,-1)), NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.nav.replans = 1;
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_none(), cut);
+        }
     }
 
     #[test]
