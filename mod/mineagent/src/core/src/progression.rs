@@ -1447,6 +1447,11 @@ impl<'a> Survey<'a> {
         if ticks + 300 * boards.saturating_sub(protected) >= 200 * load {
             return None;
         }
+        self.adjacent_coal(4)
+    }
+
+    fn adjacent_coal(&self, min_uses: u32) -> Option<Json> {
+        let s = self.s;
         let f = s.feet();
         let solid = |q| self.world.block(q).is_some_and(|b| b.full() && b.standable()
             && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None);
@@ -1462,7 +1467,8 @@ impl<'a> Survey<'a> {
                 let Some(block) = self.world.block(p) else { continue };
                 if !block.breakable() || block.dangerous
                     || crate::inventory::best_tool_for(s, &block).and_then(|slot| s.item(slot))
-                        .is_none_or(|it| pick_tier(it.short()) == 0 || it.enchant("silk_touch") != 0)
+                        .is_none_or(|it| pick_tier(it.short()) == 0 || it.enchant("silk_touch") != 0
+                            || it.durability_left().is_some_and(|n| n < min_uses))
                 { continue; }
                 return Some(gain("gather", "Take exposed coal for the next iron load without using reserved timber.",
                     "baritone.mine", Json::obj().with("blocks", vec![normalize(id)]).with("quantity", 1),
@@ -1763,18 +1769,17 @@ impl<'a> Survey<'a> {
         None
     }
 
-    // Only consider a trunk beside an existing food leg. No tree search,
-    // underfoot roots, approach cuts, or replacement for an available meal.
-    fn shield_timber(&mut self, events: &EventStore) -> Option<Json> {
+    // A full stomach can mask an empty kitchen. Two sticks are replacement
+    // handles, so a lone board cannot cook even a pair of catches. Use only
+    // the faces at the current stance, never a new scout or approach cut.
+    fn food_route_supply(&mut self, events: &EventStore) -> Option<Json> {
         let s = self.s;
         let feet = s.feet();
         if !self.fast_start || !self.can_cast || s.food < 18 || s.health < 18.
             || !s.on_ground || s.creative || s.in_water || s.in_lava || s.on_fire || s.gliding
             || s.vehicle.is_some() || s.using_item || feet.y < 48
-            || s.count("shield") > 0 || s.count("iron_ingot") == 0 || s.count("crafting_table") == 0
+            || s.count("crafting_table") == 0
             || s.count("iron_ingot") + s.count("raw_iron") >= 8 || s.count("iron_chestplate") > 0
-            || self.count("planks") + 4 * self.count("log") >= self.shield_board_budget()
-            || !self.needs_optional_timber(true, events)
             || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 2
             || s.entities.iter().any(|e| e.alive && (
                 (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) < 144.
@@ -1782,6 +1787,28 @@ impl<'a> Survey<'a> {
                     && e.pos.distance_sqr(s.pos) <= 48. * 48.))
             || !self.lake_route()
         { return None; }
+
+        let fuel = s.count("iron_ingot") == 0;
+        if fuel {
+            if !s.integrated || s.food != 20 || s.health < 20. || self.count("log") > 0
+                || !self.reserve_ready(events, "mealFuel")
+                || (s.count("furnace") == 0 && self.count("stone_material") < 8)
+                || self.stock.iter().filter(|(id, _)| workshop::automatic_fuel(id, "minecraft:rabbit"))
+                    .map(|(id, &n)| {
+                        let available = if short(id) == "stick" { n.saturating_sub(2) } else { n };
+                        available * workshop::burn_ticks(id).unwrap_or(0)
+                    }).sum::<u32>() >= 400
+            { return None; }
+            if self.reserve_ready(events, "coalReserve")
+                && let Some(step) = self.adjacent_coal(11)
+            {
+                return Some(step.with("mealFuel", true)
+                    .with("reason", "Collect adjacent coal for cooking without spending replacement handles."));
+            }
+        } else if s.count("shield") > 0
+            || self.count("planks") + 4 * self.count("log") >= self.shield_board_budget()
+        { return None; }
+        if !self.needs_optional_timber(true, events) { return None; }
 
         let world = self.world;
         let ground = |p| world.block(p).is_some_and(|b| b.full() && b.standable()
@@ -1802,12 +1829,17 @@ impl<'a> Survey<'a> {
         }
         let log = world.block(p)?.id;
         let boards = planks(&log);
-        let shield = workshop::find_recipe(s, "shield")?;
         let recipe = workshop::find_recipe(s, &boards)?;
         if !log.ends_with("_log") || !recipe.fits_2x2() || recipe.result_count != 4
             || recipe.ingredients.len() != 1 || !recipe.ingredients[0].iter().any(|id| short(id) == log)
-            || !shield.ingredients.iter().flatten().any(|id| short(id) == boards)
         { return None; }
+        if fuel {
+            return workshop::automatic_fuel(&normalize(&boards), "minecraft:rabbit").then(||
+                step.with("optionalTimber", true).with("mealFuel", true).with("noTerrainEdits", true)
+                    .with("reason", "Take a log beside the food route for cooking fuel."));
+        }
+        let shield = workshop::find_recipe(s, "shield")?;
+        if !shield.ingredients.iter().flatten().any(|id| short(id) == boards) { return None; }
         Some(step.with("optionalTimber", true)
             .with("reason", "Take an exposed log beside the food route for a shield and furnace fuel."))
     }
@@ -2510,7 +2542,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step;
     }
     if fresh_miner && stage == "food" && next.s("kind") == Some("forage")
-        && let Some(step) = survey.shield_timber(events)
+        && let Some(step) = survey.food_route_supply(events)
     {
         next = step;
     }
@@ -3747,6 +3779,53 @@ mod tests {
         assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("forage"));
         w.set(p.up(),"air");
         assert_eq!(next(&go(&s,&w,a)).get("observedAt"),Some(&Json::from(p.arr())));
+    }
+
+    #[test]
+    fn first_food_leg_preserves_handles_and_pins_one_local_fuel_source() {
+        // Series 8 carried one board, two sticks and a furnace worth of
+        // stone for over a minute before catching the first rabbit.
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("stone_axe", 1), ("crafting_table", 1),
+            ("cobblestone", 9), ("spruce_planks", 1), ("stick", 2)]);
+        s.integrated = true;
+        s.recipes = vec![recipe("spruce_planks", 4, &["spruce_log"], 1, 1)].into();
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true).with("fastStart", true);
+        let mut w = GridWorld::flat();
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "coal_ore");
+        w.set(s.feet().offset(-1, 0, 0), "spruce_log");
+        let step = next(&go(&s, &w, a.clone())).clone();
+        assert_eq!(step.b("mealFuel"), Some(true), "{step}");
+        assert_eq!(step.b("coalReserve"), Some(true));
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        assert_eq!(step.get("observedAt"), Some(&Json::from(p.arr())));
+        let mut events = EventStore::new("meal".into());
+        events.push("mission_step_started", 0, step);
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"), Some("forage"));
+        for case in ["coal", "boards", "hungry", "hurt", "remote", "rabbit", "zombie", "player"] {
+            let mut t = s.clone();
+            match case {
+                "coal" => t.inventory[6] = Some(Item::new("coal", 1)),
+                "boards" => t.inventory[4] = Some(Item::new("spruce_planks", 2)),
+                "hungry" => t.food = 19,
+                "hurt" => t.health = 19.,
+                "remote" => t.integrated = false,
+                _ => t.entities.push(EntityInfo {kind:case.into(), is_player:case=="player",
+                    hostile:case=="zombie", alive:true, pos: Vec3::new(8.5,64.,0.5), ..Default::default() }),
+            }
+            assert_ne!(next(&go(&t,&w,a.clone())).b("mealFuel"), Some(true), "{case}");
+        }
+        for flag in ["freshWorld", "fastStart", "allowPlace", "allowBreak", "pinnedGather", "surveyLakes"] {
+            assert_ne!(next(&go(&s, &w, a.clone().with(flag, false))).b("mealFuel"), Some(true), "{flag}");
+        }
+        w.set(p, "air");
+        let timber = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(timber.b("mealFuel"), Some(true), "{timber}");
+        assert_eq!(timber.b("optionalTimber"), Some(true));
+        assert_eq!(timber.get("observedAt"), Some(&Json::from([-1,64,0])));
+        w.set(s.feet().offset(-1, 0, 0), "air");
+        w.set(p.offset(1,0,0), "coal_ore");
+        assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
     }
 
     #[test]
