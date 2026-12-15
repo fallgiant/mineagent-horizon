@@ -554,6 +554,16 @@ impl Brain {
             if m.steps >= m.max_steps {
                 return Some("step_limit");
             }
+            // A failed flint roll can otherwise select another pin forever
+            // while a vein remains visible. Yield only to an authorized,
+            // ready campaign controller, before dispatching the next mine.
+            if m.next.s("kind") == Some("gather")
+                && m.next.b("forFlint") == Some(true)
+                && s.food > 10
+                && self.campaign.as_ref().is_some_and(|c| c.can_recycle(s, w, &m.next))
+            {
+                return Some("needs_assistance");
+            }
             let Some(tool) = m.next.s("tool") else {
                 if m.next.s("kind") == Some("escape") {
                     m.phase = "waiting_for_safety";
@@ -913,6 +923,54 @@ mod tests {
         sim.tick = 45;
         assert!(b.mission_escape(&sim.snapshot(), &sim.world).is_some());
         assert!(b.mission.as_ref().unwrap().escape.active());
+    }
+
+    #[test]
+    fn carried_gravel_preempts_a_fresh_pin_only_in_a_ready_campaign() {
+        for (campaign, place, stock, steady, recycle) in [
+            (true, true, 20, true, true),
+            (true, true, 1, true, true),
+            (false, true, 20, true, false),
+            (true, false, 20, true, false),
+            (true, true, 0, true, false),
+            (true, true, 20, false, false),
+        ] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            if stock > 0 {
+                sim.give(1, "gravel", stock);
+            }
+            sim.world.set(BlockPos::new(2, 64, 0), "gravel");
+            let mut s = sim.snapshot();
+            if !steady {
+                s.vel.x = 0.3;
+            }
+            let mut b = Brain::new("test", "epoch".into());
+            let args = Json::obj()
+                .with("goal", "resource")
+                .with("item", "flint")
+                .with("pinnedGather", true)
+                .with("allowPlace", place)
+                .with("allowBreak", true);
+            if campaign {
+                let r = b.call("agent.campaign_start", &args, &s, &sim.world);
+                assert_eq!(r.b("active"), Some(true), "{r}");
+                b.campaign_tick(&s, &sim.world);
+            } else {
+                b.mission_start(&args, &s, &sim.world);
+            }
+            b.mission_tick(&s, &sim.world);
+            assert_eq!(matches!(b.nav_task, Some(NavTask::Mine { .. })), !recycle,
+                "campaign={campaign} place={place} stock={stock} steady={steady} status={}", b.mission_status());
+            if recycle {
+                assert_eq!(b.mission_status().s("phase"), Some("needs_assistance"));
+                assert_eq!(b.mission_status().i("steps"), Some(0));
+                s.tick += 10;
+                s.millis += 500;
+                b.campaign_tick(&s, &sim.world);
+                assert_eq!(b.campaign_status(&s).s("phase"), Some("recycling_gravel"));
+                assert_eq!(s.count("flint"), 0);
+            }
+        }
     }
 
     fn pinned_iron(extra: bool) -> (Brain, Sim, Json, BlockPos) {

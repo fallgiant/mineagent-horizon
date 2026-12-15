@@ -171,13 +171,13 @@ impl Gravel {
         self.run.is_some()
     }
 
-    pub(crate) fn start(
-        &mut self,
+    fn candidate(
+        &self,
         s: &Snapshot,
         w: &dyn BlockView,
         next: &Json,
         stage: &Json,
-    ) -> bool {
+    ) -> Option<BlockPos> {
         if self.active()
             || s.tick < self.retry_after
             || !flint_requested(next, stage)
@@ -194,9 +194,33 @@ impl Gravel {
                 })
             })
         {
-            return false;
+            return None;
         }
-        let Some(at) = site(s, w) else { return false };
+        site(s, w)
+    }
+
+    // Reuse the exact start gates during mission planning. A deferred or
+    // obstructed attempt must leave the natural gravel route available.
+    pub(crate) fn available(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        next: &Json,
+        stage: &Json,
+    ) -> bool {
+        self.candidate(s, w, next, stage).is_some()
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        next: &Json,
+        stage: &Json,
+    ) -> bool {
+        let Some(at) = self.candidate(s, w, next, stage) else {
+            return false;
+        };
         self.run = Some(Run {
             phase: Phase::Equip,
             at,
@@ -370,6 +394,24 @@ mod tests {
         let mut g = Gravel::default();
         assert!(g.start(&sim.snapshot(), &sim.world, &next, &stage));
         g
+    }
+
+    #[test]
+    fn probe_observes_rejected_placement_backoff_and_rechecks_the_floor() {
+        let (mut sim, next, stage) = fixture();
+        let mut g = Gravel::default();
+        assert!(g.available(&sim.snapshot(), &sim.world, &next, &stage));
+        assert!(g.start(&sim.snapshot(), &sim.world, &next, &stage));
+        sim.tick += 40;
+        g.tick(&sim.snapshot(), &sim.world);
+        assert!(!g.active());
+        assert!(!g.available(&sim.snapshot(), &sim.world, &next, &stage));
+        sim.tick += 100;
+        assert!(g.available(&sim.snapshot(), &sim.world, &next, &stage));
+        let floor = sim.snapshot().feet().down();
+        sim.world.set(floor, "gravel");
+        assert!(!g.available(&sim.snapshot(), &sim.world, &next, &stage));
+        assert!(!g.start(&sim.snapshot(), &sim.world, &next, &stage));
     }
 
     #[test]
