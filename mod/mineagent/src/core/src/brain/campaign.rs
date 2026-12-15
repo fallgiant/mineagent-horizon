@@ -3,6 +3,9 @@
 use super::*;
 #[path = "stronghold.rs"]
 mod stronghold;
+#[cfg(test)]
+#[path = "ignition_replay.rs"]
+mod ignition_replay;
 #[path = "detour.rs"]
 mod detour;
 #[path = "return_path.rs"]

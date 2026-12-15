@@ -1966,7 +1966,7 @@ impl Workshop {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
@@ -1984,15 +1984,15 @@ mod tests {
     /// Sim plus vanilla-like menus: a 2x2/3x3 grid with recipe-book placement, furnaces that
     /// burn and smelt, station placement/opening by `key.use`, and instant pickup of broken
     /// stations. Every block change is reported as a server block update.
-    struct Bench {
-        sim: Sim,
+    pub(crate) struct Bench {
+        pub(crate) sim: Sim,
         screen: Option<Screen>,
         grid: Vec<Option<Item>>,
         placed: Option<RecipeInfo>,
         furnaces: HashMap<BlockPos, ([Option<Item>; 3], u32, u32)>,
         stations: Vec<BlockPos>,
         updates: Vec<(BlockPos, String)>,
-        recipes: Arc<Vec<RecipeInfo>>,
+        pub(crate) recipes: Arc<Vec<RecipeInfo>>,
         errors: Vec<String>,
         opened: u32,
     }
@@ -2017,7 +2017,7 @@ mod tests {
     }
 
     impl Bench {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Bench {
                 sim: Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0, 0.5)),
                 screen: None,
@@ -2072,7 +2072,7 @@ mod tests {
             Some(MenuView { kind: kind.into(), slots, container: self.container(), carried: None })
         }
 
-        fn snapshot(&mut self) -> Snapshot {
+        pub(crate) fn snapshot(&mut self) -> Snapshot {
             let mut s = self.sim.snapshot();
             s.menu = self.menu();
             s.screen_open = s.menu.is_some();
@@ -2082,7 +2082,7 @@ mod tests {
             s
         }
 
-        fn add(&mut self, mut item: Item) {
+        pub(crate) fn add(&mut self, mut item: Item) {
             for slot in self.sim.inventory.iter_mut().take(36) {
                 if let Some(it) = slot {
                     if it.id == item.id && it.count < 64 {
@@ -2100,7 +2100,7 @@ mod tests {
             }
         }
 
-        fn take_one(&mut self, id: &str) -> bool {
+        pub(crate) fn take_one(&mut self, id: &str) -> bool {
             for slot in self.sim.inventory.iter_mut().take(36) {
                 if let Some(it) = slot.as_mut().filter(|it| it.id == id) {
                     it.count -= 1;
@@ -2113,7 +2113,7 @@ mod tests {
             false
         }
 
-        fn set_block(&mut self, p: BlockPos, state: &str) {
+        pub(crate) fn set_block(&mut self, p: BlockPos, state: &str) {
             if self.sim.world.state(p) != state {
                 self.sim.world.set(p, state);
                 self.updates.push((p, state.to_string()));
@@ -2224,7 +2224,7 @@ mod tests {
             }
         }
 
-        fn step(&mut self, c: &Controls) {
+        pub(crate) fn step(&mut self, c: &Controls) {
             for a in &c.actions {
                 match a {
                     Action::OpenInventory => {
