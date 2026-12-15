@@ -1,5 +1,5 @@
 //! Optional surface crossings. A dispatch is not a receipt. The client
-//! must observe placement, the matching passenger link, and a dry landing.
+//! must observe placement, the matching passenger link, and a dry landing or a confirmed surface transfer above the destination.
 use crate::{
     Json,
     blocks::{BlockView, Fluid},
@@ -52,6 +52,8 @@ pub struct Boat {
     progress: u64,
     previous: Option<(u64, f32, Vec3)>,
     returning: bool,
+    afloat: bool,
+    launch_failures: u8,
     outcome: &'static str,
 }
 
@@ -61,9 +63,24 @@ fn hull(id: &str) -> bool {
             .strip_suffix("_boat")
             .is_some_and(|wood| wood != "bamboo" && WOOD.contains(&wood))
 }
+fn supported(w: &dyn BlockView, mut p: BlockPos) -> bool {
+    for _ in 0..12 {
+        let Some(b) = w.block(p) else { return false };
+        if !b.full() || !b.standable() || b.fluid != Fluid::None {
+            return false;
+        }
+        if !b.falls {
+            return true;
+        }
+        if !matches!(b.id.as_str(), "sand" | "red_sand" | "gravel") {
+            return false;
+        }
+        p = p.down();
+    }
+    false
+}
 fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
-    w.block(p.down())
-        .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == Fluid::None)
+    supported(w, p.down())
         && [p, p.up()].into_iter().all(|q| {
             w.block(q)
                 .is_some_and(|b| b.is_air() || b.id == "short_grass")
@@ -88,6 +105,41 @@ fn hazard(s: &Snapshot, p: Vec3) -> bool {
         e.alive && (e.hostile || e.fuse_lit || e.targeting_me) && e.pos.distance_sqr(p) < 49.
     })
 }
+fn surface(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
+    if s.eye_in_water || s.in_lava || s.air < 180 || s.health < 12. {
+        return None;
+    }
+    let p = [s.feet(), s.feet().down()]
+        .into_iter()
+        .find(|&p| water(w, p))?;
+    // While bobbing at the surface the fluid-contact bit briefly drops.
+    let y = p.y as f64 + 1.;
+    if !s.in_water && (s.on_ground || (s.pos.y - y).abs() > 0.3) {
+        return None;
+    }
+    Some(Vec3::new(s.pos.x, y, s.pos.z))
+}
+
+// Dismounting without a bank may put the player on the hull. Only step
+// off over clear, deep source water with enough time to take a breath.
+fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
+    let p = pos.block();
+    !hazard(s, pos)
+        && !s.eye_in_water
+        && !s.in_lava
+        && s.air >= 180
+        && s.health >= 12.
+        && (-1..=1).all(|x| {
+            (-1..=1).all(|z| {
+                let q = BlockPos::new(p.x + x, y, p.z + z);
+                water(w, q)
+                    && w.block(q.down()).is_some_and(|b| {
+                        b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. })
+                    })
+            })
+        })
+}
+
 fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
     let yaw = yaw_of(target.sub(bank));
     for turn in [0., -22.5, 22.5] {
@@ -290,8 +342,7 @@ impl Boat {
             || s.dead
             || s.screen_open
             || s.menu.is_some()
-            || !s.on_ground
-            || s.in_water
+            || (!s.on_ground && !s.in_water)
             || s.in_lava
             || s.on_fire
             || s.gliding
@@ -306,7 +357,21 @@ impl Boat {
             return false;
         }
         let delta = target.sub(s.pos).horizontal();
-        if delta.length() < 36. || !dry(w, s.feet()) {
+        if delta.length() < 36. {
+            return false;
+        }
+        if s.in_water {
+            return self.launch_failures < 3
+                && s.inventory
+                    .iter()
+                    .take(36)
+                    .flatten()
+                    .any(|i| i.count > 0 && hull(i.short()))
+                && surface(s, w)
+                    .and_then(|p| bank_launch(w, p, target))
+                    .is_some();
+        }
+        if !dry(w, s.feet()) {
             return false;
         }
         if self.remembered(s, target).is_some() {
@@ -372,7 +437,11 @@ impl Boat {
         if !allow_place || !self.wants(s, w, target) {
             return None;
         }
-        let Some(coast) = self.coast(s, w, target) else {
+        let Some(coast) = (if s.in_water {
+            Some(s.feet())
+        } else {
+            self.coast(s, w, target)
+        }) else {
             self.retry_after = s.tick + 30;
             return None;
         };
@@ -417,7 +486,10 @@ impl Boat {
             self.retry_after = s.tick + 80;
             return None;
         }
-        let Some(hit) = bank_launch(w, s.pos, target) else {
+        let origin = if s.in_water { surface(s, w)? } else { s.pos };
+        let Some(hit) = bank_launch(w, origin, target)
+            .filter(|hit| !s.in_water || hit.block().y == origin.block().y - 1)
+        else {
             self.retry_after = s.tick + 30;
             return None;
         };
@@ -435,6 +507,7 @@ impl Boat {
         self.item = item.short().to_string();
         self.count = s.count(&self.item);
         self.target = target;
+        self.afloat = s.in_water;
         self.bank = s.pos;
         self.launch = hit;
         self.id = None;
@@ -469,6 +542,14 @@ impl Boat {
     }
 
     fn finish(&mut self, s: &Snapshot, outcome: &'static str) -> Controls {
+        if self.afloat
+            && matches!(
+                self.phase,
+                Phase::Launch | Phase::Spawn | Phase::Board | Phase::Mount
+            )
+        {
+            self.launch_failures = self.launch_failures.saturating_add(1);
+        }
         self.phase = Phase::Idle;
         self.outcome = outcome;
         self.retry_after = s.tick + 120;
@@ -512,22 +593,46 @@ impl Boat {
         if self.phase != Phase::Sail && self.phase != Phase::Land && age > 60 {
             return Some(self.finish(s, "no_confirmation"));
         }
+        if matches!(self.phase, Phase::Launch | Phase::Spawn | Phase::Board) && self.afloat {
+            c.jump = true;
+            if surface(s, w).is_none() || (self.phase == Phase::Launch && age > 32) {
+                return Some(self.finish(s, "surface_lost"));
+            }
+        }
         if matches!(self.phase, Phase::Launch | Phase::Spawn | Phase::Board)
             && (s.vehicle.is_some()
                 || s.vehicle_id.is_some()
-                || !s.on_ground
+                || (!self.afloat && !s.on_ground)
                 || hazard(s, s.pos)
                 || s.on_fire
-                || s.in_water)
+                || (s.in_water && !self.afloat))
         {
             return Some(self.finish(s, "interrupted"));
         }
         match self.phase {
             Phase::Idle => return None,
             Phase::Launch => {
-                if !dry(w, s.feet())
+                if self.afloat
+                    && s.vel.horizontal_length() < 0.05
+                    && s.pos.sub(self.bank).horizontal_length() < 1.
+                {
+                    if let Some(hit) = surface(s, w)
+                        .and_then(|p| bank_launch(w, p, self.target))
+                        .filter(|p| p.block().y == self.launch.block().y)
+                    {
+                        self.launch = hit;
+                        self.bank = s.pos;
+                    } else {
+                        return Some(self.finish(s, "surface_lost"));
+                    }
+                }
+                if (!self.afloat && !dry(w, s.feet()))
                     || !footprint(w, self.launch)
-                    || s.pos.distance(self.bank) > 0.4
+                    || (if self.afloat {
+                        s.pos.sub(self.bank).horizontal_length() > 1.
+                    } else {
+                        s.pos.distance(self.bank) > 0.4
+                    })
                     || !crate::combat::line_of_sight(w, s.eye(), self.launch)
                     || s.entities.iter().any(|e| {
                         e.alive && e.short_kind() != "item" && e.pos.distance_sqr(self.launch) < 4.
@@ -552,7 +657,14 @@ impl Boat {
                     c.pitch = Some(pitch);
                     if s.vel.horizontal_length() < 0.05
                         && wrap_degrees(yaw - s.yaw).abs() < 0.8
-                        && (pitch - s.pitch).abs() < 0.8
+                        && ((pitch - s.pitch).abs() < 0.8
+                            || (self.afloat && {
+                                let dir = view_vector(s.yaw, s.pitch);
+                                let t = (self.launch.y - s.eye().y) / dir.y;
+                                dir.y < -0.1
+                                    && (0.5..=3.5).contains(&t)
+                                    && s.eye().add(dir.scale(t)).distance(self.launch) < 0.22
+                            }))
                         && !matches!(s.crosshair, Some(Crosshair::Entity { .. }))
                     {
                         c.use_click = true;
@@ -600,6 +712,26 @@ impl Boat {
             Phase::Mount | Phase::Sail | Phase::Land => {
                 if s.vehicle_id.is_none() && s.vehicle.is_none() {
                     if self.phase == Phase::Land {
+                        if self.outcome == "swim_dismount"
+                            || (self.outcome == "column_dismount"
+                                && s.pos.sub(self.target).horizontal_length() <= 6.)
+                        {
+                            if s.in_water {
+                                return Some(self.finish(
+                                    s,
+                                    if self.outcome == "column_dismount" {
+                                        "column"
+                                    } else {
+                                        "swimming"
+                                    },
+                                ));
+                            }
+                            if age <= 16 && clear_pool(s, w, s.pos, self.launch.block().y) {
+                                c.yaw = Some(yaw_of(self.target.sub(s.pos)));
+                                c.forward = 1.;
+                                return Some(c);
+                            }
+                        }
                         if dry(w, s.feet()) && s.on_ground && !s.in_water {
                             return Some(
                                 self.finish(s, if self.returning { "returned" } else { "landed" }),
@@ -625,11 +757,15 @@ impl Boat {
                 if self.phase == Phase::Mount {
                     self.transition(s, Phase::Sail);
                     self.outcome = "crossing";
+                    self.launch_failures = 0;
                     self.progress = s.tick;
                     self.best = f64::INFINITY;
                 }
                 if self.phase == Phase::Land {
                     if age >= 8 {
+                        if matches!(self.outcome, "column_dismount" | "swim_dismount") {
+                            self.outcome = "crossing";
+                        }
                         self.transition(s, Phase::Sail);
                     }
                     return Some(c);
@@ -672,6 +808,8 @@ impl Boat {
             self.progress = s.tick;
         }
         if !self.returning
+            && remaining > 6.
+            && !self.afloat
             && (s.tick.saturating_sub(self.progress) > 160
                 || s.tick.saturating_sub(self.started) > 12000)
         {
@@ -696,6 +834,21 @@ impl Boat {
             {
                 c.sneak = true;
                 self.transition(s, Phase::Land);
+            }
+            return c;
+        }
+        // There is no dry launch bank to retreat to after a swimming start.
+        let stuck_afloat = self.afloat && s.tick.saturating_sub(self.progress) > 160;
+        if !self.returning && (remaining <= 4.5 || stuck_afloat) && clear_pool(s, w, pos, water_y) {
+            c.yaw = Some(desired);
+            if speed < 0.055 && old.is_some_and(|(t, _, _)| s.tick > t && s.tick - t <= 6) {
+                self.outcome = if remaining <= 4.5 {
+                    "column_dismount"
+                } else {
+                    "swim_dismount"
+                };
+                self.transition(s, Phase::Land);
+                c.sneak = true;
             }
             return c;
         }
@@ -756,7 +909,9 @@ impl Boat {
             0.
         };
         c.yaw = Some(heading);
-        let max_speed = if shore && reach <= 4 {
+        let max_speed = if !self.returning && remaining < 8. {
+            0.14
+        } else if shore && reach <= 4 {
             0.045 + reach as f64 * 0.04
         } else if reach < 6 {
             reach as f64 * 0.04
@@ -889,7 +1044,7 @@ mod tests {
             Some(Item::new("oak_planks", 5)),
             Some(Item::new("crafting_table", 1)),
         ];
-        s.recipes = vec![craft("oak_boat", "oak_planks", 5)];
+        s.recipes = vec![craft("oak_boat", "oak_planks", 5)].into();
         let mut b = Boat::default();
         let (tool, args) = b.start(&s, &w, target, false, true).unwrap();
         assert_eq!(tool, "crafting.craft");
@@ -940,7 +1095,7 @@ mod tests {
             Some(Item::new("oak_planks", 5)),
             Some(Item::new("crafting_table", 1)),
         ];
-        s.recipes = vec![craft("oak_boat", "oak_planks", 5)];
+        s.recipes = vec![craft("oak_boat", "oak_planks", 5)].into();
         assert_eq!(
             b.start(&s, &w, target, true, true).unwrap().0,
             "crafting.craft"
@@ -954,9 +1109,12 @@ mod tests {
         assert_eq!(b.gathered, 1);
         s.pos = Vec3::new(0.5, 64., 0.5);
         s.tick += 60;
-        w.set(BlockPos::new(0, 63, 2), "lava");
+        // A single row of stone is itself a valid alternate launch bank.
+        // Obstruct the entire remembered corridor, including angled starts.
         for x in -5..=5 {
-            w.set(BlockPos::new(x, 63, 3), "stone");
+            for z in 1..=12 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
         }
         assert!(b.start(&s, &w, target, true, true).is_none());
         assert!(!b.active());
@@ -1015,13 +1173,120 @@ mod tests {
         ride(&mut s, pos, 0.);
         assert!(!safe_exit(&s, &w, pos, 63, 180.));
         assert!(safe_exit(&s, &w, pos, 63, 0.));
-        for id in ["lava", "cactus", "gravel", "water"] {
+        for id in ["lava", "cactus", "powder_snow", "water"] {
             w.set(BlockPos::new(0, 63, 60), id);
             assert!(!safe_exit(&s, &w, pos, 63, 0.), "{id}");
         }
         w.set(BlockPos::new(0, 63, 60), "stone");
         w.set(BlockPos::new(0, 65, 60), "stone");
         assert!(!safe_exit(&s, &w, pos, 63, 0.));
+    }
+
+    #[test]
+    fn supported_beaches_need_a_stable_foundation() {
+        let (_, mut w, _) = shore(60);
+        let p = BlockPos::new(0, 64, 60);
+        for top in ["sand", "red_sand", "gravel"] {
+            w.set(p.down(), top);
+            w.set(p.offset(0, -2, 0), "sand");
+            w.set(p.offset(0, -3, 0), "stone");
+            assert!(dry(&w, p));
+            for bottom in ["air", "lava", "water"] {
+                w.set(p.offset(0, -3, 0), bottom);
+                assert!(!dry(&w, p));
+            }
+        }
+    }
+
+    #[test]
+    fn surface_launch_tolerates_bobbing_but_never_crafts_underwater() {
+        let (mut s, w, target) = shore(100);
+        let mut b = Boat::default();
+        s.pos = Vec3::new(0.5, 63.5, 8.5);
+        s.in_water = true;
+        s.on_ground = false;
+        s.air = 300;
+        s.eye_in_water = true;
+        assert!(!b.wants(&s, &w, target));
+        s.eye_in_water = false;
+        s.inventory = vec![Some(Item::new("oak_planks", 10))];
+        assert!(!b.wants(&s, &w, target));
+        s.inventory = vec![Some(Item::new("oak_boat", 1))];
+        b.start(&s, &w, target, true, true).unwrap();
+        s.in_water = false;
+        s.pos.y = 64.03;
+        s.tick += 1;
+        let c = b.tick(&s, &w).unwrap();
+        assert!(c.jump);
+        s.yaw = c.yaw.unwrap();
+        s.pitch = c.pitch.unwrap();
+        s.tick += 1;
+        s.in_water = true;
+        s.pos.y = 63.99;
+        assert!(b.tick(&s, &w).unwrap().use_click);
+        assert_eq!(b.phase, Phase::Spawn);
+    }
+
+    #[test]
+    fn failed_swimmer_aim_is_bounded() {
+        let (mut s, w, target) = shore(100);
+        let mut b = Boat::default();
+        s.pos = Vec3::new(0.5, 63.5, 8.5);
+        s.in_water = true;
+        s.on_ground = false;
+        s.air = 300;
+        for _ in 0..3 {
+            b.start(&s, &w, target, true, true).unwrap();
+            s.tick += 33;
+            assert!(!b.tick(&s, &w).unwrap().use_click);
+            assert!(!b.active());
+            s.tick += 121;
+        }
+        assert!(!b.wants(&s, &w, target));
+    }
+
+    #[test]
+    fn ocean_goal_needs_safe_depth_speed_and_verified_unmount() {
+        let (mut s, mut w, _) = shore(100);
+        let target = Vec3::new(0.5, 20., 50.5);
+        let mut b = Boat::default();
+        b.start(&s, &w, target, true, true).unwrap();
+        b.id = Some(17);
+        b.phase = Phase::Mount;
+        let pos = Vec3::new(0.5, 63.6, 48.5);
+        s.air = 300;
+        ride(&mut s, pos, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        s.tick += 200;
+        ride(&mut s, pos, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        assert!(!b.returning);
+        for x in -2..=2 {
+            for z in 46..=51 {
+                w.set(BlockPos::new(x, 62, z), "water")
+            }
+        }
+        s.air = 20;
+        ride(&mut s, pos, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        s.air = 300;
+        let pos = pos.add(Vec3::new(0., 0., 0.35));
+        ride(&mut s, pos, 0.);
+        assert!(!b.tick(&s, &w).unwrap().sneak);
+        ride(&mut s, pos, 0.);
+        assert!(b.tick(&s, &w).unwrap().sneak);
+        s.vehicle_id = None;
+        s.vehicle = None;
+        s.vehicle_observed = false;
+        s.in_water = true;
+        s.tick += 1;
+        b.tick(&s, &w).unwrap();
+        assert!(b.active());
+        s.vehicle_observed = true;
+        s.tick += 1;
+        b.tick(&s, &w).unwrap();
+        assert!(!b.active());
+        assert_eq!(b.outcome, "column");
     }
 
     #[test]
