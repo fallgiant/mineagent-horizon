@@ -227,7 +227,78 @@ struct Approach {
     until: u64,
 }
 
+fn walk(q: BlockPos) -> Step {
+    (
+        "baritone.goto".into(),
+        Json::obj()
+            .with("x", q.x)
+            .with("y", q.y)
+            .with("z", q.z)
+            .with("allowBreak", false)
+            .with("allowPlace", false)
+            .with("allowWater", false)
+            .with("allowParkour", false)
+            .with("allowSprint", false)
+            .with("avoidHostiles", true)
+            .with("maxFall", 0),
+    )
+}
+
+struct Drop {
+    ore: BlockPos,
+    old: Vec<i32>,
+    before: u32,
+    steps: u8,
+}
+
+impl Drop {
+    // A mined item can fly past the pickup radius. Only follow a fresh
+    // entity at this pin, never count the entity itself as inventory.
+    fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if self.steps >= 2
+            || !surface(w, f)
+            || piglins_near(s, self.ore)
+            || !w.block(self.ore)?.is_air()
+            || s.entities
+                .iter()
+                .any(|e| e.is_player && e.pos.distance(self.ore.center()) < 5.)
+        {
+            return None;
+        }
+        let item = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && e.short_kind() == "item"
+                    && !self.old.contains(&e.id)
+                    && e.pos.distance(self.ore.center()) < 2.1
+                    && e.pos.distance(s.pos) < 3.5
+                    && e.pos.block().y == f.y
+                    && crate::combat::line_of_sight(w, s.eye(), e.pos)
+            })
+            .min_by(|a, b| {
+                a.pos
+                    .distance(self.ore.center())
+                    .total_cmp(&b.pos.distance(self.ore.center()))
+            })?;
+        let q = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .map(|(x, z)| f.offset(x, 0, z))
+            .filter(|&q| {
+                q.dist_sqr(item.pos.block()) < f.dist_sqr(item.pos.block())
+                    && surface(w, q)
+                    && !piglins_near(s, q)
+            })
+            .min_by_key(|q| q.dist_sqr(item.pos.block()))?;
+        self.steps += 1;
+        Some(walk(q))
+    }
+}
+
 enum Expect {
+    Pickup(Drop),
     Equipped,
     Stock(&'static str, u32),
 }
@@ -252,6 +323,15 @@ fn table(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> bool {
         && plan.b("allowBreak") == Some(true)
         && stock(s, "crafting_table") > 0
         && workshop::station_site(s, w, &[]).is_some()
+}
+
+fn inert(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        matches!(
+            b.id.as_str(),
+            "netherrack" | "basalt" | "blackstone" | "nether_gold_ore" | "stone"
+        )
+    })
 }
 
 fn replaceable(s: &Snapshot, slot: usize) -> bool {
@@ -316,13 +396,19 @@ impl Gold {
             return None;
         }
         let armored = wearing(s);
-        if let Some((expected, deadline)) = &self.pending {
+        if let Some((expected, deadline)) = &mut self.pending {
             let verified = match expected {
+                Expect::Pickup(drop) => stock(s, NUGGET) > drop.before,
                 Expect::Equipped => armored,
                 Expect::Stock(id, count) => stock(s, id) >= *count,
             };
             if !verified {
                 if s.tick < *deadline {
+                    if let Expect::Pickup(drop) = expected
+                        && let Some(step) = drop.recover(s, w)
+                    {
+                        return Some(step);
+                    }
                     return Some(("game.get_state".into(), Json::obj()));
                 }
                 self.failures += 1;
@@ -364,14 +450,16 @@ impl Gold {
                 // A use click on a container or mob can have side effects.
                 if s.crosshair.as_ref().is_some_and(|hit| match hit {
                     Crosshair::Entity { .. } => true,
-                    Crosshair::Block { pos, .. } => !w.block(*pos).is_some_and(|b| {
-                        matches!(
-                            b.id.as_str(),
-                            "netherrack" | "basalt" | "blackstone" | "nether_gold_ore" | "stone"
-                        )
-                    }),
+                    Crosshair::Block { pos, .. } => !inert(w, *pos),
                 }) {
-                    return Some(("player.look".into(), Json::obj().with("pitch", -85.)));
+                    // The ceiling may be within reach in tunnels. Prefer the
+                    // known solid floor, and recheck the actual ray next tick.
+                    let look = if inert(w, s.feet().down()) && s.pitch < 89. {
+                        Json::obj().with("pitch", 90.)
+                    } else {
+                        Json::obj().with("pitch", 0.).with("yaw", s.yaw + 90.)
+                    };
+                    return Some(("player.look".into(), look));
                 }
                 self.pending = Some((Expect::Equipped, s.tick + 8));
                 return Some(("player.use_item".into(), args));
@@ -472,25 +560,25 @@ impl Gold {
                     expected: q,
                     until: previous.as_ref().map_or(s.tick + 240, |a| a.until),
                 });
-                return Some((
-                    "baritone.goto".into(),
-                    Json::obj()
-                        .with("x", q.x)
-                        .with("y", q.y)
-                        .with("z", q.z)
-                        .with("allowBreak", false)
-                        .with("allowPlace", false)
-                        .with("allowWater", false)
-                        .with("allowParkour", false)
-                        .with("allowSprint", false)
-                        .with("avoidHostiles", true)
-                        .with("maxFall", 0),
-                ));
+                return Some(walk(q));
             }
         }
         let p = selected?;
         self.ores += 1;
-        self.pending = Some((Expect::Stock(NUGGET, stock(s, NUGGET) + 1), s.tick + 40));
+        self.pending = Some((
+            Expect::Pickup(Drop {
+                ore: p,
+                old: s
+                    .entities
+                    .iter()
+                    .filter(|e| e.short_kind() == "item")
+                    .map(|e| e.id)
+                    .collect(),
+                before: stock(s, NUGGET),
+                steps: 0,
+            }),
+            s.tick + 72,
+        ));
         Some((
             "baritone.mine".into(),
             Json::obj()
@@ -557,7 +645,9 @@ mod tests {
         assert_eq!(g.next(&s, &w, &plan).unwrap().0, "inventory.ensure_hotbar");
         s.inventory.swap(18, 0);
         s.crosshair = Some(Crosshair::Entity { id: 1 });
-        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.look");
+        let (tool, aim) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "player.look");
+        assert_eq!(aim.f("pitch"), Some(90.));
         s.crosshair = None;
         assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.use_item");
         s.inventory.swap(0, 36);
@@ -635,6 +725,39 @@ mod tests {
         s.tick += 20;
         assert!(g.next(&s, &w, &plan).is_none());
         assert_eq!(g.failures, 1);
+    }
+
+    #[test]
+    fn recover_only_fresh_drops_on_safe_footing_then_verify_inventory() {
+        let (mut s, mut w, plan) = setup();
+        let ore = s.feet().offset(1, 0, 0);
+        w.set(ore, "nether_gold_ore");
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        s.inventory[1] = Some(Item::new(NUGGET, 8));
+        s.entities.push(EntityInfo {
+            alive: true,
+            id: 10,
+            kind: "item".into(),
+            pos: Vec3::new(2.4, 64., 0.5),
+            ..Default::default()
+        });
+        let mut g = Gold::default();
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "baritone.mine");
+        w.set(ore, "air");
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.entities[0].id = 11;
+        w.set(ore.down(), "lava");
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        w.set(ore.down(), "netherrack");
+        let (tool, args) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(1));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        s.pos = ore.bottom_center();
+        s.entities.clear();
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.inventory[1] = Some(Item::new(NUGGET, 12));
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "crafting.craft");
     }
 
     #[test]
