@@ -13,6 +13,7 @@ mod revisit;
 mod rest;
 #[path = "bed_supply.rs"]
 mod bed_supply;
+pub(crate) use bed_supply::craft as bed_craft;
 
 // A repeated planning handoff from one gravel pit is not a new lake
 // survey. Keep a separate bound for a genuinely immobile player.
@@ -1091,7 +1092,23 @@ impl Brain {
                         }
                         return None;
                     }
-                    let action = if forage || before_mining {
+                    let action = if let Some(uuid) = next.s("bedSheep") {
+                        // An optional wool stop cannot redirect to a new animal
+                        // or turn a stale proposal into an open-ended food hunt.
+                        let candidate = credits && s.integrated && !s.creative && s.health >= 18.
+                            && s.food >= 18 && stage.b("freshWorld") == Some(true)
+                            && stage.b("endBeds") != Some(false)
+                            && s.entities.iter().any(|e| e.uuid == uuid && e.short_kind() == "sheep"
+                                && e.pos.distance(s.pos) <= 2.75 && e.pos.block().y == s.feet().y);
+                        let Some((tool, mut args)) = candidate.then(|| c.forage.next(s,w)).flatten()
+                            .filter(|(t,a)| t == "combat.start_entity" && a.s("uuid") == Some(uuid))
+                        else {
+                            c.phase = "replanning";
+                            return None;
+                        };
+                        args.set("seconds", 5);
+                        Some((tool, args))
+                    } else if forage || before_mining {
                         c.forage.next(s, w)
                     } else if next.s("kind") == Some("cast_obsidian") {
                         let step = c.casting.start(s, w, &next);
@@ -1244,6 +1261,7 @@ impl Brain {
         }
         if credits {
             args.set("goal", "dragon");
+            args.set("creditsRun", true);
             if args.get("allowBreak").is_none() {
                 args.set("allowBreak", true);
             }
@@ -1315,6 +1333,7 @@ fn verified(stage: &Json, mission: &Json, s: &Snapshot, w: &dyn BlockView, event
     let mut args = stage.clone();
     if stage.s("goal") == Some("credits") {
         args.set("goal", "dragon");
+        args.set("creditsRun", true);
     }
     let plan = crate::progression::plan(s, w, events, &args);
     if plan.b("complete") != Some(true) {

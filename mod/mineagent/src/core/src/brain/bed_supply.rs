@@ -217,7 +217,7 @@ fn enough_wood(s: &Snapshot) -> bool {
                 >= 9)
 }
 
-fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Json> {
+pub(crate) fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Json> {
     if !enough_wood(s) || !s.inventory.iter().take(36).any(Option::is_none) {
         return None;
     }
@@ -386,6 +386,21 @@ impl BedSupply {
                     .strip_suffix("_bed")
                     .is_some_and(|name| COLORS.contains(&name))
         });
+        // Once the run has started collecting End supplies, keep the last
+        // portable bed for the dragon. Existing beds remain usable at night.
+        if bed.is_some()
+            && stage.b("endBeds") != Some(false)
+            && (s.count("ender_pearl") > 0 || s.count("ender_eye") > 0 || s.count("blaze_rod") > 0)
+            && s.inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .filter(|i| i.short().ends_with("_bed"))
+                .count()
+                <= 1
+        {
+            return None;
+        }
         if bed.is_none()
             && (self.crafts >= 6
                 || !enough_wood(s)
@@ -585,6 +600,17 @@ mod tests {
         borrowed.set(s.feet().offset(0, 0, 2), "crafting_table");
         let job = craft(&s, &borrowed, &plan.with("allowBreak", false)).unwrap();
         assert_eq!(job.b("autoCraftingTable"), Some(true));
+    }
+
+    #[test]
+    fn final_portable_bed_is_reserved_during_end_preparation() {
+        let (mut s, w, plan) = fixture();
+        s.inventory[1] = Some(Item::new("ender_eye", 1));
+        assert!(BedSupply::default().tick(&s, &w, &plan, true).is_none());
+        let sleep = plan.clone().with("endBeds", false);
+        assert!(BedSupply::default().tick(&s, &w, &sleep, true).is_some());
+        s.inventory[2] = Some(Item::new("blue_bed", 1));
+        assert!(BedSupply::default().tick(&s, &w, &plan, true).is_some());
     }
 
     #[test]
