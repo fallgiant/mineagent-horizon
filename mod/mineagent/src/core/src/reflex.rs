@@ -92,16 +92,7 @@ impl Reflexes {
         if self.active == Some(Hazard::Lava) && !s.on_ground && !s.in_water && world.block(s.feet().down()).is_some_and(|b| b.is_lava()) {
             return Some(Hazard::Lava);
         }
-        // A short waterfall over a lava lip can solidify the source before
-        // the swimmer has cleared the edge. Keep moving to the actual bank.
-        if self.active == Some(Hazard::Lava)
-            && let Some(p) = &self.placed_water
-            && self.target == Some(p.pos)
-            && s.tick.saturating_sub(p.tick) < 24
-            && p.pos != s.feet()
-            && s.pos.distance(p.pos.bottom_center()) < 2.0
-            && world.block(p.pos).is_some_and(|b| b.is_water())
-        {
+        if self.lava_bank(s, world).is_some() {
             return Some(Hazard::Lava);
         }
         if s.on_fire && !s.in_water {
@@ -119,6 +110,29 @@ impl Reflexes {
             return Some(Hazard::Drowning);
         }
         None
+    }
+
+    // Water can push us back over newly cooled lava or lift us a block
+    // above the exit. Never re-run the nearest-cell search in this phase.
+    fn lava_bank(&self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        let p = self.placed_water.as_ref()?;
+        let bank = p.pos;
+        if self.active != Some(Hazard::Lava)
+            || self.target != Some(bank)
+            || !safe_cell(w, bank)
+            || near_lava(w, bank)
+            || !crate::combat::line_of_sight(w, Vec3::new(s.pos.x, bank.y as f64 + 0.5, s.pos.z), bank.center())
+        {
+            return None;
+        }
+        let water = w.block(bank).is_some_and(|b| b.is_water());
+        let bucket = s.item(p.slot).map(|i| i.short());
+        if !water && bucket == Some("water_bucket") && s.tick.saturating_sub(p.tick) >= 4
+            && (p.pickup.is_none() || (s.feet() == bank && s.on_ground && !s.in_water))
+        {
+            return None;
+        }
+        Some(bank)
     }
 
     /// Returns the inputs when a hazard is being handled.
@@ -182,6 +196,22 @@ impl Reflexes {
         let mut c = Controls { active: true, ..Controls::idle() };
         match hazard {
             Hazard::Lava => {
+                if let Some(bank) = self.lava_bank(s, world) {
+                    let to = bank.bottom_center().sub(s.pos);
+                    let distance = to.horizontal_length();
+                    c.yaw = Some(yaw_of(to));
+                    c.pitch = Some(0.0);
+                    c.jump = s.in_lava || to.y > 0.1 || (s.in_water && !s.on_ground && distance > 0.65 && to.y > -0.1);
+                    if distance > 0.24 {
+                        c.forward = 1.0;
+                        c.sprint = distance > 0.8;
+                    } else if s.feet() == bank && !s.in_lava
+                        && let Some(pickup) = self.recover_water(s, world)
+                    {
+                        return Some(pickup);
+                    }
+                    return Some(c);
+                }
                 // Do not choose a cave under the pool. Keep swimming even when
                 // there is no loaded bank in search range.
                 let start = s.feet();
@@ -753,11 +783,34 @@ mod tests {
         s.tick+=5;
         let swim=r.tick(&s,&w).unwrap();
         assert!(swim.jump && swim.forward>0. && !swim.use_click);
-        s.pos=bank.bottom_center();
+        // The jump lifts our feet above bank level. An unconstrained
+        // nearest-cell search would discard the exit at this point.
+        s.pos.y=65.05;
+        s.tick+=2;
+        s.in_water=false;
+        let air=r.tick(&s,&w).unwrap();
+        assert!(air.forward>0. && !air.jump && !air.use_click);
+        assert_eq!(r.target,Some(bank));
+        s.pos=Vec3::new(1.5,64.,1.1);
+        s.in_water=true;
         s.on_ground=true;
+        s.tick+=4;
+        w.set(s.feet().down(),"obsidian");
+        let pushed=r.tick(&s,&w).unwrap();
+        assert!(pushed.forward>0. && !pushed.use_click);
+        assert_eq!(r.target,Some(bank));
+        s.pos=bank.bottom_center();
         s.tick+=8;
         let pickup=r.tick(&s,&w).unwrap();
         assert!(pickup.use_click && !pickup.jump);
+        assert_eq!(r.active,Some(Hazard::Lava));
+        s.inventory[0]=Some(crate::snapshot::Item::new("water_bucket",1));
+        w.set(bank,"air");
+        s.tick+=1;
+        assert!(r.tick(&s,&w).is_some());
+        s.in_water=false;
+        s.tick+=1;
+        assert!(r.tick(&s,&w).is_none());
         assert_eq!(r.active,None);
     }
 
