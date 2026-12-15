@@ -113,3 +113,17 @@ Set `lakeSearchLegs` on a fresh-world or credits stage to limit surface searches
 Two [empty-inventory trials](results/bootstrap.jsonl) crossed into the Nether at 20 health in 479.950 and 394.651 seconds on the same prepared layout using different builds. The earlier failed run was stopped after the agent lost the gravel bank. The [pocket test](results/workshop-pocket.jsonl) reproduced a gravel-floor trap, confirmed exactly four stone cuts and recovered the crafting table after crafting a stone pick. A fresh replay on the original forest seed also progressed from that pocket to a stone pick and axe.
 
 Build c4f137b57540 won 17 of 32 [mirrored duels](results/paired-duels.jsonl) with ten wins in legit mode and seven in insane mode. On crystal-ledge it won all four crystal roles and two of four high-bow roles, without a timeout. Guard-volley still timed out four times.
+
+### Visible survival and recovery
+
+To watch an isolated run, use the [bounded QA setup](bounded-qa.md) and select the private desk in Agent Desktop. Keep keyboard and mouse input out of the game during the trial. The input audit rejects manual intervention.
+
+```sh
+eval "$(agentdesk env)"
+V=$(cat ~/.local/state/horizon-mineagent/native-version)
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 14800 -- python3 -B -u tools/qa/credits_lab.py "$V" --instance mineagent-credits-1 --seconds 14400 --agent-display
+```
+
+A [resumed survival trial](results/food-recovery.jsonl) on build 0529138e210a began at 10.38 HP with 13 hunger and 36 occupied slots. After freeing a slot, the bot collected two beef at 18.73 seconds. Hunger reached 19 at 24.40 seconds and 20 at 56.01 seconds. The excerpt covers recovery only. This save cannot count toward the uninterrupted credits benchmark.
+
+Two rotated [bootstrap trials](results/bootstrap.jsonl) reached the Nether in 396.328 and 365.943 seconds. A third rotation timed out on a state request after 431.94 seconds. Build cf6efb0996dc won 17 of 32 [paired bouts](results/paired-duels.jsonl) against 78429669397c with one timeout. Neither result measures performance against skilled human players.
