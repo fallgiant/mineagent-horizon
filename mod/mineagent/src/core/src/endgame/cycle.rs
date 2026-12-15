@@ -45,11 +45,42 @@ impl Site {
         }
     }
 
+    // A second corner on this tile may have fire beside it from the
+    // previous blast. Stay within the tile laterally, even at the far
+    // edge of the alignment tolerance (0.165 + 0.033 + 0.30 < 0.5).
+    fn mirror_target(self) -> Vec3 {
+        self.stand
+            .bottom_center()
+            .sub(self.outward().scale(0.27))
+            .sub(self.tangent().scale(0.165))
+    }
+
+    fn clear_shift(self, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+        let lo = Vec3::new(
+            from.x.min(to.x) - 0.3,
+            self.stand.y as f64,
+            from.z.min(to.z) - 0.3,
+        )
+        .block();
+        let hi = Vec3::new(
+            from.x.max(to.x) + 0.3,
+            self.stand.y as f64,
+            from.z.max(to.z) + 0.3,
+        )
+        .block();
+        (lo.x..=hi.x).all(|x| {
+            (lo.z..=hi.z).all(|z| {
+                let p = BlockPos::new(x, self.stand.y, z);
+                dry(w, p) && w.block(p.down()).is_some_and(|b| b.id == "bedrock")
+            })
+        })
+    }
+
     fn aim(self, height: f64) -> Vec3 {
         let at = self.foot.bottom_center().add(Vec3::new(0., height, 0.));
         if self.corner() {
-            at.sub(self.outward().scale(0.425))
-                .add(self.tangent().scale(0.425))
+            at.sub(self.outward().scale(0.45))
+                .add(self.tangent().scale(0.45))
         } else {
             at
         }
@@ -439,10 +470,13 @@ impl Cycle {
     fn reset(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let site = self.site?;
         let age = s.tick.checked_sub(self.use_tick)?;
-        if age > 36
+        let spent = self.spent?;
+        let mirrored =
+            site.corner() && spent.corner() && spent.stand == site.stand && spent.foot != site.foot;
+        if age > if mirrored { 52 } else { 36 }
             || self.uses >= 8
             || self.confirmed != self.uses
-            || self.spent?.foot != site.foot
+            || (spent.foot != site.foot && !mirrored)
             || self.placing.is_some()
             || self.sidestep.is_some()
             || !kit(s)
@@ -485,7 +519,10 @@ impl Cycle {
         if s.on_fire || cell.id == "fire" {
             // Defense has priority over campaign inputs. Don't launch a
             // competing walk while the water-bucket reflex has a clear pour.
-            if age <= 12 && s.count("water_bucket") > 0 && (cell.id == "fire" || cell.is_air()) {
+            if age <= (if mirrored { 36 } else { 12 })
+                && s.count("water_bucket") > 0
+                && (cell.id == "fire" || cell.is_air())
+            {
                 self.status = Some("extinguishing");
                 return Some(hold);
             }
@@ -823,13 +860,22 @@ impl Cycle {
         // Navigation may stop on the rear edge of this block. Settle
         // against the rim before assessing cover at the measured position.
         let outward = site.outward();
-        let target = site.target();
+        let mirror = site.corner() && self.shifts > 0;
+        let target = if mirror {
+            site.mirror_target()
+        } else {
+            site.target()
+        };
         let offset = target.sub(s.pos).horizontal();
         if site.corner() {
             if s.vel.horizontal_length() > 0.009 {
                 return Some(hold());
             }
-            if offset.length() > 0.038 {
+            if mirror && !site.clear_shift(w, s.pos, target) {
+                self.stop("blocked_corner_shift");
+                return None;
+            }
+            if offset.length() > if mirror { 0.033 } else { 0.038 } {
                 if self.centers >= 24 {
                     self.stop("corner_alignment");
                     return None;
@@ -840,7 +886,7 @@ impl Cycle {
                 return Some(Controls {
                     yaw: Some(yaw),
                     forward: 1.,
-                    sneak: offset.length() < 0.22,
+                    sneak: mirror || offset.length() < 0.22,
                     ..hold()
                 });
             }
@@ -904,7 +950,11 @@ impl Cycle {
                     self.sidestep = Some((site, s.tick));
                 }
                 self.site = Some(to);
-                self.spent = None;
+                // A mirror changes the next bed, never the verified player
+                // tile. Keep the original receipt through water recovery.
+                if !site.corner() {
+                    self.spent = None;
+                }
                 return Some(hold());
             }
             self.stop("blocked");
@@ -1684,12 +1734,20 @@ mod tests {
                     facing: "unused",
                 };
                 assert!(site.covered(&w));
-                for step in 0..32 {
-                    let t = step as f64 * std::f64::consts::TAU / 32.;
+                for step in 0..64 {
+                    let t = (step % 32) as f64 * std::f64::consts::TAU / 32.;
                     s.pos = site
                         .target()
                         .add(Vec3::new(t.cos() * 0.038, 0., t.sin() * 0.038));
                     assert!(site.survivable(&s));
+                    if step >= 32 {
+                        s.pos = site.mirror_target().add(Vec3::new(
+                            t.cos() * 0.033,
+                            0.,
+                            t.sin() * 0.033,
+                        ));
+                        assert!(site.survivable(&s));
+                    }
                     let aim = site.aim(0.001);
                     let (yaw, pitch) = look_angles(s.eye(), aim);
                     pick(
@@ -1736,5 +1794,56 @@ mod tests {
         w.set(other.head, "air");
         w.set(site.foot, "red_bed");
         assert!(c.alternate(&s, &w, site).is_none());
+    }
+
+    #[test]
+    fn verified_mirror_keeps_bucket_recovery_and_checks_the_whole_path() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(0, 62, 1),
+            foot: BlockPos::new(-2, 63, -2),
+            head: BlockPos::new(-2, 63, -3),
+            facing: "north",
+        };
+        s.pos = site.target();
+        s.tick = 1719;
+        s.air = 300;
+        s.inventory[6] = Some(Item::new("bucket", 1));
+        let mut c = Cycle {
+            site: Some(site),
+            spent: Some(site),
+            uses: 1,
+            confirmed: 1,
+            use_tick: 1712,
+            lab: true,
+            ..Default::default()
+        };
+        w.set(site.foot, "fire");
+        assert!(!c.tick(&s, &w, &stage).unwrap().moving());
+        let other = c.site.unwrap();
+        assert_eq!(other.foot, BlockPos::new(2, 63, -2));
+        let shift = c.tick(&s, &w, &stage).unwrap();
+        assert!(shift.sneak && shift.moving() && !shift.use_click);
+        s.tick = 1741;
+        s.pos = Vec3::new(0.093, 62.035, 1.949);
+        s.in_water = true;
+        s.on_ground = false;
+        w.set(site.stand, "water[level=0]");
+        let wait = c.tick(&s, &w, &stage).unwrap();
+        assert!(!wait.moving() && !wait.use_click && !wait.jump);
+        assert_eq!(c.status, Some("draining"));
+        s.tick = 1752;
+        assert!(c.tick(&s, &w, &stage).is_some());
+        s.in_water = false;
+        s.on_ground = true;
+        w.set(site.stand, "air");
+        s.pos = other.mirror_target();
+        w.set(BlockPos::new(-1, 62, 1), "fire");
+        assert!(other.clear_shift(&w, s.pos, other.mirror_target()));
+        assert!(!other.clear_shift(&w, s.pos, other.target()));
+        w.set(BlockPos::new(0, 62, 2), "fire");
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("blocked_corner_shift"));
     }
 }
