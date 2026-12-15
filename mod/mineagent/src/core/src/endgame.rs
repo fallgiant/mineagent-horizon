@@ -1363,6 +1363,17 @@ impl Endgame {
             })
     }
 
+    // A stone axe satisfies the survival gear plan and the ordinary
+    // combat controller can equip it. Match its main inventory and wear
+    // checks rather than requiring a sword that may never have been made.
+    fn perch_weapon(s: &Snapshot) -> bool {
+        s.inventory.iter().take(36).flatten().any(|i| {
+            i.count > 0 && i.durability_left().is_none_or(|n| n > 2)
+                && (i.short().ends_with("_sword")
+                    || i.short().ends_with("_axe") && crate::inventory::attack_damage(&i.id) >= 6.)
+        })
+    }
+
     // Allow one short tracking draw against a close, passing dragon.
     // Back off before it can drag a ground pursuit toward the void.
     fn volley(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -1370,7 +1381,7 @@ impl Endgame {
             || !s.on_ground
             || s.health < 16.
             || s.food < 14
-            || s.count("arrow") <= 12
+            || s.count("arrow") == 0
             || s.count("bow") == 0
             || s.pos.horizontal_length() > 29.
             || matches!(s.dragon_phase, Some(5..=7 | 9))
@@ -1384,6 +1395,33 @@ impl Endgame {
         let (tool, args) = fight(s, "ender_dragon", Some(&head.uuid), None)?;
         if !crate::combat::line_of_sight(w, s.eye(), head.aabb().center()) {
             return None;
+        }
+        let arrows = s.count("arrow");
+        // With a 24-arrow start and ten clean crystal shots, a permanent
+        // reserve of twelve leaves only two boss shots. Once ten distinct
+        // crystals have been targeted, allow another eight arrows. Attempts
+        // do not prove kills: keep a retry reserve and always yield to a
+        // visible crystal, including after it re-enters tracking.
+        if arrows <= 12 && (arrows <= 4 || self.shots.len() < 10 || s.tick < self.wait_for_arrow) {
+            return None;
+        }
+        // Limit a small quiver to open flight. Descent can turn through
+        // the draw and a sitting dragon deflects arrows. Recheck the lane
+        // through release instead of spending scarce shots on a wide exit.
+        if arrows <= 24 {
+            if !matches!(s.dragon_phase, Some(0..=2))
+                || !head.hostile || !(0.9..=1.1).contains(&head.width)
+                || !head.vel.is_finite() || head.vel.length() > 1.2
+                || !dry(w, s.feet()) || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item
+                || s.entities.iter().any(|e| e.alive && (e.is_player || e.tamed || e.custom_named
+                    || Self::incoming_fireball(s,e)))
+            { return None; }
+            for ticks in [12., 22.] {
+                let p = head.pos.add(head.vel.scale(ticks));
+                if p.y < s.pos.y + 9. || p.distance(s.pos) > 40.
+                    || !crate::combat::line_of_sight(w, s.eye(), p.add(Vec3::new(0.,0.5,0.)))
+                { return None; }
+            }
         }
         let ordinary = head.pos.y >= s.pos.y + 11.
             && head.pos.distance(s.pos) <= 40.
@@ -1519,7 +1557,7 @@ impl Endgame {
         if !matches!(s.dragon_phase, Some(5..=7)) || !s.on_ground || s.health < 18.
             || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item
             || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
-            || !s.inventory.iter().flatten().any(|i| i.count > 0 && i.short().ends_with("_sword"))
+            || !Self::perch_weapon(s)
             || s.entities.iter().any(|e| e.alive && (e.is_player || e.custom_named || e.tamed
                 || e.short_kind()=="end_crystal" || Self::incoming_fireball(s,e)))
         { return None; }
@@ -1595,11 +1633,7 @@ impl Endgame {
             || self
                 .arena_hurt
                 .is_some_and(|(at, _)| s.tick.saturating_sub(at) < 100)
-            || !s
-                .inventory
-                .iter()
-                .flatten()
-                .any(|i| i.count > 0 && i.short().ends_with("_sword"))
+            || !Self::perch_weapon(s)
         {
             return None;
         }
@@ -1771,18 +1805,20 @@ impl Endgame {
         if !staging && !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
         }
-        // Avoid trading through the dragon's breath when arrows remain.
-        // The head sweeps inward on landing. Keep a wider orbit until takeoff.
+        // A short quiver must not bypass the checked approach and dispatch
+        // a long chase through the breath lane. Keep the verified flank
+        // available even after the last arrow has been spent.
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
+        let melee = perched && matches!(s.dragon_phase, Some(5..=7)) && Self::perch_weapon(s);
         if !staging && perched
-            && ranged
+            && (ranged || melee)
             && let Some(step) = self.flank(s, w, plan)
                 .or_else(|| self.perch_chord(s,w,plan))
                 .or_else(|| self.outer_perch_leg(s,w,plan))
         {
             return Some(step);
         }
-        let survey = staging || !perched || ranged;
+        let survey = staging || !perched || ranged || melee;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
@@ -1846,6 +1882,8 @@ impl Endgame {
             } else {
                 s.tick.saturating_add(60)
             };
+            Some(observe())
+        } else if melee {
             Some(observe())
         } else { attack }
     }
@@ -4080,6 +4118,9 @@ mod tests {
         let plan = hint("dragon").with("uuid", "269");
         let mut dragon = mob("ender_dragon", 269);
         dragon.pos = Vec3::new(15., 80., 0.);
+        dragon.width = 1.;
+        dragon.hostile = true;
+        s.dragon_phase = Some(0);
         s.entities.push(dragon);
         s.inventory
             .extend([Some(Item::new("bow", 1)), Some(Item::new("arrow", 12))]);
@@ -4091,6 +4132,66 @@ mod tests {
         s.tick += 101;
         s.entities.push(mob("end_crystal", 40));
         assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn low_stock_preserves_crystal_retries_and_skips_landing_and_departing_draws() {
+        let (mut s, w, plan) = ordinary_perch();
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        s.entities[0].pos = Vec3::new(22., 80., 0.);
+        s.inventory[4] = Some(Item::new("arrow", 12));
+        let mut policy = Endgame::default();
+        s.dragon_phase = Some(0);
+        for id in 0..9 {
+            policy.shots.insert(id.to_string(), 3);
+        }
+        assert!(policy.volley(&s, &w, &plan).is_none(), "retries do not increase coverage");
+        policy.shots.insert("last".into(), 1);
+        for phase in [None, Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9)] {
+            s.dragon_phase = phase;
+            assert!(policy.volley(&s, &w, &plan).is_none());
+        }
+        s.dragon_phase = Some(0);
+        s.entities[0].vel = Vec3::new(1., 0., 0.);
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.entities[0].vel = Vec3::new(-0.25, 0., 0.);
+        s.entities.push(mob("end_crystal", 500));
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.entities.pop();
+        s.inventory[4] = Some(Item::new("arrow", 4));
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.inventory[4] = Some(Item::new("arrow", 5));
+        let (tool, args) = policy.volley(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"), Some(2));
+    }
+
+    #[test]
+    fn a_survival_axe_can_reach_the_perch_after_spending_the_last_arrow() {
+        let (mut s, w, plan) = ordinary_perch();
+        s.inventory[2] = Some(Item::new("stone_axe", 1));
+        s.inventory[4] = None;
+        let mut policy = Endgame::default();
+        let chord = policy.perch_chord(&s, &w, &plan).unwrap();
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(checked_destination(&args), checked_destination(&chord.1));
+        s.pos = Vec3::new(7.5, 64., 2.5);
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"), Some(1));
+        let mut cloud = mob("area_effect_cloud", 650);
+        cloud.pos = s.entities[0].pos;
+        s.entities.push(cloud);
+        assert_ne!(policy.arena(&s, &w, &plan).unwrap().0, "combat.start_entity");
+        s.entities.pop();
+        s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+        assert!(!Endgame::perch_weapon(&s));
+        let mut worn = Item::new("stone_axe", 1);
+        worn.max_damage = 131;
+        worn.damage = 129;
+        s.inventory[2] = Some(worn);
+        assert!(!Endgame::perch_weapon(&s));
     }
 
     #[test]
