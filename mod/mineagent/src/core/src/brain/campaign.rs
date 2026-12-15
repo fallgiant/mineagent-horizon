@@ -356,6 +356,7 @@ impl Campaign {
             .with("dayTime", s.day_time)
             .with("canSleepNow", s.can_sleep_now)
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
+            .with("dragonCycle", self.endgame.cycle_report())
             .with("stronghold", self.endgame.stronghold_report())
             .with("boat", self.boat.report())
             .with("stage", self.index)
@@ -843,7 +844,6 @@ impl Brain {
             || c.evade.active()
             || s.millis < c.work_after
             || c.gravel.active()
-            || s.millis < c.next
             || self.extra.paused
             || self.extra.busy()
             || self.nav_task.is_some()
@@ -853,6 +853,16 @@ impl Brain {
             || self.workshop.busy()
             || self.reflexes.active.is_some()
         {
+            None
+        } else if s.integrated && !s.creative && s.dimension == "minecraft:the_end"
+            && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
+            && let Some(input) = c.endgame.cycle_tick(s, w, &c.stages[c.index])
+        {
+            // Aim and use need individual game ticks between planner polls.
+            c.campaign_input = Some(input);
+            c.phase = "dragon_cycle";
+            None
+        } else if s.millis < c.next {
             None
         } else {
             if c.reclaim.active() && let Some(input) = c.reclaim.tick(s, w) {
