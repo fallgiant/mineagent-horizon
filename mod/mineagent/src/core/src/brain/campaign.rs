@@ -1,0 +1,1312 @@
+//! Long-running objectives composed of verified missions. Each transition consumes
+//! a fresh observation. The special credits terminal is never inferred from XP or loot.
+use super::*;
+pub(super) struct Campaign {
+    stages: Vec<Json>,
+    index: usize,
+    attempts: u32,
+    steps: u32,
+    limit: u32,
+    deadline: u64,
+    next: u64,
+    awaiting: bool,
+    last: Json,
+    phase: &'static str,
+    checkpoints: Vec<Json>,
+    skipped: Vec<usize>,
+    failures: VecDeque<Json>,
+    failure_count: u32,
+    retries: u32,
+    stage_failures: u32,
+    entered: bool,
+    last_failure: String,
+    death: Option<(u64, bool)>,
+    respawns: u32,
+    max_respawns: u32,
+    shelter: bool,
+    shelter_after: u64,
+    exit_observed: Option<u64>,
+    visited_end: bool,
+    creative: bool,
+    credits: bool,
+    heading: u32,
+    resurvey: u64,
+    forage: crate::forage::Forage,
+    endgame: crate::endgame::Endgame,
+}
+impl Campaign {
+    fn report(&self, s: &Snapshot) -> Json {
+        Json::obj()
+            .with("active", true)
+            .with("phase", self.phase)
+            .with("complete", false)
+            .with("steps", self.steps)
+            .with("attempts", self.attempts)
+            .with("stage", self.index)
+            .with("stageCount", self.stages.len())
+            .with("dimension", s.dimension.as_str())
+            .with("current", self.stages.get(self.index).cloned())
+            .with("lastResult", self.last.clone())
+            .with("creativeSeen", self.creative)
+            .with("creditsSeen", self.credits)
+            .with("visitedEnd", self.visited_end)
+            .with("verifiedCheckpoints", self.checkpoints.clone())
+            .with("skippedStages", self.skipped.clone())
+            .with("failureCount", self.failure_count)
+            .with("recentFailures", self.failures.iter().cloned().collect::<Vec<_>>())
+            .with("repeatedFailures", self.retries)
+            .with("respawns", self.respawns)
+            .with("maxRespawns", self.max_respawns)
+            .with("deadline", self.deadline)
+    }
+}
+impl Brain {
+    pub(super) fn campaign_start(&mut self, a: &Json, s: &Snapshot, w: &dyn BlockView) -> Json {
+        if self.campaign.is_some()
+            || self.nav_task.is_some()
+            || self.mission.is_some()
+            || self.extra.busy()
+            || self.jobs.running().is_some()
+            || self.combat.order.is_some()
+            || self.eating.is_some()
+            || self.flight.as_ref().is_some_and(|f| !f.finished())
+        {
+            return err("busy", "Stop existing work first");
+        }
+        if s.creative || s.dead || !s.in_world || s.screen_open || s.menu.is_some() || !s.pos.is_finite() {
+            return err("not_ready", "Start in survival with menus closed");
+        }
+        if ["autoRespawn", "autoShelter"]
+            .iter()
+            .any(|k| a.get(k).is_some_and(|v| !matches!(v, Json::Bool(_))))
+            || a.get("maxRespawns").is_some()
+                && !a
+                    .f("maxRespawns")
+                    .is_some_and(|n| n.fract() == 0. && (1.0..=5.0).contains(&n))
+        {
+            return err(
+                "invalid_arguments",
+                "Expected boolean autoRespawn / autoShelter and maxRespawns 1..5",
+            );
+        }
+        if a.s("goal") == Some("credits") && a.get("stages").is_some() {
+            return err(
+                "invalid_arguments",
+                "Specify credits as the final stage when using a stages array",
+            );
+        }
+        let stages = match a.get("stages") {
+            None => vec![a.clone()],
+            Some(Json::Arr(v)) if !v.is_empty() && v.len() <= 128 => v.clone(),
+            _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
+        };
+        for (i, stage) in stages.iter().enumerate() {
+            if stage.get("failurePolicy").is_some()
+                && !matches!(stage.s("failurePolicy"), Some("recover" | "retry" | "stop"))
+                || stage.get("retryLimit").is_some()
+                    && !stage
+                        .f("retryLimit")
+                        .is_some_and(|n| n.fract() == 0. && (0.0..=10000.0).contains(&n))
+            {
+                return err(
+                    "invalid_arguments",
+                    "Expected failurePolicy recover, retry or stop and retryLimit 0..10000",
+                );
+            }
+            for key in ["when", "unless"] {
+                if stage.get(key).is_some_and(|check| {
+                    check
+                        .as_array()
+                        .is_none_or(|v| evaluate(s, w, &self.events, v).is_err())
+                }) {
+                    return err("invalid_arguments", "Invalid stage conditions");
+                }
+            }
+            match stage.s("goal") {
+                Some("credits")
+                    if i + 1 == stages.len() && stage.get("when").is_none() && stage.get("unless").is_none() => {}
+                Some("route")
+                    if stage
+                        .get("waypoints")
+                        .and_then(Json::as_array)
+                        .is_some_and(|v| !v.is_empty() && v.len() <= 64 && v.iter().all(|p| pos_arg(p).is_some())) => {}
+                Some("resource" | "food" | "tools" | "iron" | "portal" | "eyes" | "dragon") => {
+                    let r = crate::progression::plan(s, w, &self.events, stage);
+                    if r.get("error").is_some() {
+                        return r;
+                    }
+                }
+                _ => {
+                    return err(
+                        "invalid_arguments",
+                        "Invalid goal or route. Credits must be unconditional and last",
+                    );
+                }
+            }
+        }
+        let c = Campaign {
+            stages,
+            index: 0,
+            attempts: 0,
+            steps: 0,
+            limit: a.i("maxAttempts").unwrap_or(2048).clamp(1, 10000) as u32,
+            deadline: s.millis + a.i("seconds").unwrap_or(21600).clamp(10, 86400) as u64 * 1000,
+            next: 0,
+            awaiting: false,
+            last: Json::Null,
+            phase: "planning",
+            checkpoints: Vec::new(),
+            skipped: Vec::new(),
+            failures: VecDeque::new(),
+            failure_count: 0,
+            retries: 0,
+            stage_failures: 0,
+            entered: false,
+            last_failure: String::new(),
+            death: None,
+            respawns: 0,
+            max_respawns: if a.b("autoRespawn") == Some(true) {
+                a.i("maxRespawns").unwrap_or(2) as u32
+            } else {
+                0
+            },
+            shelter: a.b("autoShelter") == Some(true),
+            shelter_after: 0,
+            exit_observed: None,
+            visited_end: false,
+            creative: false,
+            credits: false,
+            heading: 0,
+            resurvey: 0,
+            forage: Default::default(),
+            endgame: Default::default(),
+        };
+        let r = c.report(s);
+        self.campaign = Some(c);
+        self.loop_stopped = false;
+        self.extra.paused = false;
+        self.event("campaign_started", r.clone());
+        r
+    }
+    pub(super) fn campaign_status(&self, s: &Snapshot) -> Json {
+        match &self.campaign {
+            Some(c) => {
+                let mut r = c.report(s);
+                if c.awaiting {
+                    let m = self.mission_status();
+                    r.set("steps", c.steps as i64 + m.i("steps").unwrap_or(0));
+                    r.set("mission", m.clone());
+                    if m.b("active") == Some(true) {
+                        r.set("phase", m.s("phase").unwrap_or("planning"));
+                    }
+                }
+                r
+            }
+            None => self.campaign_result.clone(),
+        }
+    }
+    pub(super) fn end_campaign(&mut self, reason: &str, s: &Snapshot) {
+        if let Some(mut c) = self.campaign.take() {
+            if c.awaiting {
+                c.last = self.mission_status();
+                c.steps += c.last.i("steps").unwrap_or(0) as u32;
+            }
+            let result = c
+                .report(s)
+                .with("active", false)
+                .with("phase", reason)
+                .with("complete", reason == "completed" && c.index == c.stages.len());
+            self.campaign_result = result.clone();
+            self.event("campaign_ended", result);
+        }
+    }
+    pub(super) fn campaign_tick(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        let Some(mut c) = self.campaign.take() else {
+            return;
+        };
+        c.forage.observe(s);
+        c.creative |= s.creative;
+        // A win screen can also be opened from the menu or developer controls.
+        // Require actual contact with a loaded exit aperture in this End visit.
+        let in_end = matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end");
+        if !s.in_world
+            || s.dead
+            || !in_end
+            || s.entities
+                .iter()
+                .any(|e| e.short_kind() == "ender_dragon" && e.alive && e.health != Some(0.))
+        {
+            c.exit_observed = None;
+        } else if (!s.screen_open || matches!(s.screen.as_deref(), Some("win" | "minecraft:win"))) && exit_contact(s, w)
+        {
+            c.exit_observed = Some(s.millis);
+        }
+        let win = s.in_world
+            && !s.dead
+            && s.screen_open
+            && in_end
+            && c.visited_end
+            && matches!(s.screen.as_deref(), Some("win" | "minecraft:win"))
+            && c.stages[c.index].s("goal") == Some("credits")
+            && c.exit_observed.is_some_and(|t| s.millis.saturating_sub(t) <= 3000);
+        c.visited_end |= s.in_world && !s.dead && !s.screen_open && in_end;
+        if s.in_world
+            && !s.dead
+            && !s.screen_open
+            && c.awaiting
+            && self.mission.is_some()
+            && matches!(self.nav_task, Some(NavTask::Mine { target: Some(_), .. }))
+            && self.nav.replans > 3
+        {
+            self.end_mission("target_stalled", s);
+        }
+        // Stop a scouting leg when a resource comes into reach or progress stalls.
+        if matches!(c.phase, "exploring" | "foraging" | "endgame")
+            && s.in_world
+            && !s.dead
+            && !s.screen_open
+            && self.nav_task.is_some()
+            && s.millis >= c.resurvey
+        {
+            let mut found = false;
+            if c.phase == "exploring"
+                && let Some(ids) = c
+                    .last
+                    .get("next")
+                    .and_then(|j| j.get("lookFor"))
+                    .and_then(Json::as_array)
+            {
+                'scan: for y in -2..=3 {
+                    for dx in -3..=3 {
+                        for dz in -3..=3 {
+                            let p = s.feet().offset(dx, y, dz);
+                            if let Some(b) = w.block(p)
+                                && ids
+                                    .iter()
+                                    .any(|id| id.as_str().is_some_and(|v| v.trim_start_matches("minecraft:") == b.id))
+                                && crate::clear_area::visible_target(w, s.eye(), p)
+                            {
+                                found = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            if found || self.nav.replans > 2 || s.millis > c.next + 12000 {
+                if !found {
+                    self.campaign_failure(&mut c, s, "navigation_stalled", &Json::obj().with("kind", "scout"));
+                }
+                self.nav.stop();
+                self.nav_task = None;
+            }
+            c.resurvey = s.millis + 600;
+        }
+        let reason = if c.creative {
+            Some("creative_detected")
+        } else if !s.in_world {
+            Some("world_left")
+        } else if s.millis >= c.deadline {
+            Some("timeout")
+        } else if win {
+            c.credits = true;
+            self.checkpoint(&mut c, s, Json::obj().with("screen", "win").with("exitPortal", true));
+            Some("completed")
+        } else if s.dead || c.death.is_some() {
+            self.recover_death(&mut c, s)
+        } else if s.screen_open
+            || s.menu.is_some()
+            || !s.pos.is_finite()
+            || s.millis < c.next
+            || self.extra.paused
+            || self.extra.busy()
+            || self.nav_task.is_some()
+            || self.combat.order.is_some()
+            || self.mission.is_some()
+            || self.eating.is_some()
+            || self.workshop.busy()
+            || self.reflexes.active.is_some()
+        {
+            None
+        } else {
+            self.campaign_plan(&mut c, s, w)
+        };
+        self.campaign = Some(c);
+        if let Some(reason) = reason {
+            self.end_campaign(reason, s);
+            self.stop_all(reason);
+        }
+    }
+    fn campaign_plan(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> Option<&'static str> {
+        c.next = s.millis + 300;
+        let stage = c.stages[c.index].clone();
+        let credits = stage.s("goal") == Some("credits");
+        if !c.entered {
+            for (key, skip) in [("when", false), ("unless", true)] {
+                if let Some(conditions) = stage.get(key).and_then(Json::as_array) {
+                    let Ok(check) = evaluate(s, w, &self.events, conditions) else {
+                        return Some("invalid_condition");
+                    };
+                    if check.b("passed") == Some(skip) {
+                        self.event(
+                            "campaign_stage_skipped",
+                            Json::obj()
+                                .with("stage", c.index)
+                                .with("guard", key)
+                                .with("result", check),
+                        );
+                        c.skipped.push(c.index);
+                        c.index += 1;
+                        c.phase = "planning";
+                        return (c.index == c.stages.len()).then_some("completed");
+                    }
+                }
+            }
+            c.entered = true;
+        }
+        if self.shelter_if_needed(c, s, w) {
+            return None;
+        }
+        if c.awaiting {
+            c.awaiting = false;
+            c.last = self.mission_status();
+            c.steps += c.last.i("steps").unwrap_or(0) as u32;
+            let finished = c.last.b("complete") == Some(true);
+            let mut next = c.last.get("next").cloned().unwrap_or(Json::Null);
+            // A dragon defeat can arrive after the child mission handed back
+            // an observation request. Re-read the event before scouting away.
+            if finished || credits && matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") {
+                if let Some(evidence) = verified(&stage, &c.last, s, w, &self.events) {
+                    if !credits {
+                        self.checkpoint(c, s, evidence);
+                        return (c.index == c.stages.len()).then_some("completed");
+                    }
+                    // Completed dragon missions no longer carry a "next".
+                    // Keep the separate End exit goal alive until credits appear.
+                    next = Json::obj().with("kind", "done");
+                    c.last.set("next", next.clone());
+                    c.last.set("phase", "dragon_defeated");
+                } else if finished {
+                    c.last.set("phase", "checkpoint_lost");
+                }
+            }
+            {
+                let reason = c.last.s("phase").unwrap_or("unknown").to_string();
+                let boundary = matches!(reason.as_str(), "dimension_changed" | "step_limit")
+                    || (reason == "dragon_defeated" && credits);
+                if c.attempts >= c.limit {
+                    if !boundary {
+                        self.campaign_failure(c, s, &reason, &next);
+                    }
+                    return Some("attempt_limit");
+                }
+                if matches!(reason.as_str(), "dimension_changed" | "step_limit") {
+                    c.phase = "replanning";
+                    return None;
+                }
+                let mut rejected = None;
+                let forage = matches!(next.s("kind"), Some("forage" | "select_food"))
+                    || (s.food <= 10 && !matches!(next.s("kind"), Some("done" | "dragon" | "escape")));
+                if (boundary || reason == "needs_assistance" || s.food <= 10)
+                    && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
+                {
+                    let action = if forage {
+                        c.forage.next(s, w)
+                    } else if next.s("kind") == Some("build_portal") {
+                        crate::portal::next(s, w)
+                    } else {
+                        c.endgame.next(s, w, &next)
+                    };
+                    if let Some((tool, args)) = action {
+                        let t = if tool == "walk" { "baritone.goto" } else { &tool };
+                        let r = self.call_inner(t, &args, s, w);
+                        c.last.set("action", t);
+                        c.last.set("reply", r.clone());
+                        if let Some(error) = r.s("error") {
+                            rejected = Some(error.to_string());
+                        } else {
+                            c.phase = if forage { "foraging" } else { "endgame" };
+                            return None;
+                        }
+                    }
+                }
+                // Mission handoffs that successfully started another controller
+                // are routine transitions, not failed attempts.
+                self.campaign_failure(
+                    c,
+                    s,
+                    rejected
+                        .as_deref()
+                        .unwrap_or(if boundary { "find_exit" } else { &reason }),
+                    &next,
+                );
+                if stage.s("failurePolicy") == Some("stop") {
+                    return Some("stage_failed");
+                }
+                if stage.i("retryLimit").is_some_and(|n| i64::from(c.stage_failures) > n) {
+                    return Some("retry_limit");
+                }
+                if stage.s("failurePolicy") == Some("retry") {
+                    c.phase = "retrying";
+                    return None;
+                }
+                if next.s("kind") == Some("make_room") {
+                    return Some("inventory_full");
+                }
+                if stage.b("explore").unwrap_or(true) {
+                    self.scout(c, s, w, &stage, &next);
+                    return None;
+                }
+                c.phase = "retrying";
+                return None;
+            }
+        }
+        if c.attempts >= c.limit {
+            return Some("attempt_limit");
+        }
+        c.attempts += 1;
+        let mut args = stage.with("pinnedGather", true);
+        if credits {
+            args.set("goal", "dragon");
+            if args.get("allowBreak").is_none() {
+                args.set("allowBreak", true);
+            }
+        }
+        if args.get("maxSteps").is_none() {
+            args.set("maxSteps", 256);
+        }
+        let r = self.mission_start(&args, s, w);
+        if r.get("error").is_some() {
+            c.last = r;
+            return Some("rejected");
+        }
+        c.awaiting = true;
+        c.phase = "mission";
+        None
+    }
+}
+
+fn nearest_tree(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    let origin = s.feet();
+    for r in 3i32..=17 {
+        for a in -r..r {
+            for (dx, dz) in [(r, a), (-r, -a), (a, -r), (-a, r)] {
+                for dy in [0, 3, -3, 6, -6] {
+                    let p = origin.offset(dx, dy, dz);
+                    if w.block(p).is_some_and(|b| {
+                        b.id.ends_with("_log") || matches!(b.id.as_str(), "warped_stem" | "crimson_stem")
+                    }) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn exit_contact(s: &Snapshot, w: &dyn BlockView) -> bool {
+    if !s.pos.is_finite() {
+        return false;
+    }
+    // The server fires the event when the player's hitbox intersects a portal,
+    // including an overlapping cell at the edge of the fountain.
+    let body = crate::geom::Aabb::entity(s.pos, 0.6, 1.8);
+    for y in [-1, 0, 1] {
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let p = s.feet().offset(x, y, z);
+                if crate::geom::Aabb::block(p).intersects(&body) && w.block(p).is_some_and(|b| b.id == "end_portal") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn verified(stage: &Json, mission: &Json, s: &Snapshot, w: &dyn BlockView, events: &EventStore) -> Option<Json> {
+    if stage.s("goal") == Some("route") {
+        let end = if stage.b("returnHome") == Some(true) {
+            mission.get("origin")?.clone()
+        } else {
+            Json::from(pos_arg(stage.get("waypoints")?.as_array()?.last()?)?.arr())
+        };
+        return (mission.i("remainingWaypoints") == Some(0) && end == Json::from(s.feet().arr()))
+            .then(|| Json::obj().with("arrived", end));
+    }
+    let mut args = stage.clone();
+    if stage.s("goal") == Some("credits") {
+        args.set("goal", "dragon");
+    }
+    let plan = crate::progression::plan(s, w, events, &args);
+    if plan.b("complete") != Some(true) {
+        return None;
+    }
+    let mut proof = plan.get("evidence")?.clone();
+    if let Some(item) = plan.s("item") {
+        proof.set("item", item);
+        proof.set("held", plan.i("held"));
+    }
+    Some(proof)
+}
+
+impl Brain {
+    fn checkpoint(&mut self, c: &mut Campaign, s: &Snapshot, evidence: Json) {
+        let record = Json::obj()
+            .with("stage", c.index)
+            .with("goal", c.stages[c.index].s("goal"))
+            .with("tick", s.tick)
+            .with("dimension", s.dimension.as_str())
+            .with("position", s.feet().arr())
+            .with("evidence", evidence);
+        self.event("campaign_checkpoint", record.clone());
+        c.checkpoints.push(record);
+        c.index += 1;
+        c.retries = 0;
+        c.stage_failures = 0;
+        c.entered = false;
+        c.last_failure.clear();
+        c.phase = "planning";
+    }
+
+    fn campaign_failure(&mut self, c: &mut Campaign, s: &Snapshot, reason: &str, next: &Json) {
+        let kind = next.s("kind").unwrap_or("unknown");
+        let signature = format!(
+            "{}:{reason}:{kind}:{}",
+            c.index,
+            next.get("observedAt").unwrap_or(&Json::Null)
+        );
+        c.retries = if c.last_failure == signature { c.retries + 1 } else { 1 };
+        c.last_failure = signature;
+        c.failure_count += 1;
+        c.stage_failures += 1;
+        // Re-read the world after a short delay. A refused action must not
+        // flood the socket, while a new observation should advance quickly.
+        c.next = s.millis.saturating_add(300u64 << c.retries.saturating_sub(1).min(3));
+        let record = Json::obj()
+            .with("stage", c.index)
+            .with("attempt", c.attempts)
+            .with("tick", s.tick)
+            .with("reason", reason)
+            .with("kind", kind)
+            .with("observedAt", next.get("observedAt").cloned())
+            .with("repeats", c.retries);
+        self.event("campaign_recovery", record.clone());
+        if c.failures.len() == 16 {
+            c.failures.pop_front();
+        }
+        c.failures.push_back(record);
+    }
+
+    fn recover_death(&mut self, c: &mut Campaign, s: &Snapshot) -> Option<&'static str> {
+        if !s.dead {
+            c.death = None;
+            c.next = s.millis + 1000;
+            c.phase = "reassessing";
+            self.event("campaign_revived", Json::obj().with("position", s.feet().arr()));
+            return None;
+        }
+        if c.death.is_none() {
+            if c.awaiting {
+                self.end_mission("death", s);
+                c.last = self.mission_status();
+                c.steps += c.last.i("steps").unwrap_or(0) as u32;
+                c.awaiting = false;
+            }
+            // The campaign is detached in campaign_tick. Withdraw all other
+            // orders before a possible respawn, including stale clicks.
+            self.stop_all("death");
+            c.forage = Default::default();
+            c.endgame = Default::default();
+            self.campaign_failure(c, s, "death", &Json::Null);
+            if c.max_respawns == 0 {
+                return Some("death");
+            }
+            if c.respawns >= c.max_respawns {
+                return Some("respawn_limit");
+            }
+            c.death = Some((s.millis, false));
+            c.phase = "awaiting_respawn";
+        }
+        let (since, sent) = c.death?;
+        let elapsed = s.millis.saturating_sub(since);
+        if elapsed >= 12000 {
+            return Some("respawn_timeout");
+        }
+        if elapsed >= 1000 && !sent && s.screen_open && matches!(s.screen.as_deref(), Some("death" | "minecraft:death"))
+        {
+            self.pending_respawn = true;
+            c.respawns += 1;
+            c.death = Some((since, true));
+            c.phase = "respawning";
+            self.event("campaign_respawn_requested", Json::obj().with("attempt", c.respawns));
+        }
+        None
+    }
+
+    fn shelter_if_needed(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if !c.shelter
+            || s.millis < c.shelter_after
+            || s.health > 10.
+            || s.food < 14
+            || !s.on_ground
+            || s.hurt_time > 0
+            || c.awaiting
+            || c.stages[c.index].b("allowPlace") == Some(false)
+        {
+            return false;
+        }
+        let threat = s
+            .entities
+            .iter()
+            .filter(|e| e.alive && e.hostile && !e.is_player)
+            .map(|e| e.pos.distance_sqr(s.pos))
+            .fold(f64::INFINITY, f64::min);
+        if !(36.0..=256.).contains(&threat) {
+            return false;
+        }
+        c.shelter_after = s.millis + 60_000;
+        let reply = self.call_inner("baritone.shelter", &Json::obj().with("timeoutSeconds", 30), s, w);
+        if let Some(code) = reply.s("error") {
+            self.campaign_failure(c, s, code, &Json::obj().with("kind", "shelter"));
+            return false;
+        }
+        c.last = Json::obj().with("action", "baritone.shelter").with("reply", reply);
+        c.phase = "sheltering";
+        c.next = s.millis + 1000;
+        true
+    }
+
+    fn scout(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, stage: &Json, next: &Json) {
+        let ids: Vec<_> = next
+            .get("lookFor")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .map(|id| id.trim_start_matches("minecraft:"))
+            .collect();
+        let allow_break = stage.b("allowBreak").unwrap_or(stage.s("goal") == Some("credits"));
+        let angle = c.heading as f64 * 2.3999632297;
+        c.heading += 1;
+        let span = stage.i("stride").unwrap_or(16).clamp(4, 64) as f64;
+        let origin = s.feet();
+        let mut goal = Goal::Xz {
+            x: origin.x + (angle.cos() * span).round() as i32,
+            z: origin.z + (angle.sin() * span).round() as i32,
+        };
+        let mut strategy = "change_bearing";
+        if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
+            // The fountain is on the central island. Looking for it should
+            // not send a tired player away toward the void.
+            goal = Goal::Xz { x: 0, z: 0 };
+            strategy = "find_fountain";
+        } else if next.s("kind") == Some("build_portal")
+            && let Some(p) = portal_site(s, w, c.heading)
+        {
+            goal = Goal::Block(p);
+            strategy = "relocate_portal";
+        } else if c.retries <= 2
+            && next.s("kind") == Some("gather")
+            && let Some(p) = alternate_face(s, w, next, c.retries)
+        {
+            goal = Goal::Block(p);
+            strategy = "change_mining_face";
+        } else if !c.heading.is_multiple_of(3)
+            && ids.iter().any(|id| id.ends_with("_log") || id.ends_with("_stem"))
+            && let Some(p) = nearest_tree(s, w)
+        {
+            goal = Goal::Xz { x: p.x, z: p.z };
+            strategy = "approach_trunk";
+        } else if let Some((target, action)) = resource_direction(s, w, &ids, allow_break, c.heading) {
+            goal = target;
+            strategy = action;
+        }
+        c.last.set("strategy", strategy);
+        match goal {
+            Goal::Block(p) | Goal::GetTo(p) => c.last.set("destination", p.arr()),
+            Goal::Xz { x, z } => c.last.set("destination", vec![x, z]),
+            Goal::YLevel(y) => c.last.set("targetY", y),
+            _ => {}
+        }
+        let precision = matches!(
+            strategy,
+            "relocate_portal" | "change_mining_face" | "approach_resource" | "find_fountain"
+        );
+        c.resurvey = s.millis + 800;
+        self.nav.start(
+            goal,
+            NavSettings {
+                allow_break: allow_break && !precision,
+                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision,
+                allow_water: false,
+                allow_parkour: false,
+                max_fall: 1,
+                avoid_hostiles: true,
+                max_nodes: 8000,
+                max_fruitless_replans: 3,
+                ..Default::default()
+            },
+        );
+        self.nav_task = Some(NavTask::Goto);
+        c.phase = "exploring";
+    }
+}
+
+fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down())
+        .is_some_and(|b| b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
+        && [p, p.up()].into_iter().all(|q| {
+            w.block(q)
+                .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
+        })
+}
+
+fn alternate_face(s: &Snapshot, w: &dyn BlockView, next: &Json, attempt: u32) -> Option<BlockPos> {
+    let [x, y, z] = next.get("observedAt")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+    if !w.block(p).is_some_and(|b| b.breakable() && !b.is_air() && !b.dangerous) {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for dy in [0, 1, -1] {
+            let q = p.offset(dx, dy, dz);
+            if q != s.feet()
+                && footing(w, q)
+                && crate::clear_area::visible_target(w, q.bottom_center().add(Vec3::new(0., 1.62, 0.)), p)
+            {
+                candidates.push(q);
+            }
+        }
+    }
+    candidates.sort_by_key(|q| q.dist_sqr(s.feet()));
+    candidates.get(attempt.saturating_sub(1) as usize).copied()
+}
+
+fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
+    // Match the builder's foundation and headroom without starting a build.
+    // Only inspect dry clearings, never mine or place during relocation.
+    let axes = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    for distance in [5, 8, 11] {
+        for j in 0..4 {
+            let (x, z) = axes[(heading as usize + j) % 4];
+            for dy in [0, 1, -1] {
+                let p = s.feet().offset(x * distance, dy, z * distance);
+                if !footing(w, p) {
+                    continue;
+                }
+                if (-1..=2).all(|side| {
+                    (1..=3).all(|ahead| {
+                        let q = p.offset(x * ahead - z * side, 0, z * ahead + x * side);
+                        footing(w, q) && (0..=5).all(|h| w.block(q.offset(0, h, 0)).is_some_and(|b| b.is_air()))
+                    })
+                }) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resource_direction(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ids: &[&str],
+    dig: bool,
+    heading: u32,
+) -> Option<(Goal, &'static str)> {
+    let diamond = ids
+        .iter()
+        .any(|v| matches!(*v, "diamond_ore" | "deepslate_diamond_ore"));
+    let obsidian = ids.contains(&"obsidian");
+    if !(diamond
+        || obsidian
+        || ids.iter().any(|v| {
+            matches!(
+                *v,
+                "gravel"
+                    | "stone"
+                    | "cobblestone"
+                    | "deepslate"
+                    | "dirt"
+                    | "netherrack"
+                    | "cobbled_deepslate"
+                    | "blackstone"
+            )
+        }))
+    {
+        return None;
+    }
+    let origin = s.feet();
+    // Bounded radial probe. Prefer exposed seams with a dry work position
+    // over digging blindly toward a deep column or stepping into a lava pool.
+    for r in [3, 5, 7, 10, 13] {
+        for n in 0..12 {
+            let angle = (n as f64 + heading as f64) * std::f64::consts::TAU / 12.;
+            let dx = (r as f64 * angle.cos()).round() as i32;
+            let dz = (r as f64 * angle.sin()).round() as i32;
+            for dy in [-1, 0, 1, -2, 2, -3] {
+                let p = origin.offset(dx, dy, dz);
+                if !w
+                    .block(p)
+                    .is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable() && !b.dangerous)
+                {
+                    continue;
+                }
+                if [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(x, z)| {
+                    let q = p.offset(x, 0, z);
+                    q != origin && footing(w, q) && !w.block(q.up().up()).is_some_and(|b| b.falls)
+                }) && [
+                    p.up(),
+                    p.down(),
+                    p.offset(1, 0, 0),
+                    p.offset(-1, 0, 0),
+                    p.offset(0, 0, 1),
+                    p.offset(0, 0, -1),
+                ]
+                .into_iter()
+                .all(|q| w.block(q).is_some_and(|b| !b.dangerous && !b.is_lava() && !b.falls))
+                {
+                    return Some((Goal::GetTo(p), "approach_resource"));
+                }
+            }
+        }
+    }
+    if dig
+        && (diamond || obsidian)
+        && !heading.is_multiple_of(4)
+        && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        && s.health >= 12.
+        && s.food >= 12
+        && s.on_ground
+        && footing(w, origin)
+        && s.inventory.iter().take(36).flatten().any(|it| {
+            matches!(it.short(), "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+                && it.durability_left().is_some_and(|uses| uses >= 24)
+        })
+    {
+        let depth = if diamond { -52 } else { -48 };
+        let y = (origin.y - 6).max(depth).max(w.min_y() + 6);
+        if y < origin.y {
+            return Some((Goal::YLevel(y), "descend_in_segments"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::{EntityInfo, Item};
+
+    fn fixture() -> (Brain, Snapshot, GridWorld) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        (Brain::new("qa", "session".into()), sim.snapshot(), sim.world)
+    }
+    fn goal(name: &str) -> Json {
+        Json::obj().with("goal", name)
+    }
+    fn resource(name: &str) -> Json {
+        goal("resource").with("item", name)
+    }
+    fn start(b: &mut Brain, s: &Snapshot, w: &GridWorld, args: Json) {
+        let r = b.call("agent.campaign_start", &args, s, w);
+        assert_eq!(r.b("active"), Some(true), "{r}");
+    }
+    fn tick(b: &mut Brain, s: &mut Snapshot, w: &GridWorld, ms: u64) -> Controls {
+        s.tick += 1;
+        s.millis += ms;
+        b.tick(s, w)
+    }
+    fn win(s: &mut Snapshot) {
+        s.screen_open = true;
+        s.screen = Some("win".into());
+    }
+    fn dead(s: &mut Snapshot) {
+        s.dead = true;
+        s.health = 0.;
+        s.screen_open = true;
+        s.screen = Some("death".into());
+    }
+
+    #[test]
+    fn mixed_branches_distinguish_skips_from_verified_goals() {
+        let (mut b, mut s, w) = fixture();
+        s.inventory[2] = Some(Item::new("apple", 3));
+        let has = |id: &str| vec![Json::obj().with("kind", "inventory").with("item", id)];
+        let stages = vec![
+            resource("diamond").with("when", has("emerald")),
+            resource("emerald").with("unless", has("apple")),
+            resource("apple").with("when", has("apple")).with("count", 3),
+        ];
+        start(&mut b, &s, &w, Json::obj().with("stages", stages));
+        for _ in 0..6 {
+            tick(&mut b, &mut s, &w, 350);
+        }
+        let result = b.campaign_status(&s);
+        assert_eq!(result.b("complete"), Some(true), "{result}");
+        assert_eq!(result.i("stage"), Some(3));
+        assert_eq!(result.get("skippedStages"), Some(&Json::from(vec![0, 1])));
+        let evidence = result.get("verifiedCheckpoints").unwrap().as_array().unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].get("evidence").unwrap().i("held"), Some(3));
+    }
+
+    #[test]
+    fn stock_must_still_exist_when_mission_hands_back_control() {
+        let (mut b, mut s, w) = fixture();
+        s.inventory[0] = Some(Item::new("bread", 1));
+        start(&mut b, &s, &w, resource("bread").with("failurePolicy", "stop"));
+        tick(&mut b, &mut s, &w, 1);
+        assert_eq!(b.mission_status().b("complete"), Some(true));
+        s.inventory[0] = None;
+        tick(&mut b, &mut s, &w, 400);
+        let r = b.campaign_status(&s);
+        assert_eq!(r.s("phase"), Some("stage_failed"), "{r}");
+        assert_eq!(r.b("complete"), Some(false));
+        assert_eq!(
+            r.get("recentFailures").unwrap().as_array().unwrap()[0].s("reason"),
+            Some("checkpoint_lost")
+        );
+    }
+
+    #[test]
+    fn route_requires_actual_arrival() {
+        let (mut b, mut s, w) = fixture();
+        let args = goal("route").with("waypoints", vec![Json::obj().with("x", 0).with("y", 64).with("z", 0)]);
+        start(&mut b, &s, &w, args.clone());
+        for _ in 0..6 {
+            tick(&mut b, &mut s, &w, 300);
+        }
+        assert_eq!(b.campaign_status(&s).b("complete"), Some(true));
+        s.pos.x += 2.;
+        assert!(verified(&args, &b.mission_status(), &s, &w, &b.events).is_none());
+    }
+
+    #[test]
+    fn reject_invalid_settings_or_conditional_credits() {
+        let (mut b, s, w) = fixture();
+        for args in [
+            goal("credits").with("unless", vec![Json::obj().with("kind", "health")]),
+            goal("credits").with("autoRespawn", "true"),
+            goal("credits").with("maxRespawns", 6),
+            goal("food").with("retryLimit", -1),
+            goal("food").with("retryLimit", 1.5),
+            goal("food").with("failurePolicy", "discard"),
+            goal("food").with("when", Json::arr()),
+            Json::obj().with("stages", vec![goal("credits"), goal("food")]),
+        ] {
+            assert_eq!(b.campaign_start(&args, &s, &w).s("error"), Some("invalid_arguments"));
+            assert!(b.campaign.is_none());
+        }
+    }
+
+    #[test]
+    fn false_credits_never_latch_or_complete() {
+        for case in [
+            "menu",
+            "wrong_dimension",
+            "live_dragon",
+            "no_portal",
+            "creative",
+            "stale",
+            "first_frame",
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            start(&mut b, &s, &w, goal("credits"));
+            s.dimension = "minecraft:the_end".into();
+            if case != "no_portal" {
+                w.set(s.feet(), "end_portal");
+            }
+            if case == "live_dragon" {
+                s.entities.push(EntityInfo {
+                    kind: "minecraft:ender_dragon".into(),
+                    alive: true,
+                    ..Default::default()
+                });
+            }
+            if case != "first_frame" {
+                tick(&mut b, &mut s, &w, 10);
+            }
+            win(&mut s);
+            match case {
+                "menu" => s.screen = Some("credits".into()),
+                "wrong_dimension" => s.dimension = "minecraft:overworld".into(),
+                "creative" => s.creative = true,
+                "stale" => {
+                    s.pos.x += 6.;
+                    s.millis += 4000;
+                }
+                _ => {}
+            }
+            tick(&mut b, &mut s, &w, 50);
+            let r = b.campaign_status(&s);
+            assert_eq!(r.b("complete"), Some(false), "{case} {r}");
+            assert_eq!(r.b("creditsSeen"), Some(false), "{case} {r}");
+        }
+    }
+
+    #[test]
+    fn defeat_is_only_an_exit_prompt_and_win_needs_portal_contact() {
+        let (mut b, mut s, mut w) = fixture();
+        s.dimension = "minecraft:the_end".into();
+        start(&mut b, &s, &w, goal("credits"));
+        tick(&mut b, &mut s, &w, 10);
+        b.event(
+            "target_defeated",
+            Json::obj().with(
+                "target",
+                Json::obj().with("type", "minecraft:ender_dragon").with("uuid", "42"),
+            ),
+        );
+        w.set(s.feet().offset(2, 0, 0), "end_portal");
+        for _ in 0..4 {
+            tick(&mut b, &mut s, &w, 350);
+            if b.nav_task.is_some() {
+                break;
+            }
+        }
+        let midway = b.campaign_status(&s);
+        assert_eq!(midway.b("complete"), Some(false));
+        assert_eq!(
+            midway.get("lastResult").unwrap().s("action"),
+            Some("baritone.goto"),
+            "{midway}"
+        );
+        s.pos.x += 2.;
+        tick(&mut b, &mut s, &w, 50);
+        win(&mut s);
+        tick(&mut b, &mut s, &w, 50);
+        let result = b.campaign_status(&s);
+        assert_eq!(result.b("complete"), Some(true), "{result}");
+        assert_eq!(result.b("creditsSeen"), Some(true));
+        assert_eq!(result.i("stage"), Some(1));
+        assert!(b.nav_task.is_none());
+    }
+
+    #[test]
+    fn operator_cannot_mark_campaign_complete_by_stopping_with_that_reason() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        tick(&mut b, &mut s, &w, 1);
+        b.stop_all("completed");
+        assert_eq!(b.campaign_status(&s).b("complete"), Some(false));
+    }
+
+    #[test]
+    fn respawn_is_opt_in_and_one_request_per_death() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        dead(&mut s);
+        assert!(!tick(&mut b, &mut s, &w, 10).respawn);
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("death"));
+        let (mut b, mut s, w) = fixture();
+        start(
+            &mut b,
+            &s,
+            &w,
+            goal("credits").with("autoRespawn", true).with("maxRespawns", 1),
+        );
+        tick(&mut b, &mut s, &w, 10);
+        dead(&mut s);
+        assert!(!tick(&mut b, &mut s, &w, 50).respawn);
+        assert!(b.nav_task.is_none() && b.mission.is_none());
+        assert!(tick(&mut b, &mut s, &w, 1000).respawn);
+        assert!(!tick(&mut b, &mut s, &w, 4000).respawn);
+        s.dead = false;
+        s.screen_open = false;
+        s.screen = None;
+        s.health = 20.;
+        tick(&mut b, &mut s, &w, 100);
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("reassessing"));
+        dead(&mut s);
+        assert!(!tick(&mut b, &mut s, &w, 1000).respawn);
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("respawn_limit"));
+    }
+
+    #[test]
+    fn death_with_wrong_screen_times_out_without_a_click() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits").with("autoRespawn", true));
+        dead(&mut s);
+        s.screen = Some("disconnected".into());
+        for ms in [1, 1500, 11000] {
+            assert!(!tick(&mut b, &mut s, &w, ms).respawn);
+        }
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("respawn_timeout"));
+    }
+
+    #[test]
+    fn repeated_scout_failure_obeys_budgets_and_backoff() {
+        let (mut b, mut s, w) = fixture();
+        start(
+            &mut b,
+            &s,
+            &w,
+            resource("oak_log").with("failurePolicy", "retry").with("retryLimit", 1),
+        );
+        for _ in 0..8 {
+            tick(&mut b, &mut s, &w, 400);
+        }
+        let result = b.campaign_status(&s);
+        assert_eq!(result.s("phase"), Some("retry_limit"), "{result}");
+        assert_eq!(result.i("attempts"), Some(2));
+        assert_eq!(result.i("repeatedFailures"), Some(2));
+        assert!(b.nav_task.is_none());
+        start(&mut b, &s, &w, resource("oak_log").with("maxAttempts", 1));
+        for _ in 0..3 {
+            tick(&mut b, &mut s, &w, 400);
+        }
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("attempt_limit"));
+    }
+
+    #[test]
+    fn after_failed_mining_approach_a_different_exposed_face() {
+        let (_, s, mut w) = fixture();
+        let p = s.feet().offset(2, 0, 0);
+        w.set(p, "stone");
+        w.set(p.offset(-1, 0, 0), "lava");
+        let hint = Json::obj().with("kind", "gather").with("observedAt", p.arr());
+        let a = alternate_face(&s, &w, &hint, 1).unwrap();
+        let b = alternate_face(&s, &w, &hint, 2).unwrap();
+        assert_ne!(a, b);
+        for q in [a, b] {
+            assert_ne!(q, p.offset(-1, 0, 0));
+            assert!(footing(&w, q));
+        }
+    }
+
+    #[test]
+    fn deep_scout_requires_health_food_tool_and_permission() {
+        let (_, mut s, w) = fixture();
+        let ids = ["diamond_ore", "deepslate_diamond_ore"];
+        assert!(resource_direction(&s, &w, &ids, true, 1).is_none());
+        s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+        assert!(resource_direction(&s, &w, &ids, false, 1).is_none());
+        assert!(matches!(
+            resource_direction(&s, &w, &ids, true, 1),
+            Some((Goal::YLevel(58), _))
+        ));
+        assert!(resource_direction(&s, &w, &ids, true, 4).is_none());
+        s.food = 3;
+        assert!(resource_direction(&s, &w, &ids, true, 1).is_none());
+        s.food = 20;
+        s.health = 5.;
+        assert!(resource_direction(&s, &w, &ids, true, 1).is_none());
+    }
+
+    #[test]
+    fn exposure_beats_descent_and_portal_relocation_needs_dry_space() {
+        let (_, s, mut w) = fixture();
+        let p = s.feet().offset(5, 0, 0);
+        for name in ["diamond_ore", "gravel", "obsidian", "dirt"] {
+            w.set(p, name);
+            assert!(matches!(resource_direction(&s,&w,&[name],false,1),Some((Goal::GetTo(q),_)) if q==p));
+        }
+        w.set(p.up(), "lava");
+        assert!(resource_direction(&s, &w, &["obsidian"], false, 1).is_none());
+        let dest = portal_site(&s, &w, 0).unwrap();
+        assert_ne!(dest, s.feet());
+        assert!(footing(&w, dest));
+        w.limit = 3;
+        assert!(portal_site(&s, &w, 0).is_none());
+    }
+
+    #[test]
+    fn proactive_shelter_needs_consent_materials_and_safe_distance() {
+        for (enabled, stock, distance, expected) in [
+            (false, 20, 9., false),
+            (true, 0, 9., false),
+            (true, 20, 2., false),
+            (true, 20, 9., true),
+        ] {
+            let (mut b, mut s, w) = fixture();
+            s.health = 8.;
+            if stock > 0 {
+                s.inventory[1] = Some(Item::new("cobblestone", stock));
+            }
+            s.entities.push(EntityInfo {
+                alive: true,
+                hostile: true,
+                pos: s.pos.add(Vec3::new(distance, 0., 0.)),
+                kind: "minecraft:zombie".into(),
+                ..Default::default()
+            });
+            start(&mut b, &s, &w, goal("credits").with("autoShelter", enabled));
+            tick(&mut b, &mut s, &w, 1);
+            let r = b.campaign_status(&s);
+            assert_eq!(r.s("phase") == Some("sheltering"), expected, "{r}");
+            if expected {
+                assert!(
+                    r.get("lastResult")
+                        .unwrap()
+                        .get("reply")
+                        .unwrap()
+                        .get("plan")
+                        .unwrap()
+                        .get("exit")
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn successful_forage_handoff_records_no_failure() {
+        let (mut b, mut s, mut w) = fixture();
+        s.food = 13;
+        w.set(s.feet().offset(2, 0, 0), "sweet_berry_bush[age=3]");
+        start(&mut b, &s, &w, goal("food"));
+        tick(&mut b, &mut s, &w, 10);
+        tick(&mut b, &mut s, &w, 350);
+        let r = b.campaign_status(&s);
+        assert_eq!(r.s("phase"), Some("foraging"), "{r}");
+        assert_eq!(r.i("failureCount"), Some(0));
+        assert_eq!(r.get("lastResult").unwrap().s("action"), Some("world.use_block"));
+    }
+
+    #[test]
+    fn alternate_mining_position_is_navigation_only() {
+        let (mut b, s, mut w) = fixture();
+        let p = s.feet().offset(3, 0, 0);
+        w.set(p, "stone");
+        let stage = resource("cobblestone")
+            .with("allowBreak", true)
+            .with("allowPlace", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj().with("phase", "needs_assistance");
+        let hint = Json::obj().with("kind", "gather").with("observedAt", p.arr());
+        for n in 1..=20 {
+            b.campaign_failure(&mut c, &s, "verification_failed", &hint);
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            if n <= 2 {
+                assert_eq!(c.last.s("strategy"), Some("change_mining_face"));
+                assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            } else {
+                assert_eq!(c.last.s("strategy"), Some("change_bearing"));
+            }
+        }
+        assert_eq!(c.failures.len(), 16);
+        assert_eq!(c.failure_count, 20);
+        assert_eq!(c.next, 2400);
+    }
+
+    #[test]
+    fn portal_move_does_not_authorize_placing_or_breaking_at_relocation_time() {
+        let (mut b, s, w) = fixture();
+        let stage = goal("credits");
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj().with("phase", "needs_assistance");
+        b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind", "build_portal"));
+        assert_eq!(c.last.s("strategy"), Some("relocate_portal"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+    }
+}
