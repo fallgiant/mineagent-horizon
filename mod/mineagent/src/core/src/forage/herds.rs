@@ -40,10 +40,18 @@ impl Detour {
             return None;
         }
         let limit = if s.food <= 10 { 42. } else { 64. };
+        let hungry = (7..=14).contains(&s.food)
+            && !s.inventory.iter().take(36).flatten().any(|i| {
+                i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some()
+            });
         let mut herd = hunt_candidates(s, w, 22.0..=limit, can_cook);
         herd.retain(|(e, _, _)| {
-            matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken")
-                && (e.pos.y - s.pos.y).abs() <= 8.
+            (matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken")
+                || (hungry
+                    && e.short_kind() == "rabbit"
+                    && e.pos.distance_sqr(s.pos) <= 36. * 36.
+                    && line_of_sight(w, s.eye(), e.eye())))
+                && (e.pos.y - s.pos.y).abs() <= if hungry { 16. } else { 8. }
                 && !roofed(w, e.pos.block())
         });
         // Use the same flat-ground cost as the A* heuristic on long surveys.
@@ -51,9 +59,17 @@ impl Detour {
         let ctx = dry_context(w);
         let mut plans = 0;
         for &(animal, _, _) in &herd {
-            if !herd.iter().any(|(other, _, _)| {
-                other.id != animal.id && other.pos.distance_sqr(animal.pos) <= 14. * 14.
-            }) {
+            // A single adult pig, cow or sheep is worth approaching on an
+            // empty stomach. Use only a short walking leg, with no attack
+            // until the normal local hunt has rechecked the animal and site.
+            let single = hungry
+                && animal.pos.distance_sqr(s.pos) <= 48. * 48.
+                && matches!(animal.short_kind(), "cow" | "pig" | "sheep" | "rabbit");
+            if !single
+                && !herd.iter().any(|(other, _, _)| {
+                    other.id != animal.id && other.pos.distance_sqr(animal.pos) <= 14. * 14.
+                })
+            {
                 continue;
             }
             plans += 1;
@@ -61,7 +77,7 @@ impl Detour {
                 break;
             }
             let goal = crate::path::Goal::Block(animal.pos.block());
-            let route = crate::path::plan(&ctx, s.feet(), &goal, 900);
+            let route = crate::path::plan(&ctx, s.feet(), &goal, if hungry { 1600 } else { 900 });
             if route.moves.len() > (s.pos.distance(animal.pos) as usize + 10)
                 || !safe_route(s, w, &route)
                 || route.moves.iter().any(|m| {

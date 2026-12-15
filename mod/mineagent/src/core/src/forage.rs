@@ -266,6 +266,24 @@ fn same_id(a: &str, b: &str) -> bool {
         .eq(b.bytes().filter(|c| *c != b'-').map(normalize))
 }
 
+// A hillside can have a genuine one-step descent beside the animal.
+// Require a broad lower tread and a dry runout, never an isolated hole,
+// a second drop, a low ceiling or an unsupported lip.
+fn grazing_step(w: &dyn BlockView, origin: BlockPos, x: i32, z: i32) -> bool {
+    let q = origin.offset(x, 0, z);
+    if safe(w, q) || (w.block(q).is_some_and(|b| b.full() && b.standable()) && safe(w, q.up())) {
+        return true;
+    }
+    let lower = q.down();
+    let pad = |p: BlockPos| {
+        safe(w, p)
+            && w.block(p.down()).is_some_and(|b| b.full() && !b.falls && !b.id.ends_with("_leaves"))
+            && w.block(p.up().up()).is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+    };
+    pad(lower) && pad(lower.offset(x, 0, z))
+        && pad(lower.offset(z, 0, -x)) && pad(lower.offset(-z, 0, x))
+}
+
 fn hunt_candidates<'a>(
     s: &'a Snapshot,
     w: &dyn BlockView,
@@ -297,9 +315,7 @@ fn hunt_candidates<'a>(
                                 && other.pos.distance_sqr(e.pos) < 16.)
                 })
                 || [(0, 1), (0, -1), (1, 0), (-1, 0)].iter().any(|&(x, z)| {
-                    let q = e.pos.block().offset(x, 0, z);
-                    // A raised grass step is safe. A hole or a lava lip is not.
-                    !safe(w, q) && !(w.block(q).is_some_and(|b| b.full() && b.standable()) && safe(w, q.up()))
+                    !grazing_step(w, e.pos.block(), x, z)
                 })
             {
                 return None;
@@ -570,6 +586,13 @@ impl Forage {
             self.bearing = Some(q.bottom_center().sub(origin.bottom_center()).horizontal().normalize());
             return self.issue_leg(origin, q);
         }
+        // Empty, snow-covered ridges can keep a hungry explorer climbing
+        // toward goats (no meat in 26.3). Prefer accessible pasture below
+        // when no food-bearing animal already guides the survey.
+        let snowy = coverage.is_none() && s.food <= 14 && origin.y >= 96
+            && [origin, origin.down()].into_iter().any(|p| {
+                w.block(p).is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block"))
+            });
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
         let can_cook = self.can_cook_chicken(s);
@@ -648,6 +671,12 @@ impl Forage {
                         // Prefer traversing a contour to repeated jumps up
                         // steep ridges, particularly on a depleted food bar.
                         cost += f64::from(dy.max(0)) * if s.food <= 14 { 13. } else { 6. };
+                    }
+                    if snowy && herd.is_none() {
+                        cost += f64::from(dy) * 14.;
+                        if matches!(floor.id.as_str(), "grass_block" | "podzol") {
+                            cost -= 100.;
+                        }
                     }
                     if let Some(animal) = herd {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
@@ -1278,6 +1307,112 @@ mod tests {
         assert!(f.hunt_available(&s, &w));
         s.entities.clear();
         assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn a_hungry_walker_can_reach_a_lone_adult_above_the_snow_line() {
+        let (mut s, mut w) = fixture();
+        s.food = 14;
+        s.pos.y = 119.;
+        w.ground = 119;
+        let mut pig = entity("pig", 15, 42);
+        pig.height = 0.9;
+        pig.pos.y = 133.;
+        s.entities.push(pig);
+        for x in 2..=48 {
+            let y = 119 + (x / 2).min(14);
+            for z in -4..=4 {
+                for level in 119..y {
+                    w.set(BlockPos::new(x, level, z), "dirt");
+                }
+                w.set(BlockPos::new(x, y, z), "snow[layers=1]");
+            }
+        }
+        let mut f = Forage::default();
+        let (action, args) = f.next(&s, &w).unwrap();
+        assert_eq!(action, "baritone.goto");
+        assert!((7..=14).contains(&args.i("x").unwrap()));
+        assert!(args.i("y").unwrap() > 119);
+        for k in ["allowBreak", "allowPlace", "allowParkour", "allowWater", "allowSprint"] {
+            assert_eq!(args.b(k), Some(false));
+        }
+        assert!(f.next(&s, &w).is_none()); // repeated leg at the same origin
+        s.food = 20;
+        assert!(decision(&s, &w).is_none());
+        s.food = 14;
+        s.entities[0].custom_named = true;
+        assert!(decision(&s, &w).is_none());
+        s.entities[0].custom_named = false;
+        s.entities[0].kind = "minecraft:goat".into();
+        assert!(decision(&s, &w).is_none());
+    }
+
+    #[test]
+    fn lone_food_walk_needs_safe_loaded_ground_and_rechecks_on_arrival() {
+        let (mut s, mut w) = fixture();
+        s.food = 14;
+        s.entities = vec![entity("cow", 5, 44)];
+        assert_eq!(decision(&s, &w).unwrap().0, "baritone.goto");
+        w.limit = 39;
+        assert!(decision(&s, &w).is_none());
+        w.limit = 50;
+        for z in -50..=50 {
+            w.set(BlockPos::new(17, 63, z), "powder_snow");
+        }
+        assert!(decision(&s, &w).is_none());
+        w.blocks.clear();
+        s.entities = vec![entity("rabbit", 9, 35)];
+        s.entities[0].width = 0.4;
+        s.entities[0].height = 0.5;
+        assert_eq!(decision(&s, &w).unwrap().0, "baritone.goto");
+        w.set(BlockPos::new(15, 65, 0), "stone");
+        assert!(decision(&s, &w).is_none());
+        s.pos.x = 32.5;
+        s.entities[0].custom_named = true;
+        assert!(decision(&s, &w).is_none());
+    }
+
+    #[test]
+    fn broad_grazing_step_is_distinct_from_a_pit_or_second_drop() {
+        let (mut s, mut w) = fixture();
+        s.entities = vec![entity("pig", 3, 4)];
+        for x in 3..=5 {
+            for z in 1..=2 {
+                w.set(BlockPos::new(x, 63, z), "air");
+            }
+        }
+        assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+        for id in ["air", "magma_block", "powder_snow", "lava"] {
+            w.set(BlockPos::new(4, 62, 2), id);
+            assert!(decision(&s, &w).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn hungry_snow_survey_prefers_lower_pasture_over_an_empty_ridge() {
+        let (mut s, mut w) = fixture();
+        s.food = 14;
+        s.pos.y = 120.;
+        w.ground = 120;
+        for x in -20..=20 {
+            for z in -20..=20 {
+                let y = 120 + x / 5;
+                if x < 0 {
+                    for level in y..120 {
+                        w.set(BlockPos::new(x, level, z), "air");
+                    }
+                } else {
+                    for level in 120..y {
+                        w.set(BlockPos::new(x, level, z), "snow_block");
+                    }
+                }
+                w.set(BlockPos::new(x, y - 1, z), if x < -10 { "grass_block" } else { "snow_block" });
+            }
+        }
+        s.entities = vec![entity("goat", 3, 14)];
+        s.entities[0].pos.y = 122.;
+        let step = Forage::default().frontier(&s, &w, 0, 16., None).unwrap();
+        assert!(step.x < -10 && step.y < 120, "{step:?}");
     }
 
     #[test]
