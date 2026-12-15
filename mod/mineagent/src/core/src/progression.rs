@@ -553,6 +553,85 @@ impl<'a> Survey<'a> {
         )
     }
 
+    // Keep the same pick eligibility and three-use reserve as prospecting.
+    // A second worn tool contributes only the cuts it can actually perform.
+    fn ore_trip(&self, next: &Json) -> Option<(u8, u32)> {
+        if next.s("kind") != Some("scout") || next.b("seekLake") == Some(true) { return None; }
+        let ids = next.get("lookFor")?.as_array()?;
+        let tier = if ids.iter().any(|id| id.as_str() == Some("diamond_ore")) { 3 }
+            else if ids.iter().any(|id| id.as_str() == Some("iron_ore")) { 2 }
+            else { return None };
+        let uses = self.s.inventory.iter().take(36).flatten()
+            .filter(|it| it.count > 0 && pick_tier(it.short()) >= tier)
+            .map(|it| it.durability_left().unwrap_or(40).saturating_sub(3)).sum();
+        Some((tier, uses))
+    }
+
+    // Only improve the next long descent with supplies already here. Never
+    // start a separate survey, manufacture a station or delay a local vein.
+    fn departure(&mut self, next: &Json) -> Option<Json> {
+        let (tier, uses) = self.ore_trip(next)?;
+        let s = self.s;
+        let feet = s.feet();
+        let depth = feet.y - if tier == 2 { 16 } else { -52 };
+        let finishing_lake = tier == 2 && self.survey_lakes && s.count("shield") > 0
+            && s.count("iron_chestplate") > 0
+            && self.lake_iron().saturating_sub(s.count("iron_ingot") + s.count("raw_iron")) <= 3;
+        if depth < 12 || tier == 2 && feet.y >= 120 || uses == 0 || finishing_lake
+            || next.i("nearbyMatches").unwrap_or(0) > 0
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.screen_open
+            || s.menu.is_some() || s.vehicle.is_some() || s.using_item || s.health < 16.
+            || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 2
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+        { return None; }
+        let depth = depth as u32;
+        if s.food < 18 && self.nutrition > 0 {
+            return Some(self.provision());
+        }
+
+        let stock = |id: &str| s.inventory.iter().take(36).flatten()
+            .filter(|it| it.short() == id).map(|it| it.count).sum::<u32>();
+        // Budget a meal for each direction on longer flights. Raw food
+        // does not count twice, and chicken is never a ready meal.
+        let ready: u32 = self.stock.iter().filter(|(id, _)| !COOK.iter().any(|&(raw, _)| short(id) == raw))
+            .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum();
+        let meals = (TRAVEL_MINIMUM + 2 * depth.div_ceil(16)).min(FOOD_RESERVE);
+        let fuel = stock("coal") + stock("charcoal");
+        if ready < meals && self.can_cast && uses > 12 && stock("furnace") > 0
+            && stock("raw_iron") == 0 && fuel > 1
+            && let Some(&(raw, cooked)) = COOK.iter().find(|(raw, _)| stock(raw) > 0)
+            && workshop::station_site(s, self.world, &[]).is_some()
+        {
+            let n = (meals - ready).div_ceil(food_value(cooked)?.0).min(stock(raw)).min(8);
+            let fuel_id = if stock("coal") >= stock("charcoal") { "coal" } else { "charcoal" };
+            // Explicitly keep sticks/boards and at least one iron batch's
+            // fuel. A private furnace consumes one whole coal for <=8.
+            let mut meal = self.smelt(raw, cooked, n);
+            if meal.s("tool") == Some("furnace.smelt") {
+                meal.get_mut("arguments")?.set("fuel", normalize(fuel_id));
+                return Some(meal.with("reason", "Cook carried food for the descent and return with spare fuel."));
+            }
+        }
+
+        // A four-step descent cuts up to twelve cells. Allow one repaired
+        // tread per eight levels on return, and carry one log unexpanded.
+        let cuts = 3 * (depth + depth.div_ceil(8));
+        let handles = u32::from(uses < cuts && stock("stick") < 2) * 2;
+        let table = u32::from(stock("crafting_table") == 0) * 4;
+        let shield = u32::from(s.count("shield") == 0) * 6;
+        let furnace = if tier == 2 && fuel == 0 { 6 } else { 0 };
+        let boards = self.count("planks") + self.count("log") * 4;
+        if boards >= handles + table + shield + furnace + 4
+            || !self.world.block(feet.down()).is_some_and(|b| b.standable() && !b.falls && !b.is_water())
+        { return None; }
+        let log = self.gather(LOGS, "log");
+        let [x, y, z] = log.get("observedAt")?.as_array()?.as_slice() else { return None };
+        let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+        (p.y >= feet.y && p.dist_sqr(feet) <= 16 && interact::exposed_hit(self.world, s.eye(), p).is_some())
+            .then(|| log.with("reason", "Take reachable timber for tools, equipment, fuel and return repairs."))
+    }
+
     // The ordinary fuel score may prefer both remaining sticks to a
     // whole coal for one ingot. Preserve handles when a different stack
     // already covers this exact batch. Never request another fuel trip.
@@ -596,13 +675,7 @@ impl<'a> Survey<'a> {
             || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) < 100.)
         { return; }
-        let Some(ids) = next.get("lookFor").and_then(Json::as_array) else { return };
-        let tier = if ids.iter().any(|id| id.as_str() == Some("diamond_ore")) { 3 }
-            else if ids.iter().any(|id| id.as_str() == Some("iron_ore")) { 2 }
-            else { return };
-        let uses: u32 = s.inventory.iter().take(36).flatten()
-            .filter(|it| it.count > 0 && pick_tier(it.short()) >= tier)
-            .map(|it| it.durability_left().unwrap_or(40).saturating_sub(3).min(40)).sum();
+        let Some((_, uses)) = self.ore_trip(next) else { return };
         if (1..=36).contains(&uses)
             && let Some(r) = workshop::find_recipe(s, "stick")
             && r.fits_2x2() && r.result_count == 4 && r.ingredients.len() == 2
@@ -1611,11 +1684,16 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else {
         ("eyes", survey.eyes(target))
     };
+    let fresh_miner = goal == "dragon" && dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
+        && matches!(survey.tier, 2 | 3)
+        && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player);
     // Carry fuel, replacement handles and a shield's worth of timber before
     // leaving a tree. Only take already reachable logs, never start a second
     // wood survey in place of an active search for food or a needed tool.
     if goal == "dragon" && dim == "overworld" && survey.dig && survey.tier >= 1
         && s.food >= 16 && next.s("kind") == Some("scout")
+        && !(fresh_miner && survey.ore_trip(&next).is_some())
         && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
             ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
         && survey.count("planks") + survey.count("log")*4
@@ -1656,20 +1734,20 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         stage = "shortcut";
         next = step;
     }
-    if goal == "dragon" && dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
-        && matches!(survey.tier, 2 | 3)
-        && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
-        && !s.entities.iter().any(|e| e.is_player)
-    {
+    if fresh_miner {
         // An optional preparation must not repeatedly replace a mining
         // handoff after the client refused an earlier craft.
         if next.s("kind") != Some("scout") || !events.events.iter().rev()
             .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
                 && s.millis.saturating_sub(e.at_ms) < 90_000)
             .any(|e| e.kind == "mission_ended"
-                && e.data.get("next").is_some_and(|n| n.b("handleReserve") == Some(true)))
+                && e.data.get("next").is_some_and(|n| n.b("handleReserve") == Some(true)
+                    || n.b("departureSupply") == Some(true)))
         {
             survey.reserve_handles(&mut next);
+            if let Some(step) = survey.departure(&next) {
+                next = step.with("departureSupply", true);
+            }
         }
     }
     let achieved = match goal {
@@ -2029,6 +2107,80 @@ mod tests {
         let plan = go(&s, &GridWorld::flat(), resource("crafting_table", 1));
         assert_eq!(next(&plan).s("kind"), Some("recipe_cycle"));
     }
+    #[test]
+    fn departure_reserves_iron_fuel_and_verifies_cooked_meals_without_gathering() {
+        let w = GridWorld::flat();
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("beef", 3), ("coal", 2), ("furnace", 1), ("stick", 2)]);
+        let a = mining("dragon").with("freshWorld", true);
+        let proposed = go(&s, &w, a.clone());
+        let meal = next(&proposed);
+        assert_eq!(meal.b("departureSupply"), Some(true), "{proposed}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("fuel"), Some("minecraft:coal"));
+        assert_eq!(job.i("count"), Some(2));
+        assert_eq!(job.s("output"), Some("minecraft:cooked_beef"));
+        assert_eq!(meal.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+        let mut events = EventStore::new("qa".into());
+        events.push("mission_ended", 0, Json::obj().with("next", meal.clone()));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
+        for (slot, item) in [(2, ("coal", 1)), (3, ("dirt", 1)), (5, ("cooked_beef", 2)),
+                             (5, ("raw_iron", 1)), (5, ("cooked_chicken", 3))] {
+            let mut other = s.clone();
+            other.inventory[slot] = Some(Item::new(item.0, item.1));
+            assert_ne!(next(&go(&other, &w, a.clone())).b("departureSupply"), Some(true), "{item:?}");
+        }
+        s.food = 16;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("tool"), Some("player.eat"));
+        s.food = 20;
+        for i in 5..36 { s.inventory[i] = Some(Item::new("dirt", 64)); }
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn departure_skips_short_iron_searches_and_budgets_the_deeper_diamond_route() {
+        let mut w = GridWorld::flat();
+        w.ground = 24;
+        let mut s = snapshot(&[("iron_pickaxe", 1), ("bread", 2), ("coal", 2),
+            ("furnace", 1), ("chicken", 3), ("stick", 2)]);
+        s.pos.y = 24.;
+        let mut survey = Survey::new(&s, &w);
+        survey.can_cast = true;
+        let scout = |id: &str| Json::obj().with("kind", "scout").with("lookFor", vec![id]);
+        assert!(survey.departure(&scout("iron_ore")).is_none());
+        let meal = survey.departure(&scout("diamond_ore")).unwrap();
+        let args = meal.get("arguments").unwrap();
+        assert_eq!(args.s("output"), Some("minecraft:cooked_chicken"));
+        assert_eq!(args.i("count"), Some(1));
+        survey.can_cast = false;
+        assert!(survey.departure(&scout("diamond_ore")).is_none());
+    }
+
+    #[test]
+    fn departure_budgets_timber_for_return_repairs_only_on_long_surveys() {
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(2, 64, 0), "oak_log");
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("bread", 4), ("crafting_table", 1),
+            ("shield", 1), ("oak_log", 1), ("coal", 1), ("stick", 2)]);
+        let a = mining("dragon").with("freshWorld", true);
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        s.inventory[6] = None;
+        // At 48 levels above the iron band, the current pick cannot cover
+        // the full three-cut descent plus repairs. A second pick can.
+        let result = go(&s, &w, a.clone());
+        assert_eq!(next(&result).s("kind"), Some("gather"), "{result}");
+        assert_eq!(next(&result).b("departureSupply"), Some(true));
+        s.inventory[6] = Some(Item::new("stone_pickaxe", 1));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+        s.inventory[6] = None;
+        w.set(BlockPos::new(-2,64,0), "iron_ore");
+        let local = go(&s, &w, a);
+        assert_eq!(next(&local).get("observedAt"), Some(&Json::from([-2,64,0])));
+        let mut hint = Json::obj().with("kind", "scout").with("lookFor", vec!["iron_ore"]);
+        assert!(Survey::new(&s, &w).departure(&hint.clone().with("seekLake", true)).is_none());
+        hint.set("nearbyMatches", 1);
+        assert!(Survey::new(&s, &w).departure(&hint).is_none());
+    }
+
     #[test]
     fn fresh_ore_scout_prepares_one_batch_only_for_a_worn_last_pick() {
         let mut s = snapshot(&[("stone_pickaxe", 1), ("bread", 4), ("oak_planks", 2)]);
