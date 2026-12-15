@@ -286,10 +286,10 @@ fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     if open.is_empty() { dig } else { open }
 }
 
-// A direct eye ray down a hollow trunk does not prove we can collect
-// the result. Pickup navigation permits only a one-block descent. Keep
+// A ray down a hollow trunk or quarry does not prove we can collect
+// the drop. Pickup navigation permits only a one-block descent. Keep
 // a dry side exit at item height or verify a reversible step into the cut.
-fn timber_reach(w: &dyn BlockView, t: BlockPos, p: BlockPos) -> bool {
+fn pickup_reach(w: &dyn BlockView, t: BlockPos, p: BlockPos) -> bool {
     let open = |q| w.block(q).is_some_and(|b| {
         b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None
     });
@@ -301,9 +301,9 @@ fn timber_reach(w: &dyn BlockView, t: BlockPos, p: BlockPos) -> bool {
         && (p.y == t.y || (p.y == t.y + 1 && open(t.up()) && open(t.up().up()) && open(p.up().up())))
 }
 
-fn timber_stances(w: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
+fn pickup_stances(w: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     let mut open = stances(w, t, false);
-    open.retain(|g| matches!(g, Goal::Block(p) if timber_reach(w, t, *p)));
+    open.retain(|g| matches!(g, Goal::Block(p) if pickup_reach(w, t, *p)));
     if !open.is_empty() || !allow_break {
         return open;
     }
@@ -311,7 +311,7 @@ fn timber_stances(w: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal
     // create the missing tread. Never remove the current support.
     for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
         let q = t.offset(x,1,z);
-        if timber_reach(w,t,q)
+        if pickup_reach(w,t,q)
             && w.block(q).is_some_and(|b| matches!(b.id.as_str(),
                 "dirt" | "grass_block" | "coarse_dirt" | "podzol" | "rooted_dirt" | "stone"))
             && dry_cut(w,q)
@@ -321,6 +321,28 @@ fn timber_stances(w: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal
         }
     }
     open
+}
+
+// The first stone may be the floor of a narrow stair. If all visible
+// ledges are too high, allow the route planner to price a side pocket
+// level with the drop. Only plain, dry cover may be removed, never the
+// target or current support. Recheck the actual stance before the swing.
+fn quarry_stances(w: &dyn BlockView, t: BlockPos, settings: &NavSettings) -> Vec<Goal> {
+    let mut goals = pickup_stances(w, t, settings.allow_break);
+    if goals.is_empty() && settings.allow_break {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let side = t.offset(dx,0,dz);
+            if pickup_reach(w,t,side) && [side,side.up()].into_iter().all(|q| {
+                w.block(q).is_some_and(|b| !b.dangerous && b.fluid == crate::blocks::Fluid::None
+                    && (b.passable() || (matches!(b.id.as_str(), "stone" | "dirt" | "andesite"
+                        | "granite" | "diorite" | "deepslate" | "tuff" | "grass_block")
+                        && !settings.no_break.iter().any(|r| r.contains(q)) && dry_cut(w,q))))
+            }) {
+                goals.push(Goal::Block(side));
+            }
+        }
+    }
+    goals
 }
 
 pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
@@ -379,10 +401,14 @@ impl Brain {
         // A moving eye can see through a one-tick gap in the leaves. Let
         // the chosen stance finish instead of stopping and restarting a path.
         let walking_to_stance = self.nav.active() && matches!(self.nav.goal, Some(Goal::Any(_)));
-        let low_timber = self.mission.is_some() && t.y < s.feet().y
-            && world.block(t).is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"));
+        let low = self.mission.is_some() && t.y < s.feet().y;
+        let block = low.then(|| world.block(t)).flatten();
+        let low_timber = block.as_ref().is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"));
+        let low_stone = block.is_some_and(|b| matches!(b.id.as_str(),
+            "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate" | "blackstone"));
+        let needs_step = low_timber || low_stone;
         if !walking_to_stance
-            && (!low_timber || timber_reach(world, t, s.feet()))
+            && (!needs_step || pickup_reach(world, t, s.feet()))
             && s.on_ground
             && support != t
             && world.block(support).is_some_and(|b| b.standable())
@@ -453,13 +479,14 @@ impl Brain {
             let mut settings = self.nav.settings.clone();
             let mut goals = match self.nav.goal.take() {
                 Some(Goal::Any(previous)) => previous,
-                _ if low_timber => timber_stances(world, t, settings.allow_break),
+                _ if low_stone => quarry_stances(world, t, &settings),
+                _ if low_timber => pickup_stances(world, t, settings.allow_break),
                 _ => stances(world, t, settings.allow_break),
             };
-            if low_timber {
+            if needs_step {
                 settings.max_fall = 1;
                 settings.allow_place = false;
-                goals.retain(|g| matches!(g, Goal::Block(p) if timber_reach(world, t, *p)));
+                goals.retain(|g| matches!(g, Goal::Block(p) if pickup_reach(world, t, *p)));
             }
             goals.retain(|g| !g.is_in_goal(s.feet()));
             if goals.is_empty() {
@@ -852,6 +879,59 @@ mod tests {
     }
 
     #[test]
+    fn quarry_pin_needs_a_reversible_pickup_before_breaking_from_above() {
+        for depth in [2,3] {
+            let mut w = GridWorld::flat();
+            let t = BlockPos::new(0,64-depth,0);
+            for y in t.y+1..64 { w.set(BlockPos::new(0,y,0),"air"); }
+            let mut sim = Sim::new(w, Vec3::new(1.3,64.,0.5));
+            sim.give(0,"minecraft:stone_pickaxe",1);
+            let mut s = sim.snapshot();
+            s.crosshair = Some(Crosshair::Block { pos:t, face:[0,1,0] });
+            assert!(exposed_hit(&sim.world,s.eye(),t).is_some());
+            let mut b = Brain::new("test", "epoch".into());
+            b.mission_start(
+                &Json::obj().with("goal","route").with("waypoints",vec![Json::obj().with("pos",t.arr())]),
+                &s,&sim.world,
+            );
+            assert!(b.mission.is_some());
+            let settings = NavSettings { allow_break:false, ..Default::default() };
+            assert!(quarry_stances(&sim.world,t,&settings).is_empty());
+            b.nav.start(Goal::GetTo(t),settings);
+            assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
+            let side = t.offset(-1,1,0);
+            for y in side.y..64 { sim.world.set(BlockPos::new(-1,y,0),"air"); }
+            if depth == 3 { sim.world.set(BlockPos::new(-1,63,1),"air"); }
+            b.nav.start(Goal::GetTo(t),NavSettings { allow_break:false, ..Default::default() });
+            assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
+            assert!(matches!(&b.nav.goal,Some(Goal::Any(goals)) if goals.iter().any(|g| g.is_in_goal(side))));
+            b.nav.stop();
+            s.pos = side.bottom_center();
+            assert!(b.mine_block(&s,&sim.world,t).attack_hold);
+            sim.world.set(t.down(),"air");
+            assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
+        }
+    }
+
+    #[test]
+    fn quarry_side_pocket_checks_permission_protection_and_fluid() {
+        let mut w = GridWorld::flat();
+        let t = BlockPos::new(0,61,0);
+        let side = t.offset(1,0,0);
+        let mut settings = NavSettings { allow_break:false, ..Default::default() };
+        let allowed = |w: &GridWorld, settings: &NavSettings|
+            quarry_stances(w,t,settings).iter().any(|g| g.is_in_goal(side));
+        assert!(!allowed(&w,&settings));
+        settings.allow_break = true;
+        assert!(allowed(&w,&settings));
+        settings.no_break.push(Region::new(side,side));
+        assert!(!allowed(&w,&settings));
+        settings.no_break.clear();
+        w.set(side.offset(1,0,0),"water");
+        assert!(!allowed(&w,&settings));
+    }
+
+    #[test]
     fn pin_at_the_bottom_of_a_trunk_needs_a_collectable_side_step() {
         let mut w = GridWorld::flat();
         let t = BlockPos::new(0, 62, 0);
@@ -861,7 +941,7 @@ mod tests {
         let mut s = sim.snapshot();
         s.crosshair = Some(Crosshair::Block { pos:t, face:[0,1,0] });
         assert!(exposed_hit(&sim.world, s.eye(), t).is_some());
-        assert!(timber_stances(&sim.world,t,false).is_empty());
+        assert!(pickup_stances(&sim.world,t,false).is_empty());
         let mut b = Brain::new("test", "epoch".into());
         b.mission_start(
             &Json::obj().with("goal","route").with("waypoints",vec![Json::obj().with("pos", t.arr())]),
@@ -876,7 +956,7 @@ mod tests {
         // collection route. Recheck the cut when the player reaches it.
         let side = t.offset(-1,1,0);
         sim.world.set(side,"air");
-        let goals = timber_stances(&sim.world,t,false);
+        let goals = pickup_stances(&sim.world,t,false);
         assert_eq!(goals.len(),1);
         assert!(goals[0].is_in_goal(side));
         b.nav.start(Goal::GetTo(t),NavSettings { allow_break:false, ..Default::default() });
@@ -897,13 +977,13 @@ mod tests {
         w.set(t.up(),"air");
         let side = t.offset(1,1,0);
         w.set(side,"podzol");
-        assert!(timber_stances(&w,t,false).is_empty());
-        assert!(timber_stances(&w,t,true).iter().any(|g|g.is_in_goal(side)));
+        assert!(pickup_stances(&w,t,false).is_empty());
+        assert!(pickup_stances(&w,t,true).iter().any(|g|g.is_in_goal(side)));
         w.set(side.offset(1,0,0),"water");
-        assert!(timber_stances(&w,t,true).iter().all(|g|!g.is_in_goal(side)));
+        assert!(pickup_stances(&w,t,true).iter().all(|g|!g.is_in_goal(side)));
         w.set(side.offset(1,0,0),"stone");
         w.set(t.down(),"lava");
-        assert!(timber_stances(&w,t,true).is_empty());
+        assert!(pickup_stances(&w,t,true).is_empty());
     }
 
     #[test]
