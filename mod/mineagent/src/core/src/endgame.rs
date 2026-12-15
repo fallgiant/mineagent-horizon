@@ -685,33 +685,91 @@ fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64
     None
 }
 
+fn island_headroom(w: &dyn BlockView, p: BlockPos) -> bool {
+    (2..=4).all(|dy| w.block(p.offset(0, dy, 0)).is_some_and(|b| b.is_air()))
+}
+
+// A buried pad can have no open surface in the ordinary 18-block goal
+// survey. Trace one supported line toward the island, including a possible
+// void span before the cliff. Validate every move and the complete supply
+// budget before committing even the first step over air.
+fn island_ramp(ctx: &crate::path::PathContext, start: BlockPos, cuts: u32) -> Option<Step> {
+    use crate::path::MoveKind;
+    let w = ctx.world;
+    let mut p = start;
+    let mut placed = None;
+    let mut moves = Vec::new();
+    let (mut blocks, mut broken) = (0u32, 0u32);
+    let mut leg = start;
+    let mut leg_digs = false;
+    for distance in 1..=48 {
+        let front = p.offset(-1, 0, 0);
+        let cell = w.block(front)?;
+        let next = if cell.id == "end_stone" {
+            front.up()
+        } else if cell.is_air() {
+            front
+        } else {
+            return None;
+        };
+        if next.y > 80 || (next.x < 56 && next.y > start.y) { return None; }
+        ctx.neighbours_after(p, placed, &mut moves);
+        let m = moves.iter().find(|m| m.to == next && matches!(m.kind,
+            MoveKind::Ascend | MoveKind::Bridge | MoveKind::Traverse))?;
+        if m.kind == MoveKind::Bridge && (next.y != start.y || !m.breaks.is_empty() || !w.block(next.down())?.is_air())
+            || m.kind == MoveKind::Ascend && m.place.is_some()
+            || m.kind == MoveKind::Traverse && !m.breaks.is_empty()
+        { return None; }
+        blocks += u32::from(m.place.is_some());
+        broken += m.breaks.len() as u32;
+        if blocks > ctx.throwaway || broken > cuts { return None; }
+        // Finish the bridge before starting a staircase. A new snapshot
+        // must show the last support before the first cut is dispatched.
+        if blocks == 0 && distance <= 8 || blocks > 0 && distance <= 7 && next.y == start.y {
+            leg = next;
+            leg_digs = broken > 0;
+        }
+        placed = m.place;
+        p = next;
+        if w.block(p.down())?.id == "end_stone" && dry(w, p) && island_headroom(w, p) {
+            let (tool, args) = travel(leg);
+            return Some((tool, args.with("allowPlace", blocks > 0)
+                .with("allowBreak", leg_digs)
+                .with("allowSprint", false).with("scaffoldReserve", 0)));
+        }
+    }
+    None
+}
+
 /// The End entrance may be a suspended obsidian pad or a pocket buried in
 /// end stone. Never start a partial bridge with no known, affordable landing.
 fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     use crate::path::{Goal, PathContext};
     let f = s.feet();
-    if !(56..=104).contains(&f.x) || f.z.abs() > 16 || !(42..=64).contains(&f.y) {
+    if !(56..=104).contains(&f.x) || f.z.abs() > 16 || !(42..=80).contains(&f.y) {
         return None;
     }
-    let floor = w.block(f.down())?;
+    let Some(floor) = w.block(f.down()) else { return Some(observe()); };
+    if f.y > 64 && floor.id != "end_stone" { return None; }
+    // While straddling a bridge edge the feet column can be over air
+    // despite the player still touching the previous support. Do not
+    // hand that frame to combat or start another placement from it.
+    if floor.is_air() { return Some(observe()); }
     if floor.id != "obsidian" && !crate::inventory::is_throwaway(&floor.id) {
         return None;
     }
-    if floor.id == "end_stone"
-        && w.block(f.up().up()).is_some_and(|b| b.passable())
-        && w.block(f.offset(0, 4, 0)).is_some_and(|b| b.passable())
-    {
+    if floor.id == "end_stone" && island_headroom(w, f) {
         return None;
     }
     if !s.on_ground {
         return Some(observe());
     }
     let place = plan.b("allowPlace") == Some(true);
-    let dig = plan.b("allowBreak") == Some(true)
-        && s.inventory
-            .iter()
-            .flatten()
-            .any(|i| i.short().ends_with("_pickaxe") && i.count > 0);
+    let cuts = s.inventory.iter().take(36).flatten()
+        .filter(|i| i.count > 0 && i.short().ends_with("_pickaxe"))
+        .map(|i| i.durability_left().unwrap_or(0).saturating_sub(3).min(144))
+        .sum::<u32>();
+    let dig = plan.b("allowBreak") == Some(true) && cuts > 0;
     let can_break = |b: &crate::blocks::BlockInfo| (b.id == "end_stone").then_some(15.);
     let mut ctx = PathContext::new(w, &can_break);
     ctx.allow_break = dig;
@@ -720,38 +778,9 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
     ctx.allow_parkour = false;
     ctx.allow_water = false;
     ctx.max_fall = 1;
-    // A flat straight span needs no search over every possible tower and
-    // detour. Check the full corridor and budget, then execute short legs
-    // so each replan starts from observed support, even across wide voids.
-    if place {
-        let mut used = 0;
-        for d in 1..=48 {
-            let p = f.offset(-d, 0, 0);
-            if ![p, p.up()]
-                .into_iter()
-                .all(|q| w.block(q).is_some_and(|b| b.is_air()))
-            {
-                break;
-            }
-            let Some(b) = w.block(p.down()) else { break };
-            if b.id == "end_stone" && dry(w, p) {
-                if used > 0 && used <= ctx.throwaway {
-                    let (t, a) = travel(f.offset(-d.min(7), 0, 0));
-                    return Some((
-                        t,
-                        a.with("allowPlace", true)
-                            .with("allowSprint", false)
-                            .with("scaffoldReserve", 0),
-                    ));
-                }
-                break;
-            }
-            if b.is_air() {
-                used += 1
-            } else if !b.standable() || b.falls {
-                break;
-            }
-        }
+    ctx.allow_sprint = false;
+    if let Some(step) = island_ramp(&ctx, f, cuts) {
+        return Some(step);
     }
     let mut goals = vec![];
     'search: for distance in 1..=48 {
@@ -760,8 +789,7 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
                 let p = f.offset(-distance, rise, side);
                 if w.block(p.down()).is_some_and(|b| b.id == "end_stone")
                     && dry(w, p)
-                    && w.block(p.up().up()).is_some_and(|b| b.passable())
-                    && w.block(p.offset(0, 4, 0)).is_some_and(|b| b.passable())
+                    && island_headroom(w, p)
                 {
                     goals.push(Goal::Block(p));
                     break;
@@ -775,6 +803,7 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
     if !goals.is_empty() {
         let route = crate::path::plan(&ctx, f, &Goal::Any(goals), 2400);
         if route.complete
+            && route.moves.iter().map(|m| m.breaks.len()).sum::<usize>() <= cuts as usize
             && let Some(to) = route.end()
         {
             let (tool, args) = travel(to);
@@ -3758,6 +3787,74 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn high_end_cliff_needs_both_supplies_and_never_mines_from_an_unplaced_bridge() {
+        let mut s = player("the_end");
+        s.pos = Vec3::new(100.5, 49., 0.5);
+        let mut w = GridWorld::flat();
+        w.ground = 0;
+        for x in 98..=102 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 48, z), "obsidian");
+            }
+        }
+        // Four bridge blocks, then a continuous 22-block climb. No
+        // surface within the old 18-block search and no alternate ledges.
+        for x in 60..=93 {
+            for y in 48..=70 {
+                for z in -2..=2 {
+                    w.set(BlockPos::new(x, y, z), "end_stone");
+                }
+            }
+        }
+        let plan = hint("observe").with("allowBreak", true).with("allowPlace", true);
+        let wait = |s: &Snapshot, w: &GridWorld, plan: &Json| {
+            assert_eq!(island_landing(s, w, plan).unwrap().0, "game.get_state");
+        };
+        s.inventory.push(Some(Item::new("cobblestone", 3)));
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
+        wait(&s, &w, &plan);
+        s.inventory[2] = Some(Item::new("cobblestone", 4));
+        wait(&s, &w, &plan.clone().with("allowBreak", false));
+        wait(&s, &w, &plan.clone().with("allowPlace", false));
+        s.inventory[3].as_mut().unwrap().damage = 248;
+        wait(&s, &w, &plan);
+        s.inventory[3].as_mut().unwrap().damage = 210;
+        wait(&s, &w, &plan);
+        s.inventory[3].as_mut().unwrap().damage = 0;
+        let (tool, a) = island_landing(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!((a.i("x"), a.i("y")), (Some(94), Some(49)));
+        assert_eq!(a.b("allowBreak"), Some(false));
+        assert_eq!(a.b("allowPlace"), Some(true));
+        s.pos = Vec3::new(97.94, 49., 0.5);
+        wait(&s, &w, &plan);
+        for x in 94..=97 { w.set(BlockPos::new(x, 48, 0), "cobblestone"); }
+        s.pos = Vec3::new(94.5, 49., 0.5);
+        s.inventory[2] = None;
+        // Observe each completed leg on the new support. No tower,
+        // diagonal jump, or excavation of the step supporting the player.
+        for rise in [8, 8, 6] {
+            let f = s.feet();
+            let (tool, a) = island_landing(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(a.b("allowPlace"), Some(false));
+            assert_eq!(a.b("allowBreak"), Some(true));
+            assert_eq!(a.b("allowParkour"), Some(false));
+            let end = f.offset(-rise, rise, 0);
+            assert_eq!((a.i("x"), a.i("y")), (Some(end.x as i64), Some(end.y as i64)));
+            for i in 0..rise {
+                let p = f.offset(-i, i, 0);
+                for q in [p.up().up(), p.offset(-1, 1, 0), p.offset(-1, 2, 0)] {
+                    w.set(q, "air");
+                }
+            }
+            s.pos = end.bottom_center();
+            assert!(dry(&w, end));
+        }
+        assert!(island_landing(&s, &w, &plan).is_none());
     }
 
     #[test]
