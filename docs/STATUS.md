@@ -142,3 +142,7 @@ Four supplied trials matched the server's horizontal stronghold coordinates afte
 Earlier attempts stalled on a second throw waypoint and an obstructed first throw. Those attempts were interrupted before fixes and retries. The four successful surveys measure location accuracy only. Travel, portal activation and credits require separate evidence.
 
 The [supplied lake trial](results/portal-visible.jsonl) on b4d7b5c4258d ignited the frame in 67.723 seconds and entered the Nether in 74.073 seconds. This excludes gathering the supplies in survival.
+
+### Rescue and blaze trials on b4d7b5c4258d
+
+All four [rescue cases](results/rescue-visible.jsonl) passed. Water landings from 20 and 30 blocks and the slime landing retained 20 HP. The lava escape ended at 4 HP after bucket recovery. The [supplied blaze trial](results/blaze-visible.jsonl) failed the rod requirement. The server confirmed a kill, the bot retained 20 HP and the inventory check found no rod. The trace cannot establish whether a rod dropped.
