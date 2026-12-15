@@ -559,9 +559,74 @@ impl Endgame {
         })
     }
 
+    // The eye solution points at an entrance column, not the only piece
+    // of the structure. A shore tunnel may meet a dry side passage well
+    // before that column. Require three consecutive visible masonry floors
+    // and a verified walk. A wall, a lone brick or a buried room won't do.
+    fn corridor_intercept(&mut self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
+        let f = s.feet();
+        let a = self.ocean.as_ref()?;
+        if a.surface - f.y < 9
+            || dest.sub(s.pos).horizontal_length() > 128.
+            || self.room_search != 0
+            || !self.triangulated
+            || !dry(w, f)
+            || (self.sight_survey && self.survey.rays.is_empty())
+            || s.screen_open
+            || s.menu.is_some()
+            || s.using_item
+            || (self.ocean_cuts > 0
+                && self
+                    .room_steps
+                    .last()
+                    .is_some_and(|&back| back == f || !can_return(w, f, back)))
+        {
+            return None;
+        }
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let floor = |i| {
+                let p = f.offset(i * x, 0, i * z);
+                Self::room_cue(w, p) == Some(1)
+                    && footing(w, p)
+                    && stronghold_visible(s, w, p.down())
+                    && !s.entities.iter().any(|e| {
+                        e.alive
+                            && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(p.center()) < 36.
+                    })
+            };
+            if !floor(1) || !floor(2) {
+                continue;
+            }
+            let distance = if floor(3) {
+                3
+            } else if floor(0) {
+                2
+            } else {
+                continue;
+            };
+            let target = f.offset(x * distance, 0, z * distance);
+            if let Some(step) = self.room_leg(s, w, target, false) {
+                self.ocean = None;
+                self.room_search = 1;
+                self.sight_corridor = true;
+                self.room_target = None;
+                self.visit(f);
+                return Some(step);
+            }
+        }
+        None
+    }
+
     pub(super) fn sea_step(&mut self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
         let f = s.feet();
-        if !healthy(s) || !footing(w, f) || !pick(s, 10) || f.y <= w.min_y() + 8 {
+        if !healthy(s) || !footing(w, f) || f.y <= w.min_y() + 8 {
+            return None;
+        }
+        if let Some(step) = self.corridor_intercept(s, w, dest) {
+            return Some(step);
+        }
+        if !pick(s, 10) {
             return None;
         }
         if self.ocean.is_none() {
@@ -989,6 +1054,64 @@ mod tests {
         );
         s.eye_in_water = true;
         assert!(policy.locate(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn exposed_dry_side_passage_wins_before_the_predicted_column_without_more_cuts() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        let dest = policy.destination.unwrap();
+        policy.sight_survey = true;
+        policy.survey = Survey::with_test_ray(s.pos);
+        policy.locate(&s, &w, &plan).unwrap();
+        let f = BlockPos::new(15, 39, 0);
+        let back = f.offset(-1, 0, 0);
+        policy.room_steps = vec![back];
+        policy.ocean_cuts = 1;
+        s.pos = f.bottom_center();
+        s.inventory[0] = None; // no further cuts are possible
+        for p in [f, back] {
+            w.set(p, "air");
+            w.set(p.up(), "air");
+        }
+        for z in 1..=6 {
+            let p = f.offset(0, 0, z);
+            w.set(p, "air");
+            w.set(p.up(), "air");
+            w.set(
+                p.down(),
+                if z == 2 {
+                    "infested_stone_bricks"
+                } else {
+                    "stone_bricks"
+                },
+            );
+        }
+        let middle = f.offset(0, 0, 2);
+        for block in ["water", "lava", "stone"] {
+            w.set(middle, block);
+            assert!(policy.locate(&s, &w, &plan).is_none());
+            assert!(policy.ocean.is_some());
+        }
+        w.set(middle, "air");
+        w.set(middle.down(), "stone");
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        w.set(middle.down(), "infested_stone_bricks");
+        w.set(back, "water");
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        w.set(back, "air");
+        let (_, step) = policy.locate(&s, &w, &plan).unwrap();
+        let entry = destination(&step);
+        assert_eq!(entry, f.offset(0, 0, 3));
+        assert_eq!(step.b("allowBreak"), Some(false));
+        assert_eq!(step.b("allowWater"), Some(false));
+        assert!(policy.ocean.is_none() && policy.sight_corridor);
+        assert_eq!(policy.destination, Some(dest));
+        assert!(policy.approach_target().is_none());
+        s.pos = entry.bottom_center();
+        let (_, walk) = policy.locate(&s, &w, &plan).unwrap();
+        assert!(destination(&walk).z > entry.z);
+        assert_eq!(walk.b("allowBreak"), Some(false));
+        assert_eq!(policy.ocean_cuts, 1);
     }
 
     #[test]

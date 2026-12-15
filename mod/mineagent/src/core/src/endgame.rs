@@ -1883,6 +1883,9 @@ impl Endgame {
             "mossy_stone_bricks"
             | "cracked_stone_bricks"
             | "stone_bricks"
+            | "infested_stone_bricks"
+            | "infested_mossy_stone_bricks"
+            | "infested_cracked_stone_bricks"
             | "stone_brick_stairs"
                 if dry(w, p) =>
             {
