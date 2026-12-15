@@ -38,6 +38,16 @@ def samples():
 
 
 class DoorTests(unittest.TestCase):
+    def test_observe_loaded_gate_states_without_control_input(self):
+        course = object.__new__(lab.Course)
+        course.control = Mock(side_effect=AssertionError("control during scoring"))
+        rows = [dict(x=x, y=y, z=z, state=s) for x, y, z, s in cells()]
+        course.native = Mock(return_value=dict(matches=rows, truncated=False))
+        self.assertEqual(course.observed_gates(), CLOSED)
+        course.native.return_value["truncated"] = True
+        with self.assertRaises(RuntimeError):
+            course.observed_gates()
+
     def test_geometry_and_broken_halves(self):
         rows = cells()
         self.assertEqual(lab.read_gates(rows), CLOSED)
@@ -72,6 +82,24 @@ class DoorTests(unittest.TestCase):
                         row.update(patch_row)
                     c.observe(**row)
 
+    def test_live_reversal_gap_still_fails_and_records_direction(self):
+        c = lab.Crossing()
+        for row in list(samples())[:6]:
+            c.observe(**row)
+        with self.assertRaisesRegex(RuntimeError, r"gap=0.488s dz=\+1.899"):
+            c.observe(1.488, [X+.5,Y,Z+.399], OAK, True)
+
+    def test_no_credit_for_open_approach_before_alignment(self):
+        for z, x in [(3.,1.5), (1.6,1.4), (.6,.5)]:
+            with self.assertRaisesRegex(RuntimeError, "Premature opening|Missing closed approach"):
+                lab.Crossing().observe(0., [X+x,Y,Z+z], OAK, True)
+
+    def test_missing_batch_or_failed_guard_rejects_crossing(self):
+        course = lab.Course(None, None, lab.SEED)
+        course.native = Mock(return_value=dict(results=[]))
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            course.snapshot(10)
+
     def test_guarded_setup(self):
         trial = lab.Course(None, None, lab.SEED+1)
         with self.assertRaisesRegex(RuntimeError, "seed"):
@@ -88,17 +116,26 @@ class DoorTests(unittest.TestCase):
                                            allowBreak=False, allowPlace=False))
 
     def test_reach_is_read_only_and_rejects_wrong_target_and_epoch(self):
-        for mismatch in ("target", "epoch", None):
+        for mismatch in ("target", "epoch", "audit", None):
             trial = lab.Course(None, None, lab.SEED)
             trial.epoch = "owned"
             rows = iter(samples())
             trial.guard = Mock(return_value=dict(gamemode="survival", screen="playing",
                 player=dict(position=[X+.5, Y, Z-4.5], flying=False, health=20)))
-            trial.audit = Mock()
-            trial.gates = lambda: self.row["gates"]
+            trial.audit = Mock(side_effect=RuntimeError("unexpected command") if mismatch=="audit" else None)
+            trial.observed_gates = lambda box: self.row["gates"]
             self.t = 0.
 
             def native(tool, **kw):
+                if tool == "agent.batch":
+                    self.assertEqual([c["tool"] for c in kw["calls"]][:4], [
+                        "game.get_state", "agent.campaign_status", "baritone.get_status",
+                        "mineagent.bridge_status"])
+                    return dict(results=[dict(tool=c["tool"],result=native(c["tool"])) for c in kw["calls"]])
+                if tool == "world.scan_blocks":
+                    return dict(origin=dict(zip("xyz",map(math.floor,self.row["player"]))))
+                if tool == "baritone.get_status":
+                    return dict(state="walking")
                 if tool == "game.get_state":
                     self.row = next(rows)
                     self.t = self.row["t"]
@@ -115,7 +152,7 @@ class DoorTests(unittest.TestCase):
                             stronghold=dict(target=[X, Z]))
             trial.native = native
             with patch.object(lab.time, "monotonic", lambda: self.t), patch.object(lab.time, "sleep"), \
-                    patch.object(lab.eye, "emit"):
+                    patch.object(lab.eye, "emit") as emit:
                 if mismatch:
                     with self.assertRaises(RuntimeError):
                         trial.reach((X+int(mismatch == "target"), Z), 0, 30, {})
@@ -123,6 +160,10 @@ class DoorTests(unittest.TestCase):
                     trial.reach((X, Z), 0, 30, {})
                     self.assertTrue(trial.audit.called)
                     self.assertIn("ironTransit", trial.proof)
+                    traces = [c.kwargs for c in emit.call_args_list if c.args[0]=="doors"]
+                    self.assertTrue(any(r["dz"] < -1 for r in traces))
+                    self.assertIn("sampleMs",traces[0])
+                    self.assertEqual(traces[0]["navigation"]["state"],"walking")
 
 
 if __name__ == "__main__":

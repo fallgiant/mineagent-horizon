@@ -7,6 +7,7 @@ of that column, within reach of the ordinary corridor policy. No campaign
 coordinates, movement, aiming or interaction commands are injected.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import signal
@@ -101,7 +102,9 @@ class Crossing:
               "Left dry lane")
         if self.last:
             before, prior = self.last
-            check(0 < t-before <= .75 and abs(prior-z) <= 1.6, "Discontinuous traversal")
+            check(0 < t-before <= .75 and abs(prior-z) <= 1.6,
+                  f"Discontinuous traversal: gap={t-before:.3f}s dz={z-prior:+.3f} "
+                  f"from={prior:.3f} to={z:.3f} last={next(reversed(self.proof), None)}")
         self.last = t, z
         oak, iron, button, reverse = gates
         check(not reverse, "Return button pressed")
@@ -141,6 +144,17 @@ class Course(eye.Trial):
     def gates(self):
         return read_gates(self.control("simulation", "blocks", *BOUNDS)["blocks"])
 
+    def observed_gates(self, box=None):
+        # Simulation requests are logged as external input. During a scored
+        # leg, read only the loaded block states via the native observer.
+        if box is None:
+            box = self.native("world.scan_blocks", radius=16, verticalRadius=3, maxResults=5000)
+        check(not box["truncated"], "Incomplete gate observation")
+        return read_gates([(b["x"], b["y"], b["z"], b["state"])
+                           for b in box["matches"]
+                           if X-2 <= b["x"] <= X+2 and Y-1 <= b["y"] <= Y+2
+                           and Z-7 <= b["z"] <= Z+1])
+
     def setup(self):
         check(self.seed == SEED, "Incorrect seed")
         super().setup()
@@ -164,44 +178,99 @@ class Course(eye.Trial):
               for k, v in inv["counts"].items()} == self.kit, "Wrong kit")
         eye.emit("fixture", commands=list(fixture()), origin=START, epoch=self.epoch)
 
+    def snapshot(self, radius):
+        # Batch runs on one native snapshot, including both door halves and the
+        # pose. The adapter is available only on a top-level bridge query.
+        calls = [dict(tool="game.get_state", arguments=dict(entities=False)),
+                 dict(tool="agent.campaign_status"), dict(tool="baritone.get_status"),
+                 dict(tool="mineagent.bridge_status")]
+        if radius:
+            calls.append(dict(tool="world.scan_blocks",
+                              arguments=dict(radius=radius, verticalRadius=2, maxResults=5000)))
+        results = self.native("agent.batch", calls=calls)["results"]
+        check([r["tool"] for r in results] == [c["tool"] for c in calls]
+              and all("error" not in r["result"] for r in results), "Incomplete door snapshot")
+        state, status, nav, session, *boxes = (r["result"] for r in results)
+        check(session["epoch"] == self.epoch and session["instance"] == eye.NAME
+              and session["inWorld"] is True, "Replaced door session")
+        return state, status, nav, boxes[0] if boxes else None
+
     def reach(self, target, start, seconds, cursors):
         check(tuple(target) == (X, Z), "Native eyes missed the course")
         crossing = Crossing()
         audit_at = trace_at = start
-        while time.monotonic()-start < seconds:
-            now = time.monotonic()
-            if now >= audit_at:
-                eye.verified_player(self.guard())
-                self.audit(cursors)
-                audit_at = now+1
-            state = self.native("game.get_state", entities=False)
-            status = self.native("agent.campaign_status")
-            bridge = self.native("mineagent.bridge_status")
-            check(state["instance"] == bridge["instance"] == eye.NAME and bridge["epoch"] == self.epoch
-                  and state["inWorld"] and bridge["inWorld"] and state["dimension"] == eye.OVERWORLD
-                  and not state["creative"] and not state["dead"] and state["health"] > 0
-                  and status["active"] is True and status["creativeSeen"] is False
-                  and status["respawns"] == 0 and tuple(status["stronghold"]["target"]) == (X, Z),
-                  "Interrupted, replaced or redirected campaign")
-            pos = eye.point(state["position"], 3)
-            adapter = bridge["adapter"]
-            dry = (state["onGround"] is True and "water=false" in adapter["motion"].split()
-                   and "lava=false" in adapter["motion"].split()
-                   and adapter["vehicleObserved"] is True and adapter["vehicle"] is None
-                   and adapter["vehicleId"] is None)
-            gates = self.gates()
-            t = time.monotonic()-start
-            if pos[2] < Z+5 or now >= trace_at:
-                eye.emit("doors", elapsed=t, player=pos, gates=gates, dry=dry,
-                         phase=status["phase"], lastResult=status.get("lastResult"))
-                trace_at = now+2
-            if crossing.observe(t, pos, gates, dry):
-                check(t <= seconds and landed(eye.verified_player(self.guard())), "Unverified exit")
-                self.proof = crossing.proof
-                eye.emit("traversal", elapsed=t, proof=self.proof)
-                return
-            time.sleep(.03 if pos[2] < Z+5 else .15)
-        raise RuntimeError("No verified two-door traversal within budget")
+        radius = 16
+        pending = None
+        gap = 0
+        def audit_session():
+            eye.verified_player(self.guard())
+            self.audit(cursors)
+
+        # Guard and trace subprocesses used to stall movement observation for
+        # several ticks once per second. Only one reader owns the audit cursors;
+        # join and propagate any error before acknowledging a crossing.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while time.monotonic()-start < seconds:
+                now = time.monotonic()
+                if pending and pending.done():
+                    pending.result()
+                    pending = None
+                if now >= audit_at and pending is None:
+                    pending = pool.submit(audit_session)
+                    audit_at = now+1
+                adapter_read = pool.submit(self.native, "mineagent.bridge_status")
+                state, status, nav, box = self.snapshot(radius)
+                t = time.monotonic()-start
+                bridge = adapter_read.result()
+                check(state["instance"] == bridge["instance"] == eye.NAME and bridge["epoch"] == self.epoch
+                      and state["inWorld"] and bridge["inWorld"] and state["dimension"] == eye.OVERWORLD
+                      and not state["creative"] and not state["dead"] and state["health"] > 0
+                      and status["active"] is True and status["creativeSeen"] is False
+                      and status["respawns"] == 0 and tuple(status["stronghold"]["target"]) == (X, Z),
+                      "Interrupted, replaced or redirected campaign")
+                pos = eye.point(state["position"], 3)
+                adapter = bridge["adapter"]
+                dry = (state["onGround"] is True and "water=false" in adapter["motion"].split()
+                       and "lava=false" in adapter["motion"].split()
+                       and adapter["vehicleObserved"] is True and adapter["vehicle"] is None
+                       and adapter["vehicleId"] is None)
+                if crossing.last is None and (abs(pos[0]-X) > 9 or pos[2] > Z+7):
+                    if now >= trace_at:
+                        eye.emit("approach", elapsed=t, player=pos, phase=status["phase"])
+                        trace_at = now+2
+                    radius = 16 if abs(pos[0]-X) <= 13 and pos[2] <= Z+12 else 0
+                    time.sleep(.10)
+                    continue
+                if box is None and crossing.last is None and pos[2] >= Z+2:
+                    radius = 16
+                    continue
+                check(box is not None and box["origin"] == dict(zip("xyz", map(math.floor, pos))),
+                      "Missing synchronized gate observation")
+                gates = self.observed_gates(box)
+                radius = 10 if pos[2] < Z+2 else 16
+                dt, dz = (t-crossing.last[0], pos[2]-Z-crossing.last[1]) if crossing.last else (0.,0.)
+                gap = max(gap, dt)
+                last = status.get("lastResult") or {}
+                reply = last.get("reply") or {}
+                eye.emit("doors", elapsed=t, player=pos, gates=gates, dry=dry, gap=dt, dz=dz,
+                         sampleMs=round((time.monotonic()-now)*1000, 1),
+                         yaw=state.get("yaw"), pitch=state.get("pitch"), phase=status["phase"],
+                         held=adapter.get("held"), controls=adapter.get("lastControls"),
+                         action=last.get("action"), goal=reply.get("goal"), target=reply.get("target"),
+                         navigation={k:nav.get(k) for k in ("state","goal","next","lastReason","replans")},
+                         proof=list(crossing.proof))
+                if crossing.observe(t, pos, gates, dry):
+                    if pending:
+                        pending.result()
+                    check(landed(eye.verified_player(self.guard())) and time.monotonic()-start <= seconds,
+                          "Unverified exit")
+                    self.proof = crossing.proof
+                    eye.emit("traversal", elapsed=t, proof=self.proof, maxGap=gap)
+                    return
+                # The native RPC already waits for a new game tick.
+            if pending:
+                pending.result()
+        raise RuntimeError(f"No verified two-door traversal within budget, proof={crossing.proof}")
 
     def after_stop(self, target):
         check(landed(eye.verified_player(self.guard())), "Left exit before cancellation")
