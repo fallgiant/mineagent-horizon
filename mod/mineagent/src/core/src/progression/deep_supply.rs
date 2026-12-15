@@ -43,6 +43,158 @@ pub(crate) fn conserve(s: &Snapshot) -> bool {
 }
 
 impl Survey<'_> {
+    // The lake survey can finish with one spare ingot, which an iron
+    // replacement pick or the last armor craft immediately consumes.
+    // Use a visible dry face before leaving that iron seam. Never turn a
+    // missing spare into a separate search or delay a funded craft.
+    pub(super) fn deep_ignition(
+        &mut self,
+        stage: &str,
+        next: &Json,
+        events: &EventStore,
+    ) -> Option<Json> {
+        let s = self.s;
+        if !s.integrated
+            || !s.in_world
+            || s.creative
+            || s.dead
+            || s.gliding
+            || s.damage_taken > 0.
+            || !self.can_cast
+            || !self.dig
+            || !self.pinned
+            || self.survey_lakes
+            || self.tier < 2
+            || s.food < 18
+            || s.health < 18.
+            || self.prepared_food() < TRAVEL_MINIMUM
+            || s.count("water_bucket") == 0
+            || s.count("furnace") == 0
+            || s.count("obsidian") > 0
+            || crate::speedcast::igniter(s).is_some()
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+            || s.count("iron_chestplate") == 0
+            || s.count("shield") == 0
+        {
+            return None;
+        }
+        let iron = s.count("iron_ingot");
+        let raw = s.count("raw_iron");
+        if next.s("kind") == Some("scout") {
+            let ids = next.get("lookFor")?.as_array()?;
+            if stage != "eyes"
+                || iron + raw > 0
+                || next.b("seekLake") == Some(true)
+                || next.i("nearbyMatches").unwrap_or(0) > 0
+                || !ids
+                    .iter()
+                    .any(|id| matches!(id.as_str(), Some("diamond_ore" | "obsidian")))
+            {
+                return None;
+            }
+        } else {
+            let args = next.get("arguments")?;
+            let count = u32::try_from(args.i("count")?).ok()?;
+            // Only the final boots load or the dedicated pick load can
+            // be short by exactly one. Reuse already-budgeted fuel only.
+            if next.s("tool") != Some("furnace.smelt")
+                || args.s("input") != Some("minecraft:raw_iron")
+                || args.s("output") != Some("minecraft:iron_ingot")
+                || !matches!(
+                    args.s("fuel"),
+                    Some("minecraft:coal" | "minecraft:charcoal")
+                )
+                || count == 0
+                || count > raw
+                || !((stage == "armor"
+                    && self.tier >= 3
+                    && iron + count == 4
+                    && s.count("iron_boots") == 0
+                    && s.count("iron_leggings") > 0
+                    && s.count("iron_helmet") > 0)
+                    || (stage == "iron" && self.tier == 2 && iron + count == 3))
+            {
+                return None;
+            }
+            if raw > count {
+                return self.pickup_ready(events, "ignitionBatch").then(|| {
+                    self.smelt_job(
+                        "raw_iron",
+                        "iron_ingot",
+                        count + 1,
+                        Some(args.s("fuel").unwrap().into()),
+                    )
+                    .with("ignitionBatch", true)
+                });
+            }
+        }
+        if !self.pickup_ready(events, "ignitionIron") {
+            return None;
+        }
+        let f = s.feet();
+        let w = self.world;
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let p = f.offset(x, 0, z);
+            let Some(b) = w.block(p) else { continue };
+            if !matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore")
+                || !b.breakable()
+                || ![f.down(), p.down()].into_iter().all(|q| {
+                    w.block(q).is_some_and(|v| {
+                        v.full()
+                            && v.standable()
+                            && !v.falls
+                            && v.fluid == crate::blocks::Fluid::None
+                    })
+                })
+                || [
+                    p.up(),
+                    p.offset(1, 0, 0),
+                    p.offset(-1, 0, 0),
+                    p.offset(0, 0, 1),
+                    p.offset(0, 0, -1),
+                ]
+                .into_iter()
+                .any(|q| {
+                    w.block(q).is_none_or(|n| {
+                        n.fluid != crate::blocks::Fluid::None
+                            || n.dangerous
+                            || q == p.up() && !n.is_air()
+                    })
+                })
+                || interact::exposed_hit(w, s.eye(), p).is_none()
+                || crate::inventory::best_tool_for(s, &b)
+                    .and_then(|i| s.item(i))
+                    .is_none_or(|i| {
+                        pick_tier(i.short()) < 2 || i.durability_left().unwrap_or(0) < 12
+                    })
+            {
+                continue;
+            }
+            return Some(
+                gain(
+                    "gather",
+                    "Save one exposed iron drop for portal ignition before the deep journey.",
+                    "baritone.mine",
+                    Json::obj()
+                        .with("blocks", vec![normalize(&b.id)])
+                        .with("quantity", 1),
+                    "raw_iron",
+                    raw + 1,
+                )
+                .with("observedAt", p.arr())
+                .with("dimension", s.dimension.as_str())
+                .with("noTerrainEdits", true)
+                .with("ignitionIron", true),
+            );
+        }
+        None
+    }
+
     pub(super) fn deep_pick(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
         let s = self.s;
         if self.ore_trip(next)?.0 != 3
@@ -99,6 +251,133 @@ mod tests {
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::{Item, RecipeInfo};
+
+    #[test]
+    fn save_one_ignition_ingot_in_the_final_armor_load_without_a_second_iron_trip() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for (slot, id) in [
+            "iron_pickaxe",
+            "water_bucket",
+            "shield",
+            "furnace",
+            "iron_chestplate",
+            "iron_helmet",
+            "iron_leggings",
+            "coal",
+            "stone_axe",
+            "crafting_table",
+            "bucket",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(slot, id, 1);
+        }
+        sim.give(11, "cooked_chicken", 2);
+        sim.give(12, "raw_iron", 4);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let face = s.feet().offset(1, 0, 0);
+        sim.world.set(face, "iron_ore");
+        let args = Json::obj()
+            .with("goal", "dragon")
+            .with("freshWorld", true)
+            .with("creditsRun", true)
+            .with("allowBreak", true)
+            .with("allowPlace", true)
+            .with("pinnedGather", true);
+        let plan_step = |s: &Snapshot, w: &GridWorld, args: &Json, events: &EventStore| {
+            plan(s, w, events, args).get("next").unwrap().clone()
+        };
+        let mut events = EventStore::new("qa".into());
+        let pin = plan_step(&s, &sim.world, &args, &events);
+        assert_eq!(
+            pin.get("observedAt"),
+            Some(&Json::from(face.arr())),
+            "{pin}"
+        );
+        assert_eq!(pin.b("noTerrainEdits"), Some(true));
+        assert_eq!(pin.b("ignitionIron"), Some(true));
+        for flag in ["creditsRun", "freshWorld", "allowPlace"] {
+            assert_ne!(
+                plan_step(&s, &sim.world, &args.clone().with(flag, false), &events)
+                    .b("ignitionIron"),
+                Some(true)
+            );
+        }
+        sim.world.set(face.down(), "lava");
+        assert_eq!(
+            plan_step(&s, &sim.world, &args, &events).s("kind"),
+            Some("smelt")
+        );
+        sim.world.set(face.down(), "stone");
+        events.push("mission_step_started", s.millis, pin);
+        assert_eq!(
+            plan_step(&s, &sim.world, &args, &events).s("kind"),
+            Some("smelt")
+        );
+        s.inventory[12] = Some(Item::new("raw_iron", 5));
+        sim.world.set(face, "air");
+        let batch = plan_step(&s, &sim.world, &args, &events);
+        assert_eq!(batch.b("ignitionBatch"), Some(true), "{batch}");
+        assert_eq!(batch.get("arguments").unwrap().i("count"), Some(5));
+        assert_eq!(
+            batch.get("verify").unwrap().as_array().unwrap()[0].i("count"),
+            Some(5)
+        );
+        s.inventory[13] = Some(Item::new("flint_and_steel", 1));
+        assert_eq!(
+            plan_step(&s, &sim.world, &args, &events)
+                .get("arguments")
+                .unwrap()
+                .i("count"),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn blind_ore_and_obsidian_travel_can_take_only_an_adjacent_face_once() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for (slot, id) in [
+            "diamond_pickaxe",
+            "water_bucket",
+            "shield",
+            "furnace",
+            "iron_chestplate",
+            "cooked_beef",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(slot, id, 1);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let f = s.feet();
+        let mut events = EventStore::new("qa".into());
+        let check = |s: &Snapshot, w: &GridWorld, ids: Vec<&str>, events: &EventStore| {
+            let mut survey = Survey::new(s, w);
+            survey.can_cast = true;
+            survey.dig = true;
+            survey.pinned = true;
+            survey.deep_ignition(
+                "eyes",
+                &Json::obj().with("kind", "scout").with("lookFor", ids),
+                events,
+            )
+        };
+        sim.world.set(f.offset(2, 0, 0), "iron_ore");
+        assert!(check(&s, &sim.world, vec!["obsidian", "lava"], &events).is_none());
+        sim.world.set(f.offset(1, 0, 0), "deepslate_iron_ore");
+        assert!(check(&s, &sim.world, vec!["oak_log"], &events).is_none());
+        let pin = check(&s, &sim.world, vec!["obsidian", "lava"], &events).unwrap();
+        assert_eq!(
+            pin.get("observedAt"),
+            Some(&Json::from(f.offset(1, 0, 0).arr()))
+        );
+        events.push("mission_step_started", s.millis, pin);
+        assert!(check(&s, &sim.world, vec!["obsidian", "lava"], &events).is_none());
+    }
 
     #[test]
     fn deep_tunnel_uses_only_carried_materials_and_reserves_two_handles() {

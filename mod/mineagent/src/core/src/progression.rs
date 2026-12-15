@@ -2904,6 +2904,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             }
         }
     }
+    if goal == "dragon" && dim == "overworld" && args.b("freshWorld") == Some(true)
+        && args.b("creditsRun") == Some(true) && survey.can_cast
+        && let Some(step) = survey.deep_ignition(stage, &next, events)
+    {
+        next = step;
+    }
     if fresh_miner && let Some(step) = survey.recover_ignition(&next,args,events)
         .or_else(|| survey.ignition_reserve(&next, events))
         .or_else(|| survey.coal_reserve(&next, events))
