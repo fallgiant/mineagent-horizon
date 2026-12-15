@@ -5,6 +5,7 @@ use crate::geom::{BlockPos, wrap_degrees};
 use crate::interact::{self, Receipt};
 use crate::inventory::normalize;
 use crate::json::Json;
+use crate::progression::fleece::TARGET;
 use crate::snapshot::{Controls, Snapshot};
 use crate::workshop;
 
@@ -195,7 +196,21 @@ fn stock(s: &Snapshot, id: &str) -> u32 {
         .sum()
 }
 
-fn enough_wood(s: &Snapshot) -> bool {
+fn portable(s: &Snapshot) -> u32 {
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|it| {
+            it.short()
+                .strip_suffix("_bed")
+                .is_some_and(|color| COLORS.contains(&color))
+        })
+        .map(|it| it.count)
+        .sum()
+}
+
+fn enough_wood(s: &Snapshot, beds: u32) -> bool {
     let boards = || {
         s.inventory
             .iter()
@@ -208,17 +223,17 @@ fn enough_wood(s: &Snapshot) -> bool {
     // Reserve a coal-sized fuel batch separately. Even if the recipe
     // consumes burnable boards first, do not eat into handles or a shield.
     let fuel = stock(s, "coal") + stock(s, "charcoal") + stock(s, "coal_block") > 0;
-    boards().map(|i| i.count).sum::<u32>() >= 3 + reserve + if fuel { 0 } else { 6 }
+    boards().map(|i| i.count).sum::<u32>() >= 3 * beds + reserve + if fuel { 0 } else { 6 }
         && (fuel
             || boards()
                 .filter(|i| workshop::burn_ticks(&i.id).is_some())
                 .map(|i| i.count)
                 .sum::<u32>()
-                >= 9)
+                >= 3 * beds + 6)
 }
 
 pub(crate) fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Json> {
-    if !enough_wood(s) || !s.inventory.iter().take(36).any(Option::is_none) {
+    if !enough_wood(s, 1) || !s.inventory.iter().take(36).any(Option::is_none) {
         return None;
     }
     let nearby = interact::nearest_block(s, w, "crafting_table", 5);
@@ -279,10 +294,37 @@ pub(crate) fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Jso
             } else {
                 recipe
             };
+            let mut count = missing.max(1);
+            if missing == 0
+                && stage.s("goal") == Some("dragon")
+                && stage.b("creditsRun") == Some(true)
+                && stage.b("freshWorld") == Some(true)
+                && stage.b("endBeds") != Some(false)
+            {
+                // One table visit, one pinned color. Preserve the planner's
+                // four free slots after the final non-stackable output.
+                let free = s.inventory.iter().take(36).filter(|i| i.is_none()).count() as u32;
+                let limit = TARGET
+                    .saturating_sub(portable(s))
+                    .min(free.saturating_sub(4));
+                if limit == 0 {
+                    return None;
+                }
+                // Simulate the actual repeated greedy ingredient choices.
+                // Other boards may be valid fuel but absent from this recipe.
+                let mut batch = r.clone();
+                for n in 2..=limit {
+                    batch.ingredients.extend(r.ingredients.iter().cloned());
+                    if !enough_wood(s, n) || !workshop::can_craft(&batch, &ready) {
+                        break;
+                    }
+                    count = n;
+                }
+            }
             return Some(
                 Json::obj()
                     .with("item", normalize(&r.result))
-                    .with("count", missing.max(1))
+                    .with("count", count)
                     .with("recipeId", r.id.clone())
                     .with("autoCraftingTable", missing == 0)
                     .with("cleanupPlacedTable", true)
@@ -386,24 +428,29 @@ impl BedSupply {
                     .strip_suffix("_bed")
                     .is_some_and(|name| COLORS.contains(&name))
         });
-        // Once the run has started collecting End supplies, keep the last
-        // portable bed for the dragon. Existing beds remain usable at night.
+        // Existing beds are tried by Rest first. Never spend the final
+        // usable bed on sleep once collecting End supplies. A straw bed
+        // or unknown modded variant cannot take its place in the cycle.
+        let beds = portable(s);
+        let reserve =
+            stage.b("endBeds") != Some(false) && beds <= TARGET && s.count("ender_eye") >= 12;
         if bed.is_some()
             && stage.b("endBeds") != Some(false)
-            && (s.count("ender_pearl") > 0 || s.count("ender_eye") > 0 || s.count("blaze_rod") > 0)
-            && s.inventory
-                .iter()
-                .take(36)
-                .flatten()
-                .filter(|i| i.short().ends_with("_bed"))
-                .count()
-                <= 1
+            && ((beds <= 1
+                && (s.count("ender_pearl") > 0
+                    || s.count("ender_eye") > 0
+                    || s.count("blaze_rod") > 0))
+                || (reserve
+                    && s.health >= 18.
+                    && s.food >= 18
+                    && s.day_time.is_some_and(|t| t >= 22000)))
         {
+            self.aim = None;
             return None;
         }
         if bed.is_none()
             && (self.crafts >= 6
-                || !enough_wood(s)
+                || !enough_wood(s, 1)
                 || !s
                     .inventory
                     .iter()
@@ -432,10 +479,25 @@ impl BedSupply {
             self.retry = s.tick + 60;
             return None;
         };
-        let Some(bed) = bed else {
+        // If we already have the complete kit, try one spare from
+        // matching wool for the night's rest. No string conversion, no
+        // extra detour or repeated request if the table handoff fails.
+        let spare = if reserve
+            && beds == TARGET
+            && self.aim.is_none()
+            && self.requested.is_none()
+            && s.health >= 18.
+            && s.food >= 18
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 5
+        {
+            craft(s, w, stage).filter(|job| job.s("item").is_some_and(|id| id.ends_with("_bed")))
+        } else {
+            None
+        };
+        let Some(bed) = bed.filter(|_| spare.is_none()) else {
             self.aim = None;
             self.retry = s.tick + 60;
-            let args = craft(s, w, stage)?;
+            let args = spare.or_else(|| craft(s, w, stage))?;
             // A rejected workshop handoff can leave exactly the same kit.
             // Do not start that job again from another nearby stance.
             let output = args.s("item")?;
@@ -603,9 +665,78 @@ mod tests {
     }
 
     #[test]
+    fn departure_batches_same_color_without_overbooking_nonstackable_slots() {
+        let (mut s, w, sleep) = fixture();
+        supplies(&mut s);
+        s.inventory[0] = Some(Item::new("white_wool", 21));
+        s.inventory[3] = Some(Item::new("oak_planks", 32));
+        let stage = sleep
+            .clone()
+            .with("creditsRun", true)
+            .with("goal", "dragon");
+        let batch = craft(&s, &w, &stage).unwrap();
+        assert_eq!(batch.i("count"), Some(i64::from(TARGET)));
+        assert_eq!(batch.s("recipeId"), Some("white_bed"));
+        assert_eq!(batch.b("cleanupPlacedTable"), Some(true));
+        assert_eq!(craft(&s, &w, &sleep).unwrap().i("count"), Some(1));
+        s.inventory[6..9].fill(Some(Item::new("blue_bed", 1)));
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(3));
+        s.inventory[9..30].fill(Some(Item::new("stone", 64)));
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(2));
+        s.inventory[30..32].fill(Some(Item::new("stone", 64)));
+        assert!(craft(&s, &w, &stage).is_none());
+    }
+
+    #[test]
+    fn batch_respects_recipe_wood_shield_handles_fuel_and_matching_wool() {
+        let (mut s, w, plan) = fixture();
+        let stage = plan.with("creditsRun", true).with("goal", "dragon");
+        supplies(&mut s);
+        s.inventory[0] = Some(Item::new("white_wool", 18));
+        s.inventory[3] = Some(Item::new("oak_planks", 17));
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(3));
+        s.inventory[5] = None;
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(1));
+        s.inventory[5] = Some(Item::new("birch_planks", 30));
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(5));
+        s.inventory[0] = Some(Item::new("white_wool", 8));
+        s.inventory[1] = Some(Item::new("gray_wool", 10));
+        assert_eq!(craft(&s, &w, &stage).unwrap().i("count"), Some(2));
+    }
+
+    #[test]
+    fn departure_saves_the_cycle_kit_without_sacrificing_an_urgent_night() {
+        let (mut s, w, plan) = fixture();
+        supplies(&mut s);
+        s.inventory[0] = Some(Item::new("white_wool", 3));
+        s.inventory[6] = Some(Item::new("ender_eye", 14));
+        s.inventory[7..13].fill(Some(Item::new("blue_bed", 1)));
+        let mut supply = BedSupply::default();
+        let Some(Step::Tool("crafting.craft", job)) = supply.tick(&s, &w, &plan, true) else {
+            panic!()
+        };
+        assert_eq!(job.i("count"), Some(1));
+        // An unsuccessful handoff still leaves time to use an existing bed.
+        s.tick += 15;
+        assert!(matches!(
+            supply.tick(&s, &w, &plan, true),
+            Some(Step::Input(_))
+        ));
+        s.day_time = Some(22500);
+        assert!(BedSupply::default().tick(&s, &w, &plan, true).is_none());
+        s.health = 12.;
+        assert!(matches!(
+            BedSupply::default().tick(&s, &w, &plan, true),
+            Some(Step::Input(_))
+        ));
+    }
+
+    #[test]
     fn final_portable_bed_is_reserved_during_end_preparation() {
         let (mut s, w, plan) = fixture();
         s.inventory[1] = Some(Item::new("ender_eye", 1));
+        assert!(BedSupply::default().tick(&s, &w, &plan, true).is_none());
+        s.inventory[3] = Some(Item::new("straw_bed", 1));
         assert!(BedSupply::default().tick(&s, &w, &plan, true).is_none());
         let sleep = plan.clone().with("endBeds", false);
         assert!(BedSupply::default().tick(&s, &w, &sleep, true).is_some());

@@ -25,7 +25,7 @@ const COLORS: [&str; 16] = [
     "red",
     "black",
 ];
-pub(super) const TARGET: u32 = 6;
+pub(crate) const TARGET: u32 = 6;
 
 fn wool(s: &Snapshot) -> u32 {
     COLORS
