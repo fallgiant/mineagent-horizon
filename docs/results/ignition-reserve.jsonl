@@ -1,0 +1,2 @@
+{"event": "reserve_start", "supplied": true, "creditsEligible": false, "ironScout": ["iron_ore", "deepslate_iron_ore"]}
+{"event": "verdict", "passed": true, "supplied": true, "creditsEligible": false, "instance": "mineagent-lab-2", "epoch": "3536698-1797324036613", "ironScout": ["iron_ore", "deepslate_iron_ore"], "drop": "gravel", "reserveTick": 214, "ironTick": 285, "mineEvents": [35, 43]}

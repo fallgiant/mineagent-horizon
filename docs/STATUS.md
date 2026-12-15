@@ -247,3 +247,9 @@ python3 -B tools/qa/dock_lab.py --audit docs/results/boat-recovery/column-dock.j
 ```
 
 The separate long crossing on 9acb0751aa78 missed an island pickup and swam the second crossing. It reached masonry at Y−18 after one verified backtrack. The [independent membership probe](results/stronghold/roof-probe.jsonl) on seed 990671 confirmed that the structure ended at Y−19 under the player. The roof attempt failed. Neither test demonstrates portal entry or credits.
+
+### Supply and sleep checks
+
+In a [supplied bed trial](results/bed-dawn.jsonl) on 616e967c8801, the agent used one ordinary bed once. The lab recorded 22 sleeping samples, then a morning clock of 24002. A short delay between waking and the daylight update caused an earlier false refusal. The controller now waits up to eight ticks for confirmation. A fresh solo credits campaign with auto-shelter enabled can use a safe nearby bed. Bed use can change the respawn point even if the game refuses sleep.
+
+In the [supplied ore trial](results/ignition-reserve.jsonl) on the same build, the bot collected adjacent gravel at tick 214 and resumed gathering iron at tick 285. The drop was gravel. The trial does not establish that the bot can find gravel in every biome or obtain flint on the first attempt.
