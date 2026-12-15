@@ -94,7 +94,7 @@ pub struct Boat {
     shore_walks: u8,
     refusals: u8,
     gathered: u8,
-    last_request: Option<(String, u64)>,
+    last_request: Option<(String, u64, Option<u32>)>,
     started: u64,
     best: f64,
     progress: u64,
@@ -947,16 +947,34 @@ impl Boat {
     }
     fn request(&mut self, s: &Snapshot, step: Step) -> Option<Step> {
         let key = format!("{}:{}", step.0, step.1);
+        // Two logs may be collected before the plank recipe becomes
+        // available. A six-tick craft can then legitimately repeat inside
+        // the duplicate guard. Only a full observed batch releases it.
+        let output = (step.0 == "crafting.craft")
+            .then(|| {
+                let item = step.1.s("item")?;
+                let batch = u32::try_from(step.1.i("count")?).ok().filter(|n| *n > 0)?;
+                Some((s.count(item), batch))
+            })
+            .flatten();
         if self.preparation >= 10
             || self
                 .last_request
                 .as_ref()
-                .is_some_and(|(prev, t)| *prev == key && s.tick < *t + 12)
+                .is_some_and(|(prev, t, required)| {
+                    *prev == key
+                        && s.tick < *t + 12
+                        && !matches!((required, output), (Some(n), Some((stock, _))) if stock >= *n)
+                })
         {
             return self.refuse(s, 80);
         }
         self.refusals = 0;
-        self.last_request = Some((key, s.tick));
+        self.last_request = Some((
+            key,
+            s.tick,
+            output.and_then(|(stock, batch)| stock.checked_add(batch)),
+        ));
         self.preparation += 1;
         if step.0 == "baritone.mine" {
             self.gathered += 1;
@@ -2021,6 +2039,65 @@ mod tests {
         }
         assert!(b.start(&s, &w, target, true, true).is_none());
         assert_eq!((b.detours, b.gathered), (0, 3));
+    }
+
+    #[test]
+    fn fast_plank_batches_keep_the_forest_lookout_until_the_third_log() {
+        let (mut s, mut w, target) = cliff(10, 100, false);
+        let mut b = Boat::default();
+        // Two cuts, then the recipe becomes available. No more than the
+        // existing three mine requests are permitted.
+        let trunk = s.feet().offset(2, 0, 0);
+        for dy in 1..=2 {
+            let (action, _) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(action, "baritone.mine");
+            w.set(trunk.offset(0, dy, 0), "air");
+            s.inventory = vec![Some(Item::new("oak_log", dy as u32))];
+            s.tick += 70;
+        }
+        let mut recipe = craft("oak_planks", "oak_log", 1);
+        recipe.result_count = 4;
+        s.recipes = vec![recipe].into();
+        for i in 0..2 {
+            let (_, args) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(args.s("item"), Some("minecraft:oak_planks"));
+            s.inventory = vec![Some(Item::new("oak_planks", 4 * (i + 1)))];
+            if i == 0 {
+                s.inventory.push(Some(Item::new("oak_log", 1)));
+            }
+            s.tick += 6;
+        }
+        assert!(!enough_wood(&s));
+        let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(
+            args.get("observedAt"),
+            Some(&Json::from(trunk.offset(0, 3, 0).arr()))
+        );
+        assert_eq!((b.gathered, b.refusals, b.preparation), (3, 0, 5));
+        s.inventory.push(Some(Item::new("oak_log", 1)));
+        assert!(enough_wood(&s));
+    }
+
+    #[test]
+    fn unchanged_or_partial_plank_gain_keeps_the_duplicate_guard() {
+        for gain in 0..4 {
+            let (mut s, w, target) = cliff(10, 100, false);
+            let mut b = Boat::default();
+            let mut recipe = craft("oak_planks", "oak_log", 1);
+            recipe.result_count = 4;
+            s.recipes = vec![recipe].into();
+            s.inventory = vec![
+                Some(Item::new("oak_log", 2)),
+                Some(Item::new("oak_planks", 1)),
+            ];
+            let (_, args) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(args.s("item"), Some("minecraft:oak_planks"));
+            s.tick += 6;
+            s.inventory[1] = Some(Item::new("oak_planks", 1 + gain));
+            assert!(b.start(&s, &w, target, true, true).is_none());
+            assert_eq!((b.preparation, b.refusals), (1, 1));
+        }
     }
 
     #[test]
