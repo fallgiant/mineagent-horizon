@@ -94,7 +94,7 @@ fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> bo
     })
 }
 
-fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_place = false;
     ctx.allow_break = false;
@@ -102,8 +102,8 @@ fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     ctx.allow_parkour = false;
     ctx.max_fall = 1;
     let path = plan(&ctx, s.feet(), &Goal::Block(p), 360);
-    path.complete
-        && path.moves.len() <= 44
+    (path.complete
+        && path.moves.len() <= 110
         && path.moves.iter().all(|m| {
             solid(w, m.to.down())
                 && !s
@@ -114,7 +114,47 @@ fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
                     w.block(m.to.offset(dx, 0, dz))
                         .is_some_and(|b| !b.dangerous && !b.is_lava())
                 })
-        })
+        }))
+    .then(|| path.moves.get(31).map_or(p, |step| step.to))
+}
+
+// One survey per decision, shared read budget for short and long ranges.
+// Walk no more than 32 moves before checking line of sight and terrain again.
+#[derive(Default)]
+pub(super) struct Memory {
+    last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
+    failed: VecDeque<(BlockPos, u64, bool)>,
+}
+impl Speedcast {
+    pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
+            return None;
+        }
+        let water = s.count("water_bucket") == 0;
+        let memory = &mut self.survey;
+        if let Some((from, tick, kind, previous)) = memory.last {
+            if s.tick < tick {
+                *memory = Memory::default();
+            } else if water == kind && from.dist_sqr(s.feet()) < 16 {
+                if s.tick - tick < 60 {
+                    return None;
+                }
+                // A failed approach must not keep stealing all 18 scout legs.
+                if let Some(dest) = previous {
+                    if memory.failed.len() >= 4 {
+                        memory.failed.pop_front();
+                    }
+                    memory
+                        .failed
+                        .push_back((dest, s.tick.saturating_add(300), water));
+                }
+            }
+        }
+        memory.failed.retain(|(_, until, _)| *until > s.tick);
+        let route = survey(s, w, &memory.failed);
+        memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
+        route.map(|r| r.1)
+    }
 }
 
 // The SDK exposes no numeric light map. A visible flame is useful as a
@@ -157,19 +197,89 @@ fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
     fluids
 }
 
-pub(crate) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
-    if !safe(s) || s.screen_open || !s.on_ground || s.in_water || s.count("bucket") == 0 {
-        return None;
-    }
+#[cfg(test)]
+pub(super) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+    Speedcast::default().approach_bank(s, world)
+}
+
+fn survey(
+    s: &Snapshot,
+    world: &dyn BlockView,
+    failed: &VecDeque<(BlockPos, u64, bool)>,
+) -> Option<(BlockPos, BlockPos)> {
     let water = s.count("water_bucket") == 0;
     let w = &Survey {
         world,
         seen: RefCell::new(HashMap::new()),
     };
+    let nearby = leads(s, w, water);
+    if let Some(route) = route(s, w, water, nearby, failed) {
+        return (route.0 != s.feet()).then_some(route);
+    }
+    if w.seen.borrow().len() > LIMIT - 4000 {
+        return None;
+    }
+    let distant = horizon(s, w, water);
+    route(s, w, water, distant, failed).filter(|r| r.0 != s.feet())
+}
+
+// Sweep square rings in every cardinal direction, leaving at least a
+// quarter of all reads for route validation. Source observations still
+// need a clear eye ray. At grazing angles only the back of a pool is
+// visible, so include its far edge among the candidate sight lines.
+fn horizon(s: &Snapshot, w: &Survey<'_>, water: bool) -> Vec<BlockPos> {
+    let f = s.feet();
+    let mut leads = Vec::new();
+    let mut seen = HashSet::new();
+    for radius in (24..=80).step_by(4) {
+        for side in (-radius..radius).step_by(4) {
+            for (a, b) in DIR {
+                if w.seen.borrow().len() >= LIMIT - 3000 {
+                    return leads;
+                }
+                let dx = a * radius + b * side;
+                let dz = b * radius - a * side;
+                if !(32 * 32 + 1..=80 * 80).contains(&(dx * dx + dz * dz)) {
+                    continue;
+                }
+                let Some(p) = surface(w, f.offset(dx, -1, dz)) else {
+                    continue;
+                };
+                if !source(w, p, water) || !seen.insert(p) {
+                    continue;
+                }
+                leads.push(p);
+                let mut edge = p;
+                for _ in 0..5 {
+                    let next = edge.offset(a, 0, b);
+                    if next.dist_sqr(f) > 80 * 80 || !source(w, next, water) || !air(w, next.up()) {
+                        break;
+                    }
+                    edge = next;
+                }
+                if seen.insert(edge) {
+                    leads.push(edge);
+                }
+                if leads.len() >= 96 {
+                    return leads;
+                }
+            }
+        }
+    }
+    leads
+}
+
+fn route(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    water: bool,
+    seeds: Vec<BlockPos>,
+    failed: &VecDeque<(BlockPos, u64, bool)>,
+) -> Option<(BlockPos, BlockPos)> {
     let mut tried = HashSet::new();
     let mut banks: Vec<Bank> = vec![];
     let mut regions = 0;
-    for seed in leads(s, w, water).into_iter().take(96) {
+    for seed in seeds.into_iter().take(96) {
         if tried.contains(&seed) || !visible(s, w, seed) {
             continue;
         }
@@ -231,20 +341,25 @@ pub(crate) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<Block
     }
     banks.sort_by_key(|v| v.0);
     if banks.first().is_some_and(|v| v.1 == s.feet()) {
-        return None;
+        return Some((s.feet(), s.feet()));
     }
+    banks.retain(|bank| {
+        !failed
+            .iter()
+            .any(|(p, _, kind)| water == *kind && p.dist_sqr(bank.1) <= 100)
+    });
     if water {
         return banks
             .into_iter()
             .take(5)
             .map(|v| v.1)
-            .find(|&p| dry_route(s, w, p));
+            .find_map(|p| dry_route(s, w, p).map(|leg| (p, leg)));
     }
     banks.into_iter().take(6).find_map(|bank| {
-        if !dry_route(s, w, bank.1) {
-            return None;
-        }
-        site_from_banks(s, w, vec![bank], false).map(|site| site.bank)
+        let leg = dry_route(s, w, bank.1)?;
+        let mut arrival = s.clone();
+        arrival.pos = bank.1.bottom_center();
+        site_from_banks(&arrival, w, vec![bank], false).map(|site| (site.bank, leg))
     })
 }
 
@@ -325,7 +440,7 @@ mod tests {
             pond(
                 &mut sim.world,
                 (1, 0),
-                if case == "distant" { 42 } else { 16 },
+                if case == "distant" { 92 } else { 16 },
                 if case == "flowing" {
                     "lava[level=3]"
                 } else {
@@ -406,6 +521,90 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn visible_distant_lava_and_water_are_approached_in_bounded_dry_legs() {
+        for dir in DIR {
+            for kind in ["water", "lava"] {
+                let mut sim = prep();
+                if kind == "water" {
+                    sim.give(1, "bucket", 1);
+                }
+                pond(&mut sim.world, dir, 60, kind);
+                let mut policy = Speedcast::default();
+                let p = policy
+                    .approach_bank(&sim.snapshot(), &sim.world)
+                    .unwrap_or_else(|| panic!("first {kind} {dir:?}"));
+                assert_eq!(p, BlockPos::new(dir.0 * 32, 64, dir.1 * 32));
+                sim.pos = p.bottom_center();
+                sim.tick += 150;
+                let q = policy.approach_bank(&sim.snapshot(), &sim.world).unwrap();
+                assert_eq!(q, BlockPos::new(dir.0 * 59, 64, dir.1 * 59));
+                sim.pos = q.bottom_center();
+                sim.tick += 150;
+                assert_eq!(policy.approach_bank(&sim.snapshot(), &sim.world), None);
+            }
+        }
+    }
+
+    #[test]
+    fn far_and_diagonal_routes_require_fresh_clear_sight() {
+        for (x, z) in [(24, 24), (-46, 39), (71, 0)] {
+            let mut sim = prep();
+            for a in x..x + 9 {
+                for b in z..z + 9 {
+                    sim.world.set(BlockPos::new(a, 63, b), "lava");
+                }
+            }
+            let mut policy = Speedcast::default();
+            let p = policy
+                .approach_bank(&sim.snapshot(), &sim.world)
+                .unwrap_or_else(|| panic!("no leg to {x} {z}"));
+            let target = BlockPos::new(x + 4, 64, z + 4);
+            assert!(p.dist_sqr(target) < sim.pos.block().dist_sqr(target));
+            sim.pos = p.bottom_center();
+            sim.world.blocks.clear();
+            sim.tick += 150;
+            assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn delayed_rescan_avoids_failed_shores_then_releases_them() {
+        let mut sim = prep();
+        pond(&mut sim.world, (1, 0), 45, "lava");
+        pond(&mut sim.world, (-1, 0), 55, "lava");
+        let mut policy = Speedcast::default();
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).unwrap().x > 0);
+        sim.tick += 59;
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_none());
+        sim.tick += 1;
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).unwrap().x < 0);
+        sim.tick += 301;
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).unwrap().x > 0);
+        // Changing the needed fluid invalidates the previous survey.
+        sim.give(1, "bucket", 1);
+        pond(&mut sim.world, (0, -1), 16, "water");
+        assert_eq!(
+            policy.approach_bank(&sim.snapshot(), &sim.world).unwrap().z,
+            -15
+        );
+    }
+
+    #[test]
+    fn distant_sight_lines_and_waypoints_respect_hidden_and_unloaded_terrain() {
+        let mut sim = prep();
+        pond(&mut sim.world, (1, 0), 52, "lava");
+        sim.world.limit = 47;
+        assert!(approach_bank(&sim.snapshot(), &sim.world).is_none());
+        sim.world.limit = 100;
+        for z in -3..=3 {
+            for y in 64..=67 {
+                sim.world.set(BlockPos::new(36, y, z), "stone");
+            }
+        }
+        assert!(approach_bank(&sim.snapshot(), &sim.world).is_none());
     }
 
     #[test]

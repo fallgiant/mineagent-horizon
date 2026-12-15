@@ -10,7 +10,8 @@ use crate::{
     inventory::{is_throwaway, throwaway_count},
     snapshot::{Crosshair, Snapshot},
 };
-pub(crate) use search::approach_bank;
+#[cfg(test)]
+use search::approach_bank;
 type Step = (String, Json);
 const DIR: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 // Each triple gives the frame cell and the column carrying the water.
@@ -362,6 +363,7 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
 
 #[derive(Default)]
 pub(crate) struct Speedcast {
+    survey: search::Memory,
     run: Option<Run>,
 }
 struct Run {
