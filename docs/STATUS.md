@@ -301,3 +301,7 @@ Fresh series six stopped after 1,990 seconds, including a death, a rebuilt bucke
 [Supplied retreat meal trial three](results/retreat-meal.jsonl) on c7fe3e3522c4 is invalid for damage verification. The old verdict is retained as recorded. Its filter compared player damage ticks with world age and discarded valid events. The bot opened a gap from two pursuing zombies, ate once and reached full hunger in 118 ticks. The empty damage list cannot establish a clean escape.
 
 The first raised-bed trial on 852f09d45f5e placed two support blocks but no bed. The bot lost health, switched to crystal cleanup and failed the test. This run exposed the damage-clock mismatch. Treat empty filtered damage logs on earlier runs as inconclusive.
+
+[Retreat meal trial four](results/retreat-verified.jsonl) on 487eb82aafff repeated the chase with a known setup hit, two damage log reads and an independent server statistic. The damage counter stayed at 73 tenths, the player consumed one meal and finished 11.82 blocks from the nearest pursuer after 120 ticks. This fresh result supersedes the invalid trial three verdict.
+
+[Snow stair trial two](results/snow-stair.jsonl) on the same build reconstructed the snowy terrain from series eight. The bot cleared single-layer snow above the planned cut and descended three dry steps in 198 ticks, then held its landing for 12 ticks. The first trial was rejected because a harness wait command occurred during the observation interval. The retry used passive observation.
