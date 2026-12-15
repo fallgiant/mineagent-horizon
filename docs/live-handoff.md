@@ -7,10 +7,10 @@
   ```sh
   horizon-launcher native-build ~/horizon-mineagent/mod/mineagent --instance <INSTANCE> --trust-native-code
   ```
-  This prints the version, for example `native-7ec3f5b-82df9cebbed0 built and selected for its instance`.
+  This prints the version, for example `native-7ec3f5b-09af6861fd79 built and selected for its instance`.
 - **Launch with `--version <that native version>`.** Without it, `play` started the plain nightly in my test, even though `instance version` pointed at the native build. You can check with `ps`: the client path must be `versions/native-…/horizon-client`.
   ```sh
-  horizon-launcher play --instance <INSTANCE> --version native-7ec3f5b-82df9cebbed0 --world <World> \
+  horizon-launcher play --instance <INSTANCE> --version native-7ec3f5b-09af6861fd79 --world <World> \
     --arg --control-socket --arg $XDG_RUNTIME_DIR/horizon-mineagent/<INSTANCE>.control.sock
   ```
   The control-socket argument is optional. With it, the MCP's `horizon_control` tool finds that instance's Horizon socket.
@@ -39,11 +39,12 @@ Tested in my own instance `mineagent-dev`, world `MineAgentDev`, on agentdesk wi
 - The mod loads and the socket and registry appear. `bridge_status`, `game.get_state` (position, health, food, air, inventory, entities with type and name) and `world.inspect_movement` all return correct data.
 - `baritone.goto` from a tree canopy to the ground arrived; the `navigation_arrived` event was seen.
 - `baritone.mine` with `oak_log` and quantity 1 broke a log by hand. `block_mined` and `mine_completed` fired.
+- `chat.send` reached the server: `[CHAT] <fallgiant> …` appears in latest.log. The echo came back as a `chat` event with `from:"fallgiant"` and `agentAuthored:true`. The sender is resolved through `host.player(uuid)`.
 - Through the MCP binary end-to-end: `mineagent_instances`, `inventory_survival_readiness` with `account` targeting, `horizon_control state`, and `agent_wait` long-poll (it timed out cleanly).
 
 ## Not verified live yet
 All of the following are wired in code but untested in a world:
-- chat in and out: trusted direct commands, consent, `/msg` replies
+- trusted direct commands and consent from another player, `/msg` replies
 - inventory menu clicks (`inventory.organize_survival`, `inventory.select` with item)
 - combat
 - reflexes

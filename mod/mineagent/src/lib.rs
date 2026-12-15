@@ -551,8 +551,7 @@ impl Hooks for Mod {
         let body = event.player_message.map(|m| m.body.clone());
         let whisper = event.chat_type.is_some_and(|t| t.contains("msg_command_incoming"));
         let sender = (event.sender != 0).then_some(event.sender);
-        let _ = &host;
-        let name = None.or_else(|| {
+        let name = sender.and_then(|u| host.player(u)).and_then(|p| p.name(host).or_else(|| p.entity().name(host))).or_else(|| {
             // "<Name> body" or "Name whispers to you: body"
             let t = text.trim();
             if let Some(rest) = t.strip_prefix('<') {

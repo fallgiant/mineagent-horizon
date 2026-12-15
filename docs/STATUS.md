@@ -20,7 +20,7 @@ Legend:
 | Reflexes: lava, fire, suffocation, drowning (hold to full air), fall clutch | sim; native-live not yet |
 | Combat: consent, self-defense, guard, continuous, shield/axe, crit, retreat, totem | sim + policy ports; native-live not yet |
 | Goals, jobs, watches, verify, trace, batch | sim and unit tests; reads verified native-live through `agent.wait` |
-| Trusted chat, direct commands, `/msg` replies | unit and brain tests; native-live not yet |
+| Trusted chat, direct commands, `/msg` replies | unit and brain tests; native-live: chat send and receive with the sender resolved; commands from a second player not yet |
 | Inventory readiness and organize | unit tests; menu clicks native-live not yet |
 | Aerial and elytra travel, cave pursuit, boat transitions | **not implemented** |
 | Crafting, smelting, station jobs | **not implemented** (`unsupported_job`) |
