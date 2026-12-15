@@ -3,7 +3,7 @@
 //! then slows and can reverse. Neither yaw nor the final position is a ray.
 //! VecDeltaCodec rounds relative updates to 1/4096 block. Client motion
 //! between packets is extrapolated, so repeated positions add no evidence.
-use super::{BlockView, Json, Snapshot, Vec3};
+use super::{BlockPos, BlockView, Json, Snapshot, Vec3};
 
 #[derive(Default)]
 pub(super) struct Flight {
@@ -182,12 +182,28 @@ impl Bearing {
     }
 }
 
+pub(super) enum Baseline {
+    Throw,
+    Walk(BlockPos),
+    Blocked,
+}
+
+#[derive(Default)]
+struct Traverse {
+    attempted: Vec<BlockPos>,
+    from: Option<BlockPos>,
+    stalled: u8,
+    lateral: f64,
+    obstructed: Option<BlockPos>,
+}
+
 #[derive(Default)]
 pub(super) struct Survey {
     pub(super) rays: Vec<Bearing>,
     completed: usize,
     rejected: usize,
     uncertainty: Option<f64>,
+    traverse: Traverse,
 }
 
 impl Survey {
@@ -208,6 +224,9 @@ impl Survey {
             .with("target", target.map(|p| vec![p.x, p.z]))
             .with("readings", self.completed)
             .with("rejected", self.rejected)
+            .with("baselineLegs", self.traverse.attempted.len())
+            .with("baselineStalls", self.traverse.stalled)
+            .with("lateralBlocks", self.traverse.lateral)
             .with("uncertainty", target.and(self.uncertainty))
             .with("inFlight", flight.is_some())
             .with("samples", flight.map_or(0, |f| f.samples.len()))
@@ -224,6 +243,141 @@ impl Survey {
                     })
                     .collect::<Vec<_>>(),
             )
+    }
+
+    pub(super) fn obstructed(&mut self, p: BlockPos) {
+        self.traverse.obstructed = Some(p);
+    }
+
+    // Plan a measurement, never a stronghold. The final solve still
+    // requires unique chunk alignment, consensus and bounded uncertainty.
+    pub(super) fn baseline(&mut self, s: &Snapshot, w: &dyn BlockView) -> Baseline {
+        use crate::path::{Goal, PathContext, plan};
+        let Some(&ray) = self.rays.last() else {
+            return Baseline::Blocked;
+        };
+        let f = s.feet();
+        if !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.vehicle.is_some()
+            || !s.pos.is_finite()
+            || !super::dry(w, f)
+        {
+            return Baseline::Blocked;
+        }
+        let side = Vec3::new(-ray.dir.z, 0., ray.dir.x);
+        let offset = |p: Vec3| side.dot(p.sub(ray.origin));
+        let lateral = offset(s.pos).abs();
+        let tr = &mut self.traverse;
+        if let Some(start) = tr.from.take() {
+            if f.dist_sqr(start) < 9 || lateral < tr.lateral + 2. {
+                tr.stalled = tr.stalled.saturating_add(1);
+            } else {
+                tr.stalled = 0;
+            }
+        }
+        if lateral >= tr.lateral + 3. {
+            tr.stalled = 0;
+        }
+        tr.lateral = lateral;
+        // The first flight in the canopy trial had 13 samples and
+        // 1.47e-5 rad scatter. Try a shorter crossing on such clean rays.
+        // Increase the separation after each inconclusive intersection.
+        let desired =
+            (48. * (ray.error / 0.00002).max(1.) * 2f64.powi(self.rays.len() as i32 - 1)).min(768.);
+        let clear = |p: BlockPos| {
+            if tr.obstructed == Some(p) {
+                return false;
+            }
+            let eye = p.bottom_center().add(Vec3::new(0., 1.62, 0.));
+            (2..=3).all(|dy| w.block(p.offset(0, dy, 0)).is_some_and(|b| b.is_air()))
+                && crate::combat::line_of_sight(
+                    w,
+                    eye,
+                    eye.add(ray.dir.scale(5.)).add(Vec3::new(0., 3., 0.)),
+                )
+        };
+        let usable = lateral >= 35.
+            && clear(f)
+            && self
+                .rays
+                .iter()
+                .all(|r| s.pos.sub(r.origin).horizontal_length() >= 33.);
+        if usable && (lateral >= desired - 1. || tr.stalled >= 2) {
+            return Baseline::Throw;
+        }
+        // Repeated handoffs without movement are not permission to issue
+        // the same order indefinitely or throw again from the same place.
+        if tr.stalled >= 3 || tr.attempted.len() >= 24 {
+            return if usable {
+                Baseline::Throw
+            } else {
+                Baseline::Blocked
+            };
+        }
+        let mut ctx = PathContext::new(w, &|_| None);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_parkour = false;
+        ctx.allow_water = false;
+        ctx.allow_sprint = s.food > 6;
+        ctx.max_fall = 1;
+        let mut best = None;
+        let advance = (desired - lateral).clamp(8., 48.);
+        // Compare both sides of the ray and oblique detours. Only send a
+        // concrete dry stop from the checked prefix, even on partial paths.
+        for along in [0., 0.55, -0.55] {
+            for sign in [1., -1.] {
+                let aim = s
+                    .pos
+                    .add(side.scale(sign * advance))
+                    .add(ray.dir.scale(advance * along))
+                    .block();
+                let route = plan(&ctx, f, &Goal::Xz { x: aim.x, z: aim.z }, 360);
+                for (i, m) in route.moves.iter().take(52).enumerate() {
+                    let p = m.to;
+                    if !super::dry(w, p)
+                        || m.place.is_some()
+                        || !m.breaks.is_empty()
+                        || s.entities.iter().any(|e| {
+                            e.alive
+                                && (e.hostile || e.fuse_lit || e.targeting_me)
+                                && e.pos.distance_sqr(p.center()) < 36.
+                        })
+                    {
+                        break;
+                    }
+                    let d = offset(p.bottom_center()).abs();
+                    let gain = d - lateral;
+                    let launch = d >= desired - 1. && clear(p);
+                    let clearing = launch && lateral >= desired - 1. && i < 12;
+                    if tr.attempted.iter().any(|q| q.dist_sqr(p) < 25)
+                        || (!clearing && (gain < 3. || (i + 1) as f64 > 2. * gain + 6.))
+                    {
+                        continue;
+                    }
+                    let score =
+                        gain.min(advance) - 0.4 * (i + 1) as f64 + if launch { 24. } else { 0. };
+                    if best.is_none_or(|(old, _)| score > old) {
+                        best = Some((score, p));
+                    }
+                }
+            }
+            if best.is_some_and(|(score, _)| score >= advance * 0.55) {
+                break;
+            }
+        }
+        if let Some((_, p)) = best {
+            tr.from = Some(f);
+            tr.attempted.push(p);
+            Baseline::Walk(p)
+        } else if usable {
+            Baseline::Throw
+        } else {
+            Baseline::Blocked
+        }
     }
 
     // Default concentric-ring placement uses zero locateOffset, hence a
@@ -289,6 +443,7 @@ impl Survey {
             self.rejected += 1;
             return None;
         };
+        self.traverse = Traverse::default();
         if self.rays.len() == 6 {
             self.rays.remove(0);
         }
@@ -314,6 +469,71 @@ impl Survey {
 mod tests {
     use super::*;
     use crate::{sim::GridWorld, snapshot::EntityInfo};
+
+    fn walker(pos: Vec3) -> Snapshot {
+        Snapshot {
+            in_world: true,
+            on_ground: true,
+            food: 20,
+            health: 20.,
+            pos,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn canopy_trace_accepts_both_open_stops_without_reaching_nominal_waypoint() {
+        let mut survey = Survey {
+            rays: vec![Bearing {
+                origin: Vec3::new(105.49999002036955, 146., -39.49995948037065),
+                dir: Vec3::new(0.9709839043273754, 0., 0.2391448463529296),
+                error: 1.4664315899681912e-05,
+                samples: 13,
+            }],
+            ..Default::default()
+        };
+        let mut w = GridWorld::flat();
+        for pos in [
+            Vec3::new(128.65, 129., 22.27),
+            Vec3::new(136.03746, 105., 73.46686),
+        ] {
+            w.ground = pos.y as i32;
+            assert!(matches!(survey.baseline(&walker(pos), &w), Baseline::Throw));
+            assert!(survey.solve().is_none());
+        }
+    }
+
+    #[test]
+    fn avoids_lava_and_bounds_stalled_legs() {
+        let s = walker(Vec3::new(0.5, 64., 0.5));
+        let mut survey = Survey::with_test_ray(s.pos);
+        let mut w = GridWorld::flat();
+        for x in -90..=90 {
+            w.set(BlockPos::new(x, 63, 1), "minecraft:lava");
+        }
+        assert!(matches!(survey.baseline(&s,&w), Baseline::Walk(p) if p.z < 0));
+        for _ in 0..3 {
+            assert!(!matches!(survey.baseline(&s, &w), Baseline::Throw));
+        }
+        assert!(matches!(survey.baseline(&s, &w), Baseline::Blocked));
+        let legs = &survey.traverse.attempted;
+        assert!(legs.len() <= 3);
+        assert!(legs.iter().enumerate().all(|(i, p)| !legs[..i].contains(p)));
+        let moved = walker(Vec3::new(0.5, 64., -48.5));
+        assert!(matches!(survey.baseline(&moved, &w), Baseline::Throw));
+    }
+
+    #[test]
+    fn stalled_side_trip_uses_shorter_valid_separation_but_never_under_a_roof() {
+        let s = walker(Vec3::new(0.5, 64., 36.5));
+        let mut survey = Survey::with_test_ray(Vec3::new(0.5, 64., 0.5));
+        let mut w = GridWorld::flat();
+        assert!(matches!(survey.baseline(&s, &w), Baseline::Walk(_)));
+        assert!(matches!(survey.baseline(&s, &w), Baseline::Walk(_)));
+        assert!(matches!(survey.baseline(&s, &w), Baseline::Throw));
+        w.set(s.feet().up().up(), "minecraft:stone");
+        assert!(!matches!(survey.baseline(&s, &w), Baseline::Throw));
+    }
 
     // 26.3 EyeOfEnder.updateDeltaMovement in the horizontal plane. Sample
     // at EntityTypes.EYE_OF_ENDER's four-tick cadence with VecDeltaCodec.

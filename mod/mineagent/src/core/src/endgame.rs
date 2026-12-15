@@ -8,7 +8,7 @@ use crate::{
     geom::{BlockPos, Vec3},
     snapshot::Snapshot,
 };
-use triangulation::{Flight, Survey};
+use triangulation::{Baseline, Flight, Survey};
 
 type Step = (String, Json);
 
@@ -635,6 +635,7 @@ pub struct Endgame {
     flight: Option<Flight>,
     survey: Survey,
     retry_after: u64,
+    eye_aim: Option<(BlockPos, u8)>,
     destination: Option<Vec3>,
     triangulated: bool,
     shots: std::collections::BTreeMap<String, u8>,
@@ -1906,7 +1907,16 @@ impl Endgame {
     fn locate(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if let Some(dest) = self.destination {
             let delta = dest.sub(s.pos).horizontal();
-            if delta.length() > 6. && self.room_search == 0 {
+            if !self.triangulated {
+                if s.count("ender_eye") <= 12 {
+                    return None;
+                }
+                match self.survey.baseline(s, w) {
+                    Baseline::Walk(p) => return Some(travel(p)),
+                    Baseline::Blocked => return None,
+                    Baseline::Throw => {}
+                }
+            } else if delta.length() > 6. && self.room_search == 0 {
                 let p = s.pos.add(delta.normalize().scale(delta.length().min(128.)));
                 return Some((
                     "baritone.goto".into(),
@@ -1972,11 +1982,31 @@ impl Endgame {
             return Some(observe());
         }
         if s.crosshair.is_some() {
+            // Avoid using the eye against a container or an entity. If two
+            // angles fail at this stop, seek another opening instead.
+            let feet = s.feet();
+            let tries = self
+                .eye_aim
+                .filter(|(p, _)| *p == feet)
+                .map_or(0, |(_, n)| n);
+            if tries >= 2 {
+                self.survey.obstructed(feet);
+                if self.destination.is_some() {
+                    if let Baseline::Walk(p) = self.survey.baseline(s, w) {
+                        return Some(travel(p));
+                    }
+                }
+                return None;
+            }
+            self.eye_aim = Some((feet, tries + 1));
             return Some((
                 "player.look".into(),
-                Json::obj().with("yaw", s.yaw).with("pitch", -65),
+                Json::obj()
+                    .with("yaw", s.yaw)
+                    .with("pitch", if tries == 0 { -65 } else { -90 }),
             ));
         }
+        self.eye_aim = None;
         self.flight = Some(Flight::new(s.pos, s.tick));
         Some((
             "player.use_item".into(),
@@ -2003,6 +2033,7 @@ impl Endgame {
             self.destination = None;
             self.survey = Survey::default();
             self.retry_after = 0;
+            self.eye_aim = None;
             self.triangulated = false;
             self.flight = None;
         }
@@ -2980,6 +3011,38 @@ mod tests {
         assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "world.use_block");
         w.set(p, "minecraft:end_portal_frame[eye=true,facing=west]");
         assert!(policy.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn persistent_crosshair_repositions_and_never_spends_the_frame_reserve() {
+        let mut s = player("overworld");
+        let w = GridWorld::flat();
+        let mut policy = Endgame {
+            survey: Survey::with_test_ray(s.pos),
+            destination: Some(Vec3::new(48., 64., 112.)),
+            ..Default::default()
+        };
+        s.pos = Vec3::new(0.5, 64., 54.5);
+        s.crosshair = Some(crate::snapshot::Crosshair::Entity { id: 9 });
+        for pitch in [-65, -90] {
+            let (tool, args) = policy.locate(&s, &w, &hint("locate")).unwrap();
+            assert_eq!(tool, "player.look");
+            assert_eq!(args.i("pitch"), Some(pitch));
+        }
+        let (tool, args) = policy.locate(&s, &w, &hint("locate")).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert!(policy.flight.is_none());
+        s.pos = BlockPos::new(args.i("x").unwrap() as i32, 64, args.i("z").unwrap() as i32)
+            .bottom_center();
+        s.crosshair = None;
+        s.inventory[0].as_mut().unwrap().count = 12;
+        assert!(policy.locate(&s, &w, &hint("locate")).is_none());
+        s.inventory[0].as_mut().unwrap().count = 13;
+        assert_eq!(
+            policy.locate(&s, &w, &hint("locate")).unwrap().0,
+            "player.use_item"
+        );
     }
 
     #[test]
