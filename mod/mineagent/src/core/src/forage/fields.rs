@@ -27,7 +27,7 @@ fn harvestable(w: &dyn BlockView, p: BlockPos) -> bool {
         })
 }
 
-fn sightings(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
+fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
     let origin = s.feet();
     let eye = s.eye();
     let mut hits = Vec::new();
@@ -53,7 +53,15 @@ fn sightings(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
             for r in 1..=48 {
                 let p = start.add(step.scale(r as f64)).block();
                 let Some(b) = w.block(p) else { break };
-                if origin.dist_sqr(p) > 36 && b.breakable() && !b.dangerous && ripe(w, p, &b.id) {
+                if origin.dist_sqr(p) > 36
+                    && b.breakable()
+                    && !b.dangerous
+                    && if gravel {
+                        b.id == "gravel"
+                    } else {
+                        ripe(w, p, &b.id)
+                    }
+                {
                     hits.push((origin.dist_sqr(p), p));
                     break;
                 }
@@ -70,7 +78,14 @@ fn sightings(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
         if seen.iter().all(|q: &BlockPos| q.dist_sqr(p) > 16)
             && !near_threat(s, p.center())
             && crate::clear_area::visible_target(w, eye, p)
-            && harvestable(w, p)
+            && (harvestable(w, p)
+                || (gravel
+                    && w.block(p.down()).is_some_and(|b| b.id == "gravel")
+                    && w.block(p.up()).is_some_and(|b| b.is_air())
+                    && SIDES.iter().all(|&(x, z)| {
+                        w.block(p.offset(x, 0, z))
+                            .is_some_and(|b| b.fluid == Fluid::None)
+                    })))
         {
             seen.push(p);
             if seen.len() == 3 {
@@ -85,12 +100,25 @@ impl Forage {
     /// Call during surface food scouting, after local provisioning and
     /// stair recovery. Return an exact dry stance within harvesting reach.
     pub(crate) fn field_waypoint(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        self.source_waypoint(s, w, false)
+    }
+
+    pub(crate) fn gravel_waypoint(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        self.source_waypoint(s, w, true)
+    }
+
+    fn source_waypoint(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        gravel: bool,
+    ) -> Option<BlockPos> {
         if !can_survey(s, w, None) {
             return None;
         }
         self.record_survey(s);
         let ctx = dry_context(w);
-        for p in sightings(s, w) {
+        for p in sightings(s, w, gravel) {
             // Don't keep returning to a field the local planner passed over.
             if self.surveys.iter().any(|q| q.dist_sqr(p) <= 36)
                 || self.last_choice.is_some_and(|q| q.dist_sqr(p) <= 9)
@@ -139,6 +167,24 @@ mod tests {
     fn fixture() -> (Snapshot, GridWorld) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
         (sim.snapshot(), sim.world)
+    }
+
+    #[test]
+    fn gravel_search_approaches_top_of_dry_bank_only() {
+        let (s, mut w) = fixture();
+        let p = s.feet().offset(16, 0, 0);
+        w.set(p, "gravel");
+        w.set(p.up(), "gravel");
+        assert_eq!(Forage::default().field_waypoint(&s, &w), None);
+        assert!(
+            Forage::default()
+                .gravel_waypoint(&s, &w)
+                .unwrap()
+                .dist_sqr(p)
+                <= 5
+        );
+        w.set(p.up().offset(0, 0, 1), "lava");
+        assert_eq!(Forage::default().gravel_waypoint(&s, &w), None);
     }
 
     #[test]

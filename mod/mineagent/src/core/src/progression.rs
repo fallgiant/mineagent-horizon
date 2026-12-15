@@ -656,7 +656,7 @@ impl<'a> Survey<'a> {
             "raw_iron" => self.gather(&["iron_ore", "deepslate_iron_ore"], item),
             "diamond" => self.gather(&["diamond_ore", "deepslate_diamond_ore"], item),
             "obsidian" => self.gather(&["obsidian"], item),
-            "flint" => self.gather(&["gravel"], item),
+            "flint" => self.gather(&["gravel"], item).with("forFlint", true),
             "blaze_rod" => advice(
                 "fortress",
                 "Locate a Nether fortress and return with blaze rods.",

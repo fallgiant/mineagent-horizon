@@ -1020,7 +1020,12 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_field";
-            } else if seek_lake && c.stationary_surveys < 2
+            } else if ids.contains(&"gravel") && c.stationary_surveys < 2
+                && let Some(p) = c.forage.gravel_waypoint(s,w)
+            {
+                goal = Goal::Block(p);
+                strategy = "approach_gravel";
+            } else if seek_lake && !ids.contains(&"gravel") && c.stationary_surveys < 2
                 && let Some(p) = c.speedcast.approach_bank(s,w)
             {
                 goal = Goal::Block(p);
@@ -1091,7 +1096,7 @@ impl Brain {
             || matches!(next.s("kind"), Some("smelt" | "craft"))
             || matches!(
                 strategy,
-                "approach_bank" | "recover_footing" | "reach_return_step" | "relocate_portal"
+                "approach_gravel" | "approach_bank" | "recover_footing" | "reach_return_step" | "relocate_portal"
                     | "change_mining_face"
                     | "approach_resource"
                     | "find_fountain"
