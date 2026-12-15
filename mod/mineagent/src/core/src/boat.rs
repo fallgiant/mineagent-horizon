@@ -47,8 +47,20 @@ enum Phase {
     Land,
 }
 
+// Diagnostic only. The controller may retarget the launch bank on a
+// failed crossing. Keep all reported distances relative to the original
+// destination and distinguish a requested dismount from its result.
+#[derive(Default)]
+struct Voyage {
+    destination: Option<Vec3>,
+    steering: Option<&'static str>,
+    dismount: Option<(&'static str, u64, Vec3, f32)>,
+    result: Option<&'static str>,
+}
+
 #[derive(Default)]
 pub struct Boat {
+    voyage: Voyage,
     phase: Phase,
     coast: Option<(BlockPos, Vec3, u64)>,
     lookout: Option<(BlockPos, Vec3, u64)>,
@@ -509,7 +521,35 @@ impl Boat {
         self.phase != Phase::Idle
     }
     pub fn report(&self) -> Json {
+        let last_launch = self.voyage.destination.map(|dest| {
+            let launch_yaw = yaw_of(self.launch.sub(self.bank));
+            let offset = wrap_degrees(launch_yaw - yaw_of(dest.sub(self.bank)));
+            let remaining = |p: Vec3| dest.sub(p).horizontal_length();
+            let dismount = self.voyage.dismount.map(|(reason, tick, pos, yaw)| {
+                Json::obj()
+                    .with("reason", reason)
+                    .with("tick", tick)
+                    .with("yaw", yaw)
+                    .with("remaining", remaining(pos))
+                    .with("fromLaunch", pos.sub(self.launch).horizontal_length())
+            });
+            Json::obj()
+                .with("tick", self.started)
+                .with("source", if self.afloat { "surface" } else { "bank" })
+                .with("plannedHit", self.launch.arr())
+                .with("offsetDegrees", offset)
+                .with("checkedLaneBlocks", MIN_WATER)
+                .with("startRemaining", remaining(self.bank))
+                .with(
+                    "lastPilotRemaining",
+                    self.previous.map(|(_, _, p)| remaining(p)),
+                )
+                .with("steering", self.voyage.steering)
+                .with("dismount", dismount)
+                .with("result", self.voyage.result)
+        });
         Json::obj()
+            .with("lastLaunch", last_launch)
             .with("phase", format!("{:?}", self.phase))
             .with("active", self.active())
             .with("id", self.id)
@@ -859,6 +899,10 @@ impl Boat {
         self.phase = Phase::Launch;
         self.phase_tick = s.tick;
         self.started = s.tick;
+        self.voyage = Voyage {
+            destination: Some(target),
+            ..Default::default()
+        };
         self.item = item.short().to_string();
         self.count = s.count(&self.item);
         self.target = target;
@@ -910,6 +954,7 @@ impl Boat {
             self.launch_failures = self.launch_failures.saturating_add(1);
         }
         self.phase = Phase::Idle;
+        self.voyage.result = Some(outcome);
         self.outcome = outcome;
         self.retry_after = s.tick + 120;
         self.clear_supply();
@@ -1292,12 +1337,21 @@ impl Boat {
             && let Some(landing) =
                 landing_angle(s, w, pos, water_y, desired, near_goal || self.returning)
         {
+            self.voyage.steering = Some("align_bank");
             c.yaw = Some(landing);
             if speed < 0.065
                 && wrap_degrees(s.yaw - landing).abs() < 2.
                 && safe_exit(s, w, pos, water_y, s.yaw)
             {
                 c.sneak = true;
+                let reason = if self.returning {
+                    "return_bank"
+                } else if near_goal {
+                    "goal_bank"
+                } else {
+                    "intermediate_bank"
+                };
+                self.voyage.dismount = Some((reason, s.tick, pos, s.yaw));
                 self.transition(s, Phase::Land);
             }
             return c;
@@ -1307,6 +1361,7 @@ impl Boat {
         // Start coasting while there is still a safe pool under the
         // occupied hull. At full speed the hull drifts several more blocks.
         if !self.returning && (remaining <= 5.5 || stuck_afloat) && clear_pool(s, w, pos, water_y) {
+            self.voyage.steering = Some("coast_in_pool");
             c.yaw = Some(desired);
             if speed < 0.055 && old.is_some_and(|(t, _, _)| s.tick > t && s.tick - t <= 6) {
                 self.outcome = if remaining <= 5.5 {
@@ -1314,6 +1369,7 @@ impl Boat {
                 } else {
                     "swim_dismount"
                 };
+                self.voyage.dismount = Some((self.outcome, s.tick, pos, s.yaw));
                 self.transition(s, Phase::Land);
                 c.sneak = true;
             }
@@ -1365,8 +1421,18 @@ impl Boat {
             }
         }
         let Some((_, heading, reach, shore)) = best else {
+            self.voyage.steering = Some("no_clear_heading");
             return c;
         };
+        self.voyage.steering = Some(if via.is_some() {
+            "island_bypass"
+        } else if shore {
+            "approach_bank"
+        } else if heading != desired {
+            "alternate_heading"
+        } else {
+            "direct"
+        });
         let error = wrap_degrees(heading - yaw);
         // The boat integrates paddle acceleration into angular velocity
         // before rotating. Brake the turn before crossing the bearing.
@@ -2228,7 +2294,13 @@ mod tests {
         assert!(!b.active());
         assert!(b.wants(&s, &w, near));
         assert!(b.start(&s, &w, near, false, false).is_none());
+        assert!(b.report().get("lastLaunch").unwrap().is_null());
         assert!(b.start(&s, &w, near, false, true).is_some());
+        let report = b.report();
+        let launch = report.get("lastLaunch").unwrap();
+        assert_eq!(launch.s("source"), Some("surface"));
+        assert!((launch.f("offsetDegrees").unwrap().abs() - 22.5).abs() < 0.01);
+        assert!(launch.get("lastPilotRemaining").unwrap().is_null());
     }
 
     #[test]
@@ -2417,6 +2489,13 @@ mod tests {
             }
             assert_eq!(b.phase, Phase::Land, "length {length} at {p:?}");
             assert_eq!(b.diversions > 0, island);
+            let report = b.report();
+            let launch = report.get("lastLaunch").unwrap();
+            let exit = launch.get("dismount").unwrap();
+            assert_eq!(exit.s("reason"), Some("intermediate_bank"));
+            assert_eq!(exit.f("remaining"), launch.f("lastPilotRemaining"));
+            assert!(exit.f("remaining").unwrap() > 30.);
+            assert!(launch.get("result").unwrap().is_null());
             s.vehicle = None;
             s.vehicle_id = None;
             s.vehicle_yaw = None;
@@ -2424,6 +2503,10 @@ mod tests {
             s.pos = Vec3::new(p.x, 64., length as f64 + 0.5);
             b.tick(&s, &w);
             assert_eq!(b.outcome, "landed");
+            let finished = b.report();
+            let last = finished.get("lastLaunch").unwrap();
+            assert_eq!(last.s("result"), Some("landed"));
+            assert_eq!(last.get("dismount"), Some(exit));
         }
     }
 }
