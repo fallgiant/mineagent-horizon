@@ -38,6 +38,23 @@ fn return_riser(
     }) || (open(first.up().up()) && AXES.into_iter().any(|(x, z)| tread(first.offset(x, 1, z))))
 }
 
+// A descent back into the last level tunnel mines its first floor block.
+// The following step then takes a second floor block, leaving a two-high
+// lip under the return route. A level walk along it is still permitted.
+fn return_hall(w: &dyn BlockView, origin: BlockPos, dx: i32, dz: i32, recent: &[BlockPos]) -> bool {
+    let Some(&previous) = recent.iter().rev().find(|&&p| p != origin) else {
+        return false;
+    };
+    let span = (previous.x - origin.x).abs() + (previous.z - origin.z).abs();
+    (1..=5).contains(&span) && origin.offset(dx * span, 0, dz * span) == previous
+        && (1..=span).all(|i| {
+            let q = origin.offset(i * dx, 0, i * dz);
+            footing(w, q.down()) && [q, q.up()].into_iter().all(|p| {
+                w.block(p).is_some_and(|b| b.passable() && !b.is_water() && !b.dangerous)
+            })
+        })
+}
+
 // clear_cost already rejects fluids and falling ceilings over solid cuts.
 // Also protect attached ladders and avoid walking beside hazards in open air.
 fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -45,6 +62,53 @@ fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
         w.block(p.offset(dx, 0, dz))
             .is_some_and(|b| !b.dangerous && !b.is_water() && !b.climbable)
     })
+}
+
+// At an open cave or cliff, the local seam probe stops at ten blocks.
+// Look along four straight walkable lanes for a directly visible iron
+// face. Five steps must bring it into the ordinary seam survey. Stop at
+// the first obstruction and never excavate to reveal a distant target.
+fn visible_iron_leg(s: &Snapshot, ctx: &PathContext<'_>, ids: &[&str], recent: &[BlockPos]) -> Option<BlockPos> {
+    let w = ctx.world;
+    let f = s.feet();
+    let mut best = None;
+    for (dx, dz) in AXES {
+        let end = f.offset(5 * dx, 0, 5 * dz);
+        if recent.iter().any(|&p| p != f && p.dist_sqr(end) <= 4) {
+            continue;
+        }
+        for i in 1..=15 {
+            let q = f.offset(i * dx, 0, i * dz);
+            if !footing(w, q.down()) || s.entities.iter().any(|e|
+                e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(q.center()) < 36.)
+            {
+                break;
+            }
+            if i > 10 {
+                for side in [0, -1, 1] {
+                    let face = q.offset(side * dz, 0, side * dx);
+                    for p in [face, face.up()] {
+                        if !w.block(p).is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable())
+                            || !footing(w, p.down()) || !dry_sides(w, p) || ctx.clear_cost(p) >= INF
+                            || recent.iter().any(|&v| v != f && v.dist_sqr(p) <= end.dist_sqr(p))
+                            || !crate::clear_area::visible_target(w, s.eye(), p)
+                        {
+                            continue;
+                        }
+                        let rank = (f.dist_sqr(p), end);
+                        if best.is_none_or(|old| rank < old) { best = Some(rank); }
+                    }
+                }
+            }
+            if [q, q.up()].into_iter().any(|p| !w.block(p).is_some_and(|b|
+                b.passable() && !b.dangerous && !b.climbable && !b.is_water()) || !dry_sides(w, p))
+            {
+                break;
+            }
+        }
+    }
+    best.map(|(_, q)| q)
 }
 
 fn seams(
@@ -187,6 +251,11 @@ pub(super) fn unvisited_route(
     // Mining has already tested the inner survey at each of these
     // stances. Do not alternate between two rejected seams forever.
     let targets = seams(&ctx, origin, ids, recent);
+    if tier == 2 && targets.is_empty() && remaining >= 8
+        && let Some(end) = visible_iron_leg(s, &ctx, ids, recent)
+    {
+        return Some((Goal::Block(end), "prospect_level"));
+    }
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
@@ -205,6 +274,9 @@ pub(super) fn unvisited_route(
                 continue;
             }
             let (dx, dz) = AXES[axis];
+            if descend && return_hall(w, origin, dx, dz, recent) {
+                continue;
+            }
             let mut cuts = 0;
             for i in 1..=depth {
                 let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
@@ -499,6 +571,49 @@ mod tests {
         assert!(
             unvisited_route(&s, &sim.world, IRON, true, 0, &[origin.offset(1, 1, 0)]).is_none()
         );
+    }
+
+    #[test]
+    fn level_seam_rejection_never_costs_the_floor_on_return() {
+        // Series 3: a five-block level leg and a two-block extension
+        // before the local survey rejects the seam at the end of the hall.
+        for (axis, (dx, dz)) in AXES.into_iter().enumerate() {
+            let mut sim = miner();
+            sim.pos.y = 57.;
+            let s = sim.snapshot();
+            let f = s.feet();
+            for i in 0..=7 {
+                for h in 0..=1 {
+                    sim.world.set(f.offset(dx * i, h, dz * i), "air");
+                }
+            }
+            let history = [f.offset(dx * 7, 0, dz * 7), f.offset(dx * 2, 0, dz * 2), f];
+            let (Goal::Block(q), mode) = unvisited_route(&s, &sim.world, IRON, true,
+                axis as u32 * 5, &history).unwrap() else { panic!("expected stairs") };
+            assert_eq!(mode, "stone_stair");
+            assert_eq!(q.y, f.y - 4);
+            assert_ne!(q, f.offset(dx * 4, -4, dz * 4));
+        }
+    }
+
+    #[test]
+    fn approach_visible_iron_across_a_dry_gallery_before_digging() {
+        let mut sim = miner();
+        let s = sim.snapshot();
+        let f = s.feet();
+        let p = f.offset(14, 0, 1);
+        sim.world.set(p, "iron_ore");
+        let (goal, mode) = route(&s, &sim.world, IRON, true, 10).unwrap();
+        assert_eq!(mode, "prospect_level");
+        assert!(goal.is_in_goal(f.offset(5, 0, 0)));
+        for (q, id) in [(f.offset(6, 0, 0), "stone"), (f.offset(4, -1, 0), "air"),
+                        (f.offset(3, 0, 1), "lava"), (p.up(), "gravel"), (p.down(), "water")] {
+            let mut w = sim.world.clone();
+            w.set(q, id);
+            assert_eq!(route(&s, &w, IRON, true, 10).unwrap().1, "stone_stair", "{id}");
+        }
+        let previous = f.offset(8, 0, 0);
+        assert_eq!(unvisited_route(&s, &sim.world, IRON, true, 10, &[previous,f]).unwrap().1, "stone_stair");
     }
 
     #[test]
