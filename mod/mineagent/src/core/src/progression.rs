@@ -1146,6 +1146,51 @@ impl<'a> Survey<'a> {
         3 * 2u32.saturating_sub(buckets) + u32::from(s.count("flint_and_steel") == 0)
     }
 
+    // Prove the early shield can be finished with this recipe book.
+    // Leave two handles and fuel for a full iron load plus three meals.
+    fn early_shield(&mut self) -> Option<Json> {
+        let s = self.s;
+        if s.count("iron_ingot") == 0 || s.count("crafting_table") == 0 {
+            return None;
+        }
+        let shield = workshop::find_recipe(s, "shield")?;
+        if shield.ingredients.len() != 7
+            || shield.ingredients.iter().filter(|opts| opts.iter().all(|id| id.ends_with("_planks"))).count() != 6
+            || !shield.ingredients.iter().any(|opts| opts.len() == 1 && short(&opts[0]) == "iron_ingot")
+        {
+            return None;
+        }
+        let mut projected = self.stock.clone();
+        let mut convert = None;
+        for &log in LOGS {
+            let n = self.stock.get(&normalize(log)).copied().unwrap_or(0);
+            let boards = planks(log);
+            if n == 0 || !log.ends_with("_log") || !workshop::find_recipe(s, &boards).is_some_and(|r|
+                r.fits_2x2() && r.result_count == 4 && r.ingredients.len() == 1
+                    && r.ingredients[0].iter().any(|id| short(id) == log))
+            {
+                continue;
+            }
+            *projected.entry(normalize(&boards)).or_default() += 4 * n;
+            if convert.is_none() && shield.ingredients.iter().flatten().any(|id| short(id) == boards) {
+                convert = Some(boards);
+            }
+        }
+        let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
+        let fuel = 8 * (stock("coal") + stock("charcoal"));
+        let reserve = 2 * u32::from(stock("stick") < 2) + (11u32.saturating_sub(fuel) * 2).div_ceil(3);
+        let boards: u32 = projected.iter().filter(|(id, _)| id.ends_with("_planks")
+            && workshop::burn_ticks(id) == Some(300)).map(|(_, n)| n).sum();
+        if boards < 6 + reserve || !workshop::can_craft(shield, &projected) {
+            return None;
+        }
+        if workshop::can_craft(shield, &self.stock) {
+            Some(self.craft("shield", true))
+        } else {
+            Some(self.craft(&convert?, false))
+        }
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
@@ -1192,11 +1237,29 @@ impl<'a> Survey<'a> {
             due += 2;
             first.get_or_insert(("combat", "iron_sword", 2));
         }
-        if !s.inventory.iter().flatten().any(|it| {
+        let defended = s.inventory.iter().flatten().any(|it| {
             it.short() == "shield" && it.count > 0 && it.durability_left().is_none_or(|n| n > 10)
-        }) {
+        });
+        if !defended {
             due += 1;
             first.get_or_insert(("combat", "shield", 1));
+        }
+        // On the first descent, small veins often pay for a shield long
+        // before they pay for a chestplate. Use only carried supplies. Once
+        // defended, avoid deploying and recovering a private furnace for
+        // every pocket when the same ore search must continue anyway.
+        if lean && lake && matches!(first, Some(("armor", "iron_chestplate", 8)))
+            && s.count("iron_ingot") + s.count("raw_iron") < 8
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 2
+        {
+            if defended && s.count("raw_iron") > 0 {
+                return Some(("armor", self.need("raw_iron", 8 - s.count("iron_ingot"))));
+            }
+            if !defended && let Some(shield) = self.early_shield()
+                && shield.s("kind") == Some("craft")
+            {
+                return Some(("combat", shield));
+            }
         }
         let Some((stage, item, cost)) = first else {
             // With defense covered, carry a small find into the next iron
@@ -2491,6 +2554,54 @@ mod tests {
         assert_eq!(go(&s, &w, mining("dragon")).s("stage"), Some("iron"));
         s.inventory[0].as_mut().unwrap().damage = 130;
         assert_eq!(go(&s, &w, a).s("stage"), Some("tools"));
+    }
+
+    #[test]
+    fn first_small_vein_funds_a_shield_then_batches_the_chestplate_without_extra_ore() {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("cooked_porkchop", 1),
+            ("iron_ingot", 2), ("crafting_table", 1), ("furnace", 1), ("coal", 2),
+            ("oak_planks", 3), ("oak_log", 7), ("cobblestone", 27), ("stick", 2),
+        ]);
+        s.recipes = vec![
+            recipe("oak_planks", 4, &["oak_log"], 0, 0),
+            recipe("shield", 1, &["oak_planks", "oak_planks", "oak_planks", "oak_planks",
+                "oak_planks", "oak_planks", "iron_ingot"], 3, 3),
+        ].into();
+        let a = mining("dragon").with("surveyLakes", true).with("freshWorld", true).with("fastStart", true);
+        let mut w = GridWorld::flat();
+        let craft = |s: &Snapshot, id: &str| {
+            let plan = go(s, &w, a.clone());
+            assert_eq!(plan.s("stage"), Some("combat"), "{plan}");
+            assert_eq!(next(&plan).get("arguments").unwrap().s("item"), Some(id));
+        };
+        let mut scarce = s.clone();
+        scarce.inventory[6] = None;
+        scarce.inventory[8] = None;
+        for n in [1, 6, 13] {
+            scarce.inventory[7] = Some(Item::new("oak_planks", n));
+            let shortage = go(&scarce, &w, a.clone());
+            assert_eq!(next(&shortage).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])), "{shortage}");
+        }
+        craft(&s, "minecraft:oak_planks");
+        s.inventory[7] = Some(Item::new("oak_planks", 7));
+        craft(&s, "minecraft:shield");
+        s.inventory[3] = Some(Item::new("iron_ingot", 1));
+        s.inventory[7] = Some(Item::new("oak_planks", 1));
+        s.inventory[11] = Some(Item::new("shield", 1));
+        s.inventory[12] = Some(Item::new("raw_iron", 4));
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])), "{plan}");
+        w.set(BlockPos::new(2, 64, 0), "iron_ore");
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("gather"));
+        w.set(BlockPos::new(2, 64, 0), "air");
+        for flag in ["fastStart", "freshWorld"] {
+            assert_eq!(next(&go(&s, &w, a.clone().with(flag, false))).s("tool"), Some("furnace.smelt"));
+        }
+        s.inventory[12] = Some(Item::new("raw_iron", 7));
+        let ready = go(&s, &w, a);
+        assert_eq!(next(&ready).s("tool"), Some("furnace.smelt"), "{ready}");
+        assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(7));
     }
 
     #[test]
