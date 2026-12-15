@@ -1303,10 +1303,17 @@ impl Endgame {
                             continue;
                         }
                         let dist = q.dist_sqr(s.feet());
+                        // A long, shallow shot magnifies arrow spread at the
+                        // narrow corner notch. Spend at most six extra walking
+                        // blocks on a steeper lane outside perch windows.
+                        let penalty = if caged && !perched {
+                            1.5 * (d - 11).max(0) as f64
+                        } else { 0. };
+                        let score = (dist as f64).sqrt() + penalty;
                         if !(4..=900).contains(&dist)
                             || perched && (dist > 18 * 18
                                 || q.bottom_center().horizontal_length() < s.pos.horizontal_length())
-                            || best.is_some_and(|(cost, _, _)| cost <= dist)
+                            || best.is_some_and(|(cost, _, _)| cost <= score)
                             || self.cage_visits.contains(&(e.id, q))
                             || self.spent_stance(e.id,q)
                             || e.pos.distance(q.bottom_center())<=14.
@@ -1319,7 +1326,7 @@ impl Endgame {
                         }
                         let eye = q.center().add(Vec3::new(0., 1.12, 0.));
                         if bow_arc(w, eye, e.pos).is_some() {
-                            best = Some((dist, e.id, q));
+                            best = Some((score, e.id, q));
                         }
                         break;
                     }
@@ -3430,6 +3437,34 @@ mod tests {
             assert!(policy.cage_vantage(&s, &w).is_none(), "{case}");
             assert!(policy.cage_visits.is_empty());
         }
+    }
+
+    #[test]
+    fn airborne_cage_approach_prefers_the_shorter_arc_without_losing_a_backup() {
+        // Both recorded runs missed from the first diagonal and cleared
+        // this cage from the next. Both nominal rays clear the iron bars.
+        let cap = BlockPos::new(12, 79, 39);
+        let mut w = captured_cage(cap);
+        let mut s = player("the_end");
+        s.pos = BlockPos::new(33, 64, 8).bottom_center();
+        s.dragon_phase = Some(1);
+        s.inventory = vec![Some(Item::new("bow", 1)), Some(Item::new("arrow", 12))];
+        let mut c = mob("end_crystal", 149);
+        c.pos = cap.up().bottom_center();
+        let shallow = cap.offset(14, -14, -14);
+        let closer = cap.offset(12, -14, -12);
+        for p in [shallow, closer] {
+            w.set(p.down(), "end_stone");
+            assert!(bow_arc(&w, p.center().add(Vec3::new(0., 1.12, 0.)), c.pos).is_some());
+        }
+        s.entities.push(c);
+        let mut policy = Endgame::default();
+        let (_, args) = policy.cage_vantage(&s, &w).unwrap();
+        assert_eq!(args, travel(closer).1);
+        assert!(policy.shots.is_empty());
+        w.set(closer.down(), "air");
+        let (_, args) = Endgame::default().cage_vantage(&s, &w).unwrap();
+        assert_eq!(args, travel(shallow).1);
     }
 
     #[test]
