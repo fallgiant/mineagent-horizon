@@ -61,6 +61,7 @@ pub(super) struct Tactics {
     next_shot: u64,
     wind_at: u64,
     wind_flight: Option<(u64, i32)>,
+    wind_retry_until: u64,
     boost_at: u64,
     crystal: Option<(BlockPos, u64)>,
     pub uses: u64,
@@ -210,6 +211,7 @@ impl Tactics {
     pub fn reset(&mut self) {
         self.draw = None;
         self.wind_flight = None;
+        self.wind_retry_until = 0;
         self.crystal = None;
         self.meal = None;
         self.active = Auto;
@@ -529,8 +531,14 @@ impl Tactics {
                 return Some(c);
             }
         }
+        // A second charge can be more useful than waiting for a grounded
+        // mace to recharge. Only retry against an unblocked player from a
+        // fresh approach, never on low health or in the middle of a trade.
+        let reentry = t.is_player && self.wind_retry_until > s.tick && gap >= 2.95
+            && (s.attack_strength < 0.86 || s.held().is_some_and(|i| i.short() == "wind_charge"))
+            && s.hurt_time == 0;
         if self.style == Mace
-            && s.health + s.absorption >= 14.
+            && s.health + s.absorption >= if reentry { 11. } else { 14. }
             && s.tick >= self.wind_at
             && usable(s, "mace").is_some()
             && let Some(i) = usable(s, "wind_charge")
@@ -560,7 +568,17 @@ impl Tactics {
             if select(s, &mut c, i) && pitch == 90. {
                 c.use_click = true;
                 self.uses += 1;
-                self.wind_at = s.tick + 80;
+                self.wind_at = s.tick + if t.is_player { 36 } else { 80 };
+                self.wind_retry_until = if t.is_player && !reentry { self.wind_at + 22 } else { 0 };
+                // A charging opponent can land a sprint hit before a flat
+                // launch lifts us. Jump into the blast to preserve momentum
+                // only when there is extra headroom and a clear approach.
+                c.jump = t.is_player && c.sprint && gap >= 2.9
+                    && (8..=13).all(|dy| {
+                        let p = s.feet().offset(0, dy, 0);
+                        let q = s.pos.add(view_vector(s.yaw, 0.).scale(1.5)).block().offset(0, dy, 0);
+                        [p, q].into_iter().all(|v| w.block(v).is_some_and(|b| b.is_air()))
+                    });
                 if t.is_player {
                     self.wind_flight = Some((s.tick, s.feet().y));
                 }
@@ -1195,6 +1213,40 @@ mod tests {
     }
 
     #[test]
+    fn sprint_launch_requires_clear_skies_and_reentry_expires() {
+        for mode in ["legit", "insane"] {
+            for ceiling in [true, false] {
+                let (mut sim, mut b) = setup(3.7);
+                sim.entities[0].is_player = true;
+                sim.entities[0].kind = "minecraft:player".into();
+                sim.give(0, "mace", 1);
+                sim.give(1, "wind_charge", 3);
+                sim.selected = 1;
+                sim.pitch = 90.;
+                if ceiling {
+                    sim.world.set(BlockPos::new(0, 75, 0), "stone");
+                }
+                b.configure(Some(mode), Some("mace")).unwrap();
+                let launch = step(&mut b, &sim);
+                assert!(launch.use_click && launch.sprint);
+                assert_eq!(launch.jump, !ceiling);
+                sim.tick = 35;
+                sim.health = 12.;
+                sim.selected = 0;
+                sim.attack_strength_ticks = 8;
+                assert!(!step(&mut b, &sim).use_click);
+                sim.tick = 36;
+                assert_eq!(step(&mut b, &sim).select, Some(1));
+                sim.selected = 1;
+                sim.tick = 37;
+                assert!(step(&mut b, &sim).use_click);
+                sim.tick = 77;
+                assert!(!step(&mut b, &sim).use_click);
+            }
+        }
+    }
+
+    #[test]
     fn wind_rechecks_opportunity_before_consuming() {
         let (mut sim, mut b) = setup(4.5);
         sim.give(0, "mace", 1);
@@ -1498,6 +1550,48 @@ mod tests {
             assert!(sim.entities[0].aabb().ray_hit(sim.snapshot().eye(), ray).is_some_and(|d| d <= 3.));
         }
     }
+    #[test]
+    fn cuts_and_rushes_take_the_charged_contact_without_a_jump_delay() {
+        for mode in ["legit", "insane"] {
+            for (dx, dz) in [(0., -0.26), (0.24, 0.), (-0.24, 0.)] {
+                let (mut sim, mut b) = setup(2.55);
+                sim.entities[0].is_player = true;
+                sim.entities[0].kind = "minecraft:player".into();
+                sim.entities[0].vel = Vec3::new(dx, 0., dz);
+                sim.give(0, "diamond_sword", 1);
+                b.configure(Some(mode), Some("sword")).unwrap();
+                assert!(!step(&mut b, &sim).attack_click);
+                sim.tick += 1;
+                sim.entities[0].pos = sim.entities[0].pos.add(sim.entities[0].vel);
+                let c = step(&mut b, &sim);
+                assert!(c.attack_click && !c.jump);
+                let ray = view_vector(c.yaw.unwrap(), c.pitch.unwrap());
+                assert!(sim.entities[0].aabb().ray_hit(sim.snapshot().eye(), ray).is_some_and(|d| d <= 3.));
+            }
+        }
+    }
+
+    #[test]
+    fn outer_reach_leads_inside_visible_box_without_extending_range() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(3.16);
+            sim.entities[0].is_player = true;
+            sim.entities[0].kind = "minecraft:player".into();
+            sim.entities[0].vel = Vec3::new(0.38, 0., 0.);
+            sim.give(0, "diamond_sword", 1);
+            b.configure(Some(mode), Some("sword")).unwrap();
+            step(&mut b, &sim);
+            sim.tick += 1;
+            let c = step(&mut b, &sim);
+            let ray = view_vector(c.yaw.unwrap(), c.pitch.unwrap());
+            assert!(c.attack_click && ray.x > 0.);
+            assert!(sim.entities[0].aabb().ray_hit(sim.snapshot().eye(), ray).is_some_and(|d| d <= 3.));
+            sim.tick += 30;
+            sim.entities[0].pos.z += 0.2;
+            assert!(!step(&mut b, &sim).attack_click);
+        }
+    }
+
     #[test]
     fn mirrored_low_health_duels_return_to_contact_when_no_healing_is_available() {
         for mode in ["legit", "insane"] {

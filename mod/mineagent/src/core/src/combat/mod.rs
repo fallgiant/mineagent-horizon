@@ -406,9 +406,21 @@ impl Combat {
         let distance = eye.distance(bbox.clamp(eye));
         // Lead laterally within the current visible box. Never swing at a
         // predicted position beyond the server's present reach.
-        let lead = center.add(target.vel.horizontal().scale(0.85));
-        let aim = if target.is_player && (contact.is_none() || (bbox.clamp(lead) == lead && eye.distance(lead) <= reach && visible(lead))) {
-            lead
+        let aim = if target.is_player {
+            // At maximum reach the box center is often outside the sphere.
+            // Keep a margin inside the leading edge to avoid grazing misses
+            // and shorten the lead until the point is actually reachable.
+            let lead = target.vel.horizontal().scale(0.85);
+            let margin = bbox.size().scale(0.38);
+            let lateral = Vec3::new(lead.x.clamp(-margin.x, margin.x), 0., lead.z.clamp(-margin.z, margin.z));
+            if let Some(hit) = contact {
+                [1., 0.5, 0.2, 0.06].into_iter()
+                    .map(|k| hit.add(center.add(lateral).sub(hit).scale(k)))
+                    .find(|p| eye.distance(*p) <= reach && visible(*p))
+                    .unwrap_or(hit)
+            } else {
+                center.add(lead)
+            }
         } else {
             contact.unwrap_or(center)
         };
@@ -504,7 +516,11 @@ impl Combat {
             && head_clear(world, s)
             && !(target.is_player
                 && (self.motion.pressing(s.tick)
-                    || target.vel.dot(target.pos.sub(s.pos).horizontal().normalize()) > 0.09
+                    // A jump delays the first hit by about six ticks. Take
+                    // the charged strike when either player is rushing, or
+                    // when a lateral cut is about to leave the contact cone.
+                    || target.vel.horizontal_length() > 0.09
+                    || s.vel.dot(target.pos.sub(s.pos).horizontal().normalize()) > 0.13
                     || s.hurt_time > 0
                     || target.vel.y < -0.18
                     || target.health.is_some_and(|hp| hp <= inventory::attack_damage(&held) as f32)))

@@ -133,6 +133,14 @@ impl Motion {
             self.side
         };
         let sweep = t.blocking || ranged || descending || drawing;
+        // Concede sideways speed to a fleeing player only if our forward
+        // component can still close. A diagonal sprint loses nearly 30% of
+        // its forward speed. Match cuts, but don't orbit outside reach.
+        let radial = gap.normalize();
+        let running = t.vel.dot(radial) > 0.13;
+        let intercept = !retreat && !descending && !drawing && gap.length() > reach + 0.25
+            && (running || press || s.attack_strength >= 0.86);
+        let advance = predicted.normalize();
         let travel = if c.use_hold {
             0.39
         } else if aggressive {
@@ -170,6 +178,10 @@ impl Motion {
                     score += if side_speed.abs() > 0.09 { 1.05 } else { 0.35 };
                 }
             }
+            if intercept {
+                let urgency = if running { 5.5 } else { 2.8 };
+                score += dir.dot(advance) * urgency;
+            }
             if charging && closing && f < 0. {
                 score += 0.65;
             }
@@ -195,7 +207,8 @@ impl Motion {
         }
         c.forward = best.1;
         c.strafe = best.2;
-        c.sprint = c.forward > 0. && !c.jump && s.on_ground && s.food > 6 && !c.use_hold && gap.length() > 3.4;
+        c.sprint = c.forward > 0. && !c.jump && s.on_ground && s.food > 6 && !c.use_hold
+            && (gap.length() > 3.4 || (running || press) && gap.length() > reach - 0.45);
         if c.strafe != 0. && c.strafe != self.side {
             self.side = c.strafe;
             self.until = s.tick + if aggressive { 6 } else { 10 };
@@ -371,6 +384,22 @@ mod tests {
             t.hurt_time = 6;
             let punish = choose(&s, &t, &w, m);
             assert!(punish.forward > reset.forward);
+        }
+    }
+
+    #[test]
+    fn sprint_pursuit_closes_on_straight_retreat_and_respects_unsafe_lanes() {
+        for mode in [Mode::Legit, Mode::Insane] {
+            let (mut s, mut t, mut w) = duel(3.7);
+            t.vel.z = 0.275;
+            let c = choose(&s, &t, &w, mode);
+            assert!(c.sprint && c.forward > 0. && c.strafe == 0.);
+            s.food = 6;
+            assert!(!choose(&s, &t, &w, mode).sprint);
+            s.food = 20;
+            w.set(BlockPos::new(0, 63, 1), "lava");
+            let c = choose(&s, &t, &w, mode);
+            assert!(c.forward <= 0. || c.strafe != 0.);
         }
     }
 
