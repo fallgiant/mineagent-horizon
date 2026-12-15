@@ -149,6 +149,7 @@ struct Survey<'a> {
     dig: bool,
     can_cast: bool,
     speedcast: bool,
+    survey_lakes: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -191,6 +192,7 @@ impl<'a> Survey<'a> {
             dig: false,
             can_cast: false,
             speedcast: false,
+            survey_lakes: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -941,8 +943,30 @@ impl<'a> Survey<'a> {
                 b.fluid == crate::blocks::Fluid::Lava { source: true })
         }).take(10).count();
         let needed = if water { 1 } else { 2 };
-        if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3 && self.near("water").is_some()) {
+        let searching = self.survey_lakes && self.tier == 3 && s.count("diamond") < 3
+            && s.count("obsidian") == 0 && self.near("obsidian").is_none()
+            && self.near("diamond_ore").is_none() && self.near("deepslate_diamond_ore").is_none();
+        if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3
+            && (searching || self.near("water").is_some())) {
             return Some(self.need("bucket", buckets + 1));
+        }
+        if searching {
+            // Use local ore before abandoning an established mine. Do not
+            // send a player on a second iron expedition for the shortcut.
+            if buckets < needed {
+                let iron = self.need("iron_ingot", 3);
+                return iron.s("tool").is_some().then_some(iron);
+            }
+            if s.count("flint_and_steel") == 0 {
+                let ignition = self.need("flint_and_steel", 1);
+                return ignition.s("tool").is_some().then_some(ignition);
+            }
+            if crate::inventory::throwaway_count(s) >= 35 && (sources < 10 || !water) {
+                return Some(advice("scout", "Survey safe surface banks before committing to a diamond mine.",
+                    &["Fall back to a diamond pick after the search budget"])
+                    .with("lookFor", vec![if water { "lava" } else { "water" }])
+                    .with("seekLake", true));
+            }
         }
         if sources < 10 {
             return None;
@@ -1126,6 +1150,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
     survey.speedcast = survey.can_cast && args.b("speedcast") != Some(false);
+    survey.survey_lakes = survey.speedcast && args.b("surveyLakes") == Some(true);
     let count = count as u32;
     let dim = short(&s.dimension);
     let target = 12 + reserve as u32;
@@ -1779,6 +1804,18 @@ mod tests {
         }
         s.inventory[7] = Some(Item::new("obsidian",10));
         assert_eq!(kind(&s,mining("portal")), "build_portal");
+    }
+
+    #[test]
+    fn surface_detour_expires_without_overriding_diamond_stock() {
+        let w = GridWorld::flat();
+        let mut s = snapshot(&[("iron_pickaxe",1),("water_bucket",1),("bucket",1),
+            ("flint_and_steel",1),("cobblestone",40),("crafting_table",1),("stick",2)]);
+        let a = mining("portal").with("surveyLakes",true);
+        assert_eq!(next(&go(&s,&w,a.clone())).b("seekLake"),Some(true));
+        assert_ne!(next(&go(&s,&w,mining("portal"))).b("seekLake"),Some(true));
+        s.inventory[7] = Some(Item::new("diamond",3));
+        assert_ne!(next(&go(&s,&w,a)).b("seekLake"),Some(true));
     }
 
     #[test]

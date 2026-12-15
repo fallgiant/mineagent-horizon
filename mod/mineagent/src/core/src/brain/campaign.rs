@@ -39,6 +39,7 @@ pub(super) struct Campaign {
     casting: crate::portal::Casting,
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
+    lake_legs: u32,
     dimension: String,
 }
 impl Campaign {
@@ -193,6 +194,7 @@ impl Brain {
             casting: Default::default(),
             speedcast: Default::default(),
             cast_after: 0,
+            lake_legs: 0,
             dimension: s.dimension.clone(),
         };
         let r = c.report(s);
@@ -242,6 +244,11 @@ impl Brain {
             // Absolute navigation targets and outstanding clicks belong to
             // the previous world. Keep the campaign and its portal memory.
             self.stop_all("dimension_changed");
+            if c.awaiting {
+                c.steps += self.mission_status().i("steps").unwrap_or(0) as u32;
+                c.awaiting = false;
+            }
+            c.last = Json::obj().with("phase","dimension_changed").with("from",c.dimension.as_str());
             c.dimension.clone_from(&s.dimension);
             c.search_origin = None;
             c.casting = Default::default();
@@ -596,6 +603,13 @@ impl Brain {
         }
         c.attempts += 1;
         let mut args = stage.with("pinnedGather", true);
+        // Bound surface detours independently of the total campaign budget.
+        // Even an unlucky desert must eventually return to conventional mining.
+        if c.lake_legs < 18 && args.b("explore") != Some(false)
+            && (credits || args.b("freshWorld") == Some(true))
+        {
+            args.set("surveyLakes", true);
+        }
         if s.millis < c.cast_after {
             args.set("speedcast", false);
         }
@@ -844,6 +858,10 @@ impl Brain {
         };
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
+        let seek_lake = next.b("seekLake") == Some(true);
+        if seek_lake {
+            c.lake_legs = c.lake_legs.saturating_add(1);
+        }
         // In deserts seek unexplored surface routes until an actual trunk
         // enters survey range. Never mine blindly into the side of a dune.
         let barren = ids.iter().any(|id| id.ends_with("_log"))
@@ -857,7 +875,7 @@ impl Brain {
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
-        } else if (food_search || barren
+        } else if (food_search || barren || seek_lake
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
             || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
@@ -881,7 +899,7 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
-            } else if let Some(p) = (food_search || barren)
+            } else if let Some(p) = (food_search || barren || seek_lake)
                 .then(|| c.forage.frontier(s, w, c.heading, span, exit))
                 .flatten()
                 .or_else(|| forage_stance(s, w, c.heading, span, exit))
@@ -1116,7 +1134,16 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
         return None;
     }
     let cost = |b: &crate::blocks::BlockInfo| {
-        (soil_or_rock(&b.id) && !b.avoid_break && !b.falls)
+        // A vein over a freshly mined pocket can block every rising move.
+        // Restrict ore cuts to blocks the equipped mining policy can harvest.
+        let vein = matches!(b.id.as_str(), "coal_ore" | "deepslate_coal_ore"
+            | "iron_ore" | "deepslate_iron_ore" | "copper_ore" | "deepslate_copper_ore")
+            && inventory::best_tool_for(s, b).and_then(|slot| s.item(slot)).is_some_and(|i| {
+                matches!(i.short(), "stone_pickaxe" | "copper_pickaxe" | "iron_pickaxe"
+                    | "diamond_pickaxe" | "netherite_pickaxe") ||
+                (b.id.ends_with("coal_ore") && i.short() == "wooden_pickaxe")
+            });
+        ((soil_or_rock(&b.id) || vein) && !b.avoid_break && !b.falls)
             .then(|| inventory::best_break_ticks(s, b))
             .flatten()
     };
@@ -1762,6 +1789,25 @@ mod tests {
             }
         }
         assert_eq!(sim.snapshot().feet(), s.feet(), "{:?} {}", sim.pos, b.nav.status());
+    }
+
+    #[test]
+    fn leave_a_pocket_under_a_coal_seam_without_opening_a_fluid_or_wasting_ore() {
+        let mut sim = soil_lane(5);
+        let p = BlockPos::new(0,60,0);
+        sim.pos = p.bottom_center();
+        sim.world.set(p, "air");
+        sim.world.set(p.up(), "air");
+        let roof = p.up().up();
+        sim.world.set(roof,"coal_ore");
+        let first = upwards_step(&sim.snapshot(),&sim.world,1,None).unwrap();
+        assert!(first.breaks.contains(&roof) && !first.breaks.contains(&p.down()));
+        sim.world.set(roof,"iron_ore");
+        assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
+        sim.give(0,"stone_pickaxe",1);
+        assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
+        sim.world.set(roof.up(),"lava");
+        assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
     }
 
     #[test]
