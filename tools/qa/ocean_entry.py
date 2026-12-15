@@ -1,0 +1,239 @@
+"""Optional supplied ocean entry trial on a disposable natural world.
+
+python3 -B -u tools/qa/ocean_entry.py VERSION --agent-display > ocean.jsonl
+python3 -B tools/qa/ocean_entry.py --audit ocean.jsonl
+
+A dry approach below the seabed is valid. Surface arrival at the predicted
+column is diagnostic only. A successful stop requires an actual stronghold
+piece below ocean water, independent of the horizontal prediction radius.
+"""
+import argparse
+import math
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+import boat_lab as boat
+import eye_lab as eye
+from field import check
+
+# Vanilla 26.3 uses "type" for inline loot predicates. LocationPredicate's
+# structures field checks getStructureWithPieceAt, not the enclosing start box.
+PIECE = '{"type":"minecraft:location_check","predicate":{"structures":"minecraft:stronghold"}}'
+CHECKS = [
+    f"execute if predicate {PIECE} positioned ~ ~1 ~ if predicate {PIECE}",
+    "execute if biome ~ 62 ~ #minecraft:is_ocean if block ~ 62 ~ water if block ~ 61 ~ water",
+]
+BRICKS = {"stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks",
+          "infested_stone_bricks", "infested_mossy_stone_bricks", "infested_cracked_stone_bricks",
+          "stone_brick_stairs", "stone_brick_slab", "end_portal_frame"}
+
+
+def dry(row):
+    return (row["vehicleObserved"] is True and row["vehicle"] is None and row["vehicleId"] is None
+            and row["onGround"] is True and row["inWater"] is False and row["hazard"] is False
+            and type(row["air"]) is int and row["air"] >= 270 and row["health"] >= 10)
+
+
+def room(row):
+    """Conservative stop trigger. Nearby bricks alone cannot certify entry."""
+    p = eye.point(row["player"], 3)
+    if not dry(row) or p[1] > 54 or not row.get("masonry"):
+        return False
+    feet = tuple(map(math.floor, p))
+    x, y, z = feet
+    marks = set()
+    for block in row["masonry"]:
+        a, b, c = eye.point(block["pos"], 3)
+        check(block["block"] in BRICKS and all(type(n) is int for n in (a, b, c))
+              and max(abs(a-x), abs(c-z)) <= 2 and -2 <= b-y <= 3, "Invalid masonry sample")
+        marks.add((a, b, c))
+    return (x, y-1, z) in marks and len(marks) >= 3
+
+
+class Journey:
+    def __init__(self, target):
+        self.target = target
+        self.ride = boat.Evidence("supplied")
+        self.last = self.dry_since = None
+        self.milestones = {}
+
+    def observe(self, row):
+        t = row["elapsed"]
+        check(self.last is None or self.last < t, "Reordered ocean observations")
+        check(type(row["health"]) in (float, int) and 0 < row["health"] <= 20, "Invalid health")
+        self.ride.observe(row)
+        pos = eye.point(row["player"], 3)
+        d = eye.remaining(pos, self.target)
+        if d <= eye.RADIUS and pos[1] >= 60:
+            self.milestones.setdefault("surfaceArrival", t)
+        if self.ride.best and d <= 128 and dry(row):
+            if self.dry_since is None or t - self.last > 1.5:
+                self.dry_since = t
+            if t - self.dry_since >= 1:
+                self.milestones.setdefault("dismounted", t)
+        else:
+            self.dry_since = None
+        self.last = t
+        if self.dry_since is not None and t - self.dry_since >= 1 and pos[1] <= 54:
+            self.milestones.setdefault("belowSea", t)
+            return room(row)
+        return False
+
+
+class Ocean(boat.trial_type("supplied")):
+    kit = dict(eye.KIT, oak_boat=1, diamond_pickaxe=1)
+    policy = dict(eye.Trial.policy, freshWorld=True, allowBreak=True, allowPlace=True)
+    header = dict(case="ocean_entry", campaign=policy, supplied=True, creditsEligible=False)
+
+    def sample(self, active):
+        state = self.native("game.get_state", entities=False)
+        status = self.native("agent.campaign_status")
+        bridge = self.native("mineagent.bridge_status")
+        check(state["instance"] == bridge["instance"] == eye.NAME and bridge["epoch"] == self.epoch
+              and state["inWorld"] and bridge["inWorld"] and state["dimension"] == eye.OVERWORLD
+              and not state["dead"] and not state["creative"] and state["health"] > 0
+              and status["active"] is active and not status.get("creativeSeen")
+              and not status.get("respawns"), "Lost survival session")
+        adapter = bridge["adapter"]
+        motion = adapter["motion"].split()
+        row = dict(player=state["position"], onGround=state["onGround"], air=state["air"],
+                   health=state["health"], phase=status.get("phase"), navigation=state["navigation"],
+                   inWater="water=false" not in motion, boat=status.get("boat"),
+                   hazard="lava=false" not in motion or "fire=false" not in motion,
+                   **{k: adapter[k] for k in ("vehicleObserved", "vehicleId", "vehicle", "vehicleYaw")})
+        if dry(row) and row["player"][1] <= 54 and eye.remaining(row["player"], self.target) <= 128:
+            nearby = self.native("world.inspect_movement", radius=2)
+            if nearby["feet"] == list(map(math.floor, row["player"])):
+                row["masonry"] = [dict(pos=b["pos"], block=b["block"])
+                                  for b in nearby["blocks"] if b["block"] in BRICKS]
+        return row
+
+    def reach(self, target, start, seconds, cursors):
+        self.target = target
+        self.journey = Journey(target)
+        self.start, self.seconds, self.cursors = start, seconds, cursors
+        while time.monotonic() - start < seconds:
+            eye.verified_player(self.guard())
+            self.audit(cursors)
+            row = self.sample(True)
+            row["elapsed"] = time.monotonic()-start
+            hit = self.journey.observe(row)
+            eye.emit("ocean", **row, milestones=self.journey.milestones)
+            if hit:
+                self.entry = row["player"]
+                return
+            time.sleep(.3)
+        raise RuntimeError(f"Entry timed out after {self.journey.milestones}")
+
+    def validate_stop(self, target, player):
+        # EyeLab cancelled the campaign. Continue the input audit through
+        # five unassisted seconds before asking any server-side questions.
+        check(same_cell(player, self.entry) and eye.remaining(player, target) <= 128,
+              "Moved away from the observed room during cancellation")
+        self.stop = player
+        first = None
+        for i in range(6):
+            if i:
+                self.control("wait", 20)
+            self.audit(self.cursors)
+            observed = eye.verified_player(self.guard())
+            row = self.sample(False)
+            row.update(elapsed=time.monotonic()-self.start, observed=observed)
+            eye.emit("hold", **row)
+            validate_hold(row, self.seconds, player)
+            if first is None:
+                first = row["elapsed"]
+        check(row["elapsed"] - first >= 4, "Survival interval too short")
+
+    def after_stop(self, target):
+        self.journey.ride.result()
+        for text in CHECKS:
+            check(self.native("agent.campaign_status")["active"] is False, "Campaign resumed")
+            chat = self.control("command", text)["chat"]
+            player = eye.verified_player(self.guard())
+            eye.emit("membership", command=text, chat=chat, player=player)
+            verify_membership(text, chat, player, self.stop)
+
+
+def same_cell(player, stop):
+    return tuple(map(math.floor, player)) == tuple(map(math.floor, stop))
+
+
+def verify_membership(text, chat, player, stop):
+    check(chat[-1:] == ["Test passed"] and same_cell(player, stop), f"Server rejected {text}")
+
+
+def validate_hold(row, seconds, stop):
+    check(room(row) and row["elapsed"] <= seconds
+          and same_cell(eye.point(row["observed"], 3), stop)
+          and same_cell(row["player"], stop), "Lost safe room after cancellation")
+
+
+def audit_result(rows):
+    trial = rows[0]
+    check(trial["event"] == "trial" and trial["reach"] is True and trial["kit"] == Ocean.kit
+          and all(trial[k] == v for k,v in Ocean.header.items()), "Wrong ocean policy")
+    freeze = next((i for i, row in enumerate(rows) if row["event"] == "frozen"), None)
+    check(freeze and len(rows) > freeze+14, "Incomplete ocean evidence")
+    stopped, *checks = rows[-7:-4]
+    check([r["event"] for r in [stopped, *checks]] == ["stopped","membership","membership"],
+          "Missing server checks after cancellation")
+    # Project just the triangulation and reference records onto EyeLab's
+    # solver-only audit. Actual travel and room geometry are checked below.
+    solver = [dict(trial, reach=False), *rows[1:freeze+1], stopped, *rows[-4:]]
+    score = eye.audit_result(solver, kit=Ocean.kit)
+    check(all(v % 16 == 0 for v in score["target"]), "Expected chunk corner")
+    journey = Journey(score["target"])
+    candidate = False
+    for row in rows[freeze+1:-13]:
+        check(not candidate and row["event"] == "ocean" and score["seconds"] <= row["elapsed"]
+              <= trial["seconds"], "Reordered ocean samples")
+        candidate = journey.observe(row)
+        check(row["milestones"] == journey.milestones, "Invalid progress evidence")
+    check(candidate, "No dry entry after a mounted crossing")
+    player = eye.point(stopped["player"], 3)
+    check(eye.remaining(player, score["target"]) == stopped["remaining"] <= 128
+          and same_cell(player, rows[-14]["player"]), "Unexpected stronghold")
+    hold = rows[-13:-7]
+    last = journey.last
+    for row in hold:
+        check(row["event"] == "hold" and last <= row["elapsed"], "Invalid survival evidence")
+        validate_hold(row, trial["seconds"], player)
+        last = row["elapsed"]
+    check(last - hold[0]["elapsed"] >= 4, "Survival interval too short")
+    for text, row in zip(CHECKS, checks):
+        check(row["command"] == text, "Wrong membership predicate")
+        verify_membership(text, row["chat"], eye.point(row["player"], 3), player)
+    return dict(score, crossing=journey.ride.result(), milestones=journey.milestones,
+                entrySeconds=journey.last, survivedSeconds=last-hold[0]["elapsed"], player=player)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version", nargs="?")
+    parser.add_argument("--audit", type=Path)
+    parser.add_argument("--agent-display", action="store_true")
+    parser.add_argument("--seed", type=int, default=990671)
+    parser.add_argument("--seconds", type=int, default=1800)
+    parser.add_argument("--max-error", type=float, default=32)
+    parser.set_defaults(reach=True)
+    args = parser.parse_args()
+    if args.audit:
+        eye.emit("verified", **audit_result(boat.read(args.audit)))
+        return
+    check(args.version, "A pinned version is required")
+    signal.signal(signal.SIGTERM, eye.interrupt)
+    error = eye.run(args, trial_type=Ocean)
+    eye.emit("passed", errorBlocks=error)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Exception, KeyboardInterrupt) as exc:
+        eye.emit("failed", reason=str(exc))
+        sys.exit(1)

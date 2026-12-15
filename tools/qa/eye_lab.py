@@ -135,6 +135,9 @@ class Trial:
     def travel_sample(self, state, status, elapsed):
         """Optional read-only evidence from a dedicated travel benchmark."""
 
+    def validate_stop(self, target, player):
+        check(remaining(player, target) <= RADIUS, "Left radius before stop")
+
     def after_stop(self, target):
         """Optional server validation after cancellation and the final audit."""
 
@@ -304,7 +307,7 @@ class Trial:
         stopped = {}
         if reach:
             player = verified_player(final)
-            check(remaining(player, prediction["target"]) <= RADIUS, "Left radius before stop")
+            self.validate_stop(prediction["target"], player)
             self.audit(cursors)
             stopped = dict(player=player, remaining=remaining(player, prediction["target"]))
         emit("stopped", trace=cursors, **stopped)
