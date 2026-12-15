@@ -77,6 +77,7 @@ pub struct Boat {
     afloat: bool,
     launch_failures: u8,
     bypass: Option<(Vec3, u64)>,
+    bypass_exit: Option<Vec3>,
     diversions: u8,
     probe_after: u64,
     outcome: &'static str,
@@ -808,6 +809,7 @@ impl Boat {
         self.previous = None;
         self.returning = false;
         self.bypass = None;
+        self.bypass_exit = None;
         self.diversions = 0;
         self.probe_after = 0;
         self.outcome = "launching";
@@ -1105,6 +1107,7 @@ impl Boat {
         let delta = self.target.sub(pos).horizontal();
         if self.returning || delta.length() < 20. {
             self.bypass = None;
+            self.bypass_exit = None;
             return None;
         }
         if let Some((p, until)) = self.bypass {
@@ -1112,6 +1115,14 @@ impl Boat {
                 return Some(p);
             }
             self.bypass = None;
+            if let Some(exit) = self.bypass_exit.take()
+                && s.tick < until
+                && p.distance(pos) <= 3.
+                && self.clear_lane(s, w, pos, exit)
+            {
+                self.bypass = Some((exit, s.tick + 200));
+                return Some(exit);
+            }
         }
         if self.diversions >= 8 || s.tick < self.probe_after || delta.length() < 44. {
             return None;
@@ -1119,7 +1130,7 @@ impl Boat {
         self.probe_after = s.tick + 5;
         let forward = delta.normalize();
         let at = |i: i32| pos.add(forward.scale(i as f64));
-        let contact = (1..=16).find(|&i| !footprint(w, at(i)) || !water(w, at(i).block()))?;
+        let contact = (1..=24).find(|&i| !footprint(w, at(i)) || !water(w, at(i).block()))?;
         // Unloaded chunks, fluid hazards and traffic are not evidence of land.
         if !(contact..=contact + 2).any(|i| {
             w.block(at(i).block()).is_some_and(|b| {
@@ -1128,7 +1139,7 @@ impl Boat {
         }) {
             return None;
         }
-        let clear = (contact + 2..=contact + 20)
+        let clear = (contact + 2..=(contact + 40).min(delta.length() as i32 - 6))
             .find(|&i| (i..i + 6).all(|n| water(w, at(n).block()) && footprint(w, at(n))))?;
         let side = Vec3::new(-forward.z, 0., forward.x);
         let end = at(clear + 4);
@@ -1149,6 +1160,31 @@ impl Boat {
                 self.bypass = Some((via, s.tick + 155));
                 self.diversions += 1;
                 return Some(via);
+            }
+        }
+        // A straight chord can clip a broad island even when both side lanes
+        // are clear. Start turning before the bow reaches the near corner,
+        // then hold a parallel leg until past the far shore.
+        if contact >= 9 {
+            let pivot = at(contact - 5);
+            let drift = at(4);
+            for width in [10., 16., 24., 32.] {
+                for sign in [1., -1.] {
+                    let offset = side.scale(width * sign);
+                    let via = pivot.add(offset);
+                    let exit = end.add(offset);
+                    if self.clear_lane(s, w, pos, via)
+                        && self.clear_lane(s, w, drift, via)
+                        && self.clear_lane(s, w, via, exit)
+                        && self.clear_lane(s, w, exit, end)
+                        && crate::combat::line_of_sight(w, s.eye(), via.add(Vec3::new(0., 1., 0.)))
+                    {
+                        self.bypass = Some((via, s.tick + 150));
+                        self.bypass_exit = Some(exit);
+                        self.diversions += 1;
+                        return Some(via);
+                    }
+                }
             }
         }
         None
@@ -2139,6 +2175,34 @@ mod tests {
     }
 
     #[test]
+    fn broad_island_requires_two_verified_legs_and_a_clear_rejoin() {
+        let (mut s, mut w, target) = shore(140);
+        for x in -36..=36 {
+            for z in 1..140 {
+                let land = (-14..=14).contains(&x) && (52..=79).contains(&z);
+                w.set(
+                    BlockPos::new(x, 63, z),
+                    if land { "stone" } else { "water" },
+                );
+            }
+        }
+        let mut b = Boat::default();
+        b.start(&s, &w, target, true, true).unwrap();
+        let p = Vec3::new(0.5, 63.6, 32.5);
+        ride(&mut s, p, 0.);
+        b.id = s.vehicle_id;
+        b.phase = Phase::Sail;
+        let via = b.island_leg(&s, &w, p).unwrap();
+        assert!(via.z < 52. && via.x.abs() > 14.);
+        let exit = b.bypass_exit.unwrap();
+        assert!(exit.z > 79.);
+        ride(&mut s, via, 0.);
+        assert_eq!(b.island_leg(&s, &w, via), Some(exit));
+        w.set(exit.block(), "lava");
+        assert!(b.island_leg(&s, &w, via).is_none());
+    }
+
+    #[test]
     fn paddle_feedback_reaches_the_far_bank_without_false_landing() {
         // Replay the pinned client's water drag and delayed input update.
         for (length, initial, island) in [
@@ -2146,12 +2210,14 @@ mod tests {
             (72, 22., false),
             (140, -35., false),
             (112, 0., true),
+            (144, 0., true),
         ] {
             let (mut s, mut w, target) = shore(length);
+            let (width, back) = if length == 144 { (14, 79) } else { (2, 58) };
             if island {
-                for x in -32..=32 {
+                for x in -36..=36 {
                     for z in 1..length {
-                        let id = if (-2..=2).contains(&x) && (52..=58).contains(&z) {
+                        let id = if (-width..=width).contains(&x) && (52..=back).contains(&z) {
                             "stone"
                         } else {
                             "water"
@@ -2196,7 +2262,7 @@ mod tests {
                     vel.z = 0.;
                 }
                 if island {
-                    if (50.0..=61.0).contains(&p.z) {
+                    if (50.0..=back as f64 + 3.).contains(&p.z) {
                         assert!(footprint(&w, p), "grounded on island at {p:?}");
                     }
                 } else {
