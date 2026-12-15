@@ -150,6 +150,7 @@ impl Brain {
 
     // Escapes own a separate route so an interrupted trip retains its destination.
     pub(super) fn mission_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        self.workshop.observe_interruption(s, w);
         // The current target may be a spider, or already gone. Check the
         // whole scene before normal single-target combat or a meal resumes.
         if (self.mission.is_some() || self.campaign.is_some())
@@ -383,6 +384,36 @@ impl Brain {
             if m.next.s("kind") != Some("packing")
                 && self.jobs.get(job).is_none_or(|j| j.state != JobState::Completed)
             {
+                // Only the failed mission's own private smelt can request
+                // one cleanup. Never walk back into a fight, restart the
+                // failed recipe or count cleanup as a verified smelt.
+                if m.phase == "smelting" && self.campaign.is_some()
+                    && m.args.b("freshWorld") == Some(true) && m.args.b("pinnedGather") == Some(true)
+                    && m.args.b("allowBreak") == Some(true) && m.steps < m.max_steps
+                    && self.workshop.interrupted_job(job)
+                    && self.jobs.get(job).is_some_and(|j| j.state == JobState::Failed
+                        && j.result.b("closedScreen") == Some(true)
+                        && j.result.s("failure") == Some("workshop_interrupted_by_damage"))
+                {
+                    if self.campaign_work_unsafe(s) && s.food > 14 {
+                        m.next_check = s.millis + 200;
+                        return None;
+                    }
+                    if !self.campaign_work_unsafe(s) && self.workshop.recoverable(job,s,w) {
+                        let args = Json::obj().with("recoverInterrupted", job.clone());
+                        let id = format!("recover-{}-{}",s.tick,job);
+                        let r = self.start_work("station.leave",&args,&id,s,w);
+                        if r.get("error").is_none() && let Some(new_job) = r.s("id") {
+                            m.job = Some(new_job.to_string());
+                            m.next = Json::obj().with("kind","recover_furnace");
+                            m.phase = "recovering_furnace";
+                            m.steps += 1;
+                            m.next_check = s.millis + 200;
+                            m.step_deadline = s.millis + 20_000;
+                            return None;
+                        }
+                    }
+                }
                 return Some("job_failed");
             }
             m.job = None;
@@ -654,7 +685,12 @@ impl Brain {
                     m.phase = "gathering";
                 }
                 "crafting.craft" | "furnace.smelt" | "player.eat" => {
-                    if tool != "player.eat" && self.campaign_work_unsafe(s) {
+                    // Do not expose a wounded survivor to a long menu
+                    // immediately after a melee attacker leaves view.
+                    let recent_hit = tool == "furnace.smelt" && self.campaign.is_some()
+                        && m.args.b("freshWorld") == Some(true) && args.b("privateFurnace") == Some(true)
+                        && s.health < 12. && s.millis < self.workshop.smelt_after;
+                    if tool != "player.eat" && (recent_hit || self.campaign_work_unsafe(s)) {
                         // No job started, so discard its unissued verification
                         // conditions and replan with the next safe observation.
                         m.next = Json::Null;
@@ -832,6 +868,31 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn wounded_campaign_does_not_start_a_furnace_just_after_a_hit() {
+        use crate::snapshot::Item;
+        let sim=Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+        let mut s=sim.snapshot();
+        let mut b=Brain::new("trial","epoch".into());
+        s.health=8.1;
+        s.inventory[0]=Some(Item::new("raw_iron",4));
+        s.inventory[1]=Some(Item::new("furnace",1));
+        s.inventory[2]=Some(Item::new("spruce_planks",1));
+        let args=Json::obj().with("goal","iron").with("freshWorld",true);
+        b.call("agent.campaign_start",&args,&s,&sim.world);
+        b.mission_start(&args,&s,&sim.world);
+        s.damage_taken=2.46;
+        b.mission_escape(&s,&sim.world);
+        s.damage_taken=0.;
+        s.millis+=3000;
+        b.mission_tick(&s,&sim.world);
+        assert_eq!(b.mission_status().s("phase"),Some("recovering"));
+        assert!(!b.workshop.busy());
+        s.millis+=3100;
+        b.mission_tick(&s,&sim.world);
+        assert_eq!(b.mission_status().s("phase"),Some("smelting"));
+    }
 
     fn waiting_mission() -> (Brain, Sim) {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));

@@ -515,7 +515,64 @@ fn station_aim(mut c: Controls, s: &Snapshot, p: BlockPos, ticks: u64) -> Contro
     c
 }
 
+// A short interruption is recoverable only while the original placement
+// remains under continuous observation. Never infer ownership from proximity.
+struct Interrupted {
+    job: String,
+    pos: BlockPos,
+    tick: u64,
+    expires: u64,
+    input: String,
+    output: String,
+    fuel: String,
+    fuel_left: u32,
+    total: u32,
+}
+
+impl Interrupted {
+    fn capture(job: &str, st: &StationJob, s: &Snapshot, ledger: &Ledger) -> Option<Self> {
+        let pos = st.pos?;
+        let menu = s.menu.as_ref()?;
+        if st.op != Operation::Smelt || !st.private_furnace || !st.placed_here || !st.extract
+            || !st.loaded || st.phase != "smelting" || st.mixed.is_some()
+            || !ledger.owns_station(&s.dimension, pos, "furnace") || !Self::solo(s) { return None; }
+        let stored = menu.slot(0).map_or(0, |i| i.count) + menu.slot(2).map_or(0, |i| i.count);
+        if stored == 0 { return None; }
+        let input = st.input.clone()?;
+        let output = st.output.clone()?;
+        // Quick move can deposit more than the requested batch. Smelting
+        // converts one input to one output while we are away.
+        let total = stored + s.count(&input) + s.count(&output);
+        let r = Self { job: job.into(), pos, tick: s.tick, expires: s.tick.saturating_add(320),
+            input, output, fuel: st.fuel.clone()?, fuel_left: menu.slot(1).map_or(0, |i| i.count), total };
+        r.matches(s, menu).then_some(r)
+    }
+
+    fn solo(s: &Snapshot) -> bool {
+        s.in_world && !s.creative && !s.dead && matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind()=="player")
+    }
+
+    fn matches(&self, s: &Snapshot, m: &MenuView) -> bool {
+        m.kind == "minecraft:furnace" && m.container == 3 && m.slots.len() == 39 && m.carried.is_none()
+            && m.slot(0).is_none_or(|i| i.id == self.input)
+            && m.slot(1).is_none_or(|i| i.id == self.fuel && i.count <= self.fuel_left)
+            && m.slot(2).is_none_or(|i| i.id == self.output)
+            && self.total == s.count(&self.input) + s.count(&self.output)
+                + m.slot(0).map_or(0,|i| i.count) + m.slot(2).map_or(0,|i| i.count)
+    }
+
+    fn danger(&self, s: &Snapshot) -> bool {
+        !Self::solo(s) || s.in_lava || s.in_water || s.on_fire || s.vehicle.is_some()
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+                && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) < 256.
+                    || e.pos.distance_sqr(self.pos.center()) < 256.))
+    }
+}
+
 pub struct StationJob {
+    salvage: Option<Interrupted>,
     pub op: Operation,
     pub phase: String,
     phase_tick: u64,
@@ -556,6 +613,7 @@ pub struct StationJob {
 impl StationJob {
     fn base(op: Operation, s: &Snapshot, station: &str) -> Self {
         StationJob {
+            salvage: None,
             op,
             phase: "locating".into(),
             phase_tick: 0,
@@ -785,6 +843,23 @@ impl StationJob {
             return Step::Wait;
         }
         self.staging_until = 0;
+        if let Some(r) = &self.salvage {
+            let still_owned = ledger.owns_station(&s.dimension, r.pos, "furnace")
+                && block_is(world, r.pos, "furnace");
+            let collecting = matches!(self.phase.as_str(),"pickup"|"done")
+                || self.phase == "breaking" && world.block(r.pos).is_some_and(|b| b.is_air());
+            let menu_ok = s.menu.as_ref().is_none_or(|m|
+                matches!(self.phase.as_str(),"awaiting_menu"|"extracting"|"closing")
+                    && r.matches(s,m));
+            if self.ticks > 240 || !menu_ok || !collecting && !still_owned
+                || self.phase == "breaking" && s.count(&r.input)+s.count(&r.output) != r.total {
+                let close = matches!(self.phase.as_str(),"awaiting_menu"|"extracting"|"closing")
+                    && s.menu.as_ref().is_some_and(|m| m.kind=="minecraft:furnace");
+                let mut result = self.cancel(s,ledger,"interrupted_furnace_changed");
+                result.set("closedScreen",close);
+                return Step::Done(false,result);
+            }
+        }
         match self.phase.clone().as_str() {
             "locating" => self.locate_or_place(s, world, ledger),
             "awaiting_block" => {
@@ -1625,6 +1700,8 @@ pub enum Work {
 /// The brain's station/crafting lane: the owned-station ledger and at most one job.
 #[derive(Default)]
 pub struct Workshop {
+    interrupted: Option<Interrupted>,
+    pub(crate) smelt_after: u64,
     pub ledger: Ledger,
     pub active: Option<(String, Work)>,
     /// The last station a job used, for `station.leave`.
@@ -1652,6 +1729,39 @@ impl Workshop {
         self.active.is_some()
     }
 
+    // Called before mission escape, including while retreat owns input.
+    // The adapter observes block updates only within five cells of the player.
+    pub(crate) fn observe_interruption(&mut self, s: &Snapshot, world: &dyn BlockView) {
+        if s.damage_taken > 0. || s.hurt_time > 0 {
+            self.smelt_after = s.millis.saturating_add(6000);
+        }
+        let Some(r) = self.interrupted.as_mut() else { return; };
+        if !(r.tick..=r.tick.saturating_add(1)).contains(&s.tick) || s.tick > r.expires
+            || self.work_dimension != s.dimension || !Interrupted::solo(s)
+            || s.feet().dist_sqr(r.pos) > 25 || !block_is(world,r.pos,"furnace")
+            || s.block_updates.iter().any(|(p,id)| *p == r.pos && normalize(id.split('[').next().unwrap_or(""))!="minecraft:furnace")
+            || !self.ledger.owns_station(&s.dimension,r.pos,"furnace") {
+            self.interrupted = None;
+        } else { r.tick = s.tick; }
+    }
+
+    pub(crate) fn interrupted_job(&self, job: &str) -> bool {
+        self.interrupted.as_ref().is_some_and(|r|r.job == job)
+    }
+
+    pub(crate) fn recoverable(&self, job: &str, s: &Snapshot, w: &dyn BlockView) -> bool {
+        self.interrupted.as_ref().is_some_and(|r| r.job == job && r.tick == s.tick && s.tick <= r.expires
+            && !r.danger(s) && s.on_ground && s.health >= 10. && s.food > 10 && !s.screen_open
+            && !s.sneaking && !s.using_item && s.menu.is_none() && s.damage_taken <= 0. && s.hurt_time == 0
+            && self.last_station.as_ref().is_some_and(|(p,id)| *p == r.pos && id=="minecraft:furnace")
+            && self.ledger.owns_station(&s.dimension,r.pos,"furnace") && block_is(w,r.pos,"furnace")
+            && pickup_path(w,s.feet(),r.pos,true) && interact::reachable(s,r.pos)
+            && crate::clear_area::visible_target(w,s.eye(),r.pos)
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 4
+            && s.inventory.iter().take(36).flatten().any(|i| i.id.ends_with("_pickaxe")
+                && i.durability_left().is_none_or(|d| d>1)))
+    }
+
     /// Build a job for `tool`; the brain has already reserved `job_id` in its job table.
     pub fn start(&mut self, job_id: &str, tool: &str, args: &Json, s: &Snapshot, world: &dyn BlockView) -> Result<(), (String, String)> {
         if self.active.is_some() {
@@ -1667,9 +1777,19 @@ impl Workshop {
                 }
             }
             "station.open" => Work::Station(StationJob::open(s, args)?),
-            "station.leave" => Work::Station(StationJob::leave(s, args, &self.ledger, self.last_station.clone())?),
+            "station.leave" => {
+                let mut st = StationJob::leave(s, args, &self.ledger, self.last_station.clone())?;
+                if let Some(job) = args.s("recoverInterrupted") {
+                    if !self.recoverable(job,s,world) || !st.extract || !st.break_owned {
+                        return Err(("unsafe_recovery".into(), "Interrupted furnace no longer verified".into()));
+                    }
+                    st.salvage = self.interrupted.take();
+                }
+                Work::Station(st)
+            }
             _ => return Err(("unsupported_job".into(), tool.to_string())),
         };
+        self.interrupted = None;
         self.work_dimension.clone_from(&s.dimension);
         self.work_health = s.health;
         self.closing_menu = None;
@@ -1702,6 +1822,7 @@ impl Workshop {
     // observation, not just the initial health (the player may regenerate).
     pub(crate) fn emergency(&self, s: &Snapshot) -> bool {
         self.active.is_some() && (self.closing_menu.is_some()
+            || matches!(&self.active, Some((_,Work::Station(st))) if st.salvage.as_ref().is_some_and(|r| r.danger(s)))
             || s.in_world && !s.dead && s.health > 0. && s.dimension == self.work_dimension
                 && (s.health < self.work_health - 0.01 || s.damage_taken > 0. || s.hurt_time > 0))
     }
@@ -1709,7 +1830,10 @@ impl Workshop {
     fn interrupt_damage(&mut self, s: &Snapshot) -> Outcome {
         let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
         let same_world = s.in_world && !s.dead && s.health > 0. && self.work_dimension == s.dimension;
-        let (_, work) = self.active.as_ref().unwrap();
+        let (id, work) = self.active.as_ref().unwrap();
+        if self.close_attempts == 0 && same_world && let Work::Station(st) = work {
+            self.interrupted = Interrupted::capture(id,st,s,&self.ledger);
+        }
         let managed = s.menu.as_ref().filter(|m| same_world && match &self.closing_menu {
             Some(kind) => *kind == m.kind,
             None => match work {
@@ -1757,6 +1881,7 @@ impl Workshop {
             }
         }
         if self.emergency(s) {
+            self.observe_interruption(s,world);
             return self.interrupt_damage(s);
         }
         self.work_health = s.health;
@@ -3010,6 +3135,87 @@ mod tests {
         let args = Json::obj().with("input", "raw_iron").with("output", "iron_ingot")
             .with("count", 4).with("privateFurnace", true).with("cleanupAfter", true);
         (b, args)
+    }
+
+    fn interrupted_private() -> (Bench, Workshop, BlockPos) {
+        let mut b = Bench::new();
+        b.sim.give(0, "furnace", 1);
+        b.sim.give(1, "raw_iron", 3);
+        b.sim.give(2, "coal", 1);
+        b.sim.give(3, "stone_pickaxe", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", Json::obj().with("input","raw_iron")
+            .with("output","iron_ingot").with("count",2).with("privateFurnace",true)).unwrap();
+        for _ in 0..120 {
+            let mut s = b.snapshot();
+            if let Some(Screen::Furnace(p)) = b.screen
+                && matches!(&ws.active,Some((_, Work::Station(st))) if st.phase=="smelting") {
+                s.damage_taken = 3.;
+                let close = ws.tick(&s,&b.sim.world).controls.unwrap();
+                assert_eq!(close.actions,vec![Action::CloseScreen]);
+                assert!(close.inventory.is_empty());
+                b.step(&close);
+                let closed = b.snapshot();
+                let (_,ok,r) = ws.tick(&closed,&b.sim.world).finished.unwrap();
+                assert!(!ok && r.b("closedScreen")==Some(true));
+                assert!(ws.interrupted_job("job-1"));
+                return (b,ws,p);
+            }
+            let out=ws.tick(&s,&b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+        }
+        panic!("never reached the loaded private furnace");
+    }
+
+    #[test]
+    fn interrupted_owned_furnace_can_return_a_partly_cooked_stack_once() {
+        let (mut b,mut ws,p)=interrupted_private();
+        // Some input cooks after closure. Recover all three, despite the
+        // original two-output request, without resuming smelting.
+        for _ in 0..210 {
+            b.step(&Controls::idle());
+            let s=b.snapshot();
+            ws.observe_interruption(&s,&b.sim.world);
+        }
+        let s=b.snapshot();
+        assert!(ws.recoverable("job-1",&s,&b.sim.world));
+        assert!(!ws.recoverable("job-2",&s,&b.sim.world));
+        ws.start("cleanup","station.leave",&Json::obj().with("recoverInterrupted","job-1"),&s,&b.sim.world).unwrap();
+        let (ok,result)=b.run(&mut ws,300);
+        assert!(ok,"{result}");
+        let s=b.snapshot();
+        assert_eq!((s.count("iron_ingot"),s.count("raw_iron"),s.count("furnace")),(1,2,1));
+        assert!(!ws.interrupted_job("job-1") && !ws.ledger.owns(&s.dimension,p));
+    }
+
+    #[test]
+    fn interrupted_recovery_requires_unbroken_observation_and_no_threat() {
+        for mode in 0..5 {
+            let (mut b,mut ws,p)=interrupted_private();
+            let mut s=b.snapshot();
+            match mode {
+                0=>s.tick+=2,
+                1=>s.pos.x+=12.,
+                2=>s.block_updates=vec![(p,"air".into()),(p,"furnace".into())],
+                3=>s.players.push(("other".into(),"Other".into())),
+                _=>s.entities.push(crate::snapshot::EntityInfo{hostile:true,alive:true,pos:p.center(),..Default::default()}),
+            }
+            ws.observe_interruption(&s,&b.sim.world);
+            assert!(!ws.recoverable("job-1",&s,&b.sim.world),"{mode}");
+            if mode<4 {assert!(!ws.interrupted_job("job-1"));}
+        }
+    }
+
+    #[test]
+    fn changed_interrupted_contents_are_never_extracted_or_broken() {
+        let (mut b,mut ws,p)=interrupted_private();
+        let s=b.snapshot();
+        ws.start("cleanup","station.leave",&Json::obj().with("recoverInterrupted","job-1"),&s,&b.sim.world).unwrap();
+        b.furnaces.get_mut(&p).unwrap().0[0]=Some(Item::new("diamond",3));
+        let (ok,result)=b.run(&mut ws,100);
+        assert!(!ok && result.s("failure")==Some("interrupted_furnace_changed"),"{result}");
+        assert_eq!(b.snapshot().count("diamond"),0);
+        assert!(b.stations.contains(&p));
     }
 
     #[test]
