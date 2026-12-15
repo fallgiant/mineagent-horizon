@@ -26,8 +26,10 @@ def site(beds):
         return None
     foot, head = sorted(beds, key=lambda b: max(abs(b[0]), abs(b[2])))
     dx, dy, dz = (a-b for a, b in zip(head, foot))
-    if (dy or abs(dx)+abs(dz) != 1 or dx*foot[0]+dz*foot[2] != 3
-            or abs(dz*foot[0]-dx*foot[2]) > 2):
+    radial = dx*foot[0]+dz*foot[2]
+    lateral = abs(dz*foot[0]-dx*foot[2])
+    if (dy or abs(dx)+abs(dz) != 1
+            or not (radial == 3 and lateral <= 2 or radial == lateral == 2)):
         return None
     return foot, head
 

@@ -70,6 +70,14 @@ class Replay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load(path)
 
+    def test_outward_corner_site_in_either_order(self):
+        for dx, dz in ((1,0), (-1,0), (0,1), (0,-1)):
+            for sign in (-1, 1):
+                foot = [2*(dx-sign*dz), 63, 2*(dz+sign*dx)]
+                head = [foot[0]+dx, 63, foot[2]+dz]
+                self.assertEqual(site([foot, head]), (foot, head))
+                self.assertEqual(site([head, foot]), (foot, head))
+
     def test_ambiguous_or_partial_beds(self):
         for beds in (None, [], [[0,1,3]], [[0,1,3],[0,2,4]], [[0,1,3],[1,1,3]]):
             self.assertIsNone(site(beds))
