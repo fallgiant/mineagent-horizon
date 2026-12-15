@@ -512,9 +512,13 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             s.entities.push(info);
         }
         if let Some(feed)=fed.as_ref() {
+            let crystal_radius = match s.dimension.as_str() {
+                "minecraft:the_end" | "the_end" => 86.0,
+                _ => ENTITY_RADIUS,
+            };
             for &(id,xyz) in &feed.crystals {
                 let pos=Vec3::from_arr(xyz);
-                if id!=0 && pos.distance(s.pos)<=ENTITY_RADIUS && s.entity(id as i32).is_none() {
+                if id!=0 && pos.distance(s.pos)<=crystal_radius && s.entity(id as i32).is_none() {
                     s.entities.push(EntityInfo{id:id as i32,uuid:id.to_string(),kind:"minecraft:end_crystal".into(),pos,width:2.,height:2.,alive:true,..Default::default()});
                 }
             }

@@ -23,6 +23,15 @@ fn feed(game: &Game<'_>) {
     for m in (&game.mobs).into_iter() {
         mobs.push((m.id, m.health, m.death_time > 0));
     }
+    // Horizon's single tracked dragon has one health pool. Its eight
+    // independently targetable parts use the consecutive IDs after the body.
+    if let Some(d) = game.dragon.as_ref() {
+        if d.id != 0 && d.id <= u32::MAX - 8 {
+            for id in d.id..=d.id + 8 {
+                mobs.push((id, d.health, d.death_time > 0));
+            }
+        }
+    }
     let breath = game.player.as_ref().map(|p| mod_mineagent::feed::Breath {
         air: p.air,
         gliding: p.fall_flying,
