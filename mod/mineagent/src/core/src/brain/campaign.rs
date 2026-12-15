@@ -260,6 +260,21 @@ impl Brain {
         {
             self.end_mission("target_stalled", s);
         }
+        // A newly planned path could include a vertical dig. Stop and
+        // resurvey before allowing a replacement route to issue inputs.
+        if c.phase == "exploring"
+            && c.last.s("strategy") == Some("stone_stair")
+            && self.nav_task.is_some()
+            && (self.nav.replans > 0
+                || self
+                    .nav
+                    .moves
+                    .get(self.nav.index)
+                    .is_some_and(|m| m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())))
+        {
+            self.nav.stop();
+            self.nav_task = None;
+        }
         // Stop a scouting leg when a resource comes into reach or progress stalls.
         if matches!(c.phase, "exploring" | "foraging" | "endgame")
             && s.in_world
@@ -269,7 +284,10 @@ impl Brain {
             && s.millis >= c.resurvey
         {
             let mut found = false;
+            // A visible stone face below the lip is not necessarily a
+            // reachable work site. Finish the short protected stair first.
             if c.phase == "exploring"
+                && c.last.s("strategy") != Some("stone_stair")
                 && let Some(ids) = c
                     .last
                     .get("next")
@@ -734,12 +752,43 @@ impl Brain {
             strategy,
             "relocate_portal" | "change_mining_face" | "approach_resource" | "find_fountain"
         );
+        let stair = strategy == "stone_stair";
+        let mut protected = Vec::new();
+        let mut stair_moves = Vec::new();
+        if stair && let Goal::Block(end) = goal {
+            // Protect every tread, including the origin and the final seam.
+            // Pin the exact adjacent cuts. A cheaper unrestricted route
+            // can otherwise walk over this column and mine downwards.
+            let dx = (end.x - origin.x).signum();
+            let dz = (end.z - origin.z).signum();
+            for i in 0..=origin.y - end.y {
+                let support = origin.offset(i * dx, -i - 1, i * dz);
+                protected.push(crate::path::moves::Region::new(support, support));
+                if i > 0 {
+                    let to = support.up();
+                    stair_moves.push(crate::path::Move {
+                        from: to.offset(-dx, 1, -dz),
+                        to,
+                        kind: crate::path::MoveKind::Descend,
+                        cost: crate::path::cost::WALK_ONE_BLOCK + crate::path::cost::fall_ticks(1.0),
+                        breaks: [to.up().up(), to.up(), to]
+                            .into_iter()
+                            .filter(|q| w.block(*q).is_some_and(|b| !b.passable()))
+                            .collect(),
+                        place: None,
+                        sprint: false,
+                    });
+                }
+            }
+        }
         c.resurvey = s.millis + 800;
         self.nav.start(
             goal,
             NavSettings {
                 allow_break: allow_break && !precision,
-                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision,
+                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair,
+                allow_sprint: !stair,
+                no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
                 max_fall: 1,
@@ -749,6 +798,10 @@ impl Brain {
                 ..Default::default()
             },
         );
+        if stair {
+            self.nav.moves = stair_moves;
+            self.nav.segment_complete = true;
+        }
         self.nav_task = Some(NavTask::Goto);
         c.phase = "exploring";
     }
@@ -811,6 +864,72 @@ fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos
         }
     }
     None
+}
+
+// Search only for a known stone floor under a short, dry run of soil.
+// Each adjacent step needs feet, head and approach clearance. A vertical
+// shaft, an unsupported step or an unknown seam is never a fallback.
+fn stone_stair(s: &Snapshot, w: &dyn BlockView, ids: &[&str], heading: u32) -> Option<BlockPos> {
+    let origin = s.feet();
+    if !ids.contains(&"stone")
+        || !s.on_ground
+        || s.health < 12.
+        || s.food < 12
+        || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || !footing(w, origin)
+        || !s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|it| it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n >= 4))
+    {
+        return None;
+    }
+    let cost = |b: &crate::blocks::BlockInfo| crate::inventory::best_break_ticks(s, b);
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    let mut best = None;
+    for i in 0..4 {
+        let (dx, dz) = [(1, 0), (0, 1), (-1, 0), (0, -1)][(heading as usize + i) % 4];
+        for depth in 1..=5 {
+            let p = origin.offset(dx * depth, -depth, dz * depth);
+            let Some(floor) = w.block(p.down()) else { break };
+            if !floor.standable()
+                || floor.falls
+                || floor.collision != 1.0
+                || floor.avoid_break
+                || ![p, p.up(), p.up().up()].iter().all(|&q| {
+                    w.block(q).is_some_and(|b| {
+                        b.fluid == crate::blocks::Fluid::None
+                            && !b.falls
+                            && (b.passable()
+                                || matches!(
+                                    b.id.as_str(),
+                                    "grass_block" | "dirt" | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium"
+                                ))
+                    }) && ctx.clear_cost(q) < crate::path::cost::INF
+                })
+            {
+                break;
+            }
+            if ids.contains(&floor.id.as_str())
+                && floor.breakable()
+                && w.block(p.down().down()).is_some_and(|b| b.standable() && !b.falls)
+                && ctx.clear_cost(p.down()) < crate::path::cost::INF
+            {
+                if best.is_none_or(|q: BlockPos| p.y > q.y) {
+                    best = Some(p);
+                }
+                break;
+            }
+        }
+    }
+    best
 }
 
 fn resource_direction(
@@ -876,6 +995,9 @@ fn resource_direction(
                 }
             }
         }
+    }
+    if dig && let Some(p) = stone_stair(s, w, ids, heading) {
+        return Some((Goal::Block(p), "stone_stair"));
     }
     if dig
         && (diamond || obsidian)
@@ -1180,6 +1302,78 @@ mod tests {
             assert_ne!(q, p.offset(-1, 0, 0));
             assert!(footing(&w, q));
         }
+    }
+
+    fn soil_lane(depth: i32) -> Sim {
+        let mut w = GridWorld::flat();
+        for x in -7..=7 {
+            for z in -7..=7 {
+                for y in 64 - depth..64 {
+                    w.set(BlockPos::new(x, y, z), if y == 63 { "grass_block" } else { "dirt" });
+                }
+            }
+        }
+        let mut sim = Sim::new(w, Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "wooden_pickaxe", 1);
+        sim
+    }
+
+    #[test]
+    fn stone_scout_descends_to_a_protected_seam_before_resurvey() {
+        let mut sim = soil_lane(4);
+        let s = sim.snapshot();
+        let mut b = Brain::new("qa", "session".into());
+        let stage = goal("credits");
+        start(&mut b, &s, &sim.world, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["stone", "cobblestone"]);
+        c.last = Json::obj().with("next", hint.clone());
+        b.scout(&mut c, &s, &sim.world, &stage, &hint);
+        assert_eq!(c.last.s("strategy"), Some("stone_stair"));
+        let protected = b.nav.settings.no_break.clone();
+        assert_eq!(protected.len(), 5);
+        let end = protected.last().unwrap().min.up();
+        b.campaign = Some(c);
+        for _ in 0..360 {
+            let snap = sim.snapshot();
+            let support = snap.feet().down();
+            let controls = b.tick(&snap, &sim.world);
+            if controls.attack_hold {
+                assert!(
+                    !matches!(snap.crosshair,Some(crate::snapshot::Crosshair::Block{pos,..}) if pos==support),
+                    "{:?} {}",
+                    sim.pos,
+                    b.nav.status()
+                );
+            }
+            sim.apply(&controls);
+            if b.nav_task.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sim.snapshot().feet(), end, "{:?} {}", sim.pos, b.nav.status());
+        assert!(protected.iter().all(|r| sim.world.block(r.min).unwrap().standable()));
+        let args = resource("cobblestone").with("allowBreak", true).with("pinnedGather", true);
+        let plan = crate::progression::plan(&sim.snapshot(), &sim.world, &b.events, &args);
+        assert_eq!(plan.get("next").unwrap().s("tool"), Some("baritone.mine"), "{plan}");
+    }
+
+    #[test]
+    fn stone_stair_rejects_unsafe_or_unapproved_search() {
+        let sim = soil_lane(4);
+        let mut s = sim.snapshot();
+        let ids = ["stone"];
+        assert!(resource_direction(&s, &sim.world, &ids, false, 1).is_none());
+        for hazard in ["water", "lava", "gravel", "bedrock", "barrel", "magma_block"] {
+            let mut w = sim.world.clone();
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                w.set(s.feet().offset(x, -1, z), hazard);
+            }
+            assert!(stone_stair(&s, &w, &ids, 1).is_none(), "{hazard}");
+        }
+        assert!(stone_stair(&s, &soil_lane(6).world, &ids, 1).is_none());
+        s.inventory[0] = None;
+        assert!(stone_stair(&s, &sim.world, &ids, 1).is_none());
     }
 
     #[test]
