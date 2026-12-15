@@ -56,6 +56,8 @@ pub mod feed {
         pub integrated: bool,
         pub fleet_lab: bool,
         pub dragon_phase: Option<u8>,
+        /// Visible area effects only, with no owner, damage or victim data.
+        pub clouds: Vec<(u32, [f64; 3], f32)>,
         pub dimension: String,
         pub day_time: i64,
         pub can_sleep_now: bool,
@@ -482,6 +484,30 @@ fn observe_player_frame(s: &mut Snapshot, f: &feed::Feed, serial: &mut u64) {
     s.vehicle_observed = true;
 }
 
+// The pinned client entity list omits clouds. Merge after tracked entities
+// and players, so an older cloud can never shadow an authoritative handle.
+// integrated is set only for a fresh matching player frame on this tick.
+fn observe_end_clouds(s: &mut Snapshot, f: &feed::Feed, local_id: u32) {
+    if !s.integrated || s.dimension != "minecraft:the_end" || !s.pos.is_finite() { return; }
+    let Some(frame) = f.frame.as_ref().filter(|v| v.integrated && v.dimension == s.dimension) else { return };
+    for &(raw, xyz, radius) in &frame.clouds {
+        let Ok(id) = i32::try_from(raw) else { continue };
+        let pos = Vec3::from_arr(xyz);
+        if id <= 0 || raw == local_id || !pos.is_finite() || pos.distance(s.pos) > ENTITY_RADIUS
+            || !radius.is_finite() || radius <= 0. || radius > 32.
+            || frame.mounted == Some(raw) || f.players.iter().any(|p| p.0 == raw)
+            || f.dragon_id.is_some_and(|root| root > 0 && raw >= root && raw - root <= 8)
+            || s.entity(id).is_some()
+        { continue; }
+        // Not a combat target. Keep the target UUID, health and hostility unset.
+        s.entities.push(EntityInfo {
+            id, kind: "minecraft:area_effect_cloud".into(), pos,
+            width: 2. * f64::from(radius), height: 0.5, alive: true,
+            ..Default::default()
+        });
+    }
+}
+
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     let mut s = Snapshot { millis: st.wall0 + st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
     s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
@@ -708,6 +734,7 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
                     e.is_player=true;
                 }
             }
+            observe_end_clouds(&mut s, feed, me.id());
         }
         // Block updates. Cells near the player are compared with last tick's states. A change
         // that comes with a block_update / section_blocks_update packet is the server's and is
@@ -1168,12 +1195,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn end_clouds_are_local_fresh_nearby_and_do_not_replace_targets() {
+        let mut f = feed::Feed {
+            serial: 1, dragon_id: Some(100), players: vec![(11, 0, "player".into())],
+            frame: Some(feed::PlayerFrame {
+                dimension: "minecraft:the_end".into(), mounted: None, boats: vec![],
+                integrated: true, fleet_lab: false, dragon_phase: None,
+                day_time: 0, can_sleep_now: false, sleeping_head: None,
+                clouds: vec![
+                    (7, [3., 0., 4.], 4.25), (7, [8.; 3], 2.),
+                    (8, [0.; 3], 1.), (9, [48., 0., 0.], 3.), (10, [48.01, 0., 0.], 3.),
+                    (0, [0.; 3], 1.), (u32::MAX, [0.; 3], 1.), (11, [0.; 3], 3.),
+                    (12, [0.; 3], 3.), (108, [0.; 3], 1.), (13, [f64::NAN; 3], 2.),
+                    (14, [0.; 3], f32::INFINITY), (15, [0.; 3], 0.), (16, [0.; 3], 32.1),
+                ],
+            }),
+            ..Default::default()
+        };
+        let mut serial = 0;
+        let mut read = |feed: &feed::Feed, dim: &str| {
+            let mut s = Snapshot { dimension: dim.into(), ..Default::default() };
+            s.entities.push(EntityInfo { id: 8, kind: "minecraft:end_crystal".into(), ..Default::default() });
+            observe_player_frame(&mut s, feed, &mut serial);
+            observe_end_clouds(&mut s, feed, 12);
+            s
+        };
+        let s = read(&f, "minecraft:the_end");
+        assert_eq!(s.entities.len(), 3);
+        assert_eq!(s.entity(8).unwrap().short_kind(), "end_crystal");
+        assert_eq!(s.entity(9).unwrap().width, 6.);
+        let c = s.entity(7).unwrap();
+        assert_eq!(c.kind, "minecraft:area_effect_cloud");
+        assert_eq!(c.pos, Vec3::new(3.,0.,4.));
+        assert_eq!((c.width,c.height), (8.5,0.5));
+        assert!(c.alive && !c.hostile && !c.is_player && c.uuid.is_empty() && c.health.is_none());
+        assert_eq!(read(&f, "minecraft:the_end").entities.len(), 1);
+        f.serial += 1;
+        f.frame.as_mut().unwrap().integrated = false;
+        assert_eq!(read(&f, "minecraft:the_end").entities.len(), 1);
+        f.serial += 1;
+        f.frame.as_mut().unwrap().integrated = true;
+        assert_eq!(read(&f, "minecraft:overworld").entities.len(), 1);
+        f.serial += 1;
+        f.frame.as_mut().unwrap().dimension = "minecraft:overworld".into();
+        assert_eq!(read(&f, "minecraft:overworld").entities.len(), 1);
+    }
+
+    #[test]
     fn sleep_requires_a_fresh_player_frame_in_the_same_dimension() {
         let mut f = feed::Feed {
             serial: 1,
             frame: Some(feed::PlayerFrame {
                 dimension: "minecraft:overworld".into(), mounted: None, boats: vec![],
-                integrated: true, fleet_lab: false, dragon_phase: None,
+                integrated: true, fleet_lab: false, dragon_phase: None, clouds: vec![],
                 day_time: 38_500, can_sleep_now: true, sleeping_head: Some([-12, 64, 3]),
             }),
             ..Default::default()
@@ -1214,7 +1288,7 @@ mod tests {
             serial: 1,
             frame: Some(feed::PlayerFrame {
                 dimension: "minecraft:overworld".into(), mounted: Some(8),
-                integrated: true, fleet_lab: false, dragon_phase: None,
+                integrated: true, fleet_lab: false, dragon_phase: None, clouds: vec![],
                 day_time: 0, can_sleep_now: false, sleeping_head: None,
                 boats: vec![hull(7, 0., 0.), hull(8, 1., -78.), hull(9, 3., 45.), hull(10, 64., 45.)],
             }),

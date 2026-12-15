@@ -111,8 +111,37 @@ fn feed(game: &Game<'_>) {
                 });
             }
         }
+        // Only the local End. The packet renderer draws cloud positions
+        // and radii but does not expose particle type, so never infer the
+        // dragon as owner. For a local simulation, exclude lingering potions
+        // but retain both perched breath and fireball impact clouds.
+        let mut clouds = ::std::vec::Vec::new();
+        if game.integrated.is_some() && game.dim.id() == "minecraft:the_end" {
+            let mut add = |id: u32, at: [f64; 3], radius: f32| {
+                let dx = at[0] - p.position.x;
+                let dy = at[1] - p.position.y;
+                let dz = at[2] - p.position.z;
+                if id > 0 && id <= i32::MAX as u32 && radius > 0.0 && radius <= 32.0
+                    && dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                {
+                    clouds.push((id, at, radius));
+                }
+            };
+            if game.remote.is_some() {
+                for c in &game.potions.clouds {
+                    add(c.id, c.at, c.radius);
+                }
+            } else {
+                for c in game.breath_clouds.iter() {
+                    if c.potion.is_none() {
+                        add(c.id, c.at, c.radius);
+                    }
+                }
+            }
+        }
         mod_mineagent::feed::PlayerFrame {
             dimension: game.dim.id().to_string(),
+            clouds,
             // The display clock may be overridden by local visual settings.
             // ClientHost's DragonRef is server-only. Read only the synced
             // phase of the tracked local dragon, never a destination.
