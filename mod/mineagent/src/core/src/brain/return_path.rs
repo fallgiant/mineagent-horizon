@@ -9,8 +9,13 @@ use std::collections::{BTreeSet, VecDeque};
 const CAPACITY: usize = 128;
 const LEG: usize = 24;
 const SEGMENTS: usize = 4;
+const MIN_FLIGHT: i32 = 3;
 const CONNECT: usize = 10;
 const MAX_CELLS: usize = 80;
+const FOOTPRINT: usize = 192;
+const DETOUR_LIMIT: usize = 56;
+const MAX_DIP: i32 = 6;
+const GAIN: i32 = 5;
 
 #[derive(Default)]
 pub(super) struct ReturnPath {
@@ -19,6 +24,9 @@ pub(super) struct ReturnPath {
     last_ground: Option<u64>,
     trail: VecDeque<BlockPos>,
     stairs: VecDeque<VecDeque<BlockPos>>,
+    // Preserve individual confirmed landings even when a side trip,
+    // reverse climb or workstation interrupts an otherwise useful gallery.
+    footprint: VecDeque<BlockPos>,
 }
 
 fn grounded(s: &Snapshot) -> bool {
@@ -67,6 +75,7 @@ impl ReturnPath {
         {
             self.trail.clear();
             self.stairs.clear();
+            self.footprint.clear();
             self.last_ground = None;
             self.dimension.clone_from(&s.dimension);
         }
@@ -82,6 +91,11 @@ impl ReturnPath {
             return;
         }
         if !tread(w, p) { return; }
+        if let Some(i) = self.footprint.iter().position(|&old| old == p) {
+            self.footprint.remove(i);
+        }
+        if self.footprint.len() == FOOTPRINT { self.footprint.pop_front(); }
+        self.footprint.push_back(p);
         if let Some(index) = self.trail.iter().rposition(|&old| old == p) {
             // A side trip ended on a known landing. Erase the loop.
             self.trail.truncate(index + 1);
@@ -92,7 +106,7 @@ impl ReturnPath {
                 // An ore pocket, workstation or tool change can move the
                 // player off the last tread. Preserve a substantial stair
                 // independently. Never infer an edge across that gap.
-                if self.trail.front().zip(self.trail.back()).is_some_and(|(a,b)| a.y-b.y >= 3) {
+                if self.trail.front().zip(self.trail.back()).is_some_and(|(a,b)| a.y-b.y >= MIN_FLIGHT) {
                     if self.stairs.len() == SEGMENTS { self.stairs.pop_front(); }
                     self.stairs.push_back(std::mem::take(&mut self.trail));
                 } else {
@@ -119,6 +133,11 @@ impl ReturnPath {
             if let Some(moves) = replay(s,w,trail,start,LEG) { return Some(moves); }
         }
 
+        self.nearby(s,w).or_else(|| self.gallery(s,w))
+    }
+
+    fn nearby(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        let start = s.feet();
         // Bound the search to known nearby stairs. No XZ-only goals,
         // unobserved elevated endpoints, jumps across holes or new cuts.
         let trails = std::iter::once(&self.trail).chain(self.stairs.iter().rev())
@@ -156,6 +175,46 @@ impl ReturnPath {
                         queue.push_back((to,next));
                         break;
                     }
+                }
+            }
+        }
+        None
+    }
+
+    // A seam above an old junction can put an entire earlier flight
+    // outside the short connector's elevation and distance bounds. Only
+    // accept the dip if the full route back up an observed flight is
+    // available now. Never dispatch a downhill prefix on its own.
+    fn gallery(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        let start = s.feet();
+        if !self.footprint.contains(&start) { return None; }
+        let goals = self.stairs.iter().chain([&self.trail])
+            .filter(|flight| flight.front().zip(flight.back())
+                .is_some_and(|(top,base)| top.y - base.y >= MIN_FLIGHT))
+            .flatten().filter(|p| p.y >= start.y + GAIN).copied().collect::<BTreeSet<_>>();
+        if goals.is_empty() { return None; }
+        let known = self.footprint.iter().copied().collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([(start,Vec::<Move>::new())]);
+        while let Some((from,prefix)) = queue.pop_front() {
+            if prefix.len() == DETOUR_LIMIT { continue; }
+            for dy in [1,0,-1] {
+                let kind = match dy {
+                    1 => MoveKind::Ascend,
+                    0 => MoveKind::Traverse,
+                    _ => MoveKind::Descend,
+                };
+                for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                    let to = from.offset(x,dy,z);
+                    if to.y < start.y - MAX_DIP || seen.contains(&to) || !known.contains(&to) {
+                        continue;
+                    }
+                    let Some(m) = dry_step(s,w,from,to,kind) else { continue };
+                    seen.insert(to);
+                    let mut moves = prefix.clone();
+                    moves.push(m);
+                    if goals.contains(&to) { return Some(moves); }
+                    queue.push_back((to,moves));
                 }
             }
         }
@@ -504,6 +563,63 @@ mod tests {
         assert!(path.route(&s, &w).is_none());
     }
 
+    // A new diamond stair starts above the previous gallery. At the top
+    // of that new stair the direct return path has ended. Reaching the
+    // original surface flight requires giving up five levels first.
+    fn raised_gallery(length: i32) -> (GridWorld, Snapshot, ReturnPath, BlockPos) {
+        let (mut w, mut s, mut path, _) = mine();
+        let bottom = s.feet();
+        for i in 1..=length + 5 {
+            let p = bottom.offset(i, (i - length).max(0), 0);
+            for dy in 0..=2 { w.set(p.offset(0, dy, 0), "air"); }
+            if i == length / 2 { path.observe(&s, &w, false); }
+            record(&mut path, &mut s, &w, p);
+        }
+        let landing = s.feet();
+        for i in 1..=6 {
+            let p = landing.offset(0, -i, i);
+            for dy in 0..=2 { w.set(p.offset(0, dy, 0), "air"); }
+            record(&mut path, &mut s, &w, p);
+        }
+        path.observe(&s, &w, false);
+        assert_eq!(path.route(&s, &w).unwrap().last().unwrap().to, landing);
+        s.pos = landing.bottom_center();
+        (w, s, path, bottom.offset(length / 2, 0, 0))
+    }
+
+    #[test]
+    fn gallery_returns_to_an_older_stair_only_with_a_proven_net_climb() {
+        let (w, s, path, midpoint) = raised_gallery(24);
+        let moves = path.route(&s, &w).unwrap();
+        assert!(moves.len() > LEG && moves.len() <= DETOUR_LIMIT);
+        assert_eq!(moves.iter().map(|m| m.to.y).min(), Some(s.feet().y - 5));
+        assert!(moves.iter().any(|m| m.to == midpoint));
+        assert!(moves.last().unwrap().to.y >= s.feet().y + GAIN);
+        assert!(moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none() && !m.sprint
+            && path.footprint.contains(&m.to) && safe(&s, &w, m.to)));
+        let (w, s, path, _) = raised_gallery(48);
+        assert!(path.route(&s, &w).is_none());
+    }
+
+    #[test]
+    fn gallery_refuses_stale_or_partial_evidence_before_going_down() {
+        let (w, mut s, mut path, mid) = raised_gallery(24);
+        for (p, id) in [(mid,"lava"), (mid.down(),"gravel"), (mid.up(),"stone"),
+            (mid.down(),"air"), (s.feet().offset(-1,1,0),"stone")] {
+            let mut changed = w.clone();
+            changed.set(p,id);
+            assert!(path.route(&s, &changed).is_none(), "{p:?} {id}");
+        }
+        s.entities.push(EntityInfo {alive:true,hostile:true,pos:mid.center(),..Default::default()});
+        assert!(path.route(&s,&w).is_none());
+        s.entities.clear();
+        path.footprint.retain(|&p| p != mid);
+        assert!(path.route(&s,&w).is_none());
+        s.dead = true;
+        path.observe(&s,&w,false);
+        assert!(path.footprint.is_empty());
+    }
+
     #[test]
     fn memory_and_return_distance_are_bounded() {
         let mut w = GridWorld::flat();
@@ -517,5 +633,12 @@ mod tests {
         }
         assert_eq!(path.trail.len(), CAPACITY);
         assert_eq!(path.route(&s, &w).unwrap().len(), LEG);
+        for i in 160..240 {
+            let p = top.offset(0, -(i / 2), i);
+            for dy in 0..=2 { w.set(p.offset(0, dy, 0), "air"); }
+            record(&mut path, &mut s, &w, p);
+        }
+        assert_eq!(path.footprint.len(), FOOTPRINT);
+        assert!(!path.footprint.contains(&top));
     }
 }
