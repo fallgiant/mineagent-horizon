@@ -347,6 +347,29 @@ impl Brain {
         if m.step_deadline > 0 && s.millis >= m.step_deadline {
             return Some("step_timeout");
         }
+        // The route to a buried pin can use up the last qualifying pick
+        // before the face is visible. Stop before navigate() can attack it
+        // with a wooden spare. This is a supply change, not a bad source:
+        // keep the vein eligible and replan without a pickup grace period.
+        if m.args.b("pinnedGather") == Some(true)
+            && m.next.s("kind") == Some("gather")
+            && let Some(p) = m.observed
+            && let Some(NavTask::Mine { target: Some(t), blocks, .. }) = &self.nav_task
+            && *t == p
+            && let Some(block) = w.block(p)
+            && blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == block.id)
+            && lost_harvest_tool(s, &block)
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            self.mining.reset_progress();
+            self.event("mission_harvest_tool_lost", m.next.clone());
+            m.next = Json::Null;
+            m.observed = None;
+            m.next_check = 0;
+            m.step_deadline = 0;
+            m.safe_ticks = 0;
+        }
         if s.millis < m.next_check {
             return None;
         }
@@ -679,6 +702,27 @@ impl Brain {
         self.event("mission_step_started", m.next.clone());
         None
     }
+}
+
+// Match the planner's resource tiers against the tool the executor
+// would actually hold now, including its durability reserve.
+fn lost_harvest_tool(s: &Snapshot, block: &crate::blocks::BlockInfo) -> bool {
+    let required = match block.id.as_str() {
+        "iron_ore" | "deepslate_iron_ore" => 2,
+        "diamond_ore" | "deepslate_diamond_ore" => 3,
+        "obsidian" => 4,
+        _ => return false,
+    };
+    let tier = match inventory::best_tool_for(s, block)
+        .and_then(|i| s.item(i))
+        .map(|i| i.short())
+    {
+        Some("stone_pickaxe" | "copper_pickaxe") => 2,
+        Some("iron_pickaxe") => 3,
+        Some("diamond_pickaxe" | "netherite_pickaxe") => 4,
+        _ => 0,
+    };
+    tier < required
 }
 
 // An adjacent two-block niche lets the bot place, use and retrieve its station
@@ -1060,6 +1104,77 @@ mod tests {
                 assert_eq!(b.campaign_status(&s).s("phase"), Some("recycling_gravel"));
                 assert_eq!(s.count("flint"), 0);
             }
+        }
+    }
+
+    #[test]
+    fn approach_wears_out_pick_without_sacrificing_or_deferring_the_ore() {
+        for spare in ["wooden_pickaxe", "stone_pickaxe"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, "stone_pickaxe", 1);
+            sim.give(1, spare, 1);
+            let p = BlockPos::new(2, 64, 0);
+            sim.world.set(p, "iron_ore");
+            let args = Json::obj()
+                .with("goal", "resource")
+                .with("item", "raw_iron")
+                .with("pinnedGather", true)
+                .with("allowBreak", true);
+            let mut b = Brain::new("test", "epoch".into());
+            b.mission_start(&args, &sim.snapshot(), &sim.world);
+            b.mission_tick(&sim.snapshot(), &sim.world);
+            assert!(matches!(&b.nav_task,Some(NavTask::Mine { target: Some(t), .. }) if *t==p));
+            let pick = sim.inventory[0].as_mut().unwrap();
+            pick.damage = pick.max_damage - 3;
+            sim.tick += 1; // The normal mission poll isn't due yet.
+            let s = sim.snapshot();
+            b.mission_tick(&s, &sim.world);
+            let replanned = b
+                .events
+                .events
+                .iter()
+                .any(|e| e.kind == "mission_harvest_tool_lost");
+            assert_eq!(replanned, spare == "wooden_pickaxe");
+            assert_eq!(
+                matches!(&b.nav_task,Some(NavTask::Mine {target:Some(t),..}) if *t==p),
+                spare == "stone_pickaxe"
+            );
+            assert!(
+                b.events
+                    .events
+                    .iter()
+                    .all(|e| e.kind != "mission_step_verified")
+            );
+            assert!(
+                b.mining
+                    .survey(&s, &sim.world)
+                    .block(p)
+                    .unwrap()
+                    .breakable()
+            );
+            assert_eq!(sim.world.state(p), "iron_ore");
+        }
+    }
+
+    #[test]
+    fn live_harvest_check_observes_the_selected_tier_and_ignores_non_targets() {
+        for (id, pick, lost) in [
+            ("deepslate_iron_ore", "copper_pickaxe", false),
+            ("iron_ore", "wooden_pickaxe", true),
+            ("deepslate_diamond_ore", "stone_pickaxe", true),
+            ("diamond_ore", "iron_pickaxe", false),
+            ("obsidian", "iron_pickaxe", true),
+            ("obsidian", "diamond_pickaxe", false),
+            ("acacia_log", "wooden_pickaxe", false),
+            ("air", "wooden_pickaxe", false),
+        ] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, pick, 1);
+            assert_eq!(
+                lost_harvest_tool(&sim.snapshot(), &crate::blocks::classify(id)),
+                lost,
+                "{id} {pick}"
+            );
         }
     }
 
