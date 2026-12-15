@@ -22,7 +22,13 @@ fn feed(game: &Game<'_>) {
     for (i, s) in game.inventory.iter().enumerate() {
         if let Some(s) = s {
             if s.count > 0 && i < 36 {
-                slots.push((i as u32, s.item.to_string(), s.count, s.damage, s.extra.is_none()));
+                let plain = s.extra.as_deref().is_none_or(|data| {
+                    matches!(&*s.item, "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe")
+                        && mod_mineagent::feed::plain_wear(
+                            s.damage, data == &::std::default::Default::default(), data.wire.patch(),
+                        )
+                });
+                slots.push((i as u32, s.item.to_string(), s.count, s.damage, plain));
             }
         }
     }

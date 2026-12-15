@@ -35,6 +35,22 @@ pub mod feed {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    // Pinned Horizon item_sync::from_network stores even a damage-only
+    // update in StackData.wire. StackData equality omits that field, so
+    // also check its raw patch in case an unknown component was not decoded.
+    pub fn plain_wear(damage: u32, default_data: bool, wire: Option<&[u8]>) -> bool {
+        if !default_data { return false; }
+        let Some(bytes) = wire else { return true; };
+        // horizon-protocol 26.3 reads one add, no removals, DAMAGE (3),
+        // then a length-prefixed VarInt. Wood and stone need at most two bytes.
+        match bytes {
+            [1, 0, 3, 1, n] => damage < 128 && u32::from(*n) == damage,
+            [1, 0, 3, 2, lo, hi] => (128..16384).contains(&damage)
+                && *lo == (damage as u8 | 0x80) && *hi == (damage >> 7) as u8,
+            _ => false,
+        }
+    }
+
     #[derive(Default, Clone)]
     pub struct Feed {
         /// Slot, item ID, count, damage and whether the stack has no extra components.
@@ -1199,6 +1215,22 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worn_picks_accept_only_default_components_and_exact_wire_damage() {
+        assert!(feed::plain_wear(57, true, None));
+        assert!(feed::plain_wear(57, true, Some(&[1, 0, 3, 1, 57])));
+        for n in 128..=130 {
+            let patch = [1, 0, 3, 2, n as u8, 1];
+            assert!(feed::plain_wear(n, true, Some(&patch)));
+            assert!(!feed::plain_wear(n, false, Some(&patch)));
+            assert!(!feed::plain_wear(n + 1, true, Some(&patch)));
+        }
+        for patch in [&[1, 0, 4, 1, 57][..], &[2, 0, 3, 1, 57, 4, 0],
+                      &[1, 1, 3, 1, 57, 4], &[1, 0, 3, 2, 185, 0], &[1, 0, 3, 1, 57, 0]] {
+            assert!(!feed::plain_wear(57, true, Some(patch)));
+        }
+    }
 
     #[test]
     fn emergency_tool_feed_preserves_damage_and_requires_plain_cheap_pick() {
