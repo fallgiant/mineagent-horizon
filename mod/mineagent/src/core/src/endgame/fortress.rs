@@ -1,0 +1,351 @@
+//! Outbound scouting beyond the local search for standable fortress floors.
+//! A visible bridge, wall or mob is a bearing, never a walk or attack goal.
+use super::*;
+
+fn masonry(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        matches!(
+            b.id.as_str(),
+            "nether_bricks" | "nether_brick_stairs" | "nether_brick_slab" | "nether_brick_fence"
+        )
+    })
+}
+
+// Read each traversed voxel only once, even at shallow angles.
+// Include the final voxel for a mob or the space above a deck. For
+// masonry, sight stops at the first surface of the intended block.
+fn sight(w: &dyn BlockView, from: Vec3, to: Vec3, face: Option<BlockPos>) -> bool {
+    let ray = to.sub(from);
+    if !ray.is_finite() || ray.length() > 90. {
+        return false;
+    }
+    let n = (ray.length() * 20.).ceil().max(1.) as i32;
+    let mut previous = None;
+    for i in 0..=n {
+        let p = from.add(ray.scale(i as f64 / n as f64)).block();
+        if Some(p) == face {
+            return true;
+        }
+        if previous == Some(p) {
+            continue;
+        }
+        previous = Some(p);
+        if !w
+            .block(p)
+            .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+        {
+            return false;
+        }
+    }
+    face.is_none()
+}
+
+fn visible(w: &dyn BlockView, s: &Snapshot, p: BlockPos) -> bool {
+    // A level bridge hides the centre of its own deck. A top face is
+    // visible only with a clear approach from above and clear space over it.
+    sight(w, s.eye(), p.center(), Some(p))
+        || (s.eye().y > f64::from(p.y + 1)
+            && w.block(p.up()).is_some_and(|b| b.is_air())
+            && sight(
+                w,
+                s.eye(),
+                p.up().bottom_center().add(Vec3::new(0., 0.01, 0.)),
+                None,
+            ))
+}
+
+fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
+    let f = s.feet();
+    let mut leads = Vec::new();
+    for e in s
+        .entities
+        .iter()
+        .filter(|e| {
+            !e.is_player
+                && e.alive
+                && !e.tamed
+                && !e.custom_named
+                && e.pos.is_finite()
+                && e.health.is_none_or(|hp| hp > 0.)
+                && matches!(e.short_kind(), "blaze" | "wither_skeleton")
+                && (20.0..=80.0).contains(&e.pos.distance(s.pos))
+        })
+        .take(6)
+    {
+        if sight(w, s.eye(), e.eye(), None) {
+            leads.push((if e.short_kind() == "blaze" { 0 } else { 1 }, e.pos.block()));
+        }
+    }
+    // Sweep the horizon with interleaved samples. Keep cardinal and
+    // diagonal lines stable. Rotate intermediate lines between observations.
+    let mut checks = 0;
+    'rings: for r in (20..=80).step_by(4) {
+        for i in 0..40 {
+            let shift = if i % 5 == 0 {
+                0.
+            } else {
+                f64::from((phase % 5 + r / 4) % 5) / 5.
+            };
+            let (z, x) = ((f64::from(i) + shift) * std::f64::consts::TAU / 40.).sin_cos();
+            let col = f.offset(
+                (x * f64::from(r)).round() as i32,
+                0,
+                (z * f64::from(r)).round() as i32,
+            );
+            for y in [-1, 1, 4, 8, 12, 16, -5, -9, -13] {
+                let p = col.offset(0, y, 0);
+                if !masonry(w, p) {
+                    continue;
+                }
+                if checks >= 20 || leads.len() >= 10 {
+                    break 'rings;
+                }
+                checks += 1;
+                // A single stray block should not pull the route sideways.
+                if [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                ]
+                .iter()
+                .any(|&(a, b, c)| masonry(w, p.offset(a, b, c)))
+                    && visible(w, s, p)
+                {
+                    leads.push((2, p));
+                    break;
+                }
+            }
+        }
+    }
+    leads.sort_by_key(|&(rank, p)| (rank, p.dist_sqr(f)));
+    let mut bearings = Vec::new();
+    for (_, p) in leads {
+        let d = p.center().sub(s.pos).horizontal().normalize();
+        if bearings
+            .iter()
+            .all(|q: &BlockPos| q.center().sub(s.pos).horizontal().normalize().dot(d) < 0.92)
+            && p.center().sub(s.pos).horizontal_length() >= 16.
+        {
+            bearings.push(p);
+        }
+    }
+    bearings
+}
+
+impl Endgame {
+    pub(super) fn fortress_leg(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || !s.on_ground
+            || s.in_lava
+            || s.in_water
+            || s.health <= 6.
+            || !s.pos.is_finite()
+            || !dry(w, s.feet())
+        {
+            return None;
+        }
+        let f = s.feet();
+        for cue in landmarks(s, w, self.nether_bearing).into_iter().take(2) {
+            let d = cue.center().sub(s.pos);
+            let mut options = Vec::new();
+            for k in [0, 1, -1, 2, -2] {
+                let (z, x) =
+                    (d.z.atan2(d.x) + f64::from(k) * std::f64::consts::FRAC_PI_6).sin_cos();
+                for r in [16., 10., 6.] {
+                    let col = f.offset((x * r).round() as i32, 0, (z * r).round() as i32);
+                    for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] {
+                        let q = col.offset(0, y, 0);
+                        if !dry(w, q)
+                            || self.visited.iter().any(|v| v.dist_sqr(q) < 20)
+                            || self.trail.iter().rev().take(8).any(|v| v.dist_sqr(q) < 16)
+                            || s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.fuse_lit || e.targeting_me)
+                                    && e.pos.distance_sqr(q.center()) < 64.
+                            })
+                        {
+                            continue;
+                        }
+                        let progress =
+                            f.center().distance(cue.center()) - q.center().distance(cue.center());
+                        if progress > 2. {
+                            let score = progress - 0.5 * f64::from(y.abs());
+                            options.push((score, q));
+                        }
+                        break;
+                    }
+                }
+            }
+            options.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Reserve a check for shorter legs around fire or a ravine.
+            let mut attempts = [0; 3];
+            for (_, q) in options {
+                let tier = match f.dist_sqr(q) {
+                    0..=64 => 0,
+                    65..=160 => 1,
+                    _ => 2,
+                };
+                if attempts[tier] >= 2 {
+                    continue;
+                }
+                attempts[tier] += 1;
+                if let Some(step) = nether_leg(s, w, q, false) {
+                    self.visit(q);
+                    self.last_survey = Some(q);
+                    return Some(step);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::EntityInfo;
+    fn valley() -> (Snapshot, GridWorld) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        (s, sim.world)
+    }
+    fn deck(w: &mut GridWorld) {
+        for z in 52..=70 {
+            for x in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "nether_bricks");
+            }
+        }
+    }
+    fn step(policy: &mut Endgame, s: &Snapshot, w: &GridWorld) -> BlockPos {
+        let (tool, a) = policy.fortress_leg(s, w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        for k in [
+            "allowPlace",
+            "allowBreak",
+            "allowWater",
+            "allowParkour",
+            "allowSprint",
+        ] {
+            assert_eq!(a.b(k), Some(false));
+        }
+        assert_eq!(a.b("avoidHostiles"), Some(true));
+        assert_eq!(a.i("maxFall"), Some(1));
+        BlockPos::new(
+            a.i("x").unwrap() as i32,
+            a.i("y").unwrap() as i32,
+            a.i("z").unwrap() as i32,
+        )
+    }
+    #[test]
+    fn deck_beyond_local_floor_search_guides_multiple_verified_legs() {
+        let (mut s, mut w) = valley();
+        deck(&mut w);
+        let mut policy = Endgame::default();
+        for _ in 0..3 {
+            let q = step(&mut policy, &s, &w);
+            assert!(q.z - s.feet().z >= 13 && q.x.abs() <= 2, "{q:?}");
+            assert_eq!(policy.last_survey, Some(q));
+            assert_eq!(policy.visited.back(), Some(&q));
+            s.pos = q.bottom_center();
+        }
+    }
+    #[test]
+    fn acquire_uses_distant_deck_before_arbitrary_scouting_and_retraces_to_portal() {
+        let (mut s, mut w) = valley();
+        deck(&mut w);
+        let portal = BlockPos::new(-2, 64, 0);
+        for y in 0..3 {
+            w.set(portal.offset(0, y, 0), "nether_portal");
+        }
+        let mut policy = Endgame::default();
+        policy.observe(&s, &w);
+        let (_, a) = policy.acquire(&s, &w, "blaze").unwrap();
+        assert!(a.i("z").unwrap() >= 13);
+        for z in (4..=48).step_by(4) {
+            s.pos = BlockPos::new(0, 64, z).bottom_center();
+            s.tick += 20;
+            policy.observe(&s, &w);
+        }
+        for _ in 0..6 {
+            let (_, a) = policy.return_home(&s, &w).unwrap();
+            let q = BlockPos::new(
+                a.i("x").unwrap() as i32,
+                a.i("y").unwrap() as i32,
+                a.i("z").unwrap() as i32,
+            );
+            assert!(q.dist_sqr(portal) < s.feet().dist_sqr(portal));
+            if q == portal {
+                return;
+            }
+            s.pos = q.bottom_center();
+        }
+        panic!("missed original portal");
+    }
+
+    #[test]
+    fn elevated_diagonal_bridge_is_a_bearing_not_a_climb_order() {
+        let (s, mut w) = valley();
+        for x in 40..=48 {
+            for z in -45..=-40 {
+                w.set(BlockPos::new(x, 76, z), "nether_bricks");
+            }
+        }
+        let q = step(&mut Endgame::default(), &s, &w);
+        assert!(q.x >= 9 && q.z <= -9 && q.y == 64, "{q:?}");
+    }
+    #[test]
+    fn occluded_unloaded_or_isolated_brick_is_not_evidence() {
+        let (s, mut w) = valley();
+        w.set(BlockPos::new(0, 63, 52), "nether_bricks");
+        assert!(landmarks(&s, &w, 0).is_empty());
+        deck(&mut w);
+        w.limit = 48;
+        assert!(landmarks(&s, &w, 0).is_empty());
+        w.limit = 100;
+        for x in -5..=5 {
+            for y in 64..=68 {
+                w.set(BlockPos::new(x, y, 20), "netherrack");
+            }
+        }
+        assert!(landmarks(&s, &w, 0).is_empty());
+    }
+    #[test]
+    fn lava_shelf_blocks_all_bearings() {
+        let (s, mut w) = valley();
+        deck(&mut w);
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if (x, z) != (0, 0) {
+                    w.set(BlockPos::new(x, 63, z), "lava");
+                }
+            }
+        }
+        assert!(Endgame::default().fortress_leg(&s, &w).is_none());
+    }
+    #[test]
+    fn distant_mob_is_only_a_bearing_and_unsafe_arrivals_are_skipped() {
+        let (mut s, w) = valley();
+        s.entities.push(EntityInfo {
+            kind: "minecraft:blaze".into(),
+            alive: true,
+            hostile: true,
+            height: 1.8,
+            width: 0.6,
+            pos: Vec3::new(-59.5, 65., 0.5),
+            ..Default::default()
+        });
+        let mut policy = Endgame::default();
+        assert!(step(&mut policy, &s, &w).x <= -14);
+        assert!(policy.hunt.is_none());
+        s.entities[0].custom_named = true;
+        assert!(policy.fortress_leg(&s, &w).is_none());
+        s.entities[0].custom_named = false;
+        s.health = 5.;
+        assert!(policy.fortress_leg(&s, &w).is_none());
+    }
+}
