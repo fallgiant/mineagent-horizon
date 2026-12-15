@@ -7,7 +7,7 @@ use crate::{
     blocks::BlockView,
     geom::BlockPos,
     interact,
-    inventory::{armor_points, armor_slot, food_value, normalize},
+    inventory::{armor_points, armor_slot, food_value, is_throwaway, normalize},
     path::{self, Goal, PathContext},
     snapshot::Snapshot,
     workshop,
@@ -38,6 +38,9 @@ const COOK: &[(&str, &str)] = &[
     ("rabbit", "cooked_rabbit"),
 ];
 const FOOD_RESERVE: u32 = 16;
+// Resume work with a meal in reserve. Explicit food goals still stock a full reserve.
+const TRAVEL_MINIMUM: u32 = FOOD_RESERVE / 2;
+const PORTAL_SUPPORTS: u32 = 9; // portal::SUPPORTS, including the lintel corner
 fn advice(kind: &str, reason: &str, alternatives: &[&str]) -> Json {
     Json::obj().with("kind", kind).with("reason", reason).with("alternatives", alternatives.to_vec())
 }
@@ -143,6 +146,7 @@ struct Survey<'a> {
     world: &'a dyn BlockView,
     nearest: BTreeMap<String, BlockPos>,
     pinned: bool,
+    dig: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -161,8 +165,10 @@ impl<'a> Survey<'a> {
         }
         let mut tier = 0;
         let mut nutrition = 0u32;
-        for it in s.inventory.iter().flatten().filter(|i| i.count > 0) {
-            if it.durability_left().is_none_or(|left| left >= 3) {
+        for (slot, it) in s.inventory.iter().enumerate() {
+            let Some(it) = it.as_ref().filter(|i| i.count > 0) else { continue };
+            // Match best_tool_for: offhand and nearly broken picks cannot mine.
+            if slot < 36 && it.durability_left().is_none_or(|left| left > 3) {
                 tier = tier.max(pick_tier(it.short()))
             }
             if it.short() != "chicken"
@@ -180,6 +186,7 @@ impl<'a> Survey<'a> {
             unknown: 0,
             nearest: BTreeMap::new(),
             pinned: false,
+            dig: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -210,6 +217,7 @@ impl<'a> Survey<'a> {
                         continue;
                     }
                     if self.pinned
+                        || block.id == "obsidian"
                         || matches!(
                             block.id.as_str(),
                             "carrots" | "potatoes" | "beetroots" | "wheat" | "sweet_berry_bush"
@@ -244,13 +252,25 @@ impl<'a> Survey<'a> {
     }
 
     fn accessible(&self, p: BlockPos) -> bool {
-        let mut ctx = PathContext::new(self.world, &|_| None);
-        ctx.allow_break = false;
+        if self.pinned && interact::exposed_hit(self.world, self.s.eye(), p).is_some() {
+            return true;
+        }
+        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::best_break_ticks(self.s, b);
+        let mut ctx = PathContext::new(self.world, &hardness);
+        ctx.allow_break = self.dig;
+        ctx.allow_water = false;
         ctx.allow_place = false;
         ctx.allow_sprint = false;
         ctx.allow_parkour = false;
         ctx.max_fall = 2;
-        path::plan(&ctx, self.s.feet(), &Goal::GetTo(p), 96).complete
+        let route = path::plan(&ctx, self.s.feet(), &Goal::GetTo(p), if self.dig { 320 } else { 96 });
+        // Leave the target for the dedicated mining step. Never clear a
+        // support underfoot or use a descent that cannot be climbed back up.
+        route.complete
+            && route
+                .moves
+                .iter()
+                .all(|m| m.from.y - m.to.y <= 1 && !m.breaks.contains(&p) && !m.breaks.contains(&m.from.down()))
     }
 
     fn gather(&mut self, ids: &[&str], drop: &str) -> Json {
@@ -262,23 +282,57 @@ impl<'a> Survey<'a> {
             // the nearest match, and must keep the exact observed position.
             if self.pinned {
                 for &p in self.sources.get(id).into_iter().flatten() {
-                    if p.y >= feet.y {
-                        candidates.push((feet.dist_sqr(p), id, p));
+                    if self.dig || p.y >= feet.y {
+                        // Prefer a face in the open over cutting through cover.
+                        // Within each group exhaust level sources before descending.
+                        let buried = ![
+                            p.up(),
+                            p.down(),
+                            p.offset(1, 0, 0),
+                            p.offset(-1, 0, 0),
+                            p.offset(0, 0, 1),
+                            p.offset(0, 0, -1),
+                        ]
+                        .into_iter()
+                        .any(|q| self.world.block(q).is_some_and(|b| b.is_air()));
+                        candidates.push((buried, (feet.y - p.y).max(0), feet.dist_sqr(p), id, p));
                     }
                 }
             } else if let Some(&p) = self.nearest.get(id) {
-                candidates.push((feet.dist_sqr(p), id, p));
+                candidates.push((false, 0, feet.dist_sqr(p), id, p));
             }
         }
         candidates.sort();
         let mut routes = 0;
-        for (_, id, p) in candidates.iter().copied() {
-            if p == self.s.feet().down() || self.world.block(p).is_none_or(|b| !b.breakable() || b.dangerous) {
+        for (_, _, _, id, p) in candidates.iter().copied() {
+            // Never open a pit or lose the drop into liquid under a vein.
+            if self.world.block(p.down()).is_none_or(|b| {
+                b.dangerous || b.is_water() || ((p.y < feet.y || id == "obsidian") && (!b.standable() || b.falls))
+            }) {
+                continue;
+            }
+            let Some(block) = self.world.block(p) else { continue };
+            if (p.x == feet.x && p.z == feet.z && p.y < feet.y) || !block.breakable() || block.dangerous {
                 continue;
             }
             if [p.up(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)]
                 .into_iter()
-                .any(|q| self.world.block(q).is_none_or(|b| b.is_lava() || (q == p.up() && b.falls)))
+                .any(|q| self.world.block(q).is_none_or(|b| b.is_lava() || b.is_water() || (q == p.up() && b.falls)))
+            {
+                continue;
+            }
+            // The executor chooses by speed. A faster gold pick must not
+            // destroy valuable ore even if a qualifying pick is also carried.
+            let required = match drop {
+                "raw_iron" => 2,
+                "diamond" => 3,
+                "obsidian" => 4,
+                _ => 0,
+            };
+            if required > 0
+                && crate::inventory::best_tool_for(self.s, &block)
+                    .and_then(|slot| self.s.item(slot))
+                    .is_none_or(|it| pick_tier(it.short()) < required)
             {
                 continue;
             }
@@ -290,7 +344,9 @@ impl<'a> Survey<'a> {
                 continue;
             }
             let item = match (drop, id) {
-                ("log", _) | ("stone_material", "blackstone") => id,
+                ("scaffold", "stone") => "cobblestone",
+                ("scaffold", "deepslate") => "cobbled_deepslate",
+                ("scaffold" | "log", _) | ("stone_material", "blackstone") => id,
                 ("stone_material", "deepslate" | "cobbled_deepslate") => "cobbled_deepslate",
                 ("stone_material", _) => "cobblestone",
                 _ => drop,
@@ -570,33 +626,30 @@ impl<'a> Survey<'a> {
     fn provision(&mut self) -> Json {
         let s = self.s;
         if s.food < 18 && self.nutrition > 0 {
-            // The current eat controller chooses its own stack. Never let an
-            // ambiguous choice of raw chicken masquerade as a safe meal.
-            if s.count("chicken") == 0 {
-                return advice("eat", "Restore hunger before travelling.", &[])
-                    .with("tool", "player.eat")
-                    .with("arguments", Json::obj())
-                    .with("verify", vec![Json::obj().with("kind", "food").with("minimum", s.food + 1)]);
-            }
-            if self.pinned {
-                return self.smelt("chicken", "cooked_chicken", s.count("chicken"));
-            }
-            return advice(
-                "select_food",
-                "Separate raw chicken from the edible reserve before automatic eating.",
-                &["Cook the chicken", "Eat a known safe stack manually"],
-            );
+            // player.eat excludes raw chicken, as does our nutrition count.
+            return advice("eat", "Restore hunger before travelling.", &[])
+                .with("tool", "player.eat")
+                .with("arguments", Json::obj())
+                .with("verify", vec![Json::obj().with("kind", "food").with("minimum", s.food + 1)]);
         }
         self.note("food_nutrition", self.nutrition, FOOD_RESERVE);
         if s.count("wheat") >= 3 || s.count("hay_block") > 0 {
             return self.need("bread", s.count("bread") + 1);
         }
-        let cook = COOK.iter().copied().find(|(raw, _)| s.count(raw) > 0);
-        if let Some((raw, cooked)) = cook
+        // Raw meat already contributes to the reserve. Only the improvement
+        // from cooking counts toward the shortfall. Chicken is unsafe raw.
+        let cook = COOK.iter().copied().find_map(|(raw, cooked)| {
+            let available = self.stock.get(&normalize(raw)).copied().unwrap_or(0);
+            let before = if raw == "chicken" { 0 } else { food_value(raw)?.0 };
+            let gain = food_value(cooked)?.0.checked_sub(before)?;
+            let count = FOOD_RESERVE.saturating_sub(self.nutrition).div_ceil(gain.max(1));
+            (available > 0).then_some((raw, cooked, count.min(available)))
+        });
+        if let Some((raw, cooked, count)) = cook
             && s.count("furnace") > 0
             && workshop::choose_fuel(s, &normalize(raw), 1).is_some()
         {
-            return self.smelt(raw, cooked, s.count(raw));
+            return self.smelt(raw, cooked, count);
         }
         let sources = [
             ("carrots", "carrot", 7),
@@ -661,8 +714,8 @@ impl<'a> Survey<'a> {
                 return step.with("replant", age > 0);
             }
         }
-        if let Some((raw, cooked)) = cook {
-            return self.smelt(raw, cooked, s.count(raw));
+        if let Some((raw, cooked, count)) = cook {
+            return self.smelt(raw, cooked, count);
         }
         advice(
             "forage",
@@ -706,6 +759,21 @@ impl<'a> Survey<'a> {
         })
     }
 
+    // A blocked aperture, a missing igniter or a player standing in the
+    // frame can make portal::next unavailable. Preserve an intact rim even
+    // then. Only the builder decides whether it is safe to light.
+    fn intact_rim(&self) -> bool {
+        let obsidian = |p| self.world.block(p).is_some_and(|b| b.id == "obsidian");
+        self.sources.get("obsidian").into_iter().flatten().any(|&base| {
+            [(1, 0), (0, 1), (-1, 0), (0, -1)].into_iter().any(|(x, z)| {
+                obsidian(base.offset(x, 0, z))
+                    && obsidian(base.offset(0, 4, 0))
+                    && obsidian(base.offset(x, 4, z))
+                    && (1..=3).all(|y| obsidian(base.offset(-x, y, -z)) && obsidian(base.offset(2 * x, y, 2 * z)))
+            })
+        })
+    }
+
     fn portal(&mut self) -> Json {
         if let Some(p) = self.near("nether_portal") {
             return advice(
@@ -716,34 +784,59 @@ impl<'a> Survey<'a> {
             .with("observedAt", p.arr());
         }
         let s = self.s;
-        if s.count("obsidian") >= 10 {
-            if s.count("flint_and_steel") == 0 && s.count("fire_charge") == 0 {
-                return self.need("flint_and_steel", 1);
-            }
-            return advice(
+        let igniter = s.inventory.iter().take(36).flatten().any(|i| {
+            matches!(i.short(), "flint_and_steel" | "fire_charge") && i.count > 0 && i.durability_left() != Some(0)
+        });
+        let build = || {
+            advice(
                 "build_portal",
-                "Construct and light the portal, then verify active portal blocks.",
-                &["Complete a nearby ruined frame"],
+                "Construct or light the frame and verify active portal blocks.",
+                &["Find a clear site with a solid foundation"],
+            )
+        };
+        // A previous build may already have consumed every block. Ask the
+        // builder about a repair or ignition before mining the frame itself.
+        let frame = self.intact_rim();
+        if igniter && (frame || (self.near("obsidian").is_some() && crate::portal::next(s, self.world).is_some())) {
+            return build();
+        }
+        let obsidian = self.stock.get("minecraft:obsidian").copied().unwrap_or(0);
+        if !frame && obsidian < 10 {
+            // The ordinary acquisition chain handles iron, three diamonds,
+            // a recipe-book pick, then one verified pickup at a time.
+            return self.need("obsidian", s.count("obsidian") + (10 - obsidian));
+        }
+        if !igniter {
+            return self.need("flint_and_steel", s.count("flint_and_steel") + 1);
+        }
+        let supports = self.stock.iter().filter(|(id, _)| is_throwaway(id)).map(|(_, n)| *n).sum();
+        if supports < PORTAL_SUPPORTS {
+            self.note("scaffold", supports, PORTAL_SUPPORTS);
+            if self.tier == 0 {
+                let dirt = self.gather(&["dirt"], "dirt");
+                return if dirt.s("tool").is_some() {
+                    dirt
+                } else {
+                    self.need("wooden_pickaxe", s.count("wooden_pickaxe") + 1)
+                };
+            }
+            return self.gather(
+                &[
+                    "dirt",
+                    "stone",
+                    "cobblestone",
+                    "deepslate",
+                    "cobbled_deepslate",
+                    "blackstone",
+                    "andesite",
+                    "diorite",
+                    "granite",
+                    "tuff",
+                ],
+                "scaffold",
             );
         }
-        if self.tier >= 4 && self.near("obsidian").is_some() {
-            return self.need("obsidian", 10);
-        }
-        if s.count("bucket") + s.count("water_bucket") + s.count("lava_bucket") == 0 {
-            return self.need("bucket", 1);
-        }
-        if s.count("flint_and_steel") == 0 && s.count("fire_charge") == 0 {
-            return self.need("flint_and_steel", 1);
-        }
-        advice(
-            "portal_site",
-            "Locate a suitable portal site and keep a safe return route.",
-            &[
-                "Restore a ruined portal",
-                "Collect obsidian with a diamond pickaxe",
-                "Cast a frame from lava sources and water",
-            ],
-        )
+        build()
     }
 
     fn eyes(&mut self, target: u32) -> Json {
@@ -815,6 +908,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     }
     let mut survey = Survey::new(s, world);
     survey.pinned = args.b("pinnedGather") == Some(true);
+    survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     let count = count as u32;
     let dim = short(&s.dimension);
     let target = 12 + reserve as u32;
@@ -903,7 +997,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         }
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
-    } else if goal == "dragon" && (s.food <= 14 || (survey.tier >= 2 && survey.nutrition < FOOD_RESERVE)) {
+    } else if goal == "dragon" && (s.food <= 14 || (survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM)) {
         let meal = survey.provision();
         // Do not walk away from a reachable vein or a ready craft on a full
         // stomach. Reserve long scouting trips for food until provisioned.
@@ -1328,7 +1422,7 @@ mod tests {
         s.food = 11;
         assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("tool"), Some("player.eat"));
         s.inventory[1] = Some(Item::new("chicken", 2));
-        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("kind"), Some("select_food"));
+        assert_eq!(next(&go(&s, &Unavailable, args("food"))).s("tool"), Some("player.eat"));
         let s = snapshot(&[("chicken", 10), ("furnace", 1), ("coal", 1)]);
         let plan = go(&s, &Unavailable, args("food"));
         assert_eq!(plan.b("complete"), Some(false));
@@ -1373,6 +1467,156 @@ mod tests {
         assert_eq!(next(&result).s("tool"), None);
         assert_eq!(next(&result).get("observedAt"), Some(&Json::from([4, 64, 0])));
     }
+    fn mining(goal: &str) -> Json {
+        args(goal).with("pinnedGather", true).with("allowBreak", true)
+    }
+
+    #[test]
+    fn portal_replans_from_iron_through_real_builder_and_ignition() {
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(2, 64, 0);
+        let mut s = snapshot(&[("iron_pickaxe", 1), ("crafting_table", 1), ("stick", 2)]);
+        let plan = |s: &Snapshot, w: &GridWorld| go(s, w, mining("portal"));
+        let check_gain = |r: Json, item: &str, n: i64| {
+            assert_eq!(r.b("complete"), Some(false), "{r}");
+            let v = &next(&r).get("verify").unwrap().as_array().unwrap()[0];
+            assert_eq!(v.s("item"), Some(normalize(item).as_str()), "{r}");
+            assert_eq!(v.i("count"), Some(n), "{r}");
+        };
+        assert_eq!(next(&plan(&s, &w)).s("kind"), Some("scout"));
+        for n in 1..=3 {
+            w.set(p, if n == 1 { "diamond_ore" } else { "deepslate_diamond_ore" });
+            check_gain(plan(&s, &w), "diamond", n);
+            w.set(p, "air");
+            assert_eq!(next(&plan(&s, &w)).s("kind"), Some("scout"));
+            s.inventory[3] = Some(Item::new("diamond", n as u32));
+        }
+        s.recipes =
+            vec![recipe("diamond_pickaxe", 1, &["diamond", "diamond", "diamond", "stick", "stick"], 3, 3)].into();
+        check_gain(plan(&s, &w), "diamond_pickaxe", 1);
+        s = snapshot(&[("diamond_pickaxe", 1)]);
+        w.set(p, "obsidian");
+        for n in 1..=10 {
+            check_gain(plan(&s, &w), "obsidian", n);
+            s.inventory[1] = Some(Item::new("obsidian", n as u32));
+        }
+        w.set(p, "air");
+        s.inventory[2] = Some(Item::new("iron_ingot", 1));
+        w.set(p, "gravel");
+        check_gain(plan(&s, &w), "flint", 1);
+        s.inventory[3] = Some(Item::new("flint", 1));
+        s.recipes = vec![recipe("flint_and_steel", 1, &["iron_ingot", "flint"], 2, 2)].into();
+        check_gain(plan(&s, &w), "flint_and_steel", 1);
+        s.inventory[2] = Some(Item::new("flint_and_steel", 1));
+        s.inventory[3] = Some(Item::new("tuff", 8));
+        s.inventory[40] = Some(Item::new("dirt", 1));
+        w.set(p, "deepslate");
+        check_gain(plan(&s, &w), "cobbled_deepslate", 1);
+        w.set(p, "air");
+        s.inventory[4] = s.inventory[40].take();
+        assert_eq!(next(&plan(&s, &w)).s("kind"), Some("build_portal"));
+        let (tool, blueprint) = crate::portal::next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.build");
+        let cells = blueprint.get("cells").unwrap().as_array().unwrap();
+        assert_eq!(cells.len(), 19);
+        for c in cells {
+            let pos = BlockPos::new(c.i("x").unwrap() as _, c.i("y").unwrap() as _, c.i("z").unwrap() as _);
+            w.set(pos, c.s("block").unwrap());
+        }
+        s = snapshot(&[("diamond_pickaxe", 1), ("flint_and_steel", 1)]);
+        assert_eq!(next(&plan(&s, &w)).s("kind"), Some("build_portal"));
+        assert_eq!(crate::portal::next(&s, &w).unwrap().0, "inventory.ensure_hotbar");
+        s.selected = 1;
+        assert_eq!(next(&plan(&s, &w)).s("kind"), Some("build_portal"));
+        assert_eq!(crate::portal::next(&s, &w).unwrap().0, "world.use_block");
+        s.inventory[1] = None;
+        let r = plan(&s, &w);
+        assert_eq!(next(&r).s("kind"), Some("scout"), "{r}");
+        assert!(next(&r).get("lookFor").unwrap().as_array().unwrap().contains(&Json::from("iron_ore")));
+    }
+
+    #[test]
+    fn prefer_exposed_material_and_only_descend_with_permission_and_support() {
+        let s = snapshot(&[("iron_pickaxe", 1)]);
+        for (id, drop) in [("stone", "cobblestone"), ("iron_ore", "raw_iron"), ("diamond_ore", "diamond")] {
+            let mut w = GridWorld::flat();
+            let low = BlockPos::new(1, 63, 0);
+            let open = BlockPos::new(4, 64, 0);
+            let a = resource(drop, 1).with("pinnedGather", true);
+            let dig = a.clone().with("allowBreak", true);
+            w.set(low, id);
+            w.set(open, id);
+            assert_eq!(next(&go(&s, &w, dig.clone())).get("observedAt"), Some(&Json::from(open.arr())));
+            w.set(open, "air");
+            assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
+            if id != "stone" {
+                w.set(s.feet().down(), id);
+                assert_eq!(next(&go(&s, &w, dig.clone())).get("observedAt"), Some(&Json::from(low.arr())));
+                for hazard in ["air", "water", "lava", "sand", "magma_block"] {
+                    w.set(low.down(), hazard);
+                    assert_eq!(next(&go(&s, &w, dig.clone())).s("kind"), Some("scout"), "{hazard}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exposed_ore_beats_closer_buried_ore_and_eyes_use_the_same_supply_chain() {
+        let mut w = GridWorld::flat();
+        let hidden = BlockPos::new(2, 62, 0);
+        let open = BlockPos::new(-4, 64, 0);
+        let s = snapshot(&[("iron_pickaxe", 1)]);
+        w.set(hidden, "diamond_ore");
+        w.set(open, "deepslate_diamond_ore");
+        for goal in ["portal", "eyes"] {
+            let result = go(&s, &w, mining(goal));
+            assert_eq!(next(&result).get("observedAt"), Some(&Json::from(open.arr())), "{result}");
+        }
+        w.set(open, "air");
+        let r = go(&s, &w, mining("portal"));
+        assert_eq!(next(&r).get("observedAt"), Some(&Json::from(hidden.arr())), "{r}");
+        w.set(hidden.up(), "gravel");
+        assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn obsidian_requires_dry_neighbors_stable_floor_and_usable_pick() {
+        let mut s = snapshot(&[("diamond_pickaxe", 1), ("iron_pickaxe", 1)]);
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(2, 64, 0);
+        w.set(p, "obsidian");
+        for q in [p.down(), p.up(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)] {
+            let old = w.state(q);
+            for hazard in ["lava", "water"] {
+                w.set(q, hazard);
+                assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+            }
+            w.set(q, &old);
+        }
+        s.inventory[2] = Some(Item::new("golden_pickaxe", 1));
+        assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+        s.inventory[2] = None;
+        let pick = s.inventory[0].as_mut().unwrap();
+        pick.damage = pick.max_damage - 3;
+        assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+        s.inventory[40] = Some(Item::new("netherite_pickaxe", 1));
+        assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn cook_only_the_net_shortfall_and_resume_work_with_a_meal() {
+        for (raw, stock, n) in [("chicken", 64, 3), ("beef", 4, 1), ("cod", 5, 2), ("potato", 15, 1)] {
+            let s = snapshot(&[(raw, stock), ("furnace", 1), ("coal", 1)]);
+            let r = go(&s, &Unavailable, args("food"));
+            assert_eq!(next(&r).get("arguments").unwrap().i("count"), Some(n), "{r}");
+        }
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("cooked_beef", 1)]);
+        assert_eq!(go(&s, &GridWorld::flat(), args("dragon")).s("stage"), Some("iron"));
+        assert_eq!(go(&s, &GridWorld::flat(), args("food")).b("complete"), Some(false));
+        s.food = 14;
+        assert_eq!(next(&go(&s, &Unavailable, args("dragon"))).s("tool"), Some("player.eat"));
+    }
+
     #[test]
     fn portal_presence_does_not_prove_a_dimension_change() {
         let mut w = GridWorld::flat();
