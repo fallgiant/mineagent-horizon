@@ -222,6 +222,9 @@ def run(seconds, seed=None, *, lab_game_dir=None):
                      complete=campaign["complete"], screen=state["screen"],
                      health=state["player"]["health"], food=state["player"]["food"],
                      inventory=control("inventory")["counts"],
+                     position=state["player"].get("block_pos"),
+                     next=(campaign.get("mission") or {}).get("next"),
+                     lastNext=(campaign.get("lastResult") or {}).get("next"),
                      lastPhase=(campaign.get("lastResult") or {}).get("phase"))
                 previous = key
             # A native completion can land between the two socket reads.
