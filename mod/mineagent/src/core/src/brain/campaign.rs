@@ -1172,7 +1172,7 @@ impl Brain {
                 None
             } else if !c.reclaim.active() && c.entry.is_none()
                 && self.combat.guard.is_none()
-                && let Some(input) = c.fleece.tick(s, w, &c.stages[c.index])
+                && let Some(input) = c.fleece.campaign_tick(s, w, &c.stages[c.index], &self.events)
             {
                 c.campaign_input = Some(input);
                 c.phase = "shearing";

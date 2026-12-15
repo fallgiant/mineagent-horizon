@@ -288,6 +288,7 @@ pub(crate) struct Fleece {
     tried: Vec<String>,
     clicks: u32,
     received: u32,
+    hunt_stop: Option<(u64, Vec3)>,
     receipts: Vec<Json>,
     after: u64,
     status: Option<&'static str>,
@@ -314,6 +315,21 @@ impl Fleece {
             select: Some(a.original),
             ..Controls::idle()
         })
+    }
+    pub(crate) fn campaign_tick(
+        &mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json, events: &EventStore,
+    ) -> Option<Controls> {
+        // Only a verified purchase for this hunt can briefly preempt food.
+        // The receipt's timestamp is absolute, never renewed by a pickup.
+        if self.hunt_stop.is_none() && shears_slot(s).is_some()
+            && let Some(receipt) = events.events.iter().rev().take(32)
+                .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
+                    && s.millis.saturating_sub(e.at_ms) < 5_000)
+                .find(|e| e.kind == "mission_step_verified" && e.data.b("huntShears") == Some(true))
+        {
+            self.hunt_stop = Some((receipt.at_ms, s.pos));
+        }
+        self.tick(s, w, stage)
     }
     pub(crate) fn tick(
         &mut self,
