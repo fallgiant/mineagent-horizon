@@ -1,11 +1,17 @@
-"""Guarded FleetLab jumps and climbing. Each course has a catch floor."""
+"""Destructive solo FleetLab jumps and climbing, with a catch floor.
+
+No arguments runs the original seven cases. Pass --precision for mirrored
+starts on narrow jumps, or give individual names from --list. The offset is
+a starting position, never an injected velocity or midair intervention.
+"""
 import json
 import sys
+import time
 
 from field import check, cleanup, expect, guard, reset, ticks
-from mq import INSTANCE, call
+from mq import INSTANCE, call, ctl
 from navigation import fill, prepare_lane, route
-from scenarios import X, Y, Z, tp
+from scenarios import X, Y, Z, cmd, tp
 
 GAPS = {
     "walk_gap": [(0, 0)],
@@ -45,19 +51,128 @@ def ladder(log, sign):
 
 CASES = [*GAPS, "ladder_east", "ladder_west"]
 
+PRECISION = ("drift_left", "drift_right", "recover_left", "recover_right")
+HEIGHT = Y + 2
+
+
+def precision(log, name):
+    # Heading east means left is north (-Z). Both starts are fully supported
+    # on a three-wide deck, one normal stride before the jump trigger.
+    offset = -0.38 if name.endswith("_left") else 0.38
+    recovery = name.startswith("recover")
+    pads = [(0, 1), (4, 4)] if recovery else [(0, 0)]
+    fill((-5, 1, -1), (-3, 1, 1), "stone")
+    for first, last in pads:
+        fill((first, 1, 0), (last, 1, 0), "stone")
+    # The entire lane sits two blocks above the ordinary FleetLab floor.
+    # Check pad widths and gaps independently of the path planner.
+    for dx in range(-2, pads[-1][1] + 1):
+        for dz in (-1, 0, 1):
+            pad = dz == 0 and any(a <= dx <= b for a, b in pads)
+            expect((X+dx, HEIGHT-1, Z+dz), "stone" if pad else "air")
+    start = [X-2.5, HEIGHT, Z+0.5+offset]
+    target = [X+pads[-1][1], HEIGHT, Z]
+    cmd(f"tp @s {start[0]} {HEIGHT} {start[2]} -90 0")
+    ticks(8)
+    initial = guard()
+    p = initial["player"]
+    check(initial["gamemode"] == "survival" and p["health"] == 20 and p["food"] == 20
+          and not p["effects"] and p["on_ground"]
+          and all(abs(a-b) < .01 for a, b in zip(p["position"], start))
+          and max(abs(p["velocity"][i]) for i in (0, 2)) < .01, ("unfair start", p))
+    view = call("game.get_state", entities=False)
+    check(abs((view["yaw"] - 90) % 360 - 180) < .1 and abs(view["pitch"]) < .1,
+          "start heading changed")
+    log.update(start=p["position"], offset=offset, target=target, landings=[], lowHealth=20,
+               maxSampleGap=0, peakAirOffset=0, peakSideSpeed=0)
+    before = initial["ticks"]
+    started = time.monotonic()
+    result = call("baritone.goto", x=target[0], y=HEIGHT, z=Z, allowBreak=False,
+                  allowPlace=False, allowWater=False, allowParkour=True, allowSprint=True, maxFall=0)
+    check(result.get("started"), result)
+    airborne = False
+    stable = 0
+    previous = before
+    while time.monotonic() - started < 12:
+        state = ctl("state")
+        tick = state["ticks"]
+        check(state["world"] == "FleetLab" and state["dimension"] == initial["dimension"]
+              and state["gamemode"] == "survival" and tick >= previous, "session changed")
+        if tick == previous:
+            time.sleep(.01)
+            continue
+        p = state["player"]
+        x, y, z = p["position"]
+        log.update(maxSampleGap=max(log["maxSampleGap"], tick - previous),
+                   lowHealth=min(log["lowHealth"], p["health"]), end=p["block_pos"],
+                   elapsedTicks=tick-before, seconds=round(time.monotonic()-started, 3))
+        gap = tick - previous
+        previous = tick
+        check(y >= HEIGHT - .01 and p["health"] == 20 and not p["effects"], ("fell or damaged", p))
+        if not p["on_ground"]:
+            check(len(log["landings"]) < len(pads), "left final pad")
+            if not airborne:
+                takeoff = tick
+                peak = y
+            airborne = True
+            peak = max(peak, y)
+            log["peakAirOffset"] = max(log["peakAirOffset"], round(abs(z-Z-.5), 4))
+            log["peakSideSpeed"] = max(log["peakSideSpeed"], round(abs(p["velocity"][2]), 4))
+        elif airborne:
+            first, last = pads[len(log["landings"])]
+            drift = z-Z-.5
+            log["landings"].append(dict(tick=tick-before, seconds=log["seconds"],
+                                        airborneTicks=tick-takeoff, peakHeight=round(peak-HEIGHT, 4),
+                                        position=p["position"], lateralError=round(drift, 4),
+                                        sideClearance=round(.2-abs(drift), 4)))
+            check(peak > HEIGHT+.5 and X+first <= x < X+last+1 and abs(y-HEIGHT) < .01 and Z <= z < Z+1,
+                  ("missed landing", first, last, p))
+            airborne = False
+        if len(log["landings"]) == len(pads):
+            check(p["block_pos"] == target and p["on_ground"], ("unstable landing", p))
+            # Count consecutive observations, never give credit for missing ticks.
+            stable = stable + 1 if gap == 1 else 1
+            if stable >= 9:
+                break
+        time.sleep(.01)
+    else:
+        raise RuntimeError("missing observed jump, landing or eight-tick hold")
+    status = call("baritone.get_status")
+    log.update(status=status, finalLateralError=round(z-Z-.5, 4))
+    check(status["state"] == "arrived" and not status["blocksPlaced"] and not status["blocksBroken"],
+          "arrival or terrain check failed")
+    check(abs(z-Z-.5) <= .2, "player width extends past the landing")
+    expect((target[0], HEIGHT-1, Z), "stone")
+
+
+def restore_precision():
+    tp(X-6, Y, Z)
+    ticks()
+    fill((-5, 1, -1), (4, 1, 1), "air")
+    cleanup()
+    ticks()
+    p = guard()["player"]
+    check(p["block_pos"] == [X, Y, Z] and p["on_ground"], "failed to restore start")
+    check(not ctl("blocks", X-5, HEIGHT-1, Z-1, X+4, HEIGHT-1, Z+1)["blocks"],
+          "precision pads remain")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--list"]:
-        print(" ".join(CASES))
+        print(" ".join([*CASES, *PRECISION]))
         sys.exit(0)
     failed = False
-    for name in sys.argv[1:] or CASES:
-        check(name in CASES, name)
+    selected = PRECISION if sys.argv[1:] == ["--precision"] else sys.argv[1:] or CASES
+    for name in selected:
+        check(name in CASES or name in PRECISION, name)
         guard()
         log = dict(case=name, instance=INSTANCE)
         try:
             reset()
             prepare_lane()
-            if name in GAPS:
+            if name in PRECISION:
+                precision(log, name)
+            elif name in GAPS:
                 jump(log, name)
             else:
                 ladder(log, 1 if name == "ladder_east" else -1)
@@ -68,10 +183,13 @@ if __name__ == "__main__":
         finally:
             guard()
             call("agent.stop", reason="parkour teardown")
-            fill((-1, 0, -1), (1, 4, 1), "air")
-            fill((-3, -1, -8), (3, -1, 8), "smooth_stone")
-            for a, b in GAPS.get(name, []):
-                fill((a, -2, -8), (b, -2, 8), "air")
-            cleanup()
+            if name in PRECISION:
+                restore_precision()
+            else:
+                fill((-1, 0, -1), (1, 4, 1), "air")
+                fill((-3, -1, -8), (3, -1, 8), "smooth_stone")
+                for a, b in GAPS.get(name, []):
+                    fill((a, -2, -8), (b, -2, 8), "air")
+                cleanup()
         print(json.dumps(log), flush=True)
     sys.exit(int(failed))
