@@ -66,7 +66,7 @@ def run(policy):
     check(root.resolve() == root and root.is_dir(), "Missing private lab")
     folder = Path(tempfile.mkdtemp(prefix="streak-", dir=root))
     path = folder / "series.jsonl"
-    print(f"Series evidence {path}", flush=True)
+    print(json.dumps(dict(event="series", evidence=str(path))), flush=True)
     seen = set()
     with path.open("x") as stream:
         def record(**data):
