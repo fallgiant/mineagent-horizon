@@ -107,7 +107,7 @@ fn supported(w: &dyn BlockView, floor: BlockPos) -> bool {
     false
 }
 
-fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
+pub(crate) fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
     [p, p.up()]
         .into_iter()
         .all(|q| w.block(q).is_some_and(|b| b.passable() && b.fluid == Fluid::None))

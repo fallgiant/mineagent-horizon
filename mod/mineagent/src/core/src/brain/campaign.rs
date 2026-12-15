@@ -2621,7 +2621,7 @@ fn survey_walk(
     let route = |goal: &Goal| {
         let mut path = crate::path::plan(&ctx, start, goal, 384);
         if !path.complete || path.moves.is_empty() || !path.moves.iter().all(|m|
-            footing(w, m.to) && m.breaks.is_empty() && m.place.is_none()
+            crate::forage::safe(w, m.to) && m.breaks.is_empty() && m.place.is_none()
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(m.to.center()) < 36.))
         { return None; }
@@ -2646,7 +2646,7 @@ fn survey_walk(
             let (sin, cos) = (bearing + turn).sin_cos();
             let q = start.offset((cos * radius).round() as i32, 0, (sin * radius).round() as i32);
             if let Some(p) = (-3..=5).rev().map(|y| q.offset(0, y, 0))
-                .find(|&p| footing(w, p) && !buried(w, p))
+                .find(|&p| crate::forage::safe(w, p) && !buried(w, p))
             {
                 // Reject the old endpoint even when a newly rounded bearing
                 // misses it by a few blocks. Ignore our current footprint
@@ -5372,6 +5372,33 @@ mod tests {
         s.millis += 50;
         b.campaign_tick(&s, &w);
         assert!(b.nav_task.is_none());
+    }
+
+    #[test]
+    fn dry_survey_can_leave_sandstone_across_supported_dunes_only() {
+        let (_, s, mut w) = fixture();
+        let start = s.feet();
+        // A sandstone rim above water with a sand beach on the other side.
+        w.set(start.down(), "sandstone");
+        w.set(start.down().down(), "water");
+        for x in -5..=5 {
+            for z in -5..=5 {
+                if x == 0 && z == 0 { continue; }
+                let p = start.offset(x, -1, z);
+                w.set(p, "sand");
+                w.set(p.down(), "sand");
+                w.set(p.down().down(), "sandstone");
+            }
+        }
+        let goal = Goal::Block(start.offset(4, 0, 0));
+        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new()).unwrap();
+        assert!(preferred && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if x != 0 || z != 0 { w.set(start.offset(x, -3, z), "water"); }
+            }
+        }
+        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new()).is_none());
     }
 
     #[test]
