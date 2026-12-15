@@ -46,6 +46,7 @@ pub(super) struct BedSupply {
     owned: Option<BlockPos>,
     since: u64,
     retry: u64,
+    requested: Option<(BlockPos, String, u32)>,
     crafts: u32,
     clicks: u32,
     placements: u32,
@@ -409,6 +410,21 @@ impl BedSupply {
             self.aim = None;
             self.retry = s.tick + 60;
             let args = craft(s, w, stage)?;
+            // A rejected workshop handoff can leave exactly the same kit.
+            // Do not start that job again from another nearby stance.
+            let output = args.s("item")?;
+            let count = s.count(output);
+            if self
+                .requested
+                .as_ref()
+                .is_some_and(|(origin, item, before)| {
+                    item == output && count <= *before && origin.dist_sqr(s.feet()) <= 16 * 16
+                })
+            {
+                self.status = Some("unchanged_supplies");
+                return None;
+            }
+            self.requested = Some((s.feet(), output.to_owned(), count));
             self.retry = s.tick + 12;
             self.status = Some("craft_requested");
             self.crafts += 1;
@@ -520,9 +536,12 @@ mod tests {
         assert_eq!(job.s("recipeId"), Some("string_to_wool"));
         assert_eq!(job.i("count"), Some(2));
         assert!(supply.tick(&s, &w, &plan, true).is_none());
+        s.tick += 40;
+        assert!(supply.tick(&s, &w, &plan, true).is_none());
+        assert_eq!(supply.crafts, 1);
         s.inventory[2] = None;
         s.inventory[0] = Some(Item::new("white_wool", 3));
-        s.tick += 40;
+        s.tick += 80;
         let Some(Step::Tool("crafting.craft", job)) = supply.tick(&s, &w, &plan, true) else {
             panic!()
         };
