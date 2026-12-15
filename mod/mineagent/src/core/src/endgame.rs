@@ -872,6 +872,8 @@ pub struct Endgame {
     steady_dragon: Option<(i32, f32, u64)>,
     next_outer_pass: u64,
     next_flank: u64,
+    flank_leg: Option<(BlockPos, String, u64)>,
+    flank_miss: Option<(BlockPos, BlockPos, u64)>,
     cage_visits: Vec<(i32, BlockPos)>,
     cage_shots: Vec<(i32, BlockPos)>,
 }
@@ -1432,10 +1434,39 @@ impl Endgame {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_perch_for_test(&mut self, id: &str, to: BlockPos, until: u64) {
+        self.flank_leg = Some((to, id.into(), until));
+    }
+
+    // The jaw may sweep through reach before navigation reports arrival.
+    // Only preempt the exact dry flank leg, never an escape or unrelated goto.
+    pub(crate) fn perch_contact(&mut self, s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<Step> {
+        let (dest, uuid, until) = self.flank_leg.as_ref()?;
+        if to != *dest || s.tick > *until || !matches!(s.dragon_phase, Some(5..=7))
+            || !matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+            || !s.in_world || s.dead || s.health < 18. || s.hurt_time > 0 || s.damage_taken > 0.
+        {
+            self.flank_leg = None;
+            return None;
+        }
+        if !s.on_ground || s.using_item || !dry(w, s.feet())
+            || !w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+            || self.interrupt_for_breath(s, s.feet())
+        { return None; }
+        let plan = Json::obj().with("uuid", uuid.as_str());
+        self.flank_action(s, w, &plan, true)
+    }
+
     // The sitting head is only a block wide. Approach the side of its
     // jaw on the island surface, outside the fountain and the line of fire.
     // An opportunity buys a short attack, never a prolonged body chase.
     fn flank(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        self.flank_leg = None;
+        self.flank_action(s, w, plan, false)
+    }
+
+    fn flank_action(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json, contact_only: bool) -> Option<Step> {
         if !s.on_ground
             || s.health < 18.
             || s.food < 16
@@ -1472,18 +1503,23 @@ impl Endgame {
             return None;
         }
         let perched = matches!(s.dragon_phase, Some(5..=7));
-        let reachable = |e: &crate::snapshot::EntityInfo| {
-            let hit=e.aabb().clamp(s.eye());
-            s.eye().distance(hit)<2.85 && crate::combat::line_of_sight(w,s.eye(),hit)
+        let reach = if s.entity_reach > 0. { s.entity_reach.min(3.) } else { 3. };
+        let neck = head.id.checked_add(1).and_then(|id|s.entity(id)).filter(|e|
+            perched && e.short_kind()=="ender_dragon" && e.alive && !e.hostile && !e.is_player
+                && !e.tamed && !e.custom_named && (2.99..=3.01).contains(&e.width)
+                && (2.99..=3.01).contains(&e.height) && (0.6..=1.4).contains(&e.pos.distance(head.pos)));
+        let reachable = |eye: Vec3, margin: f64| {
+            [Some(head), neck].into_iter().flatten().any(|e| {
+                let hit=e.aabb().clamp(eye);
+                eye.distance(hit) < reach - margin && crate::combat::line_of_sight(w,eye,hit)
+            })
         };
-        let neck = perched && head.id.checked_add(1).and_then(|id|s.entity(id)).is_some_and(|e|
-            e.short_kind()=="ender_dragon" && e.alive && !e.hostile && !e.is_player && !e.tamed
-                && !e.custom_named && (2.9..=3.1).contains(&e.width) && e.pos.distance(head.pos)<1.5
-                && reachable(e));
-        if neck || (perched || head.vel.length()<=0.18) && reachable(head) {
+        if (perched || head.vel.length()<=0.18) && reachable(s.eye(), 0.15) {
+            self.flank_leg = None;
             self.next_flank = s.tick.saturating_add(140);
             return Some((tool, args.with("seconds", 1)));
         }
+        if contact_only { return None; }
         // Do not cross a breath lane to force a melee hit when the
         // remaining bow supply comfortably covers the observed health.
         let reserve = Self::bow_reserve(s, head.health);
@@ -1493,11 +1529,13 @@ impl Endgame {
         let out = head.pos.horizontal().normalize();
         let tangent = Vec3::new(-out.z, 0., out.x);
         let mut best = None;
-        for side in [-2.35, 2.35] {
+        // The 3x3 neck projects outside the jaw. Stop on the first
+        // reachable side tile rather than walking into the dragon's body.
+        for side in [-4., 4., -3.25, 3.25, -2.35, 2.35] {
             let column = head
                 .pos
                 .add(tangent.scale(side))
-                .add(out.scale(0.65))
+                .add(out.scale(if neck.is_some() && side.abs() >= 3. { 1.6 } else { 0.65 }))
                 .block();
             for dy in [0, -1, -2, 1] {
                 let p = column.offset(0, dy, 0);
@@ -1509,8 +1547,7 @@ impl Endgame {
                     || best.is_some_and(|(d, _)| d <= cost)
                     || !w.block(p.down()).is_some_and(|b| b.id == "end_stone")
                     || !dry(w, p)
-                    || eye.distance(head.aabb().clamp(eye)) > 2.65
-                    || !crate::combat::line_of_sight(w, eye, head.aabb().center())
+                    || !reachable(eye, 0.35)
                 {
                     continue;
                 }
@@ -1518,7 +1555,11 @@ impl Endgame {
             }
         }
         let (_, p) = best?;
-        let step=if perched {
+        let mut step=if perched {
+            if self.flank_miss.is_some_and(|(from, dest, until)|
+                from == s.feet() && dest == p && s.tick < until)
+            { return None; }
+            self.flank_miss = Some((s.feet(), p, s.tick.saturating_add(20)));
             checked_leg(s,w,p,false,|route|route.moves.len()<=14 && route.moves.iter().all(|m|{
                 let at=m.to.bottom_center();
                 at.horizontal_length()>=5. && !self.interrupt_for_breath(s,m.to)
@@ -1529,6 +1570,11 @@ impl Endgame {
         } else { travel(p) };
         // A failed approach is not an attack. Recheck the jaw after
         // a short reposition instead of losing six seconds of the perch.
+        if perched {
+            self.flank_miss = None;
+            step.1.set("perchApproach", true);
+            self.flank_leg = Some((p, head.uuid.clone(), s.tick.saturating_add(80)));
+        }
         self.next_flank = s.tick.saturating_add(40);
         Some(step)
     }
@@ -3531,6 +3577,64 @@ mod tests {
         assert_eq!(args.b("allowAerial"),Some(false));
         s.entities[1].id=229;
         assert!(policy.flank(&s,&w,&plan).is_none());
+    }
+
+    #[test]
+    fn flank_stops_on_the_outer_neck_and_hands_off_before_arrival() {
+        // The neck entered reach during the phase 7 approach in trial 16.
+        // Waiting to finish the old walk cost five HP before the first order.
+        let (mut s, w, plan) = ordinary_perch();
+        s.dragon_phase = Some(7);
+        s.pos = Vec3::new(7.5, 64., -12.5);
+        s.entities[0].pos = Vec3::new(1.901, 64.939, -6.267);
+        let mut neck = mob("ender_dragon", 228);
+        neck.width = 3.;
+        neck.height = 3.;
+        neck.pos = Vec3::new(1.587, 64.939, -5.318);
+        s.entities.push(neck);
+        let mut policy = Endgame::default();
+        let (tool, args) = policy.flank(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("perchApproach"), Some(true));
+        let dest = checked_destination(&args);
+        assert!(dest.bottom_center().distance(s.entities[0].pos) > 3.);
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
+        s.tick += 16;
+        s.pos = Vec3::new(5.3, 64., -8.35);
+        assert_ne!(s.feet(), dest);
+        assert!(s.eye().distance(s.entities[0].aabb().clamp(s.eye())) > 3.);
+        let (tool, order) = policy.perch_contact(&s, &w, dest).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(order.s("uuid"), Some("227"));
+        assert_eq!(order.i("seconds"), Some(1));
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
+    }
+
+    #[test]
+    fn perch_contact_does_not_steal_an_escape_or_reuse_a_stale_leg() {
+        let (mut s, w, _) = ordinary_perch();
+        s.pos = Vec3::new(7.5, 64., 2.5);
+        s.tick = 10;
+        let dest = s.feet().offset(0, 0, 1);
+        let mut policy = Endgame::default();
+        for (to, until) in [(s.feet(), 100), (dest, 9)] {
+            policy.arm_perch_for_test("227", dest, until);
+            assert!(policy.perch_contact(&s, &w, to).is_none());
+            assert!(policy.perch_contact(&s, &w, dest).is_none());
+        }
+        policy.arm_perch_for_test("227", dest, 100);
+        let mut cloud = mob("area_effect_cloud", 551);
+        cloud.pos = s.pos;
+        s.entities.push(cloud);
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
+        s.entities.pop();
+        s.entity_reach = 1.;
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
+        s.entity_reach = 3.;
+        s.damage_taken = 1.;
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
+        s.damage_taken = 0.;
+        assert!(policy.perch_contact(&s, &w, dest).is_none());
     }
 
     #[test]
