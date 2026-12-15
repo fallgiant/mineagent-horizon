@@ -291,6 +291,16 @@ impl<'a> Survey<'a> {
         ctx.allow_sprint = false;
         ctx.allow_parkour = false;
         ctx.max_fall = 2;
+        // Match the pinned miner's protected stance. At the lip of a
+        // lower seam the cheapest GetTo can be a direct cut underfoot.
+        // Exclude it before searching so a safe side route can win.
+        if self.pinned && self.dig && p.y < self.s.feet().y
+            && self.world.block(p).is_some_and(|b| matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore"))
+        {
+            for protected in [p, self.s.feet().down()] {
+                ctx.no_break.push(path::moves::Region::new(protected, protected));
+            }
+        }
         let route = path::plan(&ctx, self.s.feet(), &Goal::GetTo(p), if self.dig { 320 } else { 96 });
         // Leave the target for the dedicated mining step. Never clear a
         // support underfoot or use a descent that cannot be climbed back up.
