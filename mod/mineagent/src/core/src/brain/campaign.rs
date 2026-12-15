@@ -683,6 +683,7 @@ impl Brain {
             || c.gold_pin.is_some()
             || c.boat.active()
             || c.evade.active()
+            || s.millis < c.work_after
             || c.gravel.active()
             || s.millis < c.next
             || self.extra.paused
@@ -1241,6 +1242,15 @@ impl Brain {
         None
     }
 
+    pub(super) fn note_workshop_damage(&mut self, s: &Snapshot) {
+        if let Some(c) = &mut self.campaign {
+            // The menu may hide the attacker and the health delta only lasts
+            // one observation. Keep that evidence through the close handshake.
+            c.work_after = c.work_after.max(s.millis.saturating_add(6000));
+            c.retry_evade = 0;
+        }
+    }
+
     pub(super) fn campaign_work_unsafe(&self, s: &Snapshot) -> bool {
         self.campaign.as_ref().is_some_and(|c| c.evade.active() || s.millis < c.work_after)
     }
@@ -1283,11 +1293,15 @@ impl Brain {
         // A brief quiet interval also covers the shot already in flight
         // when the attacker disappears behind a ridge.
         let wounded = s.health <= stage.f("retreatHealth").unwrap_or(9.).clamp(12., 20.) as f32;
-        let pressure = ranged && (wounded || close && engaged);
+        // After an interrupted job a lone melee mob can already be in
+        // striking distance. Do not require a second hit to start moving.
+        let recovering = s.millis < c.work_after;
+        let pressure = ranged && (wounded || close && engaged) || recovering && (close || ranged);
         if pressure {
-            c.work_after = s.millis + if s.health < 5. { 6000 } else { 2500 };
+            let quiet = if s.health < 5. { 6000 } else { 2500 };
+            c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
         }
-        if !ranged && s.on_ground {
+        if !ranged && !(recovering && close) && s.on_ground {
             c.evade.stop();
             return None;
         }
@@ -1298,7 +1312,7 @@ impl Brain {
             c.reclaim_input = None;
             c.entry = None;
             c.evade.start(
-                Goal::RunAway { from: threats, distance: 17. },
+                Goal::RunAway { from: threats, distance: if ranged { 17. } else { 9. } },
                 NavSettings {
                     allow_break: false, allow_place: false, allow_water: false,
                     allow_parkour: false, allow_sprint: s.food > 6, max_fall: 1,
@@ -2623,6 +2637,61 @@ mod tests {
             id, kind: kind.into(), uuid: id.to_string(), hostile: true, alive: true,
             height: 1.9, width: 0.6, pos: Vec3::new(x, 64., z), ..Default::default()
         }
+    }
+
+    #[test]
+    fn furnace_hit_flushes_clicks_then_evades_a_lone_mob_before_reopening() {
+        use crate::snapshot::{Action, MenuView};
+        let (mut b, mut s, w) = fixture();
+        s.inventory[0] = Some(Item::new("raw_iron", 1));
+        s.inventory[1] = Some(Item::new("coal", 1));
+        s.inventory[2] = Some(Item::new("furnace", 1));
+        start(&mut b, &s, &w, goal("credits"));
+        let args = Json::obj().with("input", "raw_iron").with("output", "iron_ingot")
+            .with("count", 1).with("privateFurnace", true);
+        let reply = b.start_work("furnace.smelt", &args, "series-smelt", &s, &w);
+        assert!(b.workshop.busy(), "{reply}");
+        b.pending_inventory.push_back(InvOp::QuickMove { index: 1 });
+        b.pending_select = Some(3);
+        b.pending_look = Some((90., 30.));
+        s.screen_open = true;
+        s.menu = Some(MenuView { kind: "minecraft:furnace".into(), container: 3, ..Default::default() });
+        s.health = 14.;
+        let close = tick(&mut b, &mut s, &w, 50);
+        assert_eq!(close.actions, vec![Action::CloseScreen]);
+        assert!(close.inventory.is_empty() && close.select.is_none() && close.yaw.is_none());
+        assert!(b.pending_inventory.is_empty() && b.pending_select.is_none() && b.pending_look.is_none());
+        s.screen_open = false;
+        s.menu = None;
+        s.entities.push(pressure_mob(1, "zombie", 3.5, 0.5));
+        let escape = tick(&mut b, &mut s, &w, 50);
+        assert!(!escape.use_click && escape.inventory.is_empty());
+        assert!(b.jobs.running().is_none() && !b.workshop.busy());
+        assert!(b.campaign.as_ref().unwrap().evade.active());
+        s.entities.clear();
+        tick(&mut b, &mut s, &w, 50);
+        tick(&mut b, &mut s, &w, 3000);
+        assert!(b.campaign_work_unsafe(&s) && b.mission.is_none() && !b.workshop.busy());
+        s.millis += 3000;
+        assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn workshop_damage_without_a_visible_hostile_delays_work_without_inventing_a_target() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        b.note_workshop_damage(&s);
+        assert!(b.mission_escape(&s, &w).is_none());
+        assert!(b.campaign_work_unsafe(&s));
+        s.millis += 5900;
+        s.entities.push(pressure_mob(2, "skeleton", 11., 0.5));
+        assert!(b.mission_escape(&s, &w).is_some());
+        s.entities.clear();
+        s.millis += 200;
+        assert!(b.mission_escape(&s, &w).is_none());
+        assert!(b.campaign_work_unsafe(&s));
+        s.millis += 2500;
+        assert!(!b.campaign_work_unsafe(&s));
     }
 
     #[test]

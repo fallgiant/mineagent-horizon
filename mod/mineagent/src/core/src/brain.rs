@@ -931,6 +931,19 @@ impl Brain {
             self.event(kind, Json::obj().with("id", id).with("evidence", r));
         }
 
+        // A menu blocks defense. Flush stale queued inputs before the adapter
+        // closes it, even if another controller would normally win arbitration.
+        // On the closing acknowledgment, defend on this very observation.
+        if !s.dead && self.workshop.emergency(s) {
+            self.pending_inventory.clear();
+            self.pending_select = None;
+            self.pending_look = None;
+            self.note_workshop_damage(s);
+            let close = self.work_tick(s, world);
+            if self.workshop.busy() || s.screen_open || s.menu.is_some() {
+                return close;
+            }
+        }
         let mut c = self.arbitrate(s, world);
 
         // Queued one-shot actions ride along with whatever drives the player.
