@@ -367,7 +367,7 @@ impl Brain {
         // A newly planned path could include a vertical dig. Stop and
         // resurvey before allowing a replacement route to issue inputs.
         if c.phase == "exploring"
-            && matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step"))
+            && matches!(c.last.s("strategy"), Some("stone_stair" | "cut_return_step" | "cut_workshop"))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
                 || self.nav.moves.get(self.nav.index).is_some_and(|m| {
@@ -391,7 +391,7 @@ impl Brain {
             if c.phase == "exploring"
                 && !matches!(
                     c.last.s("strategy"),
-                    Some("stone_stair" | "leave_stone_stair" | "cut_return_step" | "change_stair_origin")
+                    Some("stone_stair" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin")
                 )
                 && let Some(ids) = c
                     .last
@@ -1080,6 +1080,13 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "move_workshop";
+        } else if matches!(next.s("kind"), Some("craft" | "smelt"))
+            && allow_break && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
+            && c.retries <= 3 && let Some(m) = workshop_cut(s,w)
+        {
+            goal = Goal::Block(m.to);
+            return_step = Some(m);
+            strategy = "cut_workshop";
         } else if next.s("kind") == Some("build_portal")
             && let Some(p) = portal_site(s, w, c.heading)
         {
@@ -1177,9 +1184,9 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !precision,
+                allow_break: allow_break && (!precision || strategy == "cut_workshop"),
                 allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
-                allow_sprint: !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
+                allow_sprint: return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
@@ -1233,6 +1240,35 @@ fn alternate_face(s: &Snapshot, w: &dyn BlockView, next: &Json, attempt: u32) ->
     }
     candidates.sort_by_key(|q| q.dist_sqr(s.feet()));
     candidates.get(attempt.saturating_sub(1) as usize).copied()
+}
+
+// A vertical pocket has no exposed placement face. Open a single
+// two-high adjoining cell, then let the workshop rescan before placing.
+fn workshop_cut(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> {
+    let p = s.feet();
+    if !s.on_ground || s.health < 10. || s.in_water || s.in_lava || s.on_fire
+        || !w.block(p.down()).is_some_and(|b| b.standable() && b.full() && !b.dangerous)
+        || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 64.)
+        || crate::workshop::station_site(s,w,&[]).is_some()
+    { return None; }
+    let cost = |b: &crate::blocks::BlockInfo| {
+        (soil_or_rock(&b.id) && !b.falls && !b.avoid_break)
+            .then(|| inventory::best_break_ticks(s,b)).flatten()
+    };
+    let mut ctx = crate::path::PathContext::new(w,&cost);
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    let mut moves = Vec::new();
+    ctx.neighbours(p,&mut moves);
+    moves.into_iter().filter(|m| {
+        m.kind == crate::path::MoveKind::Traverse && m.to.dist_sqr(p) == 1
+            && m.place.is_none() && !m.breaks.is_empty()
+            && m.breaks.iter().all(|&q| q == m.to || q == m.to.up())
+            && w.block(m.to.down()).is_some_and(|b| b.standable() && b.full() && !b.falls && !b.dangerous)
+            && w.block(m.to.up().up()).is_some_and(|b| !b.falls && b.fluid == crate::blocks::Fluid::None)
+    }).min_by(|a,b| a.cost.total_cmp(&b.cost))
 }
 
 // Reuse a reachable landing in the mine before heading off in search of
@@ -1729,6 +1765,24 @@ mod tests {
             let reply = b.call("agent.campaign_start",&goal("credits").with("lakeSearchLegs",bad),&s,&w);
             assert_eq!(reply.s("error"), Some("invalid_arguments"));
         }
+    }
+
+    #[test]
+    fn single_cell_workshop_uses_a_bounded_horizontal_cut() {
+        let mut sim = soil_lane(5);
+        let at = BlockPos::new(0,35,0);
+        sim.pos = at.bottom_center();
+        sim.give(0,"wooden_pickaxe",1);
+        sim.world.set(at,"air");
+        sim.world.set(at.up(),"air");
+        let s = sim.snapshot();
+        let m = workshop_cut(&s,&sim.world).unwrap();
+        assert_eq!(m.breaks.len(),2);
+        assert_eq!(m.to.y,at.y);
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            sim.world.set(at.offset(x,2,z),"gravel");
+        }
+        assert!(workshop_cut(&s,&sim.world).is_none());
     }
 
     #[test]
