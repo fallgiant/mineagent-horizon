@@ -11,6 +11,33 @@ fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
         .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.climbable && !b.is_water())
 }
 
+// A reversal can remove the previous flight's first tread even when the
+// new endpoint is a fresh column. This matters for level tunnels too:
+// the riser's support is at the same height as our feet. Recognize a
+// walkable riser backed by a second (possibly turning) step, or by a
+// recent higher survey on this line. Never infer a stair from history alone.
+fn return_riser(
+    w: &dyn BlockView,
+    origin: BlockPos,
+    dx: i32,
+    dz: i32,
+    recent: &[BlockPos],
+) -> bool {
+    let open = |q| {
+        w.block(q)
+            .is_some_and(|b| b.passable() && !b.is_water() && !b.climbable)
+    };
+    let tread = |q: BlockPos| footing(w, q.down()) && open(q) && open(q.up());
+    let first = origin.offset(dx, 1, dz);
+    if !tread(first) || !open(origin.up().up()) {
+        return false;
+    }
+    recent.iter().any(|p| {
+        let rise = p.y - origin.y;
+        rise > 0 && origin.offset(dx * rise, rise, dz * rise) == *p
+    }) || (open(first.up().up()) && AXES.into_iter().any(|(x, z)| tread(first.offset(x, 1, z))))
+}
+
 // clear_cost already rejects fluids and falling ceilings over solid cuts.
 // Also protect attached ladders and avoid walking beside hazards in open air.
 fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -172,6 +199,7 @@ pub(super) fn unvisited_route(
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
+    let preserve = AXES.map(|(dx, dz)| return_riser(w, origin, dx, dz, recent));
     // Validate each corridor only once, then compare all veins against
     // those same endpoints. A blocked nearest ore cannot mask a safe vein.
     for descend in [false, true] {
@@ -181,7 +209,11 @@ pub(super) fn unvisited_route(
         let depth = if descend { 4 } else { 5 };
         let depth = depth.min(((remaining - 1) / if descend { 3 } else { 2 }) as i32);
         for n in 0..4 {
-            let (dx, dz) = AXES[((heading / 5) as usize + n) % 4];
+            let axis = ((heading / 5) as usize + n) % 4;
+            if preserve[axis] {
+                continue;
+            }
+            let (dx, dz) = AXES[axis];
             let mut cuts = 0;
             for i in 1..=depth {
                 let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
@@ -413,6 +445,60 @@ mod tests {
         let world = Probe(previous);
         let ctx = PathContext::new(&world, &|_| None);
         assert!(seams(&ctx, origin, IRON, &[previous, origin]).is_empty());
+    }
+
+    fn stair_foot(dx: i32, dz: i32) -> Sim {
+        let mut sim = miner();
+        sim.pos.y = 40.;
+        let origin = sim.snapshot().feet();
+        for i in 0..=4 {
+            for h in 0..=2 {
+                sim.world.set(origin.offset(i * dx, i + h, i * dz), "air");
+            }
+        }
+        sim
+    }
+
+    #[test]
+    fn ore_behind_the_stair_never_costs_the_first_return_tread() {
+        for (axis, (dx, dz)) in AXES.into_iter().enumerate() {
+            for offset in [-5, 0] {
+                let mut sim = stair_foot(dx, dz);
+                let s = sim.snapshot();
+                let origin = s.feet();
+                sim.world
+                    .set(origin.offset(dx * 7, offset, dz * 7), "iron_ore");
+                let (Goal::Block(end), mode) =
+                    route(&s, &sim.world, IRON, true, axis as u32 * 5).unwrap()
+                else {
+                    panic!("expected a prospecting leg")
+                };
+                assert_eq!(mode, "stone_stair");
+                assert!((end.x - origin.x) * dx + (end.z - origin.z) * dz <= 0);
+                assert!((1..=4).contains(&(origin.y - end.y)));
+            }
+        }
+    }
+
+    #[test]
+    fn blind_stair_preserves_short_turns_even_if_other_axes_are_blocked() {
+        let mut sim = stair_foot(1, 0);
+        let s = sim.snapshot();
+        let origin = s.feet();
+        for h in 0..=2 {
+            sim.world.set(origin.offset(2, 2 + h, 0), "stone");
+            sim.world.set(origin.offset(1, 2 + h, 1), "air");
+        }
+        for (dx, dz) in [(0, 1), (-1, 0), (0, -1)] {
+            sim.world.set(origin.offset(dx, -1, dz), "bedrock");
+        }
+        assert!(route(&s, &sim.world, IRON, true, 0).is_none());
+        // A single ledge without onward steps or history is not a staircase.
+        sim.world.set(origin.offset(1, 2, 1), "stone");
+        assert!(route(&s, &sim.world, IRON, true, 0).is_some());
+        assert!(
+            unvisited_route(&s, &sim.world, IRON, true, 0, &[origin.offset(1, 1, 0)]).is_none()
+        );
     }
 
     #[test]
