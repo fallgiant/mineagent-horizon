@@ -362,6 +362,17 @@ impl BedSupply {
                 ..Default::default()
             }));
         }
+        // A fast table job can finish before the request throttle expires.
+        // Keep the prepared stance instead of handing control to exploration.
+        if self.status == Some("craft_requested")
+            && self
+                .requested
+                .as_ref()
+                .is_some_and(|(_, id, before)| s.count(id) > *before)
+        {
+            self.retry = s.tick;
+            self.status = Some("supplied");
+        }
         if s.tick < self.retry
             || self.owned.is_some_and(|p| p.dist_sqr(s.feet()) < 48 * 48)
             || self.clicks >= 3
@@ -574,6 +585,20 @@ mod tests {
         borrowed.set(s.feet().offset(0, 0, 2), "crafting_table");
         let job = craft(&s, &borrowed, &plan.with("allowBreak", false)).unwrap();
         assert_eq!(job.b("autoCraftingTable"), Some(true));
+    }
+
+    #[test]
+    fn early_workshop_receipt_keeps_the_original_site() {
+        let (mut s, w, plan) = fixture();
+        let mut b = BedSupply::default();
+        b.requested = Some((s.feet(), normalize("red_bed"), 0));
+        b.status = Some("craft_requested");
+        b.retry = s.tick + 6;
+        s.inventory[0] = None;
+        assert!(b.tick(&s, &w, &plan, true).is_none());
+        s.inventory[0] = Some(Item::new("red_bed", 1));
+        assert!(matches!(b.tick(&s, &w, &plan, true), Some(Step::Input(_))));
+        assert_eq!(b.status, Some("aiming"));
     }
 
     #[test]
