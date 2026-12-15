@@ -66,7 +66,7 @@ def transit(log):
     cross(log, Y, 90)
 
 
-def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False):
+def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False, blocks=40, terrain=None):
     """A separate elevated, bounded lab plane. No loose obsidian or diamond tools."""
     guard()
     y = Y + 32
@@ -79,6 +79,19 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False):
         start = (X+2*dx-2*dz,y-depth,Z+2*dz-2*dx)
         end = (X+5*dx+2*dz,y-1,Z+5*dz+2*dx)
         cmd(f"fill {field.xyz(start)} {field.xyz(end)} lava")
+        if terrain == "grass":
+            cmd(f"setblock {X-7} {y-1} {Z-1} grass_block")
+            cmd(f"setblock {X-7} {y} {Z-1} short_grass")
+            expect((X-7,y,Z-1),"short_grass")
+        elif terrain == "reuse":
+            cmd(f"setblock {X-4} {y} {Z} andesite")
+            cmd(f"setblock {X-7} {y} {Z+2} dirt")
+            expect((X-4,y,Z),"andesite")
+            expect((X-7,y,Z+2),"dirt")
+        elif terrain == "slope":
+            cmd(f"fill {X-12} {y} {Z-5} {X-4} {y} {Z+5} stone")
+            cmd(f"setblock {X-4} {y+1} {Z} andesite")
+            expect((X-4,y+1,Z),"andesite")
         if replenish:
             cmd(f"setblock {X-2*dx} {y-1} {Z-2*dz} water")
         field.tp(X,y,Z)
@@ -88,9 +101,24 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False):
         kit={"bucket":2} if replenish else {"water_bucket":1,"bucket":buckets}
         if craft:
             kit.update(iron_ingot=6,crafting_table=1)
-        supply(cobblestone=40,iron_pickaxe=1,flint_and_steel=1,bread=5,**kit)
+        supply(cobblestone=blocks,iron_pickaxe=1,flint_and_steel=1,bread=5,**kit)
         log["initial"]=counts()
         cross(log,y,320)
+        if blocks <= 20:
+            plan=log.get("castPlan") or {}
+            check(plan.get("lightMould") is True and plan.get("blocksNeeded")==blocks,plan)
+            server_items("cobblestone",0)
+        if terrain == "reuse":
+            expect((X-4,y,Z),"andesite")
+            expect((X-7,y,Z+2),"dirt")
+        if terrain == "grass":
+            expect((X-7,y,Z-1),"cobblestone")
+        if terrain == "slope":
+            expect((X-4,y+1,Z),"andesite")
+            # Reject a raised site whose downhill runoff reaches the lava.
+            check(min(p[1] for p in log["gate"])==y+1, log["gate"])
+            pool=ctl("blocks",X+2,y-1,Z-2,X+5,y-1,Z+2)["counts"]
+            check(not pool.get("minecraft:obsidian"),pool)
         log["final"]=counts()
         server_items("water_bucket",1)
         server_items("bucket",3 if craft else buckets)
@@ -118,6 +146,9 @@ def cross(log,y,limit):
             c=call("agent.campaign_status")
             st=ctl("state")
             last=c.get("lastResult") or {}
+            plan=last.get("next") or {}
+            if plan.get("kind")=="speedcast" and "castPlan" not in log:
+                log["castPlan"]=plan
             mark=[c.get("phase"),last.get("action"),st.get("dimension"),(st.get("player") or {}).get("block_pos")]
             if not changes or changes[-1]!=mark:
                 changes.append(mark)
@@ -128,6 +159,17 @@ def cross(log,y,limit):
                     log.update(gate=gate,ignitionSeconds=round(time.monotonic()-began,3),
                                ignitionTicks=st["ticks"]-started_tick)
                     check(len(gate)==6,gate)
+                    bottom=min(p[1] for p in gate)
+                    x0=min(p[0] for p in gate)
+                    z0=min(p[2] for p in gate)
+                    dx=int(any(p[0]!=x0 for p in gate))
+                    dz=1-dx
+                    frame=[[x0+x*dx,bottom+h,z0+x*dz]
+                           for x in (-1,0,1,2)
+                           for h in ((0,1,2) if x in (-1,2) else (-1,3))]
+                    obsidian={tuple(p[:3]) for p in cells if p[3]=="minecraft:obsidian"}
+                    check(all(tuple(p) in obsidian for p in frame),("incomplete frame",gate,obsidian))
+                    log["frame"]=frame
                     for pos in gate:
                         expect(pos,"nether_portal")
             if st.get("dimension")=="minecraft:the_nether" and c.get("complete"):
@@ -203,6 +245,11 @@ if __name__=="__main__":
         field.CASES["lake_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz)
         field.CASES["batch_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz,buckets=3)
     field.CASES["batch_craft"]=lambda log: lake(log,1,0,craft=True)
+    field.CASES["lake_light_reuse"]=lambda log: lake(log,1,0,buckets=3,blocks=18,terrain="reuse")
+    field.CASES["lake_light_slope"]=lambda log: lake(log,1,0,buckets=3,blocks=20,terrain="slope")
+    field.CASES["lake_light_grass"]=lambda log: lake(log,1,0,buckets=3,blocks=20,terrain="grass")
+    field.CASES["lake_light"]=lambda log: lake(log,1,0,buckets=3,blocks=20)
+    field.CASES["lake_light_north"]=lambda log: lake(log,0,-1,buckets=3,blocks=20)
     field.CASES["lake_batch"]=lambda log: lake(log,1,0,buckets=3)
     field.CASES["batch_deep"]=lambda log: lake(log,1,0,depth=3,buckets=3)
     field.CASES["lake_deep"]=lambda log: lake(log,1,0,depth=3)
