@@ -445,3 +445,6 @@ mod tests {
         assert_eq!(q, BlockPos::new(0, 64, -12));
     }
 }
+
+#[cfg(test)]
+mod survey_regression;
