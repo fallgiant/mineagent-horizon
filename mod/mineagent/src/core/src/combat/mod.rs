@@ -1022,8 +1022,6 @@ impl Combat {
         if self.state == "evading_witch" {
             self.nav.stop();
             self.nav_goal_at = None;
-            // A stale position must not immediately undo the retreat.
-            self.target_last_seen = None;
         }
         let Some(order) = self.order.clone().filter(|_| !self.paused) else {
             self.state = "idle";
@@ -1042,6 +1040,12 @@ impl Combat {
             self.order = None;
             self.events.push(("combat_ended".into(), Json::obj().with("reason", "target_lost")));
             self.reset_round();
+            return None;
+        }
+        // Preserve the last-seen timestamp for order expiry without
+        // navigating back into the danger we just left.
+        if matches!(self.state, "evading_witch" | "lost_witch") {
+            self.state = "lost_witch";
             return None;
         }
         if s.pos.distance(pos) > 3.0 && age < 20_000 {

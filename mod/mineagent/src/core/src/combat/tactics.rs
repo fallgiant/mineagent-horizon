@@ -1349,6 +1349,25 @@ mod tests {
     }
 
     #[test]
+    fn lost_witch_does_not_restart_pursuit_or_disable_order_expiry() {
+        let (mut sim, mut b) = setup(7.);
+        sim.entities[0].kind = "minecraft:witch".into();
+        sim.health = 8.;
+        step(&mut b, &sim);
+        assert_eq!(b.state, "evading_witch");
+        sim.entities.clear();
+        for tick in [1, 30, 300] {
+            sim.tick = tick;
+            step(&mut b, &sim);
+            assert_eq!(b.state, "lost_witch");
+            assert!(!b.nav.active());
+        }
+        sim.tick = 601;
+        step(&mut b, &sim);
+        assert!(b.order.is_none());
+    }
+
+    #[test]
     fn witch_evade_prefers_totem_then_releases_when_threat_is_gone() {
         let (mut sim, mut b) = setup(7.);
         sim.entities[0].kind = "minecraft:witch".into();
