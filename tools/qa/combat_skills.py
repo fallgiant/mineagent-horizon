@@ -35,6 +35,10 @@ def setup(test, mode):
     if test == 'crystal':
         give('diamond_sword')
         give('end_crystal')
+        for slot, item in [('armor.head', 'diamond_helmet'), ('armor.chest', 'diamond_chestplate'),
+                           ('armor.legs', 'diamond_leggings'), ('armor.feet', 'diamond_boots'),
+                           ('weapon.offhand', 'totem_of_undying')]:
+            cmd(f'item replace entity @s {slot} with minecraft:{item}')
         # Low player's feet behind an obsidian lip, separate spot for the mob.
         cmd(f'fill {X+3} {Y} {Z-1} {X+5} {Y} {Z+1} minecraft:obsidian')
         spawn = [x + 4, y + 1, z]
@@ -50,6 +54,8 @@ def setup(test, mode):
     ctl('select', 1)
     ctl('wait', 6)
     kit = state()['inventory']
+    if test == 'crystal':
+        require({v['slot'] for v in kit}.issuperset(range(36, 41)), kit)
     if test == 'elytra':
         require(any(v['slot'] == 38 and v['item'] == 'minecraft:elytra' for v in kit), kit)
     start_items = inv()

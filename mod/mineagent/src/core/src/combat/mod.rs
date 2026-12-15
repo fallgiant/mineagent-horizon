@@ -365,6 +365,10 @@ impl Combat {
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
         if let Some(special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled) {
+            if self.tactics.action == "crystal_uncertain" {
+                self.stop_all("crystal_uncertain");
+                return Some(Controls::idle());
+            }
             self.state = self.tactics.action;
             self.movement = if s.gliding { "aerial" } else { "positioning" };
             self.crit = Crit::None;
@@ -412,7 +416,17 @@ impl Combat {
         let charged = s.attack_strength >= 0.95;
         let cadence_ok = self.cadence.ready(s.millis, &held, inventory::attack_speed(&held), charged, 20.0);
         let in_reach = contact.is_some();
-        let ready = cadence_ok && in_reach && !(s.using_item && !s.blocking);
+        // A wind-charge launch resets main-hand recharge. Waiting for a full
+        // mace charge can lose the entire smash window, which is determined
+        // by fall distance. Permit one descending attempt before touchdown.
+        let smash = held == "minecraft:mace"
+            && s.vel.y < -0.05
+            && !s.on_ground
+            && !s.gliding
+            && s.fall_distance > 1.5
+            && self.last_swing_tick.is_none_or(|t| s.tick.saturating_sub(t) > 10);
+        let rising_mace = held == "minecraft:mace" && !s.on_ground && s.vel.y > 0. && self.crit == Crit::None;
+        let ready = (cadence_ok || smash) && in_reach && !rising_mace && !(s.using_item && !s.blocking);
         let shield_available = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
 
         // The integrated client consumes release-use before processing a click,
@@ -497,7 +511,7 @@ impl Combat {
                     "attack"
                 };
                 self.w_tap = if self.tactics.mode == Mode::Insane { 1 } else { 2 };
-                self.tactics.action = if held.ends_with(":mace") && s.fall_distance > 1.5 && !s.gliding {
+                self.tactics.action = if smash {
                     "smash"
                 } else if want_axe {
                     "shield_break"
@@ -651,7 +665,7 @@ impl Combat {
             .iter()
             .any(|e| e.fuse_lit && e.pos.distance(s.pos) < 7.0 || e.short_kind() == "end_crystal" && e.pos.distance(s.pos) < 8.0);
         let owned = s.offhand().is_some_and(|i| i.short() == "totem_of_undying");
-        let want_totem = self.totem.choose(s.millis, s.health as f64, danger, owned);
+        let want_totem = self.tactics.style == Style::Crystal || self.totem.choose(s.millis, s.health as f64, danger, owned);
         if want_totem && !owned {
             if let Some(t) = inventory::find(s, |i| i.short() == "totem_of_undying").filter(|i| *i != OFFHAND) {
                 c.inventory.push(InvOp::Swap { index: t, hotbar: 40 });

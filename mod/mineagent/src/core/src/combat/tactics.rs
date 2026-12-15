@@ -334,6 +334,17 @@ impl Tactics {
         self.action = "melee";
         self.active = Auto;
         let gap = s.pos.distance(t.pos);
+        if self.style == Crystal && self.crystal.is_some() {
+            // Stay behind cover while waiting for a server entity. Blind
+            // pursuit through a pending position can hit our own crystal.
+            if let Some(c) = self.crystal_followup(s, t, w) {
+                return Some(c);
+            }
+            return Some(Controls {
+                active: true,
+                ..Default::default()
+            });
+        }
         if self.draw.is_none() && !s.gliding && gap.is_finite() {
             if let Some(c) = self.projectile(s, w, shield) {
                 self.meal = None;
@@ -418,11 +429,7 @@ impl Tactics {
                 return Some(c);
             }
         }
-        if self.style == Crystal {
-            if let Some(c) = self.crystal_followup(s, t, w) {
-                return Some(c);
-            }
-        }
+
         // Area-changing actions require a specific style. Auto never lights
         // fixtures, places webs or crystals, or consumes wind charges.
         if matches!(self.style, Crystal | Fire | Cobweb) && s.tick >= self.next_place && (1.7..=5.5).contains(&gap) {
@@ -583,8 +590,10 @@ impl Tactics {
 
     fn crystal_followup(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
         let (p, start) = self.crystal?;
+        self.active = Crystal;
+        self.action = "wait_crystal";
         if s.tick.saturating_sub(start) > 16 || !crystal_safe(s, t, w, p.bottom_center()) {
-            self.crystal = None;
+            self.action = "crystal_uncertain";
             return None;
         }
         let crystal = s
@@ -614,7 +623,10 @@ impl Tactics {
 // Only consider a protected position behind a one-block obsidian lip.
 // An exposed flat arena is never accepted for this style.
 fn crystal_safe(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, p: Vec3) -> bool {
-    if s.health + s.absorption < 16.
+    let armor: u32 = (36..40).filter_map(|i| s.item(i)).map(|i| inventory::armor_points(&i.id)).sum();
+    if armor < 18
+        || !s.offhand().is_some_and(|i| i.short() == "totem_of_undying")
+        || s.health + s.absorption < 16.
         || t.pos.distance(p) > 3.5
         || p.y < s.pos.y + 0.9
         || s.pos.distance(p) < 2.5
@@ -946,11 +958,62 @@ mod tests {
         assert!(!step(&mut b, &sim).use_click);
     }
 
+    fn protect(sim: &mut Sim) {
+        for (i, item) in [
+            "diamond_boots",
+            "diamond_leggings",
+            "diamond_chestplate",
+            "diamond_helmet",
+            "totem_of_undying",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(36 + i, item, 1);
+        }
+    }
+
+    #[test]
+    fn descending_mace_has_one_attempt_even_if_wind_launch_reset_charge() {
+        let (mut sim, mut b) = setup(1.5);
+        sim.give(0, "mace", 1);
+        b.configure(Some("insane"), Some("mace")).unwrap();
+        let mut s = sim.snapshot();
+        s.attack_strength = 0.55;
+        s.vel.y = -0.6;
+        s.on_ground = false;
+        s.fall_distance = 2.5;
+        s.pos.y += 2.;
+        assert!(b.tick(&s, &sim.world, &TrustAlice).unwrap().attack_click);
+        assert_eq!(b.tactics.action, "smash");
+        s.tick += 1;
+        assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().attack_click);
+    }
+
+    #[test]
+    fn unseen_crystal_holds_position_then_stops() {
+        let (mut sim, mut b) = setup(4.);
+        sim.give(0, "end_crystal", 1);
+        b.configure(Some("insane"), Some("crystal")).unwrap();
+        sim.entities[0].pos.y += 1.;
+        sim.world.set(BlockPos::new(0, 64, 3), "obsidian");
+        assert!(!step(&mut b, &sim).use_click);
+        protect(&mut sim);
+        assert!(step(&mut b, &sim).use_click);
+        for tick in 1..=17 {
+            sim.tick = tick;
+            let c = step(&mut b, &sim);
+            assert!(!c.attack_click && !c.use_click && !c.moving());
+        }
+        assert!(!b.engaged());
+    }
+
     #[test]
     fn crystal_requires_cover_and_new_placement_then_observed_entity() {
         for mode in ["legit", "insane"] {
             let (mut sim, mut b) = setup(4.);
             sim.give(0, "end_crystal", 3);
+            protect(&mut sim);
             b.configure(Some(mode), Some("crystal")).unwrap();
             sim.entities[0].pos.y += 1.;
             assert!(!step(&mut b, &sim).use_click);
@@ -977,6 +1040,7 @@ mod tests {
     fn crystal_suppressed_for_bystanders_and_low_health() {
         let (mut sim, mut b) = setup(4.);
         sim.give(0, "end_crystal", 3);
+        protect(&mut sim);
         b.configure(Some("insane"), Some("crystal")).unwrap();
         sim.entities[0].pos.y += 1.;
         sim.world.set(BlockPos::new(0, 64, 3), "obsidian");
