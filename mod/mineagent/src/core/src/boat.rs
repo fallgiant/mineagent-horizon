@@ -59,6 +59,13 @@ struct Voyage {
     result: Option<&'static str>,
 }
 
+// Pinned Horizon Boat::wear_off_hurt subtracts one each tick and
+// hurt_boat_result requires strictly more than 40. Full empty-hand hits
+// add ten. Eight hits five ticks apart peak at 45, six only reach 35.
+// Budget two extra recharges and time for the dropped item to arrive.
+const RECOVERY_CLICKS: u8 = 10;
+const RECOVERY_TICKS: u64 = 68;
+
 #[derive(Default)]
 struct Recovery {
     permitted: bool,
@@ -66,6 +73,11 @@ struct Recovery {
     anchor: Vec3,
     clicks: u8,
     last_click: Option<u64>,
+    aimed: u8,
+    picked: u8,
+    ready: u8,
+    last_gate: Option<&'static str>,
+    last_strength: f32,
     gone: bool,
     status: Option<&'static str>,
 }
@@ -565,6 +577,20 @@ impl Boat {
         Json::obj()
             .with("lastLaunch", last_launch)
             .with("recovery", self.recovery.status)
+            .with(
+                "recoveryTrace",
+                self.recovery.status.map(|_| {
+                    Json::obj()
+                        .with("aimTicks", self.recovery.aimed)
+                        .with("crosshairTicks", self.recovery.picked)
+                        .with("chargedTicks", self.recovery.ready)
+                        .with("lastGate", self.recovery.last_gate)
+                        .with("lastStrength", self.recovery.last_strength)
+                        .with("clicks", self.recovery.clicks)
+                        .with("lastClickTick", self.recovery.last_click)
+                        .with("hullGone", self.recovery.gone)
+                }),
+            )
             .with("lastRecovery", self.last_recovery.clone())
             .with("phase", format!("{:?}", self.phase))
             .with("active", self.active())
@@ -1260,7 +1286,7 @@ impl Boat {
         let Some(id) = self.recovery.deployed.filter(|id| Some(*id) == self.id) else {
             return self.end_recovery(s, "identity_lost");
         };
-        if age > 42 {
+        if age > RECOVERY_TICKS || (age > 42 && self.recovery.clicks == 0) {
             return self.end_recovery(s, "timed_out");
         }
         if !s.vehicle_observed
@@ -1348,21 +1374,28 @@ impl Boat {
         c.yaw = Some(yaw);
         c.pitch = Some(pitch);
         self.recovery.status = Some("recovering");
-        if age >= 1
-            && self.recovery.clicks < 6
-            && self
-                .recovery
-                .last_click
-                .is_none_or(|t| s.tick.saturating_sub(t) >= 5)
-            && s.attack_strength >= 0.95
-            && wrap_degrees(yaw - s.yaw).abs() < 2.
-            && (pitch - s.pitch).abs() < 2.
-            && matches!(s.crosshair, Some(Crosshair::Entity { id: hit }) if hit == id)
-        {
+        let aimed = wrap_degrees(yaw - s.yaw).abs() < 2. && (pitch - s.pitch).abs() < 2.;
+        let picked = matches!(s.crosshair, Some(Crosshair::Entity { id: hit }) if hit == id);
+        let ready = s.attack_strength.is_finite() && s.attack_strength >= 0.95;
+        let r = &mut self.recovery;
+        r.aimed += u8::from(aimed);
+        r.picked += u8::from(picked);
+        r.ready += u8::from(ready);
+        r.last_strength = s.attack_strength;
+        r.last_gate = Some(if age < 1 || !aimed {
+            "aim"
+        } else if !picked {
+            "crosshair"
+        } else if r.clicks >= RECOVERY_CLICKS {
+            "click_limit"
+        } else if !ready || r.last_click.is_some_and(|t| s.tick.saturating_sub(t) < 5) {
+            "cooldown"
+        } else {
             c.attack_click = true;
-            self.recovery.clicks += 1;
-            self.recovery.last_click = Some(s.tick);
-        }
+            r.clicks += 1;
+            r.last_click = Some(s.tick);
+            "click"
+        });
         c
     }
 
@@ -2384,6 +2417,72 @@ mod tests {
             (receipt.i("before"), receipt.i("after")),
             (Some(0), Some(1))
         );
+    }
+
+    #[test]
+    fn recovery_outpaces_hull_decay_with_time_left_for_pickup() {
+        for interval in [5u64, 6] {
+            let (mut b, mut s, w) = landing_fixture(true);
+            let aim = b.tick(&s, &w).unwrap();
+            s.yaw = aim.yaw.unwrap();
+            s.pitch = aim.pitch.unwrap();
+            let mut damage = 0u32;
+            let mut hits = 0;
+            let mut last = None;
+            for _ in 0..RECOVERY_TICKS {
+                s.tick += 1;
+                damage = damage.saturating_sub(1);
+                s.attack_strength = if last.is_some_and(|t| s.tick - t < interval) {
+                    0.8
+                } else {
+                    1.
+                };
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!c.moving() && !c.attack_hold);
+                if c.attack_click {
+                    assert!(s.attack_strength >= 0.95);
+                    damage += 10;
+                    hits += 1;
+                    last = Some(s.tick);
+                    if damage > 40 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(hits, if interval == 5 { 8 } else { 9 });
+            s.entities.clear();
+            s.empty_boat_ids.clear();
+            s.tick += 1;
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+            s.tick += 10;
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            b.tick(&s, &w).unwrap();
+            let report = b.report();
+            assert_eq!(report.s("recovery"), Some("collected"));
+            let trace = report.get("recoveryTrace").unwrap();
+            assert_eq!(trace.i("clicks"), Some(hits));
+            assert_eq!(trace.i("lastClickTick"), Some(last.unwrap() as i64));
+            assert_eq!(trace.b("hullGone"), Some(true));
+        }
+    }
+
+    #[test]
+    fn aim_without_an_entity_pick_never_clicks() {
+        let (mut b, mut s, w) = landing_fixture(true);
+        s.crosshair = None;
+        let aim = b.tick(&s, &w).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        for _ in 0..43 {
+            s.tick += 1;
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+        }
+        assert!(!b.active());
+        let report = b.report();
+        let trace = report.get("recoveryTrace").unwrap();
+        assert_eq!(trace.s("lastGate"), Some("crosshair"));
+        assert_eq!(trace.i("crosshairTicks"), Some(0));
+        assert_eq!(trace.i("clicks"), Some(0));
     }
 
     #[test]
