@@ -331,29 +331,27 @@ impl Reflexes {
                 equip(s, slot, &mut c);
                 c.pitch = Some(90.0);
                 c.sneak = water;
-                for d in 0..=5 {
-                    let floor = s.feet().offset(0, -d, 0);
-                    let Some(b) = world.block(floor) else { break };
-                    if b.is_air() {
-                        continue;
-                    }
-                    if b.is_water() || b.id == "slime_block" {
+                if let Some(pos) = landing_cell(s, world, water) {
+                    let support = world.block(pos.down())?;
+                    let clearance = if water { 0.0 } else { 1.0 };
+                    if support.is_water() || support.id == "slime_block" {
                         c.sneak = false;
-                        break;
-                    }
-                    let pos = floor.up();
-                    let gap = s.pos.y - pos.y as f64;
-                    if gap >= 0.0 && s.eye().y - pos.y as f64 <= reach(s) && pour_floor(world, pos) {
+                    } else if s.pos.y >= pos.y as f64 + clearance && pour_floor(world, pos) {
+                        let Some(face) = clutch_face(s, world, pos) else { return Some(c) };
                         if water {
                             self.pour(s, slot, pos, &mut c);
-                        } else if gap >= 1.0 && slot == s.selected as usize && !s.screen_open {
+                        } else if slot == s.selected as usize && !s.screen_open {
                             c.use_click = true;
                             if s.item(slot)?.short() == "slime_block" {
                                 self.slime = Some((pos, s.dimension.clone(), s.tick));
                             }
                         }
+                        if face.x != s.pos.x || face.z != s.pos.z {
+                            let (yaw, pitch) = look_angles(s.eye(), face);
+                            c.yaw = Some(yaw);
+                            c.pitch = Some(pitch);
+                        }
                     }
-                    break;
                 }
             }
         }
@@ -460,6 +458,72 @@ impl Reflexes {
         c.jump = s.in_lava || s.in_water || to.y > 0.2;
         true
     }
+}
+
+// Coast without movement input. A solid pad catches us one block sooner
+// than the floor. Check higher ledges first, including corner-only contact.
+fn landing_cell(s: &Snapshot, w: &dyn BlockView, water: bool) -> Option<BlockPos> {
+    let mut at = s.pos;
+    let mut before = at;
+    let mut vel = s.vel;
+    for d in 0..=5 {
+        let y = s.feet().y - d;
+        let top = (y + 1) as f64;
+        let impact = if water { top } else { top + 1.0 };
+        while at.y > impact {
+            before = at;
+            at = at.add(vel);
+            vel = Vec3::new(vel.x * 0.91, (vel.y - 0.08) * 0.98, vel.z * 0.91);
+        }
+        // Vertical collision precedes horizontal movement. Water can also
+        // catch the player at the end of the move, unlike a solid pad.
+        let moved = at.x != before.x || at.z != before.z;
+        for point in (water && moved).then_some(at).into_iter().chain([before]) {
+            let mut edge = None;
+            // Prefer the centre when several blocks support the 0.6-wide player.
+            let centre = BlockPos::new(point.x.floor() as i32, y, point.z.floor() as i32);
+            for x in (point.x - 0.299).floor() as i32..=(point.x + 0.299).floor() as i32 {
+                for z in (point.z - 0.299).floor() as i32..=(point.z + 0.299).floor() as i32 {
+                    let floor = BlockPos::new(x, y, z);
+                    if w.block(floor)?.is_air() {
+                        continue;
+                    }
+                    if floor == centre {
+                        return Some(floor.up());
+                    }
+                    edge.get_or_insert(floor.up());
+                }
+            }
+            if edge.is_some() {
+                return edge;
+            }
+        }
+    }
+    None
+}
+
+// Aim just inside the top face to keep diagonal placements within reach.
+// Reject intervening cells, including unknown terrain and partial blocks.
+fn clutch_face(s: &Snapshot, w: &dyn BlockView, pos: BlockPos) -> Option<Vec3> {
+    let eye = s.eye();
+    let mut face = pos.bottom_center();
+    if s.feet().x == pos.x && s.feet().z == pos.z {
+        face.x = eye.x;
+        face.z = eye.z;
+    } else {
+        face.x = eye.x.clamp(face.x - 0.35, face.x + 0.35);
+        face.z = eye.z.clamp(face.z - 0.35, face.z + 0.35);
+    }
+    let delta = face.sub(eye);
+    let distance = delta.length();
+    if distance > reach(s) {
+        return None;
+    }
+    let steps = (distance * 16.0).ceil() as i32;
+    (0..steps).all(|i| {
+        let p = eye.add(delta.scale(i as f64 / steps as f64)).block();
+        w.block(p).is_some_and(|b| b.is_air())
+    }).then_some(face)
 }
 
 fn reach(s: &Snapshot) -> f64 {
@@ -659,6 +723,48 @@ mod tests {
         s.vel.y = -1.5;
         s.fall_distance = 15.0;
         (s, sim.world)
+    }
+
+    #[test]
+    fn moving_clutch_aims_at_the_projected_source_and_tracks_it() {
+        let (mut s, w) = fall_snapshot(2.5, "water_bucket");
+        s.pos.x = 0.85;
+        s.vel.x = 0.28;
+        let mut r = Reflexes::new();
+        let c = r.tick(&s, &w).unwrap();
+        assert!(c.use_click && c.pitch.unwrap() < 90.0);
+        let source = BlockPos::new(1, 64, 0);
+        assert_eq!(r.placed_water.as_ref().unwrap().pos, source);
+        let ray = crate::geom::view_vector(c.yaw.unwrap(), c.pitch.unwrap());
+        let hit = s.eye().add(ray.scale((64.0 - s.eye().y) / ray.y));
+        assert_eq!(hit.block().x, source.x);
+        assert_eq!(hit.block().z, source.z);
+    }
+
+    #[test]
+    fn corner_contact_catches_the_higher_ledge_but_a_clean_miss_does_not() {
+        let (mut s, mut w) = fall_snapshot(2.5, "water_bucket");
+        w.set(BlockPos::new(-1, 64, -1), "stone");
+        for (offset, expected) in [(0.22, BlockPos::new(-1, 65, -1)), (0.31, BlockPos::new(0, 64, 0))] {
+            s.pos.x = offset;
+            s.pos.z = offset;
+            let mut r = Reflexes::new();
+            assert!(r.tick(&s, &w).unwrap().use_click);
+            assert_eq!(r.placed_water.unwrap().pos, expected);
+        }
+    }
+
+    #[test]
+    fn diagonal_clutch_requires_clear_ray_and_full_reach() {
+        let (mut s, mut w) = fall_snapshot(2.5, "water_bucket");
+        s.vel.x = 0.4;
+        s.block_reach = s.eye().y - 64.0;
+        let mut r = Reflexes::new();
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+        s.block_reach = 4.5;
+        w.set(BlockPos::new(0, 67, 0), "oak_slab");
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+        assert!(r.placed_water.is_none());
     }
 
     #[test]
