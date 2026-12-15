@@ -93,6 +93,10 @@ pub(super) struct Campaign {
     dimension: String,
 }
 impl Campaign {
+    pub(super) fn can_recycle(&self, s: &Snapshot, w: &dyn BlockView, next: &Json) -> bool {
+        self.stages.get(self.index).is_some_and(|stage| self.gravel.available(s,w,next,stage))
+    }
+
     fn survey_lakes(&self, args: &Json) -> bool {
         let budget = args.i("lakeSearchLegs").unwrap_or(48) as u32;
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
@@ -442,6 +446,14 @@ impl Brain {
                     Some("stone_stair" | "prospect_level" | "change_stair_origin")));
         c.trail.observe(s,w,recording);
         c.forage.observe(s);
+        if c.phase == "exploring" && self.nav_task.is_some()
+            && matches!(c.last.s("strategy"),Some("surface_forage" | "tree_waypoint" | "approach_trunk" | "approach_field"))
+            && (matches!(c.scout_hint.s("kind"),Some("forage" | "select_food"))
+                || c.scout_hint.get("lookFor").and_then(Json::as_array).is_some_and(|a|
+                    a.iter().any(|v|v.as_str().is_some_and(|id| id.ends_with("_log")))))
+        {
+            c.forage.observe_bank(s,w);
+        }
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
                 || s.dead
@@ -1419,6 +1431,13 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
+            } else if seek_lake && !food_search && exit.is_none() && c.stationary_surveys < 2
+                && ids.len()==1 && let Some(moves) = c.forage.bank_route(s,w,ids[0])
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = if ids[0]=="gravel" { "approach_gravel" } else { "approach_bank" };
             } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
                 .then(|| if seek_bank && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)

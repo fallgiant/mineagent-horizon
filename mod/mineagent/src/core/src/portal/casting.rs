@@ -145,6 +145,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
     let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
     let grounded = dry(w, feet);
     let mut best = None;
+    let mut approaches = Vec::new();
     for y in [-1, 0, -2, -3, 1, 2, 3, 4] {
         if !water && y > 1 || pinned.is_some_and(|p| p.y != feet.y + y) {
             continue;
@@ -182,7 +183,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                             }
                             let eye = at.bottom_center().add(Vec3::new(0., 1.62, 0.));
                             if water_ray(eye, w, p, reach).is_some() {
-                                best = Some((score, Site { source: p, bank: None, stand: at }));
+                                approaches.push((score, Site { source: p, bank: None, stand: at }));
                             }
                         }
                         continue;
@@ -214,14 +215,33 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                         .count() as i64
                         * 3;
                     let score = cost + yield_penalty + if here { 0 } else { 100 + stand.dist_sqr(feet) };
-                    if best.is_none_or(|(old, _)| score < old) {
-                        best = Some((score, Site { source: p, bank: Some(bank), stand }));
+                    let site = Site { source: p, bank: Some(bank), stand };
+                    if !here {
+                        approaches.push((score, site));
+                    } else if best.is_none_or(|(old, _)| score < old) {
+                        best = Some((score, site));
                     }
                 }
             }
         }
     }
-    best.map(|(_, site)| site)
+    if let Some((_, site)) = best {
+        return Some(site);
+    }
+    // The lip of a lake may be just above the roof of a mine. Bucket
+    // reach from that lip says nothing about getting there from below.
+    // Check exact dry approaches, sharing a bounded budget across sources.
+    approaches.sort_by_key(|entry| entry.0);
+    let mut seen = std::collections::HashSet::new();
+    let mut ctx = crate::path::PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    approaches.into_iter().map(|(_, site)| site)
+        .filter(|site| seen.insert(site.stand)).take(6)
+        .find(|site| crate::path::plan(&ctx, feet, &crate::path::Goal::Block(site.stand), 320).complete)
 }
 
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
@@ -444,6 +464,27 @@ mod tests {
     }
     fn goal() -> Json {
         Json::obj().with("goal", "portal").with("pinnedGather", true).with("allowBreak", true).with("allowPlace", true)
+    }
+
+    #[test]
+    fn bank_visible_to_survey_above_a_mine_must_have_a_dry_route() {
+        let mut sim = setup();
+        sim.world.set(BlockPos::new(-2,63,0), "stone");
+        let source = BlockPos::new(-5,68,1);
+        for x in -8..=8 {
+            for z in -8..=8 {
+                sim.world.set(BlockPos::new(x,68,z),"stone");
+            }
+        }
+        sim.world.set(source,"water[level=0]");
+        let s = sim.snapshot();
+        assert!(hint(&s,&sim.world).is_none());
+        let spring = BlockPos::new(-6,63,0);
+        sim.world.set(spring,"water[level=0]");
+        let plan = hint(&s,&sim.world).expect("reachable spring under the roof");
+        assert_eq!(plan.get("observedAt"), Some(&Json::from(spring.arr())));
+        sim.world.set(spring,"stone");
+        assert!(Casting::default().start(&s,&sim.world,&plan).is_none());
     }
 
     #[test]
