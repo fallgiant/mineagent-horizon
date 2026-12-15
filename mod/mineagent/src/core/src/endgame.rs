@@ -614,11 +614,42 @@ impl Endgame {
         None
     }
 
+    // Horizon exposes the multipart dragon as a root plus hitboxes. The
+    // root's center is not a damageable hitbox. Verify the perched head
+    // and neck against both their network IDs and their measured pose.
+    fn dragon_attack(s: &Snapshot, uuid: &str) -> Option<Step> {
+        let root = s.entity_by_uuid(uuid)?;
+        let fallback = fight(s, "ender_dragon", Some(uuid), None)?;
+        if root.pos.horizontal_length() < 12.
+            && root.pos.y < s.pos.y + 14.
+            && let Some(head) = root.id.checked_add(1).and_then(|id| s.entity(id))
+            && let Some(neck) = root.id.checked_add(2).and_then(|id| s.entity(id))
+            && [head, neck].iter().all(|p| {
+                p.short_kind() == "ender_dragon"
+                    && p.alive
+                    && !p.is_player
+                    && !p.tamed
+                    && !p.custom_named
+                    && p.pos.is_finite()
+            })
+            && (head.pos.sub(root.pos).horizontal_length() - 6.5).abs() < 0.4
+            && (neck.pos.sub(root.pos).horizontal_length() - 5.5).abs() < 0.4
+            && (head.pos.y - root.pos.y + 1.).abs() < 0.5
+            && head.pos.distance(neck.pos) < 1.3
+            && let Some((tool, args)) = fight(s, "ender_dragon", Some(&head.uuid), None)
+        {
+            return Some((tool, args.with("seconds", 6)));
+        }
+        Some(fallback)
+    }
+
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         let attack = if plan.s("kind") == Some("dragon") {
-            Some(fight(s, "ender_dragon", Some(plan.s("uuid")?), None)?)
+            // A dragon can fly out of the client snapshot between planning
+            // and dispatch. Keep surveying the island in that case.
+            Self::dragon_attack(s, plan.s("uuid")?)
         } else {
             None
         };
@@ -1490,6 +1521,46 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn perched_dragon_needs_a_verified_head_instead_of_the_root() {
+        let mut s = player("the_end");
+        s.entities = (288..=290).map(|i| mob("ender_dragon", i)).collect();
+        s.entities[0].pos = Vec3::new(0.9, 65.84, 0.018);
+        s.entities[1].pos = Vec3::new(4.64, 64.84, 5.33);
+        s.entities[2].pos = Vec3::new(4.07, 64.84, 4.51);
+        let (_, args) = Endgame::dragon_attack(&s, "288").unwrap();
+        assert_eq!(args.s("uuid"), Some("289"));
+        assert_eq!(args.i("seconds"), Some(6));
+        s.entities[1].is_player = true;
+        assert_eq!(
+            Endgame::dragon_attack(&s, "288").unwrap().1.s("uuid"),
+            Some("288")
+        );
+        s.entities[1].is_player = false;
+        s.entities[2].pos.z = -4.;
+        assert_eq!(
+            Endgame::dragon_attack(&s, "288").unwrap().1.s("uuid"),
+            Some("288")
+        );
+    }
+
+    #[test]
+    fn missing_dragon_does_not_send_the_bot_back_to_the_rim() {
+        let mut s = player("the_end");
+        s.pos = Vec3::new(83.5, 64., -4.5);
+        let mut w = GridWorld::flat();
+        for x in 60..=84 {
+            for z in -10..=10 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        let (tool, args) = Endgame::default()
+            .next(&s, &w, &hint("dragon").with("uuid", "288"))
+            .unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!(args.i("x").unwrap() < 83);
     }
 
     #[test]
