@@ -284,6 +284,11 @@ def replay(rows, partial=False):
     saved = events.get("cycle_audit",{})
     verdict = events.get("verdict",{})
     restored = events.get("restored",{})
+    damage = restored.get("serverDamage")
+    if isinstance(damage,dict) and damage.get("available") is True and damage.get("method") != "paired_drains":
+        # Older captures filtered body ticks by world age. Even apparently
+        # empty results cannot support a no-damage inference.
+        damage = dict(available=False,reason="legacy_damage_clock_mismatch")
     witness = tracking(events.get("cycle_trace",{}).get("trace",[])) if cycle else None
     counts = Counter(r["event"] for r in rows)
     repeated = [key for key,n in counts.items() if n>1 and key not in ("sample","inventory_gain","cleared_cap")]
@@ -331,7 +336,7 @@ def replay(rows, partial=False):
                 clearedCaps=result.get("clearedCaps"),serverCrystalReceipt=server.get("crystals"),
                 tracking=witness, verifierOutcome=raw, recordedOutcome=verdict.get("outcome"),
                 corroboratedSuppliedWin=raw if not missing else None,
-                milestones=milestones,unverified=missing,serverDamage=restored.get("serverDamage"))
+                milestones=milestones,unverified=missing,serverDamage=damage)
 
 
 def read(path, replay_mode=False):

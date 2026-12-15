@@ -116,6 +116,16 @@ def wrapper(cycle="one_cycle"):
 
 
 class Replay(unittest.TestCase):
+    def test_legacy_empty_damage_is_unverified_without_changing_cycle_score(self):
+        rows=wrapper()
+        restored=next(row for row in rows if row["event"]=="restored")
+        restored["serverDamage"]=dict(available=True,scope="setup_to_stop",records=[])
+        replay=report.replay(rows)
+        self.assertEqual(replay["serverDamage"],dict(available=False,reason="legacy_damage_clock_mismatch"))
+        self.assertEqual(replay["corroboratedSuppliedWin"],"one_cycle")
+        restored["serverDamage"]["method"]="paired_drains"
+        self.assertEqual(report.replay(rows)["serverDamage"],restored["serverDamage"])
+
     def test_zero_and_one_and_conventional(self):
         for mode in ("zero_cycle","one_cycle","supplied_end_win"):
             rows=wrapper(mode)
