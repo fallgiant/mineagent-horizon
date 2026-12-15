@@ -1613,7 +1613,11 @@ impl CraftJob {
 
 // ------------------------------------------------------------------ the lane
 
+mod split;
+pub(crate) use split::split_sites;
+
 pub enum Work {
+    Split(Box<split::Pair>),
     Craft(CraftJob),
     Station(StationJob),
 }
@@ -1655,7 +1659,13 @@ impl Workshop {
         }
         let work = match tool {
             "crafting.craft" => Work::Craft(CraftJob::start(s, world, args)?),
-            "furnace.smelt" => Work::Station(StationJob::smelt(s, args)?),
+            "furnace.smelt" => {
+                let job = StationJob::smelt(s, args)?;
+                match split::Pair::start(s, world, args, &job) {
+                    Some(pair) => Work::Split(Box::new(pair)),
+                    None => Work::Station(job),
+                }
+            }
             "station.open" => Work::Station(StationJob::open(s, args)?),
             "station.leave" => Work::Station(StationJob::leave(s, args, &self.ledger, self.last_station.clone())?),
             _ => return Err(("unsupported_job".into(), tool.to_string())),
@@ -1671,6 +1681,7 @@ impl Workshop {
     pub fn status(&self, s: &Snapshot) -> Json {
         match &self.active {
             None => Json::obj().with("active", false).with("ownedStations", self.ledger.to_json()),
+            Some((id, Work::Split(pair))) => pair.status(s, &self.ledger).with("job", id.as_str()),
             Some((id, Work::Craft(c))) => c.status(s).with("job", id.as_str()),
             Some((id, Work::Station(st))) => st.status(s, &self.ledger).with("job", id.as_str()),
         }
@@ -1679,6 +1690,7 @@ impl Workshop {
     pub fn cancel(&mut self, s: &Snapshot, reason: &str) -> Option<(String, Json)> {
         let (id, work) = self.active.take()?;
         let r = match work {
+            Work::Split(pair) => pair.failure(s, &self.ledger, reason),
             Work::Craft(mut c) => c.cancel(s, &self.ledger, reason),
             Work::Station(mut st) => st.cancel(s, &self.ledger, reason),
         };
@@ -1702,6 +1714,8 @@ impl Workshop {
             Some(kind) => *kind == m.kind,
             None => match work {
                 Work::Craft(_) => m.is_crafting(),
+                Work::Split(pair) => m.kind == "minecraft:furnace"
+                    || pair.active().staging_until > 0 && m.kind == "inventory",
                 Work::Station(st) => m.kind == st.station
                     || st.station == TABLE && m.kind == "minecraft:crafting"
                     || st.staging_until > 0 && m.kind == "inventory"
@@ -1749,6 +1763,17 @@ impl Workshop {
         let mut out = Outcome { controls: None, events: Vec::new(), finished: None };
         let Some((id, work)) = &mut self.active else { return out };
         let step = match work {
+            Work::Split(pair) => {
+                let step = pair.tick(s, world, &mut self.ledger);
+                if let Some(p) = pair.active().pos {
+                    self.last_station = Some((p, pair.active().station.clone()));
+                }
+                if let Step::Done(ok, result) = &step {
+                    out.events.push((if *ok { "furnace_completed" } else { "furnace_failed" }.into(), result.clone()));
+                    if result.b("cleanupComplete") == Some(true) { self.last_station = None; }
+                }
+                step
+            }
             Work::Craft(c) => {
                 let st = c.tick(s, world, &mut self.ledger);
                 out.events.append(&mut c.events);
@@ -2840,6 +2865,138 @@ mod tests {
         assert_eq!(r.s("phase"), Some("cleaned"));
         assert!(b.stations.is_empty());
         assert!(!b.furnaces.contains_key(&BlockPos::new(-2, 64, 0)), "the borrowed furnace was never opened");
+    }
+
+    fn split_bench() -> (Bench, Json) {
+        let (mut b, a) = mixed_iron_bench();
+        b.sim.give(0, "minecraft:furnace", 2);
+        b.sim.give(2, "minecraft:birch_planks", 8);
+        b.sim.give(3, "minecraft:iron_ingot", 2);
+        (b, a.with("splitFurnace", true).with("fastStart", true).with("freshWorld", true)
+            .with("count", 8).with("fuel", "birch_planks"))
+    }
+
+    #[test]
+    fn split_furnace_overlaps_four_each_and_recovers_exact_inventory() {
+        let (mut b, a) = split_bench();
+        let mut ws = Workshop::default();
+        let sites = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+        start(&mut b, &mut ws, "furnace.smelt", a).unwrap();
+        let mut paired = false;
+        for _ in 0..1300 {
+            let out = ws.tick(&b.snapshot(), &b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+            paired |= sites.iter().all(|p| b.furnaces.get(p).is_some_and(|f|
+                f.1 > 0 && f.0[0].as_ref().is_some_and(|it| it.count == 4)));
+            if let Some((_, ok, r)) = out.finished {
+                assert!(ok && paired, "{r}");
+                assert_eq!(r.b("splitFurnace"), Some(true));
+                assert_eq!(r.i("collectedOutput"), Some(8));
+                assert_eq!(r.i("requestedOutput"), Some(8));
+                assert_eq!(r.b("cleanupComplete"), Some(true));
+                let s = b.snapshot();
+                for (item, count) in [("iron_ingot",10),("raw_iron",0),("birch_planks",2),("stick",2),("furnace",2)] {
+                    assert_eq!(s.count(item), count, "{item}");
+                }
+                assert!(b.stations.is_empty() && b.furnaces.is_empty() && s.menu.is_none());
+                return;
+            }
+        }
+        panic!("split furnace timed out: {}", ws.status(&b.snapshot()));
+    }
+
+    #[test]
+    fn split_furnace_falls_back_before_placement_when_not_eligible() {
+        for reason in ["fastStart", "freshWorld", "splitFurnace", "cleanupAfter", "privateFurnace",
+            "station", "health", "fuel", "site"] {
+            let (mut b, mut a) = split_bench();
+            match reason {
+                "station" => b.sim.give(0, "minecraft:furnace", 1),
+                "health" => b.sim.health = 12.,
+                "fuel" => { b.sim.give(6, "minecraft:coal", 1); a.set("fuel", "coal"); }
+                "site" => {
+                    let [_, p] = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+                    b.sim.world.set(p, "water");
+                }
+                flag => a.set(flag, false),
+            }
+            let mut ws = Workshop::default();
+            start(&mut b, &mut ws, "furnace.smelt", a).unwrap();
+            assert!(matches!(ws.active, Some((_, Work::Station(_)))), "{reason}");
+            assert!(b.stations.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_furnace_recovers_first_on_blocked_second_site_without_claiming_eight() {
+        let (mut b, a) = split_bench();
+        let mut ws = Workshop::default();
+        let [first, second] = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+        start(&mut b, &mut ws, "furnace.smelt", a).unwrap();
+        for _ in 0..1200 {
+            if b.furnaces.get(&first).is_some_and(|f| f.1 > 0) && b.screen.is_none() {
+                b.sim.world.set(second, "stone");
+            }
+            let out = ws.tick(&b.snapshot(), &b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+            if let Some((_, ok, result)) = out.finished {
+                assert!(!ok && result.b("cleanupComplete") == Some(true), "{result}");
+                assert_eq!(result.i("collectedOutput"), Some(4));
+                assert_eq!(b.snapshot().count("furnace"), 2);
+                assert!(b.stations.is_empty() && ws.ledger.owned.is_empty());
+                return;
+            }
+        }
+        panic!("partial recovery timed out");
+    }
+
+    #[test]
+    fn split_furnace_damage_closes_second_and_preserves_both_receipts() {
+        let (mut b, a) = split_bench();
+        let mut ws = Workshop::default();
+        let sites = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+        start(&mut b, &mut ws, "furnace.smelt", a).unwrap();
+        for _ in 0..250 {
+            if b.furnaces.get(&sites[1]).is_some_and(|f| f.1 > 0) {
+                b.sim.health = 12.;
+                let close = ws.tick(&b.snapshot(), &b.sim.world).controls.unwrap();
+                assert_eq!(close.actions, vec![Action::CloseScreen]);
+                assert!(close.inventory.is_empty());
+                b.step(&close);
+                let s = b.snapshot();
+                let (_,ok,result) = ws.tick(&s, &b.sim.world).finished.unwrap();
+                assert!(!ok && result.b("cleanupComplete") == Some(false));
+                assert!(sites.into_iter().all(|p| ws.ledger.owns(&s.dimension,p)));
+                assert!(s.menu.is_none() && b.stations.len()==2);
+                return;
+            }
+            let out = ws.tick(&b.snapshot(), &b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+        }
+        panic!("second furnace never started");
+    }
+
+    #[test]
+    fn split_furnace_rejects_replaced_first_station_before_another_click() {
+        let (mut b, a) = split_bench();
+        let mut ws = Workshop::default();
+        let [first, second] = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+        start(&mut b, &mut ws, "furnace.smelt", a).unwrap();
+        for _ in 0..250 {
+            if b.furnaces.get(&second).is_some_and(|f| f.1 > 0) {
+                b.updates.push((first, "minecraft:air".into()));
+                b.updates.push((first, "minecraft:furnace".into()));
+                let out = ws.tick(&b.snapshot(), &b.sim.world);
+                let (_,ok,r) = out.finished.unwrap();
+                assert!(!ok && r.b("cleanupComplete") == Some(false));
+                assert!(out.controls.unwrap_or_default().inventory.is_empty());
+                assert_eq!(b.stations.len(),2);
+                return;
+            }
+            let out = ws.tick(&b.snapshot(), &b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+        }
+        panic!("second furnace never started");
     }
 
     fn mixed_iron_bench() -> (Bench, Json) {
