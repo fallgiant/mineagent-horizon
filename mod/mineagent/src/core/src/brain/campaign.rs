@@ -1426,6 +1426,15 @@ impl Brain {
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
+        } else if allow_break && stage.b("freshWorld") == Some(true)
+            && next.s("kind") == Some("scout") && ids.iter().any(|id| id.ends_with("_log"))
+            && self.nav_task.is_none() && self.mission.is_none()
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && let Some(m) = super::canopy::trunk_step(s, w, &ids)
+        {
+            goal = Goal::Block(m.to);
+            return_step = Some(m);
+            strategy = "leave_canopy";
         } else if !food_search && !seek_lake && ids.iter().any(|id| id.ends_with("_log"))
             && origin.y >= 48 && !buried(w, origin)
             && let Some(p) = c.forage.tree_waypoint(s, w, &ids, span,
