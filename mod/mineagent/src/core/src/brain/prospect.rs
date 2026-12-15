@@ -38,11 +38,11 @@ fn seams(
                 if (37..=110).contains(&d)
                     && p.y > w.min_y() + 4
                     && p.y < w.max_y()
+                    // Successive stairs overlap earlier surveys. Exclude
+                    // rejected cells before fetching their block state.
+                    && recent.iter().all(|q| q.dist_sqr(p) > 36)
                     && w.block(p)
                         .is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable())
-                    // Rejected ore must neither crowd out a new seam in the
-                    // bounded heap nor inflate its connected-vein bonus.
-                    && recent.iter().all(|q| q.dist_sqr(p) > 36)
                 {
                     ore.push((d, p));
                     if ore.len() > ORE_LIMIT {
@@ -232,7 +232,13 @@ pub(super) fn unvisited_route(
                         .filter(|&&p| p != origin)
                         .all(|p| p.dist_sqr(to) > 4);
                     let new_column = recent.iter().all(|p| p.x != to.x || p.z != to.z);
-                    let rank = (i, new_column, cuts > 0);
+                    // A descent reaches a new layer even on open steps.
+                    // On level ground prefer a fresh face to a return tunnel.
+                    let rank = (
+                        i,
+                        new_column,
+                        if descend { -cuts } else { i32::from(cuts > 0) },
+                    );
                     if fresh && fallback.is_none_or(|(v, _, _)| rank > v) {
                         fallback = Some((rank, to, descend));
                     }
@@ -378,6 +384,35 @@ mod tests {
         let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 0).unwrap();
         assert_eq!(mode, "prospect_level");
         assert!(goal.is_in_goal(BlockPos::new(3, 16, 0)));
+    }
+
+    #[test]
+    fn blind_stair_prefers_fewer_cuts_at_equal_depth() {
+        let mut sim = miner();
+        for i in 1..=3 {
+            for dy in 0..=2 {
+                sim.world.set(BlockPos::new(0, 64 - i + dy, i), "air");
+            }
+        }
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 0).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(0, 60, 4)));
+    }
+
+    #[test]
+    fn overlapping_survey_skips_world_reads_inside_previous_radius() {
+        struct Probe(BlockPos);
+        impl BlockView for Probe {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                assert!(self.0.dist_sqr(p) > 36, "redundant read at {p:?}");
+                None
+            }
+        }
+        let origin = BlockPos::new(813, 58, 731);
+        let previous = BlockPos::new(813, 62, 735);
+        let world = Probe(previous);
+        let ctx = PathContext::new(&world, &|_| None);
+        assert!(seams(&ctx, origin, IRON, &[previous, origin]).is_empty());
     }
 
     #[test]
