@@ -67,15 +67,19 @@ fn feed(game: &Game<'_>) {
     for c in game.crystals.iter() {
         crystals.push((c.id, [c.position.x,c.position.y,c.position.z]));
     }
-    // Use only the eye's network position, never its target or client-side
-    // extrapolation. Integrated games also have a remote connection.
+    // On a connected client use only the last position sent by the server.
+    // A local level without a network connection owns its eye positions.
+    // Do not substitute client prediction when a remote has lost an id.
     let mut eyes = ::std::vec::Vec::new();
-    if let Some(remote) = game.remote.as_ref() {
-        for (id, _, velocity, _) in game.end.eyes_tracked() {
-            if let Some(("minecraft:eye_of_ender", position)) = remote.tracked_entity(id as i32) {
-                eyes.push((id, position, velocity));
-            }
-        }
+    for (id, local, velocity, _) in game.end.eyes_tracked() {
+        let position = match game.remote.as_ref() {
+            Some(remote) => match remote.tracked_entity(id as i32) {
+                Some(("minecraft:eye_of_ender", position)) => position,
+                _ => continue,
+            },
+            None => local,
+        };
+        eyes.push((id, position, velocity));
     }
     let mut players = ::std::vec::Vec::new();
     for (id, name) in game.remote_player_names() {
