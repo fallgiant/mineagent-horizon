@@ -331,3 +331,5 @@ The [conventional portal rerun](results/portal-visible.jsonl) on 0a85e14223fa re
 [Early shearing trials 11–13](results/early-shears.jsonl) include two failures on d11fa8d622c0 and one pass on 87fa2afa19bf. The latter collected five wool from two sheep. A single pass after the tracking change does not establish repeatability.
 
 The first [supplied underground cooling trial](results/deep-lake.jsonl) on 87fa2afa19bf followed the mine down to Y−54, cooled a lava source at Y−55 and picked up one obsidian by tick 721. This trial preceded the independent server damage and mining statistic checks. Ten obsidian and portal transit still need separate verification.
+
+The [ten-source trial](results/deep-lake.jsonl) on 87fa2afa19bf recorded ten distinct cooled blocks and inventory gains between ticks 738 and 2,629. The server counted ten obsidian mined and zero damage. The supplied test ended after pickup. This verifies collection on the prepared 2×5 lava pool, not finding the pool in an unassisted run or completing a portal in the same trial.
