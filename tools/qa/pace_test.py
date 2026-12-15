@@ -19,7 +19,59 @@ def analyze(*events, top=5):
     return pace.analyze(map(json.dumps, events), top)
 
 
+def smelt(t, stock, step=1, count=2, output="minecraft:iron_ingot", **fields):
+    inv = {} if stock == 0 else {"minecraft:iron_ingot": stock}
+    return sample(t, phase="smelting", steps=step, strategy="stone_stair",
+                  inventory=inv if stock is not None else None,
+                  next=dict(kind="smelt", arguments=dict(output=output, count=count)), **fields)
+
+
 class Pace(unittest.TestCase):
+    def test_iron_spans_and_back_to_back_jobs(self):
+        run = analyze(smelt(2, 10), smelt(13, 11), smelt(24, 12, 2, 1), smelt(34, 13, 2, 1),
+                      sample(36, phase="crafting", inventory={"minecraft:iron_ingot": 5}), top=1)
+        report = run["smelting"]
+        self.assertEqual(report["ironBatches"], 2)
+        self.assertEqual(report["requestedIron"], 3)
+        self.assertEqual(report["nominalIronSeconds"], 30)
+        self.assertEqual(report["sampleSpanSeconds"], 21)
+        self.assertEqual(report["estimatedOccupiedSeconds"], 34)
+        self.assertEqual(report["ironGainsWithin"], 2)
+        self.assertEqual(report["ironGainsAtExit"], 1)
+        self.assertEqual(len(report["longest"]), 1)
+        self.assertEqual(report["longest"][0]["exitIronDelta"], 1)
+        span = run["samePhase"][0]
+        self.assertEqual(span["nextKind"], "smelt")
+        self.assertNotIn("strategy", span)
+        self.assertNotIn("destination", span)
+
+    def test_open_smelt_and_missing_inventory(self):
+        run = analyze(smelt(1, 0), smelt(9, None), smelt(12, 1),
+                      dict(event="death", seconds=14), smelt(30, 9), smelt(31, 10))
+        report = run["smelting"]
+        self.assertEqual(report["openTails"], 2)
+        self.assertEqual(report["sampleSpanSeconds"], 12)
+        self.assertEqual(report["estimatedOccupiedSeconds"], 0)
+        self.assertEqual(report["ironGainsWithin"], 1)
+        self.assertEqual(report["ironGainsAtExit"], 0)
+        self.assertEqual(report["longest"][0]["missingInventoryPairs"], 2)
+        self.assertIsNone(report["longest"][0]["estimatedOccupiedSeconds"])
+
+    def test_stale_smelt_and_unrelated_food(self):
+        stale = dict(kind="smelt", arguments=dict(output="minecraft:iron_ingot", count=50))
+        run = analyze(sample(1, next=stale), sample(2, phase="smelting", lastNext=stale),
+                      smelt(3, 0, output="minecraft:cooked_beef"), sample(10, inventory={"minecraft:iron_ingot": 4}))
+        report = run["smelting"]
+        self.assertEqual(report["unclassifiedSamples"], 1)
+        self.assertEqual(report["batches"], 1)
+        self.assertEqual(report["ironBatches"], 0)
+        self.assertEqual(report["ironGainsAtExit"], 0)
+        self.assertEqual(report["estimatedOccupiedSeconds"], 7)
+        self.assertEqual(report["sampleSpanSeconds"], 0)
+        self.assertEqual(analyze(smelt(1, 1, count=False))["outcome"], "invalid")
+        self.assertEqual(analyze(smelt(1, 1), smelt(2, -2))["outcome"], "invalid")
+
+
     def test_progress_and_top(self):
         run = analyze(sample(1), sample(5), sample(6, position=[1, 0, 0]),
                       sample(8, navigation=dict(state="moving", index=2)),

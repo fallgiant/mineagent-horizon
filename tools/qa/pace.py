@@ -4,6 +4,12 @@ Times are audit seconds, including startup. Milestones are first observations
 (resumes may inherit inventory). Spans require matching consecutive samples,
 so they are estimates, not proof of a stuck bot. A leg is a change of observed
 strategy/destination in exploration. Outcome labels only describe log events.
+Smelting uses current phase and next.kind. Sample span measures elapsed
+time between first and last matching samples. Estimated occupied time
+extends through the next campaign sample, excluding open tails. Positive
+inventory changes are observations, not proof of production. Exit deltas
+can include subsequent crafts. Nominal cook time assumes 10 s per requested
+iron ingot in a regular furnace at 20 TPS, even for unfinished requests.
 Use credits_report for verification. Groups rank by mean longest step plateau.
 """
 import argparse
@@ -24,17 +30,88 @@ def rank(rows, entry, field, limit):
     del rows[limit:]
 
 
+def smelt_key(e):
+    if e.get("phase") != "smelting":
+        return None
+    task = e.get("next") or {}
+    if task.get("kind") != "smelt":
+        return None
+    args = task.get("arguments") or {}
+    count = args.get("count")
+    if count is not None and (type(count) is not int or count < 1):
+        raise ValueError
+    return e.get("steps"), args.get("input"), args.get("output"), args.get("fuel"), count
+
+
+def iron_delta(before, after):
+    if not all(isinstance(e.get("inventory"), dict) for e in (before, after)):
+        return None
+    counts = [e["inventory"].get("minecraft:iron_ingot", 0) for e in (before, after)]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise ValueError
+    return counts[1] - counts[0]
+
+
 def analyze(lines, top=5):
     marks = {}
     spans = {name: [] for name in ("sameSteps", "samePhase", "stationaryNavigation")}
     run = dict(origin="unknown", version="unknown", outcome="unfinished", milestones=marks,
                samples=0, deaths=0, healthLost=0, minHealth=None, drops=[], legs=0,
                repeatedLegs=[], legLimitReached=False, **spans)
+    smelt = run["smelting"] = dict(batches=0, unclassifiedSamples=0, openTails=0,
+                                   sampleSpanSeconds=0, estimatedOccupiedSeconds=0,
+                                   ironBatches=0, unknownIronCounts=0, requestedIron=0, nominalIronSeconds=0,
+                                   ironGainsWithin=0, ironGainsAtExit=0, longest=[])
+    batch = None
     starts = {}
     legs = Counter()
     last_leg = previous = None
     last_time = 0
     invalid = False
+
+    def observe_smelt(e):
+        nonlocal batch
+        key = smelt_key(e) if e is not None else None
+        if e and e.get("phase") == "smelting" and not key:
+            smelt["unclassifiedSamples"] += 1
+        if batch:
+            same = key == batch["key"]
+            if e and batch["iron"]:
+                delta = iron_delta(previous, e)
+                if delta is None:
+                    batch["missingInventoryPairs"] += 1
+                elif same:
+                    batch["ironGainsWithin"] += max(0, delta)
+                else:
+                    batch["exitIronDelta"] = delta
+            if same:
+                batch["samples"] += 1
+                return
+            span_sec = previous["seconds"] - batch["start"]
+            estimate = e["seconds"] - batch["start"] if e else None
+            batch.pop("key")
+            batch.update(sampleSpanSeconds=round(span_sec, 3),
+                         estimatedOccupiedSeconds=round(estimate, 3) if e else None)
+            smelt["batches"] += 1
+            smelt["sampleSpanSeconds"] += span_sec
+            if e:
+                smelt["estimatedOccupiedSeconds"] += estimate
+            else:
+                smelt["openTails"] += 1
+            if batch["iron"]:
+                smelt["ironBatches"] += 1
+                smelt["unknownIronCounts"] += int(batch["count"] is None)
+                smelt["requestedIron"] += batch["count"] or 0
+                smelt["ironGainsWithin"] += batch["ironGainsWithin"]
+                smelt["ironGainsAtExit"] += max(0, batch["exitIronDelta"] or 0)
+            rank(smelt["longest"], batch, "sampleSpanSeconds", top)
+            batch = None
+        if key:
+            step, source, output, fuel, count = key
+            batch = dict(key=key, start=e["seconds"], samples=1, steps=step, input=source,
+                         output=output, fuel=fuel, count=count, position=e.get("position"),
+                         iron=output in ("minecraft:iron_ingot", "iron_ingot"),
+                         ironGainsWithin=0, exitIronDelta=None, missingInventoryPairs=0)
 
     def span(name, key, event):
         old, start = starts.get(name, (None, None))
@@ -43,13 +120,16 @@ def analyze(lines, top=5):
                 nav = start.get("navigation") or {}
                 entry = dict(start=start["seconds"], seconds=round(previous["seconds"]-start["seconds"], 3),
                              phase=start.get("phase"), steps=start.get("steps"), dimension=start.get("dimension"),
-                             position=start.get("position"), strategy=start.get("strategy"),
-                             destination=start.get("destination"), reason=nav.get("lastReason"))
+                             position=start.get("position"), reason=nav.get("lastReason"),
+                             nextKind=(start.get("next") or {}).get("kind"))
+                if start.get("phase") == "exploring":
+                    entry.update(strategy=start.get("strategy"), destination=start.get("destination"))
                 rank(spans[name], entry, "seconds", top)
             starts[name] = (key, event if key is not None else None)
 
     def boundary():
         nonlocal previous, last_leg
+        observe_smelt(None)
         for name in spans:
             span(name, None, None)
         previous = last_leg = None
@@ -91,6 +171,8 @@ def analyze(lines, top=5):
             if kind != "campaign":
                 continue
 
+            if e.get("next") is not None and not isinstance(e["next"], dict):
+                raise ValueError
             dim, phase, steps = e.get("dimension"), e.get("phase"), e.get("steps")
             if previous and (previous.get("dimension") != dim or previous.get("respawns") != e.get("respawns")):
                 boundary()
@@ -118,6 +200,7 @@ def analyze(lines, top=5):
             if phase == "exploring" and e.get("destination") is not None:
                 leg = (dim, e.get("strategy"), tuple(e["destination"]))
                 hash(leg)
+            observe_smelt(e)
             span("sameSteps", steps, e)
             span("samePhase", phase, e)
             span("stationaryNavigation", (pos, steps, phase, nav.get("index"), nav.get("blocksBroken"))
@@ -138,6 +221,9 @@ def analyze(lines, top=5):
     boundary()
     if invalid:
         run["outcome"] = "invalid"
+    smelt["nominalIronSeconds"] = smelt["requestedIron"] * 10
+    for name in ("sampleSpanSeconds", "estimatedOccupiedSeconds"):
+        smelt[name] = round(smelt[name], 3)
     run["seconds"] = last_time
     run["repeatVisits"] = None if run["legLimitReached"] else run["legs"]-len(legs)
     run["healthLost"] = round(run["healthLost"], 3)
@@ -179,6 +265,10 @@ def report(paths, top=5):
         group["repeatVisits"] = stats([r["repeatVisits"] for r in measured if r["repeatVisits"] is not None])
         for name in ("minHealth", "healthLost", "deaths"):
             group[name] = stats([r[name] for r in measured if name == "deaths" or r["minHealth"] is not None])
+        group["smelting"] = {name: stats([r["smelting"][name] for r in measured])
+                             for name in ("batches", "sampleSpanSeconds", "estimatedOccupiedSeconds",
+                                          "ironBatches", "requestedIron", "ironGainsWithin",
+                                          "ironGainsAtExit", "openTails")}
         summary.append(group)
     summary.sort(key=lambda g: (g["origin"], g["outcome"], -(g["sameSteps"]["mean"] or 0)))
     return dict(groups=summary, runs=runs)
