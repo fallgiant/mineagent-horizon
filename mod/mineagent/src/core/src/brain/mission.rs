@@ -20,6 +20,7 @@ pub(super) struct Mission {
     job: Option<String>,
     phase: &'static str,
     safe_ticks: u32,
+    pickup_until: Option<u64>,
     alcove: Option<(BlockPos, BlockPos)>,
 }
 
@@ -116,6 +117,7 @@ impl Brain {
             job: None,
             phase: "planning",
             safe_ticks: 0,
+            pickup_until: None,
             alcove: None,
         };
         let status = mission.status();
@@ -220,6 +222,36 @@ impl Brain {
         }
         None
     }
+    fn retry_pickup(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos) {
+        let Some(drop) = s.entities.iter()
+            .filter(|d| is_drop_near(d, &[p]) && d.pos.distance_sqr(p.center()) <= 2.25
+                && d.pos.distance_sqr(s.pos) < 25.)
+            .min_by(|a,b| a.pos.distance_sqr(p.center()).total_cmp(&b.pos.distance_sqr(p.center())))
+        else { return };
+        let goal = pickup_position(w, drop.pos);
+        if goal == s.feet() || w.block(goal.down()).is_none_or(|b| !b.standable() || b.falls)
+            || [goal, goal.up()].into_iter().any(|q| {
+                w.block(q).is_none_or(|b| !b.passable() || b.is_water())
+            })
+        {
+            return;
+        }
+        self.nav.start(
+            Goal::Block(goal),
+            NavSettings {
+                allow_break: false,
+                allow_place: false,
+                allow_water: false,
+                allow_parkour: false,
+                allow_sprint: false,
+                max_fall: 1,
+                max_nodes: 256,
+                ..Default::default()
+            },
+        );
+        self.nav_task = Some(NavTask::Goto);
+    }
+
     fn advance(
         &mut self,
         m: &mut Mission,
@@ -252,6 +284,20 @@ impl Brain {
             }
             m.job = None;
         }
+        if let Some(until) = m.pickup_until {
+            let collected =
+                m.next
+                    .get("verify")
+                    .and_then(Json::as_array)
+                    .is_some_and(|conditions| {
+                        evaluate(s, w, &self.events, conditions)
+                            .is_ok_and(|j| j.b("passed") == Some(true))
+                    });
+            if collected || s.millis >= until {
+                self.nav.stop();
+                self.nav_task = None;
+            }
+        }
         if self.nav_task.is_some() {
             // Let an unfinished route resume once the food bar changes.
             if s.food <= 14
@@ -275,6 +321,7 @@ impl Brain {
             }
             m.waypoints.pop_front();
         }
+        let mut replanned = None;
         if let Some(conditions) = m.next.get("verify").and_then(Json::as_array) {
             if evaluate(s, w, &self.events, conditions)
                 .map_or(true, |j| j.b("passed") != Some(true))
@@ -284,10 +331,64 @@ impl Brain {
                     m.next_check = s.millis + 200;
                     return None;
                 }
-                return Some("verification_failed");
+                if m.args.b("pinnedGather") != Some(true) || m.next.s("kind") != Some("gather") {
+                    return Some("verification_failed");
+                }
+                let Some(p) = m.observed else {
+                    return Some("verification_failed");
+                };
+                let Some(block) = w.block(p) else {
+                    return Some("verification_failed");
+                };
+                if block.is_air() {
+                    // The source vanished. Keep checking inventory after the
+                    // ordinary pickup controller gives up, and allow one
+                    // short dry approach to a late drop in the mined cell.
+                    if m.pickup_until.is_none() {
+                        m.pickup_until = Some(s.millis + 3000);
+                        self.retry_pickup(s, w, p);
+                        m.phase = "checking_pickup";
+                        m.next_check = s.millis + 200;
+                        return None;
+                    }
+                    if m.safe_ticks < 12 {
+                        m.safe_ticks += 1;
+                        m.next_check = s.millis + 200;
+                        return None;
+                    }
+                } else if m
+                    .next
+                    .get("arguments")
+                    .and_then(|a| a.get("blocks"))
+                    .and_then(Json::as_array)
+                    .is_some_and(|ids| {
+                        ids.iter()
+                            .filter_map(Json::as_str)
+                            .any(|id| inventory::normalize(id) == inventory::normalize(&block.id))
+                    })
+                {
+                    self.mining.defer(s, p, block.id);
+                } else {
+                    return Some("verification_failed");
+                }
+                // End the failed pin before selecting a new one. Never
+                // substitute a block inside an active mining task or report
+                // the old inventory condition as verified.
+                let view = self.mining.survey(s, w);
+                let alternative = crate::progression::plan(s, &view, &self.events, &m.args);
+                let next = alternative.get("next");
+                if !next.is_some_and(|n| {
+                    n.s("kind") == Some("gather") && n.get("observedAt") != m.next.get("observedAt")
+                }) {
+                    return Some("verification_failed");
+                }
+                self.event("mission_gather_replanned", m.next.clone());
+                replanned = Some(alternative);
+            } else {
+                self.event("mission_step_verified", m.next.clone());
             }
-            self.event("mission_step_verified", m.next.clone());
         }
+        m.pickup_until = None;
         m.next = Json::Null;
         m.safe_ticks = 0;
         m.step_deadline = 0;
@@ -328,8 +429,15 @@ impl Brain {
         let mut travel = m.patrol;
         if !m.patrol || urgent {
             let food = Json::obj().with("goal", "food");
-            let plan =
-                crate::progression::plan(s, w, &self.events, if urgent { &food } else { &m.args });
+            let args = if urgent { &food } else { &m.args };
+            let plan = if let Some(plan) = replanned.filter(|_| !urgent) {
+                plan
+            } else if args.b("pinnedGather") == Some(true) {
+                let view = self.mining.survey(s, w);
+                crate::progression::plan(s, &view, &self.events, args)
+            } else {
+                crate::progression::plan(s, w, &self.events, args)
+            };
             if plan.b("complete") == Some(true) {
                 travel = true;
             } else {
@@ -397,6 +505,7 @@ impl Brain {
                     }) {
                         return Some("source_changed");
                     }
+                    self.mining.reset_progress();
                     self.nav.start(
                         Goal::GetTo(p),
                         NavSettings {
@@ -535,6 +644,148 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    fn pinned_iron(extra: bool) -> (Brain, Sim, Json, BlockPos) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "stone_pickaxe", 1);
+        let first = BlockPos::new(2, 64, 0);
+        sim.world.set(first, "iron_ore");
+        if extra {
+            sim.world.set(BlockPos::new(0, 64, 3), "iron_ore");
+        }
+        let args = Json::obj()
+            .with("goal", "resource")
+            .with("item", "raw_iron")
+            .with("pinnedGather", true)
+            .with("allowBreak", true);
+        let mut brain = Brain::new("test", "epoch".into());
+        brain.mission_start(&args, &sim.snapshot(), &sim.world);
+        brain.mission_tick(&sim.snapshot(), &sim.world);
+        assert_eq!(brain.mission.as_ref().unwrap().observed, Some(first));
+        // Simulate a finished navigation task and exhausted ordinary
+        // verification grace, without injecting success or inventory.
+        brain.nav_task = None;
+        brain.nav.stop();
+        brain.mission.as_mut().unwrap().safe_ticks = 8;
+        sim.tick = 60;
+        (brain, sim, args, first)
+    }
+
+    #[test]
+    fn failed_pin_replans_another_verified_candidate_across_missions_then_expires() {
+        let (mut brain, mut sim, args, first) = pinned_iron(true);
+        let other = BlockPos::new(0, 64, 3);
+        brain.mission_tick(&sim.snapshot(), &sim.world);
+        assert_eq!(brain.mission.as_ref().unwrap().observed, Some(other));
+        assert!(
+            brain
+                .events
+                .events
+                .iter()
+                .all(|e| e.kind != "mission_step_verified")
+        );
+        assert_eq!(brain.mission.as_ref().unwrap().steps, 2);
+        for (tick, expected) in [(80, other), (400, first)] {
+            sim.tick = tick;
+            let s = sim.snapshot();
+            brain.end_mission("cancelled", &s);
+            brain.mission_start(&args, &s, &sim.world);
+            brain.mission_tick(&s, &sim.world);
+            assert_eq!(brain.mission.as_ref().unwrap().observed, Some(expected));
+        }
+    }
+
+    #[test]
+    fn no_alternative_reports_failure_and_cooldown_preserves_terrain() {
+        let (mut brain, sim, _, p) = pinned_iron(false);
+        let s = sim.snapshot();
+        brain.mission_tick(&s, &sim.world);
+        assert_eq!(
+            brain.mission_status().s("phase"),
+            Some("verification_failed")
+        );
+        let muted = brain.mining.survey(&s, &sim.world).block(p).unwrap();
+        assert!(muted.standable() && !muted.breakable());
+        assert!(sim.world.block(p).unwrap().breakable());
+        let mut changed = sim.world.clone();
+        changed.set(p, "coal_ore");
+        assert!(
+            brain
+                .mining
+                .survey(&s, &changed)
+                .block(p)
+                .unwrap()
+                .breakable()
+        );
+    }
+
+    #[test]
+    fn delayed_pickup_verifies_before_another_pin_or_exploration() {
+        let (mut brain, mut sim, _, p) = pinned_iron(true);
+        sim.world.set(p, "air");
+        sim.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:item".into(),
+            alive: true,
+            pos: p.bottom_center(),
+            ..Default::default()
+        });
+        brain.mission_tick(&sim.snapshot(), &sim.world);
+        assert_eq!(brain.mission_status().s("phase"), Some("checking_pickup"));
+        assert!(matches!(brain.nav_task, Some(NavTask::Goto)));
+        assert!(
+            !brain.nav.settings.allow_break
+                && !brain.nav.settings.allow_place
+                && !brain.nav.settings.allow_water
+        );
+        sim.tick += 5;
+        sim.give(1, "raw_iron", 1);
+        brain.mission_tick(&sim.snapshot(), &sim.world);
+        assert_eq!(brain.mission_status().s("phase"), Some("completed"));
+        assert!(brain.nav_task.is_none());
+        assert_eq!(
+            brain
+                .events
+                .events
+                .iter()
+                .filter(|e| e.kind == "mission_step_verified")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn missing_drop_replans_without_suppressing_the_next_ore() {
+        let (mut brain, mut sim, _, p) = pinned_iron(true);
+        sim.world.set(p, "air");
+        for _ in 0..6 {
+            brain.mission_tick(&sim.snapshot(), &sim.world);
+            sim.tick += 5;
+        }
+        assert_eq!(brain.mission.as_ref().unwrap().observed, Some(BlockPos::new(0, 64, 3)));
+        assert!(brain.events.events.iter().all(|e| e.kind != "mission_step_verified"));
+        assert_eq!(sim.snapshot().count("raw_iron"), 0);
+    }
+
+    #[test]
+    fn missing_drop_has_bounded_grace_and_never_counts_as_inventory() {
+        let (mut brain, mut sim, _, p) = pinned_iron(false);
+        sim.world.set(p, "air");
+        for _ in 0..10 {
+            brain.mission_tick(&sim.snapshot(), &sim.world);
+            sim.tick += 5;
+        }
+        assert_eq!(
+            brain.mission_status().s("phase"),
+            Some("verification_failed")
+        );
+        assert!(
+            brain
+                .events
+                .events
+                .iter()
+                .all(|e| e.kind != "mission_step_verified")
+        );
+    }
 
     #[test]
     fn pinned_mission_equips_shield_without_replacing_totem() {

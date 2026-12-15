@@ -12,6 +12,40 @@ pub(super) struct Search {
     pub(super) rejected: HashSet<BlockPos>,
     missed_pick: Option<(BlockPos, u8)>,
     approach: Option<Approach>,
+    deferred: VecDeque<Deferred>,
+}
+
+// A failed pin remains a solid obstacle. Suppress only that exact block
+// as a break candidate for a subsequent plan, never alter the live world.
+struct Deferred {
+    pos: BlockPos,
+    id: String,
+    dimension: String,
+    until: u64,
+}
+
+pub(super) struct Survey<'a> {
+    world: &'a dyn BlockView,
+    deferred: &'a VecDeque<Deferred>,
+}
+
+impl BlockView for Survey<'_> {
+    fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+        let mut b = self.world.block(p)?;
+        if self.deferred.iter().any(|d| d.pos == p && d.id == b.id) {
+            b.avoid_break = true;
+        }
+        Some(b)
+    }
+    fn min_y(&self) -> i32 {
+        self.world.min_y()
+    }
+    fn max_y(&self) -> i32 {
+        self.world.max_y()
+    }
+    fn state_string(&self, p: BlockPos) -> Option<String> {
+        self.world.state_string(p)
+    }
 }
 
 struct Approach {
@@ -32,6 +66,32 @@ impl Search {
             rejected: HashSet::new(),
             missed_pick: None,
             approach: None,
+            deferred: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn defer(&mut self, s: &Snapshot, pos: BlockPos, id: String) {
+        self.deferred.retain(|d| d.pos != pos);
+        if self.deferred.len() >= 12 {
+            self.deferred.pop_front();
+        }
+        self.deferred.push_back(Deferred {
+            pos,
+            id,
+            dimension: s.dimension.clone(),
+            until: s.millis.saturating_add(15_000),
+        });
+    }
+
+    pub(super) fn survey<'a>(&'a mut self, s: &Snapshot, world: &'a dyn BlockView) -> Survey<'a> {
+        self.deferred.retain(|d| {
+            d.until > s.millis
+                && d.dimension == s.dimension
+                && world.block(d.pos).is_some_and(|b| d.id == b.id)
+        });
+        Survey {
+            world,
+            deferred: &self.deferred,
         }
     }
 
