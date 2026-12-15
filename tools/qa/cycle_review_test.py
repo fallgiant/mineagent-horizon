@@ -128,6 +128,21 @@ class Replay(unittest.TestCase):
         self.assertEqual(receipt['firstWindowClosedAt'], 14)
         self.assertNotIn('verdict', receipt)
 
+    def test_no_bed_does_not_hide_an_airborne_center_pick(self):
+        e = trial()
+        for row in e['trace']:
+            row['beds'] = []
+        for sample in e['opportunities']['samples']:
+            sample.update(observedBeds=[], heldBed=True, grounded=False,
+                          aimedBlock=[0,65,0], pitch=42.79, pos=[.5,65.18,1.441])
+        e['opportunities']['samples'][0]['aimedBlock'] = None
+        d = review(e, True)
+        self.assertEqual(d['airborneBedReads'], 2)
+        self.assertEqual(d['airborneCenterTicks'], [6])
+        self.assertEqual(d['airborne'][1]['pitch'], 42.79)
+        self.assertEqual(d['placements'], [])
+        self.assertIsNone(d['windows']['landing']['firstUseGeometry'])
+
     def test_ambiguous_or_partial_beds(self):
         for beds in (None, [], [[0,1,3]], [[0,1,3],[0,2,4]], [[0,1,3],[1,1,3]]):
             self.assertIsNone(site(beds))

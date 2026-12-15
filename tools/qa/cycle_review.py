@@ -65,11 +65,10 @@ def distances(parts, head, inbound, cap=False):
                           for t in (0, 1, 3, 5)]
         # The raised route has separate jump, placement and settled-use gates.
         use = 5.6 if cap else 4.2
-        forecast, radius = (three, 9) if cap else (five, 6)
         result[name] = dict(now=round(now, 3), next=round(one, 3), afterThree=round(three, 3),
                             afterFive=round(five, 3),
                             use=now <= use+1 and one <= use and (not inbound or one <= now+.1),
-                            place=now <= 12 and forecast <= radius and (not inbound or forecast <= now+.1))
+                            place=now <= 10 if cap else now <= 12 and five <= 6 and (not inbound or five <= now+.1))
         if cap:
             result[name]['launch'] = inbound and now <= 15 and five <= 10 and five <= now+.1
     return result
@@ -151,7 +150,7 @@ def review(event, details=False):
     recorder = event.get('opportunities') or {}
     samples = recorder.get('samples') or []
     errors = Counter()
-    lags, observations = [], []
+    lags, observations, airborne = [], [], []
     groups = {name:Counter() for name in ('approach', 'landing', 'perch')}
     for s in samples:
         t, end = s.get('requestTick'), s.get('observedByTick')
@@ -172,6 +171,15 @@ def review(event, details=False):
         group = {2:'approach', 3:'landing'}.get(phase, 'perch')
         counts = groups[group]
         counts['bracketed'] += 1
+        # A failed jump leaves no bed from which to infer orientation.
+        # Report the actual airborne observations without inventing a site.
+        if (phase == 3 and s.get('heldBed') is True and s.get('grounded') is False
+                and s.get('observedBeds') == [] and all(r.get('beds') == [] for r in rows)
+                and vector(s.get('pos'))):
+            aimed = s.get('aimedBlock')
+            center = vector(aimed, True) and aimed[0] == aimed[2] == 0
+            airborne.append(dict(tick=t, by=end, pos=s['pos'], pitch=s.get('pitch'),
+                                 aimedBlock=aimed, aimedCenter=center))
         parts = pair(s)
         if not parts:
             errors['missingOrInvalidParts'] += 1
@@ -217,7 +225,10 @@ def review(event, details=False):
                 item['aimedCap'] = s.get('aimedBlock') == [foot[0], foot[1]-1, foot[2]]
                 if any(d['launch'] for d in geom.values()):
                     counts['beforeJumpGeometry'] += 1
-            if (phase == 3 if cap else phase != 2) and any(d['place'] for d in geom.values()):
+            if cap and phase == 3 and s.get('grounded') is False and s.get('heldBed') is True:
+                if item['aimedCap'] and any(d['place'] for d in geom.values()):
+                    counts['airborneCapInRange'] += 1
+            if not cap and phase != 2 and any(d['place'] for d in geom.values()):
                 counts['beforePlacementGeometry'] += 1
         observations.append(item)
 
@@ -236,12 +247,16 @@ def review(event, details=False):
                   readFailures=recorder.get('readFailures'), exclusions=errors,
                   lagTicks=dict(min=min(lags), median=statistics.median(lags), max=max(lags)) if lags else None,
                   windows=summary,
+                  airborneBedReads=len(airborne),
+                  airborneCenterTicks=[r['tick'] for r in airborne if r['aimedCenter']],
                   limits='Landing is pre-perch. Geometry uses observed part velocities and inferred outward bed heads. '
+                         'Airborne center aim cannot prove the selected face, inbound launch or clear placement. '
                          'Cap layout is inferred from the center pair. hpDelta is measured at disappearance. '
                          'observedDrop is the first lower HP within eight ticks of last sighting. '
                          'Reads are asynchronous. No proof of support, safety, clicks, damage source, or victory.')
     if details:
         result['observations'] = observations
+        result['airborne'] = airborne
     return result
 
 
