@@ -1,0 +1,255 @@
+"""Audited survival campaign on an already running, dedicated QA title screen.
+
+MQ_INSTANCE=mineagent-qa python3 -B tools/qa/credits.py --seconds 14400
+
+Creates one new random world and retains it for inspection. Does not quit, join
+an existing save, issue game commands or grant items. The audit covers Horizon's
+control/input trace, world events, native campaign and persisted saves. It assumes
+a trusted client and exclusive use of its native bridge. Other mods, direct file
+edits or activity bypassing Horizon's trace cannot be ruled out by this script.
+"""
+import argparse
+import gzip
+import json
+from pathlib import Path
+import secrets
+import struct
+import time
+
+from field import LABS, check
+from mq import INSTANCE, call, ctl
+
+END = "minecraft:the_end"
+OVERWORLD = "minecraft:overworld"
+START = time.monotonic()
+
+
+def emit(event, **data):
+    print(json.dumps(dict(event=event, seconds=round(time.monotonic()-START, 2),
+                          instance=INSTANCE, **data), separators=(",", ":")), flush=True)
+
+
+def read_dat(path):
+    """Read a bounded Java-edition NBT save without an external package."""
+    with gzip.open(path, "rb") as stream:
+        data = stream.read(8_388_609)
+    check(len(data) <= 8_388_608, f"Oversized NBT in {path.name}")
+    offset = 0
+
+    def take(n):
+        nonlocal offset
+        check(0 <= n <= len(data)-offset, f"Invalid NBT length in {path.name}")
+        offset += n
+        return data[offset-n:offset]
+
+    def scalar(fmt):
+        return struct.unpack(">"+fmt, take(struct.calcsize(">"+fmt)))[0]
+
+    def string():
+        return take(scalar("H")).decode("utf-8", errors="replace")
+
+    def parse(tag, depth=0):
+        check(depth < 64, "Excessive NBT nesting")
+        if 1 <= tag <= 6:
+            return scalar("bhiqfd"[tag-1])
+        if tag == 8:
+            return string()
+        if tag == 10:
+            fields = {}
+            while child := scalar("B"):
+                key = string()
+                fields[key] = parse(child, depth+1)
+            return fields
+        if tag == 9:
+            child, size = scalar("B"), scalar("i")
+            check(0 <= size <= 100_000, "Invalid NBT list")
+            return [parse(child, depth+1) for _ in range(size)]
+        if tag in (7, 11, 12):
+            return take(scalar("i") * {7: 1, 11: 4, 12: 8}[tag])
+        raise ValueError(f"Invalid NBT tag {tag}")
+
+    check(scalar("B") == 10, "Expected NBT root compound")
+    string()
+    root = parse(10)
+    check(offset == len(data), "Trailing NBT data")
+    return root
+
+
+def control(*words, timeout=30):
+    result = ctl(*words, timeout=timeout)
+    check(isinstance(result, dict) and not result.get("error") and result.get("ok", True),
+          (words[0], result))
+    return result
+
+
+def native(tool, **args):
+    reply = call(tool, **args)
+    check(isinstance(reply, dict) and not reply.get("error"), (tool, reply))
+    return reply
+
+
+def persisted(root, seed, won=False):
+    level = read_dat(root/"level.dat")["Data"]
+    settings = read_dat(root/"data/minecraft/world_gen_settings.dat")["data"]
+    players = list((root/"players/data").glob("*.dat"))
+    check(len(players) == 1, "Expected one saved player")
+    player = read_dat(players[0])
+    difficulty = level["difficulty_settings"]["difficulty"]
+    check(level["LevelName"] == root.name and level["allowCommands"] == 0
+          and level["GameType"] == player["playerGameType"] == 0
+          and difficulty in ("easy", "normal", "hard"), "Unsafe saved world or game mode")
+    check(settings["seed"] == seed and settings["bonus_chest"] == 0
+          and settings["dimensions"][OVERWORLD]["generator"]["type"] == "minecraft:noise",
+          "Wrong seed, bonus chest or non-standard generator")
+    fight = root/"dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat"
+    killed = fight.exists() and read_dat(fight)["data"]["dragon_killed"] == 1
+    check(killed == won and player["seenCredits"] == int(won), "Dragon or credits evidence mismatch")
+    if not won:
+        check(0 <= level["Time"] <= 1200 and not player["Inventory"] and player["XpTotal"] == 0,
+              "Expected a fresh world and empty player")
+    return dict(ticks=level["Time"], difficulty=difficulty, commands=False, bonusChest=False,
+                inventoryStacks=len(player["Inventory"]), dragonKilled=killed, seenCredits=won,
+                playerFile=players[0].name)
+
+
+class Trace:
+    def __init__(self):
+        self.inputs = control("input-log")["last"]
+        self.events = control("events")["last"]
+        self.opened = self.end = self.win = False
+
+    def poll(self, name, expected=None):
+        # Explicit sequence checks catch overwritten ring entries even when
+        # Horizon's "skipped" only reflects the caller's optional limit.
+        inputs = control("input-log", "--since", self.inputs)
+        for e in inputs["events"]:
+            self.inputs += 1
+            check(e["seq"] == self.inputs, "Input log gap")
+            if e["origin"] == "game":
+                continue
+            check(expected and e["origin"] == "agent" and e["kind"] == "command"
+                  and e["line"] == expected, f"Unexpected {e['origin']} input at {self.inputs}")
+            expected = None
+        check(self.inputs == inputs["last"] and not expected, "Missing input evidence")
+        changes = control("events", "--since", self.events)
+        for e in changes["events"]:
+            self.events += 1
+            check(e["seq"] == self.events, "World event gap")
+            kind = e["event"]
+            check(kind != "user-input", "Manual intervention")
+            if kind == "world":
+                check(not self.opened and e["state"] == "opened" and e["name"] == name,
+                      "Unexpected world change")
+                self.opened = True
+            elif kind == "dimension":
+                self.end |= e["to"] == END
+                emit("dimension", dimension=e["to"], tick=e["tick"])
+            elif kind == "screen":
+                check(e["to"] not in ("creative", "gamemode-switcher"), "Creative UI")
+                if e["to"] == "win":
+                    check(self.end, "Credits without End entry")
+                    self.win = True
+            elif kind == "death":
+                emit("death", tick=e["tick"], cause=e.get("cause"))
+        check(self.events == changes["last"], "Missing world evidence")
+
+
+def guard(name, epoch):
+    state = control("state")
+    status = control("status")
+    server = status["server"]
+    check(state["world"] == name and state["gamemode"] == "survival" and not status["creative"]
+          and server["address"] == "local" and server["players"] == [server["name"]],
+          "Expected the same solo survival world")
+    bridge = native("mineagent.bridge_status")
+    check(bridge["instance"] == INSTANCE and bridge["inWorld"] and bridge["epoch"] == epoch,
+          "Native session changed")
+    return state
+
+
+def run(seconds):
+    check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
+    state = control("state")
+    check(state["screen"] == "title" and state["world"] is None, "Start at the QA title screen")
+    name = "Credits_" + secrets.token_hex(10)
+    seed = 1 + secrets.randbelow((1 << 63)-1)
+    root = Path.home()/".local/share/horizon/instances"/INSTANCE/"saves"/name
+    check(not root.exists() and not root.is_symlink()
+          and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
+    trace = Trace()
+    emit("creating", world=name, seed=str(seed))
+    control("open", name, seed, timeout=180)
+    control("wait-ready", 180, timeout=200)
+    trace.poll(name, f"open {name} {seed}")
+    check(trace.opened, "Missing new-world event")
+    epoch = native("mineagent.bridge_status")["epoch"]
+    initial = guard(name, epoch)
+    check(initial["dimension"] == OVERWORLD and initial["screen"] == "playing", "Bad spawn")
+    inv = control("inventory")
+    check(inv["counts"] == {} and inv["carried"] is None, "Starting supplies")
+    control("save", timeout=120)
+    trace.poll(name, "save")
+    start = persisted(root, seed)
+    emit("spawn", world=name, **start)
+    check(not native("agent.campaign_status")["active"], "Campaign already active")
+    guard(name, epoch)
+    previous = None
+    deadline = time.monotonic()+seconds
+    started = False
+    try:
+        native("agent.campaign_start", goal="credits")
+        started = True
+        while True:
+            state = guard(name, epoch)
+            trace.poll(name)
+            campaign = native("agent.campaign_status")
+            check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
+            key = (campaign["phase"], state["dimension"], campaign["active"], campaign["complete"])
+            if key != previous:
+                emit("campaign", phase=campaign["phase"], dimension=state["dimension"],
+                     steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
+                     complete=campaign["complete"], screen=state["screen"])
+                previous = key
+            # A native completion can land between the two socket reads.
+            if not campaign["active"] or campaign["complete"]:
+                state = guard(name, epoch)
+                trace.poll(name)
+            if state["screen"] == "win":
+                check(state["dimension"] == END and trace.end and trace.win, "Unverified win screen")
+                control("save", timeout=120)
+                trace.poll(name, "save")
+                final = persisted(root, seed, won=True)
+                check(start["playerFile"] == final["playerFile"], "Different saved player")
+                check(guard(name, epoch)["screen"] == "win", "Credits closed during audit")
+                trace.poll(name)
+                break
+            check(campaign["active"] and not campaign["complete"],
+                  f"Campaign stopped before confirmed credits: {str(campaign.get('lastResult'))[:240]}")
+            check(time.monotonic() < deadline, f"Timeout in {campaign['phase']}")
+            time.sleep(1)
+    finally:
+        if started:
+            guard(name, epoch)
+            if native("agent.campaign_status")["active"]:
+                native("agent.campaign_cancel")
+    trace.poll(name)
+    emit("credits", ok=True, world=name, seed=str(seed), screen="win",
+         inputSeq=trace.inputs, eventSeq=trace.events, **final)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=14400)
+    args = parser.parse_args()
+    if args.seconds < 1:
+        parser.error("--seconds must be positive")
+    try:
+        run(args.seconds)
+    except (Exception, KeyboardInterrupt) as exc:
+        emit("failed", ok=False, reason=f"{type(exc).__name__}: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
