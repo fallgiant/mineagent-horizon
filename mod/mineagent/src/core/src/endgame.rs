@@ -287,6 +287,39 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
     ctx.allow_parkour = false;
     ctx.allow_water = false;
     ctx.max_fall = 1;
+    // A flat straight span needs no search over every possible tower and
+    // detour. Check the full corridor and budget, then execute short legs
+    // so each replan starts from observed support, even across wide voids.
+    if place {
+        let mut used = 0;
+        for d in 1..=48 {
+            let p = f.offset(-d, 0, 0);
+            if ![p, p.up()]
+                .into_iter()
+                .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+            {
+                break;
+            }
+            let Some(b) = w.block(p.down()) else { break };
+            if b.id == "end_stone" && dry(w, p) {
+                if used > 0 && used <= ctx.throwaway {
+                    let (t, a) = travel(f.offset(-d.min(7), 0, 0));
+                    return Some((
+                        t,
+                        a.with("allowPlace", true)
+                            .with("allowSprint", false)
+                            .with("scaffoldReserve", 0),
+                    ));
+                }
+                break;
+            }
+            if b.is_air() {
+                used += 1
+            } else if !b.standable() || b.falls {
+                break;
+            }
+        }
+    }
     let mut goals = vec![];
     'search: for distance in 1..=48 {
         for side in [0, -1, 1, -2, 2, -4, 4, -6, 6] {
@@ -924,6 +957,48 @@ mod tests {
     }
 
     #[test]
+    fn crosses_long_level_gap() {
+        let mut w = GridWorld::flat();
+        w.ground = 0;
+        let mut s = player("the_end");
+        s.pos = Vec3::new(100.5, 49., 0.5);
+        for x in 98..=102 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 48, z), "obsidian")
+            }
+        }
+        for x in 58..=64 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 48, z), "end_stone")
+            }
+        }
+        s.inventory.push(Some(Item::new("cobblestone", 33)));
+        let next = hint("observe").with("allowPlace", true);
+        assert_eq!(island_landing(&s, &w, &next).unwrap().1.i("x"), Some(93));
+    }
+    #[test]
+    fn shoots_under_the_cage_without_passing_through_bedrock() {
+        let mut w = GridWorld::flat();
+        let crystal = Vec3::new(0.5, 86., 0.5);
+        for x in -2_i32..=2 {
+            for z in -2_i32..=2 {
+                for y in 86..=89 {
+                    if x.abs() == 2 || z.abs() == 2 || y == 89 {
+                        w.set(BlockPos::new(x, y, z), "iron_bars")
+                    }
+                }
+                for y in 64..=84 {
+                    w.set(BlockPos::new(x, y, z), "obsidian");
+                }
+            }
+        }
+        w.set(BlockPos::new(0, 85, 0), "bedrock");
+        let eye = Vec3::new(36.5, 65.62, 0.5);
+        assert!(bow_arc(&w, eye, crystal).is_some());
+        w.set(BlockPos::new(2, 85, 0), "obsidian");
+        assert!(bow_arc(&w, eye, crystal).is_none());
+    }
+    #[test]
     fn off_platform_arrival_requires_a_loaded_affordable_route_even_without_a_dragon() {
         let mut w = GridWorld::flat();
         w.ground = 0;
@@ -951,7 +1026,7 @@ mod tests {
         );
         let (t, a) = policy.next(&s, &w, &next).unwrap();
         assert_eq!(t, "baritone.goto");
-        assert_eq!(a.i("x"), Some(89));
+        assert_eq!(a.i("x"), Some(93));
         assert_eq!(a.b("allowPlace"), Some(true));
         assert_eq!(a.b("allowParkour"), Some(false));
         assert_eq!(a.b("allowBreak"), Some(false));
