@@ -50,7 +50,6 @@ fn ready(s: &Snapshot, w: &dyn BlockView) -> bool {
         && s.health > 8.
         && can_survey(s, w, None)
         && s.feet().y >= 48
-        && !roofed(w, s.feet())
         && !near_threat(s, s.pos)
 }
 
@@ -102,7 +101,7 @@ impl Forage {
             return;
         }
         self.banks.scan = Some((s.tick, stand));
-        if !ready(s, w) {
+        if !ready(s, w) || roofed(w, stand) {
             return;
         }
         let mut found = [false; 2];
@@ -170,11 +169,18 @@ impl Forage {
             return None;
         }
         let origin = s.feet();
+        // A roof prevents seeing a new bank, not walking an existing
+        // stair back to a known one. Never route downhill from a cave.
         let view = frontier::View::new(w);
+        let covered = roofed(&view, origin);
+        if covered && !water {
+            return None;
+        }
         let mut candidates = Vec::new();
         for &site in &self.banks.sites {
             let p = site.stand;
             if site.water == water
+                && (!covered || p.y > origin.y)
                 && (10..=RANGE * RANGE).contains(&origin.dist_sqr(p))
                 && !self.avoided(p)
                 && safe(&view, p)
@@ -197,6 +203,7 @@ impl Forage {
             && safe_route(s, &view, &route)
             && route.moves.iter().all(|m| {
                 m.breaks.is_empty()
+                    && (!covered || m.to.y >= m.from.y)
                     && m.place.is_none()
                     && matches!(
                         m.kind,
@@ -207,6 +214,11 @@ impl Forage {
                     )
             })
             && end.is_some_and(|p| goal.is_in_goal(p));
+        // A sealed stair may become reachable after the campaign cuts a
+        // return step. Do not forget surface observations before emergence.
+        if covered && !good {
+            return None;
+        }
         self.banks.sites.retain(|site| {
             site.water != water
                 || if good {
@@ -303,6 +315,74 @@ mod tests {
                 assert!(f.banks.sites.iter().all(|site| site.water));
             }
         }
+    }
+
+    #[test]
+    fn a_sealed_shore_stays_a_scout_goal_until_a_dry_stair_connects_it() {
+        let (mut f, mut sim) = shore();
+        let bank = BlockPos::new(0, 64, 0);
+        let foot = bank.offset(0, -5, 5);
+        sim.pos = foot.bottom_center();
+        sim.world.set(foot, "air");
+        sim.world.set(foot.up(), "air");
+        sim.give(0, "stone_pickaxe", 1);
+        sim.give(1, "bucket", 2);
+        sim.give(2, "flint_and_steel", 1);
+        sim.give(3, "cobblestone", 48);
+        let s = sim.snapshot();
+        let plan = crate::progression::plan(
+            &s,
+            &sim.world,
+            &crate::agent::EventStore::new("qa".into()),
+            &Json::obj()
+                .with("goal", "portal")
+                .with("pinnedGather", true)
+                .with("allowBreak", true)
+                .with("allowPlace", true)
+                .with("surveyLakes", true),
+        );
+        let next = plan.get("next").unwrap();
+        assert_eq!(next.s("kind"), Some("scout"), "{plan}");
+        assert_eq!(next.b("seekLake"), Some(true), "{plan}");
+        assert_eq!(next.get("lookFor"), Some(&Json::from(vec!["water"])));
+        assert!(f.bank_route(&s, &sim.world, "water").is_none());
+        assert!(f.banks.sites.iter().any(|site| site.water));
+
+        for i in 0..5 {
+            for height in 0..=2 {
+                sim.world.set(foot.offset(0, i + height, -i), "air");
+            }
+        }
+        assert!(roofed(&sim.world, foot));
+        let moves = f.bank_route(&s, &sim.world, "water").unwrap();
+        assert_eq!(moves.last().unwrap().to, bank);
+        assert!(moves.iter().all(|m| m.to.y == m.from.y + 1
+            && m.breaks.is_empty() && m.place.is_none() && !m.sprint));
+        assert!(f.bank_route(&s, &sim.world, "water").is_none());
+    }
+
+    #[test]
+    fn a_covered_approach_does_not_dip_into_another_cave_to_reach_water() {
+        let (mut f, mut sim) = shore();
+        sim.give(0, "bucket", 1);
+        sim.pos = Vec3::new(0.5, 63., 6.5);
+        let foot = sim.pos.block();
+        for i in 0..=5 {
+            let y = match i {
+                0 | 4 => 0,
+                5 => 1,
+                _ => -1,
+            };
+            for h in 0..=2 {
+                sim.world.set(foot.offset(0, y+h, -i), "air");
+            }
+        }
+        sim.world.set(foot.up().up(), "stone");
+        let s = sim.snapshot();
+        assert!(roofed(&sim.world, foot));
+        let route = path::plan(&dry_context(&sim.world), foot, &Goal::Block(BlockPos::new(0,64,0)), 320);
+        assert!(route.complete && route.moves.iter().any(|m| m.to.y < m.from.y));
+        assert!(f.bank_route(&s, &sim.world, "water").is_none());
     }
 
     #[test]
