@@ -217,3 +217,11 @@ In the [first furnace interruption trial](results/furnace_defense1.jsonl) on e3c
 ### Parallel iron smelting
 
 The [paired trial](results/split-furnace.jsonl) on def8d6477e14 started with two furnaces, eight raw iron and eight birch planks. One furnace finished in 83.87 seconds (1,679 ticks). Two finished in 48.35 seconds (970 ticks). Both produced eight ingots, consumed six planks, returned both furnaces and left no station or loose drop. The 35.52 seconds saved exclude acquiring or crafting a second furnace. The live comparison used a supplied kit and a flat work site.
+
+### Shoreline handoff
+
+[Three mined treads](results/stronghold/bank-descent.jsonl) passed in the supplied shoreline course on def8d6477e14. The bot triangulated the target from two moving eyes and stepped down from Y170 to Y167. After cancellation the server verified each opened step and dry footing. This isolates a regression where a boat probe could cancel the first excavation. It does not show arrival inside a stronghold.
+
+```bash
+python3 -B tools/qa/bank_descent_lab.py --audit docs/results/stronghold/bank-descent.jsonl
+```
