@@ -591,6 +591,30 @@ impl<'a> Survey<'a> {
         Some((tier, uses))
     }
 
+    fn needs_optional_timber(&self, fresh: bool, events: &EventStore) -> bool {
+        let s = self.s;
+        let budget = if !fresh || s.count("coal") + s.count("charcoal") >= 3 {
+            16
+        } else if self.tier == 1 {
+            // Before stone, budget six boards for a shield, twelve for
+            // smelting up to eighteen items and two for replacement handles.
+            // A later ore survey can top up after checking actual supplies.
+            20 + 4 * u32::from(s.count("crafting_table") == 0) + 2 * u32::from(s.count("stick") < 2)
+        } else {
+            32
+        };
+        if self.count("planks") + self.count("log") * 4 >= budget { return false; }
+
+        // A failed pin can trigger planning again before the mission ends.
+        // Count starts, not mission failures, and allow one alternate source.
+        events.events.iter().rev()
+            .take_while(|e| s.millis.saturating_sub(e.at_ms) < 90_000
+                && !matches!(e.kind.as_str(), "world_joined" | "world_left")
+                && !(e.kind == "mission_step_verified" && e.data.b("optionalTimber") == Some(true)))
+            .filter(|e| e.kind == "mission_step_started" && e.data.b("optionalTimber") == Some(true))
+            .take(2).count() < 2
+    }
+
     // Optional timber should never displace a stone survey with an
     // excavation. An exposed root still needs a reversible pickup step
     // matching the mining controller's low-timber stance.
@@ -1874,12 +1898,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && !(fresh_miner && survey.ore_trip(&next).is_some())
         && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
             ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
-        && survey.count("planks") + survey.count("log")*4
-            < if args.b("freshWorld") == Some(true) && s.count("coal") < 3 { 32 } else { 16 }
+        && survey.needs_optional_timber(args.b("freshWorld") == Some(true), events)
         && let extra = survey.gather(LOGS,"log")
         && survey.optional_timber(&extra)
     {
-        next=extra.with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
+        next = extra.with("optionalTimber", true)
+            .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
     }
     if goal == "dragon"
         && dim == "overworld"
@@ -3380,6 +3404,42 @@ mod tests {
         assert_eq!(pick(&s), "return");
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
+    }
+
+    #[test]
+    fn optional_timber_limits_unverified_replans_and_counts_mixed_boards() {
+        let mut w = GridWorld::flat();
+        w.ground = 52;
+        for x in -6..=6 {
+            for z in -6..=6 { w.set(BlockPos::new(x,63,z), "dirt"); }
+        }
+        w.set(BlockPos::new(2,64,0), "poplar_log");
+        let a = mining("dragon").with("freshWorld", true);
+        let mut s = snapshot(&[("wooden_pickaxe",1), ("stick",2), ("crafting_table",1),
+            ("poplar_log", 4), ("spruce_planks", 2), ("poplar_planks", 1)]);
+        let mut events = EventStore::new("timber".into());
+        let step = next(&plan(&s, &w, &events, &a)).clone();
+        assert_eq!(step.b("optionalTimber"), Some(true));
+        events.push("mission_step_started", 0, step.clone());
+        assert_eq!(next(&plan(&s, &w, &events, &a)).b("optionalTimber"), Some(true));
+        events.push("mission_gather_replanned", 0, step.clone());
+        events.push("mission_step_started", 0, step.clone());
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
+        // A required log remains available even during the optional cooldown.
+        let required = resource("log", 5).with("pinnedGather", true).with("allowBreak", true);
+        assert_eq!(next(&plan(&s, &w, &events, &required)).s("kind"), Some("gather"));
+        for reset in ["mission_step_verified", "world_joined"] {
+            let mut history = EventStore::new("reset".into());
+            for _ in 0..2 { history.push("mission_step_started", 0, step.clone()); }
+            history.push(reset, 0, step.clone());
+            assert_eq!(next(&plan(&s, &w, &history, &a)).b("optionalTimber"), Some(true));
+        }
+        s.millis = 90_000;
+        assert_eq!(next(&plan(&s, &w, &events, &a)).b("optionalTimber"), Some(true));
+        s.inventory[5] = Some(Item::new("poplar_planks", 2));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
+        s.inventory[3] = Some(Item::new("poplar_log", 6));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("scout"));
     }
 
     #[test]
