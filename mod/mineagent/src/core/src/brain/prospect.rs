@@ -3,6 +3,79 @@
 use super::*;
 use crate::path::{PathContext, cost::INF};
 
+const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+const ORE_LIMIT: usize = 48;
+
+fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.climbable && !b.is_water())
+}
+
+// clear_cost already rejects fluids and falling ceilings over solid cuts.
+// Also protect attached ladders and avoid walking beside hazards in open air.
+fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
+    AXES.into_iter().all(|(dx, dz)| {
+        w.block(p.offset(dx, 0, dz))
+            .is_some_and(|b| !b.dangerous && !b.is_water() && !b.climbable)
+    })
+}
+
+fn seams(ctx: &PathContext<'_>, origin: BlockPos, ids: &[&str]) -> Vec<(BlockPos, i64)> {
+    let w = ctx.world;
+    let mut ore = std::collections::BinaryHeap::with_capacity(ORE_LIMIT + 1);
+    // The progression planner already handled the inner six blocks.
+    // Probe the same outer shell once. Never request chunks or use a seed.
+    for y in -7..=3 {
+        for x in -10..=10 {
+            for z in -10..=10 {
+                let p = origin.offset(x, y, z);
+                let d = origin.dist_sqr(p);
+                if (37..=110).contains(&d)
+                    && p.y > w.min_y() + 4
+                    && p.y < w.max_y()
+                    && w.block(p)
+                        .is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable())
+                {
+                    ore.push((d, p));
+                    if ore.len() > ORE_LIMIT {
+                        ore.pop();
+                    }
+                }
+            }
+        }
+    }
+    // Bound expensive clearance checks even on artificial solid-ore maps.
+    // Score only safe members, including mixed stone/deepslate veins.
+    let mut remaining: std::collections::BTreeSet<_> = ore
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|&p| footing(w, p.down()) && dry_sides(w, p) && ctx.clear_cost(p) < INF)
+        .collect();
+    let mut targets = Vec::new();
+    while let Some(first) = remaining.pop_first() {
+        let mut vein = vec![first];
+        let mut i = 0;
+        while i < vein.len() {
+            let p = vein[i];
+            i += 1;
+            for q in AXES
+                .map(|(dx, dz)| p.offset(dx, 0, dz))
+                .into_iter()
+                .chain([p.up(), p.down()])
+            {
+                if remaining.remove(&q) {
+                    vein.push(q);
+                }
+            }
+        }
+        // Around eight blocks out, each extra ore justifies approximately
+        // one additional block of travel. Cap the lure of distant deposits.
+        let bonus = 15 * (vein.len().min(5) as i64 - 1);
+        targets.extend(vein.into_iter().map(|p| (p, bonus)));
+    }
+    targets
+}
+
 pub(super) fn route(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -21,6 +94,10 @@ pub(super) fn route(
     };
     if !dig
         || !s.on_ground
+        || s.in_water
+        || s.in_lava
+        || s.on_fire
+        || s.vehicle.is_some()
         || s.health < 12.
         || s.food < 12
         || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
@@ -51,97 +128,103 @@ pub(super) fn route(
     let mut ctx = PathContext::new(w, &cost);
     ctx.allow_water = false;
     ctx.allow_place = false;
-    if !ctx.standable(origin.down()) {
+    if !footing(w, origin.down())
+        || [origin, origin.up()].iter().any(|&p| {
+            w.block(p)
+                .is_none_or(|b| b.climbable || !b.passable() || b.is_water())
+        })
+    {
         return None;
     }
-    let axes = [(1, 0), (0, 1), (-1, 0), (0, -1)];
-    // The ordinary planner has already checked a sphere of radius six.
-    // Examine the outer shell of loaded terrain for a vein to approach.
-    let mut seam = None;
-    for y in [-1, 0, 1, -2, 2, -3, 3, -4, -5, -6, -7] {
-        for x in -10..=10 {
-            for z in -10..=10 {
-                let p = origin.offset(x, y, z);
-                let d = origin.dist_sqr(p);
-                if !(37..=110).contains(&d) || seam.is_some_and(|(best, _)| d >= best) {
-                    continue;
-                }
-                if w.block(p)
-                    .is_some_and(|b| ids.contains(&b.id.as_str()) && b.breakable())
-                    && ctx.standable(p.down())
-                    && ctx.clear_cost(p) < INF
-                {
-                    seam = Some((d, p));
-                }
-            }
-        }
-    }
-
-    let descend = seam.map_or(
-        origin.y > level + 2 && (tier == 3 || origin.y < 120),
-        |(_, p)| p.y < origin.y - 2,
-    );
+    let targets = seams(&ctx, origin, ids);
+    let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
-    for n in 0..4 {
-        // Keep the same primary compass bearing for a few segments to avoid
-        // immediately walking back through the tunnel that was just mined.
-        let (dx, dz) = axes[((heading / 5) as usize + n) % 4];
-        let depth = if descend {
-            (origin.y - seam.map_or(level, |(_, p)| p.y)).clamp(1, 4)
-        } else {
-            5
-        };
+    let mut fallback = None;
+    // Validate each corridor only once, then compare all veins against
+    // those same endpoints. A blocked nearest ore cannot mask a safe vein.
+    for descend in [false, true] {
+        if targets.is_empty() && descend != default_descent {
+            continue;
+        }
+        let depth = if descend { 4 } else { 5 };
         let depth = depth.min(((remaining - 1) / if descend { 3 } else { 2 }) as i32);
-        for i in 1..=depth {
-            let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
-            if to.y <= w.min_y() + 4
-                || !ctx.standable(to.down())
-                || w.block(to.down())
-                    .is_none_or(|b| b.falls || b.dangerous || b.unsafe_floor)
-                || s.entities
-                    .iter()
-                    .any(|e| e.alive && e.hostile && e.pos.distance_sqr(to.center()) < 16.)
-            {
-                break;
-            }
-            let cut = |q| {
-                w.block(q).is_some_and(|b| {
-                    !b.falls
-                        && !b.dangerous
-                        && (b.passable()
-                            || matches!(
-                                b.id.as_str(),
-                                "stone"
-                                    | "deepslate"
-                                    | "dirt"
-                                    | "grass_block"
-                                    | "andesite"
-                                    | "granite"
-                                    | "diorite"
-                                    | "tuff"
-                                    | "calcite"
-                            ))
-                        && ctx.clear_cost(q) < INF
-                })
-            };
-            if !cut(to) || !cut(to.up()) || descend && !cut(to.up().up()) {
-                break;
-            }
-            let score = if let Some((old, p)) = seam {
-                let dist = to.dist_sqr(p);
-                if dist >= old {
-                    continue;
+        for n in 0..4 {
+            let (dx, dz) = AXES[((heading / 5) as usize + n) % 4];
+            let mut cuts = 0;
+            for i in 1..=depth {
+                let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
+                if to.y <= w.min_y() + 4
+                    || !footing(w, to.down())
+                    || s.entities
+                        .iter()
+                        .any(|e| e.alive && e.hostile && e.pos.distance_sqr(to.center()) < 16.)
+                {
+                    break;
                 }
-                old - dist
-            } else {
-                i as i64
-            };
-            if best.is_none_or(|(v, _)| score > v) {
-                best = Some((score, to));
+                let mut cut = |q| {
+                    w.block(q).is_some_and(|b| {
+                        if b.falls || b.dangerous || b.is_water() || b.climbable || !dry_sides(w, q)
+                        {
+                            return false;
+                        }
+                        if b.passable() {
+                            return true;
+                        }
+                        if !matches!(
+                            b.id.as_str(),
+                            "stone"
+                                | "deepslate"
+                                | "dirt"
+                                | "grass_block"
+                                | "andesite"
+                                | "granite"
+                                | "diorite"
+                                | "tuff"
+                                | "calcite"
+                        ) || ctx.clear_cost(q) >= INF
+                        {
+                            return false;
+                        }
+                        cuts += 1;
+                        true
+                    })
+                };
+                if !cut(to) || !cut(to.up()) || descend && !cut(to.up().up()) {
+                    break;
+                }
+                if descend == default_descent && (!descend || i <= origin.y - level) {
+                    // Prefer a fresh face over reversing along the last empty
+                    // tunnel when both offer a full blind prospecting leg.
+                    let rank = (i, cuts > 0);
+                    if fallback.is_none_or(|(v, _, _)| rank > v) {
+                        fallback = Some((rank, to, descend));
+                    }
+                }
+                for &(p, bonus) in &targets {
+                    let old = origin.dist_sqr(p);
+                    let dist = to.dist_sqr(p);
+                    if dist >= old || p == to.down() || (descend && to.y < p.y) {
+                        continue;
+                    }
+                    // Prefer getting into the survey on this leg. Beyond
+                    // that, avoid spending a pick on unnecessary tunneling.
+                    let rank = (
+                        dist <= 36,
+                        bonus - old - dist - 2 * cuts,
+                        -dist,
+                        std::cmp::Reverse(p),
+                    );
+                    if best.is_none_or(|(v, _, _)| rank > v) {
+                        best = Some((rank, to, descend));
+                    }
+                }
             }
         }
     }
-    best.map(|(_, to)| {
+    let best = best
+        .map(|(_, p, down)| (down, p))
+        .or_else(|| fallback.map(|(_, p, down)| (down, p)));
+    best.map(|(descend, to)| {
         (
             Goal::Block(to),
             if descend {
@@ -170,6 +253,112 @@ mod tests {
         assert_eq!(mode, "prospect_level");
         assert!(goal.is_in_goal(BlockPos::new(-5, 64, 0)));
     }
+    const IRON: &[&str] = &["iron_ore", "deepslate_iron_ore"];
+
+    fn ore_routes() -> Sim {
+        let mut sim = miner();
+        sim.world.set(BlockPos::new(7, 63, 0), "iron_ore");
+        for (x, z) in [(-8, 0), (-8, 1), (-9, 0), (-9, 1)] {
+            sim.world.set(
+                BlockPos::new(x, 63, z),
+                if x == -8 {
+                    "iron_ore"
+                } else {
+                    "deepslate_iron_ore"
+                },
+            );
+        }
+        sim
+    }
+
+    #[test]
+    fn prefers_connected_mixed_vein_to_singleton_across_heading_changes() {
+        let sim = ore_routes();
+        for heading in [0, 5, 10, 15] {
+            let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, heading).unwrap();
+            assert_eq!(mode, "prospect_level");
+            assert!(goal.is_in_goal(BlockPos::new(-5, 64, 0)));
+        }
+    }
+
+    #[test]
+    fn falls_back_to_singleton_when_vein_is_hazardous_or_corridor_is_blocked() {
+        for (x, y, z, id) in [
+            (-1, 64, 0, "ladder[facing=east]"),
+            (-1, 65, 1, "ladder[facing=south]"),
+            (-1, 64, 1, "lava"),
+            (-1, 63, 0, "water"),
+            (-1, 63, 0, "gravel"),
+            (-1, 64, 0, "bedrock"),
+        ] {
+            let mut sim = ore_routes();
+            sim.world.set(BlockPos::new(x, y, z), id);
+            let (goal, _) = route(&sim.snapshot(), &sim.world, IRON, true, 10).unwrap();
+            assert!(goal.is_in_goal(BlockPos::new(5, 64, 0)), "{id} {goal:?}");
+        }
+        let mut sim = ore_routes();
+        for x in [-9, -8] {
+            for z in [0, 1] {
+                sim.world.set(BlockPos::new(x, 64, z), "gravel");
+            }
+        }
+        let (goal, _) = route(&sim.snapshot(), &sim.world, IRON, true, 10).unwrap();
+        assert!(goal.is_in_goal(BlockPos::new(5, 64, 0)));
+    }
+
+    #[test]
+    fn loaded_deep_vein_uses_short_guarded_stair_not_a_vertical_shaft() {
+        let mut sim = miner();
+        for z in [0, 1, 2] {
+            sim.world.set(BlockPos::new(5, 58, z), "deepslate_iron_ore");
+        }
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 15).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(4, 60, 0)), "{goal:?}");
+    }
+
+    #[test]
+    fn blind_level_search_prefers_fresh_face_over_return_tunnel() {
+        let mut sim = miner();
+        sim.pos.y = 16.;
+        for x in -5..=0 {
+            for y in 16..=17 {
+                sim.world.set(BlockPos::new(x, y, 0), "air");
+            }
+        }
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 10).unwrap();
+        assert_eq!(mode, "prospect_level");
+        assert!(!goal.is_in_goal(BlockPos::new(-5, 16, 0)));
+    }
+
+    #[test]
+    fn dense_ore_probe_has_a_fixed_read_budget_and_respects_unloaded_edges() {
+        use std::cell::Cell;
+        struct Dense(Cell<usize>);
+        impl BlockView for Dense {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.0.set(self.0.get() + 1);
+                let d = p.dist_sqr(BlockPos::new(0, 64, 0));
+                Some(crate::blocks::classify(if d >= 37 {
+                    "iron_ore"
+                } else if p.y < 64 {
+                    "stone"
+                } else {
+                    "air"
+                }))
+            }
+        }
+        let dense = Dense(Cell::new(0));
+        assert!(route(&miner().snapshot(), &dense, IRON, true, 1).is_some());
+        assert!(dense.0.get() < 4800, "{} reads", dense.0.get());
+
+        let mut sim = ore_routes();
+        sim.world.limit = 2;
+        let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 1).unwrap();
+        assert_eq!(mode, "stone_stair");
+        assert!(goal.is_in_goal(BlockPos::new(1, 63, 0)));
+    }
+
     #[test]
     fn stair_turns_away_from_lava_and_unsupported_gravel() {
         let mut sim = miner();
