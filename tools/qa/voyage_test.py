@@ -77,5 +77,92 @@ class Voyage(unittest.TestCase):
                 report(sample(2,1),bad)
 
 
-if __name__=="__main__":
+def trace():
+    rows = [dict(event="trial", case="ocean_entry", reach=True, seed="990671", version="unit",
+                 supplied=True, creditsEligible=False,
+                 kit=dict(ender_eye=20, cooked_beef=32, diamond_pickaxe=1, oak_boat=1)),
+            dict(event="frozen", elapsed=0)]
+    for t in range(1, 11):
+        launch = dict(tick=20 if t < 7 else 130, dismount=None, result=None)
+        ident = 8 if t < 5 else None if t < 7 else 9
+        b = dict(id=ident or 8, active=t != 6, preparation=0, timberLegs=0, gatheredRequests=0,
+                 phase="Sail", lastLaunch=launch, returning=False, lastRecovery=None)
+        if t >= 6:
+            b.update(lastRecovery=dict(vehicleId=8, launchTick=20, tick=110,
+                                       before=0, after=1, item=voyage.OAK))
+        if ident is None:
+            launch.update(dismount=dict(tick=90, reason="intermediate_bank"))
+            b.update(phase="Recover", recovery="recovering")
+            if t == 6:
+                launch.update(result="landed")
+                b.update(phase="Idle", recovery="collected", outcome="landed",
+                         recoveryTrace=dict(hullGone=True, clicks=8, lastClickTick=100))
+        rows.append(sample(t, t*3, ident, boat=b, event="ocean", vehicleYaw=90 if ident else None,
+                           onGround=not ident, inWater=False))
+    rows.append(dict(event="failed", reason="Unrelated later failure"))
+    return rows
+
+
+def replay(rows):
+    return voyage.audit_reuse(map(json.dumps, rows))
+
+
+class Reuse(unittest.TestCase):
+    def test_distinct_episodes_without_entry_or_server_credit(self):
+        result = replay(trace())
+        self.assertTrue(result["nativeReuseObserved"])
+        self.assertFalse(result["entryScored"] or result["serverPickupVerified"] or result["creditsEligible"])
+        self.assertEqual(result["firstRide"]["vehicleId"], 8)
+        self.assertEqual(result["secondRide"]["vehicleId"], 9)
+        self.assertEqual(result["secondRide"]["movingIntervals"], 3)
+        self.assertEqual(result["failureReported"], "Unrelated later failure")
+        self.assertIsNone(replay(trace()[:-1])["failureReported"])
+
+    def test_no_missing_or_changed_receipt(self):
+        for key, value in [("tick", 99), ("vehicleId", 9), ("launchTick", 21),
+                           ("before", False), ("after", 2), ("item", "minecraft:birch_boat")]:
+            rows = trace()
+            for row in rows[7:-1]:
+                row["boat"]["lastRecovery"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(rows)
+        rows = trace()
+        rows[8]["boat"]["lastRecovery"] = None
+        with self.assertRaises(ValueError):
+            replay(rows)
+
+    def test_no_prepare_gaps_or_reboard(self):
+        for key, value in [("preparation", 1), ("timberLegs", 2), ("gatheredRequests", 1),
+                           ("preparation", False)]:
+            rows = trace()
+            rows[5]["boat"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(rows)
+        for index, key, value in [(6, "inWater", True), (7, "onGround", False),
+                                  (8, "vehicle", "minecraft:birch_boat"), (6,"supplyMenus",["inventory"]),
+                                  (7, "elapsed", 6.8), (3, "vehicleObserved", False)]:
+            rows = trace()
+            rows[index][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(rows)
+        for mode in ("reboard", "stale", "stationary", "tooShort", "multiple", "lostHull"):
+            rows = trace()
+            for row in rows[8:-1]:
+                if mode == "reboard":
+                    row["vehicleId"] = row["boat"]["id"] = 8
+                if mode == "stale":
+                    row["boat"]["lastLaunch"]["tick"] = 110
+                if mode == "stationary":
+                    row["player"] = [5, 64, 5]
+            if mode == "multiple":
+                rows[0]["kit"]["oak_boat"] = 2
+            if mode == "tooShort":
+                del rows[-2]
+            if mode == "lostHull":
+                rows[7]["boat"]["recoveryTrace"]["hullGone"] = False
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                replay(rows)
+
+
+if __name__ == "__main__":
     unittest.main()

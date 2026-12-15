@@ -1,6 +1,13 @@
 """Read-only diagnostics for boat_lab and ocean_entry JSONL, including partial trials.
 
 python3 -B tools/qa/voyage.py LOG [LOG ...]
+python3 -B tools/qa/voyage.py --audit-reuse ocean_entry.jsonl
+
+--audit-reuse checks the first two rides in a supplied ocean_entry trace.
+It stops scoring at a sustained second ride, independent of later failures.
+The inventory receipt and zero preparation counters come from sampled native
+state. The log has no authoritative server pickup statistic, continuous craft
+ledger or item identity after collection. No entry or full-run credit.
 
 Distances are horizontal blocks. Path length joins consecutive observed positions
 on one hull. Net progress is the reduction in distance to the frozen prediction,
@@ -152,9 +159,149 @@ def analyze(lines):
     return result
 
 
+OAK = "minecraft:oak_boat"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def positive(n):
+    return type(n) is int and n > 0
+
+
+def ride(samples):
+    first, last = samples[0], samples[-1]
+    intervals = sum(math.dist(a[1], b[1]) >= .25 for a, b in zip(samples, samples[1:]))
+    blocks = math.dist(first[1], last[1])
+    if intervals >= 3 and blocks >= 6 and last[0]-first[0] >= 1.5:
+        return dict(start=first[0], end=last[0], movingIntervals=intervals, displacement=round(blocks, 3))
+    return None
+
+
+def audit_reuse(lines):
+    # Restrict this projection to Ocean's supplied one-hull kit. Ocean has
+    # no inventory snapshots between the recovery receipt and the new ride.
+    rows = [json.loads(line) for line in lines]
+    require(rows and rows[0]["event"] == "trial" and rows[0]["case"] == "ocean_entry"
+            and rows[0]["supplied"] is True and rows[0]["creditsEligible"] is False
+            and rows[0]["reach"] is True and rows[0]["kit"] == dict(
+                ender_eye=20, cooked_beef=32, diamond_pickaxe=1, oak_boat=1)
+            and all(positive(n) for n in rows[0]["kit"].values())
+            and sum(r["event"] == "trial" for r in rows) == 1, "Expected one supplied Ocean trial")
+    frozen = previous = first_id = launch = exit_tick = receipt = second_tick = second_id = None
+    first, second = [], []
+    boarding = ("Launch", "Spawn", "Board", "Mount")
+    for r in rows[1:]:
+        event = r["event"]
+        if frozen is None:
+            require(event in ("eye", "survey", "progress", "frozen"), "Missing initial freeze")
+            if event == "frozen":
+                frozen = r["elapsed"]
+            continue
+        require(event == "ocean", "Interrupted before reuse")
+        t, pos, b = r["elapsed"], point(r["player"], 3), r["boat"]
+        require(type(t) in (int, float) and math.isfinite(t) and t >= frozen
+                and (0 <= t-frozen <= MAX_GAP if previous is None else 0 < t-previous <= MAX_GAP), "Ocean sample gap")
+        previous = t
+        require(r["vehicleObserved"] is True and not r.get("supplyMenus") and "provision" not in r
+                and all(type(b[k]) is int and b[k] == 0 for k in
+                        ("preparation", "gatheredRequests", "timberLegs")),
+                "Missing mount feed or nonzero preparation, timber or crafting evidence")
+        ident, record, proof = r["vehicleId"], b["lastLaunch"], b["lastRecovery"]
+        tick = record["tick"] if record else None
+        if record:
+            require(positive(tick), "Invalid launch tick")
+        if ident is not None:
+            require(positive(ident) and positive(b["id"]) and ident == b["id"] and r["vehicle"] == OAK
+                    and type(r["vehicleYaw"]) in (int, float) and math.isfinite(r["vehicleYaw"])
+                    and b["active"] is True and b["phase"] == "Sail" and b["returning"] is False
+                    and record and record["dismount"] is None and record["result"] is None,
+                    "Inconsistent mounted observation")
+        else:
+            require(r["vehicle"] is None and r["vehicleYaw"] is None, "Ambiguous dismount")
+        if receipt is not None:
+            require(proof == receipt and all(positive(proof[k]) for k in ("tick","launchTick","vehicleId"))
+                    and type(proof["before"]) is int and type(proof["after"]) is int,
+                    "Changed or missing receipt")
+            if tick == launch:
+                require(second_tick is None and ident is None and b["id"] == first_id
+                        and b["recovery"] == "collected" and record["result"] == "landed"
+                        and record["dismount"]["tick"] == exit_tick, "Stale or reused launch")
+                continue
+            require(tick is not None and tick > receipt["tick"] and second_tick in (None, tick),
+                    "New launch must follow collection")
+            second_tick = tick
+            if ident is None:
+                require(second_id is None and b["phase"] in boarding
+                        and record["dismount"] is None, "Interrupted redeployment")
+                continue
+            require(ident != first_id and second_id in (None, ident), "Expected a distinct second hull")
+            second_id = ident
+            second.append((t, pos))
+            if evidence := ride(second):
+                return dict(nativeReuseObserved=True, serverPickupVerified=False,
+                            creditsEligible=False, entryScored=False, item=OAK,
+                            observedMaxima=dict(preparation=0, gatheredRequests=0, timberLegs=0),
+                            version=rows[0]["version"], seed=rows[0]["seed"],
+                            firstRide=dict(ride(first), vehicleId=first_id, launchTick=launch,
+                                           dismountTick=exit_tick),
+                            receipt=receipt, collectedAt=collected,
+                            secondRide=dict(evidence, vehicleId=second_id, launchTick=tick),
+                            failureReported=next((e.get("reason", "unspecified") for e in rows
+                                                  if e["event"] == "failed"), None),
+                            limitations="Sampled native counters and inventory receipt only. No server "
+                            "pickup statistic, continuous craft ledger or unique item identity. "
+                            "Later travel, input audit and shutdown are outside this evidence.")
+            continue
+
+        if first_id is None and ident is None:
+            require(proof is None and (
+                (not record and launch is None and b["id"] is None)
+                or (record and b["phase"] in boarding and record["dismount"] is None
+                    and record["result"] is None and launch in (None, tick))), "Missing initial ride")
+            launch = tick
+            continue
+        if ident is not None:
+            require(first_id in (None, ident) and launch in (None, tick) and exit_tick is None
+                    and proof is None, "Changed first ride")
+            first_id, launch = ident, tick
+            first.append((t, pos))
+            continue
+        dismount = (record or {}).get("dismount") or {}
+        require(ride(first) and tick == launch and b["id"] == first_id
+                and dismount.get("reason") == "intermediate_bank" and positive(dismount["tick"])
+                and exit_tick in (None, dismount["tick"]) and launch < dismount["tick"]
+                and t-first[-1][0] <= 6 and r["onGround"] is True and r["inWater"] is False,
+                "Missing sustained first ride or dry intermediate dismount")
+        exit_tick = dismount["tick"]
+        if proof is None:
+            require(b["phase"] == "Recover" and b["recovery"] in ("recovering", "awaiting_pickup"),
+                    "Lost first boat")
+            continue
+        trace = b["recoveryTrace"]
+        require(b["recovery"] == "collected" and b["active"] is False and b["phase"] == "Idle"
+                and b["outcome"] == record["result"] == "landed" and trace["hullGone"] is True
+                and positive(trace["clicks"]) and positive(trace["lastClickTick"])
+                and all(positive(proof[k]) for k in ("tick", "launchTick", "vehicleId"))
+                and proof["launchTick"] == launch and proof["vehicleId"] == first_id
+                and proof["item"] == OAK and type(proof["before"]) is type(proof["after"]) is int
+                and (proof["before"], proof["after"]) == (0, 1)
+                and exit_tick < trace["lastClickTick"] < proof["tick"], "Invalid recovery receipt")
+        receipt, collected = proof, t
+    raise ValueError("No sustained second ride after verified native recovery")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit-reuse", action="store_true")
     parser.add_argument("paths", nargs="+", type=Path)
-    for path in parser.parse_args().paths:
-        with path.open() as stream:
-            print(json.dumps(dict(path=str(path), **analyze(stream)), allow_nan=False))
+    args = parser.parse_args()
+    for path in args.paths:
+        try:
+            with path.open() as stream:
+                report = audit_reuse(stream) if args.audit_reuse else analyze(stream)
+                print(json.dumps(dict(path=str(path), **report), allow_nan=False))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            parser.error(f"{path}: {exc}")
