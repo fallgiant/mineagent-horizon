@@ -1,0 +1,1083 @@
+//! Optional surface crossings. A dispatch is not a receipt. The client
+//! must observe placement, the matching passenger link, and a dry landing.
+use crate::{
+    Json,
+    blocks::{BlockView, Fluid},
+    geom::{BlockPos, Vec3, look_angles, view_vector, wrap_degrees, yaw_of},
+    inventory,
+    snapshot::{Controls, Crosshair, Snapshot},
+    workshop,
+};
+use std::collections::BTreeMap;
+
+type Step = (String, Json);
+const WOOD: &[&str] = &[
+    "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak",
+    "bamboo",
+];
+const MIN_WATER: i32 = 24;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    #[default]
+    Idle,
+    Launch,
+    Spawn,
+    Board,
+    Mount,
+    Sail,
+    Land,
+}
+
+#[derive(Default)]
+pub struct Boat {
+    phase: Phase,
+    coast: Option<(BlockPos, Vec3, u64)>,
+    timber: crate::forage::Forage,
+    detours: u8,
+    target: Vec3,
+    bank: Vec3,
+    launch: Vec3,
+    item: String,
+    count: u32,
+    id: Option<i32>,
+    phase_tick: u64,
+    retry_after: u64,
+    old: Vec<i32>,
+    preparation: u8,
+    gathered: u8,
+    last_request: Option<(String, u64)>,
+    started: u64,
+    best: f64,
+    progress: u64,
+    previous: Option<(u64, f32, Vec3)>,
+    returning: bool,
+    outcome: &'static str,
+}
+
+fn hull(id: &str) -> bool {
+    id == "bamboo_raft"
+        || id
+            .strip_suffix("_boat")
+            .is_some_and(|wood| wood != "bamboo" && WOOD.contains(&wood))
+}
+fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down())
+        .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == Fluid::None)
+        && [p, p.up()].into_iter().all(|q| {
+            w.block(q)
+                .is_some_and(|b| b.is_air() || b.id == "short_grass")
+        })
+}
+fn water(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }))
+        && [p.up(), p.up().up()]
+            .into_iter()
+            .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+}
+fn footprint(w: &dyn BlockView, p: Vec3) -> bool {
+    [-0.69, 0.69].into_iter().all(|x| {
+        [-0.69, 0.69]
+            .into_iter()
+            .all(|z| water(w, p.add(Vec3::new(x, 0., z)).block()))
+    })
+}
+fn hazard(s: &Snapshot, p: Vec3) -> bool {
+    s.entities.iter().any(|e| {
+        e.alive && (e.hostile || e.fuse_lit || e.targeting_me) && e.pos.distance_sqr(p) < 49.
+    })
+}
+fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
+    let yaw = yaw_of(target.sub(bank));
+    for turn in [0., -22.5, 22.5] {
+        let dir = view_vector(yaw + turn, 0.);
+        for dy in [1., 2.] {
+            let hit = bank
+                .add(dir.scale(2.2))
+                .add(Vec3::new(0., 8. / 9. - dy, 0.));
+            // Item raycasts include fluids; the ordinary crosshair does not.
+            if !footprint(w, hit) {
+                continue;
+            }
+            if (1..=MIN_WATER).all(|i| footprint(w, hit.add(dir.scale(i as f64)))) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn walk(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+    use crate::path::{self, Goal, PathContext};
+    if !dry(w, p) || p == s.feet() || p.dist_sqr(s.feet()) > 24 * 24 {
+        return None;
+    }
+    let mut ctx = PathContext::new(w, &|_| None);
+    ctx.allow_place = false;
+    ctx.allow_break = false;
+    ctx.allow_parkour = false;
+    ctx.allow_water = false;
+    ctx.max_fall = 1;
+    let route = path::plan(&ctx, s.feet(), &Goal::Block(p), 360);
+    if !route.complete
+        || route.moves.len() > 28
+        || route.moves.iter().any(|m| {
+            !dry(w, m.to) || hazard(s, m.to.center()) || m.place.is_some() || !m.breaks.is_empty()
+        })
+    {
+        return None;
+    }
+    Some((
+        "baritone.goto".into(),
+        Json::obj()
+            .with("x", p.x)
+            .with("y", p.y)
+            .with("z", p.z)
+            .with("allowBreak", false)
+            .with("allowPlace", false)
+            .with("allowWater", false)
+            .with("allowParkour", false)
+            .with("avoidHostiles", true)
+            .with("maxFall", 1),
+    ))
+}
+
+fn enough_wood(s: &Snapshot) -> bool {
+    let counts = WOOD
+        .iter()
+        .map(|wood| s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")));
+    counts.clone().max().unwrap_or_default() >= 5
+        && (s.count("crafting_table") > 0 || counts.sum::<u32>() >= 9)
+}
+
+// A trunk with leaves nearby is evidence for natural wood. Do not
+// substitute an isolated pillar or use an unobserved trunk as a target.
+fn canopy(w: &dyn BlockView, p: BlockPos, log: &str) -> bool {
+    let leaves = format!("{}_leaves", log.trim_end_matches("_log"));
+    for h in 1..=6 {
+        let q = p.offset(0, h, 0);
+        if [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)]
+            .into_iter()
+            .any(|(x, z)| w.block(q.offset(x, 0, z)).is_some_and(|b| b.id == leaves))
+        {
+            return true;
+        }
+        if !w
+            .block(q)
+            .is_some_and(|b| b.id == log || (h == 1 && b.is_air()))
+        {
+            break;
+        }
+    }
+    false
+}
+
+fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
+    let mut stock = BTreeMap::new();
+    for i in s.inventory.iter().take(36).flatten() {
+        *stock.entry(inventory::normalize(&i.id)).or_insert(0u32) += i.count;
+    }
+    let craft = |id: &str| {
+        let r = workshop::find_recipe(s, id)?;
+        if r.ingredients.is_empty() || !workshop::can_craft(r, &stock) {
+            return None;
+        }
+        Some((
+            "crafting.craft".into(),
+            Json::obj()
+                .with("item", inventory::normalize(id))
+                .with("count", r.result_count.max(1))
+                .with("recipeId", r.id.as_str())
+                .with("autoCraftingTable", true)
+                .with("cleanupPlacedTable", true),
+        ))
+    };
+    let table = s.count("crafting_table") > 0
+        || crate::interact::nearest_block(s, w, "crafting_table", 4).is_some();
+    let mut logs = Vec::new();
+    let mut species = WOOD.to_vec();
+    species.sort_by_key(|wood| {
+        std::cmp::Reverse(s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")))
+    });
+    for wood in species {
+        let planks = format!("{wood}_planks");
+        let boat = if wood == "bamboo" {
+            "bamboo_raft".into()
+        } else {
+            format!("{wood}_boat")
+        };
+        if table && let Some(job) = craft(&boat) {
+            return Some(job);
+        }
+        if wood == "bamboo" {
+            continue;
+        }
+        let log = format!("{wood}_log");
+        if !table
+            && s.count(&planks) >= 5
+            && let Some(job) = craft("crafting_table")
+        {
+            return Some(job);
+        }
+        if s.count(&log) > 0
+            && s.count(&planks) < if table { 5 } else { 9 }
+            && let Some(job) = craft(&planks)
+        {
+            return Some(job);
+        }
+        if gather
+            && !enough_wood(s)
+            && let Some(p) = crate::interact::nearest_block(s, w, &log, 3)
+            && p.y >= s.feet().y
+            && crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2)
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.alive && e.pos.block().down() == p)
+            && [
+                p.up(),
+                p.offset(1, 0, 0),
+                p.offset(-1, 0, 0),
+                p.offset(0, 0, 1),
+                p.offset(0, 0, -1),
+            ]
+            .into_iter()
+            .all(|q| {
+                w.block(q)
+                    .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == Fluid::None)
+            })
+            && canopy(w, p, &log)
+        {
+            logs.push((log, p));
+        }
+    }
+    let (log, p) = logs.into_iter().next()?;
+    Some((
+        "baritone.mine".into(),
+        Json::obj()
+            .with("blocks", vec![inventory::normalize(&log)])
+            .with("quantity", 1)
+            .with("allowBreak", false)
+            .with("observedAt", p.arr()),
+    ))
+}
+
+impl Boat {
+    pub fn active(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+    pub fn report(&self) -> Json {
+        Json::obj()
+            .with("phase", format!("{:?}", self.phase))
+            .with("active", self.active())
+            .with("id", self.id)
+            .with("returning", self.returning)
+            .with("outcome", self.outcome)
+            .with("preparation", self.preparation)
+            .with("coast", self.coast.map(|(p, _, _)| p.arr()))
+            .with("timberLegs", self.detours)
+            .with("gatheredRequests", self.gathered)
+    }
+
+    /// Cheap mid-leg probe, prior to stopping an existing land controller.
+    pub fn wants(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
+        if self.active()
+            || !s.vehicle_observed
+            || s.vehicle.is_some()
+            || s.vehicle_id.is_some()
+            || !s.in_world
+            || s.dead
+            || s.screen_open
+            || s.menu.is_some()
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.gliding
+            || s.health < 12.
+            || s.food < 10
+            || !s.pos.is_finite()
+            || !target.is_finite()
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            || s.tick < self.retry_after
+            || hazard(s, s.pos)
+        {
+            return false;
+        }
+        let delta = target.sub(s.pos).horizontal();
+        if delta.length() < 36. || !dry(w, s.feet()) {
+            return false;
+        }
+        if self.remembered(s, target).is_some() {
+            return true;
+        }
+        let dir = delta.normalize();
+        [1, 2, 3, 4].into_iter().any(|depth| {
+            [10., 18., 26.].into_iter().all(|dist| {
+                water(
+                    w,
+                    s.feet()
+                        .bottom_center()
+                        .add(dir.scale(dist))
+                        .block()
+                        .offset(0, -depth, 0),
+                )
+            })
+        })
+    }
+
+    fn remembered(&self, s: &Snapshot, target: Vec3) -> Option<BlockPos> {
+        let (p, goal, until) = self.coast?;
+        (s.tick <= until
+            && goal.sub(target).horizontal_length() < 1.
+            && p.dist_sqr(s.feet()) <= 24 * 24)
+            .then_some(p)
+    }
+
+    fn coast(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> Option<BlockPos> {
+        if let Some(p) = self.remembered(s, target)
+            && dry(w, p)
+            && bank_launch(w, p.bottom_center(), target).is_some()
+        {
+            return Some(p);
+        }
+        if bank_launch(w, s.pos, target).is_some() {
+            return Some(s.feet());
+        }
+        let dir = target.sub(s.pos).horizontal().normalize();
+        for i in 1..=10 {
+            let path = s.pos.add(dir.scale(i as f64)).block();
+            for dy in [0, -1, -2, -3, 1] {
+                let q = path.offset(0, dy, 0);
+                if dry(w, q)
+                    && bank_launch(w, q.bottom_center(), target).is_some()
+                    && walk(s, w, q).is_some()
+                {
+                    return Some(q);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn start(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        target: Vec3,
+        allow_break: bool,
+        allow_place: bool,
+    ) -> Option<Step> {
+        if !allow_place || !self.wants(s, w, target) {
+            return None;
+        }
+        let Some(coast) = self.coast(s, w, target) else {
+            self.retry_after = s.tick + 30;
+            return None;
+        };
+        if self.remembered(s, target) != Some(coast) {
+            self.coast = Some((coast, target, s.tick + 1200));
+        }
+        let Some(item) = s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .find(|it| it.count > 0 && hull(it.short()))
+        else {
+            let gather = allow_break && self.gathered < 3 && !enough_wood(s);
+            if let Some(step) = prepare(s, w, gather) {
+                return self.request(s, step);
+            }
+            if gather && self.detours < 2 {
+                let logs: Vec<_> = WOOD
+                    .iter()
+                    .filter(|wood| **wood != "bamboo")
+                    .map(|wood| format!("{wood}_log"))
+                    .collect();
+                let ids: Vec<_> = logs.iter().map(String::as_str).collect();
+                if let Some(p) = self.timber.tree_waypoint(s, w, &ids, 14., None)
+                    && p.dist_sqr(coast) <= 20 * 20
+                    && let Some(step) = walk(s, w, p)
+                {
+                    self.detours += 1;
+                    return self.request(s, step);
+                }
+            }
+            self.coast = None;
+            self.retry_after = s.tick + 100;
+            return None;
+        };
+        if s.feet() != coast {
+            if let Some(step) = walk(s, w, coast) {
+                return self.request(s, step);
+            }
+            self.coast = None;
+            self.retry_after = s.tick + 80;
+            return None;
+        }
+        let Some(hit) = bank_launch(w, s.pos, target) else {
+            self.retry_after = s.tick + 30;
+            return None;
+        };
+        if s.entities
+            .iter()
+            .any(|e| e.alive && e.pos.distance_sqr(hit) < 4. && e.short_kind() != "item")
+        {
+            self.retry_after = s.tick + 30;
+            return None;
+        }
+        self.coast = None;
+        self.phase = Phase::Launch;
+        self.phase_tick = s.tick;
+        self.started = s.tick;
+        self.item = item.short().to_string();
+        self.count = s.count(&self.item);
+        self.target = target;
+        self.bank = s.pos;
+        self.launch = hit;
+        self.id = None;
+        self.previous = None;
+        self.returning = false;
+        self.outcome = "launching";
+        self.old = s
+            .entities
+            .iter()
+            .filter(|e| hull(e.short_kind()))
+            .map(|e| e.id)
+            .collect();
+        Some(("game.get_state".into(), Json::obj()))
+    }
+    fn request(&mut self, s: &Snapshot, step: Step) -> Option<Step> {
+        let key = format!("{}:{}", step.0, step.1);
+        if self.preparation >= 10
+            || self
+                .last_request
+                .as_ref()
+                .is_some_and(|(prev, t)| *prev == key && s.tick < *t + 12)
+        {
+            self.retry_after = s.tick + 80;
+            return None;
+        }
+        self.last_request = Some((key, s.tick));
+        self.preparation += 1;
+        if step.0 == "baritone.mine" {
+            self.gathered += 1;
+        }
+        Some(step)
+    }
+
+    fn finish(&mut self, s: &Snapshot, outcome: &'static str) -> Controls {
+        self.phase = Phase::Idle;
+        self.outcome = outcome;
+        self.retry_after = s.tick + 120;
+        self.preparation = 0;
+        self.gathered = 0;
+        self.detours = 0;
+        self.coast = None;
+        self.last_request = None;
+        Controls {
+            active: true,
+            ..Controls::idle()
+        }
+    }
+    fn transition(&mut self, s: &Snapshot, phase: Phase) {
+        self.phase = phase;
+        self.phase_tick = s.tick;
+    }
+    pub fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if !self.active() {
+            return None;
+        }
+        let mut c = Controls {
+            active: true,
+            ..Controls::idle()
+        };
+        if !s.in_world
+            || s.dead
+            || !s.pos.is_finite()
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        {
+            return Some(self.finish(s, "world_changed"));
+        }
+        let age = s.tick.saturating_sub(self.phase_tick);
+        if !s.vehicle_observed || s.screen_open || s.menu.is_some() {
+            return Some(if age > 200 && s.vehicle_id.is_none() {
+                self.finish(s, "unobserved")
+            } else {
+                c
+            });
+        }
+        if self.phase != Phase::Sail && self.phase != Phase::Land && age > 60 {
+            return Some(self.finish(s, "no_confirmation"));
+        }
+        if matches!(self.phase, Phase::Launch | Phase::Spawn | Phase::Board)
+            && (s.vehicle.is_some()
+                || s.vehicle_id.is_some()
+                || !s.on_ground
+                || hazard(s, s.pos)
+                || s.on_fire
+                || s.in_water)
+        {
+            return Some(self.finish(s, "interrupted"));
+        }
+        match self.phase {
+            Phase::Idle => return None,
+            Phase::Launch => {
+                if !dry(w, s.feet())
+                    || !footprint(w, self.launch)
+                    || s.pos.distance(self.bank) > 0.4
+                    || !crate::combat::line_of_sight(w, s.eye(), self.launch)
+                    || s.entities.iter().any(|e| {
+                        e.alive && e.short_kind() != "item" && e.pos.distance_sqr(self.launch) < 4.
+                    })
+                {
+                    return Some(self.finish(s, "launch_obstructed"));
+                }
+                if s.held().is_none_or(|i| i.short() != self.item) {
+                    let Some(slot) = s.inventory.iter().take(36).position(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|it| it.count > 0 && it.short() == self.item)
+                    }) else {
+                        return Some(self.finish(s, "boat_missing"));
+                    };
+                    if age % 4 == 0 || age <= 1 {
+                        (c.select, c.inventory) =
+                            inventory::hold(s, slot, inventory::staging_slot(s));
+                    }
+                } else {
+                    let (yaw, pitch) = look_angles(s.eye(), self.launch);
+                    c.yaw = Some(yaw);
+                    c.pitch = Some(pitch);
+                    if s.vel.horizontal_length() < 0.05
+                        && wrap_degrees(yaw - s.yaw).abs() < 0.8
+                        && (pitch - s.pitch).abs() < 0.8
+                        && !matches!(s.crosshair, Some(Crosshair::Entity { .. }))
+                    {
+                        c.use_click = true;
+                        self.transition(s, Phase::Spawn);
+                    }
+                }
+            }
+            Phase::Spawn => {
+                if s.count(&self.item) < self.count {
+                    let mut found = s.entities.iter().filter(|e| {
+                        e.alive
+                            && e.short_kind() == self.item
+                            && !self.old.contains(&e.id)
+                            && e.pos.distance_sqr(self.launch) < 1.5
+                    });
+                    if let Some(e) = found.next() {
+                        if found.next().is_some() {
+                            return Some(self.finish(s, "ambiguous_boat"));
+                        }
+                        self.id = Some(e.id);
+                        self.transition(s, Phase::Board);
+                    }
+                }
+            }
+            Phase::Board => {
+                let Some(e) = self
+                    .id
+                    .and_then(|id| s.entity(id))
+                    .filter(|e| e.alive && e.short_kind() == self.item)
+                else {
+                    return Some(self.finish(s, "missing_boat"));
+                };
+                let at = e.pos.add(Vec3::new(0., 0.3, 0.));
+                if at.distance(s.eye()) > 3.5 || !crate::combat::line_of_sight(w, s.eye(), at) {
+                    return Some(self.finish(s, "out_of_reach"));
+                }
+                let (yaw, pitch) = look_angles(s.eye(), at);
+                c.yaw = Some(yaw);
+                c.pitch = Some(pitch);
+                if matches!(s.crosshair,Some(Crosshair::Entity{id}) if id==e.id) && !s.sneaking {
+                    c.use_click = true;
+                    self.transition(s, Phase::Mount);
+                }
+            }
+            Phase::Mount | Phase::Sail | Phase::Land => {
+                if s.vehicle_id.is_none() && s.vehicle.is_none() {
+                    if self.phase == Phase::Land {
+                        if dry(w, s.feet()) && s.on_ground && !s.in_water {
+                            return Some(
+                                self.finish(s, if self.returning { "returned" } else { "landed" }),
+                            );
+                        }
+                        if s.in_water || age > 20 {
+                            return Some(self.finish(s, "missed_landing"));
+                        }
+                    }
+                    if self.phase == Phase::Sail {
+                        return Some(self.finish(s, "unseated"));
+                    }
+                    return Some(c);
+                }
+                if s.vehicle_id != self.id
+                    || s.vehicle
+                        .as_deref()
+                        .map(|v| v.trim_start_matches("minecraft:"))
+                        != Some(self.item.as_str())
+                {
+                    return Some(self.finish(s, "different_vehicle"));
+                }
+                if self.phase == Phase::Mount {
+                    self.transition(s, Phase::Sail);
+                    self.outcome = "crossing";
+                    self.progress = s.tick;
+                    self.best = f64::INFINITY;
+                }
+                if self.phase == Phase::Land {
+                    if age >= 8 {
+                        self.transition(s, Phase::Sail);
+                    }
+                    return Some(c);
+                }
+                let Some(yaw) = s.vehicle_yaw.filter(|v| v.is_finite()) else {
+                    return Some(c);
+                };
+                let Some(boat) = self.id.and_then(|id| s.entity(id)).filter(|e| {
+                    e.alive
+                        && e.short_kind() == self.item
+                        && e.pos.is_finite()
+                        && e.pos.distance(s.pos) < 2.5
+                }) else {
+                    return Some(c);
+                };
+                c = self.pilot(s, w, boat.pos, yaw);
+            }
+        }
+        Some(c)
+    }
+
+    fn pilot(&mut self, s: &Snapshot, w: &dyn BlockView, pos: Vec3, yaw: f32) -> Controls {
+        let mut c = Controls {
+            active: true,
+            ..Controls::idle()
+        };
+        let old = self.previous.replace((s.tick, yaw, pos));
+        let (rate, speed) = old
+            .filter(|(t, _, _)| s.tick > *t && s.tick - *t <= 6)
+            .map_or((0., 0.), |(t, prev, last)| {
+                (
+                    wrap_degrees(yaw - prev) / (s.tick - t) as f32,
+                    pos.sub(last).horizontal_length() / (s.tick - t) as f64,
+                )
+            });
+        let delta = self.target.sub(pos).horizontal();
+        let remaining = delta.length();
+        if remaining + 0.75 < self.best {
+            self.best = remaining;
+            self.progress = s.tick;
+        }
+        if !self.returning
+            && (s.tick.saturating_sub(self.progress) > 160
+                || s.tick.saturating_sub(self.started) > 12000)
+        {
+            self.returning = true;
+            self.target = self.bank;
+            self.best = f64::INFINITY;
+            self.progress = s.tick;
+            self.outcome = "returning";
+        }
+        let desired = yaw_of(self.target.sub(pos));
+        let near_goal = remaining < 16.;
+        // The vanilla boat dismount uses rider yaw, independently of the
+        // hull's yaw. Check the actual landing vector before pressing sneak.
+        let water_y = self.launch.block().y;
+        if let Some(landing) =
+            landing_angle(s, w, pos, water_y, desired, near_goal || self.returning)
+        {
+            c.yaw = Some(landing);
+            if speed < 0.065
+                && wrap_degrees(s.yaw - landing).abs() < 2.
+                && safe_exit(s, w, pos, water_y, s.yaw)
+            {
+                c.sneak = true;
+                self.transition(s, Phase::Land);
+            }
+            return c;
+        }
+        let mut best = None;
+        for turn in [
+            0., -22.5, 22.5, -45., 45., -70., 70., -95., 95., -135., 135., 180.,
+        ] {
+            let heading = desired + turn;
+            let dir = view_vector(heading, 0.);
+            let mut reach = 0;
+            let mut shore = false;
+            for i in 1..=10 {
+                let mut q = pos.add(dir.scale(i as f64));
+                q.y = water_y as f64 + 0.5;
+                if hazard(s, q)
+                    || s.entities.iter().any(|e| {
+                        e.alive
+                            && Some(e.id) != self.id
+                            && (e.is_player || hull(e.short_kind()))
+                            && e.pos.distance_sqr(q) < 3.
+                    })
+                {
+                    break;
+                }
+                if !footprint(w, q) {
+                    shore = [q, q.add(dir.scale(0.8))]
+                        .into_iter()
+                        .any(|p| dry(w, p.block().up()));
+                    break;
+                }
+                reach = i;
+            }
+            if reach == 0 && !shore {
+                continue;
+            }
+            let score = if shore && (turn.abs() < 55. || near_goal || self.returning) {
+                30. - turn.abs() * 0.1 - reach as f32 * 0.4
+            } else {
+                reach as f32 - turn.abs() * 0.13
+            };
+            if best.is_none_or(|(prev, _, _, _)| score > prev) {
+                best = Some((score, heading, reach, shore));
+            }
+            if turn == 0. && (reach == 10 || shore) {
+                break;
+            }
+        }
+        let Some((_, heading, reach, shore)) = best else {
+            return c;
+        };
+        let error = wrap_degrees(heading - yaw);
+        // The boat integrates paddle acceleration into angular velocity
+        // before rotating. Brake the turn before crossing the bearing.
+        let steer = error - rate * 4.5;
+        c.strafe = if steer.abs() > 2. && (error.abs() > 2. || rate.abs() > 0.5) {
+            -steer.signum()
+        } else {
+            0.
+        };
+        c.yaw = Some(heading);
+        let max_speed = if shore && reach <= 4 {
+            0.045 + reach as f64 * 0.04
+        } else if reach < 6 {
+            reach as f64 * 0.04
+        } else {
+            0.42
+        };
+        if error.abs() < 24. && speed < max_speed && (reach > 0 || shore) {
+            c.forward = 1.;
+        } else if speed > max_speed + 0.08 && error.abs() < 45. {
+            c.forward = -1.;
+        }
+        c
+    }
+}
+
+// AbstractBoat uses half the sum of hull diagonal and rider width,
+// projected to the edge of a square. A submerged or blocked landing
+// falls back to the boat itself, so never request one over unverified ground.
+fn safe_exit(s: &Snapshot, w: &dyn BlockView, pos: Vec3, water_y: i32, yaw: f32) -> bool {
+    let dir = view_vector(yaw, 0.);
+    let distance = (1.375 * std::f64::consts::SQRT_2 + 0.60001) / 2.;
+    let mut at = pos.add(dir.scale(distance / dir.x.abs().max(dir.z.abs())));
+    at.y = water_y as f64 + 1.;
+    !hazard(s, at)
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.alive && Some(e.id) != s.vehicle_id && e.pos.distance_sqr(at) < 1.)
+        && [-0.31, 0.31].into_iter().all(|x| {
+            [-0.31, 0.31]
+                .into_iter()
+                .all(|z| dry(w, at.add(Vec3::new(x, 0., z)).block()))
+        })
+}
+fn landing_angle(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    pos: Vec3,
+    water_y: i32,
+    desired: f32,
+    wide: bool,
+) -> Option<f32> {
+    [
+        0., -15., 15., -30., 30., -45., 45., -65., 65., -90., 90., -135., 135., 180.,
+    ]
+    .into_iter()
+    .filter(|d: &f32| wide || d.abs() <= 45.)
+    .map(|d| desired + d)
+    .find(|&a| safe_exit(s, w, pos, water_y, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        sim::GridWorld,
+        snapshot::{EntityInfo, Item, RecipeInfo},
+    };
+    fn shore(end: i32) -> (Snapshot, GridWorld, Vec3) {
+        let mut w = GridWorld::flat();
+        for x in -5..=5 {
+            for z in 1..end {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        let s = Snapshot {
+            in_world: true,
+            dimension: "minecraft:overworld".into(),
+            on_ground: true,
+            food: 20,
+            health: 20.,
+            vehicle_observed: true,
+            pos: Vec3::new(0.5, 64., 0.5),
+            inventory: vec![Some(Item::new("oak_boat", 1))],
+            ..Default::default()
+        };
+        (s, w, Vec3::new(0.5, 64., end as f64 + 32.))
+    }
+    fn craft(id: &str, item: &str, n: usize) -> RecipeInfo {
+        RecipeInfo {
+            id: inventory::normalize(id),
+            result: inventory::normalize(id),
+            result_count: 1,
+            width: 3,
+            height: 2,
+            ingredients: vec![vec![inventory::normalize(item)]; n],
+        }
+    }
+    fn entity(pos: Vec3) -> EntityInfo {
+        EntityInfo {
+            id: 17,
+            kind: "minecraft:oak_boat".into(),
+            pos,
+            alive: true,
+            width: 1.375,
+            height: 0.5625,
+            ..Default::default()
+        }
+    }
+    fn ride(s: &mut Snapshot, pos: Vec3, yaw: f32) {
+        s.vehicle = Some("minecraft:oak_boat".into());
+        s.vehicle_id = Some(17);
+        s.vehicle_yaw = Some(yaw);
+        s.pos = pos.add(Vec3::new(0., 0.4, 0.));
+        s.on_ground = false;
+        s.entities = vec![entity(pos)];
+        s.tick += 1;
+    }
+    #[test]
+    fn requires_fresh_feed_permission_and_real_water_corridor() {
+        let (mut s, mut w, target) = shore(36);
+        let mut b = Boat::default();
+        assert!(b.start(&s, &w, target, true, false).is_none());
+        s.vehicle_observed = false;
+        assert!(!b.wants(&s, &w, target));
+        s.vehicle_observed = true;
+        assert!(!b.wants(&s, &w, Vec3::new(0., 64., 16.)));
+        w.limit = 16;
+        assert!(!b.wants(&s, &w, target));
+        w.limit = 120;
+        w.set(BlockPos::new(0, 64, 10), "stone");
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        let (s, w, target) = shore(15);
+        assert!(!b.wants(&s, &w, target));
+    }
+    #[test]
+    fn preparation_uses_known_recipes_or_the_exact_nearby_log() {
+        let (mut s, mut w, target) = shore(48);
+        s.inventory = vec![
+            Some(Item::new("oak_planks", 5)),
+            Some(Item::new("crafting_table", 1)),
+        ];
+        s.recipes = vec![craft("oak_boat", "oak_planks", 5)];
+        let mut b = Boat::default();
+        let (tool, args) = b.start(&s, &w, target, false, true).unwrap();
+        assert_eq!(tool, "crafting.craft");
+        assert_eq!(args.s("recipeId"), Some("minecraft:oak_boat"));
+        assert!(!b.active());
+        assert!(b.start(&s, &w, target, false, true).is_none());
+        s.inventory.clear();
+        let p = BlockPos::new(0, 64, -2);
+        w.set(p, "oak_log");
+        w.set(p.up().up(), "oak_leaves");
+        assert!(prepare(&s, &w, false).is_none());
+        let (tool, args) = prepare(&s, &w, true).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.get("observedAt"), Some(&Json::from(p.arr())));
+        w.set(p.up(), "gravel");
+        assert!(prepare(&s, &w, true).is_none());
+    }
+    #[test]
+    fn timber_detour_remembers_the_bank_and_rechecks_wood_and_water() {
+        let (mut s, mut w, target) = shore(66);
+        s.inventory.clear();
+        s.pos.z = -5.5;
+        let trunk = BlockPos::new(8, 64, -6);
+        for dy in 0..4 {
+            w.set(trunk.offset(0, dy, 0), "oak_log");
+        }
+        w.set(trunk.offset(0, 4, 0), "oak_leaves");
+        let mut b = Boat::default();
+        assert!(Boat::default().start(&s, &w, target, false, true).is_none());
+        let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        let q = BlockPos::new(
+            args.i("x").unwrap() as i32,
+            args.i("y").unwrap() as i32,
+            args.i("z").unwrap() as i32,
+        );
+        assert!(q.dist_sqr(trunk) <= 4);
+        s.pos = q.bottom_center();
+        s.tick += 45;
+        let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.i("quantity"), Some(1));
+        assert_eq!(b.gathered, 1);
+        s.tick += 35;
+        s.inventory = vec![
+            Some(Item::new("oak_planks", 5)),
+            Some(Item::new("crafting_table", 1)),
+        ];
+        s.recipes = vec![craft("oak_boat", "oak_planks", 5)];
+        assert_eq!(
+            b.start(&s, &w, target, true, true).unwrap().0,
+            "crafting.craft"
+        );
+        s.tick += 35;
+        s.inventory = vec![Some(Item::new("oak_boat", 1))];
+        let (tool, goal) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!((-1..=0).contains(&goal.i("z").unwrap()));
+        assert_eq!(goal.b("allowWater"), Some(false));
+        assert_eq!(b.gathered, 1);
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        s.tick += 60;
+        w.set(BlockPos::new(0, 63, 2), "lava");
+        for x in -5..=5 {
+            w.set(BlockPos::new(x, 63, 3), "stone");
+        }
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        assert!(!b.active());
+    }
+
+    #[test]
+    fn avoids_more_logging_when_stock_covers_both_table_and_boat() {
+        let (mut s, mut w, target) = shore(48);
+        w.set(BlockPos::new(0, 64, -2), "oak_log");
+        w.set(BlockPos::new(0, 65, -2), "oak_leaves");
+        s.inventory = vec![Some(Item::new("oak_log", 3))];
+        assert!(enough_wood(&s));
+        let mut b = Boat::default();
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        assert_eq!((b.detours, b.gathered), (0, 0));
+    }
+
+    #[test]
+    fn launch_requires_item_delta_new_hull_crosshair_and_passenger_identity() {
+        let (mut s, w, target) = shore(40);
+        let mut b = Boat::default();
+        assert_eq!(
+            b.start(&s, &w, target, true, true).unwrap().0,
+            "game.get_state"
+        );
+        let aim = b.tick(&s, &w).unwrap();
+        assert!(!aim.use_click);
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.tick += 1;
+        assert!(b.tick(&s, &w).unwrap().use_click);
+        s.entities.push(entity(b.launch));
+        s.tick += 1;
+        assert!(!b.tick(&s, &w).unwrap().use_click);
+        assert_eq!(b.phase, Phase::Spawn);
+        s.inventory.clear();
+        s.tick += 1;
+        b.tick(&s, &w);
+        assert_eq!(b.phase, Phase::Board);
+        s.crosshair = Some(Crosshair::Entity { id: 18 });
+        assert!(!b.tick(&s, &w).unwrap().use_click);
+        s.crosshair = Some(Crosshair::Entity { id: 17 });
+        assert!(b.tick(&s, &w).unwrap().use_click);
+        assert!(!b.tick(&s, &w).unwrap().moving());
+        ride(&mut s, b.launch, 0.);
+        assert!(b.tick(&s, &w).unwrap().forward > 0.);
+        s.vehicle_id = Some(18);
+        assert!(!b.tick(&s, &w).unwrap().moving());
+        assert_eq!(b.outcome, "different_vehicle");
+    }
+
+    #[test]
+    fn no_blind_dismount_over_water_or_blocked_shore() {
+        let (mut s, mut w, _) = shore(60);
+        let pos = Vec3::new(0.5, 63.6, 59.3);
+        ride(&mut s, pos, 0.);
+        assert!(!safe_exit(&s, &w, pos, 63, 180.));
+        assert!(safe_exit(&s, &w, pos, 63, 0.));
+        for id in ["lava", "cactus", "gravel", "water"] {
+            w.set(BlockPos::new(0, 63, 60), id);
+            assert!(!safe_exit(&s, &w, pos, 63, 0.), "{id}");
+        }
+        w.set(BlockPos::new(0, 63, 60), "stone");
+        w.set(BlockPos::new(0, 65, 60), "stone");
+        assert!(!safe_exit(&s, &w, pos, 63, 0.));
+    }
+
+    #[test]
+    fn paddle_feedback_reaches_the_far_bank_without_false_landing() {
+        // Replay the pinned client's water drag and delayed input update.
+        for (length, initial) in [(32, 0.), (72, 22.), (140, -35.)] {
+            let (mut s, w, target) = shore(length);
+            let mut b = Boat::default();
+            b.start(&s, &w, target, true, true).unwrap();
+            b.id = Some(17);
+            b.phase = Phase::Mount;
+            let mut p = Vec3::new(0.5, 63.6, 2.7);
+            let mut yaw = initial;
+            let mut rotation = 0.;
+            let mut vel = Vec3::ZERO;
+            let mut input = Controls::idle();
+            for _ in 0..750 {
+                ride(&mut s, p, yaw);
+                let c = b.tick(&s, &w).unwrap();
+                if c.sneak {
+                    assert_eq!(b.phase, Phase::Land);
+                    assert!(p.z > length as f64 - 1.);
+                    assert_ne!(b.outcome, "landed");
+                    break;
+                }
+                rotation = rotation * 0.9 - input.strafe;
+                yaw += rotation;
+                let push = if input.forward > 0. {
+                    0.04
+                } else if input.forward < 0. {
+                    -0.005
+                } else if input.strafe != 0. {
+                    0.005
+                } else {
+                    0.
+                };
+                vel = vel.scale(0.9).add(view_vector(yaw, 0.).scale(push));
+                p = p.add(vel);
+                if p.z > length as f64 - 0.6875 {
+                    p.z = length as f64 - 0.6875;
+                    vel.z = 0.;
+                }
+                assert!(p.x.abs() < 4.8, "left channel {p:?}");
+                if let Some(a) = c.yaw {
+                    s.yaw = a;
+                }
+                input = c;
+            }
+            assert_eq!(b.phase, Phase::Land, "length {length} at {p:?}");
+            s.vehicle = None;
+            s.vehicle_id = None;
+            s.vehicle_yaw = None;
+            s.on_ground = true;
+            s.pos = Vec3::new(p.x, 64., length as f64 + 0.5);
+            b.tick(&s, &w);
+            assert_eq!(b.outcome, "landed");
+        }
+    }
+}
