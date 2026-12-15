@@ -10,6 +10,8 @@ use crate::{
     workshop,
 };
 
+mod trees;
+
 type Action = (String, Json);
 
 #[derive(Default)]
@@ -18,6 +20,7 @@ pub struct Forage {
     surveys: std::collections::VecDeque<BlockPos>,
     survey_dimension: String,
     last_choice: Option<BlockPos>,
+    bearing: Option<Vec3>,
 }
 
 struct Source {
@@ -121,6 +124,16 @@ pub(crate) fn ledge_support(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos>
         }
     }
     best.map(|(_,q)| q)
+}
+
+fn dry_context(w: &dyn BlockView) -> crate::path::PathContext<'_> {
+    let mut ctx = crate::path::PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 1;
+    ctx
 }
 
 fn safe_route(s: &Snapshot, w: &dyn BlockView, route: &crate::path::PlanResult) -> bool {
@@ -285,13 +298,7 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
             return Some(e);
         }
     }
-    let cost = |_: &crate::blocks::BlockInfo| None;
-    let mut ctx = crate::path::PathContext::new(w, &cost);
-    ctx.allow_break = false;
-    ctx.allow_place = false;
-    ctx.allow_water = false;
-    ctx.allow_parkour = false;
-    ctx.max_fall = 1;
+    let ctx = dry_context(w);
     for (e, _) in candidates
         .into_iter()
         .filter(|(e, _)| e.pos.distance(s.pos) > 5.)
@@ -314,10 +321,16 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
     let mut best = None;
     // Fixed local survey, only on a mission decision, never per render frame.
     for y in -2..=2 {
-        for z in -7..=7 {
-            for x in -7..=7 {
+        // A wider sweep on level ground catches a patch between scouting stops.
+        let radius = if y == 0 { 15 } else { 7 };
+        for z in -radius..=radius {
+            for x in -radius..=radius {
                 let p = feet.offset(x, y, z);
-                if feet.dist_sqr(p) > 49 || Some(p) == skip || p.y < w.min_y() || p.y >= w.max_y() {
+                if feet.dist_sqr(p) > i64::from(radius * radius)
+                    || Some(p) == skip
+                    || p.y < w.min_y()
+                    || p.y >= w.max_y()
+                {
                     continue;
                 }
                 let Some(block) = w.block(p) else { continue };
@@ -328,7 +341,9 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
                 };
                 if !w
                     .state_string(p)
-                    .is_some_and(|state| state.split(['[', ',', ']']).any(|s| s.trim() == prop))
+                    .is_some_and(|state| state.split(['[', ',', ']']).any(|s| {
+                        s.trim() == prop || (fruit == "sweet_berries" && s.trim() == "age=2")
+                    }))
                     || !workshop::can_accept(s, &Item::new(fruit, 1))
                     || near_threat(s, p.center())
                     || !line_of_sight(w, s.eye(), p.center())
@@ -336,7 +351,9 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
                     continue;
                 }
                 for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let side = p.offset(dx, 0, dz);
+                    // Stop within picking reach, outside the planner's thorn penalty on long walks.
+                    let gap = if feet.dist_sqr(p) > 49 { 2 } else { 1 };
+                    let side = p.offset(dx * gap, 0, dz * gap);
                     let dist = feet.dist_sqr(side);
                     if best.is_none_or(|(_, _, old)| dist < old) && approach(s, w, side.bottom_center()) {
                         best = Some((p, side, dist));
@@ -348,7 +365,35 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
     best.map(|(p, side, _)| (p, side))
 }
 
+fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
+    s.in_world
+        && !s.dead
+        && s.pos.is_finite()
+        && s.on_ground
+        && !s.in_water
+        && !s.in_lava
+        && exit.is_none()
+        && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        && safe(w, s.feet())
+}
+
 impl Forage {
+    fn record_survey(&mut self, s: &Snapshot) {
+        let origin = s.feet();
+        if self.survey_dimension != s.dimension {
+            self.survey_dimension.clone_from(&s.dimension);
+            self.surveys.clear();
+            self.last_choice = None;
+            self.bearing = None;
+        }
+        if self.surveys.back().is_none_or(|p| p.dist_sqr(origin) > 4) {
+            self.surveys.push_back(origin);
+            if self.surveys.len() > 64 {
+                self.surveys.pop_front();
+            }
+        }
+    }
+
     /// Keep moving out of a depleted patch even when nearby hills repeatedly
     /// invalidate the preferred bearing. Only record actual survey positions.
     pub(crate) fn frontier(
@@ -360,27 +405,10 @@ impl Forage {
         exit: Option<BlockPos>,
     ) -> Option<BlockPos> {
         let origin = s.feet();
-        if !s.in_world
-            || s.dead
-            || !s.pos.is_finite()
-            || !s.on_ground
-            || exit.is_some()
-            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
-            || !safe(w, origin)
-        {
+        if !can_survey(s, w, exit) {
             return None;
         }
-        if self.survey_dimension != s.dimension {
-            self.survey_dimension.clone_from(&s.dimension);
-            self.surveys.clear();
-            self.last_choice = None;
-        }
-        if self.surveys.back().is_none_or(|p| p.dist_sqr(origin) > 4) {
-            self.surveys.push_back(origin);
-            if self.surveys.len() > 64 {
-                self.surveys.pop_front();
-            }
-        }
+        self.record_survey(s);
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
         let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
@@ -399,15 +427,12 @@ impl Forage {
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
-        // Preserve the actual direction of travel across featureless dunes.
-        // A rejected destination or partial move is not a successful leg.
-        let direction = self
-            .surveys
-            .iter()
-            .rev()
-            .nth(1)
-            .filter(|_| self.last_choice.is_some_and(|p| p.dist_sqr(origin) <= 4))
-            .map(|p| origin.bottom_center().sub(p.bottom_center()).horizontal().normalize());
+        // Hold the original bearing through switchbacks and short legs.
+        // Replacing it with every local detour can trace a loop around a ridge.
+        if self.last_choice.is_some_and(|p| p.dist_sqr(origin) > 4) {
+            self.bearing = None;
+        }
+        let direction = self.bearing;
         let heading_angle = if let Some(d) = direction {
             d.z.atan2(d.x)
         } else if self.last_choice.is_some() {
@@ -497,13 +522,7 @@ impl Forage {
             }
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let cost = |_: &crate::blocks::BlockInfo| None;
-        let mut ctx = crate::path::PathContext::new(w, &cost);
-        ctx.allow_break = false;
-        ctx.allow_place = false;
-        ctx.allow_water = false;
-        ctx.allow_parkour = false;
-        ctx.max_fall = 1;
+        let ctx = dry_context(w);
         // Reserve checks for shorter legs. A narrow dune or loaded edge
         // may have no path to any of the highly scored distant waypoints.
         let mut checked = [0u8; 3];
@@ -522,6 +541,9 @@ impl Forage {
             checked[tier] += 1;
             let path = crate::path::plan(&ctx, origin, &crate::path::Goal::Block(p), 360);
             if safe_route(s, w, &path) {
+                self.bearing.get_or_insert_with(|| {
+                    p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
+                });
                 self.last_choice = Some(p);
                 return Some(p);
             }
@@ -619,13 +641,7 @@ impl Forage {
         } else if safe(w, p) {
             // The animal may have run behind a trunk or a step before
             // dropping its food. Never dig, jump a gap or enter water.
-            let cost = |_: &crate::blocks::BlockInfo| None;
-            let mut ctx = crate::path::PathContext::new(w, &cost);
-            ctx.allow_break = false;
-            ctx.allow_place = false;
-            ctx.allow_water = false;
-            ctx.allow_parkour = false;
-            ctx.max_fall = 1;
+            let ctx = dry_context(w);
             let path = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(p), 240);
             if !safe_route(s, w, &path) {
                 return None;
@@ -684,7 +700,7 @@ impl Forage {
         if s.food < 18 && edible > 0 {
             return Some(("player.eat".into(), Json::obj()));
         }
-        if s.health < 6. || !safe(w, s.feet()) {
+        if !safe(w, s.feet()) {
             return None;
         }
         let skip = self
@@ -694,7 +710,11 @@ impl Forage {
             .map(|r| r.at.block());
         if let Some((p, side)) = berries(s, w, skip) {
             if !interact::reachable(s, p) || s.feet().dist_sqr(p) > 4 {
-                return Some(walk(side, 0.));
+                if s.health < 6. || side == s.feet() {
+                    return None;
+                }
+                let path = crate::path::plan(&dry_context(w), s.feet(), &crate::path::Goal::Block(side), 240);
+                return safe_route(s, w, &path).then(|| walk(side, 0.));
             }
             // First call may only turn the camera. Retry against the same
             // still-ripe plant, preserving the original drop baseline.
@@ -709,6 +729,9 @@ impl Forage {
                 source.uses += 1;
             }
             return Some(("world.use_block".into(), coords(p)));
+        }
+        if s.health < 6. {
+            return None;
         }
         let animal = hunt(s, w)?;
         if animal.pos.distance(s.pos) > 5. {
@@ -969,6 +992,7 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
         let p = BlockPos::new(2, 64, 0);
         for plant in [
+            "sweet_berry_bush[age=2]",
             "sweet_berry_bush[age=3]",
             "cave_vines[berries=true,age=4]",
             "cave_vines_plant[berries=true]",
@@ -1209,6 +1233,78 @@ mod tests {
         assert!(f.next(&s, &w).is_none());
         w.set(p, "sweet_berry_bush[age=1]");
         assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn weak_player_can_pick_in_reach_but_does_not_pursue_food() {
+        let (mut s, mut w) = fixture();
+        s.entities = vec![entity("cow", 4, -4)];
+        w.set(s.feet().offset(13, 0, 0), "sweet_berry_bush[age=2]");
+        let (tool, args) = decision(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(11));
+        s.health = 4.;
+        assert!(decision(&s, &w).is_none());
+        w.set(s.feet().offset(2, 0, 0), "sweet_berry_bush[age=2]");
+        assert_eq!(decision(&s, &w).unwrap().0, "world.use_block");
+    }
+
+    #[test]
+    fn tree_scout_ignores_unrequested_wood_and_stops_beside_requested_trunk() {
+        let (mut s, mut w) = fixture();
+        let mut f = Forage::default();
+        for y in 64..69 {
+            w.set(BlockPos::new(-8, y, 0), "poplar_log");
+            w.set(BlockPos::new(36, y, 0), "oak_log");
+        }
+        for _ in 0..3 {
+            let p = f.tree_waypoint(&s, &w, &["oak_log"], 16., None).unwrap();
+            assert!((1..=16).contains(&(p.x - s.feet().x)));
+            assert!(safe(&w, p));
+            s.pos = p.bottom_center();
+        }
+        assert!((34..36).contains(&s.feet().x));
+        assert!(f.tree_waypoint(&s, &w, &["oak_log"], 16., None).is_none());
+    }
+
+    #[test]
+    fn canopy_needs_visibility_loaded_ground_and_a_complete_dry_route() {
+        let (s, mut w) = fixture();
+        let scout = |w: &GridWorld| Forage::default().tree_waypoint(&s, w, &["oak_log"], 16., None);
+        w.set(BlockPos::new(28, 68, 0), "oak_leaves");
+        assert!(scout(&w).is_some_and(|p| p.x >= 14));
+        w.limit = 24;
+        assert_eq!(scout(&w), None);
+        w.limit = 32;
+        for y in 64..70 {
+            w.set(BlockPos::new(8, y, 0), "stone");
+        }
+        assert_eq!(scout(&w), None);
+        w.blocks.clear();
+        w.set(BlockPos::new(28, 68, 0), "oak_leaves");
+        for z in -32..=32 {
+            for x in 19..=22 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        assert_eq!(scout(&w), None);
+    }
+
+    #[test]
+    fn temporary_herd_detour_does_not_replace_the_outbound_bearing() {
+        let (mut s, w) = fixture();
+        let mut f = Forage::default();
+        let first = f.frontier(&s, &w, 0, 16., None).unwrap();
+        s.pos = first.bottom_center();
+        let mut cow = entity("cow", 3, first.x);
+        cow.pos = s.pos.add(Vec3::new(0., 0., 50.));
+        s.entities.push(cow);
+        let side = f.frontier(&s, &w, 1, 16., None).unwrap();
+        assert!(side.z > first.z + 10);
+        s.entities.clear();
+        s.pos = side.bottom_center();
+        let resumed = f.frontier(&s, &w, 2, 16., None).unwrap();
+        assert!(resumed.x > side.x + 12, "{first:?} {side:?} {resumed:?}");
     }
 
     #[test]
