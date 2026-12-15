@@ -295,6 +295,41 @@ mod tests {
         site
     }
     #[test]
+    fn lit_gate_uses_the_supported_row_from_scaffold_or_lintel() {
+        for axis in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut sim = equipped();
+            let site = frame(&mut sim,axis);
+            for (x,y,z) in SUPPORTS { sim.world.set(site.at(x,y,z),"cobblestone"); }
+            for x in 1..=2 {
+                for y in 1..=3 { sim.world.set(site.at(x,y,0),"nether_portal"); }
+            }
+            let mut policy = crate::endgame::Endgame::default();
+            let plan = Json::obj().with("kind","enter_portal")
+                .with("observedAt",site.at(2,3,0).arr());
+            for (start,drop) in [(site.at(1,3,1),1),(site.at(2,3,1),1),(site.at(2,5,0),2)] {
+                sim.pos = start.bottom_center();
+                let mut s = sim.snapshot();
+                s.on_ground = true;
+                let (tool,args) = policy.next(&s,&sim.world,&plan)
+                    .unwrap_or_else(|| panic!("missing gate route from {start:?} for {axis:?}"));
+                assert_eq!(tool,"baritone.goto");
+                let target = BlockPos::new(args.i("x").unwrap() as i32,
+                    args.i("y").unwrap() as i32,args.i("z").unwrap() as i32);
+                assert!([site.at(1,1,0),site.at(2,1,0)].contains(&target),"{args}");
+                assert_eq!(args.i("maxFall"),Some(drop));
+                for flag in ["allowBreak","allowPlace","allowSprint","allowParkour","allowWater"] {
+                    assert_eq!(args.b(flag),Some(false),"{args}");
+                }
+            }
+            sim.pos=site.at(2,1,0).bottom_center();
+            assert_eq!(policy.next(&sim.snapshot(),&sim.world,&plan).unwrap().0,"game.get_state");
+            sim.pos=site.at(1,3,1).bottom_center();
+            for x in 1..=2 { sim.world.set(site.at(x,0,0),"lava"); }
+            assert!(policy.next(&sim.snapshot(),&sim.world,&plan).is_none());
+        }
+    }
+
+    #[test]
     fn no_click_on_incomplete_occupied_or_already_active_frame() {
         for axis in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
             let mut sim = equipped();

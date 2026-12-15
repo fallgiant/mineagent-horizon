@@ -140,6 +140,26 @@ fn enter(s: &Snapshot, w: &dyn BlockView, p: BlockPos, id: &str) -> Option<Step>
     if w.block(p)?.id != id {
         return None;
     }
+    // Nearest-cell observation from the builder's scaffold often picks
+    // the top of a lit gate. It has no floor and the obsidian lintel
+    // blocks standing headroom. Resolve the whole column before routing.
+    if id == "nether_portal" {
+        if w.block(s.feet()).is_some_and(|b| b.id == id) {
+            return Some(observe());
+        }
+        let floor = portal_floor(w,p);
+        if floor != p {
+            if !s.on_ground { return Some(observe()); }
+            return [(0,0),(1,0),(-1,0),(0,1),(0,-1)].into_iter().find_map(|(dx,dz)| {
+                let q = floor.offset(dx,0,dz);
+                if !w.block(q).is_some_and(|b| b.id == id)
+                    || !w.block(q.up()).is_some_and(|b| b.id == id)
+                    || !w.block(q.down()).is_some_and(|b| b.id == "obsidian")
+                { return None; }
+                nether_leg(s,w,q,true)
+            });
+        }
+    }
     // Walk into the aperture only on the final approach. Stay put during transit.
     let delta = p.center().sub(s.pos);
     if s.feet() == p {
@@ -450,7 +470,13 @@ fn checked_leg(
     ctx.allow_water = false;
     ctx.allow_parkour = false;
     ctx.allow_sprint = false;
-    ctx.max_fall = 1;
+    // From the top of a built Overworld gate the highest rear stair
+    // is two blocks below the lintel. Permit that dry drop only for
+    // this recovery. Nether travel and ordinary approaches stay at one.
+    let drop = if portal && matches!(s.dimension.as_str(),"overworld"|"minecraft:overworld")
+        && s.feet().y >= to.y + 4 && w.block(s.feet().down()).is_some_and(|b| b.id=="obsidian")
+    { 2 } else { 1 };
+    ctx.max_fall = drop;
     let route = path::plan(&ctx, s.feet(), &Goal::Block(to), 900);
     if !route.complete || route.moves.is_empty() || !affordable(&route) {
         return None;
@@ -468,7 +494,7 @@ fn checked_leg(
         if !m.breaks.is_empty()
             || m.place.is_some()
             || (!landing && !dry(w, p))
-            || (m.to.y - m.from.y).abs() > 1
+            || m.to.y > m.from.y + 1 || m.from.y - m.to.y > drop
             || [(1, 0), (-1, 0), (0, 1), (0, -1)]
                 .into_iter()
                 .any(|(dx, dz)| {
@@ -489,7 +515,7 @@ fn checked_leg(
         } else {
             tool
         },
-        args.with("allowSprint", false),
+        args.with("allowSprint", false).with("maxFall", drop),
     ))
 }
 
