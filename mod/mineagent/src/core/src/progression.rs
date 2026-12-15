@@ -273,6 +273,41 @@ impl<'a> Survey<'a> {
                 .all(|m| m.from.y - m.to.y <= 1 && !m.breaks.contains(&p) && !m.breaks.contains(&m.from.down()))
     }
 
+    // GetTo accepts standing on the target itself. For a pinned source in
+    // our column, first prove a separate stance exists. Mining rechecks
+    // actual support and line of sight before sending any attack input.
+    fn side_stance(&self, p: BlockPos, id: &str) -> bool {
+        let feet = self.s.feet();
+        if !self.dig || !self.s.on_ground || feet.y - p.y > 2 || !(id == "stone" || LOGS.contains(&id)) {
+            return false;
+        }
+        let hardness = |b: &crate::blocks::BlockInfo| crate::inventory::best_break_ticks(self.s, b);
+        let mut ctx = PathContext::new(self.world, &hardness);
+        ctx.allow_water = false;
+        ctx.allow_place = false;
+        ctx.allow_parkour = false;
+        ctx.max_fall = 2;
+        ctx.no_break.push(path::moves::Region::new(p, feet.down()));
+        let mut goals = Vec::new();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let side = p.offset(x, 0, z);
+            for q in [side, side.up()] {
+                if !ctx.standable(q.down()) {
+                    continue;
+                }
+                if ctx.occupiable(q) && ctx.occupiable(q.up()) {
+                    let eye = q.bottom_center().add(crate::geom::Vec3::new(0., 1.62, 0.));
+                    if interact::exposed_hit(self.world, eye, p).is_some() {
+                        goals.push(Goal::Block(q));
+                    }
+                } else if q == side && ctx.clear_cost(q) + ctx.clear_cost(q.up()) < path::cost::INF {
+                    goals.push(Goal::Block(q));
+                }
+            }
+        }
+        !goals.is_empty() && path::plan(&ctx, feet, &Goal::Any(goals), 320).complete
+    }
+
     fn gather(&mut self, ids: &[&str], drop: &str) -> Json {
         self.scan();
         let feet = self.s.feet();
@@ -312,7 +347,7 @@ impl<'a> Survey<'a> {
                 continue;
             }
             let Some(block) = self.world.block(p) else { continue };
-            if (p.x == feet.x && p.z == feet.z && p.y < feet.y) || !block.breakable() || block.dangerous {
+            if !block.breakable() || block.dangerous {
                 continue;
             }
             if [p.up(), p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1)]
@@ -340,7 +375,9 @@ impl<'a> Survey<'a> {
                 break;
             }
             routes += 1;
-            if !self.accessible(p) {
+            let below = p.x == feet.x && p.z == feet.z && p.y < feet.y;
+            let accessible = if below { self.side_stance(p, id) } else { self.accessible(p) };
+            if !accessible {
                 continue;
             }
             let item = match (drop, id) {
@@ -1533,6 +1570,41 @@ mod tests {
         let r = plan(&s, &w);
         assert_eq!(next(&r).s("kind"), Some("scout"), "{r}");
         assert!(next(&r).get("lookFor").unwrap().as_array().unwrap().contains(&Json::from("iron_ore")));
+    }
+
+    #[test]
+    fn underfoot_source_requires_dig_permission_side_access_and_a_drop_floor() {
+        let s = snapshot(&[("wooden_pickaxe", 1), ("wooden_axe", 1), ("wooden_shovel", 1)]);
+        for (id, drop) in [("stone", "cobblestone"), ("oak_log", "oak_log")] {
+            for depth in [1, 2] {
+                let mut w = GridWorld::flat();
+                let t = s.feet().offset(0, -depth, 0);
+                for x in -6..=6 {
+                    for z in -6..=6 {
+                        for y in 58..64 {
+                            w.set(BlockPos::new(x, y, z), if y >= t.y { "dirt" } else { "smooth_stone" });
+                        }
+                    }
+                }
+                w.set(t, id);
+                let a = resource(drop, 1).with("pinnedGather", true);
+                assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("scout"));
+                let dig = a.with("allowBreak", true);
+                let proposal = go(&s, &w, dig.clone());
+                assert_eq!(next(&proposal).get("observedAt"), Some(&Json::from(t.arr())), "{id} {depth} {proposal}");
+                for hazard in ["air", "lava", "water", "sand", "magma_block"] {
+                    w.set(t.down(), hazard);
+                    assert_eq!(next(&go(&s, &w, dig.clone())).s("kind"), Some("scout"), "{id} {hazard}");
+                }
+                w.set(t.down(), "smooth_stone");
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    for y in t.y..=65 {
+                        w.set(BlockPos::new(dx, y, dz), "bedrock");
+                    }
+                }
+                assert_eq!(next(&go(&s, &w, dig)).s("kind"), Some("scout"));
+            }
+        }
     }
 
     #[test]
