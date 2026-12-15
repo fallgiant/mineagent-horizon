@@ -173,15 +173,18 @@ def trial(proc,epoch,cancelled):
     prepare()
     field_lab.session(proc,epoch)
     spawn()
+    # Pinned Horizon records even a bare "simulation" clock query as an
+    # agent command. Sample it before opening both audits, which cover
+    # every pursuit observation through cancellation without exemptions.
+    baseline=server_tick()
+    check(baseline is not None,"Missing authoritative clock")
+    cursors={key:mq.ctl(key)["last"] for key in ("input-log","events")}
     deadline=time.monotonic()+6
     while True:
         start=observe(proc,epoch,cancelled,False)
         if len(start["zombies"])==2 and nearest(start)<5:
             break
         check(time.monotonic()<deadline,"No pursuit")
-    cursors={key:mq.ctl(key)["last"] for key in ("input-log","events")}
-    baseline=server_tick()
-    check(baseline is not None,"Missing authoritative clock")
     rows=[start]
     emit("start",epoch=epoch,policy=POLICY,**start)
     check(mq.call("agent.campaign_start",**POLICY)["active"] is True,"Campaign refused")

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import retreat_meal_lab as lab
+import rest_lab
 
 
 def fixture():
@@ -68,17 +69,40 @@ class RetreatMeal(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify(rows,modified,"fresh",damage)
 
+    def test_rejected_inputs_are_sanitized_and_still_fail_closed(self):
+        for stream,entry,kind,origin in [
+            ("input-log",dict(origin="agent",kind="command",line="simulation"),"command","agent"),
+            ("input-log",dict(origin="game",kind="command"),"command","game"),
+            ("input-log",dict(origin="private",kind="private"),"unknown","unknown"),
+            ("events",dict(event="user-input",input="motion"),"motion","user"),
+        ]:
+            entry.update(seq=2,tick=42,key="private",x=35,y=40)
+            cursors={stream:1}
+            with patch.object(lab.mq,"ctl",return_value=dict(last=2,events=[entry])), \
+                    patch.object(rest_lab,"emit") as emit,self.assertRaises(RuntimeError):
+                lab.audit(cursors)
+            emit.assert_called_once_with("rejected_input",source=stream,origin=origin,kind=kind,seq=2,tick=42)
+            self.assertEqual(cursors,{stream:1})
+
     def test_no_commands_while_running_and_poststop_receipts(self):
         rows,page,damage=fixture()
         controls=[]
+        order=[]
+        samples=iter(rows)
+        def observe(*args):
+            order.append("observe")
+            return next(samples)
+        def ctl(key):
+            order.append(key)
+            return dict(last=0)
         def call(tool,**kw):
             controls.append(tool)
             if tool=="agent.wait":
                 return page
             return {"active":tool=="agent.campaign_start"}
         with patch.object(lab.field_lab,"session"),patch.object(lab,"prepare"),patch.object(lab,"spawn"), \
-                patch.object(lab,"observe",side_effect=rows),patch.object(lab,"server_tick",return_value=1), \
-                patch.object(lab.mq,"ctl",return_value=dict(last=0)),patch.object(lab,"emit"), \
+                patch.object(lab,"observe",side_effect=observe),patch.object(lab,"server_tick",side_effect=lambda:order.append("simulation") or 1), \
+                patch.object(lab.mq,"ctl",side_effect=ctl),patch.object(lab,"emit"), \
                 patch.object(lab.mq,"call",side_effect=call),patch.object(lab,"audit") as audit, \
                 patch.object(lab,"stopped_hurts",return_value=damage),patch.object(lab,"server_food") as food, \
                 patch.object(lab.field,"server_items") as items,patch.object(lab,"require_test") as receipt, \
@@ -86,6 +110,7 @@ class RetreatMeal(unittest.TestCase):
                 patch.object(lab,"read_data",return_value=lab.HP):
             proof=lab.trial(None,"fresh",lambda:False)
         self.assertEqual(controls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
+        self.assertEqual(order,["simulation","input-log","events"]+["observe"]*len(rows))
         audit.assert_called_once()
         items.assert_any_call("cooked_porkchop",0)
         items.assert_any_call("shield",1,slots="weapon.offhand")

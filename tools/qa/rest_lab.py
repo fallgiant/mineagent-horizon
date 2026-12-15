@@ -64,6 +64,22 @@ def setup(craft=False):
     field.ticks(8)
 
 
+def reject_input(stream, event):
+    # Never include raw keys, command lines, pointer positions or unknown
+    # strings from a malformed trace in a lab log.
+    def counter(value):
+        return value if type(value) is int and 0 <= value < 2**64 else None
+
+    user_event = stream == "events"
+    origin = "user" if user_event else event.get("origin")
+    kind = event.get("input" if user_event else "kind")
+    emit("rejected_input", source=stream,
+         origin=origin if origin in ("agent", "game", "user") else "unknown",
+         kind=kind if kind in ("key", "mouse", "wheel", "cursor", "motion", "pad", "command") else "unknown",
+         seq=counter(event.get("seq")), tick=counter(event.get("tick")))
+    raise RuntimeError("Interrupted trial" if user_event else "External input or command")
+
+
 def audit(cursors):
     for stream, cursor in cursors.items():
         page = mq.ctl(stream, "--since", cursor)
@@ -71,9 +87,12 @@ def audit(cursors):
             cursor += 1
             check(event["seq"] == cursor, "Discontinuous input or event history")
             if stream == "input-log":
-                check(event["origin"] == "game" and event["kind"] != "command", "External input or command")
+                if event.get("origin") != "game" or event.get("kind") in (None, "command"):
+                    reject_input(stream, event)
             else:
-                check(event["event"] not in ("user-input", "world", "dimension", "teleport", "death"),
+                if event["event"] == "user-input":
+                    reject_input(stream, event)
+                check(event["event"] not in ("world", "dimension", "teleport", "death"),
                       "Interrupted trial")
                 if event["event"] == "screen":
                     check(event["to"] not in ("creative", "gamemode-switcher"), "Creative UI")
