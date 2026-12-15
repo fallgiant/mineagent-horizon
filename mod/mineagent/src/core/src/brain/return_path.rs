@@ -189,6 +189,31 @@ fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind
     Some(Move { from,to,kind,cost,breaks:Vec::new(),place:None,sprint:false })
 }
 
+// An interrupted campaign can restart at the bottom of a mine with
+// no movement history. Reconstruct only a short, straight staircase
+// directly from loaded geometry. Two rises give a new branch room to
+// descend without immediately revisiting the rejected bottom cell.
+pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option<Vec<Move>> {
+    let start = s.feet();
+    if !grounded(s) || s.screen_open || s.menu.is_some() || !safe(s, w, start) {
+        return None;
+    }
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let mut moves = Vec::new();
+        let mut from = start;
+        for rise in 1..=4 {
+            let to = from.offset(dx, 1, dz);
+            let Some(step) = dry_step(s, w, from, to, MoveKind::Ascend) else { break };
+            moves.push(step);
+            if rise >= 2 && !recent.contains(&to) {
+                return Some(moves);
+            }
+            from = to;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

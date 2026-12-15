@@ -2482,6 +2482,18 @@ impl Brain {
             goal = Goal::Block(m.to);
             strategy = "cut_return_step";
             return_step = Some(m);
+        } else if allow_break && stage.b("freshWorld") == Some(true)
+            && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && s.health >= 12. && s.food >= 12
+            && let Some(moves) = return_path::branch_ascent(s, w, &c.ore_surveys)
+        {
+            // When a sealed aquifer blocks every forward cut, leave its roof
+            // intact. The normal prospect survey will reject the spent bottom
+            // on the next leg and check for a fresh side branch instead.
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "change_stair_origin";
         }
         // A surface target's column can intersect a deep mine. Resolve a
         // real stance and pin the checked walk, including intermediate Y.
@@ -5863,6 +5875,53 @@ mod tests {
                 assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
                 assert!(!b.nav.moves[0].breaks.contains(&f));
             }
+        }
+    }
+
+    #[test]
+    fn iron_scout_reverses_the_dry_stair_above_a_lake_and_branches_sideways() {
+        for sign in [-1, 1] {
+            let (mut b, mut s, mut w) = fixture();
+            let f = s.feet();
+            let mut pick = Item::new("stone_pickaxe", 1);
+            pick.max_damage = 131;
+            s.inventory[0] = Some(pick);
+            for x in -5..=5 {
+                for z in -5..=5 {
+                    for y in -3..=6 {
+                        w.set(f.offset(x, y, z), if y <= -2 { "water" } else { "stone" });
+                    }
+                }
+            }
+            for i in 0..=4 {
+                for h in 0..=2 { w.set(f.offset(0, i+h, sign*i), "air"); }
+            }
+            let stage = goal("credits").with("freshWorld", true);
+            let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["iron_ore", "deepslate_iron_ore"]);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj().with("next", hint.clone());
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            let end = f.offset(0, 2, 2*sign);
+            assert_eq!(c.last.s("strategy"), Some("change_stair_origin"), "{}", c.last);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert_eq!(b.nav.moves.len(), 2);
+            assert_eq!(b.nav.moves[1].to, end);
+            assert!(b.nav.moves.iter().all(|m| m.kind == crate::path::MoveKind::Ascend
+                && m.breaks.is_empty() && m.place.is_none() && !m.sprint));
+            for (p, id) in [(f.offset(0, 1, sign), "water"), (end.down(), "gravel"),
+                (f.up().up(), "stone"), (end.offset(1, 0, 0), "lava")] {
+                let mut bad = w.clone();
+                bad.set(p, id);
+                assert!(return_path::branch_ascent(&s, &bad, &[f]).is_none(), "{p:?} {id}");
+            }
+            assert!(return_path::branch_ascent(&s, &w, &[end, end.offset(0,1,sign), end.offset(0,2,2*sign)]).is_none());
+            s.pos = end.bottom_center();
+            let Some((Goal::Block(branch), "stone_stair")) = survey_direction(
+                &s, &w, &["iron_ore", "deepslate_iron_ore"], true, 2, &[f, end])
+            else { panic!("no fresh descent after retreat") };
+            assert_ne!(branch.x, f.x);
+            assert!(branch.y >= f.y && branch.y < end.y);
         }
     }
 
