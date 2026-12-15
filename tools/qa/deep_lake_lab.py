@@ -2,6 +2,7 @@
 
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 240 -- python3 -B -u tools/qa/deep_lake_lab.py VERSION
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 540 -- python3 -B -u tools/qa/deep_lake_lab.py VERSION --vein
 """
 import argparse
 import json
@@ -26,6 +27,7 @@ from stair_escape_lab import run
 TOP, BANK = -50, -54
 START = [X, TOP, Z]
 SOURCE = [X+8, BANK-1, Z]
+VEIN = [[X+d, BANK-1, Z+side] for d in (8,9) for side in range(-2,3)]
 GOAL = dict(goal="credits", freshWorld=True, allowBreak=True, allowPlace=True,
             explore=True, autoRespawn=False, surveyLakes=True, seconds=120)
 KIT = dict(diamond_pickaxe=1, water_bucket=1, flint_and_steel=1, cooked_beef=4,
@@ -34,7 +36,8 @@ KIT = dict(diamond_pickaxe=1, water_bucket=1, flint_and_steel=1, cooked_beef=4,
 CUTS = [(X+d, TOP-d+h, Z) for d in range(1, 5) for h in range(3)]
 
 
-def setup(proc, epoch, cancelled):
+def setup(proc, epoch, cancelled, vein=False):
+    goal = dict(GOAL, seconds=420) if vein else GOAL
     field_lab.session(proc, epoch)
     field.reset()
     playing_tick(proc, epoch, cancelled)
@@ -46,7 +49,10 @@ def setup(proc, epoch, cancelled):
     field.cmd(f"fill {X+1} {BANK} {Z} {X+4} {TOP+2} {Z} stone")
     field.cmd(f"fill {X+5} {BANK} {Z-3} {X+11} {BANK+3} {Z+3} air")
     field.cmd(f"fill {X+4} {BANK-2} {Z-3} {X+11} {BANK-1} {Z+3} stone")
-    field.cmd(f"setblock {field.xyz(SOURCE)} lava")
+    if vein:
+        field.cmd(f"fill {field.xyz(VEIN[0])} {field.xyz(VEIN[-1])} lava")
+    else:
+        field.cmd(f"setblock {field.xyz(SOURCE)} lava")
     field.tp(*START)
     field.ticks(10)
     field.supply(**KIT)
@@ -58,18 +64,20 @@ def setup(proc, epoch, cancelled):
         field.cmd(f"scoreboard objectives add {name} minecraft.{stat}")
         field.cmd(f"scoreboard players set @s {name} 0")
         require_test(f"if score @s {name} matches 0")
-    field.expect(SOURCE, "lava[level=0]")
-    field.expect((SOURCE[0], BANK-2, Z), "stone")
+    for x,y,z in VEIN if vein else [SOURCE]:
+        field.expect((x,y,z), "lava[level=0]")
+        field.expect((x,y-1,z), "stone")
     for p in CUTS:
         field.expect(p, "stone")
     for d in range(4):
         field.expect((X-d, TOP+d-1, Z), "red_sandstone")
         for h in range(3):
             field.expect((X-d, TOP+d+h, Z), "air")
-    hint = mq.call("agent.progression", **dict(GOAL, goal="dragon", pinnedGather=True))["next"]
+    hint = mq.call("agent.progression", **dict(goal, goal="dragon", pinnedGather=True))["next"]
     check(hint["kind"]=="scout" and set(hint["lookFor"])=={"obsidian","lava"},
           ("Expected conventional cooling scout", hint))
-    emit("fixture", origin=START, source=SOURCE, cuts=CUTS, kit=KIT, goal=GOAL, epoch=epoch)
+    emit("fixture", origin=START, source=SOURCE, cuts=CUTS, kit=KIT, goal=goal, epoch=epoch,
+         **({"vein": VEIN} if vein else {}))
 
 
 def source():
@@ -78,7 +86,14 @@ def source():
     return blocks[0][3].split("[")[0].removeprefix("minecraft:") if blocks else "air"
 
 
-def sample(proc, epoch, cancelled, running):
+def pool():
+    cells = mq.ctl("blocks", *VEIN[0], *VEIN[-1])["blocks"]
+    states = {tuple(b[:3]): b[3].split("[")[0].removeprefix("minecraft:") for b in cells}
+    check(len(states) == len(cells) and set(states) <= set(map(tuple, VEIN)), "Unexpected pool scan")
+    return [states.get(tuple(p), "air") for p in VEIN]
+
+
+def sample(proc, epoch, cancelled, running, vein=False):
     tick = playing_tick(proc, epoch, cancelled)
     state = mq.call("game.get_state", entities=False)
     safety = mq.call("agent.survival_status")
@@ -90,15 +105,57 @@ def sample(proc, epoch, cancelled, running):
           "Lost solo Survival campaign")
     last = (status.get("lastResult") or {}) if running else {}
     count = sum(i["count"] for i in state["inventory"] if i["item"] == "minecraft:obsidian")
+    levels = pool() if vein else None
     row = dict(tick=tick, pos=state["block"], hp=state["health"], ground=state["onGround"],
                wet=state["inWater"], air=state["air"], lava=safety["inLava"], fire=safety["onFire"],
-               source=source(), count=count, cursor=state["cursor"],
+               source=levels[VEIN.index(SOURCE)] if vein else source(), count=count, cursor=state["cursor"],
                strategy=last.get("strategy"), legs=status["deepLakeLegs"] if running else 0)
+    if vein:
+        row["pool"] = levels
     emit("sample", **row)
     return row
 
 
-def verify(rows, epoch, page):
+def verify_pool(rows, pins, mines):
+    cooled, mined, gains = {}, {}, {}
+    for r in rows:
+        check(len(r["pool"]) == len(VEIN) and r["pool"][VEIN.index(SOURCE)] == r["source"],
+              "Incomplete pool observation")
+        for pos, value in zip(map(tuple,VEIN),r["pool"]):
+            if pos in mined:
+                check(value in ("air","water"), "Replaced mined block")
+            elif pos in cooled:
+                if value in ("air","water"):
+                    mined[pos] = r["tick"]
+                else:
+                    check(value == "obsidian", "Lost cooled source")
+            elif value == "obsidian":
+                check(r["pos"][1] <= BANK and r["tick"] > rows[0]["tick"], "Premature cooling")
+                cooled[pos] = r["tick"]
+            else:
+                check(value == "lava", "Unwitnessed conversion")
+        if r["count"]:
+            gains.setdefault(r["count"],(r["tick"],r["cursor"]))
+    check(len(gains) == len(cooled) == len(mined) == len(VEIN), "Incomplete vein receipts")
+    receipts = []
+    last = rows[0]["cursor"]
+    for n,(pin,cut) in enumerate(zip(pins,mines),1):
+        pos = tuple(cut["data"]["pos"])
+        tick,cursor = gains[n]
+        check(pos in mined and list(pos) == pin["data"]["observedAt"]
+              and last < pin["id"] < cut["id"] <= cursor
+              and cooled[pos] < mined[pos] <= tick
+              and pin["data"]["verify"] == [dict(kind="inventory",item="minecraft:obsidian",count=n)],
+              ("Mismatched vein target or inventory transition",n,pos))
+        last = cut["id"]
+        receipts.append(dict(position=pos, pin=pin["id"], cut=cut["id"], cooled=cooled[pos],
+                             opened=mined[pos], acquired=tick, count=n))
+    check(len({r["position"] for r in receipts}) == len(VEIN), "Repeated mine target")
+    return receipts
+
+
+def verify(rows, epoch, page, vein=False):
+    target = len(VEIN) if vein else 1
     first, end = rows[0], rows[-1]
     check(first["pos"] == START and first["ground"] and first["count"] == first["legs"] == 0
           and first["source"] == "lava", "Missing empty start or live lava")
@@ -109,7 +166,7 @@ def verify(rows, epoch, page):
         x,y,z = r["pos"]
         check(r["hp"] == 20 and r["air"] == 300 and not r["fire"] and not r["lava"]
               and 0 <= r["tick"]-previous["tick"] <= 30 and r["cursor"] >= previous["cursor"]
-              and 0 <= previous["count"] <= r["count"] <= 1
+              and 0 <= previous["count"] <= r["count"] <= target
               and 0 <= previous["legs"] <= r["legs"] <= 1
               and X <= x <= X+11 and abs(z-Z) <= 3 and BANK-1 <= y <= TOP+1
               and previous["pos"][1]-y <= 1, "Unsafe or discontinuous descent")
@@ -122,16 +179,16 @@ def verify(rows, epoch, page):
                 seen.add(y)
                 if y == BANK:
                     landed = r["tick"]
-        if r["source"] == "obsidian" and cooled is None:
+        if (("obsidian" in r["pool"]) if vein else r["source"] == "obsidian") and cooled is None:
             check(landed is not None and not r["count"], "No witnessed cooling")
             cooled = r["tick"]
-        check(r["source"] in (("lava",) if cooled is None else ("obsidian","air"))
+        check((vein or r["source"] in (("lava",) if cooled is None else ("obsidian","air")))
               and (not r["count"] or cooled is not None), "Unverified source change")
         previous = r
     check(probe is not None and landed is not None and cooled is not None
           and probe < landed < cooled < end["tick"] and seen == set(range(BANK,TOP+1)),
           ("Missing probe, treads, or cooling", sorted(seen)))
-    check(end["count"] == 1 and end["ground"] and not end["wet"] and end["source"] == "air",
+    check(end["count"] == target and end["ground"] and not end["wet"] and end["source"] == "air",
           "No dry obsidian pickup")
     events = page["events"]
     check(page["epoch"] == epoch and page["truncated"] is False and page["cursor"] >= end["cursor"]
@@ -142,23 +199,37 @@ def verify(rows, epoch, page):
     mines = [e for e in events if e["type"] == "block_mined"]
     pins = [e for e in events if e["type"] == "mission_step_started"
             and e["data"].get("tool") == "baritone.mine"]
-    check(len(mines) == len(pins) == 1 and pins[0]["data"]["observedAt"] == SOURCE
+    check(len(mines) == len(pins) == target,"Missing mine steps")
+    extra = {}
+    if vein:
+        extra["receipts"] = verify_pool(rows, pins, mines)
+    else:
+        check(pins[0]["data"]["observedAt"] == SOURCE
           and mines[0]["data"]["pos"] == SOURCE and pins[0]["id"] < mines[0]["id"] <= end["cursor"],
           "Missing pin or wrong mining receipt")
     return dict(probeTick=probe, landingTick=landed, cooledTick=cooled, pickupTick=end["tick"],
-                obsidian=end["count"], end=end["pos"], source=SOURCE)
+                obsidian=end["count"], end=end["pos"], source=SOURCE, **extra)
 
 
-def trial(proc, epoch, cancelled):
-    setup(proc, epoch, cancelled)
+def trial(proc, epoch, cancelled, vein=False):
+    target = len(VEIN) if vein else 1
+    goal = dict(GOAL, seconds=420) if vein else GOAL
+    setup(proc, epoch, cancelled, vein)
     cursors = {k:mq.ctl(k)["last"] for k in ("input-log","events")}
-    rows = [sample(proc,epoch,cancelled,False)]
-    check(mq.call("agent.campaign_start",**GOAL)["active"] is True, "Campaign refused")
-    deadline = time.monotonic()+110
+    rows = [sample(proc,epoch,cancelled,False,vein)]
+    history = []
+    after = rows[0]["cursor"]
+    check(mq.call("agent.campaign_start",**goal)["active"] is True, "Campaign refused")
+    deadline = time.monotonic()+goal["seconds"]-10
     while time.monotonic() < deadline:
-        row = sample(proc,epoch,cancelled,True)
+        row = sample(proc,epoch,cancelled,True,vein)
         rows.append(row)
-        if row["count"] and row["ground"] and not row["wet"]:
+        if vein and row["cursor"]-after >= 64:
+            part = mq.call("agent.wait",after=after,all=True,limit=128)
+            check(part["epoch"] == epoch and part["truncated"] is False, "Lost vein history")
+            history.extend(part["events"])
+            after = part["cursor"]
+        if row["count"] == target and row["ground"] and not row["wet"]:
             break
         if len(rows)%10 == 0:
             audit(cursors)
@@ -169,27 +240,30 @@ def trial(proc, epoch, cancelled):
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign remained active")
     field_lab.session(proc,epoch)
     audit(cursors)
-    page = mq.call("agent.wait",after=rows[0]["cursor"],all=True,limit=128)
+    page = mq.call("agent.wait",after=after,all=True,limit=128)
+    page["events"] = history + page["events"]
     emit("history", page=page)
-    proof = verify(rows,epoch,page)
+    proof = verify(rows,epoch,page,vein)
     require_test("if score @s deep_hurt matches 0")
-    require_test("if score @s deep_mined matches 1")
-    field.server_items("obsidian",1)
+    require_test(f"if score @s deep_mined matches {target}")
+    field.server_items("obsidian",target)
     field.server_items("water_bucket",1)
     field.server_items("diamond_pickaxe",1)
-    field.expect(SOURCE,"air")
-    field.expect((SOURCE[0],BANK-2,Z),"stone")
+    for x,y,z in VEIN if vein else [SOURCE]:
+        field.expect((x,y,z),"air")
+        field.expect((x,y-1,z),"stone")
     for p in CUTS:
         field.expect(p,"air")
     for d in range(1,5):
         field.expect((X+d,TOP-d-1,Z),"stone")
-    return dict(proof, serverDamageTenths=0, serverMined=1)
+    return dict(proof, serverDamageTenths=0, serverMined=target)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--vein", action="store_true", help="Require ten verified obsidian pickups")
     interrupted = False
 
     def cancel(signum, frame):
@@ -199,7 +273,10 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        print(json.dumps(run(parser.parse_args().version, lambda: interrupted, scenario=trial)), flush=True)
+        args = parser.parse_args()
+        def scenario(proc, epoch, cancelled):
+            return trial(proc, epoch, cancelled, args.vein)
+        print(json.dumps(run(args.version, lambda: interrupted, scenario=scenario)), flush=True)
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
         sys.exit(1)

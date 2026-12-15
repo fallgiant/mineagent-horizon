@@ -18,7 +18,97 @@ def evidence():
     return rows, page
 
 
+def vein_trace():
+    rows, page = evidence()
+    rows = rows[:6]
+    for r in rows:
+        r["pool"] = ["lava"]*10
+    page["events"] = []
+    cells = ["lava"]*10
+    for n,pos in enumerate(d.VEIN,1):
+        count = [dict(kind="inventory",item="minecraft:obsidian",count=n)]
+        page["events"].extend([
+            dict(id=9+n*2,type="mission_step_started",
+                 data=dict(tool="baritone.mine",observedAt=pos,verify=count)),
+            dict(id=10+n*2,type="block_mined",data=dict(pos=pos))])
+        if n in (1,6):
+            cells[n-1:n+4] = ["obsidian"]*5
+        for opened in (False,True):
+            if opened:
+                cells[n-1] = "air"
+            rows.append(dict(rows[-1],tick=rows[-1]["tick"]+8,
+                             pool=cells.copy(),source=cells[d.VEIN.index(d.SOURCE)],
+                             cursor=9+n*2+int(opened),count=n-1+int(opened)))
+    page["cursor"] = rows[-1]["cursor"]
+    return rows,page
+
+
 class DeepLake(unittest.TestCase):
+    def test_vein_tracks_each_source_through_two_pours_and_ten_replans(self):
+        rows,page = vein_trace()
+        result = d.verify(rows,"test",page,vein=True)
+        self.assertEqual(result["obsidian"],10)
+        self.assertEqual(len(result["receipts"]),10)
+        self.assertEqual(len({r["cooled"] for r in result["receipts"]}),2)
+        self.assertEqual([r["position"] for r in result["receipts"]],list(map(tuple,d.VEIN)))
+        with self.assertRaises(RuntimeError):
+            d.verify(rows,"test",page)
+
+    def test_vein_rejects_premature_missing_and_duplicate_receipts(self):
+        for case in ["converted","lost","substitute","reused","skipped","wrong_count",
+                     "damage","premature","no_pool","replan"]:
+            with self.subTest(case=case):
+                rows,page = vein_trace()
+                events = page["events"]
+                if case == "converted":
+                    rows[0]["pool"][-1]="obsidian"
+                if case == "lost":
+                    rows[-1]["count"]=9
+                if case == "substitute":
+                    events[-1]["data"]["pos"]=d.START
+                if case == "reused":
+                    events[-1]["data"]["pos"]=events[-2]["data"]["observedAt"]=d.VEIN[0]
+                if case == "skipped":
+                    rows[6]["pool"][0]="lava"
+                if case == "wrong_count":
+                    events[8]["data"]["verify"][0]["count"]=2
+                if case == "damage":
+                    rows[20]["hp"]=19
+                if case == "premature":
+                    rows[-2]["count"]=10
+                if case == "no_pool":
+                    rows[12]["pool"].pop()
+                if case == "replan":
+                    events[-2]["type"]="mission_step_verified"
+                with self.assertRaises(RuntimeError):
+                    d.verify(rows,"test",page,vein=True)
+
+    def test_vein_requires_server_counts_and_sufficient_budget(self):
+        rows,page = vein_trace()
+        captures = []
+        def call(tool,**kwargs):
+            if tool == "agent.campaign_start":
+                self.assertEqual(kwargs,dict(d.GOAL,seconds=420))
+                self.assertNotIn("target",kwargs)
+                return dict(active=True)
+            if tool == "agent.campaign_cancel":
+                return dict(active=False)
+            self.assertEqual(tool,"agent.wait")
+            return page
+        with patch.object(d,"setup"),patch.object(d,"sample",side_effect=rows), \
+             patch.object(d,"playing_tick"),patch.object(d.field_lab,"session"), \
+             patch.object(d.mq,"ctl",return_value={"last":0}),patch.object(d.mq,"call",side_effect=call), \
+             patch.object(d,"emit"), patch.object(d.time,"sleep"), patch.object(d,"audit"), \
+             patch.object(d,"require_test",side_effect=captures.append), \
+             patch.object(d.field,"server_items",side_effect=lambda *args:captures.append(args)), \
+             patch.object(d.field,"expect",side_effect=lambda *args:captures.append(args)):
+            self.assertEqual(d.trial(None,"test",lambda:False,True)["serverMined"],10)
+        self.assertIn("if score @s deep_mined matches 10",captures)
+        self.assertIn(("obsidian",10),captures)
+        for p in d.VEIN:
+            self.assertIn((tuple(p),"air"),captures)
+        self.assertEqual(d.GOAL["seconds"],120)
+
     def test_real_negative_coordinates_and_ordered_receipts(self):
         rows, page = evidence()
         self.assertEqual(d.BANK,-54)
