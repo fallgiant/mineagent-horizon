@@ -169,11 +169,17 @@ class Flood(eye.Trial):
                 mq.call("agent.campaign_cancel")
         self.audit(cursors)
         score = verify(rows,turns)
-        field.ticks(12)
-        state = field.guard()
-        player = eye.verified_player(state)
-        check(cell(list(player),turns) == END and state["player"]["on_ground"]
-              and state["player"]["health"] == 20, "Not settled on the far dry floor")
+        # A control-socket wait creates an input record. Sample the player
+        # continuously instead and retain the same strict event audit.
+        settled = time.monotonic()
+        while True:
+            state = field.guard()
+            player = eye.verified_player(state)
+            check(cell(list(player),turns) == END and state["player"]["on_ground"]
+                  and state["player"]["health"] == 20, "Not settled on the far dry floor")
+            if time.monotonic() - settled >= .65:
+                break
+            time.sleep(.08)
         self.audit(cursors)
         identity(self.proc,self.epoch)
         verify_profile(turns)
