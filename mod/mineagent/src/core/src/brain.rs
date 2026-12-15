@@ -9,6 +9,7 @@
 mod authorization;
 mod mission;
 mod mining;
+mod packing;
 mod prospect;
 mod campaign;
 mod modules;
@@ -62,6 +63,7 @@ pub struct Brain {
     pub nav: Navigator,
     nav_task: Option<NavTask>,
     mining: mining::Search,
+    packing: packing::Packing,
     pub combat: Combat,
     pub reflexes: Reflexes,
     pub consent: CombatConsent,
@@ -231,6 +233,7 @@ impl Brain {
             clear: None,
             trace: VecDeque::new(),
             pending_inventory: VecDeque::new(),
+            packing: Default::default(),
             pending_chat: VecDeque::new(),
             last: None,
             watch_seq: 0,
@@ -836,6 +839,7 @@ impl Brain {
         }
         self.watches.clear();
         self.pending_inventory.clear();
+        self.packing = Default::default();
         self.eating = None;
         self.event("stopped", Json::obj().with("reason", reason));
     }

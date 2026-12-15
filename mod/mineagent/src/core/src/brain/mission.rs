@@ -243,10 +243,10 @@ impl Brain {
             return None;
         }
         if let Some(job) = m.job.as_ref() {
-            if self
-                .jobs
-                .get(job)
-                .is_none_or(|j| j.state != JobState::Completed)
+            // Maintenance is optional. Reconcile observed changes even if the job
+            // stopped partway, then let the primary objective resume.
+            if m.next.s("kind") != Some("packing")
+                && self.jobs.get(job).is_none_or(|j| j.state != JobState::Completed)
             {
                 return Some("job_failed");
             }
@@ -316,6 +316,13 @@ impl Brain {
             self.pending_inventory.extend(organize_plan(s));
             m.next_check = s.millis + 1500;
             m.phase = "equipping";
+            return None;
+        }
+        if !urgent && self.pack_supplies(&m.args, s, w) {
+            m.phase = "packing";
+            m.next = Json::obj().with("kind", "packing");
+            m.job = self.jobs.running().map(|j| j.id.clone());
+            m.next_check = s.millis + 1500;
             return None;
         }
         let mut travel = m.patrol;

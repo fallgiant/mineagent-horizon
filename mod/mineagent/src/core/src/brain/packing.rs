@@ -1,0 +1,467 @@
+//! Inventory maintenance between survival steps. Native shift-click handles actual
+//! component equality. Never carry a stack on the cursor or open an external cache.
+use super::*;
+use crate::snapshot::{Item, RecipeInfo};
+use crate::workshop::find_recipe;
+
+const MATERIALS: [(&str, &str); 6] = [
+    ("coal", "coal_block"),
+    ("iron_ingot", "iron_block"),
+    ("raw_iron", "raw_iron_block"),
+    ("raw_copper", "raw_copper_block"),
+    ("raw_gold", "raw_gold_block"),
+    ("gold_ingot", "gold_block"),
+];
+
+#[derive(Default)]
+pub(super) struct Packing {
+    // Do not unpack pre-existing blocks. Credit only observed gains
+    // paired with consumption of the corresponding loose material.
+    stored: [u32; MATERIALS.len()],
+    watching: Option<(usize, u32, u32, u32)>,
+    tried: Vec<(String, usize, u32)>,
+    craft_after: u64,
+    overflow: Option<String>,
+    offhand_after: u64,
+}
+
+fn regular(i: &Item) -> bool {
+    i.id.starts_with("minecraft:")
+        && i.damage == 0
+        && i.max_damage == 0
+        && i.enchantments.is_empty()
+        && (1..=64).contains(&i.count)
+}
+
+fn stackable(i: &Item) -> bool {
+    regular(i)
+        && (inventory::is_throwaway(&i.id)
+            || MATERIALS
+                .iter()
+                .any(|&(loose, block)| i.short() == loose || i.short() == block)
+            || matches!(
+                i.short(),
+                "gravel"
+                    | "sand"
+                    | "stick"
+                    | "flint"
+                    | "leather"
+                    | "feather"
+                    | "string"
+                    | "redstone"
+                    | "charcoal"
+                    | "torch"
+                    | "obsidian"
+                    | "wheat_seeds"
+                    | "leaf_litter"
+            )
+            || i.short().ends_with("_planks")
+            || i.short().ends_with("_log"))
+}
+
+fn transfer(s: &Snapshot, from: usize, to: usize) -> Vec<InvOp> {
+    if (from < 9) != (to < 9) {
+        return vec![InvOp::QuickMove { index: from }];
+    }
+    // Stage one stack on the opposite side of the inventory, shift it back into
+    // its peers, then restore the displaced slot. No cursor state even on refusal.
+    let index = if from < 9 {
+        (9..36).find(|&j| s.item(j).is_none()).unwrap_or(35)
+    } else {
+        from
+    };
+    let hotbar = if from < 9 {
+        from as u8
+    } else {
+        (0..9)
+            .rev()
+            .find(|&j| j != s.selected as usize && s.item(j).is_none())
+            .unwrap_or(if s.selected == 8 { 7 } else { 8 }) as u8
+    };
+    let swap = InvOp::Swap { index, hotbar };
+    vec![
+        swap.clone(),
+        InvOp::QuickMove {
+            index: if from < 9 { index } else { hotbar as usize },
+        },
+        swap,
+    ]
+}
+
+fn exact(r: &RecipeInfo, source: &str, n: usize, output: u32) -> bool {
+    r.result_count == output
+        && r.ingredients.len() == n
+        && r.ingredients
+            .iter()
+            .all(|a| a.len() == 1 && inventory::normalize(&a[0]) == inventory::normalize(source))
+}
+
+impl Packing {
+    fn merge(&mut self, s: &Snapshot) -> Option<Vec<InvOp>> {
+        for from in (9..36).chain(0..9) {
+            let Some(i) = s.item(from).filter(|i| stackable(i) && i.count < 64) else {
+                continue;
+            };
+            let slots = (0..36).filter(|&j| s.item(j).is_some_and(|v| v.id == i.id)).count();
+            let key = (i.id.clone(), slots, s.count(&i.id));
+            if slots < 2 || self.tried.contains(&key) {
+                continue;
+            }
+            for across in [true, false] {
+                let mut room = 0;
+                for to in 0..36 {
+                    if from == to || ((from < 9) != (to < 9)) != across {
+                        continue;
+                    }
+                    let Some(v) = s.item(to).filter(|v| v.id == i.id && regular(v)) else {
+                        continue;
+                    };
+                    room += 64 - v.count;
+                    if room >= i.count {
+                        // An unchanged quantity and stack count after a click can
+                        // indicate invisible component differences. Don't spin.
+                        self.tried.push(key);
+                        return Some(transfer(s, from, to));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn reconcile(&mut self, s: &Snapshot) {
+        if let Some((k, old, loose, requested)) = self.watching.take() {
+            let now = s.count(MATERIALS[k].1);
+            let consumed = loose.saturating_sub(s.count(MATERIALS[k].0));
+            self.stored[k] += now.saturating_sub(old).min(requested).min(consumed / 9);
+            self.stored[k] = self.stored[k].saturating_sub(old.saturating_sub(now));
+        }
+        for (k, (_, block)) in MATERIALS.iter().enumerate() {
+            self.stored[k] = self.stored[k].min(s.count(block));
+        }
+        self.tried.retain(|(id, slots, total)| {
+            s.count(id) == *total && (0..36).filter(|&j| s.item(j).is_some_and(|v| v.id == *id)).count() == *slots
+        });
+    }
+
+    fn craft(&self, s: &Snapshot, free: usize) -> Option<(usize, bool, u32)> {
+        for (k, (loose, block)) in MATERIALS.into_iter().enumerate() {
+            let n = s.count(loose);
+            let b = s.count(block);
+            if s.offhand().is_some_and(|i| i.short() == loose || i.short() == block)
+                || s.inventory
+                    .iter()
+                    .flatten()
+                    .any(|i| (i.short() == loose || i.short() == block) && !regular(i))
+            {
+                continue;
+            }
+            if self.stored[k] > 0
+                && n <= 16
+                && (free > 0 || n > 0)
+                && find_recipe(s, loose).is_some_and(|r| r.fits_2x2() && exact(r, block, 1, 9))
+            {
+                return Some((k, false, 9));
+            }
+            // Reserve room for collection and station recovery. Save a real
+            // slot after accounting for the output, retaining >= 48 loose units.
+            if !(1..=3).contains(&free) || s.count("crafting_table") == 0 || n <= 64 {
+                continue;
+            }
+            let extra_slot = u32::from(b.is_multiple_of(64));
+            let Some(limit) = (n.div_ceil(64)).checked_sub(1 + extra_slot) else {
+                continue;
+            };
+            let make = (n - limit * 64).div_ceil(9);
+            if n.saturating_sub(9 * make) < 48 || make > 64 - b % 64 {
+                continue;
+            }
+            if find_recipe(s, block).is_some_and(|r| exact(r, loose, 9, 1))
+                && s.recipes.iter().any(|r| {
+                    inventory::normalize(&r.result) == inventory::normalize(loose)
+                        && r.fits_2x2()
+                        && exact(r, block, 1, 9)
+                })
+            {
+                return Some((k, true, make));
+            }
+        }
+        None
+    }
+
+    fn overflow(&mut self, s: &Snapshot, free: usize) -> Option<InvOp> {
+        // Temporarily carry inert byproducts. No placeable, edible or usable
+        // item may occupy the offhand during normal interaction.
+        if s.millis < self.offhand_after {
+            return None;
+        }
+        let index = if let Some(i) = s.offhand() {
+            if self.overflow.as_deref() != Some(i.id.as_str()) {
+                self.overflow = None;
+                return None;
+            }
+            (0..36)
+                .find(|&j| {
+                    s.item(j)
+                        .is_some_and(|v| matches!(v.short(), "shield" | "totem_of_undying"))
+                })
+                .or_else(|| (free >= 4).then(|| (0..36).find(|&j| s.item(j).is_none())).flatten())?
+        } else {
+            if free > 1 || s.count("shield") + s.count("totem_of_undying") > 0 {
+                return None;
+            }
+            let j = (9..36).chain(0..9).find(|&j| {
+                s.item(j).is_some_and(|v| {
+                    regular(v) && matches!(v.short(), "feather" | "leather" | "rabbit_hide" | "bone" | "gunpowder")
+                })
+            })?;
+            self.overflow = Some(s.item(j)?.id.clone());
+            j
+        };
+        self.offhand_after = s.millis + 5000;
+        Some(InvOp::Swap { index, hotbar: 40 })
+    }
+}
+
+impl Brain {
+    pub(super) fn pack_supplies(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if args.s("goal") != Some("dragon")
+            || args.b("pinnedGather") != Some(true)
+            || s.inventory.len() < 41
+            || !s.on_ground
+            || s.creative
+            || s.dead
+            || s.health < 14.
+            || s.food <= 14
+            || s.screen_open
+            || s.menu.is_some()
+            || s.on_fire
+            || s.in_water
+            || s.in_lava
+            || s.using_item
+            || !self.pending_inventory.is_empty()
+            || self.jobs.running().is_some()
+            || self.workshop.busy()
+            || s.entities
+                .iter()
+                .any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 144.)
+        {
+            return false;
+        }
+        let free = (0..36).filter(|&j| s.item(j).is_none()).count();
+        self.packing.reconcile(s);
+        if free <= 3
+            && let Some(ops) = self.packing.merge(s)
+        {
+            self.pending_inventory.extend(ops);
+            self.event("packing_merge_requested", Json::obj().with("free", free as u32));
+            return true;
+        }
+        if let Some(op) = self.packing.overflow(s, free) {
+            self.pending_inventory.push_back(op);
+            self.event("packing_offhand_requested", Json::obj().with("free", free as u32));
+            return true;
+        }
+        if s.millis < self.packing.craft_after {
+            return false;
+        }
+        let Some((k, pack, count)) = self.packing.craft(s, free) else {
+            return false;
+        };
+        let (loose, block) = MATERIALS[k];
+        let item = if pack { block } else { loose };
+        let spec = Json::obj()
+            .with("item", item)
+            .with("count", count)
+            .with("autoCraftingTable", pack);
+        self.packing.craft_after = s.millis + 30_000;
+        let id = format!("packing-{}-{}", s.tick, self.events.cursor());
+        let result = self.start_work("crafting.craft", &spec, &id, s, w);
+        if result.get("error").is_some() {
+            return false;
+        }
+        self.packing.watching = Some((k, s.count(block), s.count(loose), if pack { count } else { 0 }));
+        self.event("packing_craft_requested", spec);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::OFFHAND;
+    fn full() -> Snapshot {
+        let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.on_ground = true;
+        s.inventory[..36].fill(Some(Item::new("stone_pickaxe", 1)));
+        s
+    }
+
+    #[test]
+    fn full_inventory_preserves_every_stack_across_all_slot_pairs() {
+        for a in 0..35 {
+            for b in a + 1..36 {
+                let mut s = full();
+                for j in 0..36 {
+                    s.inventory[j].as_mut().unwrap().damage = j as u32
+                }
+                s.inventory[a] = Some(Item::new("cobblestone", 31));
+                s.inventory[b] = Some(Item::new("cobblestone", 33));
+                let before = s.inventory.clone();
+                let ops = Packing::default().merge(&s).unwrap();
+                for op in ops {
+                    match op {
+                        InvOp::Swap { index, hotbar } => s.inventory.swap(index, hotbar as usize),
+                        InvOp::QuickMove { index } => {
+                            let dest = (0..36)
+                                .find(|&j| {
+                                    (index < 9) != (j < 9) && s.item(j).is_some_and(|v| v.short() == "cobblestone")
+                                })
+                                .unwrap();
+                            let n = s.inventory[index].take().unwrap().count;
+                            s.inventory[dest].as_mut().unwrap().count += n;
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                assert_eq!(s.count("cobblestone"), 64);
+                assert_eq!(s.inventory[..36].iter().filter(|v| v.is_none()).count(), 1);
+                for (j, i) in before.iter().enumerate() {
+                    if j != a && j != b {
+                        assert_eq!(&s.inventory[j], i)
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_is_bounded_and_partial_stacks_can_share_capacity() {
+        let mut s = full();
+        let mut p = Packing::default();
+        for j in [14, 15, 17] {
+            s.inventory[j] = Some(Item::new("dirt", 40))
+        }
+        assert!(p.merge(&s).is_some());
+        p.reconcile(&s);
+        assert!(p.merge(&s).is_none());
+        s.inventory[14] = Some(Item::new("dirt", 50));
+        p.reconcile(&s);
+        assert!(p.merge(&s).is_none());
+        s.inventory[14] = Some(Item::new("dirt", 10));
+        p.reconcile(&s);
+        assert!(p.merge(&s).is_some());
+    }
+
+    #[test]
+    fn offhand_does_not_replace_equipment_or_reserve_ignition_material() {
+        let mut s = full();
+        let mut p = Packing::default();
+        s.inventory[9] = Some(Item::new("flint", 1));
+        assert_eq!(p.overflow(&s, 0), None);
+        s.inventory[10] = Some(Item::new("feather", 1));
+        s.inventory[OFFHAND] = Some(Item::new("totem_of_undying", 1));
+        assert_eq!(p.overflow(&s, 0), None);
+        s.inventory[OFFHAND] = None;
+        assert_eq!(p.overflow(&s, 0), Some(InvOp::Swap { index: 10, hotbar: 40 }));
+        assert_eq!(p.overflow(&s, 0), None);
+        s.inventory.swap(10, OFFHAND);
+        s.inventory[10] = Some(Item::new("shield", 1));
+        s.millis += 5000;
+        assert_eq!(p.overflow(&s, 0), Some(InvOp::Swap { index: 10, hotbar: 40 }));
+    }
+
+    fn recipes(loose: &str, block: &str) -> Vec<RecipeInfo> {
+        [(block, loose, 9, 1), (loose, block, 1, 9)]
+            .into_iter()
+            .map(|(out, source, n, count)| RecipeInfo {
+                id: inventory::normalize(out),
+                result: inventory::normalize(out),
+                result_count: count,
+                ingredients: vec![vec![inventory::normalize(source)]; n],
+                width: if n == 9 { 3 } else { 1 },
+                height: if n == 9 { 3 } else { 1 },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compression_requires_a_net_slot_gain_and_pocket_reversal() {
+        for (k, (loose, block)) in MATERIALS.into_iter().enumerate() {
+            let mut s = full();
+            let p = Packing::default();
+            s.inventory[35] = None;
+            s.inventory[9] = Some(Item::new("crafting_table", 1));
+            s.inventory[10..13].fill(Some(Item::new(loose, 64)));
+            s.recipes = recipes(loose, block).into();
+            assert_eq!(p.craft(&s, 1), Some((k, true, 15)));
+            assert_eq!(p.craft(&s, 0), None);
+            assert_eq!(p.craft(&s, 4), None);
+            s.inventory[12] = None;
+            assert_eq!(p.craft(&s, 2), None);
+            s.inventory[12] = Some(Item::new(block, 5));
+            assert_eq!(p.craft(&s, 1), Some((k, true, 8)));
+            let mut r = recipes(loose, block);
+            r[1].width = 3;
+            s.recipes = r.into();
+            assert_eq!(p.craft(&s, 1), None);
+        }
+    }
+
+    #[test]
+    fn interrupted_job_only_credits_verified_blocks_and_preserves_unrelated_stock() {
+        let mut s = full();
+        let mut p = Packing::default();
+        s.recipes = recipes("coal", "coal_block").into();
+        s.inventory[3] = Some(Item::new("coal_block", 6));
+        s.inventory[4] = Some(Item::new("coal", 9));
+        assert_eq!(p.craft(&s, 0), None);
+        p.watching = Some((0, 3, 27, 8));
+        p.reconcile(&s);
+        assert_eq!(p.stored[0], 2);
+        assert_eq!(p.craft(&s, 0), Some((0, false, 9)));
+        p.watching = Some((0, 6, 9, 0));
+        p.reconcile(&s);
+        assert_eq!(p.stored[0], 2);
+        s.inventory[4] = None;
+        assert_eq!(p.craft(&s, 0), None);
+        assert_eq!(p.craft(&s, 1), Some((0, false, 9)));
+    }
+
+    #[test]
+    fn hook_defers_to_safety_and_only_operates_in_survival_campaigns() {
+        let mut s = full();
+        let mut b = Brain::new("test", "epoch".into());
+        let w = GridWorld::flat();
+        s.inventory[9..11].fill(Some(Item::new("sand", 20)));
+        let args = Json::obj().with("goal", "dragon");
+        assert!(!b.pack_supplies(&args, &s, &w));
+        let args = args.with("pinnedGather", true);
+        s.in_lava = true;
+        assert!(!b.pack_supplies(&args, &s, &w));
+        s.in_lava = false;
+        assert!(b.pack_supplies(&args, &s, &w));
+        assert!(!b.pending_inventory.is_empty());
+        b.pending_inventory.clear();
+        assert!(!b.pack_supplies(&args, &s, &w));
+    }
+
+    #[test]
+    fn packing_craft_belongs_to_the_mission_and_cancels_with_it() {
+        let mut s = full();
+        let mut b = Brain::new("test", "epoch".into());
+        let w = GridWorld::flat();
+        s.inventory[35] = None;
+        s.inventory[9] = Some(Item::new("crafting_table", 1));
+        s.inventory[10..13].fill(Some(Item::new("raw_iron", 64)));
+        s.recipes = recipes("raw_iron", "raw_iron_block").into();
+        let args = Json::obj().with("goal", "dragon").with("pinnedGather", true);
+        b.mission_start(&args, &s, &w);
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("packing"));
+        assert!(b.jobs.running().is_some());
+        b.end_mission("timeout", &s);
+        assert!(b.jobs.running().is_none());
+    }
+}
