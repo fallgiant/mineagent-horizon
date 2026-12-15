@@ -104,7 +104,7 @@ class RetreatMeal(unittest.TestCase):
                 patch.object(lab,"observe",side_effect=observe),patch.object(lab,"server_tick",side_effect=lambda:order.append("simulation") or 1), \
                 patch.object(lab.mq,"ctl",side_effect=ctl),patch.object(lab,"emit"), \
                 patch.object(lab.mq,"call",side_effect=call),patch.object(lab,"audit") as audit, \
-                patch.object(lab,"stopped_hurts",return_value=damage),patch.object(lab,"server_food") as food, \
+                patch.object(lab,"stopped_hurts",return_value=damage) as hurts,patch.object(lab,"server_food") as food, \
                 patch.object(lab.field,"server_items") as items,patch.object(lab,"require_test") as receipt, \
                 patch.object(lab,"server_line",return_value="Test passed. Count: 2"), \
                 patch.object(lab,"read_data",return_value=lab.HP):
@@ -112,6 +112,7 @@ class RetreatMeal(unittest.TestCase):
         self.assertEqual(controls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
         self.assertEqual(order,["simulation","input-log","events"]+["observe"]*len(rows))
         audit.assert_called_once()
+        hurts.assert_called_once_with(1,"fresh")
         items.assert_any_call("cooked_porkchop",0)
         items.assert_any_call("shield",1,slots="weapon.offhand")
         food.assert_called_once_with(20)

@@ -55,6 +55,34 @@ class ServerEvidence(unittest.TestCase):
         self.assertEqual(data['records'][1]['blocked'],6)
         self.assertNotIn('private',str(data))
 
+    def test_integrated_damage_requires_the_exact_solo_owner_and_epoch(self):
+        for case in ('ok','remote','other','multiple','bridge','epoch','instance','offline','extra_body'):
+            with self.subTest(case=case):
+                owner = 'PrivateFixture'
+                data = damage([dict(t=9,source='generic',taken=7.28),dict(t=15,source='zombie',taken=3)])
+                data['players'][0]['name'] = owner
+                server = dict(address='local',name=owner,players=[owner])
+                bridge = dict(instance=arena.INSTANCE,epoch='e',player=owner,inWorld=True)
+                if case=='other': data['players'][0]['name']='visitor'
+                if case=='remote': server['address']='remote'
+                if case=='multiple': server['players'].append('second')
+                if case=='bridge': bridge['player']='visitor'
+                if case=='epoch': bridge['epoch']='new'
+                if case=='instance': bridge['instance']='other'
+                if case=='offline': bridge['inWorld']=False
+                if case=='extra_body': data['players'].append(dict(name='host',hurts=[]))
+                with patch.object(arena,'ctl',side_effect=[dict(game_time=20),data,dict(server=server)]), \
+                        patch.object(arena,'call',return_value=bridge):
+                    result=arena.stopped_hurts(10,'e')
+                self.assertNotIn(owner,str(result))
+                self.assertEqual(result['available'],case=='ok')
+                if case=='ok':
+                    self.assertEqual(result['takenByType'],dict(zombie=3))
+                    self.assertEqual(result['scope'],'setup_to_stop')
+                    self.assertFalse(result['possiblyTruncated'])
+                else:
+                    self.assertIn('reason',result)
+
     def test_missing_clock_and_truncation(self):
         hits=[dict(t=t,source='fall',taken=1) for t in range(64)]
         with patch.object(arena,'ctl',side_effect=[TimeoutError(),damage(hits)]):

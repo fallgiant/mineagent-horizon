@@ -198,7 +198,7 @@ def trial(proc,epoch,cancelled):
     check(mq.call("agent.campaign_cancel")["active"] is False,"Campaign remained active")
     field_lab.session(proc,epoch)
     audit(cursors)
-    damage=stopped_hurts(baseline)
+    damage=stopped_hurts(baseline,epoch)
     page=mq.call("agent.wait",after=start["cursor"],all=True,limit=128)
     emit("receipts",damage=damage,events=[(e["type"],e["id"]) for e in page["events"]])
     proof=verify(rows,page,epoch,damage)

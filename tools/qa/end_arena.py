@@ -339,7 +339,7 @@ def server_tick():
         return None
 
 
-def stopped_hurts(start):
+def stopped_hurts(start, epoch=None):
     """Read once after cancellation, before the server discards a dead body."""
     end = server_tick()
     info = dict(afterSetupTick=start, stoppedTick=end, available=False)
@@ -348,20 +348,36 @@ def stopped_hurts(start):
         # call it from the active loop or for an attached remote client.
         data = ctl('hurtlog', timeout=2)
         if data.get('ok') is not True:
-            return info
+            return dict(info, reason='unavailable_log')
         players = data['players']
-        if len(players) != 1 or players[0].get('name') != 'host':
-            return info
+        if not isinstance(players, list) or len(players) != 1:
+            return dict(info, reason='not_one_body')
+        # Integrated stores the owner as a LAN guest whose log is labelled
+        # with the profile name. Only a direct server body uses literal host.
+        # Match a named row to our already-guarded solo instance and epoch,
+        # never assume that an arbitrary singleton belongs to the lab.
+        owner = players[0].get('name')
+        if owner != 'host':
+            if not isinstance(owner, str) or not owner.strip() or not epoch:
+                return dict(info, reason='unidentified_owner')
+            server = ctl('status', timeout=2)['server']
+            bridge = call('mineagent.bridge_status', timeout=2)
+            if not (server['address'] == 'local' and server['players'] == [owner]
+                    and server['name'] == bridge['player'] == owner
+                    and bridge['instance'] == INSTANCE and bridge['epoch'] == epoch
+                    and bridge['inWorld'] is True):
+                return dict(info, reason='owner_mismatch')
         hurts = players[0]['hurts']
         if not isinstance(hurts, list) or len(hurts) > 64:
-            return info
+            return dict(info, reason='invalid_history')
         bounded = start is not None and end is not None and start <= end
         totals = {}
         records = []
         for hit in hurts:
             t, source, taken = hit['t'], hit['source'], hit['taken']
-            if type(t) is not int or not isinstance(source, str) or not math.isfinite(taken):
-                return info
+            if (type(t) is not int or not isinstance(source, str) or type(taken) not in (int, float)
+                    or not math.isfinite(taken) or taken < 0):
+                return dict(info, reason='invalid_hit')
             if bounded and not start <= t <= end:
                 continue
             # 'taken' includes absorption. 'source' is a damage type, not
@@ -374,7 +390,7 @@ def stopped_hurts(start):
                     possiblyTruncated=len(hurts)==64, takenByType=totals, records=records)
     except Exception:
         # Diagnostics must not prevent restoration or create win evidence.
-        return info
+        return dict(info, reason='read_or_schema_error')
 
 
 def podium_sites(cells, pos, pick):
@@ -641,7 +657,7 @@ def main():
         st = verify(epoch)
         call('agent.campaign_cancel')
         check(call('agent.campaign_status').get('active') is False, 'campaign still running')
-        damage = stopped_hurts(start_tick) if started else None
+        damage = stopped_hurts(start_tick, epoch) if started else None
         if st['screen'] == 'dead':
             ctl('respawn')
         elif st['screen'] == 'win':
