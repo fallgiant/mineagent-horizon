@@ -25,6 +25,9 @@ pub(super) struct Campaign {
     max_respawns: u32,
     shelter: bool,
     shelter_after: u64,
+    evade: Navigator,
+    retry_evade: u64,
+    work_after: u64,
     exit_observed: Option<u64>,
     visited_end: bool,
     creative: bool,
@@ -227,6 +230,9 @@ impl Brain {
             },
             shelter: a.b("autoShelter") == Some(true),
             shelter_after: 0,
+            evade: Navigator::default(),
+            retry_evade: 0,
+            work_after: 0,
             exit_observed: None,
             visited_end: false,
             creative: false,
@@ -273,6 +279,10 @@ impl Brain {
                         r.set("phase", m.s("phase").unwrap_or("planning"));
                     }
                 }
+                if c.evade.active() {
+                    r.set("phase", "evading_mobs");
+                    r.set("retreat", c.evade.status());
+                }
                 r
             }
             None => self.campaign_result.clone(),
@@ -310,6 +320,9 @@ impl Brain {
             c.ore_surveys.clear();
             c.last_survey = None;
             c.search_origin = None;
+            c.evade.stop();
+            c.work_after = 0;
+            c.retry_evade = 0;
             c.reset_trade();
             c.casting = Default::default();
             c.speedcast = Default::default();
@@ -460,6 +473,7 @@ impl Brain {
             || s.menu.is_some()
             || !s.pos.is_finite()
             || c.gold_pin.is_some()
+            || c.evade.active()
             || c.gravel.active()
             || s.millis < c.next
             || self.extra.paused
@@ -904,6 +918,9 @@ impl Brain {
             // orders before a possible respawn, including stale clicks.
             self.stop_all("death");
             c.forage = Default::default();
+            c.evade.stop();
+            c.retry_evade = 0;
+            c.work_after = 0;
             c.endgame = Default::default();
             c.reset_trade();
             c.casting = Default::default();
@@ -932,6 +949,75 @@ impl Brain {
             self.event("campaign_respawn_requested", Json::obj().with("attempt", c.respawns));
         }
         None
+    }
+
+    pub(super) fn campaign_work_unsafe(&self, s: &Snapshot) -> bool {
+        self.campaign.as_ref().is_some_and(|c| c.evade.active() || s.millis < c.work_after)
+    }
+
+    // Scout legs sometimes have no child mission. Keep the retreat on the
+    // campaign so a mission handoff cannot strand us in a ranged pursuit.
+    pub(super) fn campaign_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let c = self.campaign.as_mut()?;
+        let stage = c.stages.get(c.index)?;
+        if !(stage.s("goal") == Some("credits") || stage.b("freshWorld") == Some(true))
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || !s.in_world || s.dead || s.creative || s.screen_open || s.menu.is_some()
+            || s.in_water || s.in_lava || s.gliding || s.vehicle.is_some()
+            || self.combat.order.is_some() || self.combat.guard.is_some()
+            || self.workshop.busy() || self.extra.paused || self.extra.busy()
+        {
+            c.evade.stop();
+            return None;
+        }
+        let mut threats = Vec::new();
+        let mut ranged = false;
+        let mut close = false;
+        let mut engaged = s.hurt_time > 0 || s.damage_taken > 0.;
+        for e in &s.entities {
+            if !e.hostile || !e.alive || e.is_player || e.short_kind() == "player"
+                || e.health.is_some_and(|hp| hp <= 0.) || !e.pos.is_finite()
+                || crate::progression::neutral_piglin(s, e)
+            { continue; }
+            let d = e.pos.distance_sqr(s.pos);
+            let shooter = matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "witch");
+            if d >= (if shooter { 256. } else { 64. })
+                || !crate::combat::line_of_sight(w, s.eye(), e.eye())
+            { continue; }
+            ranged |= shooter;
+            close |= !shooter;
+            engaged |= e.targeting_me || s.attacker == Some(e.id) || d < 16.;
+            threats.push(e.pos.block());
+        }
+        // Do not start a furnace or crafting job while wounded and exposed.
+        // A brief quiet interval also covers the shot already in flight
+        // when the attacker disappears behind a ridge.
+        let wounded = s.health <= stage.f("retreatHealth").unwrap_or(9.).clamp(12., 20.) as f32;
+        let pressure = ranged && (wounded || close && engaged);
+        if pressure {
+            c.work_after = s.millis + if s.health < 5. { 6000 } else { 2500 };
+        }
+        if !ranged && s.on_ground {
+            c.evade.stop();
+            return None;
+        }
+        if pressure && s.on_ground && s.millis >= c.retry_evade && !c.evade.active() {
+            threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
+            threats.truncate(12);
+            c.evade.start(
+                Goal::RunAway { from: threats, distance: 17. },
+                NavSettings {
+                    allow_break: false, allow_place: false, allow_water: false,
+                    allow_parkour: false, allow_sprint: s.food > 6, max_fall: 1,
+                    max_nodes: 1200, max_fruitless_replans: 2, ..Default::default()
+                },
+            );
+            c.retry_evade = s.millis + 1200;
+        }
+        if !c.evade.active() { return None; }
+        let controls = c.evade.tick(s, w);
+        // If boxed in, leave the ordinary defensive controller available.
+        c.evade.active().then_some(controls)
     }
 
     fn shelter_if_needed(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> bool {
@@ -1883,6 +1969,71 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    fn pressure_mob(id: i32, kind: &str, x: f64, z: f64) -> EntityInfo {
+        EntityInfo {
+            id, kind: kind.into(), uuid: id.to_string(), hostile: true, alive: true,
+            height: 1.9, width: 0.6, pos: Vec3::new(x, 64., z), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mixed_mobs_trigger_dry_retreat_even_between_scout_missions() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        s.health = 16.64;
+        s.damage_taken = 3.36;
+        s.entities = vec![pressure_mob(1, "zombie", 7.35, 0.5), pressure_mob(2, "skeleton", 0.5, -8.79)];
+        assert!(b.mission.is_none());
+        let controls = b.mission_escape(&s, &w).unwrap();
+        assert!(!controls.attack_click && !controls.attack_hold && !controls.use_click);
+        let route = &b.campaign.as_ref().unwrap().evade;
+        assert!(matches!(&route.goal, Some(Goal::RunAway { from, distance }) if from.len() == 2 && *distance > 16.));
+        assert!(!route.settings.allow_break && !route.settings.allow_place && !route.settings.allow_water
+                && !route.settings.allow_parkour && route.settings.max_fall == 1);
+        assert!(b.combat.order.is_none());
+        assert_eq!(b.campaign_status(&s).s("phase"), Some("evading_mobs"));
+    }
+
+    #[test]
+    fn critical_health_and_visible_skeleton_delay_smelting_until_quiet() {
+        let (mut b, mut s, w) = fixture();
+        s.health = 0.81;
+        s.inventory[0] = Some(Item::new("raw_iron", 4));
+        s.inventory[1] = Some(Item::new("furnace", 1));
+        s.inventory[2] = Some(Item::new("spruce_planks", 1));
+        let args = goal("iron").with("freshWorld", true);
+        start(&mut b, &s, &w, args.clone());
+        b.mission_start(&args, &s, &w);
+        s.entities.push(pressure_mob(1, "skeleton", 9.14, 0.5));
+        assert!(b.mission_escape(&s, &w).is_some());
+        s.entities.clear();
+        s.millis += 500;
+        assert!(b.mission_escape(&s, &w).is_none());
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("recovering"));
+        assert!(b.jobs.running().is_none());
+        s.millis += 6000;
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("smelting"));
+    }
+
+    #[test]
+    fn occluded_or_player_contacts_cannot_trigger_campaign_retreat() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        s.health = 4.;
+        s.entities.push(pressure_mob(1, "skeleton", 9.14, 0.5));
+        s.entities[0].is_player = true;
+        assert!(b.mission_escape(&s, &w).is_none());
+        s.entities[0].is_player = false;
+        s.entities[0].kind = "minecraft:player".into();
+        assert!(b.mission_escape(&s, &w).is_none());
+        s.entities[0].kind = "minecraft:skeleton".into();
+        w.set(s.feet().offset(3,1,0), "stone");
+        assert!(b.mission_escape(&s, &w).is_none());
+        assert!(!b.campaign_work_unsafe(&s));
+    }
+
     #[test]
     fn lake_budget_is_per_stage_and_respects_opt_out() {
         for (legs, enabled) in [(0,false),(1,true),(256,true)] {

@@ -147,6 +147,9 @@ impl Brain {
 
     // Escapes own a separate route so an interrupted trip retains its destination.
     pub(super) fn mission_escape(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if let Some(controls) = self.campaign_escape(s, w) {
+            return Some(controls);
+        }
         let m = self.mission.as_mut()?;
         if self.workshop.busy()
             || s.screen_open
@@ -487,7 +490,7 @@ impl Brain {
         }
         // Eating and equipping have priority. With no safe food left,
         // packing can still release one slot for the next food pickup.
-        if self.pack_supplies(&m.args, s, w) {
+        if !self.campaign_work_unsafe(s) && self.pack_supplies(&m.args, s, w) {
             m.phase = "packing";
             m.next = Json::obj().with("kind", "packing");
             m.job = self.jobs.running().map(|j| j.id.clone());
@@ -599,6 +602,14 @@ impl Brain {
                     m.phase = "gathering";
                 }
                 "crafting.craft" | "furnace.smelt" | "player.eat" => {
+                    if tool != "player.eat" && self.campaign_work_unsafe(s) {
+                        // No job started, so discard its unissued verification
+                        // conditions and replan with the next safe observation.
+                        m.next = Json::Null;
+                        m.phase = "recovering";
+                        m.next_check = s.millis + 250;
+                        return None;
+                    }
                     if m.args.b("pinnedGather") == Some(true)
                         && m.args.b("allowBreak") == Some(true)
                         && let Some(site) = worksite(s, w, tool, &args)
