@@ -37,6 +37,7 @@ pub(super) struct Campaign {
     barter: crate::barter::Barter,
     bastion: crate::bastion::Bastion,
     gold: crate::gold::Gold,
+    shore: Option<BlockPos>,
     gravel: crate::gravel::Gravel,
     gold_pin: Option<(BlockPos, u64)>,
     forage: crate::forage::Forage,
@@ -61,11 +62,15 @@ impl Campaign {
         self.bastion = Default::default();
         self.gold = Default::default();
         self.gravel = Default::default();
+        self.shore = None;
         self.gold_pin = None;
     }
     // A gold offer never authorizes a search for a second vein or movement
     // to a different mining stance. Revalidate immediately before every hit.
     pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if self.phase == "swimming_ashore" && !s.in_lava && !s.dead {
+            return Some(super::shore::swim(s,w,self.shore));
+        }
         if let Some(ctrl) = self.gravel.tick(s,w) { return Some(ctrl); }
         let (p, until) = self.gold_pin?;
         if s.tick < until && crate::gold::safe_ore(s, w, p)
@@ -235,6 +240,7 @@ impl Brain {
             bastion: Default::default(),
             gold: Default::default(),
             gold_pin: None,
+            shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
             casting: Default::default(),
@@ -536,6 +542,20 @@ impl Brain {
             c.last.set("reply", reply);
             c.phase = "casting";
             return None;
+        }
+        if stage.s("goal") != Some("route") && stage.b("explore") != Some(false)
+            && (credits || stage.b("freshWorld") == Some(true))
+            && (s.in_water || s.eye_in_water || (c.phase == "swimming_ashore" && !s.on_ground))
+            && !s.in_lava && s.vehicle.is_none() && !s.gliding
+        {
+            c.shore = super::shore::bank(s,w);
+            c.phase = "swimming_ashore";
+            c.next = s.millis + 450;
+            return None;
+        }
+        if c.phase == "swimming_ashore" {
+            c.phase = "replanning";
+            c.shore = None;
         }
         if self.shelter_if_needed(c, s, w) {
             return None;

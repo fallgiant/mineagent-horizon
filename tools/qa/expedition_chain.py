@@ -132,6 +132,29 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False, block
         cmd(f"fill {field.xyz(left)} {field.xyz(right)} air")
 
 
+def swim_workshop(log):
+    """A submerged start must reach dry land before placing a furnace."""
+    supply(furnace=1,coal=1,raw_iron=1,stone_pickaxe=1)
+    y=Y+4
+    try:
+        field.tp(X+7,Y,Z)
+        ticks()
+        cmd(f"fill {X-6} {Y} {Z-6} {X+6} {y-1} {Z+6} stone")
+        cmd(f"fill {X-4} {Y} {Z-4} {X+4} {y-1} {Z+4} water")
+        field.tp(X,Y,Z)
+        ticks()
+        stage=dict(goal="iron", count=1, freshWorld=True, allowPlace=True, allowBreak=True)
+        execute(log,stage,"iron_ingot",1,65)
+        check(any(mark[0]=="swimming_ashore" for mark,_,_ in log["changes"]), "no swim")
+        check(player()["block_pos"][1]==y and player()["health"]==20,player())
+        server_items("furnace",1)
+    finally:
+        guard()
+        field.tp(X+7,Y,Z)
+        ticks()
+        cmd(f"fill {X-6} {Y} {Z-6} {X+6} {y-1} {Z+6} air")
+
+
 def pocket(log):
     """Reproduce the trapped stone-pickaxe job from the dark forest run."""
     supply(wooden_pickaxe=1, crafting_table=1, cobblestone=3, stick=2)
@@ -311,7 +334,7 @@ def frame(log):
 
 
 if __name__=="__main__":
-    field.CASES={"pocket":pocket,"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    field.CASES={"swim_workshop":swim_workshop,"pocket":pocket,"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
     for turn in range(1,4):
         field.CASES[f"bootstrap_{turn}"]=lambda log,q=turn: bootstrap(log,q)
     for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:
