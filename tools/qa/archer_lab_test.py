@@ -30,6 +30,35 @@ class Archer(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     a.read_data("Health")
 
+    def test_empty_distance_receipt_requires_positive_near_pair(self):
+        blank = dict(ok=True, chat=[])
+        pair = dict(ok=True, chat=["Test passed. Count: 2"])
+        with patch.object(a.field, "cmd", side_effect=[blank, pair]) as cmd:
+            self.assertFalse(a.both_beyond())
+            self.assertEqual([c.args[0] for c in cmd.call_args_list],
+                             [f"execute if entity {a.SELECTOR}{r}]" for r in ("16..", "..16")])
+        for near in (blank, dict(ok=True, chat=["Test passed. Count: 1"])):
+            with patch.object(a.field, "cmd", side_effect=[blank, near]):
+                with self.assertRaisesRegex(RuntimeError, "distance=..16"):
+                    a.both_beyond()
+
+    def test_separation_requires_both_positive(self):
+        for line, expected in (("Test failed", False), ("Test passed. Count: 1", False),
+                               ("Test passed. Count: 2", True)):
+            with patch.object(a.field, "cmd", return_value=dict(ok=True, chat=[line])):
+                self.assertIs(a.both_beyond(), expected)
+        for bad in (dict(ok=False, chat=["Test passed. Count: 2"]),
+                    dict(ok=True, chat=["Test passed. Count: 3"]), {}, None):
+            with patch.object(a.field, "cmd", return_value=bad):
+                with self.assertRaisesRegex(RuntimeError, "distance=16"):
+                    a.both_beyond()
+
+    def test_missing_player_reply_identifies_tick_and_command(self):
+        with patch.object(a.mq, "call", return_value={}), \
+                patch.object(a.field, "cmd", return_value=dict(ok=True, chat=[])):
+            with self.assertRaisesRegex(RuntimeError, "tick 169.*data get entity @s Pos"):
+                a.sample(169)
+
     def test_sustained_retreat(self):
         self.assertEqual(a.verify(100, evidence()), dict(
             peakAway=18, holdTicks=110, clearTicks=50, minHealth=16.64))

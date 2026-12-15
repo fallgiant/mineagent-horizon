@@ -28,6 +28,7 @@ import mq
 
 ORIGIN = (X+.5, Y, Z+.5)
 TAG = "archer_lab"
+SELECTOR = f"@e[type=minecraft:skeleton,tag={TAG},distance="
 KIT = {"armor.chest": "iron_chestplate", "weapon.offhand": "shield"}
 POLICY = dict(goal="credits", freshWorld=True, seconds=60, autoRespawn=False,
               allowBreak=False, allowPlace=False)
@@ -37,11 +38,37 @@ def emit(event, **values):
     print(json.dumps(dict(event=event, supplied=True, creditsEligible=False, **values)), flush=True)
 
 
+def server_line(command, *, allow_empty=False):
+    try:
+        reply = field.cmd(command)
+    except Exception as exc:
+        raise RuntimeError(f"{command}: {exc}") from exc
+    chat = reply.get("chat") if isinstance(reply, dict) else None
+    check(isinstance(chat, list) and reply.get("ok") is True
+          and (allow_empty or chat) and all(isinstance(line, str) for line in chat),
+          ("Missing or invalid server receipt", command, reply))
+    return chat[-1] if chat else None
+
+
+def both_beyond():
+    command = f"execute if entity {SELECTOR}16..]"
+    line = server_line(command, allow_empty=True)
+    # A selector with no matches can return no chat. Require a positive
+    # complementary observation before treating that as a near pair.
+    if line is None:
+        near = f"execute if entity {SELECTOR}..16]"
+        receipt = server_line(near)
+        check(receipt == "Test passed. Count: 2", ("Unconfirmed separation", command, near, receipt))
+        return False
+    check(line in ("Test failed", "Test passed. Count: 1", "Test passed. Count: 2"),
+          ("Unexpected archer count", command, line))
+    return line == "Test passed. Count: 2"
+
+
 def read_data(path):
-    reply = field.cmd(f"data get entity @s {path}")
-    line = reply["chat"][-1]
+    line = server_line(f"data get entity @s {path}")
     prefix = "CourseQA2 has the following entity data: "
-    check(reply["ok"] is True and line.startswith(prefix), ("Unexpected player query", line))
+    check(line.startswith(prefix), ("Unexpected player query", path, line))
     raw = line[len(prefix):]
     if path == "Pos":
         check(raw.startswith("[") and raw.endswith("]"), line)
@@ -86,6 +113,16 @@ def verify(start, rows):
     return dict(clearTicks=clear-start, holdTicks=previous-clear, minHealth=low, peakAway=peak)
 
 
+def sample(tick):
+    try:
+        status = mq.call("agent.campaign_status")
+        return dict(tick=tick, position=read_data("Pos"), health=read_data("Health"),
+                    phase=status["phase"], active=status["active"],
+                    respawns=status["respawns"], bothBeyond16=both_beyond())
+    except Exception as exc:
+        raise RuntimeError(f"Archer sample tick {tick}: {exc}") from exc
+
+
 def trial(proc, epoch, cancelled):
     def guard():
         check(not cancelled(), "Interrupted")
@@ -109,17 +146,16 @@ def trial(proc, epoch, cancelled):
         field.expect((X+dx, Y-1, Z), "smooth_stone")
         field.expect((X+dx, Y, Z), "air")
     field.cmd("difficulty normal")
-    check(field.cmd("difficulty")["chat"][-1] == "The difficulty is Normal", "Wrong difficulty")
+    check(server_line("difficulty") == "The difficulty is Normal", "Wrong difficulty")
     check(math.dist(read_data("Pos"), ORIGIN) < .1 and read_data("Health") == 20, "Wrong start")
     guard()
     for dz in (-3, 3):
-        reply = field.cmd(f'summon skeleton {X+8.5} {Y} {Z+dz+.5} {{Tags:["{TAG}"]}}')
-        check("Summoned" in reply["chat"][-1], reply)
-    selector = f"@e[type=minecraft:skeleton,tag={TAG},distance="
-    check(field.cmd(f"execute at @s if entity {selector}..12]")["chat"][-1] == "Test passed. Count: 2",
+        reply = server_line(f'summon skeleton {X+8.5} {Y} {Z+dz+.5} {{Tags:["{TAG}"]}}')
+        check("Summoned" in reply, reply)
+    check(server_line(f"execute if entity {SELECTOR}..12]") == "Test passed. Count: 2",
           "Missing archers")
-    field.cmd(f"item replace entity {selector}..12] weapon.mainhand with minecraft:bow")
-    field.server_items("bow", 2, owner=f"entity {selector}..12]", slots="weapon.mainhand")
+    field.cmd(f"item replace entity {SELECTOR}..12] weapon.mainhand with minecraft:bow")
+    field.server_items("bow", 2, owner=f"entity {SELECTOR}..12]", slots="weapon.mainhand")
     start = guard()
     emit("start", epoch=epoch, tick=start, kit=KIT, policy=POLICY, origin=ORIGIN)
     check(mq.call("agent.campaign_start", **POLICY).get("active") is True, "Failed to start")
@@ -128,12 +164,7 @@ def trial(proc, epoch, cancelled):
     deadline = time.monotonic()+25
     while time.monotonic() < deadline:
         tick = guard()
-        status = mq.call("agent.campaign_status")
-        pos, hp = read_data("Pos"), read_data("Health")
-        receipt = field.cmd(f"execute at @s if entity {selector}16..]")["chat"][-1]
-        row = dict(tick=tick, position=pos, health=hp, phase=status["phase"],
-                   active=status["active"], respawns=status["respawns"],
-                   bothBeyond16=receipt == "Test passed. Count: 2")
+        row = sample(tick)
         emit("sample", **row)
         rows.append(row)
         if tick-start >= 160:
