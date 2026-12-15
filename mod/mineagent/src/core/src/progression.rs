@@ -336,6 +336,37 @@ impl<'a> Survey<'a> {
         !goals.is_empty() && path::plan(&ctx, feet, &Goal::Any(goals), 320).complete
     }
 
+    // A bank may have a stable, stacked cap flush with the path. Only
+    // take its visible top cell from adjacent solid ground. Verify the
+    // whole column and a one-step dry drop with room to climb back out.
+    fn exposed_gravel_cap(&self, p: BlockPos) -> bool {
+        let s = self.s;
+        let f = s.feet();
+        if !self.pinned || !self.dig || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+            || p.y != f.y - 1 || (f.x - p.x).abs() + (f.z - p.z).abs() != 1
+            || !self.world.block(p).is_some_and(|b| b.id == "gravel" && b.breakable()
+                && !b.avoid_break && b.fluid == crate::blocks::Fluid::None)
+            || ![p.up(), p.up().up(), f.up().up()].into_iter()
+                .all(|q| self.world.block(q).is_some_and(|b| b.is_air()))
+            || !interact::exposed_hit(self.world, s.eye(), p)
+                .is_some_and(|hit| s.eye().distance(hit) <= s.block_reach)
+        { return false; }
+        let dry = |q| self.world.block(q).filter(|b| !b.dangerous && !b.unsafe_floor
+            && b.fluid == crate::blocks::Fluid::None);
+        if !dry(f.down()).is_some_and(|b| b.full() && b.standable() && !b.falls)
+            || [(1,0),(-1,0),(0,1),(0,-1)].into_iter().any(|(x,z)|
+                dry(p.offset(x,0,z)).is_none() || dry(p.offset(x,1,z)).is_none())
+        { return false; }
+        let mut q = p.down();
+        for depth in 0..=12 {
+            let Some(b) = dry(q) else { return false };
+            if !b.full() || !b.standable() { return false; }
+            if b.id != "gravel" { return depth > 0 && !b.falls; }
+            q = q.down();
+        }
+        false
+    }
+
     fn gather(&mut self, ids: &[&str], drop: &str) -> Json {
         self.scan();
         let feet = self.s.feet();
@@ -369,7 +400,8 @@ impl<'a> Survey<'a> {
         let mut routes = 0;
         for (_, _, _, id, p) in candidates.iter().copied() {
             // Never open a pit or lose the drop into liquid under a vein.
-            if self.world.block(p.down()).is_none_or(|b| {
+            let capped = id == "gravel" && drop == "flint" && self.exposed_gravel_cap(p);
+            if !capped && self.world.block(p.down()).is_none_or(|b| {
                 b.dangerous || b.is_water() || ((p.y < feet.y || id == "obsidian") && (!b.standable() || b.falls))
             }) {
                 continue;
@@ -417,7 +449,7 @@ impl<'a> Survey<'a> {
                 _ => drop,
             };
             let args = Json::obj().with("blocks", vec![normalize(id)]).with("quantity", 1);
-            return gain(
+            let mut step = gain(
                 "gather",
                 "Gather one observed block, collect its drop and check inventory before repeating.",
                 "baritone.mine",
@@ -427,6 +459,11 @@ impl<'a> Survey<'a> {
             )
             .with("observedAt", p.arr())
             .with("dimension", self.s.dimension.as_str());
+            if capped {
+                step.set("noTerrainEdits", true);
+                step.set("gravelCap", true);
+            }
+            return step;
         }
         advice(
             "scout",
@@ -1542,8 +1579,9 @@ impl<'a> Survey<'a> {
         if reserve {
             let f = s.feet();
             if (p.x - f.x).abs() + (p.z - f.z).abs() != 1 || !(f.y - 1..=f.y + 1).contains(&p.y)
-                || ![p.down(), f.down()].into_iter().all(|q| self.world.block(q).is_some_and(|b|
-                    b.full() && b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None))
+                || trial.b("gravelCap") != Some(true)
+                    && ![p.down(), f.down()].into_iter().all(|q| self.world.block(q).is_some_and(|b|
+                        b.full() && b.standable() && !b.unsafe_floor && !b.falls && b.fluid == crate::blocks::Fluid::None))
                 || interact::exposed_hit(self.world, s.eye(), p).is_none()
                 || p.y < f.y && [p.up(), p.up().up(), f.up().up()].into_iter().any(|q|
                     self.world.block(q).is_none_or(|b| !b.is_air()))
@@ -4155,6 +4193,38 @@ mod tests {
         let ready = go(&s, &w, a);
         assert_eq!(next(&ready).s("tool"), Some("furnace.smelt"), "{ready}");
         assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(7));
+    }
+
+    #[test]
+    fn dry_bank_pins_only_a_reachable_cap_and_keeps_the_return_step() {
+        let mut s = lake_runner();
+        s.block_reach = 4.5;
+        let a = mining("dragon").with("freshWorld", true).with("surveyLakes", true).with("fastStart", true);
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let p = s.feet().offset(x,-1,z);
+            let mut w = GridWorld::flat();
+            w.set(p, "gravel");
+            w.set(p.down(), "gravel");
+            let route = go(&s, &w, a.clone());
+            let trial = next(&route);
+            assert_eq!(trial.b("gravelCap"), Some(true), "{route}");
+            assert_eq!(trial.get("observedAt"), Some(&Json::from(p.arr())));
+            assert_eq!(trial.b("noTerrainEdits"), Some(true));
+            assert_eq!(trial.b("ignitionReserve"), Some(true));
+            for (q, id) in [(p.up(), "dirt"), (p.down().down(), "air"), (p.down().down(), "sand"),
+                (p.down().down(), "lava"), (s.feet().down(),"gravel"), (p.offset(x,0,z), "water"),
+                (p.up().up(), "gravel"), (s.feet().up().up(), "stone")] {
+                let mut bad = w.clone();
+                bad.set(q, id);
+                let mut survey = Survey::new(&s,&bad);
+                survey.pinned = true;
+                survey.dig = true;
+                assert!(!survey.exposed_gravel_cap(p), "{q:?} {id}");
+            }
+            for flag in ["pinnedGather", "allowBreak"] {
+                assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("gravelCap"), Some(true));
+            }
+        }
     }
 
     #[test]
