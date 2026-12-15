@@ -535,6 +535,8 @@ impl Brain {
                     && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
                 {
                     if !forage && next.s("kind") == Some("speedcast") && s.millis >= c.cast_after {
+                        next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
+                        next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
                         if let Some((tool, args)) = c.speedcast.start(s, w, &next) {
                             self.cast_action(c, s, w, &tool, &args);
                         } else {

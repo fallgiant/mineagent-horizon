@@ -192,7 +192,7 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
         (3, 3, 8) if stride == 3 && recipe.id == "minecraft:iron_chestplate" => vec![1, 3, 4, 5, 6, 7, 8, 9],
         (3, 3, 7) if stride == 3 && recipe.id == "minecraft:iron_leggings" => vec![1, 2, 3, 4, 6, 7, 9],
         (3, 2, 5) if stride == 3 && recipe.id == "minecraft:iron_helmet" => vec![1, 2, 3, 4, 6],
-        (3, 2, 4) if stride == 3 && recipe.id == "minecraft:iron_boots" => vec![1, 3, 4, 6],
+        (3, 2, 4) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:iron_boots" | "minecraft:golden_boots") => vec![1, 3, 4, 6],
         (3, 2, 3) if stride == 3 && recipe.id == "minecraft:bucket" => vec![1, 3, 5],
         (3, 3, 7) if stride == 3 && recipe.id == "minecraft:shield" => vec![1, 2, 3, 4, 5, 6, 8],
         _ => return None,
@@ -1751,6 +1751,7 @@ mod tests {
             ("minecraft:iron_leggings", 3, vec![1, 2, 3, 4, 6, 7, 9]),
             ("minecraft:iron_helmet", 2, vec![1, 2, 3, 4, 6]),
             ("minecraft:iron_boots", 2, vec![1, 3, 4, 6]),
+            ("minecraft:golden_boots", 2, vec![1, 3, 4, 6]),
             ("minecraft:bucket", 2, vec![1, 3, 5]),
         ] {
             let mut ingredients = vec![iron; cells.len()];

@@ -20,6 +20,7 @@ pub mod path;
 pub mod reflex;
 pub mod sim;
 pub mod speedcast;
+mod fieldcraft;
 pub mod speedrun;
 pub mod snapshot;
 

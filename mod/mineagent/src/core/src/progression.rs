@@ -931,7 +931,7 @@ impl<'a> Survey<'a> {
         if !water && buckets > 0 && let Some(fill) = crate::portal::casting_hint(s, self.world) {
             return Some(fill);
         }
-        if let Some(hint) = crate::speedcast::hint(s, self.world) {
+        if let Some(hint) = crate::speedcast::hint_with_break(s, self.world, self.dig) {
             // Spend only carried surplus on batching, never abandon a
             // viable bank to search for more iron. Preserve pickup space.
             if buckets < 3 && s.count("iron_ingot") >= 3 && s.count("crafting_table") > 0
@@ -971,7 +971,7 @@ impl<'a> Survey<'a> {
                 let ignition = self.need("flint_and_steel", 1);
                 return ignition.s("tool").is_some().then_some(ignition);
             }
-            if crate::inventory::throwaway_count(s) >= 35 && (sources < 10 || !water) {
+            if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
                 return Some(advice("scout", "Survey safe surface banks before committing to a diamond mine.",
                     &["Fall back to a diamond pick after the search budget"])
                     .with("lookFor", vec![if water { "lava" } else { "water" }])
@@ -984,7 +984,7 @@ impl<'a> Survey<'a> {
         if s.count("flint_and_steel") == 0 {
             return Some(self.need("flint_and_steel", 1));
         }
-        if crate::inventory::throwaway_count(s) < 35 {
+        if crate::inventory::throwaway_count(s) < crate::speedcast::MIN_BLOCKS {
             let blocks = self.gather(&["stone", "cobblestone", "andesite", "granite", "diorite"], "scaffold");
             if blocks.s("tool").is_some() {
                 return Some(blocks);

@@ -72,6 +72,9 @@ fn inventory_route(s: &Snapshot, w: &dyn BlockView, next: &Json, iron: bool, foo
             );
         }
     }
+    if food && matches!(next.s("kind"), Some("forage" | "scout")) && crate::fieldcraft::can_make_stew(s) {
+        return craft(s, "mushroom_stew", 1, "Make one serving from carried mushrooms.");
+    }
     if !iron {
         return None;
     }
