@@ -139,6 +139,19 @@ fn collidable(e: &EntityInfo) -> bool {
         )
 }
 
+// The native feed keeps only the head hostile. Adjacent network IDs
+// alone are not enough to authorize a strike on a second hitbox.
+pub(super) fn dragon_neck<'a>(s: &'a Snapshot, h: &EntityInfo) -> Option<&'a EntityInfo> {
+    if h.is_player || !h.hostile || !h.alive || h.custom_named || h.tamed
+        || h.short_kind() != "ender_dragon" || !(0.99..=1.01).contains(&h.width)
+        || !(0.99..=1.01).contains(&h.height)
+    { return None; }
+    let n = s.entity(h.id.checked_add(1)?)?;
+    (n.short_kind() == "ender_dragon" && !n.hostile && n.alive && !n.is_player && !n.custom_named && !n.tamed
+        && (2.99..=3.01).contains(&n.width) && (2.99..=3.01).contains(&n.height)
+        && (0.6..=1.4).contains(&h.pos.distance(n.pos))).then_some(n)
+}
+
 pub(super) fn clear_entity_ray(s: &Snapshot, id: i32, point: Vec3) -> bool {
     let ray = point.sub(s.eye());
     let distance = ray.length();
@@ -146,13 +159,9 @@ pub(super) fn clear_entity_ray(s: &Snapshot, id: i32, point: Vec3) -> bool {
     // The 1x1 dragon head overlaps the 3x3 neck. A normal click can
     // connect with either part of that same mob. Every other obstruction,
     // especially another player, must still veto the swing.
-    let head = s.entity(id).filter(|e| !e.is_player && e.short_kind() == "ender_dragon"
-        && e.hostile && e.width <= 1.01 && e.alive);
+    let neck = s.entity(id).and_then(|h| dragon_neck(s,h)).map(|n|n.id);
     !s.entities.iter().any(|e| {
-        let neck = head.is_some_and(|h| h.id.checked_add(1) == Some(e.id)
-            && e.short_kind() == "ender_dragon" && !e.hostile && !e.is_player && !e.custom_named && !e.tamed
-            && h.pos.distance_sqr(e.pos) <= 2.25);
-        e.id != id && !neck && collidable(e) && e.aabb().ray_hit(s.eye(), dir).is_some_and(|d| d + 0.001 < distance)
+        e.id != id && Some(e.id) != neck && collidable(e) && e.aabb().ray_hit(s.eye(), dir).is_some_and(|d| d + 0.001 < distance)
     })
 }
 

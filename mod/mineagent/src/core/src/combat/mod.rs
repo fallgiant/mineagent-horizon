@@ -530,9 +530,20 @@ impl Combat {
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
         let eye = s.eye();
         let reach = if s.entity_reach > 0.0 { s.entity_reach } else { 3.0 };
-        let bbox = target.aabb();
+        let dragon = !target.is_player && target.short_kind() == "ender_dragon";
+        let neck = if dragon { tactics::dragon_neck(s, &target) } else { None };
         let visible = |p: Vec3| line_of_sight(world, eye, p) && clear_entity_ray(s, target.id, p);
-        let contact = hitbox_contact(&bbox, eye, reach, visible);
+        // The client rays against each part separately. Both head and neck
+        // take full damage, but the head alone can be outside reach for an
+        // entire perch. Keep target identity and damage receipts on the head.
+        let mut bbox = target.aabb();
+        let mut contact = hitbox_contact(&bbox, eye, reach, visible);
+        if contact.is_none() && let Some(n) = neck
+            && let Some(point) = hitbox_contact(&n.aabb(), eye, reach, visible)
+        {
+            bbox = n.aabb();
+            contact = Some(point);
+        }
         let center = bbox.center();
         let distance = eye.distance(bbox.clamp(eye));
         // Lead laterally within the current visible box. Never swing at a
@@ -552,6 +563,11 @@ impl Combat {
             } else {
                 center.add(lead)
             }
+        } else if dragon && let Some(point) = contact {
+            // Move off a grazing edge only within the current visible box.
+            [1.,0.5,0.2,0.05].into_iter()
+                .map(|f|point.add(center.sub(point).scale(f)))
+                .find(|p|eye.distance(*p)<=reach && visible(*p)).unwrap_or(point)
         } else {
             contact.unwrap_or(center)
         };
@@ -579,7 +595,12 @@ impl Combat {
         if !aligned {
             self.state = "tracking";
             self.movement = "turning";
-            c.use_hold = !meal && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+            if dragon && let Some(slot) = self.tactics.preferred(s,false).or_else(||best_weapon(s))
+                && slot != s.selected as usize {
+                (c.select,c.inventory) = inventory::hold(s,slot,1);
+                self.state = "equipping";
+            }
+            c.use_hold = !dragon && !meal && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
             // Keep the bounded camera turn, but begin closing on a checked
             // diagonal immediately instead of giving away the opening stride.
             let approach = explicit && distance < 11. && distance >= 5.
@@ -638,7 +659,13 @@ impl Combat {
         let held = s.held().map(|i| i.id.clone()).unwrap_or_else(|| "minecraft:air".into());
         let charged = meal_ready && s.attack_strength >= 0.95;
         let cadence_ok = self.cadence.ready(s.millis, &held, inventory::attack_speed(&held), charged, 20.0);
-        let in_reach = contact.is_some();
+        // Recheck the final bounded turn, including any gaze correction,
+        // with the client's actual part boxes and ordinary reach.
+        let in_reach = contact.is_some() && (!dragon || c.yaw.zip(c.pitch).is_some_and(|(yaw,pitch)| {
+            let dir = view_vector(yaw,pitch);
+            [Some(&target),neck].into_iter().flatten().any(|part|
+                part.aabb().ray_hit(eye,dir).is_some_and(|d| d<=reach && visible(eye.add(dir.scale(d)))))
+        }));
         // A wind-charge launch resets main-hand recharge. Waiting for a full
         // mace charge can lose the entire smash window, which is determined
         // by fall distance. Permit one descending attempt before touchdown.
@@ -675,7 +702,8 @@ impl Combat {
         // Critical hits: jump when charged and close, strike on the way down.
         let mut attack_now = false;
         let covered = self.cover.update(s, world, &target);
-        let crit_ok = !covered && self.tactics.style != Style::Shield
+        // Horizon attack_dragon treats parts as non-living. Jumping cannot crit.
+        let crit_ok = !dragon && !covered && self.tactics.style != Style::Shield
             && !self.tactics.webbed()
             && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
@@ -773,7 +801,7 @@ impl Combat {
             && impact.is_none_or(|at| s.tick > at.saturating_add(1));
         let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
             && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
-        let guard_now = !meal && shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
+        let guard_now = !dragon && !meal && shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
@@ -815,6 +843,13 @@ impl Combat {
         if c.use_hold {
             self.tactics.active = Style::Shield;
             self.tactics.action = "block";
+        }
+        if dragon && in_reach && !withdraw {
+            // Do not let a pursuit dig replace the charged swing or turn
+            // away from an already reachable head/neck during recharge.
+            self.nav.stop();
+            self.movement = "hold_range";
+            return Some(c);
         }
         if covered {
             self.nav.stop();
@@ -932,7 +967,7 @@ impl Combat {
             c.sprint = nc.sprint;
             // A dig aimed through the target lands on the target instead, and each re-press of
             // the held key is an uncharged hit: hold off and leave the swing to the cadence.
-            let dig_hits_target = nc.attack_hold
+            let dig_hits_target = !dragon && nc.attack_hold
                 && nc
                     .yaw
                     .zip(nc.pitch)
@@ -1450,6 +1485,88 @@ mod tests {
             assert_eq!(combat.order.as_ref().unwrap().kills, round);
         }
         assert_eq!(combat.events.iter().filter(|(name, _)| name == "target_defeated").count(), 2);
+    }
+
+    fn dragon_contact_fixture(head_z: f64) -> Sim {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+        sim.give(0,"iron_sword",1);
+        sim.give(40,"shield",1);
+        let head = EntityInfo {
+            id:227,uuid:"227".into(),kind:"minecraft:ender_dragon".into(),hostile:true,alive:true,
+            width:1.,height:1.,health:Some(200.),pos:Vec3::new(0.5,65.,head_z),..Default::default()
+        };
+        let neck = EntityInfo {
+            id:228,uuid:"228".into(),hostile:false,width:3.,height:3.,
+            pos:head.pos.sub(Vec3::new(0.,0.,1.)),..head.clone()
+        };
+        sim.entities = vec![head,neck];
+        sim
+    }
+
+    #[test]
+    fn one_second_head_order_lands_a_charged_neck_hit_without_jumping() {
+        for mode in ["legit","insane"] {
+            let mut sim = dragon_contact_fixture(5.5);
+            let mut b = crate::brain::Brain::new("qa","neck".into());
+            let snapshot = |sim:&Sim| Snapshot {dimension:"minecraft:the_end".into(),
+                integrated:true,dragon_phase:Some(5),..sim.snapshot()};
+            let s = snapshot(&sim);
+            assert!(s.entities[0].aabb().distance_sqr(s.eye())>9.);
+            let order = Json::obj().with("uuid","227").with("style","sword").with("mode",mode)
+                .with("seconds",1).with("allowAerial",false);
+            assert_eq!(b.call("combat.start_entity",&order,&s,&sim.world).b("active"),Some(true));
+            for _ in 0..6 {
+                let c = b.tick(&snapshot(&sim),&sim.world);
+                assert!(!c.jump && !c.moving() && !c.use_hold);
+                sim.apply(&c);
+                if !sim.attacks.is_empty() { break; }
+            }
+            assert_eq!(sim.attacks.first().map(|hit|hit.1),Some(Some(228)),"{mode}");
+            assert_eq!(b.combat.target_id,Some(227));
+            assert_eq!(b.combat.crits,0);
+        }
+    }
+
+    #[test]
+    fn no_dragon_fallback_through_a_wall_or_unverified_second_entity() {
+        for case in ["wall","player","wrong_id","wrong_box","detached","bystander"] {
+            let mut sim = dragon_contact_fixture(5.5);
+            match case {
+                "wall" => for x in -2..=2 {for y in 64..=68 {sim.world.set(BlockPos::new(x,y,2),"stone");}},
+                "player" => sim.entities[1].is_player=true,
+                "wrong_id" => sim.entities[1].id+=1,
+                "wrong_box" => sim.entities[1].width=4.,
+                "detached" => sim.entities[1].pos.z-=1.,
+                _ => sim.entities.push(EntityInfo {id:44,width:4.,height:4.,hostile:false,
+                    kind:"minecraft:cow".into(),alive:true,pos:Vec3::new(0.5,64.,2.7),..Default::default()}),
+            }
+            let (mut combat,_) = receipt_fixture(false);
+            combat.order.as_mut().unwrap().target=TargetSpec::Entity("227".into());
+            let mut s=sim.snapshot();
+            for _ in 0..8 {
+                let c=combat.tick(&s,&sim.world,&NoTrust).unwrap_or_default();
+                assert!(!c.attack_click && !c.attack_hold,"{case}");
+                s.yaw=c.yaw.unwrap_or(s.yaw);
+                s.pitch=c.pitch.unwrap_or(s.pitch);
+                s.tick+=1;
+                s.millis+=50;
+            }
+        }
+    }
+
+    #[test]
+    fn a_reachable_dragon_head_cannot_trigger_a_critical_jump() {
+        let mut sim=dragon_contact_fixture(3.);
+        sim.entities.truncate(1);
+        let (mut combat,_) = receipt_fixture(false);
+        combat.order.as_mut().unwrap().target=TargetSpec::Entity("227".into());
+        for _ in 0..6 {
+            let c=combat.tick(&sim.snapshot(),&sim.world,&NoTrust).unwrap();
+            assert!(!c.jump);
+            sim.apply(&c);
+            if !sim.attacks.is_empty(){break;}
+        }
+        assert_eq!(sim.attacks.first().map(|hit|hit.1),Some(Some(227)));
     }
 
     #[test]
