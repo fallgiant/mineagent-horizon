@@ -166,3 +166,7 @@ The [second visible rescue suite](results/rescue-early.jsonl) on 20743c9a59a1 ke
 A [supplied natural route](results/boat-cliff.jsonl) on b2876734bf7f entered the ocean directly from a cliff and continued swimming. The operator stopped the test without a verified mount. The follow-up build added launches from the water.
 
 On 9f31fbd6a4c4 the [72-block basin](results/boat-course.jsonl) test observed 69.82 blocks of northward travel on boat 337 in 10.59 seconds across 24 moving intervals. The server confirmed the far-bank position and dry support after dismount. The fixture supplied the boat and used an artificial approach. It does not measure wilderness gathering, an ocean crossing or a full run.
+
+The [first gather course](results/boat-side-entry.jsonl) reached the bank by a side entry and sailed only 50 blocks, below the 60-block requirement. On 90aa055fe153 the [second attempt](results/boat-harvest.jsonl) began without a boat. Server inventory evidence showed three logs collected, the crafting record confirmed an oak boat and the client boarded it. The boat traveled 69.58 blocks in 10.48 seconds and the player dismounted on dry ground after 53.94 seconds total. This course supplied food and eyes and used a constructed waterway.
+
+In a [supplied blaze trial](results/blaze-drop.jsonl), the bot killed the blaze in 13.52 seconds with four jumps, no observed fire and full health. The rod requirement failed. A kill alone cannot establish successful resource collection.
