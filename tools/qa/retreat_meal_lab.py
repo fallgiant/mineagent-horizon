@@ -223,7 +223,7 @@ def trial(proc,epoch,cancelled):
     return dict(**proof,serverMeals=1,setupDamageTenths=73,finalDamageTenths=73)
 
 
-def run(version, cancelled):
+def run(version, cancelled, *, trial_fn=None):
     check(field.INSTANCE == mq.INSTANCE == NAME, "Wrong control instance")
     lab.private_display()
     folder = lab.build(version)
@@ -245,7 +245,7 @@ def run(version, cancelled):
             try:
                 lab.wait_course(proc, cancelled)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, cancelled)
+                proof = (trial_fn or trial)(proc, epoch, cancelled)
                 field_lab.session(proc, epoch)
                 mq.call("agent.stop", reason="retreat meal complete")
             finally:
