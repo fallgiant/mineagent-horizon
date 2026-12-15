@@ -415,6 +415,26 @@ impl Combat {
             active: true,
             ..Controls::idle()
         };
+        let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
+        let witch = !target.is_player && target.short_kind() == "witch";
+        // A witch a few blocks down a cliff can throw through the gap
+        // while a melee approach circles above her. Escape on our own
+        // elevation instead of slowing to shield against splash damage.
+        if witch && !s.gliding && !s.in_water && !s.in_lava && s.vehicle.is_none() {
+            let gap = target.pos.sub(s.pos);
+            let high = gap.y.abs() > 1.6;
+            let threatened = gap.horizontal_length() < 16.
+                && (self.state == "evading_witch" || s.attacker == Some(target.id)
+                    || line_of_sight(world, s.eye(), target.eye()));
+            if threatened && (s.health <= 12. || (!explicit && (high || gap.horizontal_length() > 3.))) {
+                return Some(self.evade_witch(s, world, &target));
+            }
+        }
+        if self.state == "evading_witch" {
+            self.nav.stop();
+            self.nav_goal_at = None;
+            self.state = "tracking";
+        }
         let shooter = archer(&target);
         self.totem_and_shield(s, &mut c, shooter);
         if !c.inventory.is_empty() {
@@ -434,7 +454,6 @@ impl Combat {
             self.state = "equipping";
             return Some(c);
         }
-        let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
         if let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
@@ -681,7 +700,7 @@ impl Combat {
             && impact.is_none_or(|at| s.tick > at.saturating_add(1));
         let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
             && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
-        let guard_now = shield_available && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
+        let guard_now = shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
@@ -875,6 +894,55 @@ impl Combat {
         Some(c)
     }
 
+    fn evade_witch(&mut self, s: &Snapshot, world: &dyn BlockView, target: &EntityInfo) -> Controls {
+        let at = target.pos.block();
+        let starting = self.state != "evading_witch";
+        if starting {
+            self.nav.stop();
+            self.nav_goal_at = None;
+            self.crit = Crit::None;
+            self.tactics.reset();
+        }
+        self.state = "evading_witch";
+        self.movement = "withdraw_splash";
+        let mut c = Controls { active: true, ..Controls::idle() };
+        // The offhand shield cannot stop this damage, but a carried totem
+        // still takes priority at low health.
+        if s.health <= 12. && !s.offhand().is_some_and(|it| it.short() == "totem_of_undying")
+            && let Some(i) = inventory::find(s, |it| it.short() == "totem_of_undying")
+        {
+            c.inventory.push(InvOp::Swap { index: i, hotbar: 40 });
+            return c;
+        }
+        if starting || self.nav_goal_at.is_none_or(|(time, old)| {
+            s.millis.saturating_sub(time) >= 500 && (!self.nav.active() || old.dist_sqr(at) >= 9)
+        }) {
+            let mut from = vec![at];
+            from.extend(s.entities.iter().filter(|e| {
+                e.id != target.id && e.alive && !e.is_player && (e.hostile || e.fuse_lit)
+                    && e.pos.is_finite() && e.pos.distance_sqr(s.pos) < 64.
+            }).take(6).map(|e| e.pos.block()));
+            self.nav.start(Goal::RunAway { from, distance: 17. }, NavSettings {
+                allow_break: false, allow_place: false, allow_water: false, allow_parkour: false,
+                allow_sprint: s.food > 6, max_fall: 1, max_nodes: 1200, max_fruitless_replans: 2,
+                ..NavSettings::default()
+            });
+            self.nav_goal_at = Some((s.millis, at));
+        }
+        if self.nav.active() {
+            let step = self.nav.tick(s, world);
+            if self.nav.active() {
+                return step;
+            }
+        }
+        // If boxed in, try a short safe sideways exit without digging.
+        if s.on_ground {
+            c.yaw = Some(look_angles(target.pos, s.pos).0);
+            tactics::archer_lane(s, target, world, &mut c, 1.);
+        }
+        c
+    }
+
     fn totem_and_shield(&mut self, s: &Snapshot, c: &mut Controls, shooter: bool) {
         let danger = s
             .entities
@@ -951,6 +1019,12 @@ impl Combat {
     }
 
     fn lost_target(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<Controls> {
+        if self.state == "evading_witch" {
+            self.nav.stop();
+            self.nav_goal_at = None;
+            // A stale position must not immediately undo the retreat.
+            self.target_last_seen = None;
+        }
         let Some(order) = self.order.clone().filter(|_| !self.paused) else {
             self.state = "idle";
             self.tactics.reset();

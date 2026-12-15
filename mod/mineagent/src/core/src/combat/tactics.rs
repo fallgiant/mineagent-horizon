@@ -397,7 +397,8 @@ impl Tactics {
         // Open ground six blocks from a skeleton is not a safe eating
         // window. Reconsider the meal after breaking its line of sight.
         let exposed = !t.is_player && s.entities.iter().any(|e| {
-            archer(e) && e.alive && (e.id == t.id || e.hostile || e.targeting_me)
+            (archer(e) || (!e.is_player && e.short_kind() == "witch"))
+                && e.alive && (e.id == t.id || e.hostile || e.targeting_me)
                 && e.pos.distance_sqr(s.pos) <= 16. * 16. && line_of_sight(w, s.eye(), e.eye())
         });
         if s.tick < self.eat_at
@@ -1316,6 +1317,54 @@ mod tests {
                 assert_ne!(step(&mut b, &sim).select, Some(index));
             }
         }
+    }
+
+    #[test]
+    fn automatic_witch_defense_escapes_the_high_bank_without_shield_or_digging() {
+        let (mut sim, mut b) = setup(2.5);
+        b.stop_all("automatic");
+        sim.entities[0].kind = "minecraft:witch".into();
+        sim.entities[0].hostile = true;
+        sim.entities[0].pos.y = 61.;
+        sim.give(0, "iron_sword", 1);
+        sim.give(40, "shield", 1);
+        // The player stands above a steep drop with a clear throw lane.
+        for z in 1..=5 {
+            for x in -3..=3 {
+                for y in 61..=63 {
+                    sim.world.set(BlockPos::new(x, y, z), "air");
+                }
+            }
+        }
+        let mut s = sim.snapshot();
+        s.attacker = Some(1);
+        let c = b.tick(&s, &sim.world, &TrustAlice).unwrap();
+        assert_eq!(b.state, "evading_witch");
+        assert!(b.nav.active());
+        assert_eq!(b.nav.status().get("goal").unwrap().s("type"), Some("run_away"));
+        assert_eq!(b.nav.status().b("allowBreak"), Some(false));
+        assert_eq!(b.nav.status().b("allowPlace"), Some(false));
+        assert!(!c.use_hold && !c.attack_hold && !c.attack_click && !c.use_click);
+        assert!(c.forward != 0. || c.strafe != 0. || c.yaw.is_some());
+    }
+
+    #[test]
+    fn witch_evade_prefers_totem_then_releases_when_threat_is_gone() {
+        let (mut sim, mut b) = setup(7.);
+        sim.entities[0].kind = "minecraft:witch".into();
+        sim.health = 7.;
+        sim.give(0, "cooked_beef", 1);
+        sim.give(2, "totem_of_undying", 1);
+        sim.give(40, "shield", 1);
+        assert_eq!(step(&mut b, &sim).inventory, [InvOp::Swap { index: 2, hotbar: 40 }]);
+        sim.inventory.swap(2, 40);
+        let c = step(&mut b, &sim);
+        assert!(!c.use_hold && !c.attack_click);
+        assert_eq!(b.state, "evading_witch");
+        sim.entities[0].pos.z = 18.;
+        sim.health = 20.;
+        step(&mut b, &sim);
+        assert_ne!(b.state, "evading_witch");
     }
 
     #[test]
