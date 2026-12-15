@@ -66,6 +66,61 @@ PICK_TIERS = {name + "_pickaxe": level for level, names in enumerate(
     for name in names}
 
 
+def mining_telemetry(state, inventory, nav, campaign):
+    """Use the existing, separately timed control and native samples only.
+
+    Slot numbers are zero based here. Horizon reports hotbar selection as
+    1..9, inventory slots as 0..35 and the offhand as 504. The mission pin,
+    crosshair, actual mining target and end of the last plan can all differ.
+    """
+    def selected(source):
+        n = source.get("selected")
+        return n-1 if type(n) is int and 1 <= n <= 9 else None
+
+    def wear(stack):
+        n = stack.get("durability_left")
+        return n if type(n) is int and n >= 0 else None
+
+    def subset(obj, keys):
+        return {key: obj[key] for key in keys if key in obj}
+
+    picks = []
+    for stack in [*inventory.get("hotbar", []), *inventory.get("main", []),
+                  inventory.get("offhand") or {}]:
+        item = (stack.get("item") or "").removeprefix("minecraft:")
+        if item in PICK_TIERS:
+            slot = stack["slot"]
+            picks.append(dict(slot=40 if slot == 504 else slot, item=item, left=wear(stack)))
+    report = dict(pickWear=picks, inventorySelected=selected(inventory))
+    step = (campaign.get("mission") or {}).get("next") or {}
+    task = nav.get("task")
+    digging = state.get("mining")
+    if not (digging or step.get("kind") == "gather" or isinstance(task, dict) and "mine" in task
+            or campaign.get("phase") in ("gathering", "checking_pickup")
+            or (campaign.get("lastResult") or {}).get("strategy") in
+            ("stone_stair", "prospect_level", "cut_return_step") and campaign.get("phase") == "exploring"):
+        return report
+
+    look = state.get("looking_at") or {}
+    held = state.get("held") or {}
+    goal = nav.get("goal") or {}
+    plan = nav.get("lastPlan") or {}
+    approach = dict(tick=state.get("ticks"), position=state["player"].get("position"),
+                    selected=selected(state), held=held.get("item"), heldLeft=wear(held),
+                    pin=step.get("observedAt") if step.get("kind") == "gather" else None,
+                    digging=subset(digging, ("pos", "progress", "ticks")) if digging else None,
+                    crosshair=look.get("kind"), goal=subset(goal, ("type", "pos")),
+                    lastPlan=subset(plan, ("start", "end", "moves", "digCells", "complete",
+                                           "reason", "searchReason", "expanded")),
+                    avoidedEdges=nav.get("avoidedEdges"), fruitlessReplans=nav.get("fruitlessReplans"))
+    if look.get("kind") == "block":
+        approach["block"] = subset(look.get("block") or {}, ("pos", "block", "face", "distance", "loaded"))
+    if goal.get("type") == "any":
+        approach["goal"]["candidates"] = len(goal.get("goals") or [])
+    report["miningApproach"] = approach
+    return report
+
+
 def pick_read(tool, **args):
     """An unavailable optional observation must not stop or validate a run."""
     try:
@@ -437,6 +492,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 observed = native("game.get_state") if state["screen"] == "playing" else {}
                 threats = sorted((e for e in observed.get("entities", []) if e.get("hostile")
                                   and e.get("distance", 99) <= 16), key=lambda e: e["distance"])[:8]
+                inventory = control("inventory")
                 emit("campaign", threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
                                           for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength")},
@@ -447,7 +503,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      onGround=observed.get("onGround"), inWater=observed.get("inWater"),
                      eyeInWater=observed.get("eyeInWater"), air=observed.get("air"),
                      lakeLegs=campaign.get("lakeLegs"), lakeStalls=campaign.get("lakeStalls"),
-                     inventory=control("inventory")["counts"], **forage_telemetry(observed),
+                     inventory=inventory["counts"], **forage_telemetry(observed),
+                     **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),
                      position=state["player"].get("block_pos"),
                      planSnapshot=(campaign.get("mission") or {}).get("lastPlanSnapshot"),
