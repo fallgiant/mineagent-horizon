@@ -68,6 +68,9 @@ pub struct Boat {
     shore_walks: u8,
     refusals: u8,
     gathered: u8,
+    // A long walk from the workshop resets coastal retry budgets. Keep
+    // the requested species until use, checking live stock separately.
+    requested_hull: Option<String>,
     last_request: Option<(String, u64)>,
     started: u64,
     best: f64,
@@ -550,6 +553,68 @@ impl Boat {
         None
     }
 
+    // A second timber and workshop detour can cost more than a short
+    // swim. Defer to ordinary navigation only for a loaded, clear channel
+    // with a dry exit and ample journey left. This never directs movement.
+    fn save_hull(&self, s: &Snapshot, w: &dyn BlockView, delta: Vec3) -> bool {
+        let Some(id) = self.requested_hull.as_deref() else {
+            return false;
+        };
+        if delta.length() < 128. || s.health < 16. || s.food < 12 || s.air < 220 || s.eye_in_water {
+            return false;
+        }
+        let mut stock = s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .filter(|it| it.count > 0 && hull(it.short()));
+        if !stock
+            .next()
+            .is_some_and(|it| it.short() == id && it.count == 1)
+            || stock.next().is_some()
+        {
+            return false;
+        }
+        let origin = if s.in_water {
+            let Some(p) = surface(s, w) else { return false };
+            p
+        } else {
+            s.pos
+        };
+        let dir = delta.normalize();
+        // Include banks one block above the water. Probe half-block
+        // intervals to avoid skipping narrow diagonal obstructions.
+        let front = origin.add(dir.scale(2.)).block().down();
+        let Some(level) = [front, front.down()].into_iter().find(|&p| water(w, p)) else {
+            return false;
+        };
+        if enough_wood(s) {
+            return false;
+        }
+        let mut wet = false;
+        let mut last = None;
+        for i in 1..=104 {
+            let r = origin.add(dir.scale(i as f64 * 0.5)).block();
+            let p = BlockPos::new(r.x, level.y, r.z);
+            if last == Some(p) {
+                continue;
+            }
+            last = Some(p);
+            if hazard(s, p.up().bottom_center()) {
+                return false;
+            }
+            if water(w, p) {
+                wet = true;
+            } else if wet {
+                return dry(w, p.up());
+            } else if !dry(w, r) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Cheap mid-leg probe, prior to stopping an existing land controller.
     pub fn wants(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
         if self.active()
@@ -577,7 +642,7 @@ impl Boat {
             return false;
         }
         let delta = target.sub(s.pos).horizontal();
-        if delta.length() < 36. {
+        if delta.length() < 36. || self.save_hull(s, w, delta) {
             return false;
         }
         if s.in_water {
@@ -836,6 +901,15 @@ impl Boat {
         self.preparation += 1;
         if step.0 == "baritone.mine" {
             self.gathered += 1;
+        } else if step.0 == "crafting.craft"
+            && let Some(id) = step
+                .1
+                .s("item")
+                .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
+            && hull(id)
+            && s.count(id) == 0
+        {
+            self.requested_hull = Some(id.to_owned());
         }
         Some(step)
     }
@@ -969,6 +1043,9 @@ impl Boat {
             }
             Phase::Spawn => {
                 if s.count(&self.item) < self.count {
+                    if self.requested_hull.as_deref() == Some(self.item.as_str()) {
+                        self.requested_hull = None;
+                    }
                     let mut found = s.entities.iter().filter(|e| {
                         e.alive
                             && e.short_kind() == self.item
@@ -2106,6 +2183,57 @@ mod tests {
         b.tick(&s, &w).unwrap();
         assert!(!b.active());
         assert_eq!(b.outcome, "column");
+    }
+
+    #[test]
+    fn save_a_workshop_hull_across_a_short_channel_on_a_long_trip() {
+        let (mut s, w, near) = shore(42);
+        let far = Vec3::new(0.5, 64., 700.);
+        let mut b = Boat::default();
+        s.air = 300;
+        s.inventory = vec![
+            Some(Item::new("oak_planks", 5)),
+            Some(Item::new("crafting_table", 1)),
+        ];
+        s.recipes = vec![craft("oak_boat", "oak_planks", 5)].into();
+        assert_eq!(
+            b.start(&s, &w, far, true, true).unwrap().0,
+            "crafting.craft"
+        );
+        s.inventory = vec![Some(Item::new("oak_boat", 1))];
+        b.clear_supply();
+        assert!(!b.wants(&s, &w, far));
+        assert!(b.start(&s, &w, far, true, true).is_none());
+        assert!(b.wants(&s, &w, near));
+        assert!(Boat::default().wants(&s, &w, far));
+        assert!(b.wants(&s, &shore(90).1, far));
+        s.on_ground = false;
+        s.in_water = true;
+        s.pos.y = 63.6;
+        s.pos.z = 6.5;
+        assert!(!b.wants(&s, &w, far));
+        s.inventory.push(Some(Item::new("birch_boat", 1)));
+        assert!(b.wants(&s, &w, far));
+        s.inventory.pop();
+        s.inventory.push(Some(Item::new("oak_log", 3)));
+        assert!(b.wants(&s, &w, far));
+    }
+
+    #[test]
+    fn conserve_only_with_safe_exit_and_swim_reserves() {
+        let (mut s, mut w, _) = shore(42);
+        let far = Vec3::new(0.5, 64., 700.);
+        let b = Boat {
+            requested_hull: Some("oak_boat".into()),
+            ..Default::default()
+        };
+        s.air = 300;
+        s.food = 10;
+        assert!(b.wants(&s, &w, far));
+        s.food = 20;
+        assert!(!b.wants(&s, &w, far));
+        w.set(BlockPos::new(0, 64, 42), "stone");
+        assert!(b.wants(&s, &w, far));
     }
 
     #[test]
