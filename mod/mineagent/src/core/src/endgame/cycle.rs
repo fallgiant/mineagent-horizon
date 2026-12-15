@@ -268,13 +268,17 @@ fn ready(s: &Snapshot) -> bool {
 }
 
 fn threat(s: &Snapshot) -> bool {
+    threat_at(s, s.pos)
+}
+
+fn threat_at(s: &Snapshot, pos: Vec3) -> bool {
     s.entities.iter().any(|e| {
         e.alive
             && match e.short_kind() {
-                "dragon_fireball" => e.pos.distance(s.pos) < 28.,
-                "area_effect_cloud" => e.pos.distance(s.pos) < 9.,
+                "dragon_fireball" => e.pos.distance(pos) < 28.,
+                "area_effect_cloud" => e.pos.distance(pos) < 9.,
                 "ender_dragon" => false,
-                _ => e.hostile && e.pos.distance(s.pos) < 9.,
+                _ => e.hostile && e.pos.distance(pos) < 9.,
             }
     })
 }
@@ -344,6 +348,8 @@ pub(super) struct Cycle {
     perched: bool,
     done: bool,
     walks: u8,
+    next_orbit_probe: u64,
+    interrupted: u8,
     centers: u8,
     placing: Option<Placed>,
     waiting: bool,
@@ -367,6 +373,8 @@ impl Cycle {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
             .with("elevated", self.lift.report())
+            .with("approachWalks", self.walks)
+            .with("hazardInterrupts", self.interrupted)
             .with("arrivalTick", self.arrived)
             .with("approachTick", self.start)
             .with("descentTick", self.descent)
@@ -632,23 +640,65 @@ impl Cycle {
             && (self.placing.is_some() || self.waiting || bed(s).is_some())
     }
 
+    fn can_approach(&self, s: &Snapshot) -> bool {
+        !self.done
+            && !self.lift.active()
+            && self.staging_since.is_some()
+            && solo(s, self.lab)
+            && ready(s)
+            && s.on_ground
+            && s.pos.horizontal_length() <= 38.
+            && matches!(s.dragon_phase, Some(2 | 3 | 5..=7))
+            && self.placing.is_none()
+            && !self.waiting
+            && bed(s).is_some()
+            && self.sidestep.is_none()
+    }
+
+    // Ordinary orbit navigation suppresses cycle.tick. Probe from the
+    // current snapshot without spending a walk or using stale armed ticks.
+    pub(super) fn interrupt_orbit(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if s.tick < self.next_orbit_probe || self.walks >= 4 || !self.can_approach(s) {
+            return false;
+        }
+        self.next_orbit_probe = s.tick.saturating_add(5);
+        self.approach_plan(s, w).is_some()
+    }
+
+    pub(super) fn interrupted(&mut self) {
+        // Reserve up to two new legs when an actual incoming hazard
+        // interrupts a previously clear dispatch. Never retry indefinitely.
+        if self.interrupted < 2 {
+            self.walks = self.walks.saturating_sub(1);
+        }
+        self.interrupted = self.interrupted.saturating_add(1);
+        self.status = Some("avoiding_hazard");
+    }
+
     pub(super) fn approach(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        if self.done
-            || self.lift.active()
-            || !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
-            || !solo(s, self.lab)
-            || !ready(s)
-            || !s.on_ground
-            || s.pos.horizontal_length() > 38.
-            || !matches!(s.dragon_phase, Some(2 | 3 | 5..=7))
-            || self.placing.is_some()
-            || self.waiting
-            || bed(s).is_none()
-            || self.sidestep.is_some()
-            || self.walks >= 4
-        {
+        if !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16) || !self.can_approach(s) {
             return None;
         }
+        if self.walks >= 4 {
+            self.status = Some("approach_budget");
+            return None;
+        }
+        let Some((site, (tool, args))) = self.approach_plan(s, w) else {
+            self.status = Some("no_covered_route");
+            return None;
+        };
+        self.site = Some(site);
+        if tool == "baritone.goto" {
+            self.walks += 1;
+        }
+        self.status = Some("approaching");
+        Some((
+            tool,
+            args.with("allowSprint", true).with("cycleApproach", true),
+        ))
+    }
+
+    fn approach_plan(&self, s: &Snapshot, w: &dyn BlockView) -> Option<(Site, Step)> {
         let y = (s.feet().y - 10..=s.feet().y + 10).find(|&y| {
             (0..4).all(|d| {
                 w.block(BlockPos::new(0, y + d, 0))
@@ -700,20 +750,28 @@ impl Cycle {
             }
         }
         sites.sort_by_key(|site| (!site.corner(), site.stand.dist_sqr(s.feet())));
+        let mut checked = Vec::new();
         for site in sites {
+            // Different corner orientations share a single stance. A
+            // blocked stance or route must not consume the approach budget.
+            if checked.contains(&site.stand) || threat_at(s, site.stand.bottom_center()) {
+                continue;
+            }
+            checked.push(site.stand);
             let step = if site.stand == s.feet() {
                 Some(observe())
             } else {
-                checked_leg(s, w, site.stand, false, |route| route.moves.len() <= 48)
+                checked_leg(s, w, site.stand, false, |route| {
+                    route.moves.len() <= 48
+                        && route.moves.iter().all(|m| {
+                            !Endgame::cloud_blocks(s, m.from.bottom_center(), m.to.bottom_center())
+                        })
+                })
             };
-            if let Some((tool, args)) = step {
-                self.site = Some(site);
-                self.walks += 1;
-                self.status = Some("approaching");
-                return Some((tool, args.with("allowSprint", true)));
+            if let Some(step) = step {
+                return Some((site, step));
             }
         }
-        self.status = Some("no_covered_route");
         None
     }
 
@@ -1352,7 +1410,7 @@ mod tests {
             }
         }
         let mut policy = Endgame::default();
-        let hurt = BlockPos::new(9, 64, 7);
+        let hurt = BlockPos::new(12, 64, 8);
         policy.arena_hurt = Some((s.tick, hurt));
         s.tick += 1100;
         policy.cycle_tick(&s, &w, &stage);
@@ -1362,13 +1420,20 @@ mod tests {
         assert_eq!(tool, "game.get_state");
         assert!(args.get("x").is_none());
         assert_eq!(policy.sector, 2);
-        s.tick += 501;
+        s.tick += 1;
+        policy.cycle_tick(&s, &w, &stage);
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("cycleOrbit"), Some(true));
+        assert!(args.i("z").unwrap() < 0);
+        s.tick += 500;
         policy.cycle_tick(&s, &w, &stage);
         policy.sector = 1;
         let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
         assert_eq!(tool, "baritone.goto");
-        assert_eq!(args.i("x"), Some(9));
-        assert_eq!(args.i("z"), Some(7));
+        assert_eq!(args.i("x"), Some(hurt.x as i64));
+        assert_eq!(args.i("z"), Some(hurt.z as i64));
+        assert_eq!(args.b("cycleOrbit"), Some(true));
     }
 
     // The captured 11x11 podium, represented as just the three asymmetric
@@ -2054,5 +2119,73 @@ mod tests {
         assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!((c.placed, c.uses), (1, 1));
+    }
+
+    #[test]
+    fn a_lingering_podium_cloud_preserves_walks_until_a_clear_approach() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        w.limit = 24;
+        s.pos = Vec3::new(3.5, 63., 11.5);
+        for x in -18..=18 {
+            for z in 6..=18 {
+                w.set(BlockPos::new(x, 62, z), "end_stone");
+            }
+        }
+        s.inventory[2..6].fill(Some(Item::new("red_bed", 1)));
+        s.entities.push(EntityInfo {
+            id: 306,
+            kind: "minecraft:area_effect_cloud".into(),
+            pos: Vec3::new(-2.44, 63., 1.49),
+            alive: true,
+            width: 6.,
+            ..Default::default()
+        });
+        let mut c = Cycle::default();
+        for _ in 0..8 {
+            s.tick += 8;
+            c.tick(&s, &w, &stage);
+            assert!(c.approach(&s, &w).is_none());
+            assert!(!c.interrupt_orbit(&s, &w));
+            assert_eq!(c.walks, 0);
+        }
+        assert_eq!(c.status, Some("no_covered_route"));
+        s.entities.pop();
+        s.tick += 20;
+        assert!(c.interrupt_orbit(&s, &w));
+        assert_eq!(c.walks, 0);
+        c.tick(&s, &w, &stage);
+        let (tool, args) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("cycleApproach"), Some(true));
+        assert_eq!(c.walks, 1);
+        for _ in 0..5 {
+            c.interrupted();
+            c.approach(&s, &w).unwrap();
+        }
+        assert_eq!(c.walks, 4);
+        assert!(c.approach(&s, &w).is_none());
+        assert_eq!(c.status, Some("approach_budget"));
+    }
+
+    #[test]
+    fn a_cloud_across_the_path_blocks_a_clear_looking_destination() {
+        let (mut s, mut w, stage) = fixture();
+        w.limit = 30;
+        s.pos = Vec3::new(24.5, 64., 0.5);
+        s.entities.push(EntityInfo {
+            id: 306,
+            kind: "minecraft:area_effect_cloud".into(),
+            pos: Vec3::new(13.5, 64., 0.5),
+            alive: true,
+            width: 6.,
+            ..Default::default()
+        });
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        assert!(ready(&s));
+        assert!(!threat_at(&s, Vec3::new(2.5, 64., 0.5)));
+        assert!(c.approach(&s, &w).is_none());
+        assert_eq!(c.walks, 0);
     }
 }

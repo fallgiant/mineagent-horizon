@@ -787,6 +787,7 @@ impl Hunt {
 #[derive(Default)]
 pub struct Endgame {
     cycle: cycle::Cycle,
+    orbit_reverse_until: u64,
     return_portal: Option<BlockPos>,
     trail: std::collections::VecDeque<BlockPos>,
     returning: bool,
@@ -846,6 +847,19 @@ impl Endgame {
 
     pub(crate) fn cycle_report(&self) -> Json {
         self.cycle.report()
+    }
+
+    pub(crate) fn interrupt_cycle_orbit(&mut self, s:&Snapshot, w:&dyn BlockView) -> bool {
+        if s.health < 17. || self.arena_hurt.is_some_and(|(t,p)|
+            s.tick.saturating_sub(t)<100 && p.dist_sqr(s.feet())<36)
+            || s.entities.iter().any(|e|Self::incoming_fireball(s,e)) {
+            return false;
+        }
+        self.cycle.interrupt_orbit(s,w)
+    }
+
+    pub(crate) fn cycle_approach_interrupted(&mut self) {
+        self.cycle.interrupted();
     }
 
     fn spent_stance(&self, id:i32, pos:BlockPos) -> bool {
@@ -1472,9 +1486,15 @@ impl Endgame {
             return attack;
         }
         let to = if survey {
-            let angle = std::f64::consts::TAU * (self.sector % 10) as f64 / 10.;
+            // A stale sector across the island routes strafing fire
+            // through the podium. Use a local chord during bed staging.
+            let angle = if staging && radius > 4. {
+                s.pos.z.atan2(s.pos.x) + if s.tick < self.orbit_reverse_until { -0.55 } else { 0.55 }
+            } else {
+                std::f64::consts::TAU * (self.sector % 10) as f64 / 10.
+            };
             let orbit = if staging {
-                12.
+                15.
             } else if wide {
                 24.
             } else if perched && ranged {
@@ -1509,14 +1529,23 @@ impl Endgame {
                     if survey && delta.length() <= 16. {
                         self.advance_sector();
                     }
-                    return Some(travel(p));
+                    let (tool,args)=travel(p);
+                    return Some((tool,if staging {args.with("cycleOrbit",true)} else {args}));
                 }
             }
         }
         if survey {
             self.advance_sector();
         }
-        if staging { Some(observe()) } else { attack }
+        if staging {
+            // A blocked chord must not pin the player in one place.
+            self.orbit_reverse_until = if s.tick < self.orbit_reverse_until {
+                0
+            } else {
+                s.tick.saturating_add(60)
+            };
+            Some(observe())
+        } else { attack }
     }
 
     #[cfg(test)]

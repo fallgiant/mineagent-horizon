@@ -781,6 +781,9 @@ impl Brain {
             })
             && c.endgame.interrupt_for_breath(s, next)
         {
+            if c.last.s("strategy") == Some("cycle_approach") {
+                c.endgame.cycle_approach_interrupted();
+            }
             self.nav.stop();
             self.nav_task = None;
             c.phase = "replanning";
@@ -795,6 +798,18 @@ impl Brain {
                         .with("strategy", "breath_escape");
                 }
             }
+        }
+        // Only interrupt an ordinary staging orbit. Never preempt a
+        // breath escape, recovery destination, or an active approach.
+        if in_end && c.phase == "endgame" && c.last.s("strategy") == Some("cycle_orbit")
+            && matches!(self.nav_task, Some(NavTask::Goto)) && !self.extra.paused
+            && self.mission.is_none() && self.combat.order.is_none()
+            && self.reflexes.active.is_none() && self.eating.is_none()
+            && c.endgame.interrupt_cycle_orbit(s,w) {
+            self.nav.stop();
+            self.nav_task = None;
+            c.next = s.millis;
+            c.phase = "replanning";
         }
         // A long solved leg can hit shore between mission handoffs. Only
         // interrupt XZ travel. An exact tread can be the first excavation
@@ -1283,6 +1298,10 @@ impl Brain {
                         c.last.set("action", t);
                         if args.b("breathEscape") == Some(true) {
                             c.last.set("strategy", "breath_escape");
+                        } else if args.b("cycleOrbit") == Some(true) {
+                            c.last.set("strategy", "cycle_orbit");
+                        } else if args.b("cycleApproach") == Some(true) {
+                            c.last.set("strategy", "cycle_approach");
                         }
                         c.last.set("reply", r.clone());
                         if let Some(error) = r.s("error") {
@@ -3105,6 +3124,40 @@ mod tests {
             if toward {
                 assert_eq!(b.campaign.as_ref().unwrap().last.s("strategy"), Some("breath_escape"));
             }
+        }
+    }
+
+    #[test]
+    fn clear_landing_can_preempt_only_a_tagged_staging_orbit() {
+        for strategy in ["cycle_orbit", "cycle_approach", "breath_escape", "other"] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.dimension="minecraft:the_end".into();
+            s.pos=Vec3::new(12.5,64.,0.5);
+            s.inventory[0]=Some(Item::new("red_bed",1));
+            for (i,part) in ["boots","leggings","chestplate","helmet"].iter().enumerate() {
+                s.inventory[36+i]=Some(Item::new(&format!("iron_{part}"),1));
+            }
+            for y in 64..68 {w.set(BlockPos::new(0,y,0),"bedrock");}
+            w.set(BlockPos::new(2,63,0),"bedrock");
+            w.set(BlockPos::new(3,64,0),"bedrock");
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let c=b.campaign.as_mut().unwrap();
+            c.entered=true;
+            c.phase="endgame";
+            c.next=s.millis+2000;
+            c.last=Json::obj().with("strategy",strategy);
+            s.dragon_phase=Some(0);
+            c.endgame.cycle_tick(&s,&w,&stage);
+            let target=BlockPos::new(11,64,9);
+            b.nav.start(Goal::Block(target),NavSettings::default());
+            b.nav_task=Some(NavTask::Goto);
+            s.tick+=25;
+            s.dragon_phase=Some(2);
+            b.campaign_tick(&s,&w);
+            assert_eq!(matches!(b.nav.goal,Some(Goal::Block(p)) if p==target),
+                strategy!="cycle_orbit","{strategy}");
         }
     }
 
