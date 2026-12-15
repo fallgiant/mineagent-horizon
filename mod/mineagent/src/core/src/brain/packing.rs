@@ -56,7 +56,20 @@ fn stackable(i: &Item) -> bool {
                     | "obsidian"
                     | "wheat_seeds"
                     | "leaf_litter"
+                    | "arrow"
+                    | "spectral_arrow"
+                    | "bread"
+                    | "baked_potato"
+                    | "golden_carrot"
+                    | "cooked_beef"
+                    | "cooked_porkchop"
+                    | "cooked_chicken"
+                    | "cooked_rabbit"
+                    | "cooked_mutton"
+                    | "cooked_cod"
+                    | "cooked_salmon"
             )
+            || i.short().ends_with("_wool")
             || i.short().ends_with("_planks")
             || i.short().ends_with("_log"))
 }
@@ -101,14 +114,40 @@ fn exact(r: &RecipeInfo, source: &str, n: usize, output: u32) -> bool {
 // A furnace, its output and two new drops can consume four free
 // slots. The extra margin is limited to opted-in solo credits runs.
 fn early_room(args: &Json, s: &Snapshot) -> bool {
+    args.b("discardSurplus") == Some(true) && solo_surface(args, s)
+}
+
+fn solo_surface(args: &Json, s: &Snapshot) -> bool {
     args.b("creditsRun") == Some(true)
         && args.b("freshWorld") == Some(true)
-        && args.b("discardSurplus") == Some(true)
         && s.in_world && s.integrated && s.health >= 16. && s.food >= 16
         && s.pos.is_finite() && !s.gliding && s.vehicle.is_none()
         && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+}
+
+// Bed jobs leave four spaces for supplies and need one more per
+// nonstackable output. Only request reversible merges, never discards,
+// when a returning expedition carries enough matching wool for more.
+fn bed_room(args: &Json, s: &Snapshot, free: usize) -> bool {
+    let target = crate::progression::fleece::TARGET as usize;
+    if free >= 4 + target || !solo_surface(args, s) || args.b("endBeds") == Some(false)
+        || s.count("ender_eye") < 12
+    {
+        return false;
+    }
+    let mut remaining = target;
+    let mut colors = std::collections::BTreeMap::new();
+    for item in s.inventory.iter().take(36).flatten() {
+        if item.short().ends_with("_bed") && item.short() != "straw_bed" {
+            remaining = remaining.saturating_sub(item.count as usize);
+        } else if item.short().ends_with("_wool") && regular(item) {
+            *colors.entry(item.short()).or_insert(0usize) += item.count as usize;
+        }
+    }
+    let batches = colors.values().map(|n| n / 3).sum::<usize>().min(remaining);
+    batches > 0 && free < 4 + batches
 }
 
 impl Packing {
@@ -238,7 +277,7 @@ impl Packing {
         Some(slot)
     }
 
-    fn overflow(&mut self, s: &Snapshot, free: usize) -> Option<InvOp> {
+    fn overflow(&mut self, s: &Snapshot, free: usize, keep_feathers: bool) -> Option<InvOp> {
         // Temporarily carry inert byproducts. No placeable, edible or usable
         // item may occupy the offhand during normal interaction.
         if s.millis < self.offhand_after {
@@ -261,7 +300,10 @@ impl Packing {
             }
             let j = (9..36).chain(0..9).find(|&j| {
                 s.item(j).is_some_and(|v| {
-                    regular(v) && matches!(v.short(), "feather" | "leather" | "rabbit_hide" | "bone" | "gunpowder")
+                    // Dimension changes clear the packing ledger. A parked
+                    // feather would be outside the arrow recipe's 36 slots.
+                    regular(v) && ((!keep_feathers && v.short() == "feather")
+                        || matches!(v.short(), "leather" | "rabbit_hide" | "bone" | "gunpowder"))
                 })
             })?;
             self.overflow = Some(s.item(j)?.id.clone());
@@ -317,14 +359,15 @@ impl Brain {
             return free == 0 && s.health > retreat && self.discard_spoil(args, s, free);
         }
         self.packing.reconcile(s);
-        if (free <= 3 || (free == 4 && early_room(args,s)))
+        if (free <= 3 || (free == 4 && early_room(args,s)) || bed_room(args, s, free))
             && let Some(ops) = self.packing.merge(s)
         {
             self.pending_inventory.extend(ops);
             self.event("packing_merge_requested", Json::obj().with("free", free as u32));
             return true;
         }
-        if let Some(op) = self.packing.overflow(s, free) {
+        let keep_feathers = args.b("creditsRun") == Some(true) && args.b("freshWorld") == Some(true);
+        if let Some(op) = self.packing.overflow(s, free, keep_feathers) {
             self.pending_inventory.push_back(op);
             self.event("packing_offhand_requested", Json::obj().with("free", free as u32));
             return true;
@@ -444,6 +487,52 @@ mod tests {
         s.inventory[13]=Some(Item::new("cobblestone",64));
         assert!(b.pack_supplies(&args,&s,&w));
         assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:10,all:true}));
+    }
+
+    #[test]
+    fn expedition_preserves_arrow_ingredients_across_dimension_resets() {
+        let (mut s, args) = credits_spoil();
+        s.inventory[..36].fill(Some(Item::new("iron_pickaxe", 1)));
+        s.inventory[9] = Some(Item::new("feather", 3));
+        let mut b = Brain::new("test", "epoch".into());
+        for dimension in ["minecraft:overworld", "minecraft:the_nether", "minecraft:overworld"] {
+            b.stop_all("dimension_changed");
+            s.dimension = dimension.into();
+            s.inventory[10] = Some(Item::new("oak_boat", 1));
+            assert!(!b.pack_supplies(&args, &s, &GridWorld::flat()));
+            s.inventory[10] = Some(Item::new("leather", 1));
+            assert!(b.pack_supplies(&args, &s, &GridWorld::flat()));
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Swap { index: 10, hotbar: 40 }));
+        }
+    }
+
+    #[test]
+    fn departure_merges_partial_supplies_for_matching_beds_without_discard_permission() {
+        let w = GridWorld::flat();
+        let (mut s, args) = credits_spoil();
+        let args = args.with("discardSurplus", false);
+        s.inventory[2] = Some(Item::new("ender_eye", 12));
+        s.inventory[3] = Some(Item::new("white_wool", 6));
+        s.inventory[31] = None; // five free slots, only one available for beds
+        for id in ["red_wool", "arrow", "spectral_arrow", "bread", "cooked_mutton"] {
+            let mut b = Brain::new("test", "epoch".into());
+            s.inventory[1] = Some(Item::new(id, 1));
+            s.inventory[21] = Some(Item::new(id, 1));
+            assert!(b.pack_supplies(&args, &s, &w), "{id}");
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::QuickMove { index: 21 }));
+            assert!(b.pending_inventory.is_empty());
+            assert!(!b.pack_supplies(&args, &s, &w), "no retry after unchanged stock");
+        }
+        for id in ["white_bed", "bow", "oak_boat", "mushroom_stew", "tipped_arrow", "honey_bottle"] {
+            assert!(!stackable(&Item::new(id, 1)), "{id}");
+        }
+        for flag in ["endBeds", "freshWorld", "creditsRun"] {
+            assert!(!bed_room(&args.clone().with(flag, false), &s, 5));
+        }
+        assert!(!bed_room(&args, &s, 6));
+        s.inventory[3] = Some(Item::new("white_wool", 2));
+        s.inventory[4] = Some(Item::new("blue_wool", 1));
+        assert!(!bed_room(&args, &s, 4), "mixed colors cannot fund a batch");
     }
 
     #[test]
@@ -657,17 +746,17 @@ mod tests {
         let mut s = full();
         let mut p = Packing::default();
         s.inventory[9] = Some(Item::new("flint", 1));
-        assert_eq!(p.overflow(&s, 0), None);
+        assert_eq!(p.overflow(&s, 0, false), None);
         s.inventory[10] = Some(Item::new("feather", 1));
         s.inventory[OFFHAND] = Some(Item::new("totem_of_undying", 1));
-        assert_eq!(p.overflow(&s, 0), None);
+        assert_eq!(p.overflow(&s, 0, false), None);
         s.inventory[OFFHAND] = None;
-        assert_eq!(p.overflow(&s, 0), Some(InvOp::Swap { index: 10, hotbar: 40 }));
-        assert_eq!(p.overflow(&s, 0), None);
+        assert_eq!(p.overflow(&s, 0, false), Some(InvOp::Swap { index: 10, hotbar: 40 }));
+        assert_eq!(p.overflow(&s, 0, false), None);
         s.inventory.swap(10, OFFHAND);
         s.inventory[10] = Some(Item::new("shield", 1));
         s.millis += 5000;
-        assert_eq!(p.overflow(&s, 0), Some(InvOp::Swap { index: 10, hotbar: 40 }));
+        assert_eq!(p.overflow(&s, 0, false), Some(InvOp::Swap { index: 10, hotbar: 40 }));
     }
 
     fn recipes(loose: &str, block: &str) -> Vec<RecipeInfo> {
