@@ -222,6 +222,9 @@ impl Rest {
                 {
                     self.phase = Phase::Morning;
                     self.mornings += 1;
+                    // Let the server send the standing pose and updated position
+                    // before a workshop job aims from the previous bed pose.
+                    self.wake_until = s.tick.saturating_add(10);
                 } else if s.sleeping_head.is_none() {
                     // In the integrated world the player frame can wake
                     // before the level clock advances. Bound that skew from
@@ -242,6 +245,7 @@ impl Rest {
     }
 
     pub(super) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let settling = self.phase == Phase::Morning && s.tick < self.wake_until;
         if !solo(s)
             || s.screen_open
             || s.menu.is_some()
@@ -262,8 +266,9 @@ impl Rest {
             || s.health < 8.
             || !s.block_reach.is_finite()
             || s.block_reach <= 0.
-            || !s.day_time.is_some_and(|t| (12000..24000).contains(&t))
-            || s.can_sleep_now != Some(true)
+            || !settling
+                && (!s.day_time.is_some_and(|t| (12000..24000).contains(&t))
+                    || s.can_sleep_now != Some(true))
             || s.tick < self.retry
             || !floor(w, s.feet())
         {
@@ -273,7 +278,7 @@ impl Rest {
             active: true,
             ..Default::default()
         };
-        if matches!(self.phase, Phase::Waiting | Phase::Waking) {
+        if settling || matches!(self.phase, Phase::Waiting | Phase::Waking) {
             return (!s.entities.iter().any(|e| {
                 e.alive
                     && (e.targeting_me
@@ -408,6 +413,9 @@ mod tests {
         r.observe(&s);
         assert_eq!(r.report().s("status"), Some("morning"));
         assert_eq!((r.clicks, r.sleeps, r.mornings, r.refusals), (1, 1, 1, 0));
+        assert!(r.tick(&s, &w).is_some_and(|c| !c.use_click && !c.moving()));
+        s.tick += 10;
+        r.observe(&s);
         assert!(r.tick(&s, &w).is_none());
     }
 
