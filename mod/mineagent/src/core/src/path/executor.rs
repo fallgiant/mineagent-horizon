@@ -459,16 +459,20 @@ impl Navigator {
         // A host crosshair sample may still point at the previous block
         // while the view turns. In particular never mine our own support
         // when aiming at the next step of a downwards staircase.
-        // A walk-through plant on the planned tread can intercept the
-        // downward pick ray. Clear only that exact cover on a permitted cut.
+        // A plant or a thin snow layer has no collision but still intercepts
+        // the pick ray. Clear only exact cover over a permitted stair cut.
+        // The block classifier gives every snow depth zero collision, so
+        // require the full state before treating snow as walk-through.
         if let Some(Crosshair::Block { pos, .. }) = s.crosshair
-            && pos == b.up()
+            && pos == b.up() && pos != s.feet()
             && self.settings.allow_break && s.on_ground
             && self.moves.get(self.index).is_some_and(|m| m.kind == MoveKind::Descend
                 && m.to == b && m.breaks.contains(&b))
             && !self.settings.no_break.iter().any(|r| r.contains(pos) || r.contains(b))
             && world.block(pos).is_some_and(|v| v.breakable() && v.passable()
-                && matches!(v.id.as_str(), "leaf_litter" | "short_grass" | "wildflowers" | "pink_petals" | "fern"))
+                && (matches!(v.id.as_str(), "leaf_litter" | "short_grass" | "wildflowers" | "pink_petals" | "fern")
+                    || v.id == "snow" && matches!(world.state_string(pos).as_deref(),
+                        Some("minecraft:snow[layers=1]" | "snow[layers=1]"))))
         {
             c.attack_hold = true;
             self.pending_block = Some(Phase::Break(pos));
@@ -897,6 +901,12 @@ mod tests {
             ("leaf_litter", true, false, true), ("wildflowers", true, false, true),
             ("wheat", true, false, false), ("fern", false, false, false),
             ("leaf_litter", true, true, false),
+            ("minecraft:snow[layers=1]", true, false, true),
+            ("snow[layers=1]", true, true, false),
+            ("snow[layers=1]", false, false, false),
+            ("snow[layers=2]", true, false, false),
+            ("snow", true, false, false),
+            ("powder_snow", true, false, false),
         ] {
             sim.world.set(b.up(), id);
             nav.settings.allow_break = allowed;
@@ -905,6 +915,57 @@ mod tests {
             let mut c = Controls::idle();
             nav.mine(&snap, &sim.world, b, &mut c);
             assert_eq!(c.attack_hold, expected, "{id} {allowed} {protected}");
+        }
+    }
+
+    #[test]
+    fn snowy_stair_clears_only_intercepting_layer_then_retargets_grass() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            // Off-centre stance on an unbroken snowfield as in series 8.
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.357, 64., 0.5));
+            let mut s = sim.snapshot();
+            let from = s.feet();
+            let b = from.offset(dx,-1,dz);
+            for base in [from.down(), b] {
+                sim.world.set(base, "minecraft:grass_block[snowy=true]");
+                sim.world.set(base.up(), "minecraft:snow[layers=1]");
+            }
+            let mut n = Navigator::default();
+            n.start(Goal::Block(b), NavSettings { allow_break: true, ..Default::default() });
+            n.moves.push(Move { from, to:b, kind: MoveKind::Descend, breaks:vec![b],
+                cost:1., sprint:false, place:None });
+            let aim = |pos| Some(Crosshair::Block { pos, face:[0,1,0] });
+            for wrong in [from, from.down(), b.up().offset(dx,0,dz)] {
+                s.crosshair = aim(wrong);
+                assert!(!n.tick(&s,&sim.world).attack_hold);
+                s.tick += 1;
+            }
+            s.crosshair = aim(b.up());
+            n.settings.no_break = vec![Region::new(b,b)];
+            let mut denied = Controls::idle();
+            n.mine(&s, &sim.world, b, &mut denied);
+            assert!(!denied.attack_hold);
+            s.tick += 1;
+            n.settings.no_break.clear();
+            assert!(n.tick(&s,&sim.world).attack_hold);
+            assert!(matches!(n.pending_block,Some(Phase::Break(q)) if q==b.up()));
+            s.tick += 1;
+            assert!(n.tick(&s,&sim.world).attack_hold);
+            assert_eq!(n.blocks_broken,0);
+            sim.world.set(b.up(),"air");
+            s.tick += 1;
+            assert!(!n.tick(&s,&sim.world).attack_hold, "stale crosshair");
+            assert_eq!(n.blocks_broken,1);
+            s.crosshair = aim(b);
+            s.tick += 1;
+            assert!(n.tick(&s,&sim.world).attack_hold);
+            assert!(matches!(n.pending_block,Some(Phase::Break(q)) if q==b));
+            sim.world.set(b,"air");
+            s.tick += 1;
+            s.yaw = yaw_of(b.bottom_center().sub(s.pos));
+            let step = n.tick(&s,&sim.world);
+            assert_eq!(n.blocks_broken,2);
+            assert!(!step.attack_hold && step.moving());
         }
     }
 
