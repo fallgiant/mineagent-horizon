@@ -127,13 +127,7 @@ pub(super) fn next(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Opt
                     && e.pos.distance_sqr(s.pos) < 196.
         })
         || s.inventory.iter().take(36).filter(|v| v.is_none()).count() < 5
-        || s.inventory
-            .iter()
-            .take(36)
-            .flatten()
-            .filter(|i| i.short().ends_with("_bed"))
-            .count()
-            >= 4
+        || fleece::beds(s) >= fleece::TARGET
     {
         return None;
     }
@@ -163,7 +157,7 @@ pub(super) fn next(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Opt
         }
         if e.kind == "mission_step_started" && e.data.b("endBedSupply") == Some(true) {
             started += 1;
-            if started >= 6 || s.millis.saturating_sub(e.at_ms) >= 25_000 {
+            if started >= 10 || s.millis.saturating_sub(e.at_ms) >= 25_000 {
                 return None;
             }
         }
@@ -174,6 +168,7 @@ pub(super) fn next(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Opt
     // One opportunity only. Do not assume fleece color, drops, or that
     // the animal is still eligible by the time the campaign acts.
     if tried_sheep
+        || s.count("shears") > 0
         || s.count("white_wool") != 2
         || !s
             .entities

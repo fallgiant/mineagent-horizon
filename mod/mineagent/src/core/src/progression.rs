@@ -15,6 +15,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod bed_stock;
+pub(crate) mod fleece;
 
 const LOGS: &[&str] = &[
     "oak_log",
@@ -2496,11 +2497,18 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         stage = "food";
         next = step.with("portalMeal", true);
     }
-    if goal == "dragon" && dim == "overworld" && next.s("kind") == Some("locate")
-        && let Some(step) = bed_stock::next(&survey, args, events)
+    if goal == "dragon" && dim == "overworld"
+        && (next.s("kind") == Some("locate") || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
     {
-        stage = "end_beds";
-        next = step;
+        let stock = (next.s("kind") == Some("locate"))
+            .then(|| bed_stock::next(&survey, args, events)).flatten();
+        let proposal = if stock.as_ref().is_some_and(|p| p.s("bedSheep").is_none()) { stock }
+            else { fleece::craft(&survey, args, events).or(stock) };
+        if let Some(step) = proposal
+        {
+            stage = "end_beds";
+            next = step;
+        }
     }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
@@ -2682,7 +2690,7 @@ mod tests {
                 "player" => t.entities.push(EntityInfo {is_player:true,..Default::default()}),
                 "slots" => t.inventory[7..32].fill(Some(Item::new("stone",64))),
                 "bow" => t.inventory[6]=Some(Item::new("string",6)),
-                "stock" => t.inventory[7..11].fill(Some(Item::new("red_bed",1))),
+                "stock" => t.inventory[7..13].fill(Some(Item::new("red_bed",1))),
                 _ => t.food=12,
             }
             assert_ne!(next(&go(&t,&w,a.clone())).b("endBedSupply"),Some(true),"{guard}");
