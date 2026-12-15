@@ -407,6 +407,14 @@ impl Brain {
         let low_stone = block.is_some_and(|b| matches!(b.id.as_str(),
             "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate" | "blackstone"));
         let needs_step = low_timber || low_stone;
+        // The feet cell can match the single valid quarry stance several
+        // ticks before the descending player's box lands. Do not prune it
+        // as an already visited failure, or keep driving over the far edge.
+        // The ordinary approach watchdog still bounds an unconfirmed landing.
+        if low_stone && !s.on_ground && s.vel.y <= 0. && pickup_reach(world, t, s.feet())
+        {
+            return Controls::idle();
+        }
         if !walking_to_stance
             && (!needs_step || pickup_reach(world, t, s.feet()))
             && s.on_ground
@@ -911,6 +919,43 @@ mod tests {
             sim.world.set(t.down(),"air");
             assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
         }
+    }
+
+    #[test]
+    fn quarry_descent_keeps_the_only_stance_until_actual_ground_contact() {
+        let t = BlockPos::new(-32,124,0);
+        let side = t.offset(0,1,1);
+        let mut w = GridWorld::flat();
+        w.ground = 124;
+        w.set(t,"stone");
+        w.set(side.down(),"smooth_stone");
+        for (dx,dz) in [(1,0),(-1,0),(0,-1)] {
+            for dy in 0..3 { w.set(t.offset(dx,dy,dz),"smooth_stone"); }
+        }
+        let mut sim = Sim::new(w,Vec3::new(-30.5,127.,0.5));
+        sim.give(0,"minecraft:stone_pickaxe",1);
+        let mut s = sim.snapshot();
+        let mut b = Brain::new("test","epoch".into());
+        b.mission_start(&Json::obj().with("goal","resource").with("item","cobblestone")
+            .with("count",1).with("allowBreak",true).with("pinnedGather",true),&s,&sim.world);
+        assert!(b.mission.is_some());
+        let goals = quarry_stances(&sim.world,t,&NavSettings::default());
+        assert_eq!(goals.len(),1);
+        assert!(goals[0].is_in_goal(side));
+        b.nav.start(Goal::Any(goals),NavSettings::default());
+        s.pos = Vec3::new(-31.75,125.23,1.33);
+        s.vel.y = -0.22;
+        s.on_ground = false;
+        s.crosshair = Some(Crosshair::Block {pos:t,face:[0,1,0]});
+        for state in [NavState::Moving,NavState::Arrived] {
+            b.nav.state = state;
+            let c = b.mine_block(&s,&sim.world,t);
+            assert!(!c.attack_hold && c.forward == 0.);
+            assert!(b.nav.goal.as_ref().is_some_and(|g| g.is_in_goal(side)));
+        }
+        s.pos = Vec3::new(-31.95,125.,1.3);
+        s.on_ground = true;
+        assert!(b.mine_block(&s,&sim.world,t).attack_hold);
     }
 
     #[test]
