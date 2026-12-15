@@ -25,6 +25,7 @@ fn feed(game: &Game<'_>) {
     }
     // Horizon's single tracked dragon has one health pool. Its eight
     // independently targetable parts use the consecutive IDs after the body.
+    let dragon_id = game.dragon.as_ref().map(|d| d.id);
     if let Some(d) = game.dragon.as_ref() {
         if d.id != 0 && d.id <= u32::MAX - 8 {
             for id in d.id..=d.id + 8 {
@@ -53,5 +54,5 @@ fn feed(game: &Game<'_>) {
             players.push((id, uuid, name));
         }
     }
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players);
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id);
 }

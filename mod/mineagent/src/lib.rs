@@ -41,6 +41,7 @@ pub mod feed {
         pub selected: u32,
         /// Network id → (health, in its death animation).
         pub mob_health: HashMap<u32, (f32, bool)>,
+        pub dragon_id: Option<u32>,
         pub breath: Option<Breath>,
         pub crystals: Vec<(u32,[f64;3])>,
         pub players: Vec<(u32,u128,String)>,
@@ -65,10 +66,10 @@ pub mod feed {
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>, dragon_id:Option<u32>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, crystals, players, serial });
+        *g = Some(Feed { slots, selected, dragon_id, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, crystals, players, serial });
     }
 
     pub fn read() -> Option<Feed> {
@@ -512,6 +513,9 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             s.entities.push(info);
         }
         if let Some(feed)=fed.as_ref() {
+            if let Some(root) = feed.dragon_id.filter(|id| *id != 0 && *id <= i32::MAX as u32 - 8) {
+                track_dragon_parts(&mut s.entities, root as i32);
+            }
             let crystal_radius = match s.dimension.as_str() {
                 "minecraft:the_end" | "the_end" => 86.0,
                 _ => ENTITY_RADIUS,
@@ -600,6 +604,43 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     }
     s.chat = std::mem::take(&mut st.chat_in);
     s
+}
+
+// Only the eight actual dragon parts are pickable. The much larger root
+// hitbox otherwise occludes its own head and triggers an escape as if
+// several separate mobs had surrounded the player.
+fn track_dragon_parts(entities: &mut Vec<EntityInfo>, root: i32) {
+    let dragon = |e: &EntityInfo| e.short_kind() == "ender_dragon" && !e.is_player;
+    if !entities.iter().any(|e| dragon(e) && e.id == root + 1) {
+        return;
+    }
+    entities.retain(|e| !(dragon(e) && e.id == root));
+    let mut first = None;
+    let mut head = None;
+    for (index, e) in entities.iter_mut().enumerate() {
+        if dragon(e) && (root + 1..=root + 8).contains(&e.id) {
+            first.get_or_insert(index);
+            e.hostile = e.id == root + 1;
+            if e.hostile {
+                head = Some(index);
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (first, head) {
+        entities.swap(a, b);
+    }
+}
+
+#[test]
+fn dragon_parts_keep_real_boxes_and_only_one_threat() {
+    let mut entities: Vec<_> = (225..=233).rev()
+        .map(|id| EntityInfo { id, kind: "minecraft:ender_dragon".into(), hostile:true, ..Default::default() }).collect();
+    entities.push(EntityInfo { id:12, kind:"minecraft:zombie".into(), hostile:true, ..Default::default() });
+    track_dragon_parts(&mut entities, 225);
+    assert_eq!(entities[0].id, 226);
+    assert_eq!(entities.len(), 9);
+    assert_eq!(entities.iter().filter(|e| e.hostile).count(), 2);
+    assert!(!entities.iter().any(|e| e.id == 225));
 }
 
 /// Player inventory indices are stable, but each open menu has its own slot numbering.
