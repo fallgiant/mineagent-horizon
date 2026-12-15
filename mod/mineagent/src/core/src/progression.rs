@@ -1439,7 +1439,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && s.food >= 16 && next.s("kind") == Some("scout")
         && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
             ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
-        && survey.count("planks") + survey.count("log")*4 < 16
+        && survey.count("planks") + survey.count("log")*4
+            < if args.b("freshWorld") == Some(true) && s.count("coal") < 3 { 32 } else { 16 }
         && let extra = survey.gather(LOGS,"log")
         && extra.get("observedAt").and_then(Json::as_array).is_some_and(|p|
             p.len()==3 && s.feet().dist_sqr(BlockPos::from_arr(std::array::from_fn(|i|
@@ -2457,6 +2458,10 @@ mod tests {
         assert_eq!(next(&go(&s,&w,dragon.clone())).s("kind"),Some("gather"));
         assert_eq!(next(&go(&s,&w,args("tools").with("allowBreak",true).with("pinnedGather",true))).s("kind"),Some("scout"));
         s.inventory[3]=Some(Item::new("oak_log",4));
-        assert_eq!(next(&go(&s,&w,dragon)).s("kind"),Some("scout"));
+        assert_eq!(next(&go(&s,&w,dragon.clone())).s("kind"),Some("scout"));
+        let fresh = dragon.with("freshWorld",true);
+        assert_eq!(next(&go(&s,&w,fresh.clone())).s("kind"),Some("gather"));
+        s.inventory[4] = Some(Item::new("coal",3));
+        assert_eq!(next(&go(&s,&w,fresh)).s("kind"),Some("scout"));
     }
 }

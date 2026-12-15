@@ -1,0 +1,4 @@
+{"event":"verified","case":"adjacent","seconds":3.2,"peakNuggets":12,"pin":[0,112,0],"cursors":{"input-log":40,"events":49},"version":"native-7ec3f5b-3cc91ffb8fef"}
+{"event":"verified","case":"approach","seconds":7.999,"peakNuggets":14,"pin":[8,112,0],"cursors":{"input-log":104,"events":125},"version":"native-7ec3f5b-3cc91ffb8fef"}
+{"event":"verified","case":"boots","seconds":2.8,"peakNuggets":0,"pin":null,"cursors":{"input-log":165,"events":197},"version":"native-7ec3f5b-3cc91ffb8fef"}
+{"event":"verified","case":"swap","seconds":1.2,"peakNuggets":0,"pin":null,"cursors":{"input-log":225,"events":263},"version":"native-7ec3f5b-3cc91ffb8fef"}

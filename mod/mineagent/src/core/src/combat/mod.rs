@@ -625,7 +625,12 @@ impl Combat {
         };
         // Drop our own guard ahead of the final step. Holding use until
         // contact cuts walking speed and repeatedly re-arms the release delay.
-        let guard_now = shield_available && !(poised && cadence_ok && !attack_now);
+        // Advance during the reload after an observed arrow passes. A new
+        // incoming projectile still preempts movement in tactics.special.
+        let advance = target.is_player && self.tactics.style == Style::Shield
+            && distance > 4. && distance < 12. && !withdraw && s.health >= 10.
+            && self.tactics.incoming_at.is_some_and(|t| (2..=16).contains(&s.tick.saturating_sub(t)));
+        let guard_now = shield_available && !advance && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;

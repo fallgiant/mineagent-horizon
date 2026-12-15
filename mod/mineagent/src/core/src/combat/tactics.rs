@@ -61,6 +61,7 @@ pub(super) struct Tactics {
     snare: Option<(BlockPos, u64)>,
     next_shot: u64,
     close_until: u64,
+    pub(super) incoming_at: Option<u64>,
     wind_at: u64,
     wind_flight: Option<(u64, i32)>,
     wind_retry_until: u64,
@@ -221,6 +222,7 @@ impl Tactics {
     pub fn reset(&mut self) {
         self.snare = None;
         self.close_until = 0;
+        self.incoming_at = None;
         self.draw = None;
         self.wind_flight = None;
         self.wind_retry_until = 0;
@@ -307,6 +309,9 @@ impl Tactics {
         if c.use_hold {
             self.active = Shield;
             self.action = "projectile_block";
+            if matches!(threat.short_kind(), "arrow" | "spectral_arrow") {
+                self.incoming_at = Some(s.tick.saturating_add(eta.ceil() as u64));
+            }
         } else {
             self.action = "projectile_dodge";
         }
@@ -1109,6 +1114,23 @@ mod tests {
                 sim.inventory[index as usize] = None;
                 assert_ne!(step(&mut b, &sim).select, Some(index));
             }
+        }
+    }
+
+    #[test]
+    fn advance_between_volley_impacts_without_lowering_guard_early() {
+        let (mut sim, mut b) = setup(7.);
+        sim.give(0, "diamond_sword", 1);
+        sim.give(40, "shield", 1);
+        sim.entities[0].is_player = true;
+        b.configure(None, Some("shield")).unwrap();
+        step(&mut b, &sim); // Establish the target before the first observed arrow.
+        b.tactics.incoming_at = Some(20);
+        for (tick, guard) in [(19,true), (21,true), (24,false), (34,false), (42,true)] {
+            sim.tick = tick;
+            let c = step(&mut b, &sim);
+            assert_eq!(c.use_hold, guard, "{tick}");
+            if !guard { assert!(c.forward > 0.); }
         }
     }
 
