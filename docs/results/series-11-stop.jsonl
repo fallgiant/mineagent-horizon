@@ -1,0 +1,2 @@
+{"event":"shutdown","seconds":4223.65,"instance":"mineagent-credits-7","exitCode":0}
+{"event":"failed","seconds":4223.65,"instance":"mineagent-credits-7","ok":false,"reason":"KeyboardInterrupt: SIGTERM"}

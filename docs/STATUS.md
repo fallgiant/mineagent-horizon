@@ -335,3 +335,5 @@ The first [supplied underground cooling trial](results/deep-lake.jsonl) on 87fa2
 The [ten-source trial](results/deep-lake.jsonl) on 87fa2afa19bf recorded ten distinct cooled blocks and inventory gains between ticks 738 and 2,629. The server counted ten obsidian mined and zero damage. The supplied test ended after pickup. This verifies collection on the prepared 2×5 lava pool, not finding the pool in an unassisted run or completing a portal in the same trial.
 
 [Series 11 continued](results/series-11-milestones.jsonl) through ten obsidian in an unassisted world. Inventory samples first showed one at 3,966.98 seconds and ten at 4,062.27 seconds. Every pickup sample showed full health, full hunger and zero respawns. The bot still needed ignition supplies.
+
+[Series 11 ended as a failure](results/series-11-stop.jsonl). After smelting the ignition ingot, the bot repeated an idle gravel survey at step 149 for over 90 seconds. I terminated the run at 4,223.65 seconds. The client exited cleanly and the streak runner recorded a failed first attempt. A saved checkpoint can test recovery but cannot qualify for the streak.
