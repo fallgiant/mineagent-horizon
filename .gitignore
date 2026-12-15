@@ -3,3 +3,5 @@ upstream/
 horizon-7ec3f5b/
 *.log
 .horizon/
+
+__pycache__/

@@ -6,7 +6,9 @@ This is a port of MineAgent, the owner's Minecraft agent, to Horizon, a Rust rew
 - `mcp/`: `mineagent-horizon-mcp`, a stdio MCP server that routes MineAgent tools to a chosen game instance.
 - `skills/minecraft-agent-horizon/`: the agent skill.
 
-See `docs/DECISION.md` for why this is a mod rather than a fork. See `docs/STATUS.md` for what is verified and what is only wired, and `docs/live-handoff.md` for live-test notes and known gaps.
+See [current verification and campaign examples](docs/STATUS.md), [duel setup](docs/duel.md) and [design decisions](docs/DECISION.md).
+
+On the installed machine run `horizon-multi 5` to open the native profiles or `horizon-multi --status` to list them.
 
 ## Build
 

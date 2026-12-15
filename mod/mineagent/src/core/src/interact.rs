@@ -248,3 +248,45 @@ mod tests {
         assert!(!other.confirmed(&s3), "a table elsewhere is not ours");
     }
 }
+
+/// Target the exposed part of a face when an overhang hides the block centre.
+/// A ray must enter this exact cell without crossing solid terrain.
+pub fn exposed_hit(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> Option<Vec3> {
+    let center = target.center();
+    if center.distance(eye)>5.1 {return None;}
+    if center.distance(eye)<=4.2 && crate::clear_area::visible_target(world,eye,target) {
+        return Some(center);
+    }
+    for (x,y,z) in [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)] {
+        let normal=Vec3::new(x as f64,y as f64,z as f64);
+        if eye.sub(center).dot(normal)<=0.5 || !world.block(target.offset(x,y,z)).is_some_and(|b|b.passable()) {continue;}
+        for height in [0.,0.33,-0.33] {
+            let hit=center.add(normal.scale(0.498)).add(Vec3::new(0.,if y==0 {height}else{0.},0.));
+            let d=hit.sub(eye);
+            if d.length()>4.2 {continue;}
+            let steps=(d.length()*40.).ceil().max(1.) as i32;
+            if (0..steps).all(|i| {
+                let p=eye.add(d.scale(i as f64/steps as f64)).block();
+                p==target || world.block(p).is_some_and(|b|b.passable())
+            }) {return Some(hit);}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod face_test {
+    use super::*;
+    use crate::sim::GridWorld;
+    #[test]
+    fn dig_side_under_overhang_but_never_through_cover(){
+        let mut w=GridWorld::flat();
+        let t=BlockPos::new(0,64,0);
+        w.set(t,"stone");w.set(t.up(),"dirt");
+        let eye=Vec3::new(1.3,65.62,0.5);
+        assert!(!crate::clear_area::visible_target(&w,eye,t));
+        assert!(exposed_hit(&w,eye,t).unwrap().x>0.99);
+        w.set(t.offset(1,0,0),"dirt");
+        assert!(exposed_hit(&w,eye,t).is_none());
+    }
+}

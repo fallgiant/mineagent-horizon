@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Start native Horizon with MineAgent in one to five separate profiles.
+# Usage: horizon-multi [COUNT] [--world NAME | --server ADDR] [--accounts "A B ..."]
+# Default opens five title screens. Each profile has its own saves.
+# --accounts supplies one account per game. Use distinct accounts for a shared server.
+# --status lists active MineAgent sockets. Select games via the MCP instance argument.
+set -euo pipefail
+umask 077
+die() { printf '%s\n' "$*" >&2; exit 2; }
+count=5; server=""; world=""; accounts=(); seen_count=0
+while (($#)); do
+  case "$1" in
+    --server|--accounts|--world)
+      [[ -n ${2:-} && $2 != -* ]] || die "Missing value for $1"
+      case "$1" in
+        --server) server=$2 ;;
+        --world) world=$2 ;;
+        --accounts) read -ra accounts <<<"$2" ;;
+      esac
+      shift 2 ;;
+    --status) exec "$HOME/.local/bin/mineagent-horizon-mcp" --list-instances ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    [1-5]) ((seen_count==0)) || die 'Only one count allowed'; count=$1; seen_count=1; shift ;;
+    *) die 'Use horizon-multi [1-5] [--help]' ;;
+  esac
+done
+[[ -z $world || -z $server ]] || die 'Choose a world or a server'
+[[ $world != */* && $world != . && $world != .. ]] || die 'Invalid world name'
+(( ${#accounts[@]} == 0 || ${#accounts[@]} == count )) || die 'Supply one account per game'
+if [[ -n $server && $count -gt 1 ]]; then
+  [[ ${#accounts[@]} == "$count" && $(printf '%s\n' "${accounts[@]}" | sort -fu | wc -l) == "$count" ]] || die 'Use distinct accounts for simultaneous server connections'
+fi
+state="$HOME/.local/state/horizon-mineagent"
+version=$(<"$state/native-version")
+[[ $version =~ ^native-7ec3f5b-[a-f0-9]+$ ]] || die 'Invalid MineAgent version'
+sockdir="${XDG_RUNTIME_DIR:?}/horizon-mineagent"
+logdir="$HOME/.local/state/horizon-multi"
+mkdir -p "$sockdir" "$logdir"
+exec 9>"$logdir/launch.lock"
+flock -n 9 || die 'Another launch is in progress'
+for ((i=1;i<=count;i++)); do
+  inst=horizon; if ((i>1)); then inst="horizon-$i"; fi
+  sock="$sockdir/$inst.control.sock"
+  if horizon-ctl --socket "$sock" --timeout 2 state >/dev/null 2>&1; then
+    echo "$inst already running"; continue
+  fi
+  args=(play --instance "$inst" --version "$version" --arg --control-socket --arg "$sock")
+  [[ -z $world ]] || args+=(--world "$world")
+  [[ -z $server ]] || args+=(--server "$server")
+  [[ -z ${accounts[i-1]:-} ]] || args+=(--account "${accounts[i-1]}")
+  echo "Starting $inst ($version)"
+  nohup horizon-launcher "${args[@]}" </dev/null >"$logdir/$inst.log" 2>&1 9>&- &
+  pid=$!
+  sleep 2
+  kill -0 "$pid" 2>/dev/null || wait "$pid" || die "Launch failed. Check $logdir/$inst.log"
+done
+echo "Logs in $logdir"

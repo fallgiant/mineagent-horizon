@@ -16,6 +16,8 @@ def cmd(c):
 
 
 def arena():
+    from lab import guard
+    guard(INSTANCE)
     if S('state').get('screen') == 'dead':
         S('respawn'); time.sleep(2)
     call('agent.stop', reason='qa reset'); call('combat.stop')

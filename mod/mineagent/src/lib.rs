@@ -42,6 +42,8 @@ pub mod feed {
         /// Network id → (health, in its death animation).
         pub mob_health: HashMap<u32, (f32, bool)>,
         pub breath: Option<Breath>,
+        pub crystals: Vec<(u32,[f64;3])>,
+        pub players: Vec<(u32,u128,String)>,
         /// Bumped on every publish, so a reader can tell a live feed from a stale one.
         pub serial: u64,
     }
@@ -50,6 +52,7 @@ pub mod feed {
     #[derive(Clone, Copy, Debug)]
     pub struct Breath {
         pub air: i32,
+        pub gliding: bool,
         pub eye_in_water: bool,
         pub in_water: bool,
         pub fire_ticks: i32,
@@ -62,10 +65,10 @@ pub mod feed {
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>, crystals:Vec<(u32,[f64;3])>, players:Vec<(u32,u128,String)>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, serial });
+        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, crystals, players, serial });
     }
 
     pub fn read() -> Option<Feed> {
@@ -281,6 +284,10 @@ struct HostWorld<'a> {
 }
 
 impl BlockView for HostWorld<'_> {
+    fn state_string(&self, p:BlockPos) -> Option<String> {
+        let state=self.level?.block_state(self.host,[p.x,p.y,p.z])?;
+        self.host.block_state_string(state)
+    }
     fn block(&self, p: BlockPos) -> Option<BlockInfo> {
         let level = self.level?;
         let state = level.block_state(self.host, [p.x, p.y, p.z])?;
@@ -418,6 +425,7 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
         // The SDK's air read is server-only and its fallback of 300 hid drowning entirely.
         if let Some(b) = f.breath {
             s.air = b.air;
+            s.gliding = b.gliding;
             s.eye_in_water = b.eye_in_water;
             s.in_water = b.in_water;
             s.on_fire = b.fire_ticks > 0 && !s.in_water;
@@ -502,6 +510,23 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
                 }
             }
             s.entities.push(info);
+        }
+        if let Some(feed)=fed.as_ref() {
+            for &(id,xyz) in &feed.crystals {
+                let pos=Vec3::from_arr(xyz);
+                if id!=0 && pos.distance(s.pos)<=ENTITY_RADIUS && s.entity(id as i32).is_none() {
+                    s.entities.push(EntityInfo{id:id as i32,uuid:id.to_string(),kind:"minecraft:end_crystal".into(),pos,width:2.,height:2.,alive:true,..Default::default()});
+                }
+            }
+            for (id,uuid,name) in &feed.players {
+                let uid=format!("{uuid:032x}");
+                s.players.push((uid.clone(),name.clone()));
+                if let Some(e)=s.entities.iter_mut().find(|e|e.id==*id as i32) {
+                    e.uuid=uid;
+                    e.name=Some(name.clone());
+                    e.is_player=true;
+                }
+            }
         }
         // Block updates. Cells near the player are compared with last tick's states. A change
         // that comes with a block_update / section_blocks_update packet is the server's and is
@@ -641,12 +666,12 @@ fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) 
     // a tick or two (open the screen, click). Taking requests only once the queue is empty and
     // the feed shows the last click keeps a duplicate swap from undoing the first one.
     let settled = feed::serial() >= st.inv_settle_serial;
-    if st.inv_queue.is_empty() && settled && !c.inventory.is_empty() {
+    if st.inv_queue.is_empty() && (settled || c.inventory.len()>1) && !c.inventory.is_empty() {
         st.inv_menu = host.screen_menu();
         st.inv_queue.extend(c.inventory.iter().cloned());
     }
     if !st.inv_queue.is_empty() || !c.inventory.is_empty() {
-        if !st.inv_queue.is_empty() {
+        if !st.inv_queue.is_empty() && settled {
             if c.actions.is_empty() {
                 run_inventory(st, host, s.menu.as_ref());
             } else {
@@ -659,7 +684,7 @@ fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) 
         return;
     }
     if st.opened_inventory {
-        if st.inv_menu.is_some() && host.screen_menu() == st.inv_menu {
+        if st.inv_menu.is_none() || host.screen_menu() == st.inv_menu {
             host.close_screen();
         }
         st.opened_inventory = false;
@@ -790,6 +815,11 @@ impl Hooks for Mod {
                 }
                 while let Ok(req) = st.requests.try_recv() {
                     let mut r = st.brain.call(&req.tool, &req.args, &s, &world);
+                    if matches!(req.tool.as_str(),"agent.stop"|"agent.campaign_cancel"|"agent.mission_cancel") || req.tool=="agent.job_cancel" && r.s("state")==Some("cancelled") {
+                        st.inv_queue.clear();
+                        st.inv_menu=None;
+                        st.inv_settle_serial=0;
+                    }
                     if req.tool == "mineagent.bridge_status" {
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
                         r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(

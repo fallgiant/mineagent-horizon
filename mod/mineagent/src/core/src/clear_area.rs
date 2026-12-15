@@ -10,7 +10,7 @@ use crate::geom::Vec3;
 
 // The destination block itself is solid. Stop the ray when it first enters
 // that cell, while still rejecting blockers and unknown cells before it.
-fn visible_target(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> bool {
+pub(crate) fn visible_target(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> bool {
     let delta = target.center().sub(eye);
     let steps = (delta.length() * 20.0).ceil().max(1.0) as i32;
     for step in 0..=steps {

@@ -138,7 +138,8 @@ class Trace:
             kind = e["event"]
             check(kind != "user-input", "Manual intervention")
             if kind == "world":
-                check(not self.opened and e["state"] == "opened" and e["name"] == name,
+                check(not self.opened and e["state"] == "opened" and (e["name"] == name or
+                      (e["name"] == "" and e["tick"] == 0 and control("state")["world"] == name)),
                       "Unexpected world change")
                 self.opened = True
             elif kind == "dimension":
@@ -167,12 +168,13 @@ def guard(name, epoch):
     return state
 
 
-def run(seconds):
+def run(seconds, seed=None):
     check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
     state = control("state")
     check(state["screen"] == "title" and state["world"] is None, "Start at the QA title screen")
     name = "Credits_" + secrets.token_hex(10)
-    seed = 1 + secrets.randbelow((1 << 63)-1)
+    seed = seed if seed is not None else 1 + secrets.randbelow((1 << 63)-1)
+    check(0 < seed < 1 << 63, "Expected a positive signed 64-bit seed")
     root = Path.home()/".local/share/horizon/instances"/INSTANCE/"saves"/name
     check(not root.exists() and not root.is_symlink()
           and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
@@ -204,11 +206,14 @@ def run(seconds):
             trace.poll(name)
             campaign = native("agent.campaign_status")
             check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
-            key = (campaign["phase"], state["dimension"], campaign["active"], campaign["complete"])
+            key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["dimension"], campaign["active"], campaign["complete"])
             if key != previous:
                 emit("campaign", phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
-                     complete=campaign["complete"], screen=state["screen"])
+                     complete=campaign["complete"], screen=state["screen"],
+                     health=state["player"]["health"], food=state["player"]["food"],
+                     inventory=control("inventory")["counts"],
+                     lastPhase=(campaign.get("lastResult") or {}).get("phase"))
                 previous = key
             # A native completion can land between the two socket reads.
             if not campaign["active"] or campaign["complete"]:
@@ -240,11 +245,12 @@ def run(seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=14400)
+    parser.add_argument("--seed",type=int,help="Replay terrain in a new world, default random")
     args = parser.parse_args()
     if args.seconds < 1:
         parser.error("--seconds must be positive")
     try:
-        run(args.seconds)
+        run(args.seconds,args.seed)
     except (Exception, KeyboardInterrupt) as exc:
         emit("failed", ok=False, reason=f"{type(exc).__name__}: {exc}")
         return 1

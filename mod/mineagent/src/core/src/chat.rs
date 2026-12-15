@@ -24,7 +24,7 @@ impl TrustConfig {
             return true;
         }
         username.is_some_and(|n| self.trusted_usernames.iter().any(|t| t.eq_ignore_ascii_case(n)))
-            || uuid.is_some_and(|u| self.trusted_uuids.iter().any(|t| t.eq_ignore_ascii_case(u)))
+            || uuid.is_some_and(|u| self.trusted_uuids.iter().any(|t| !t.is_empty() && t.replace('-',"").eq_ignore_ascii_case(&u.replace('-',""))))
     }
     pub fn from_json(j: &Json) -> Self {
         let list = |k: &str| j.get(k).and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();

@@ -25,6 +25,7 @@ fn feed(game: &Game<'_>) {
     }
     let breath = game.player.as_ref().map(|p| mod_mineagent::feed::Breath {
         air: p.air,
+        gliding: p.fall_flying,
         eye_in_water: p.is_eye_in_fluid(horizon_client::motion::WATER),
         in_water: p.fluid_height(horizon_client::motion::WATER) > 0.0,
         fire_ticks: p.fire_ticks,
@@ -33,5 +34,15 @@ fn feed(game: &Game<'_>) {
         velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
         fall_distance: p.fall_distance,
     });
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath);
+    let mut crystals = ::std::vec::Vec::new();
+    for c in game.crystals.iter() {
+        crystals.push((c.id, [c.position.x,c.position.y,c.position.z]));
+    }
+    let mut players = ::std::vec::Vec::new();
+    for (id, name) in game.remote_player_names() {
+        if let Some(uuid) = game.remote_player_uuid(id) {
+            players.push((id, uuid, name));
+        }
+    }
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players);
 }

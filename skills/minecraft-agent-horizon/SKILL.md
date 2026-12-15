@@ -10,7 +10,7 @@ The server is `mineagent-horizon`, a separate server from the Java `mineagent` o
 ## 0. Pick the game
 - `mineagent_instances` lists running Horizon games that have the MineAgent native mod.
 - Every tool takes `instance` (for example `horizon-2`) or `account` (the in-game player name). With exactly one game running you may omit both. With several running, always pass one, and keep one listen loop per instance.
-- If none is running, a game must be started with the native build: `horizon-launcher play --instance X --version native-…`. See `~/horizon-mineagent/README.md`. Do not start games unless asked.
+- If none is running, a game must be started with the native build: `horizon-launcher play --instance X --version native-…`. See `~/horizon-mineagent-live/README.md`. Do not start games unless asked.
 - `horizon_control({instance, command})` sends one raw horizon-ctl line, such as `state`, `inventory`, `blocks x1 y1 z1 x2 y2 z2` or `screenshot`. Use it for reads the MineAgent tools lack.
 
 ## 1. Persistent listening is the task
@@ -33,7 +33,7 @@ Same contract as the Java skill.
 - Navigate:
   - `baritone_goto({x,y,z, radius?, allowBreak?, allowPlace?})`. Also accepts `{x,z}` or `{y}`.
   - `baritone_follow({player, distance})`
-  - `baritone_mine({blocks:["minecraft:oak_log"], quantity})`. It does not yet pick up drops.
+  - `baritone_mine({blocks:["minecraft:oak_log"], quantity})`. Verify actual drops with inventory conditions after mining.
   - `baritone_cancel`
   - `baritone_get_status`
 - Clear an area (detached job): `agent_job_start({tool:"baritone.clear_area", requestId, arguments:{from:{x,y,z}, to:{x,y,z}, timeoutSeconds}})`. Watch for `area_clear_completed` or `area_clear_failed`, or call `agent_job_get({id})`. A job `completed` result means the clearance was verified, so move on.
@@ -46,7 +46,10 @@ Same contract as the Java skill.
   - `player_eat` (immediate, not a job)
 - Other: `chat_send({message, replyTo?})`, `player_look`, `player_respawn`, `world_inspect_movement`, `combat_guard({player})`, `combat_self_defense({enabled})`.
 - Diagnose: `agent_survival_status`, `baritone_get_status`, `agent_trace_tail({limit})`.
-- Not on Horizon yet: crafting, furnace and station jobs, aerial or elytra travel, boat transit, `agent.call`. These tools are absent or return `unsupported_job`. Say so; do not loop on them.
+- Use `agent_call` with a dotted tool name and nested arguments. Select the instance at the outer level.
+- Use `agent_progression` to inspect resources and `agent_mission` for a single route or resource goal. For conditional stages use `agent_campaign_start` and check `agent_campaign_status`. A credits request requires actual win evidence. Report any missing capability or unfinished stage.
+- Crafting, furnace and station jobs expose receipts. Check inventory and station ownership before cleanup. Use `baritone_elytra` with a rocket reserve, `baritone_farm` for crops and `baritone_build` for explicit cells. Boat transit remains unverified.
+- Use `agent_resume_loop` to resume after a trusted stop when the owner explicitly requests new work. Avoid restarting cancelled jobs automatically.
 
 ## 4. Act, verify, then wait
 The mod owns immediate survival (lava, fire, suffocation, drowning, falls). Do not fight its controls. Verify results with `agent_verify` or game state, then go back to `agent_wait`.

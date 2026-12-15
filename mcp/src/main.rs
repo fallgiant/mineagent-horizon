@@ -67,20 +67,26 @@ fn call_mod(inst: &Instance, tool: &str, args: &Json, timeout: Duration) -> Resu
 fn resolve(args: &Json) -> Result<Instance, Json> {
     let live = instances();
     let names: Vec<Json> = live.iter().map(|i| Json::from(i.name.as_str())).collect();
-    let wanted = args.s("instance").map(str::to_string).or_else(|| std::env::var("MINEAGENT_INSTANCE").ok().filter(|v| !v.is_empty()));
+    if args.get("account").is_some() && args.get("instance").is_some() {
+        return Err(Json::obj().with("error", "choose_instance_or_account"));
+    }
+    let wanted = args.s("instance").map(str::to_string).or_else(|| std::env::var("MINEAGENT_INSTANCE").ok().filter(|v| !v.is_empty() && args.get("account").is_none()));
     if let Some(name) = wanted {
         return live.into_iter().find(|i| i.name.eq_ignore_ascii_case(&name)).ok_or_else(|| {
             Json::obj().with("error", "instance_not_running").with("instance", name).with("running", names.clone()).with("instruction", "Start the game for that instance (horizon-launcher play --instance NAME) with the MineAgent mod built in, or pick a running one.")
         });
     }
     if let Some(account) = args.s("account") {
+        let mut found = None;
         for inst in &live {
             if let Ok(st) = call_mod(inst, "mineagent.bridge_status", &Json::obj(), Duration::from_secs(5)) {
                 if st.s("player").is_some_and(|p| p.eq_ignore_ascii_case(account)) {
-                    return Ok(inst.clone());
+                    if found.is_some() { return Err(Json::obj().with("error", "ambiguous_account").with("running",names)); }
+                    found = Some(inst.clone());
                 }
             }
         }
+        if let Some(inst)=found {return Ok(inst);}
         return Err(Json::obj().with("error", "account_not_playing").with("account", account).with("running", names));
     }
     match live.len() {
@@ -99,9 +105,7 @@ fn control_socket(args: &Json, inst: Option<&Instance>) -> PathBuf {
     }
     if let Some(inst) = inst {
         let p = runtime_dir().join(format!("{}.control.sock", inst.name));
-        if p.exists() {
-            return p;
-        }
+        return p;
     }
     if let Some(p) = std::env::var_os("HORIZON_CONTROL") {
         return PathBuf::from(p);
@@ -119,7 +123,9 @@ fn horizon_control(args: &Json) -> Json {
             Err(e) => return e,
         }
     } else {
-        instances().into_iter().next().filter(|_| instances().len() == 1)
+        let live = instances();
+        if live.len()>1 && args.s("socket").is_none() {return Json::obj().with("error","instance_required");}
+        live.into_iter().next()
     };
     let sock = control_socket(args, inst.as_ref());
     let run = || -> Result<Json, String> {
@@ -148,6 +154,7 @@ fn wait(inst: &Instance, args: &Json) -> Json {
             Err(e) => return Json::obj().with("error", "bridge_unavailable").with("message", e),
         };
         let has = r.get("events").and_then(Json::as_array).is_some_and(|e| !e.is_empty());
+        if r.s("loopState")==Some("stop") {return r.with("timedOut",false);}
         if has || r.get("error").is_some() || Instant::now() >= deadline {
             let timed_out = !has && r.get("error").is_none();
             return r.with("timedOut", timed_out);
@@ -187,7 +194,21 @@ fn tool_list() -> Vec<Json> {
     }
     let mut inst = Json::obj().with("type", "object").with("properties", Json::obj());
     target(&mut inst);
+    if let Some(Json::Obj(props))=inst.get_mut("properties") {
+        props.insert("tool".into(), Json::obj().with("type","string"));
+        props.insert("arguments".into(), Json::obj().with("type","object"));
+    }
+    out.push(Json::obj().with("name","agent_call").with("description","Invoke a discovered native tool by its dotted name. Select the game at the outer level.").with("inputSchema",inst.with("required",vec!["tool"])));
     out.push(Json::obj().with("name", "mineagent_instances").with("description", "Running Horizon games with the MineAgent mod: instance id, socket, player and world state.").with("inputSchema", Json::obj().with("type", "object").with("properties", Json::obj())));
+    for (name,description) in [
+        ("game_take_screenshot","Save this game's rendered frame as a PNG. Optional integer downscale 1–4."),
+        ("connection_disconnect","Leave a multiplayer server if allowDisconnect is true in this instance's config."),
+    ] {
+        let mut schema=Json::obj().with("type","object").with("properties",Json::obj());
+        if name=="game_take_screenshot"{schema.set("properties",Json::obj().with("downscale",Json::obj().with("type","integer").with("minimum",1).with("maximum",4)));}
+        target(&mut schema);
+        out.push(Json::obj().with("name",name).with("description",description).with("inputSchema",schema));
+    }
     let mut ctl = Json::obj()
         .with("type", "object")
         .with("properties", Json::obj().with("command", Json::obj().with("type", "string").with("description", "One horizon-ctl command line")).with("socket", Json::obj().with("type", "string")))
@@ -210,6 +231,56 @@ fn call_tool(name: &str, args: &Json) -> Json {
             Json::obj().with("instances", list)
         }
         "horizon_control" => horizon_control(args),
+        "game_take_screenshot" | "connection_disconnect" => {
+            let i=match resolve(args){Ok(i)=>i,Err(e)=>return e};
+            let route=Json::obj().with("instance",i.name.as_str());
+            let Some(dir)=i.registry.s("gameDir").map(PathBuf::from) else{return Json::obj().with("error","missing_game_dir")};
+            if name=="connection_disconnect" {
+                let allowed=std::fs::read_to_string(dir.join("config/mineagent.json")).ok()
+                    .and_then(|s|Json::parse(&s).ok()).and_then(|j|j.b("allowDisconnect")).unwrap_or(false);
+                if !allowed{return Json::obj().with("error","permission_denied");}
+                let r=horizon_control(&route.with("command","disconnect"));
+                if r.get("error").is_some() || r.b("ok")==Some(false){return r;}
+                return r.with("disconnectRequested",true);
+            }
+            let scale=args.i("downscale").unwrap_or(1);
+            if !(1..=4).contains(&scale) || args.get("downscale").is_some_and(|v|v.as_f64()!=Some(scale as f64)) {
+                return Json::obj().with("error","invalid_downscale");
+            }
+            let folder=dir.join("screenshots");
+            if std::fs::create_dir_all(&folder).is_err(){return Json::obj().with("error","screenshot_folder_unavailable");}
+            let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let file=folder.join(format!("mineagent-{stamp}.png"));
+            let r=horizon_control(&route.with("command",format!("screenshot {}",file.display())));
+            if r.get("error").is_some(){return r;}
+            if !file.is_file(){return Json::obj().with("error","no_rendered_frame");}
+            if scale>1 {
+                let mut header=[0u8;24];
+                use std::io::Read;
+                if std::fs::File::open(&file).and_then(|mut f|f.read_exact(&mut header)).is_err(){return Json::obj().with("error","invalid_frame");}
+                let w=u32::from_be_bytes(header[16..20].try_into().unwrap()) as i64;
+                let h=u32::from_be_bytes(header[20..24].try_into().unwrap()) as i64;
+                if w%scale!=0 || h%scale!=0 {let _=std::fs::remove_file(&file);return Json::obj().with("error","invalid_downscale");}
+                if !std::process::Command::new("magick").arg(&file).arg("-resize").arg(format!("{}x{}",w/scale,h/scale)).arg(&file).status().is_ok_and(|s|s.success()){
+                    return Json::obj().with("error","resize_failed").with("original",file.to_string_lossy().as_ref());
+                }
+            }
+            Json::obj().with("path",file.to_string_lossy().as_ref()).with("downscale",scale)
+        }
+        "agent_call" => {
+            let tool=args.s("tool").unwrap_or("");
+            if !matches!(tool,"game.take_screenshot"|"connection.disconnect") && !catalog().iter().any(|t| t.s("name")==Some(tool)) {
+                return Json::obj().with("error","unknown_tool");
+            }
+            let mut inner=args.get("arguments").cloned().unwrap_or_else(Json::obj);
+            if !matches!(inner,Json::Obj(_)) || inner.get("instance").is_some() || inner.get("account").is_some() {
+                return Json::obj().with("error","invalid_arguments");
+            }
+            for key in ["instance","account"] {
+                if let Some(v)=args.get(key) {inner.set(key,v.clone());}
+            }
+            call_tool(&mcp_name(tool),&inner)
+        }
         _ => {
             let Some(dotted) = catalog().iter().filter_map(|t| t.s("name").map(str::to_string)).find(|n| mcp_name(n) == name) else {
                 return Json::obj().with("error", "unknown_tool").with("requested", name);
