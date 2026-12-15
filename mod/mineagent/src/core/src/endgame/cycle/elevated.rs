@@ -17,6 +17,7 @@ pub(super) struct Lift {
     fire_replacements: u32,
     last_rejection: Option<&'static str>,
     failure: Option<&'static str>,
+    exit: Option<Site>,
 }
 
 impl Lift {
@@ -188,11 +189,44 @@ impl Cycle {
             // No navigating back across an unverified live bed.
             self.stop("elevated_interrupted");
         } else {
+            if self.lift.blocks == 2 && self.lift.pending.is_none() && !self.waiting {
+                self.lift.exit = self.site;
+            }
             self.site = None;
             self.spent = None;
             self.centers = 0;
             self.status = Some("corner_fallback");
         }
+    }
+
+    // Ordinary approach paths permit one-block descents. The verified
+    // support is two blocks tall. Recheck its reserved side landing once
+    // rather than waiting for knockback to dislodge us from the top.
+    pub(super) fn lift_exit(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        use crate::path::{self, Goal, MoveKind, PathContext};
+        let site = self.lift.exit.take()?;
+        let base = site.stand.down().down();
+        let exit = base.offset(base.x, 0, base.z);
+        if !self.lab || !self.lift_requested || s.feet() != site.stand
+            || !geometry(w, site, 2) || !dry(w, site.stand)
+            || !w.block(exit.down()).is_some_and(|b| b.id == "bedrock")
+            || s.hurt_time > 0 || s.damage_taken > 0. || threat_at(s, exit.bottom_center())
+            || Endgame::cloud_blocks(s, s.pos, exit.bottom_center())
+            || s.entities.iter().any(|e| e.alive && (0..=2).any(|dy|
+                e.aabb().intersects(&Aabb::entity(exit.offset(0,dy,0).bottom_center(), 1., 1.8))))
+        { return None; }
+        let ctx = PathContext {
+            max_fall: 2, allow_water: false, allow_sprint: false, allow_parkour: false,
+            allow_place: false, allow_break: false, ..PathContext::new(w, &|_| None)
+        };
+        let route = path::plan(&ctx, site.stand, &Goal::Block(exit), 32);
+        let [step] = route.moves.as_slice() else { return None; };
+        if !route.complete || step.kind != MoveKind::Fall || step.to != exit
+            || !step.breaks.is_empty() || step.place.is_some()
+        { return None; }
+        self.status = Some("leaving_support");
+        let (tool, args) = travel(exit);
+        Some((tool, args.with("maxFall", 2).with("allowSprint", false).with("cycleApproach", true)))
     }
 
     pub(super) fn lift_tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {

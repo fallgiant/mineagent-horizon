@@ -346,6 +346,7 @@ pub(super) struct Cycle {
     start: Option<u64>,
     descent: Option<u64>,
     perched: bool,
+    window_ended: bool,
     done: bool,
     walks: u8,
     next_orbit_probe: u64,
@@ -374,6 +375,8 @@ impl Cycle {
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
+            .with("terminal", self.done)
+            .with("perchSeen", self.perched)
             .with("elevated", self.lift.report())
             .with("alignmentPulses", self.centers as u32)
             .with("approachWalks", self.walks)
@@ -416,6 +419,19 @@ impl Cycle {
         if matches!(s.dragon_phase, Some(3 | 5..=7)) {
             self.descent.get_or_insert(s.tick);
         }
+        // A pending use may straddle the landing or takeoff. Preserve
+        // the click phase for attribution, but never reopen the first window.
+        if matches!(s.dragon_phase, Some(5..=7)) {
+            self.perched = true;
+        } else if matches!(s.dragon_phase, Some(4 | 9))
+            || self.perched && matches!(s.dragon_phase, Some(0..=3 | 8))
+        {
+            self.window_ended = true;
+        }
+        if self.waiting && s.tick.checked_sub(self.use_tick).is_none_or(|age| age > 8) {
+            self.stop("no_verified_hit");
+            return;
+        }
         if let Some(site) = self.site {
             if self.waiting {
                 let hp = self
@@ -442,10 +458,9 @@ impl Cycle {
                     }
                     self.waiting = false;
                     self.status = Some("verified_hit");
-                } else if s.tick.saturating_sub(self.use_tick) > 8 {
-                    self.stop("no_verified_hit");
+                } else {
+                    return;
                 }
-                return;
             }
             if let Some(p) = self.placing.as_mut() {
                 let matches = site.matches(w, &p.id) && s.count(&p.id) + 1 == p.count;
@@ -459,11 +474,7 @@ impl Cycle {
                 }
             }
         }
-        if matches!(s.dragon_phase, Some(5..=7)) {
-            self.perched = true;
-        } else if matches!(s.dragon_phase, Some(4 | 9))
-            || self.perched && matches!(s.dragon_phase, Some(0..=3))
-        {
+        if self.window_ended && !self.done {
             self.done = true;
             self.status = Some("window_closed");
         }
@@ -682,6 +693,9 @@ impl Cycle {
         if !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16) || !self.can_approach(s) {
             return None;
         }
+        if let Some(step) = self.lift_exit(s, w) {
+            return Some(step);
+        }
         if self.walks >= 4 {
             self.status = Some("approach_budget");
             return None;
@@ -820,11 +834,17 @@ impl Cycle {
         if self.waiting {
             return Some(hold());
         }
-        if self.placing.is_none() && bed(s).is_none() {
+        if self.placing.is_none() && (bed(s).is_none() || self.uses >= 8) {
             if self.uses > 0 {
                 self.done = true;
                 self.status = Some("exhausted");
             }
+            return None;
+        }
+        // A low-health retreat already permits conventional fighting.
+        // Do not let a meal silently restart bed work on a later poll.
+        if self.confirmed > 0 && s.health < 11. && self.after.is_some_and(|hp| hp > 1.) {
+            self.stop("post_hit_unsafe");
             return None;
         }
         let elevated = supplied && stage.b("suppliedElevatedCycle") == Some(true);
@@ -890,7 +910,7 @@ impl Cycle {
         if matches!(s.dragon_phase, Some(3 | 5..=7)) {
             self.descent.get_or_insert(s.tick);
         }
-        if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
+        if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400) {
             self.stop("budget");
             return None;
         }
@@ -1280,6 +1300,69 @@ mod tests {
             c.observe(&s, &w);
             assert!(c.tick(&s, &w, &stage).is_none());
         }
+    }
+
+    #[test]
+    fn first_window_changes_while_waiting_never_rearm_a_second_perch() {
+        let (mut s, mut w, stage) = fixture();
+        let mut cycle = place(&mut s, &mut w, &stage);
+        assert!(cycle.tick(&s, &w, &stage).unwrap().use_click);
+        let site = cycle.site.unwrap();
+        s.tick += 1;
+        s.dragon_phase = Some(6);
+        cycle.observe(&s, &w);
+        assert!(cycle.perched && cycle.waiting);
+        s.tick += 1;
+        s.dragon_phase = Some(8); // Scanning can go directly to charging.
+        cycle.observe(&s, &w);
+        s.tick += 1;
+        s.dragon_phase = None;
+        s.entities[0].health = Some(170.);
+        w.set(site.head, "air");
+        w.set(site.foot, "air");
+        cycle.observe(&s, &w);
+        assert_eq!((cycle.pre, cycle.first, cycle.failures), (1, 0, 0));
+        assert_eq!(cycle.status, Some("window_closed"));
+        s.dragon_phase = Some(3);
+        assert!(cycle.tick(&s, &w, &stage).is_none());
+        assert!(!cycle.staging(&s));
+    }
+
+    #[test]
+    fn delayed_unrelated_damage_cannot_verify_an_old_bed() {
+        let (mut s, mut w, stage) = fixture();
+        let mut cycle = place(&mut s, &mut w, &stage);
+        assert!(cycle.tick(&s, &w, &stage).unwrap().use_click);
+        let site = cycle.site.unwrap();
+        s.tick += 9;
+        s.entities[0].health = Some(170.);
+        w.set(site.head, "air");
+        w.set(site.foot, "air");
+        cycle.observe(&s, &w);
+        assert_eq!(cycle.status, Some("no_verified_hit"));
+        assert_eq!((cycle.confirmed, cycle.damage), (0, 0.));
+    }
+
+    #[test]
+    fn critical_post_hit_health_yields_to_conventional_recovery_permanently() {
+        let (mut s, mut w, stage) = fixture();
+        let mut cycle = place(&mut s, &mut w, &stage);
+        assert!(cycle.tick(&s, &w, &stage).unwrap().use_click);
+        let site = cycle.site.unwrap();
+        s.tick += 1;
+        s.health = 10.58;
+        s.entities[0].health = Some(190.);
+        w.set(site.head, "air");
+        w.set(site.foot, "air");
+        cycle.observe(&s, &w);
+        assert!(cycle.tick(&s, &w, &stage).is_none());
+        assert_eq!(cycle.status, Some("post_hit_unsafe"));
+        assert_eq!((cycle.confirmed, cycle.failures), (1, 1));
+        s.health = 20.;
+        s.tick += 40;
+        assert!(cycle.tick(&s, &w, &stage).is_none());
+        assert!(!cycle.staging(&s));
+        assert!(cycle.approach(&s, &w).is_none());
     }
 
     #[test]
@@ -2303,6 +2386,45 @@ mod tests {
             }
             assert!(c.tick(&s, &w, &stage).is_none());
             assert_eq!(c.lift.report().s("failure"), Some("cap_unavailable"));
+        }
+    }
+
+    #[test]
+    fn raised_hit_can_leave_the_verified_support_for_the_first_perch() {
+        for blocked in [false, true] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            let base = site.stand.down().down();
+            let exit = base.offset(base.x, 0, base.z);
+            s.entities[0].health = Some(190.);
+            s.dragon_phase = Some(6);
+            s.tick += 1;
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            c.observe(&s, &w);
+            assert_eq!(c.pre, 1);
+            assert!(c.tick(&s, &w, &stage).is_none());
+            assert_eq!(c.status, Some("corner_fallback"));
+            if blocked {
+                w.set(exit, "lava");
+                assert!(c.lift_exit(&s, &w).is_none());
+                continue;
+            }
+            let (tool, args) = c.approach(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("maxFall"), Some(2));
+            assert_eq!(args.i("x"), Some(exit.x as i64));
+            assert_eq!(args.i("y"), Some(exit.y as i64));
+            assert_eq!(args.i("z"), Some(exit.z as i64));
+            for key in ["allowBreak", "allowPlace", "allowParkour", "allowSprint", "allowWater"] {
+                assert_eq!(args.b(key), Some(false));
+            }
+            assert!(c.lift_exit(&s, &w).is_none());
+            s.pos = exit.bottom_center();
+            s.tick += 12;
+            c.tick(&s, &w, &stage);
+            assert!(c.approach(&s, &w).is_some());
+            assert_ne!(c.site.unwrap().stand, site.stand);
         }
     }
 
