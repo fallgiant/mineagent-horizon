@@ -22,6 +22,8 @@ from mq import INSTANCE, call, ctl
 END = "minecraft:the_end"
 OVERWORLD = "minecraft:overworld"
 START = time.monotonic()
+ISOLATED = ("mineagent-credits-1", "mineagent-credits-2")
+LAB_ROOT = Path.home()/".local/state/horizon-mineagent/credits-lab"
 
 
 def emit(event, **data):
@@ -76,14 +78,14 @@ def read_dat(path):
 
 
 def control(*words, timeout=30):
-    result = ctl(*words, timeout=timeout)
+    result = ctl(*words, instance=INSTANCE, timeout=timeout)
     check(isinstance(result, dict) and not result.get("error") and result.get("ok", True),
           (words[0], result))
     return result
 
 
 def native(tool, **args):
-    reply = call(tool, **args)
+    reply = call(tool, instance=INSTANCE, **args)
     check(isinstance(reply, dict) and not reply.get("error"), (tool, reply))
     return reply
 
@@ -168,14 +170,21 @@ def guard(name, epoch):
     return state
 
 
-def run(seconds, seed=None):
-    check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
+def run(seconds, seed=None, *, lab_game_dir=None):
+    if lab_game_dir is None:
+        check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
+        game = Path.home()/".local/share/horizon/instances"/INSTANCE
+    else:
+        game = Path(lab_game_dir)
+        check(INSTANCE in ISOLATED and game.parent == LAB_ROOT/INSTANCE
+              and game.name.startswith("run-") and game.resolve() == game and game.is_dir()
+              and not (game/"saves").is_symlink(), "Expected a dedicated credits lab directory")
     state = control("state")
     check(state["screen"] == "title" and state["world"] is None, "Start at the QA title screen")
     name = "Credits_" + secrets.token_hex(10)
     seed = seed if seed is not None else 1 + secrets.randbelow((1 << 63)-1)
     check(0 < seed < 1 << 63, "Expected a positive signed 64-bit seed")
-    root = Path.home()/".local/share/horizon/instances"/INSTANCE/"saves"/name
+    root = game/"saves"/name
     check(not root.exists() and not root.is_symlink()
           and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
     trace = Trace()
