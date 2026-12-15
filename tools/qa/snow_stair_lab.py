@@ -210,9 +210,14 @@ def trial(proc, epoch, cancelled):
         raise RuntimeError("No grounded descent within 25 seconds")
     playing_tick(proc, epoch, cancelled)
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign remained active")
-    for wait in (0, 5, 5):
-        if wait:
-            field.ticks(wait)
+    # horizon-ctl wait is an agent command even after cancellation.
+    # Observe natural ticks throughout the audited hold, without advancing them.
+    deadline = time.monotonic() + 5
+    rows.append(sample(proc, epoch, cancelled, False))
+    stopped = rows[-1]["tick"]
+    while rows[-1]["tick"] - stopped < 10:
+        check(time.monotonic() < deadline, "Frozen clock during landing hold")
+        time.sleep(.06)
         rows.append(sample(proc, epoch, cancelled, False))
     field_lab.session(proc, epoch)
     page = mq.call("agent.wait", after=rows[0]["cursor"], all=True, limit=128)

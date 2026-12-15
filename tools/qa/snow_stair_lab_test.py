@@ -67,6 +67,13 @@ class SnowStair(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify([dict(r,pos=[X,r["pos"][1],2*Z-r["pos"][2]]) for r in self.rows],"e",self.page)
 
+    def test_reject_frozen_landing(self):
+        rows = deepcopy(self.rows)
+        for row in rows[5:]:
+            row["tick"] = rows[5]["tick"]
+        with self.assertRaisesRegex(RuntimeError, "stable stop"):
+            lab.verify(rows, "e", self.page)
+
     def test_history(self):
         for change in [dict(truncated=True),dict(epoch="other"),dict(cursor=7),dict(events=[]),
                        dict(events=[self.page["events"][0],dict(id=8,type="block_placed")])]:
@@ -76,7 +83,7 @@ class SnowStair(unittest.TestCase):
     def test_trial_requires_server_and_audit_after_stop(self):
         for failure in ("audit","server"):
             with patch.object(lab,"setup"),patch.object(lab,"playing_tick"), \
-                    patch.object(lab.field_lab,"session"),patch.object(lab.field,"ticks"), \
+                    patch.object(lab.field_lab,"session"),patch.object(lab.field,"ticks",side_effect=AssertionError("command during audit")), \
                     patch.object(lab.time,"sleep"),patch.object(lab,"sample",side_effect=self.rows), \
                     patch.object(lab.mq,"ctl",return_value={"last":0}), \
                     patch.object(lab.mq,"call",side_effect=[{"active":True},{"active":False},self.page]) as call, \
