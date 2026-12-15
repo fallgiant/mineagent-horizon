@@ -166,6 +166,36 @@ fn open(world: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
     })
 }
 
+// Keep facing the archer while sweeping both sides of the player's
+// footprint. A diagonal is preferable to running up the line of fire.
+pub(super) fn archer_lane(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, c: &mut Controls, forward: f32) -> bool {
+    let yaw = c.yaw.unwrap_or(s.yaw);
+    let side = if (s.tick / 13) % 2 == 0 { 1. } else { -1. };
+    for (f, l) in [(forward, side), (forward, -side), (forward, 0.), (0., side), (0., -side)] {
+        let dir = view_vector(yaw, 0.).scale(f as f64).add(view_vector(yaw - 90., 0.).scale(l as f64)).normalize();
+        let across = Vec3::new(-dir.z, 0., dir.x);
+        if ![0.36, 0.78, 1.3].into_iter().all(|d| {
+            let at = s.pos.add(dir.scale(d));
+            [-0.30, 0., 0.30].into_iter().all(|a| {
+                let p = at.add(across.scale(a)).block();
+                w.block(p.down()).is_some_and(|b| b.standable() && !b.falls && !b.is_water())
+                    && [p, p.up()].into_iter().all(|q| w.block(q).is_some_and(|b| {
+                        b.passable() && !b.is_water() && !matches!(b.id.as_str(), "nether_portal" | "end_portal" | "cobweb")
+                    }))
+            })
+        }) || s.entities.iter().any(|e| e.alive && e.id != t.id && (e.hostile || e.fuse_lit || e.is_player)
+            && e.pos.distance_sqr(s.pos.add(dir.scale(1.3))) < if e.fuse_lit { 36. } else { 4. })
+        {
+            continue;
+        }
+        c.forward = f;
+        c.strafe = l;
+        c.sprint = f > 0. && !c.use_hold && s.food > 6;
+        return true;
+    }
+    false
+}
+
 // Direct combat footwork has no A* segment to check for us. Inspect both
 // feet at the projected edge and reject movement into void, fire or lava.
 pub(super) fn safe_step(world: &dyn BlockView, s: &Snapshot, yaw: f32, forward: f32, strafe: f32) -> bool {
@@ -364,7 +394,14 @@ impl Tactics {
         // a fresh attempt, other hostiles and environmental hazards.
         let finishing = t.is_player && s.using_item && !s.blocking && self.meal.as_ref().is_some_and(|m|
             m.item.ends_with("golden_apple") && (24..=34).contains(&s.tick.saturating_sub(m.started)));
+        // Open ground six blocks from a skeleton is not a safe eating
+        // window. Reconsider the meal after breaking its line of sight.
+        let exposed = !t.is_player && s.entities.iter().any(|e| {
+            archer(e) && e.alive && (e.id == t.id || e.hostile || e.targeting_me)
+                && e.pos.distance_sqr(s.pos) <= 16. * 16. && line_of_sight(w, s.eye(), e.eye())
+        });
         if s.tick < self.eat_at
+            || exposed
             || s.gliding
             || s.in_lava
             || s.in_water
@@ -1279,6 +1316,108 @@ mod tests {
                 assert_ne!(step(&mut b, &sim).select, Some(index));
             }
         }
+    }
+
+    #[test]
+    fn injured_archer_target_equips_fallback_shield_without_evicting_totem() {
+        let (mut sim, mut b) = setup(8.);
+        sim.entities[0].kind = "minecraft:skeleton".into();
+        sim.health = 9.;
+        sim.give(0, "stone_axe", 1);
+        sim.give(9, "shield", 1);
+        let c = step(&mut b, &sim);
+        assert_eq!(c.inventory, [InvOp::Swap { index: 9, hotbar: 40 }]);
+        sim.give(40, "totem_of_undying", 1);
+        assert!(step(&mut b, &sim).inventory.is_empty());
+    }
+
+    #[test]
+    fn main_hand_food_does_not_steal_offhand_guard_from_an_archer() {
+        let (mut sim, mut b) = setup(7.);
+        sim.entities[0].kind = "minecraft:skeleton".into();
+        sim.health = 9.;
+        sim.food = 12;
+        sim.give(0, "cooked_beef", 1);
+        sim.give(40, "shield", 1);
+        let release = step(&mut b, &sim);
+        assert_eq!(release.select, Some(1));
+        assert!(!release.use_hold);
+        sim.selected = 1;
+        let guard = step(&mut b, &sim);
+        assert!(guard.use_hold && !guard.attack_click && !guard.sprint);
+        assert_eq!(b.tactics.action, "block");
+    }
+
+    #[test]
+    fn visible_archer_interrupts_meal_and_low_health_retreat_faces_the_threat() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(8.);
+            b.configure(Some(mode), Some("auto")).unwrap();
+            sim.entities[0].kind = "minecraft:stray".into();
+            sim.health = 5.;
+            sim.food = 12;
+            sim.give(0, "stone_axe", 1);
+            sim.give(1, "cooked_beef", 1);
+            sim.give(40, "shield", 1);
+            let c = step(&mut b, &sim);
+            assert!(c.use_hold && c.forward < 0. && c.strafe != 0. && !c.sprint);
+            assert_eq!(b.movement, "guarded_retreat");
+            assert_eq!(b.tactics.action, "block");
+            for y in 64..=66 {
+                sim.world.set(BlockPos::new(0, y, 4), "stone");
+            }
+            let c = step(&mut b, &sim);
+            assert_eq!(c.select, Some(1));
+            assert_eq!(b.tactics.action, "prepare_food");
+        }
+    }
+
+    #[test]
+    fn archer_guard_and_checked_strafe_resume_after_a_short_single_arrow_window() {
+        let (mut sim, mut b) = setup(8.);
+        sim.entities[0].kind = "minecraft:bogged".into();
+        sim.give(0, "stone_axe", 1);
+        sim.give(40, "shield", 1);
+        let first = step(&mut b, &sim);
+        assert!(first.use_hold && first.forward > 0. && first.strafe != 0. && !first.sprint);
+        b.tactics.incoming_at = Some(20);
+        for (tick, guard) in [(20, true), (22, true), (23, false), (31, false), (32, true)] {
+            sim.tick = tick;
+            let c = step(&mut b, &sim);
+            assert_eq!(c.use_hold, guard, "{tick}");
+            assert_eq!(c.sprint, !guard, "{tick}");
+            assert!(c.forward > 0. && c.strafe != 0. && !c.attack_click);
+        }
+        sim.tick = 40;
+        b.tactics.incoming_at = Some(36);
+        sim.entities.push(EntityInfo {
+            id: 2, kind: "minecraft:skeleton".into(), alive: true, hostile: true,
+            pos: Vec3::new(3., 64., 8.), ..Default::default()
+        });
+        assert!(step(&mut b, &sim).use_hold);
+    }
+
+    #[test]
+    fn archer_lane_rejects_lava_cliffs_and_unknown_cells() {
+        let (mut sim, _) = setup(8.);
+        sim.entities[0].kind = "minecraft:skeleton".into();
+        let mut c = Controls::idle();
+        let s = sim.snapshot();
+        for z in -2..=2 {
+            sim.world.set(BlockPos::new(1, 63, z), "lava");
+        }
+        assert!(archer_lane(&s, &sim.entities[0], &sim.world, &mut c, 1.));
+        assert!(c.strafe < 0.);
+        for x in -2..=2 {
+            for z in -2..=2 {
+                if x != 0 || z != 0 {
+                    sim.world.set(BlockPos::new(x, 63, z), "air");
+                }
+            }
+        }
+        assert!(!archer_lane(&s, &sim.entities[0], &sim.world, &mut c, 1.));
+        sim.world.limit = 0;
+        assert!(!archer_lane(&s, &sim.entities[0], &sim.world, &mut c, 1.));
     }
 
     #[test]

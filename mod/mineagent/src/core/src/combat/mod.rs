@@ -25,6 +25,13 @@ pub enum TargetSpec {
     Entity(String),
 }
 
+// The adapter may omit the mob's equipped item. A known melee weapon
+// rules out the ranged approach even for a skeleton.
+fn archer(e: &EntityInfo) -> bool {
+    !e.is_player && matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "parched")
+        && e.main_hand.as_deref().is_none_or(|id| id.ends_with("bow") || id.ends_with("air"))
+}
+
 fn pursuit_settings(s: &Snapshot, player: bool) -> NavSettings {
     let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether");
     NavSettings {
@@ -408,8 +415,23 @@ impl Combat {
             active: true,
             ..Controls::idle()
         };
-        self.totem_and_shield(s, &mut c);
+        let shooter = archer(&target);
+        self.totem_and_shield(s, &mut c, shooter);
         if !c.inventory.is_empty() {
+            return Some(c);
+        }
+        // A held meal consumes Use before the offhand gets it. Release it
+        // before asking either the projectile or melee controller to guard.
+        if shooter && self.shield_enabled && !s.offhand_cooldown
+            && s.offhand().is_some_and(|i| i.short() == "shield")
+            && s.held().is_some_and(|i| inventory::food_value(&i.id).is_some())
+            && target.pos.distance_sqr(s.pos) <= 16. * 16.
+            && line_of_sight(world, s.eye(), target.eye())
+            && let Some(slot) = best_weapon(s).or_else(|| (0..9).find(|&i| s.item(i).is_none()))
+                .or_else(|| (0..9).find(|&i| s.item(i).is_some_and(|it| it.short().ends_with("_pickaxe") || it.short() == "stick")))
+        {
+            (c.select, c.inventory) = inventory::hold(s, slot, inventory::staging_slot(s));
+            self.state = "equipping";
             return Some(c);
         }
         let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
@@ -619,7 +641,9 @@ impl Combat {
                 }
             }
         }
-        let blocking_range = if self.tactics.style == Style::Shield || matches!(target.short_kind(), "skeleton" | "stray" | "pillager") {
+        let blocking_range = if shooter {
+            16.0
+        } else if self.tactics.style == Style::Shield || matches!(target.short_kind(), "skeleton" | "stray" | "pillager") {
             12.0
         } else {
             4.5
@@ -637,6 +661,15 @@ impl Combat {
             && impact.is_none_or(|t| s.tick > t.saturating_add(1))
             && !target.main_hand.as_deref().is_some_and(|i| i.ends_with("bow") || i.ends_with("trident"))
             && distance < 8. && target.vel.dot(target.pos.sub(s.pos).horizontal().normalize()) > 0.05;
+        // Briefly close after the predicted arrow crossing. Wait past
+        // impact, and keep the shield up around a second shooter or when
+        // hurt. Incoming projectiles preempt this in tactics.special.
+        let archer_window = shooter && !withdraw && s.health >= 10. && s.hurt_time == 0
+            && distance > 4. && distance < 12.
+            && impact.is_some_and(|t| (3..=11).contains(&s.tick.saturating_sub(t)))
+            && !s.entities.iter().any(|e| e.alive && e.id != target.id
+                && (e.hostile || e.is_player || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) <= 16. * 16.);
         let advance = target.is_player && self.tactics.style == Style::Shield
             && distance > 4. && distance < 12. && !withdraw && s.health >= 10.
             && (reloading || pursuit);
@@ -648,7 +681,7 @@ impl Combat {
             && impact.is_none_or(|at| s.tick > at.saturating_add(1));
         let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
             && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
-        let guard_now = shield_available && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
+        let guard_now = shield_available && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
@@ -705,6 +738,23 @@ impl Combat {
         let retreat =
             target.fuse_lit || (target.short_kind() == "creeper" && separation < 3.25 && !attack_now) || (withdraw && separation < 6.0);
         let chase = direct_chase(separation, line_of_sight(world, eye, target.eye()), height);
+        let archer_approach = shooter && chase && separation <= 16. && separation > reach
+            && !s.in_water && !s.gliding && !c.attack_click && !c.jump && s.on_ground;
+        if archer_approach {
+            let forward = if withdraw { -1. } else { 1. };
+            if tactics::archer_lane(s, &target, world, &mut c, forward) {
+                self.nav.stop();
+                self.movement = if withdraw { "guarded_retreat" } else { "archer_approach" };
+                return Some(c);
+            }
+            // If all lanes are blocked use the navigator for approach.
+            // A failed retreat must never turn into a forward chase.
+            if withdraw {
+                self.nav.stop();
+                self.movement = "hold_range";
+                return Some(c);
+            }
+        }
         if target.is_player && !s.in_water && !s.gliding && (retreat || footwork::diving(s, &target) || (chase && separation < 12.)) {
             self.nav.stop();
             if retreat || footwork::diving(s, &target) {
@@ -724,7 +774,7 @@ impl Combat {
             self.movement = "withdrawing";
             c.forward = -1.0;
             c.use_hold = shield_available && !c.attack_click;
-        } else if chase && separation < 12.0 {
+        } else if chase && separation < 12.0 && !archer_approach {
             self.nav.stop();
             self.movement = if separation > spacing + 0.4 {
                 "closing"
@@ -809,6 +859,9 @@ impl Combat {
                 c.yaw = nc.yaw.or(c.yaw);
                 c.pitch = nc.pitch.or(c.pitch);
             }
+            if shooter && c.use_hold {
+                c.sprint = false;
+            }
         }
         if matches!(self.movement, "withdrawing" | "orbiting" | "closing" | "spacing" | "intercept") {
             let yaw = c.yaw.unwrap_or(s.yaw);
@@ -822,7 +875,7 @@ impl Combat {
         Some(c)
     }
 
-    fn totem_and_shield(&mut self, s: &Snapshot, c: &mut Controls) {
+    fn totem_and_shield(&mut self, s: &Snapshot, c: &mut Controls, shooter: bool) {
         let danger = s
             .entities
             .iter()
@@ -835,7 +888,9 @@ impl Combat {
                 return;
             }
         }
-        if !want_totem && self.shield_enabled && !s.offhand().is_some_and(|i| i.short() == "shield") {
+        // Low HP requests a totem. If none exists, a carried shield is
+        // still useful against an archer. Never evict an equipped totem.
+        if (!want_totem || (shooter && !owned)) && self.shield_enabled && !s.offhand().is_some_and(|i| i.short() == "shield") {
             if let Some(sh) =
                 inventory::find(s, |i| i.short() == "shield" && i.durability_left().unwrap_or(0) > 10).filter(|i| *i != OFFHAND)
             {
