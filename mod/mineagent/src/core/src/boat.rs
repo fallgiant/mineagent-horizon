@@ -312,9 +312,15 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
         }
         if gather
             && !enough_wood(s)
-            && let Some(p) = crate::interact::nearest_block(s, w, &log, 3)
-            && p.y >= s.feet().y
-            && crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2)
+            && let Some(trunk) = crate::interact::nearest_block(s, w, &log, 3)
+            // Removing the eye-level logs can leave a stump below a gap.
+            // Keep checking upward in the same column for an exposed log
+            // still attached to the crown, without relaxing canopy evidence.
+            && let Some(p) = (0..=3).map(|dy|trunk.offset(0,dy,0)).find(|&p|
+                p.y>=s.feet().y && p.y<=s.feet().y+3
+                && w.block(p).is_some_and(|b|b.id==log && b.breakable())
+                && canopy(w,p,&log)
+                && crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2))
             && !s
                 .entities
                 .iter()
@@ -331,7 +337,6 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
                 w.block(q)
                     .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == Fluid::None)
             })
-            && canopy(w, p, &log)
         {
             logs.push((log, p));
         }
@@ -1199,6 +1204,25 @@ mod tests {
             assert_eq!(b.phase, Phase::Launch);
         }
     }
+    #[test]
+    fn gathering_three_logs_skips_the_detached_stump() {
+        let (mut s, mut w, target) = cliff(10, 100, false);
+        let mut b = Boat::default();
+        for dy in 1..=3 {
+            let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(tool, "baritone.mine");
+            let p = s.feet().offset(2, dy, 0);
+            assert_eq!(args.get("observedAt"), Some(&Json::from(p.arr())));
+            w.set(p, "air");
+            s.inventory = vec![Some(Item::new("oak_log", dy as u32))];
+            s.tick += 30;
+        }
+        assert!(enough_wood(&s));
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        assert_eq!(b.gathered, 3);
+        assert_eq!(w.state(s.feet().offset(2, 0, 0)), "oak_log");
+    }
+
     #[test]
     fn no_high_bank_logging_for_short_hidden_or_broken_crossings() {
         let (s, w, target) = cliff(10, 27, false);
