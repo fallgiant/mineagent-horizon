@@ -544,6 +544,7 @@ pub struct Endgame {
     shots: std::collections::BTreeMap<String, u8>,
     wait_for_arrow: u64,
     sector: u8,
+    recovery_until: Option<u64>,
 }
 
 impl Endgame {
@@ -648,6 +649,72 @@ impl Endgame {
         Some((tool, args.with("seconds", 2)))
     }
 
+    // Dragon breath lingers after an initial retreat. Leave the line
+    // through the fountain and the old attack position before eating.
+    fn recover_in_arena(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let radius = s.pos.horizontal_length();
+        if s.health >= 17. || radius > 35. {
+            self.recovery_until = None;
+            return None;
+        }
+        if s.health <= 14. && (self.recovery_until.is_none() || s.hurt_time > 0) {
+            self.recovery_until = Some(s.tick.saturating_add(360));
+        }
+        if s.tick >= self.recovery_until? {
+            return None;
+        }
+        if !s.on_ground {
+            return Some(observe());
+        }
+        if radius < 17. || s.hurt_time > 0 {
+            let away = if radius < 1. {
+                Vec3::new(1., 0., 0.)
+            } else {
+                s.pos.horizontal().normalize()
+            };
+            let side = Vec3::new(-away.z, 0., away.x);
+            for lateral in [7., -7., 4., -4., 0.] {
+                let forward = (21. - radius).clamp(0., 10.);
+                let p = s
+                    .pos
+                    .add(away.scale(forward))
+                    .add(side.scale(lateral))
+                    .block();
+                for dy in [0, 1, -1, 2, -2, 3, -3, 4, -4] {
+                    let q = p.offset(0, dy, 0);
+                    if q.dist_sqr(s.feet()) >= 16
+                        && w.block(q.down()).is_some_and(|b| b.id == "end_stone")
+                        && dry(w, q)
+                        && !s
+                            .entities
+                            .iter()
+                            .any(|e| e.alive && e.hostile && e.pos.distance_sqr(q.center()) < 25.)
+                    {
+                        return Some(travel(q));
+                    }
+                }
+            }
+        }
+        if s.food < 20
+            && s.inventory.iter().flatten().any(|i| {
+                i.short() != "chicken"
+                    && i.count > 0
+                    && crate::inventory::food_value(&i.id).is_some()
+            })
+        {
+            return Some(("player.eat".into(), Json::obj()));
+        }
+        Some(observe())
+    }
+
+    fn advance_sector(&mut self) {
+        self.sector = if self.sector >= 19 {
+            10
+        } else {
+            self.sector + 1
+        };
+    }
+
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -658,7 +725,10 @@ impl Endgame {
         } else {
             None
         };
-        if let Some(step) = island_landing(s, w, plan).or_else(|| self.crystals(s, w)) {
+        if let Some(step) = island_landing(s, w, plan)
+            .or_else(|| self.recover_in_arena(s, w))
+            .or_else(|| self.crystals(s, w))
+        {
             return Some(step);
         }
         if !w
@@ -672,20 +742,24 @@ impl Endgame {
             .s("uuid")
             .and_then(|id| s.entity_by_uuid(id))
             .is_some_and(|e| e.pos.horizontal_length() < 12. && e.pos.y < s.pos.y + 14.);
-        let survey = !perched && s.count("bow") > 0 && s.count("arrow") > 0 && self.sector < 10;
+        // Never idle at the fountain in a breath cloud. After the wide
+        // tower survey, orbit close enough to respond to a landing.
+        let survey = !perched;
+        let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
         }
         let to = if survey {
-            let angle = std::f64::consts::TAU * self.sector as f64 / 10.;
-            Vec3::new(angle.cos() * 24., 0., angle.sin() * 24.)
+            let angle = std::f64::consts::TAU * (self.sector % 10) as f64 / 10.;
+            let orbit = if wide { 24. } else { 12. };
+            Vec3::new(angle.cos() * orbit, 0., angle.sin() * orbit)
         } else {
             s.pos.horizontal().normalize().scale(7.)
         };
         let delta = to.sub(s.pos.horizontal());
         if delta.length() < 4. {
             if survey {
-                self.sector += 1;
+                self.advance_sector();
                 return Some(observe());
             }
             return attack.or_else(|| Some(observe()));
@@ -699,14 +773,14 @@ impl Endgame {
                 let p = target.offset(side, rise, -side);
                 if w.block(p.down()).is_some_and(|b| b.id == "end_stone") && dry(w, p) {
                     if survey && delta.length() <= 16. {
-                        self.sector += 1
+                        self.advance_sector();
                     }
                     return Some(travel(p));
                 }
             }
         }
         if survey {
-            self.sector += 1
+            self.advance_sector();
         }
         attack
     }
@@ -1548,6 +1622,57 @@ mod tests {
         assert_eq!(t, "baritone.goto");
         assert_eq!(a.b("allowBreak"), Some(true));
         assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn maintain_a_bounded_inner_orbit_while_waiting_for_the_dragon() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        let mut policy = Endgame {
+            sector: 10,
+            ..Default::default()
+        };
+        s.pos = Vec3::new(6.6, 64., -4.6);
+        for x in -16..=16 {
+            for z in -16..=16 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        for _ in 0..300 {
+            let (t, a) = policy.next(&s, &w, &hint("observe")).unwrap();
+            assert_eq!(t, "baritone.goto");
+            let p = BlockPos::new(a.i("x").unwrap() as i32, 64, a.i("z").unwrap() as i32);
+            assert!(p.dist_sqr(s.feet()) >= 16);
+            s.pos = Vec3::new(p.x as f64 + 0.5, 64., p.z as f64 + 0.5);
+            assert!((11.0..13.0).contains(&s.pos.horizontal_length()));
+        }
+    }
+
+    #[test]
+    fn leave_the_breath_line_then_eat_before_another_attack() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        let mut policy = Endgame::default();
+        s.pos = Vec3::new(2.5, 64., -11.5);
+        s.entities.push(mob("ender_dragon", 1));
+        s.health = 6.6;
+        s.food = 17;
+        for z in -23..=-18 {
+            for x in -10..=15 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        let plan = hint("dragon").with("uuid", "1");
+        let (t, a) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert!(a.i("x").unwrap() > 8);
+        assert_eq!(a.b("allowPlace"), Some(false));
+        s.pos = Vec3::new(11.5, 64., -20.5);
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "player.eat");
+        s.food = 20;
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.tick += 400;
+        assert!(policy.recover_in_arena(&s, &w).is_none());
     }
 
     #[test]
