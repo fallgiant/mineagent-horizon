@@ -110,7 +110,7 @@ impl Site {
         }
     }
     fn mould(&self) -> Vec<BlockPos> {
-        let mut v = Vec::with_capacity(36);
+        let mut v = Vec::with_capacity(35);
         // Build rear access stairs first, so the builder can see the upper faces.
         for y in 0..3 {
             for x in y..3 {
@@ -119,7 +119,11 @@ impl Site {
         }
         for y in 0..5 {
             for x in [2, 1, 3, 0] {
-                v.push(self.p(x, y, 1))
+                // No pour uses the far upper corner. It has no easy
+                // viewpoint once the other three cells are in place.
+                if y != 4 || x != 0 {
+                    v.push(self.p(x, y, 1))
+                }
             }
         }
         for x in [-1, 4] {
@@ -151,7 +155,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
         || s.count("bucket") == 0
         || s.count("water_bucket") == 0
         || s.count("flint_and_steel") == 0
-        || throwaway_count(s) < 36
+        || throwaway_count(s) < 35
     {
         return None;
     }
@@ -421,7 +425,7 @@ impl Run {
                 self.until = s.tick + 12;
                 return Some(pause());
             }
-            if Some(src) != desired {
+            if Some(src) != desired || s.count("lava_bucket") == 0 {
                 if !can_collect(s, w, src) {
                     return (s.feet() != stand).then(|| walk(stand));
                 }
@@ -451,17 +455,13 @@ impl Run {
         {
             return None;
         }
-        if self.water.is_none() {
-            if s.feet() != stand {
-                return Some(walk(stand));
-            }
-            let src = desired?;
-            if !air(w, src) {
+        // Never leave an unattended waterfall across the route to the bank.
+        // Fetch lava while the mould is dry; after every conversion recover
+        // the water from the elevated platform and allow runoff to drain.
+        if s.count("lava_bucket") == 0 {
+            if (0..4).any(|x| w.block(self.site.p(x, 1, -1)).is_some_and(|b| b.is_water())) {
                 return Some(pause());
             }
-            return self.pour(s, w, src, "water_bucket");
-        }
-        if s.count("lava_bucket") == 0 {
             let pick = self
                 .site
                 .pool
@@ -494,6 +494,16 @@ impl Run {
         }
         if s.feet() != stand {
             return Some(walk(stand));
+        }
+        if self.water.is_none() {
+            if s.feet() != stand {
+                return Some(walk(stand));
+            }
+            let src = desired?;
+            if !air(w, src) {
+                return Some(pause());
+            }
+            return self.pour(s, w, src, "water_bucket");
         }
         let coolant = if x == wx {
             p.up()
@@ -599,7 +609,7 @@ mod tests {
             status.get("target"),
             status.s("reason")
         );
-        assert_eq!(sim.placed, 36);
+        assert_eq!(sim.placed, 35);
     }
 
     #[test]
@@ -698,7 +708,7 @@ mod tests {
             ctx.allow_water = false;
             ctx.max_fall = walk(stand).1.i("maxFall").unwrap() as i32;
             assert_eq!(ctx.max_fall, 2);
-            for x in 0..=3 {
+            for x in 1..=3 {
                 let path = plan(&ctx, site.p(x, 5, 1), &Goal::Block(stand), 1200);
                 assert!(path.complete, "{dir:?} from {x} {}", path.reason);
             }
@@ -725,5 +735,128 @@ mod tests {
                 sim.world.set(p, "lava[level=2]");
             }
         }
+    }
+
+    // Fluid updates are supplied observations here. The game test exercises
+    // the real fluid simulation, while this regression verifies the complete
+    // bucket sequence and actual client ray picks for all ten distinct pours.
+    #[test]
+    fn recover_every_source_before_leaving_for_the_next_bucket() {
+        let mut sim = fixture((1, 0));
+        let mut policy = Speedcast::default();
+        let s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        let (tool, _) = policy.start(&s, &sim.world, &plan).unwrap();
+        assert_eq!(tool, "baritone.build");
+        let site = policy.run.as_ref().unwrap().site.clone();
+        for p in site.mould() {
+            sim.world.set(p, "cobblestone")
+        }
+        let mut poured = vec![];
+        let mut water = None;
+        let mut lit = false;
+        for _ in 0..500 {
+            sim.tick += 6;
+            let s = sim.snapshot();
+            let Some((tool, args)) = policy.resume(&s, &sim.world) else {
+                break;
+            };
+            let pos = || {
+                BlockPos::new(
+                    args.i("x").unwrap() as i32,
+                    args.i("y").unwrap() as i32,
+                    args.i("z").unwrap() as i32,
+                )
+            };
+            match tool.as_str() {
+                "baritone.goto" => {
+                    assert!(water.is_none());
+                    sim.pos = pos().bottom_center()
+                }
+                "inventory.ensure_hotbar" => {
+                    sim.selected = s
+                        .inventory
+                        .iter()
+                        .position(|it| {
+                            it.as_ref()
+                                .is_some_and(|it| Some(it.short()) == args.s("item"))
+                        })
+                        .unwrap() as u8
+                }
+                "game.get_state" => (),
+                "player.look" => {
+                    (sim.yaw, sim.pitch) = if let Some(yaw) = args.f("yaw") {
+                        (yaw as f32, args.f("pitch").unwrap() as f32)
+                    } else {
+                        crate::geom::look_angles(
+                            s.eye(),
+                            Vec3::new(
+                                args.f("x").unwrap(),
+                                args.f("y").unwrap(),
+                                args.f("z").unwrap(),
+                            ),
+                        )
+                    }
+                }
+                "player.use_item" => {
+                    assert!(held(&s, "bucket"));
+                    let dir = view_vector(s.yaw, s.pitch);
+                    if let Some(p) = water.take() {
+                        assert!(ray(&s, &sim.world, p, dir));
+                        sim.give(s.selected as usize, "water_bucket", 1);
+                        sim.world.blocks.retain(|_, v| !v.starts_with("water"));
+                    } else {
+                        let p = site
+                            .pool
+                            .iter()
+                            .copied()
+                            .find(|&p| source(&sim.world, p, false) && ray(&s, &sim.world, p, dir))
+                            .unwrap();
+                        sim.give(s.selected as usize, "lava_bucket", 1);
+                        sim.world.set(p, "lava[level=2]");
+                    }
+                }
+                "world.use_block" => {
+                    let p = pos().offset(-site.rear.0, 0, -site.rear.1);
+                    match s.held().unwrap().short() {
+                        "water_bucket" => {
+                            assert!(water.replace(p).is_none());
+                            assert_eq!(s.count("lava_bucket"), 1);
+                            sim.world.set(p, "water");
+                            for h in 1..=4 {
+                                let q = p.offset(0, -h, 0);
+                                if !air(&sim.world, q) {
+                                    break;
+                                }
+                                sim.world.set(q, "water[level=8]");
+                            }
+                        }
+                        "lava_bucket" => {
+                            assert!(water.is_some() && !poured.contains(&p));
+                            sim.world.set(p, "obsidian");
+                            poured.push(p);
+                        }
+                        "flint_and_steel" => {
+                            assert!(water.is_none());
+                            assert_eq!(poured.len(), 10);
+                            sim.world.set(p, "nether_portal");
+                            lit = true;
+                            continue;
+                        }
+                        item => panic!("unexpected {item}"),
+                    }
+                    sim.give(s.selected as usize, "bucket", 1);
+                }
+                other => panic!("unexpected action {other}"),
+            }
+        }
+        assert!(
+            lit,
+            "failed at {} casts, water {water:?}, position {:?}",
+            poured.len(),
+            sim.pos
+        );
+        assert!(!policy.active());
+        assert_eq!(sim.snapshot().count("water_bucket"), 1);
     }
 }
