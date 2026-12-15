@@ -2615,6 +2615,83 @@ mod tests {
     }
 
     #[test]
+    fn raised_cap_uses_the_receipt_delay_for_one_empty_slot_swap() {
+        let (mut c, mut s, mut w, stage) = raised_ready();
+        let site = c.site.unwrap();
+        s.inventory[1..6].fill(None);
+        s.inventory[13] = Some(Item::new("red_bed", 1));
+        let launch = c.tick(&s, &w, &stage).unwrap();
+        assert!(launch.jump);
+        s.pos.y += 1.17;
+        s.on_ground = false;
+        s.tick += 5;
+        pick(&mut s, &w, launch);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        s.inventory[0] = None;
+        s.tick += 1;
+        c.observe(&s, &w);
+        // A live opportunity keeps the aim. Neither a nonempty slot nor
+        // an unconfirmed inventory change can cause an accidental swap.
+        assert!(c.tick(&s, &w, &stage).unwrap().inventory.is_empty());
+        for e in &mut s.entities {
+            e.pos.y += 3.;
+        }
+        s.inventory[0] = Some(Item::new("stone", 1));
+        assert!(c.tick(&s, &w, &stage).unwrap().inventory.is_empty());
+        s.inventory[0] = None;
+        let swap = c.tick(&s, &w, &stage).unwrap();
+        assert!(!swap.jump && !swap.use_click);
+        assert_eq!(swap.inventory, vec![crate::snapshot::InvOp::Swap { index: 13, hotbar: 0 }]);
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).unwrap().inventory.is_empty());
+        s.inventory.swap(0, 13);
+        c.observe(&s, &w);
+        assert_eq!((c.placed, c.uses), (1, 0));
+        assert!(!c.done);
+    }
+
+    #[test]
+    fn raised_trial_twelve_reclaims_the_turn_without_a_blind_apex_click() {
+        for delay in [1, 5] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "fire");
+            w.set(site.head, "air");
+            s.tick += delay;
+            // First damage receipt, rotated from a south to west bed.
+            for (e, (offset, vel)) in s.entities.iter_mut().zip([
+                ((0.210, 2.839, 0.549), (0.270, -0.159, -1.604)),
+                ((1.155, 2.972, 0.850), (0.256, -0.158, -1.324)),
+            ]) {
+                e.health = Some(190.39);
+                e.pos = site.head.center().add(Vec3::new(offset.0, offset.1, offset.2));
+                e.vel = Vec3::new(vel.0, vel.1, vel.2);
+            }
+            c.observe(&s, &w);
+            let launch = c.tick(&s, &w, &stage).unwrap();
+            assert_eq!(launch.select, Some(1));
+            assert_eq!(launch.jump, delay == 1);
+            assert!(!launch.use_click);
+            if launch.jump {
+                s.tick += 5;
+                s.pos.y += 1.17;
+                s.on_ground = false;
+                pick(&mut s, &w, launch);
+                // Hotbar selection still unacknowledged.
+                assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+                s.selected = 1;
+                s.crosshair = None;
+                assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+                s.crosshair = Some(Crosshair::Block { pos: site.foot.down(), face: interact::UP });
+                assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+                assert_eq!(c.uses, 1);
+            }
+        }
+    }
+
+    #[test]
     fn cap_reuse_requires_a_verified_hit_and_never_replaces_a_solid() {
         for verified in [false, true] {
             let (mut c, mut s, mut w, stage) = if verified {

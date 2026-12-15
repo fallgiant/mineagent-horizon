@@ -15,6 +15,9 @@ pub(super) struct Lift {
     picked: u32,
     collisions: u32,
     fire_replacements: u32,
+    preload_for: Option<u64>,
+    preloads: u32,
+    quick_returns: u32,
     last_rejection: Option<&'static str>,
     failure: Option<&'static str>,
     exit: Option<Site>,
@@ -38,6 +41,8 @@ impl Lift {
             .with("topPicks", self.picked)
             .with("entityConflicts", self.collisions)
             .with("fireReplacementAttempts", self.fire_replacements)
+            .with("preloadRequests", self.preloads)
+            .with("quickReturns", self.quick_returns)
             .with("lastRejection", self.last_rejection)
             .with("failure", self.failure)
     }
@@ -336,6 +341,26 @@ impl Cycle {
                 self.stop("changed_bed");
                 return None;
             }
+            // The supplied kit starts with just one hotbar bed. The native
+            // inventory swap takes several frames and suppresses movement.
+            // Spend that latency during the mandatory placement receipt
+            // delay, once per bed, never during a clickable close pass.
+            if s.tick.saturating_sub(t) < 3
+                && s.dragon_phase == Some(3)
+                && self.uses < 7
+                && self.lift.preload_for != Some(p.tick)
+                && s.selected < 9 && s.held().is_none()
+                && !s.inventory.iter().take(9).flatten().any(colored_bed)
+                && !close_pass(s, site)
+                && let Some(index) = (9..36).find(|&i| s.item(i).is_some_and(colored_bed))
+            {
+                self.lift.preload_for = Some(p.tick);
+                self.lift.preloads += 1;
+                return Some(Controls {
+                    inventory: vec![crate::snapshot::InvOp::Swap { index, hotbar: s.selected }],
+                    ..hold()
+                });
+            }
             // Aim just inside the near edge, above the stone's top.
             let at = site
                 .foot
@@ -398,8 +423,9 @@ impl Cycle {
             return None;
         }
         let i = bed(s)?;
-        if let Some(input) = interact::hold_item(s, &i.id).ok()? {
-            return Some(input);
+        let select = interact::hold_item(s, &i.id).ok()?;
+        if select.as_ref().is_some_and(|input| !input.inventory.is_empty()) {
+            return select;
         }
         self.status = Some("tracking_cap");
         // The last input is still applied as the eyes rise. Hold a
@@ -412,6 +438,7 @@ impl Cycle {
             pitch: Some(pitch),
             ..hold()
         };
+        c.select = select.as_ref().and_then(|input| input.select);
         if let Some((start, _)) = self.lift.launch {
             if !s.on_ground {
                 self.lift.airborne = true;
@@ -431,17 +458,33 @@ impl Cycle {
         if s.dragon_phase != Some(3) || s.sneaking {
             return Some(c);
         }
+        // At the first verified hit the head was 2.9 blocks away and
+        // sweeping sideways at 1.6 blocks/tick. A five-tick straight-line
+        // projection rejects this pass through the whole turn. Allow one
+        // jump on the fresh receipt while still descending overhead. This
+        // never authorizes an apex click, much less a second detonation.
+        let returning = (1..=3).contains(&age)
+            && self.phase == Some(3) && self.confirmed > 0 && self.confirmed == self.uses
+            && self.spent.is_some_and(|q| q.foot == site.foot && q.head == site.head)
+            && parts(s).is_some_and(|(h, _)| {
+                self.boss == Some(h.id) && h.pos.distance(site.head.center()) <= 4.4
+                    && h.pos.y >= site.head.center().y && h.vel.y <= 0.
+            });
         if self.lift.launch.is_none()
             && s.on_ground
             && s.feet() == site.stand
             && site.survivable(s)
-            && moving_parts(s, site, 10., 5.)
+            && (returning || moving_parts(s, site, 10., 5.))
             && let Some((head, _)) = parts(s)
         {
+            if returning {
+                self.lift.quick_returns += 1;
+            }
             self.lift.launch = Some((s.tick, head.id));
             self.lift.last_rejection = Some("below_apex");
             c.jump = true;
         } else if let Some((start, id)) = self.lift.launch
+            && select.is_none()
             && !s.on_ground
             && (0.55..=0.95).contains(&(s.eye().y - at.y))
         {
