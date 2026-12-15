@@ -272,7 +272,20 @@ impl Forage {
                         2
                     } else { continue };
                     if safe(w,p) && !roofed(w,p) && visible(floor) {
-                        choices.push((priority,-drop.min(12),(r-18i32).abs(),p));
+                        // An 18-block leg can retrace a bank while missing
+                        // its previous endpoint by just over nine blocks.
+                        // Favor new ground over an exact stride. Retain
+                        // backward routes as a fallback at a dead end.
+                        let outbound = p.bottom_center().sub(origin.bottom_center()).horizontal().normalize();
+                        let turn = self.bearing.map_or(0, |heading|
+                            ((1. - heading.dot(outbound).clamp(-1.,1.)) * 6.).round() as i32);
+                        let clearance = self.surveys.iter().rev().take(16)
+                            .filter(|q| q.dist_sqr(origin) > 16)
+                            .map(|q| q.bottom_center().sub(p.bottom_center()).horizontal_length() as i32)
+                            .min().unwrap_or(24);
+                        let overlap = (22 - clearance).max(0);
+                        let stale = clearance < 15 && turn > 6;
+                        choices.push((stale,priority,turn + overlap,-drop.min(12),(r-18i32).abs(),p));
                     }
                 }
             }
@@ -290,7 +303,7 @@ impl Forage {
                     && m.from.y.abs_diff(m.to.y) <= 1))
                 .then_some(route.moves)
         };
-        for (_,_,_,p) in choices {
+        for (_,_,_,_,_,p) in choices {
             if tried.iter().any(|q: &BlockPos| q.dist_sqr(p) <= 16) { continue; }
             tried.push(p);
             if let Some(moves) = walk(origin,p) && walk(p,origin).is_some() {
@@ -407,6 +420,30 @@ mod tests {
         arrived.pos = end.bottom_center();
         assert!(scout.gravel_valley(&arrived,&w)
             .is_none_or(|moves| moves.last().unwrap().to.dist_sqr(end) > 81));
+    }
+
+    #[test]
+    fn gravel_survey_prefers_an_unvisited_bank_but_keeps_a_dry_retreat() {
+        for sign in [-1, 1] {
+            let (s,mut w) = fixture();
+            let f = s.feet();
+            // The back bank is one ideal stride away, but adjacent to
+            // the ground just surveyed. The forward bank is farther.
+            for x in [-19,-18,24,25] {
+                w.set(f.offset(sign*x,-1,0),"water");
+            }
+            let run = |w: &GridWorld| {
+                let mut scout = Forage::default();
+                let mut prior = s.clone();
+                prior.pos = f.offset(-16*sign,0,11).bottom_center();
+                scout.record_survey(&prior);
+                scout.bearing = Some(Vec3::new(sign as f64,0.,0.));
+                scout.gravel_valley(&s,w).unwrap().last().unwrap().to
+            };
+            assert!((run(&w).x - f.x)*sign > 0);
+            for x in [24,25] { w.set(f.offset(sign*x,-1,0),"stone"); }
+            assert!((run(&w).x - f.x)*sign < 0);
+        }
     }
 
     #[test]
