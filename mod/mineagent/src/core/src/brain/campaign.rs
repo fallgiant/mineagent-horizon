@@ -169,6 +169,8 @@ pub(super) struct Campaign {
     rebuilt_lake_limit: Option<u32>,
     lake_recovery: LakeRecovery,
     lake_rearmed: bool,
+    ignition_recycled: bool,
+    ignition_crafted: bool,
     ore_surveys: Vec<BlockPos>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
@@ -585,6 +587,8 @@ impl Brain {
             rebuilt_lake_limit: None,
             lake_recovery: Default::default(),
             lake_rearmed: false,
+            ignition_recycled: false,
+            ignition_crafted: false,
             ore_surveys: Vec::new(),
             surface_surveys: VecDeque::new(),
             last_survey: None,
@@ -1017,6 +1021,61 @@ impl Brain {
             self.campaign_failure(c, s, reason, &Json::obj().with("kind", "speedcast"));
         }
     }
+    // A completed gravel survey must not strand a funded water kit.
+    // Only use carried ingredients here. No new mining trip, survey legs,
+    // or inferred ignition success. The two dispatch latches survive death.
+    fn funded_ignition(&self, c: &Campaign, s: &Snapshot, stage: &Json) -> bool {
+        if c.lake_legs != Campaign::DEFAULT_LAKE_LEGS || c.lava_start.is_some()
+            || c.lake_recovery.retries >= LakeRecovery::LIMIT || s.millis < c.cast_after
+            || c.visited_end || c.reclaim.active() || c.ignition_crafted
+            || stage.s("goal") != Some("credits") || stage.b("freshWorld") != Some(true)
+            || stage.get("lakeSearchLegs").is_some()
+            || ["surveyLakes","explore","speedcast","allowPlace","allowBreak"].iter()
+                .any(|k| stage.b(k) == Some(false))
+            || !s.integrated || !s.in_world || s.dead || s.creative || s.screen_open
+            || s.menu.is_some() || s.using_item || !s.on_ground || s.in_water || s.in_lava
+            || s.on_fire || s.vehicle.is_some() || s.gliding || s.health < 16. || s.food < 16
+            || s.damage_taken > 0. || s.hurt_time > 0 || !s.pos.is_finite()
+            || !matches!(s.dimension.as_str(),"minecraft:overworld" | "overworld")
+            || self.jobs.running().is_some() || self.workshop.busy()
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
+                || (e.alive && (e.hostile || e.targeting_me) && e.pos.distance_sqr(s.pos) <= 100.))
+        { return false; }
+        let has = |id:&str| s.inventory.iter().take(36).flatten()
+            .any(|i| i.short()==id && i.count>0 && i.durability_left()!=Some(0));
+        has("water_bucket") && has("bucket") && has("iron_ingot")
+            && !has("flint_and_steel") && !has("fire_charge") && !has("obsidian")
+            && s.inventory.iter().take(36).any(Option::is_none)
+    }
+
+    fn finish_ignition(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
+        if !self.funded_ignition(c,s,stage) { return false; }
+        if s.inventory.iter().take(36).flatten().any(|i| i.short()=="flint" && i.count>0) {
+            let Some(recipe) = crate::workshop::find_recipe(s,"flint_and_steel")
+                .filter(|r| r.fits_2x2() && r.result_count == 1 && r.ingredients.len()==2
+                    && ["iron_ingot","flint"].iter().all(|id|r.ingredients.iter().any(|alts|
+                        alts.len()==1 && inventory::normalize(&alts[0])==inventory::normalize(id))))
+            else { return false };
+            c.ignition_crafted = true;
+            let args = Json::obj().with("item","minecraft:flint_and_steel").with("count",1)
+                .with("recipeId",recipe.id.as_str()).with("autoCraftingTable",false);
+            let reply = self.call_inner("crafting.craft",&args,s,w);
+            if reply.get("error").is_some() { return false; }
+            c.last = Json::obj().with("action","crafting.craft").with("strategy","finish_ignition")
+                .with("reply",reply);
+            c.phase = "crafting_ignition";
+            return true;
+        }
+        if c.ignition_recycled || s.count("gravel") == 0 { return false; }
+        let hint = Json::obj().with("kind","scout").with("lookFor",vec!["gravel"]).with("forFlint",true);
+        if !c.gravel.start(s,w,&hint,stage) { return false; }
+        c.ignition_recycled = true;
+        c.phase = "recycling_gravel";
+        c.last = Json::obj().with("strategy","finish_ignition").with("next",hint);
+        true
+    }
+
     fn campaign_plan(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> Option<&'static str> {
         c.next = s.millis + 300;
         let stage = c.stages[c.index].clone();
@@ -1165,7 +1224,11 @@ impl Brain {
                     }
                     return Some("attempt_limit");
                 }
-                if matches!(reason.as_str(), "dimension_changed" | "step_limit") {
+                // Recheck the actual pickup at the next idle boundary.
+                // Never turn a local ignition handoff into a scouting leg.
+                if matches!(reason.as_str(), "dimension_changed" | "step_limit")
+                    || (credits && reason=="needs_assistance" && next.s("kind")==Some("finish_ignition")
+                        && next.b("recoverIgnition")==Some(true)) {
                     c.phase = "replanning";
                     return None;
                 }
@@ -1372,6 +1435,9 @@ impl Brain {
         if credits || args.b("freshWorld") == Some(true) {
             c.observe_lava_supplies(s, &args);
             c.retry_lake_after_progress(s, &args);
+            if self.finish_ignition(c, s, w, &args) { return None; }
+            args.set("recoverIgnition", !c.ignition_recycled && self.funded_ignition(c,s,&args)
+                && s.count("gravel")==0 && s.count("flint")==0);
             args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
@@ -1485,6 +1551,8 @@ impl Brain {
         c.stage_failures = 0;
         c.lake_legs = 0;
         c.lake_rearmed = false;
+        c.ignition_recycled = false;
+        c.ignition_crafted = false;
         c.lava_start = None;
         c.lost_lake_kit = None;
         c.rebuilt_lake_limit = None;
@@ -3618,6 +3686,79 @@ mod tests {
         w.set(s.feet().offset(3,1,0), "stone");
         assert!(b.mission_escape(&s, &w).is_none());
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    fn spent_gravel_survey() -> (Brain, Campaign, Snapshot, GridWorld, Json) {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true);
+        s.integrated = true;
+        for (i,id) in ["bucket","water_bucket","iron_ingot"].into_iter().enumerate() {
+            s.inventory[i] = Some(Item::new(id,1));
+        }
+        s.recipes = vec![crate::snapshot::RecipeInfo {
+            id:"minecraft:flint_and_steel".into(), result:"minecraft:flint_and_steel".into(),
+            result_count:1, width:0, height:0,
+            ingredients:vec![vec!["minecraft:iron_ingot".into()], vec!["minecraft:flint".into()]],
+        }].into();
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = Campaign::DEFAULT_LAKE_LEGS;
+        (b,c,s,w,stage)
+    }
+
+    #[test]
+    fn exhausted_gravel_search_needs_real_drops_before_unlocking_lava() {
+        let (mut b,mut c,mut s,w,stage) = spent_gravel_survey();
+        assert!(b.funded_ignition(&c,&s,&stage));
+        assert!(!b.finish_ignition(&mut c,&s,&w,&stage));
+        s.inventory[3] = Some(Item::new("gravel",1));
+        c.awaiting = true;
+        b.mission_result = Json::obj().with("phase","needs_assistance").with("next",
+            Json::obj().with("kind","finish_ignition").with("recoverIgnition",true));
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert_eq!(c.phase,"replanning");
+        assert!(!c.awaiting && b.nav_task.is_none() && !c.gravel.active());
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert!(c.gravel.active() && c.ignition_recycled);
+        assert!(!c.survey_lakes(&stage));
+        c.gravel = Default::default();
+        assert!(!b.finish_ignition(&mut c,&s,&w,&stage));
+        s.inventory[3] = Some(Item::new("flint",1));
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert!(b.workshop.busy() && c.ignition_crafted);
+        assert_eq!(c.phase,"crafting_ignition");
+        c.observe_lava_supplies(&s,&stage);
+        assert!(!c.survey_lakes(&stage));
+        s.inventory[2] = None;
+        s.inventory[3] = Some(Item::new("flint_and_steel",1));
+        c.observe_lava_supplies(&s,&stage);
+        assert!(c.survey_lakes(&stage));
+        assert_eq!((c.lake_legs,c.lava_start),(48,Some(48)));
+    }
+
+    #[test]
+    fn ignition_rescue_respects_explicit_search_caps_hazards_and_inventory() {
+        let (mut b,mut c,mut s,w,stage) = spent_gravel_survey();
+        for item in ["gravel","flint"] {
+            s.inventory[3] = Some(Item::new(item,1));
+            for denied in [stage.clone().with("lakeSearchLegs",48),stage.clone().with("allowBreak",false),
+                stage.clone().with("surveyLakes",false),stage.clone().with("allowPlace",false),
+                stage.clone().with("speedcast",false), stage.clone().with("freshWorld",false)] {
+                assert!(!b.finish_ignition(&mut c,&s,&w,&denied));
+            }
+            for slot in 0..3 {
+                let mut missing = s.clone();
+                missing.inventory[slot] = None;
+                assert!(!b.finish_ignition(&mut c,&missing,&w,&stage));
+            }
+            s.hurt_time = 4;
+            assert!(!b.finish_ignition(&mut c,&s,&w,&stage));
+            s.hurt_time = 0;
+            assert!(!c.ignition_recycled && !c.ignition_crafted);
+        }
+        c.ignition_crafted = true;
+        assert!(!b.finish_ignition(&mut c,&s,&w,&stage));
+        assert!(!b.workshop.busy() && !c.gravel.active());
     }
 
     #[test]
