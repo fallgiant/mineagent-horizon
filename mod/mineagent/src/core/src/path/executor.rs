@@ -572,6 +572,25 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
             }
         }
     }
+    // With digital controls the player carries momentum into turns. A
+    // valid one-block traverse can still overshoot a cliff or tree canopy.
+    // Crouching affects only level walking, never a planned gap or descent.
+    if s.on_ground && !s.in_water && matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal) {
+        let dx = (m.to.x - m.from.x).signum();
+        let dz = (m.to.z - m.from.z).signum();
+        let exposed = |p: BlockPos| {
+            (1..=3).all(|drop| world.block(p.offset(0, -drop, 0))
+                .is_none_or(|b| !b.standable() || b.dangerous))
+        };
+        if exposed(m.to.offset(dx, 0, dz))
+            || (s.vel.horizontal_length() > 0.08
+                && exposed(s.pos.add(s.vel.horizontal().scale(3.)).block()))
+        {
+            c.sprint = false;
+            c.sneak = true;
+            if !aligned { c.forward = 0.; }
+        }
+    }
     if horizontal < 0.15 && matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal) {
         c.forward = 0.0;
     }
@@ -603,6 +622,24 @@ mod tests {
         sim.world.set(goal.down(), "minecraft:cobblestone");
         nav.tick(&sim.snapshot(), &sim.world);
         assert_eq!(nav.state, NavState::Arrived);
+    }
+
+    #[test]
+    fn traverse_brakes_before_cliff_but_keeps_speed_on_level_ground() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.1, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.yaw = -90.;
+        let m = Move { from:s.feet(), to:s.feet().offset(1,0,0), kind:MoveKind::Traverse,
+            breaks:vec![], cost:1., sprint:true, place:None };
+        let mut c = Controls::idle();
+        walk(&s,&sim.world,&m,&mut c);
+        assert!(c.sprint && !c.sneak);
+        for y in 1..=4 {
+            sim.world.set(m.to.offset(1,-y,0), "air");
+        }
+        let mut c = Controls::idle();
+        walk(&s,&sim.world,&m,&mut c);
+        assert!(!c.sprint && c.sneak && c.forward > 0.);
     }
 
     #[test]

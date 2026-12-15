@@ -591,7 +591,18 @@ impl Brain {
                     let action = if forage || before_mining {
                         c.forage.next(s, w)
                     } else if next.s("kind") == Some("cast_obsidian") {
-                        c.casting.start(s, w, &next)
+                        let step = c.casting.start(s, w, &next);
+                        // The last walking tick can carry us across a block
+                        // boundary after the survey. Stop and rescan the bank
+                        // before any click or unrelated exploration.
+                        if step.is_none() && next.s("operation") == Some("fill_bucket")
+                            && (s.vel.horizontal_length() > 0.07 || !s.on_ground)
+                        {
+                            c.phase = "settling_at_bank";
+                            c.next = s.millis + 400;
+                            return None;
+                        }
+                        step
                     } else if next.s("kind") == Some("build_portal") {
                         crate::portal::next(s, w)
                     } else {
@@ -991,6 +1002,11 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "reach_return_step";
+            } else if food_search && exit.is_none() && !buried(w, origin)
+                && let Some(p) = c.forage.field_waypoint(s,w)
+            {
+                goal = Goal::Block(p);
+                strategy = "approach_field";
             } else if seek_lake && c.stationary_surveys < 2
                 && let Some(p) = c.speedcast.approach_bank(s,w)
             {
@@ -1010,6 +1026,11 @@ impl Brain {
                 c.phase = "retrying";
                 return;
             }
+        } else if matches!(next.s("kind"), Some("craft" | "smelt"))
+            && let Some(p) = workshop_stance(s, w, c.heading)
+        {
+            goal = Goal::Block(p);
+            strategy = "move_workshop";
         } else if next.s("kind") == Some("build_portal")
             && let Some(p) = portal_site(s, w, c.heading)
         {
@@ -1054,7 +1075,7 @@ impl Brain {
             || ids.contains(&"water")
             || ids.contains(&"lava"))
             && return_step.is_none())
-            || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
+            || matches!(next.s("kind"), Some("smelt" | "craft"))
             || matches!(
                 strategy,
                 "approach_bank" | "recover_footing" | "reach_return_step" | "relocate_portal"
@@ -1159,6 +1180,34 @@ fn alternate_face(s: &Snapshot, w: &dyn BlockView, next: &Json, attempt: u32) ->
     }
     candidates.sort_by_key(|q| q.dist_sqr(s.feet()));
     candidates.get(attempt.saturating_sub(1) as usize).copied()
+}
+
+// Reuse a reachable landing in the mine before heading off in search of
+// open ground. The workshop revalidates the site after navigation.
+fn workshop_stance(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire {
+        return None;
+    }
+    let mut future = s.clone();
+    for radius in [2, 3, 1, 4] {
+        for j in 0..8 {
+            let angle = (heading as usize + j) as f64 * std::f64::consts::FRAC_PI_4;
+            for dy in [0, 1, -1, 2, -2] {
+                let q = s.feet().offset((angle.cos() * radius as f64).round() as i32, dy,
+                    (angle.sin() * radius as f64).round() as i32);
+                if !footing(w, q) || s.entities.iter().any(|e|
+                    e.alive && e.hostile && e.pos.distance_sqr(q.center()) < 64.)
+                {
+                    continue;
+                }
+                future.pos = q.bottom_center();
+                if crate::workshop::station_site(&future, w, &[]).is_some() && dry_route(w, s.feet(), q) {
+                    return Some(q);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
@@ -1558,6 +1607,21 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn failed_furnace_relocates_without_excavating_an_unrelated_tunnel() {
+        let (mut b, s, w) = fixture();
+        let stage = goal("credits").with("allowBreak", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj().with("phase", "job_failed");
+        b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind", "smelt"));
+        assert_eq!(c.last.s("strategy"), Some("move_workshop"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        let Some(Goal::Block(p)) = b.nav.goal else { panic!("missing stance") };
+        assert_ne!(p, s.feet());
+        assert!(dry_route(&w, s.feet(), p));
+    }
+
     #[test]
     fn gold_mining_loses_its_pin_when_a_piglin_arrives() {
         let (mut b, mut s, mut w) = fixture();
