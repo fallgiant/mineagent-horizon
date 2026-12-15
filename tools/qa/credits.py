@@ -222,14 +222,18 @@ def run(seconds, seed=None, *, lab_game_dir=None):
             trace.poll(name)
             campaign = native("agent.campaign_status")
             check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
-            key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["dimension"], campaign["active"], campaign["complete"])
+            key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["player"]["health"],state["dimension"], campaign["active"], campaign["complete"])
             if key != previous or time.monotonic() >= heartbeat:
                 heartbeat = time.monotonic() + 10
                 nav = native("baritone.get_status")
                 prior = campaign.get("lastResult") or {}
                 job_id = prior.get("job") if prior.get("phase") == "job_failed" else None
                 job = call("agent.job_get", instance=INSTANCE, id=job_id) if job_id else None
-                emit("campaign", navigation={k: nav.get(k) for k in (
+                observed = native("game.get_state") if state["screen"] == "playing" else {}
+                threats = sorted((e for e in observed.get("entities", []) if e.get("hostile")
+                                  and e.get("distance", 99) <= 16), key=lambda e: e["distance"])[:8]
+                emit("campaign", threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
+                                          for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength")},
                      jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
