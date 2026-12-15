@@ -49,6 +49,10 @@ pub(crate) fn stocked(s: &Snapshot) -> bool {
 }
 
 fn safe(s: &Snapshot) -> bool {
+    safe_context(s) && s.on_ground && !s.using_item && !s.sprinting
+}
+
+fn safe_context(s: &Snapshot) -> bool {
     s.integrated
         && s.in_world
         && !s.creative
@@ -58,15 +62,12 @@ fn safe(s: &Snapshot) -> bool {
         && short(&s.dimension) == "overworld"
         && s.sleeping_head.is_none()
         && !s.gliding
-        && s.on_ground
         && s.vehicle.is_none()
         && s.vehicle_id.is_none()
         && !s.in_lava
         && !s.in_water
         && !s.eye_in_water
         && !s.on_fire
-        && !s.using_item
-        && !s.sprinting
         && s.health >= 18.
         && s.food >= 18
         && s.hurt_time == 0
@@ -278,6 +279,7 @@ struct Stop {
     clicked: Option<(u64, Vec3, u32)>,
     drops: Vec<i32>,
     first_gain: Option<u64>,
+    pause_since: Option<u64>,
 }
 
 #[derive(Default)]
@@ -324,14 +326,60 @@ impl Fleece {
             || stage.b("endBeds") == Some(false)
             || !stage.b("allowBreak").unwrap_or(true)
             || !stage.b("allowPlace").unwrap_or(true)
-            || !safe(s)
+            || !safe_context(s)
         {
             if self.stop.take().is_some() {
                 self.status = Some("interrupted");
             }
             return None;
         }
+        // A fresh forward tap to close on ejected wool can latch sprint
+        // after the approach. Release all input while it clears, without
+        // yielding to crafting or forgetting the click. Never extend a
+        // pickup window, chase a falling player, or defer real danger.
+        if !s.on_ground || s.using_item || s.sprinting {
+            let a = self.stop.as_mut()?;
+            if let Some((tick, _, _)) = a.clicked
+                && (tick..tick.saturating_add(24)).contains(&s.tick)
+                && s.pos.distance(a.origin) <= 2.6
+                && (s.pos.y - a.origin.y).abs() < 0.075
+                && s.vel.y.abs() < 0.13
+                && dry(w, s.pos, s.pos)
+                && s.tick.saturating_sub(*a.pause_since.get_or_insert(s.tick)) < 3
+            {
+                self.status = Some(if s.sprinting {
+                    "braking_sprint"
+                } else if s.using_item {
+                    "releasing_use"
+                } else {
+                    "checking_footing"
+                });
+                return Some(Controls {
+                    active: true,
+                    ..Controls::idle()
+                });
+            }
+            self.stop = None;
+            self.status = Some("interrupted_motion");
+            return None;
+        }
         if self.stop.is_none() {
+            // Inertia after a pickup can last longer than the hotbar
+            // restore. Recheck the nearby flock for at most four ticks.
+            if self.status == Some("collected")
+                && s.tick >= self.after
+                && s.tick - self.after < 4
+                && s.vel.horizontal_length() > 0.1
+                && self.tried.len() < 12
+                && room(s)
+                && shears_slot(s).is_some()
+                && opportunity(s, w, &self.tried).is_some()
+            {
+                return Some(Controls {
+                    active: true,
+                    ..Controls::idle()
+                });
+            }
             if self.tried.len() >= 12
                 || s.tick < self.after
                 || shears_slot(s).is_none()
@@ -364,6 +412,7 @@ impl Fleece {
                 clicked: None,
                 drops: Vec::new(),
                 first_gain: None,
+                pause_since: None,
             });
         }
         let a = self.stop.as_mut()?;
@@ -372,6 +421,13 @@ impl Fleece {
             ..Controls::idle()
         };
         if let Some((tick, at, before)) = a.clicked {
+            a.pause_since = None;
+            if s.tick == tick {
+                return Some(c);
+            }
+            if s.tick < tick || s.tick - tick > 24 || s.pos.distance(a.origin) > 2.6 {
+                return self.finish(s, "unconfirmed");
+            }
             let gained = wool(s).saturating_sub(before);
             if (1..=3).contains(&gained) {
                 // Separate wool entities can reach the player on adjacent
@@ -423,7 +479,7 @@ impl Fleece {
                     return restore;
                 }
             }
-            if s.tick.saturating_sub(tick) > 24 || s.pos.distance(a.origin) > 2.6 || gained > 3 {
+            if gained > 3 {
                 return self.finish(s, "unconfirmed");
             }
             // Vanilla can eject several separate stacks. Track only
@@ -771,6 +827,101 @@ mod tests {
         f.tick(&s, &w, &a);
         assert_eq!(f.receipts.len(), 1);
         assert_eq!(f.receipts[0].i("woolAfter"), Some(2));
+    }
+
+    fn clicked_flock() -> (Fleece, Snapshot, GridWorld, Json) {
+        let (mut s, w, a) = flock();
+        s.pos.x += 2.5;
+        s.inventory[2] = Some(Item::new("white_wool", 4));
+        let mut f = Fleece::default();
+        let aim = f.tick(&s, &w, &a).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &a).unwrap().use_click);
+        (f, s, w, a)
+    }
+
+    #[test]
+    fn brief_post_click_motion_preserves_receipt_and_next_sheep() {
+        for kind in ["sprint", "use", "ground"] {
+            let (mut f, mut s, w, a) = clicked_flock();
+            let click = s.tick;
+            s.tick += 1;
+            s.sprinting = kind == "sprint";
+            s.using_item = kind == "use";
+            s.on_ground = kind != "ground";
+            let pause = f.tick(&s, &w, &a).unwrap();
+            assert!(pause.active && !pause.moving() && !pause.use_click && !pause.attack_click);
+            assert_eq!(f.received, 0);
+            s.sprinting = false;
+            s.using_item = false;
+            s.on_ground = true;
+            s.tick += 1;
+            s.entities.push(EntityInfo {
+                id: 57,
+                alive: true,
+                kind: "minecraft:item".into(),
+                pos: Vec3::new(4.5, 65.1, 0.5),
+                ..Default::default()
+            });
+            assert!(!f.tick(&s, &w, &a).unwrap().use_click);
+            s.tick += 9;
+            s.entities.pop();
+            s.inventory[2] = Some(Item::new("white_wool", 7));
+            assert!(!f.tick(&s, &w, &a).unwrap().use_click);
+            s.vel.x = 0.12;
+            s.tick += 1;
+            assert!(!f.tick(&s, &w, &a).unwrap().moving());
+            s.vel.x = 0.;
+            s.tick += 1;
+            assert!(f.tick(&s, &w, &a).is_some());
+            assert_eq!(f.stop.as_ref().unwrap().id, 13);
+            assert_eq!(f.clicks, 1);
+            assert_eq!(f.receipts.len(), 1);
+            assert_eq!(f.receipts[0].i("clickTick"), Some(click as i64));
+            assert_eq!(f.receipts[0].i("woolBefore"), Some(4));
+            assert_eq!(f.received, 3);
+        }
+    }
+
+    #[test]
+    fn no_receipt_for_expired_unsafe_or_persistent_interruptions() {
+        for why in [
+            "late",
+            "hurt",
+            "moved",
+            "wet",
+            "airborne",
+            "persistent",
+            "optout",
+        ] {
+            let (mut f, mut s, mut w, mut a) = clicked_flock();
+            s.tick += 1;
+            s.sprinting = true;
+            assert!(f.tick(&s, &w, &a).is_some());
+            s.tick += 1;
+            s.inventory[2] = Some(Item::new("white_wool", 5));
+            match why {
+                "late" => {
+                    s.tick += 24;
+                    s.sprinting = false;
+                }
+                "hurt" => s.hurt_time = 2,
+                "moved" => s.pos.x += 3.,
+                "wet" => w.set(s.feet().down(), "water"),
+                "airborne" => s.pos.y += 0.25,
+                "persistent" => s.tick += 2,
+                _ => a.set("endBeds", false),
+            }
+            assert!(f.tick(&s, &w, &a).is_none(), "{why}");
+            assert!(
+                f.stop.is_none() && f.receipts.is_empty() && f.received == 0,
+                "{why}"
+            );
+            assert_eq!(f.clicks, 1);
+        }
     }
 
     #[test]
