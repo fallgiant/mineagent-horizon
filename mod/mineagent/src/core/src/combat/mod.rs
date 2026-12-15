@@ -101,6 +101,39 @@ impl Life {
     }
 }
 
+// The client HUD and single-player melee use different tickers. A full
+// HUD reading on the first snapshot after a swap can still be the old
+// hand. Time the new weapon from its first observed appearance, and leave
+// two ticks of full HUD charge for the local melee counter to catch up.
+#[derive(Default)]
+struct MealCharge {
+    hand: Option<String>,
+    switched: Option<(u64, u64)>,
+    full: Option<u64>,
+}
+
+impl MealCharge {
+    fn ready(&mut self, s: &Snapshot) -> bool {
+        let held = s.held().map_or("minecraft:air", |i| i.id.as_str());
+        if self.hand.as_deref() != Some(held) {
+            if self.hand.is_some() {
+                self.switched = Some((s.tick, s.millis));
+            }
+            self.hand = Some(held.to_owned());
+            self.full = None;
+        }
+        if s.attack_strength != 1. || !s.attack_delay.is_finite() {
+            self.full = None;
+            return false;
+        }
+        let since = *self.full.get_or_insert(s.tick);
+        s.tick.saturating_sub(since) >= 2 && self.switched.is_none_or(|(tick, ms)| {
+            let ticks = (20. / inventory::attack_speed(held)).max(s.attack_delay as f64).ceil() as u64;
+            s.tick.saturating_sub(tick) >= ticks && s.millis.saturating_sub(ms) >= ticks.saturating_mul(50)
+        })
+    }
+}
+
 pub struct Combat {
     pub order: Option<CombatOrder>,
     /// A paused round (`combat.stop({})`) keeps a continuous order for later.
@@ -110,6 +143,7 @@ pub struct Combat {
     pub shield_enabled: bool,
     defense: Option<(i32, u64)>,
     cadence: AttackCadence,
+    meal_charge: MealCharge,
     weapons: ShieldWeaponCycle,
     totem: TotemPolicy,
     crit: Crit,
@@ -146,6 +180,7 @@ impl Default for Combat {
             shield_enabled: true,
             defense: None,
             cadence: AttackCadence::default(),
+            meal_charge: MealCharge::default(),
             weapons: ShieldWeaponCycle::default(),
             totem: TotemPolicy::default(),
             crit: Crit::None,
@@ -227,6 +262,7 @@ impl Combat {
         self.weapons.reset();
         self.tactics.reset();
         self.motion = Default::default();
+        self.meal_charge = MealCharge::default();
         self.was_blocking = false;
         self.sword_probe = None;
         self.lowered_at = 0;
@@ -520,6 +556,26 @@ impl Combat {
             contact.unwrap_or(center)
         };
         let aligned = enderman::aim(&self.tactics, s, world, &target, &mut c, aim, reach);
+        // Overlap the bounded camera turn with weapon recharge. Keep the
+        // original two-second emergency contract and recheck the shelf each
+        // tick. Against a near-lethal target avoid a weaker sword opener.
+        let meal_ready = !meal || self.meal_charge.ready(s);
+        let meal_weapon = if meal {
+            let lethal = target.health.and_then(|hp| best_weapon_for(s, |id| {
+                (id.ends_with("_sword") || id.ends_with("_axe"))
+                    && inventory::attack_damage(id) >= hp as f64
+            }));
+            let slot = lethal.or_else(|| self.tactics.preferred(s, false)).or_else(|| best_weapon(s));
+            if let Some(w) = slot.filter(|&i| i != s.selected as usize) {
+                (c.select, c.inventory) = inventory::hold(s, w, 1);
+                self.state = "equipping";
+                self.movement = "forage_hold";
+                return Some(c);
+            }
+            slot
+        } else {
+            None
+        };
         if !aligned {
             self.state = "tracking";
             self.movement = "turning";
@@ -562,7 +618,7 @@ impl Combat {
             && axe.is_some()
             && self.sword_probe.is_some_and(|(at, _)| s.tick.saturating_sub(at) >= 6);
         let want_axe = self.weapons.axe(s.millis, target.blocking, axe.is_some()) || probe;
-        let weapon = self.tactics.preferred(s, want_axe).or_else(|| best_weapon(s));
+        let weapon = meal_weapon.or_else(|| self.tactics.preferred(s, want_axe)).or_else(|| best_weapon(s));
         self.tactics.active = match weapon.and_then(|i| s.item(i)).map(|i| i.short()) {
             Some("mace") => Style::Mace,
             Some("trident") => Style::Trident,
@@ -580,7 +636,7 @@ impl Combat {
             }
         }
         let held = s.held().map(|i| i.id.clone()).unwrap_or_else(|| "minecraft:air".into());
-        let charged = s.attack_strength >= 0.95;
+        let charged = meal_ready && s.attack_strength >= 0.95;
         let cadence_ok = self.cadence.ready(s.millis, &held, inventory::attack_speed(&held), charged, 20.0);
         let in_reach = contact.is_some();
         // A wind-charge launch resets main-hand recharge. Waiting for a full
@@ -1210,6 +1266,79 @@ mod tests {
         w.set(s.feet().offset(1, -1, 0), "air");
         assert!(combat.tick(&s, &w, &NoTrust).is_none());
         assert!(combat.order.is_none());
+    }
+
+    #[test]
+    fn emergency_axe_overlaps_turn_but_waits_for_observed_full_charge() {
+        let (mut combat, mut s) = receipt_fixture(false);
+        let w = GridWorld::flat();
+        s.health = 5.4;
+        s.food = 10;
+        s.yaw = 90.;
+        s.inventory[0] = Some(crate::snapshot::Item::new("stone_sword", 1));
+        s.inventory[1] = Some(crate::snapshot::Item::new("stone_axe", 1));
+        s.entities[0] = EntityInfo {
+            id: 7, uuid: "z-7".into(), kind: "minecraft:sheep".into(), alive: true,
+            width: 0.9, height: 1.3, health: Some(8.), pos: Vec3::new(2.5, 64., 0.5),
+            ..Default::default()
+        };
+        let mut food = crate::forage::Forage::default();
+        food.allow_kitchen = true;
+        let (_, args) = food.next(&s, &w).unwrap();
+        let order = combat.order.as_mut().unwrap();
+        order.request_id = Some(args.s("requestId").unwrap().into());
+        order.deadline_ms = Some(2000);
+        combat.configure(Some("legit"), Some("sword")).unwrap();
+        let equip = combat.tick(&s, &w, &NoTrust).unwrap();
+        assert_eq!(equip.select, Some(1));
+        assert!(!equip.attack_click && !equip.moving());
+        s.selected = 1;
+        s.attack_delay = 25.;
+        for tick in 1..40 {
+            s.tick = tick;
+            s.millis = tick * 50;
+            // Stale full-strength indicator on equip, then a scale of .96
+            // at tick 25. In the live sample the latter left 0.368 health.
+            s.attack_strength = if tick == 1 { 1. } else { ((tick-1) as f32 / 25.).min(1.) };
+            let c = combat.tick(&s, &w, &NoTrust).unwrap();
+            assert!(!c.moving() && !c.jump && !c.use_hold && c.select.is_none());
+            if c.attack_click {
+                assert!(tick >= 28 && tick < 40);
+                assert_eq!(s.attack_strength, 1.);
+                return;
+            }
+            s.yaw = c.yaw.unwrap_or(s.yaw);
+            s.pitch = c.pitch.unwrap_or(s.pitch);
+        }
+        panic!("missed the stationary meal window");
+    }
+
+    #[test]
+    fn stale_full_hud_after_item_change_cannot_skip_either_clock() {
+        let (_, mut s) = receipt_fixture(false);
+        let mut charge = MealCharge::default();
+        assert!(!charge.ready(&s));
+        s.tick = 2;
+        s.millis = 100;
+        assert!(charge.ready(&s));
+        s.inventory[0] = Some(crate::snapshot::Item::new("stone_axe", 1));
+        s.attack_delay = 25.;
+        assert!(!charge.ready(&s));
+        s.tick = 27;
+        s.millis = 1349;
+        assert!(!charge.ready(&s));
+        s.millis = 1350;
+        assert!(charge.ready(&s));
+        s.inventory[0] = Some(crate::snapshot::Item::new("iron_axe", 1));
+        s.attack_delay = 20. / 0.9;
+        assert!(!charge.ready(&s));
+        s.tick += 22;
+        s.millis += 1200;
+        assert!(!charge.ready(&s));
+        s.tick += 1;
+        assert!(charge.ready(&s));
+        s.attack_strength = 0.96;
+        assert!(!charge.ready(&s));
     }
 
     #[test]
