@@ -1,0 +1,326 @@
+//! Compare complete, dry survey legs. Scores are penalties so the sorted
+//! endpoint estimate remains a lower bound for early termination.
+use super::*;
+use crate::blocks::BlockInfo;
+use crate::path::{PathContext, PlanResult, cost};
+use std::{cell::RefCell, collections::HashMap};
+
+// Repeated path searches and sight rays share one observation. Missing cells
+// stay unknown, including when we run out of native reads.
+pub(super) struct View<'a> {
+    world: &'a dyn BlockView,
+    cells: RefCell<HashMap<BlockPos, Option<BlockInfo>>>,
+}
+
+impl<'a> View<'a> {
+    pub(super) fn new(world: &'a dyn BlockView) -> Self {
+        Self {
+            world,
+            cells: RefCell::default(),
+        }
+    }
+}
+
+impl BlockView for View<'_> {
+    fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+        let mut cells = self.cells.borrow_mut();
+        if let Some(b) = cells.get(&p) {
+            return b.clone();
+        }
+        if cells.len() >= 12_000 {
+            return None;
+        }
+        let b = self.world.block(p);
+        cells.insert(p, b.clone());
+        b
+    }
+    fn min_y(&self) -> i32 {
+        self.world.min_y()
+    }
+    fn max_y(&self) -> i32 {
+        self.world.max_y()
+    }
+}
+
+impl Forage {
+    pub(super) fn avoided(&self, p: BlockPos) -> bool {
+        self.last_choice == Some(p) || self.stalled.iter().any(|&(q, _)| q.dist_sqr(p) <= 4)
+    }
+
+    pub(super) fn observe_leg(&mut self, s: &Snapshot) {
+        let origin = s.feet();
+        self.stalled
+            .retain(|&(_, tick)| s.tick >= tick && s.tick - tick < 600);
+        if let Some((from, goal)) = self.pending_leg.take()
+            && self.last_choice == Some(goal)
+            && origin.dist_sqr(goal) > 4
+            && origin.dist_sqr(goal) >= from.dist_sqr(goal)
+        {
+            self.bearing = None;
+            // A solitary exit must become eligible again when the cooldown
+            // expires, even if we never found an alternate leg.
+            self.last_choice = None;
+            self.stalled.push_back((goal, s.tick));
+            if self.stalled.len() > 8 {
+                self.stalled.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn issue_leg(&mut self, origin: BlockPos, goal: BlockPos) -> Option<BlockPos> {
+        self.pending_leg = Some((origin, goal));
+        self.last_choice = Some(goal);
+        Some(goal)
+    }
+}
+
+fn penalty(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ctx: &PathContext<'_>,
+    route: &PlanResult,
+) -> Option<f64> {
+    let end = route.end()?;
+    if !safe_route(s, w, route) {
+        return None;
+    }
+    let origin = s.feet();
+    let delta = end.bottom_center().sub(origin.bottom_center()).horizontal();
+    let distance = delta.horizontal_length();
+    let axis = delta.normalize();
+    let mut retreat = 0.;
+    let mut rise = 0.;
+    let mut fall = 0.;
+    for m in &route.moves {
+        let step = m.to.bottom_center().sub(m.from.bottom_center());
+        retreat += (-step.dot(axis)).max(0.);
+        rise += step.y.max(0.);
+        fall += (-step.y).max(0.);
+    }
+    // Compare travel time beyond an unobstructed leg. Equal-height endpoints
+    // can hide repeated climbs or a switchback around an impassable wall.
+    let pace = if ctx.allow_sprint {
+        cost::SPRINT_ONE_BLOCK
+    } else {
+        cost::WALK_ONE_BLOCK
+    };
+    let excess = (route.cost - distance * pace).max(0.);
+    let mut score = excess + 6. * retreat + 4. * fall + rise * if s.food <= 14 { 12. } else { 5. };
+
+    // A path around a tree is legitimate. Prefer a visible stance with room
+    // to continue when one exists, keeping narrow bridges as a fallback.
+    let eye = end.bottom_center().add(s.eye().sub(s.pos));
+    if !line_of_sight(w, s.eye(), eye) {
+        score += 36.;
+    }
+    let mut exits = Vec::new();
+    ctx.neighbours(end, &mut exits);
+    let mut onward = 0;
+    let mut forward = false;
+    for m in exits {
+        let step = m.to.bottom_center().sub(end.bottom_center());
+        if step.dot(axis) >= 0.
+            && step.horizontal_length() > 0.
+            && safe(w, m.to)
+            && !near_threat(s, m.to.center())
+            && w.block(m.to.down())
+                .is_some_and(|b| !b.id.ends_with("_leaves"))
+        {
+            onward += 1;
+            forward |= step.dot(axis) > 0.25;
+            if onward >= 2 && forward {
+                break;
+            }
+        }
+    }
+    Some(
+        score
+            + match onward {
+                0 => 160.,
+                _ if !forward => 65.,
+                1 => 40.,
+                _ => 0.,
+            },
+    )
+}
+
+// Keep the short-range reserve. After a failed search, try another sector
+// before spending the remaining plans on adjacent points behind the same wall.
+// Both passes use the original sorted lower bounds and share all quotas.
+pub(super) fn choose(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ctx: &PathContext<'_>,
+    candidates: &[(f64, BlockPos)],
+) -> Option<BlockPos> {
+    let origin = s.feet();
+    let mut remaining = [5, 3, 3];
+    let mut blocked: [Vec<Vec3>; 3] = Default::default();
+    let mut deferred = Vec::new();
+    let mut best: Option<(f64, BlockPos)> = None;
+    for retry in [false, true] {
+        let postponed = std::mem::take(&mut deferred);
+        for &(cost, p) in if retry {
+            postponed.as_slice()
+        } else {
+            candidates
+        } {
+            if best.is_some_and(|(score, _)| cost >= score) {
+                break;
+            }
+            let delta = p.bottom_center().sub(origin.bottom_center()).horizontal();
+            let radius = delta.horizontal_length();
+            let tier = if radius > 12. {
+                0
+            } else if radius > 7. {
+                1
+            } else {
+                2
+            };
+            if remaining[tier] == 0 {
+                continue;
+            }
+            let axis = delta.normalize();
+            if !retry && blocked[tier].iter().any(|d| d.dot(axis) > 0.85) {
+                deferred.push((cost, p));
+                continue;
+            }
+            remaining[tier] -= 1;
+            let route = crate::path::plan(ctx, origin, &crate::path::Goal::Block(p), 360);
+            if let Some(extra) = penalty(s, w, ctx, &route) {
+                let score = cost + extra;
+                if best.is_none_or(|(prev, _)| score < prev) {
+                    best = Some((score, p));
+                }
+            } else {
+                blocked[tier].push(axis);
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn compare_complete_routes_across_rotated_obstacles() {
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for distance in [5, 9, 16] {
+                let sim = Sim::new(GridWorld::flat(), Vec3::new(-3.5, 64., 7.5));
+                let s = sim.snapshot();
+                let at = |f, y, side| s.feet().offset(dx * f - dz * side, y, dz * f + dx * side);
+                let preferred = at(distance, 0, 0);
+                let alternative = at(0, 0, distance);
+                let options = [(0., preferred), (2., alternative)];
+                for obstacle in ["open", "wall", "ridge", "blind alley", "bank"] {
+                    let mut w = GridWorld::flat();
+                    match obstacle {
+                        "wall" => {
+                            for y in 0..3 {
+                                w.set(at(distance / 2, y, 0), "stone");
+                            }
+                        }
+                        "ridge" => {
+                            for side in -3..=3 {
+                                w.set(at(distance / 2, 0, side), "stone");
+                            }
+                        }
+                        "blind alley" => {
+                            for side in -1..=1 {
+                                for f in distance..=distance + 1 {
+                                    if f != distance || side != 0 {
+                                        for y in 0..3 {
+                                            w.set(at(f, y, side), "stone");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "bank" => {
+                            for side in -3..=3 {
+                                w.set(at(distance + 1, -1, side), "water");
+                            }
+                        }
+                        _ => {}
+                    }
+                    let ctx = dry_context(&w);
+                    // The old endpoint-only ordering accepted the first complete
+                    // path in all these well-fed cases.
+                    let first = crate::path::plan(
+                        &ctx,
+                        s.feet(),
+                        &crate::path::Goal::Block(preferred),
+                        360,
+                    );
+                    assert!(safe_route(&s, &w, &first), "{obstacle} {preferred:?}");
+                    let expected = if obstacle == "open" {
+                        preferred
+                    } else {
+                        alternative
+                    };
+                    assert_eq!(
+                        choose(&s, &w, &ctx, &options),
+                        Some(expected),
+                        "{obstacle} {preferred:?}"
+                    );
+                    assert_eq!(choose(&s, &w, &ctx, &options[..1]), Some(preferred));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_sector_cannot_spend_every_plan_or_hide_a_short_approach() {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let s = sim.snapshot();
+        let mut w = sim.world;
+        for z in -32..=32 {
+            w.set(s.feet().offset(7, -1, z), "water");
+        }
+        let ctx = dry_context(&w);
+        let mut options: Vec<_> = [-6, -3, 0, 3, 6]
+            .into_iter()
+            .map(|z| (0., s.feet().offset(15, 0, z)))
+            .collect();
+        let near = s.feet().offset(5, 0, 0);
+        let far = s.feet().offset(0, 0, 16);
+        options.push((10., near));
+        assert_eq!(choose(&s, &w, &ctx, &options), Some(near));
+        options.insert(5, (5., far));
+        assert_eq!(choose(&s, &w, &ctx, &options), Some(far));
+    }
+
+    #[test]
+    fn read_limit_keeps_cached_cells_and_treats_new_cells_as_unknown() {
+        let w = GridWorld::flat();
+        let view = View::new(&w);
+        for i in 0..12_000 {
+            assert!(view.block(BlockPos::new(i % 120, 64, i / 120)).is_some());
+        }
+        assert!(view.block(BlockPos::new(0, 64, 0)).is_some());
+        assert!(view.block(BlockPos::new(0, 64, 100)).is_none());
+    }
+
+    #[test]
+    fn stalled_neighborhood_expires_and_partial_progress_is_not_failure() {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        let mut f = Forage::default();
+        let start = s.feet();
+        let first = start.offset(14, 0, 0);
+        let second = start.offset(0, 0, 14);
+        assert_eq!(f.issue_leg(start, first), Some(first));
+        f.observe_leg(&s);
+        assert_eq!(f.issue_leg(start, second), Some(second));
+        s.pos = start.offset(0, 0, 3).bottom_center();
+        f.observe_leg(&s);
+        assert!(f.avoided(first.offset(1, 0, 0)));
+        assert!(!f.avoided(second.offset(1, 0, 0)));
+        s.tick += 600;
+        f.observe_leg(&s);
+        assert!(!f.avoided(first));
+    }
+}

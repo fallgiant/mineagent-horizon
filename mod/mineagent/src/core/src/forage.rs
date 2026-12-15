@@ -12,6 +12,7 @@ use crate::{
 
 mod desert;
 mod fields;
+mod frontier;
 mod trees;
 
 type Action = (String, Json);
@@ -20,7 +21,8 @@ type Action = (String, Json);
 pub struct Forage {
     source: Option<Source>,
     desert: desert::Survey,
-    previous_origin: Option<BlockPos>,
+    pending_leg: Option<(BlockPos, BlockPos)>,
+    stalled: std::collections::VecDeque<(BlockPos, u64)>,
     surveys: std::collections::VecDeque<BlockPos>,
     survey_dimension: String,
     last_choice: Option<BlockPos>,
@@ -416,7 +418,8 @@ impl Forage {
             self.survey_dimension.clone_from(&s.dimension);
             self.surveys.clear();
             self.desert = desert::Survey::default();
-            self.previous_origin = None;
+            self.pending_leg = None;
+            self.stalled.clear();
             self.last_choice = None;
             self.bearing = None;
         }
@@ -457,7 +460,7 @@ impl Forage {
                     continue;
                 }
                 queue.push_back(q);
-                if self.last_choice == Some(q)
+                if self.avoided(q)
                     || self.surveys.iter().any(|v| *v == q || (!climbing && v.dist_sqr(q) <= 4))
                     || w.block(q.down()).is_none_or(|b| b.id.ends_with("_leaves"))
                 {
@@ -494,26 +497,28 @@ impl Forage {
             return None;
         }
         self.record_survey(s);
+        self.observe_leg(s);
+        let w = &frontier::View::new(w);
         // A high cave ceiling can look like open sky at the sampled endpoint.
         // Leave excavation to the campaign and only offer rising dry walks here.
         if origin.y < 48 || roofed(w, origin) {
             let q = self.local_leg(s, w, span, true)?;
-            self.last_choice = Some(q);
-            return Some(q);
+            return self.issue_leg(origin, q);
         }
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
-        let previous = self.previous_origin.replace(origin);
-        if desert && let Some(q) = self.desert.leg(s, w, span, &self.surveys) {
-            self.last_choice = Some(q);
+        if desert
+            && let Some(q) = self.desert.leg(s, w, span, &self.surveys)
+            && !self.avoided(q)
+        {
             self.bearing = Some(q.bottom_center().sub(origin.bottom_center()).horizontal().normalize());
-            return Some(q);
+            return self.issue_leg(origin, q);
         }
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
         let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
-        let herd = s
+        let mut herd = s
             .entities
             .iter()
             .filter(|e| {
@@ -526,18 +531,12 @@ impl Forage {
                     && !near_threat(s, e.pos)
                     && !s.players.iter().any(|(id, _)| same_id(id, &e.uuid))
             })
-            .min_by_key(|e| e.pos.block().dist_sqr(origin))
+            .collect::<Vec<_>>();
+        herd.sort_by_key(|e| e.pos.block().dist_sqr(origin));
+        let herd = herd.into_iter().take(4)
+            .find(|e| line_of_sight(w, s.eye(), e.eye()))
             .map(|e| e.pos);
-        // Hold the original bearing through switchbacks and short legs.
-        // Replacing it with every local detour can trace a loop around a ridge.
-        // The campaign periodically interrupts a long leg to resurvey.
-        // Keep the bearing when we are still making progress toward it.
-        let partial = previous.is_some_and(|prev| {
-            self.last_choice.is_some_and(|p| origin.dist_sqr(p) < prev.dist_sqr(p))
-        });
-        if !partial && self.last_choice.is_some_and(|p| p.dist_sqr(origin) > 4) {
-            self.bearing = None;
-        }
+        // Interrupted legs keep their bearing while still making progress.
         let direction = self.bearing;
         let heading_angle = if let Some(d) = direction {
             d.z.atan2(d.x)
@@ -573,7 +572,7 @@ impl Forage {
                 let dz = (angle.sin() * r).round() as i32;
                 for dy in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7] {
                     let p = origin.offset(dx, dy, dz);
-                    if !safe(w, p) || near_threat(s, p.center()) || self.last_choice == Some(p) {
+                    if !safe(w, p) || near_threat(s, p.center()) || self.avoided(p) {
                         continue;
                     }
                     let Some(floor) = w.block(p.down()) else {
@@ -606,7 +605,9 @@ impl Forage {
                     } else if green_ahead {
                         cost -= 115.;
                     }
-                    candidates.push((cost, p));
+                    if !candidates.iter().any(|&(_, q)| q == p) {
+                        candidates.push((cost, p));
+                    }
                     break;
                 }
             }
@@ -616,42 +617,12 @@ impl Forage {
         if desert || s.food <= 14 {
             ctx.allow_sprint = false;
         }
-        // Reserve checks for shorter legs. A narrow dune or loaded edge
-        // may have no path to any of the highly scored distant waypoints.
-        let mut checked = [0u8; 3];
-        let mut best: Option<(f64, BlockPos)> = None;
-        for (cost, p) in candidates {
-            if best.is_some_and(|(score, _)| cost >= score) {
-                break;
-            }
-            let radius = p.bottom_center().sub(origin.bottom_center()).horizontal_length();
-            let tier = if radius > 12. {
-                0
-            } else if radius > 7. {
-                1
-            } else {
-                2
-            };
-            if checked[tier] >= [5, 3, 3][tier] {
-                continue;
-            }
-            checked[tier] += 1;
-            let path = crate::path::plan(&ctx, origin, &crate::path::Goal::Block(p), 360);
-            if safe_route(s, w, &path) {
-                // A ridge between two level endpoints still costs hunger.
-                let jumps = path.moves.iter().filter(|m| m.to.y > m.from.y).count();
-                let score = cost + if s.food <= 14 { 12. * jumps as f64 } else { 0. };
-                if best.is_none_or(|(prev, _)| score < prev) {
-                    best = Some((score, p));
-                }
-            }
-        }
-        let p = best.map(|(_, p)| p).or_else(|| self.local_leg(s, w, span, false))?;
+        let p = frontier::choose(s, w, &ctx, &candidates)
+            .or_else(|| self.local_leg(s, w, span, false))?;
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
-        self.last_choice = Some(p);
-        Some(p)
+        self.issue_leg(origin, p)
     }
 
     fn remember(&mut self, s: &Snapshot, at: Vec3, animal: Option<String>, food_drop: &'static str) {
