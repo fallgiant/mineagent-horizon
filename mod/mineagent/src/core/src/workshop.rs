@@ -118,7 +118,8 @@ fn available(s: &Snapshot) -> BTreeMap<String, u32> {
         *m.entry(normalize(&it.id)).or_insert(0) += it.count;
     }
     if let Some(menu) = s.menu.as_ref().filter(|m| m.is_crafting()) {
-        for i in 1..menu.container.min(10) {
+        let cells = if menu.kind == "inventory" { 4 } else { 9 };
+        for i in 1..=cells {
             if let Some(it) = menu.slot(i) {
                 *m.entry(normalize(&it.id)).or_insert(0) += it.count;
             }
@@ -146,6 +147,54 @@ pub fn find_recipe<'a>(s: &'a Snapshot, item: &str) -> Option<&'a RecipeInfo> {
     let want = normalize(item);
     let have = available(s);
     s.recipes.iter().filter(|r| normalize(&r.result) == want).max_by_key(|r| (can_craft(r, &have), r.fits_2x2(), std::cmp::Reverse(r.id.clone())))
+}
+
+/// The SDK omits blank cells. Only reconstruct sparse patterns with known layouts.
+/// Plan the entire craft before touching the cursor, using menu indices throughout.
+fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
+    let stride = match menu.kind.as_str() {
+        "inventory" => 2,
+        "minecraft:crafting" => 3,
+        _ => return None,
+    };
+    let cells = stride * stride;
+    if menu.carried.is_some() || menu.container <= cells || (0..=cells).any(|i| menu.slot(i).is_some()) {
+        return None;
+    }
+    let n = recipe.ingredients.len();
+    let (w, h) = (recipe.width as usize, recipe.height as usize);
+    let targets: Vec<usize> = match (w, h, n) {
+        (_, _, 0) => return None,
+        (0, 0, _) if n <= cells => (1..=n).collect(),
+        _ if w <= stride && h <= stride && w * h == n =>
+            (0..n).map(|i| 1 + i / w * stride + i % w).collect(),
+        (3, 3, 8) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:chest" | "minecraft:furnace") =>
+            vec![1, 2, 3, 4, 6, 7, 8, 9],
+        _ => return None,
+    };
+    let mut sources: Vec<_> = (menu.container..menu.container + 36).filter_map(|slot| {
+        let it = menu.slot(slot)?;
+        Some((slot, normalize(&it.id), it.count, Vec::new()))
+    }).collect();
+    for (target, options) in targets.into_iter().zip(&recipe.ingredients) {
+        let source = sources.iter_mut()
+            .filter(|(_, id, count, _)| *count > 0 && options.iter().any(|o| normalize(o) == *id))
+            .max_by_key(|(_, _, count, _)| *count)?;
+        source.2 -= 1;
+        source.3.push(target);
+    }
+    let mut ops = Vec::new();
+    for (slot, _, remaining, targets) in sources {
+        if targets.is_empty() {
+            continue;
+        }
+        ops.push(InvOp::ClickMenu { slot, right: false });
+        ops.extend(targets.into_iter().map(|slot| InvOp::ClickMenu { slot, right: true }));
+        if remaining > 0 {
+            ops.push(InvOp::ClickMenu { slot, right: false });
+        }
+    }
+    Some(ops)
 }
 
 // ------------------------------------------------------------------ one-shot clicks
@@ -400,7 +449,6 @@ impl StationJob {
         let recoverable = self.op == Operation::Smelt
             && !self.cleaning
             && !reason.starts_with("server_refused")
-            && reason != "furnace_occupied_contents_preserved"
             && reason != "local_player_dead"
             && !reason.starts_with("inventory_full")
             && (self.loaded || self.placed && self.pos.is_some_and(|p| block_is(world, p, &self.station)))
@@ -607,15 +655,9 @@ impl StationJob {
                     self.enter("locating");
                     return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
                 }
-                let step = self.fail(s, world, ledger, "furnace_occupied_contents_preserved");
-                return match step {
-                    Step::Done(ok, r) => {
-                        // Close the screen on the way out; the job is done either way.
-                        let _ = ok;
-                        Step::Done(false, r)
-                    }
-                    other => other,
-                };
+                self.failure = Some("furnace_occupied_contents_preserved".into());
+                self.enter("closing");
+                return Step::Wait;
             }
             self.loaded = true;
         }
@@ -911,10 +953,6 @@ impl CraftJob {
         if self.ticks > 2200 {
             return self.wrap_up(s, ledger, Some("crafting_timeout"));
         }
-        if s.action_errors.iter().any(|e| e.starts_with("place_recipe")) {
-            let e = s.action_errors.iter().find(|e| e.starts_with("place_recipe")).cloned().unwrap();
-            return self.wrap_up(s, ledger, Some(&format!("recipe_not_in_book: {e}")));
-        }
         let (item, want) = self.queue[self.index].clone();
         let gained = s.count(&item).saturating_sub(self.start_count);
         if gained >= want {
@@ -952,6 +990,29 @@ impl CraftJob {
         if !menu.is_crafting() {
             self.enter("closing_unrelated_container");
             return Step::Run(Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        }
+        if let Some(e) = s.action_errors.iter().find(|e| e.starts_with("place_recipe")) {
+            if self.phase == "awaiting_recipe_result"
+                && *e == format!("place_recipe: {} is absent from the recipe book", recipe.id)
+                && let Some(inventory) = manual_recipe(&menu, &recipe)
+            {
+                self.enter("placing_ingredients");
+                return Step::Run(Controls { inventory, active: true, ..Controls::idle() });
+            }
+            return self.wrap_up(s, ledger, Some(&format!("recipe_not_in_book: {e}")));
+        }
+        if self.phase == "placing_ingredients" {
+            if let Some(e) = s.action_errors.iter().find(|e| e.starts_with("inventory:")) {
+                return self.wrap_up(s, ledger, Some(e));
+            }
+            // The adapter drains one click per tick. Intermediate patterns can have
+            // their own outputs, and surplus ingredients must return to the source.
+            if menu.carried.is_some() || !menu.slot(0).is_some_and(|r| normalize(&r.id) == item) {
+                if self.since() > 80 {
+                    return self.wrap_up(s, ledger, Some(&format!("manual_crafting_timeout: {item}")));
+                }
+                return Step::Wait;
+            }
         }
         if let Some(result) = menu.slot(0).filter(|r| normalize(&r.id) == item) {
             if !can_accept(s, result) {
@@ -1523,6 +1584,50 @@ mod tests {
     }
 
     #[test]
+    fn manual_chest_uses_exact_stacks_and_never_overwrites_a_grid() {
+        let mut b = Bench::new();
+        b.screen = Some(Screen::Table);
+        let p = "minecraft:oak_planks";
+        let chest = recipe("minecraft:chest", "minecraft:chest", 1, &[p; 8], 3, 3);
+        b.sim.give(0, p, 8);
+        let mut menu = b.menu().unwrap();
+        let clicks = manual_recipe(&menu, &chest).unwrap();
+        assert_eq!(clicks.len(), 9);
+        assert_eq!(clicks.last(), Some(&InvOp::ClickMenu { slot: 9, right: true }));
+        menu.slots[5] = Some(Item::new(p, 1));
+        assert!(manual_recipe(&menu, &chest).is_none());
+        menu.slots[5] = None;
+        menu.carried = Some(Item::new(p, 1));
+        assert!(manual_recipe(&menu, &chest).is_none());
+    }
+
+    #[test]
+    fn missing_book_entry_fills_chest_ring_and_waits_for_cursor_return() {
+        let mut b = Bench::new();
+        let planks = "minecraft:oak_planks";
+        let chest = "minecraft:chest";
+        b.recipes = Arc::new(vec![recipe(chest, chest, 1, &[planks; 8], 3, 3)]);
+        b.sim.give(0, planks, 10);
+        b.screen = Some(Screen::Table);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::obj().with("item", chest)).unwrap();
+        let first = ws.tick(&b.snapshot(), &b.sim.world).controls.unwrap();
+        assert!(matches!(first.actions.as_slice(), [Action::PlaceRecipe { .. }]));
+        b.errors.push("place_recipe: minecraft:chest is absent from the recipe book".into());
+        let clicks = ws.tick(&b.snapshot(), &b.sim.world).controls.unwrap().inventory;
+        let pickup = InvOp::ClickMenu { slot: 37, right: false };
+        assert_eq!(clicks.first(), Some(&pickup));
+        assert_eq!(clicks.last(), Some(&pickup));
+        assert_eq!(clicks[1..clicks.len()-1], [1, 2, 3, 4, 6, 7, 8, 9].map(|slot| InvOp::ClickMenu { slot, right: true }));
+        let mut s = b.snapshot();
+        s.menu.as_mut().unwrap().slots[0] = Some(Item::new(chest, 1));
+        s.menu.as_mut().unwrap().carried = Some(Item::new(planks, 2));
+        assert!(ws.tick(&s, &b.sim.world).controls.is_none());
+        s.menu.as_mut().unwrap().carried = None;
+        assert_eq!(ws.tick(&s, &b.sim.world).controls.unwrap().inventory, [InvOp::QuickMoveMenu { slot: 0 }]);
+    }
+
+    #[test]
     fn places_a_table_crafts_and_picks_the_table_back_up() {
         let mut b = Bench::new();
         b.sim.give(0, "minecraft:oak_planks", 3);
@@ -1598,6 +1703,7 @@ mod tests {
         let (ok, r) = b.run(&mut ws, 400);
         assert!(!ok);
         assert_eq!(r.s("failure"), Some("furnace_occupied_contents_preserved"));
+        assert!(b.screen.is_none(), "occupied furnace must close before failure");
         assert_eq!(b.furnaces[&p].0[0].as_ref().map(|i| i.count), Some(3));
         assert_eq!(b.snapshot().count("minecraft:raw_iron"), 1);
         assert_eq!(b.sim.world.state(p), "minecraft:furnace[facing=north,lit=false]");
