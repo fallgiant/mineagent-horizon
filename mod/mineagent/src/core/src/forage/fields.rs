@@ -143,6 +143,67 @@ impl Forage {
         self.source_waypoint(s, w, true)
     }
 
+    // The local gather rejects falling support below the player. On a
+    // stacked beach it may be possible to stand beside the top gravel
+    // instead. The normal long-range survey deliberately skips this sphere.
+    // No permission to cut here. Return one verified lower stance, then
+    // let the pinned gather recheck the actual face and remaining stack.
+    fn gravel_shelf(&self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        let origin = s.feet();
+        if s.creative || s.gliding || s.on_fire || s.screen_open || s.vehicle.is_some()
+            || s.hurt_time > 0 || s.food <= 6 || s.health <= 10. || near_threat(s,s.pos)
+            || s.count("flint") > 0 || s.count("flint_and_steel") > 0
+        { return None; }
+        let view = frontier::View::new(w);
+        let w = &view;
+        let mut faces = Vec::new();
+        for dy in [-1,-2] {
+            for x in -5..=5 {
+                for z in -5..=5 {
+                    let p = origin.offset(x,dy,z);
+                    if origin.dist_sqr(p) <= 36
+                        && w.block(p).is_some_and(|b| b.id == "gravel" && b.breakable()
+                            && !b.avoid_break && !b.dangerous && b.fluid == Fluid::None)
+                        && w.block(p.down()).is_some_and(|b| b.id=="gravel" || sand(&b.id))
+                        && w.block(p.up()).is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+                    {
+                        faces.push((origin.dist_sqr(p),p));
+                    }
+                }
+            }
+        }
+        faces.sort_unstable();
+        let mut stands = Vec::new();
+        for (_,p) in faces.into_iter().take(24) {
+            if !harvestable(w,p,true) || near_threat(s,p.center())
+                || !line_of_sight(w,s.eye(),p.up().bottom_center())
+            { continue; }
+            for (dx,dz) in SIDES {
+                let q=p.offset(dx,0,dz);
+                if self.last_choice == Some(q) || self.surveys.contains(&q)
+                    || !safe(w,q) || near_threat(s,q.center())
+                    || !w.block(q.down()).is_some_and(|b| b.full() && !b.falls && !b.unsafe_floor && !b.dangerous)
+                    || interact::exposed_hit(w,q.bottom_center().add(s.eye().sub(s.pos)),p).is_none()
+                {continue;}
+                stands.push(Goal::Block(q));
+            }
+        }
+        if stands.is_empty() {return None;}
+        let mut ctx=dry_context(w);
+        ctx.allow_sprint=false;
+        let walk = |from,to:&Goal| {
+            let path=path::plan(&ctx,from,to,192);
+            path.end().filter(|&end| to.is_in_goal(end) && path.moves.len()<=8
+                && safe_route(s,w,&path) && path.moves.iter().all(|m|
+                    m.to.y>=origin.y-2 && m.to.y<=origin.y && m.place.is_none() && m.breaks.is_empty()
+                    && matches!(m.kind,path::MoveKind::Traverse | path::MoveKind::Diagonal
+                        | path::MoveKind::Ascend | path::MoveKind::Descend)))
+        };
+        let q=walk(origin,&Goal::Any(stands))?;
+        walk(q,&Goal::Block(origin))?;
+        Some(q)
+    }
+
     /// No gravel sighting or remembered deposit. Look for a *survey*
     /// stance, without turning landscape clues into a mining target.
     pub(crate) fn gravel_valley(
@@ -252,6 +313,10 @@ impl Forage {
             return None;
         }
         self.record_survey(s);
+        if gravel && let Some(q)=self.gravel_shelf(s,w) {
+            self.last_choice=Some(q);
+            return Some(q);
+        }
         let ctx = dry_context(w);
         for p in sightings(s, w, gravel) {
             // Don't keep returning to a field the local planner passed over.
@@ -434,6 +499,46 @@ mod tests {
             Some(&Json::from(p.arr())),
             "{plan}"
         );
+    }
+
+    #[test]
+    fn local_stacked_beach_uses_a_dry_side_step_then_hands_off_to_real_gather() {
+        for sign in [-1,1] {
+            let (mut s,mut w)=fixture();
+            let p=s.feet().offset(4*sign,-1,0);
+            let shelf=p.offset(-sign,0,0);
+            w.set(p,"gravel");
+            w.set(p.down(),"gravel");
+            w.set(shelf,"air");
+            let args=Json::obj().with("goal","resource").with("item","flint")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let events=EventStore::new("shelf".into());
+            let before=progression::plan(&s,&w,&events,&args);
+            assert_eq!(before.get("next").unwrap().s("kind"),Some("scout"),"{before}");
+            let mut f=Forage::default();
+            assert_eq!(f.gravel_waypoint(&s,&w),Some(shelf));
+            assert_eq!(f.gravel_waypoint(&s,&w),None);
+            s.pos=shelf.bottom_center();
+            let after=progression::plan(&s,&w,&events,&args);
+            assert_eq!(after.get("next").unwrap().get("observedAt"),Some(&Json::from(p.arr())),"{after}");
+        }
+    }
+
+    #[test]
+    fn local_shelf_rejects_wet_suspended_hidden_and_unsafe_gravel() {
+        let (s,mut w)=fixture();
+        let p=s.feet().offset(4,-1,0);
+        let shelf=p.offset(-1,0,0);
+        w.set(p,"gravel");
+        w.set(p.down(),"gravel");
+        w.set(shelf,"air");
+        for (q,id) in [(p.up(),"water"), (p.offset(1,0,0),"water"),
+            (p.down().down(),"air"),(shelf.down(),"gravel"),(shelf,"lava"),
+            (s.feet().offset(2,0,0),"stone")] {
+            let mut bad=w.clone();
+            bad.set(q,id);
+            assert_eq!(Forage::default().gravel_waypoint(&s,&bad),None,"{q:?} {id}");
+        }
     }
 
     #[test]
