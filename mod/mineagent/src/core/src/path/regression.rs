@@ -531,3 +531,35 @@ fn revalidates_landing_clearance_and_sprint_before_launch() {
         assert_eq!(nav.last_reason.as_deref(), Some("terrain_changed"));
     }
 }
+
+#[test]
+fn straight_back_strafe_has_no_sideways_component_and_falls_back_on_drift() {
+    use crate::geom::{view_vector, wrap_degrees, yaw_of};
+    use crate::snapshot::Controls;
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let mut w = GridWorld::flat();
+        w.ground = 62;
+        w.set(p(0, 0).down(), "stone");
+        let mut sim = Sim::new(w, p(0, 0).bottom_center());
+        sim.give(0, "cobblestone", 6);
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(p(6 * x, 6 * z)), NavSettings { max_fall: 0, ..walk_only_with_place() });
+        let mut s = sim.snapshot();
+        let c = nav.tick(&s, &sim.world);
+        let axis = Vec3::new(x as f64, 0., z as f64);
+        let yaw = c.yaw.unwrap();
+        assert_eq!(wrap_degrees(yaw - yaw_of(axis.scale(-1.))).abs(), 45.);
+        assert_eq!(c.forward, -1.);
+        assert_eq!(c.strafe, (x + z) as f32);
+        let dir = view_vector(yaw, 0.).scale(-1.).add(view_vector(yaw - 90., 0.).scale(c.strafe as f64));
+        assert!(dir.normalize().dot(axis) > 0.999);
+        s.pos = s.pos.add(axis.scale(0.43));
+        let mut edge = Controls::idle();
+        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut edge, true));
+        assert!(edge.sneak && edge.strafe != 0.);
+        s.pos = s.pos.add(Vec3::new(-axis.z, 0., axis.x).scale(0.25));
+        let mut drift = Controls::idle();
+        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut drift, true));
+        assert!(drift.sneak && drift.strafe == 0.);
+    }
+}

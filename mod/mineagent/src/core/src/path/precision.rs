@@ -74,7 +74,7 @@ pub(super) fn climb(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Contr
 /// A bridge is always extended from a face-sharing support. On a diagonal
 /// route the previous edge is off-axis, so steer straight to the next
 /// click position instead of centering and doing two right-angle turns.
-pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls) -> bool {
+pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -> bool {
     use crate::geom::look_angles;
     use crate::snapshot::Crosshair;
     let delta = m.to.bottom_center().sub(m.from.bottom_center());
@@ -84,6 +84,23 @@ pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls) -> bool {
     c.sneak = true;
     if !s.on_ground || s.in_water {
         return false;
+    }
+    if straight && side.horizontal_length() < 0.145 && s.vel.horizontal_length() <= 0.32 {
+        // Back and left/right cancel the lateral component at 45°. Keep
+        // the same yaw while extending the bridge. The side hit travels
+        // across the face as we approach the sneak limit.
+        let strafe = if delta.x + delta.z > 0.0 { 1.0 } else { -1.0 };
+        c.yaw = Some(wrap_degrees(yaw_of(delta.scale(-1.0)) - strafe * 45.0));
+        c.forward = -1.0;
+        c.strafe = strafe;
+        let outward = s.vel.dot(delta).max(0.0);
+        c.sneak = along >= 0.29 || along + outward >= 0.42;
+        let edge = (along - 0.5).clamp(0.08, 0.29);
+        let drop = s.eye().y - m.from.y as f64 + 0.52;
+        c.pitch = Some(drop.atan2(edge * std::f64::consts::SQRT_2).to_degrees() as f32);
+        return along >= 0.58
+            && matches!(s.crosshair, Some(Crosshair::Block {pos, face})
+            if pos == m.from.down() && face == [m.to.x-m.from.x, 0, m.to.z-m.from.z]);
     }
     if along < 0.58 || side.horizontal_length() > 0.38 {
         // Uncrouch only for the supported portion of the stride. Leave

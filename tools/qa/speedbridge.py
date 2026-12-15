@@ -15,6 +15,8 @@ CASES = {
     "diagonal_ne": ((-4, 2, 4), (4, 2, -4)),
     "straight_e": ((-6, 2, 0), (6, 2, 0)),
     "straight_w": ((6, 2, 0), (-6, 2, 0)),
+    "straight_s": ((0, 2, -6), (0, 2, 6)),
+    "straight_n": ((0, 2, 6), (0, 2, -6)),
     "tower": ((0, 0, 0), (0, 6, 0)),
 }
 
@@ -53,6 +55,14 @@ def trial(log, start, end):
     placed = status.get("blocksPlaced", 0)
     log.update(status=status, placed=placed, seconds=round(seconds, 3), end=final["block_pos"],
                blocksPerSecond=round(placed/seconds, 3), inventory=counts())
+    if log["case"].startswith("straight_"):
+        left = log["case"] in ("straight_e", "straight_s")
+        used, opposite = (status["bridgeLeftTicks"], status["bridgeRightTicks"])
+        if not left:
+            used, opposite = opposite, used
+        log.update(keys="S+A" if left else "S+D", angledTicks=used,
+                   baselineBps=2.353, percentChange=round((placed/seconds/2.353-1)*100, 1))
+        check(used >= n and not opposite, "expected 45-degree strafe inputs")
     check(log["falls"] == 0 and min(log["lowHealth"], final["health"]) == 20, "fell or took damage")
     check(status.get("state") == "arrived" and log["end"] == target, "did not arrive")
     check(placed == n and log["inventory"] == {"cobblestone": 2}, "scaffold count or reserve mismatch")

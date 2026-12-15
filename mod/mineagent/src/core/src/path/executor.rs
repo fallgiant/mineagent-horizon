@@ -77,6 +77,8 @@ pub struct Navigator {
     pending_block: Option<Phase>,
     pub blocks_broken: u64,
     pub blocks_placed: u64,
+    bridge_left_ticks: u64,
+    bridge_right_ticks: u64,
     pub last_reason: Option<String>,
     failed_edges: Vec<FailedEdge>,
     planned_danger: Vec<Danger>,
@@ -103,6 +105,8 @@ impl Default for Navigator {
             pending_block: None,
             blocks_broken: 0,
             blocks_placed: 0,
+            bridge_left_ticks: 0,
+            bridge_right_ticks: 0,
             last_reason: None,
             failed_edges: Vec::new(),
             planned_danger: Vec::new(),
@@ -156,6 +160,8 @@ impl Navigator {
             .with("avoidHostiles", self.settings.avoid_hostiles)
             .with("blocksBroken", self.blocks_broken)
             .with("blocksPlaced", self.blocks_placed)
+            .with("bridgeLeftTicks", self.bridge_left_ticks)
+            .with("bridgeRightTicks", self.bridge_right_ticks)
             .with("next", self.moves.get(self.index).map(|m| Json::obj().with("kind", m.kind.name()).with("to", m.to.arr())))
             .with("lastPlan", self.last_plan.clone())
             .with("lastReason", self.last_reason.clone())
@@ -450,7 +456,17 @@ impl Navigator {
                 }
             }
             MoveKind::Bridge => {
-                if super::precision::bridge(s, m, c) && s.tick > self.place_attempt_tick + 3 {
+                // Only use diagonal keys on a straight run. Retain the
+                // face-center approach if drift or a missed click stalls it.
+                let parallel = |n: &Move| n.kind == MoveKind::Bridge && n.to.x - n.from.x == m.to.x - m.from.x
+                    && n.to.z - n.from.z == m.to.z - m.from.z;
+                let straight = (self.moves.get(self.index+1).is_some_and(parallel)
+                    || self.index > 0 && parallel(&self.moves[self.index-1]))
+                    && s.tick.saturating_sub(self.progress_tick) < 12;
+                let ready = super::precision::bridge(s, m, c, straight);
+                if c.strafe > 0.0 { self.bridge_left_ticks += 1; }
+                if c.strafe < 0.0 { self.bridge_right_ticks += 1; }
+                if ready && s.tick > self.place_attempt_tick + 3 {
                     c.use_click = true;
                     self.place_attempt_tick = s.tick;
                     self.pending_block = Some(Phase::Place(p));
