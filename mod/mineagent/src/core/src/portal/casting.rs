@@ -119,7 +119,7 @@ struct Site {
     stand: BlockPos,
 }
 
-fn choose(s: &Snapshot, w: &dyn BlockView, water: bool) -> Option<Site> {
+fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<&Json>) -> Option<Site> {
     if !safe(s) || !s.on_ground || s.in_water {
         return None;
     }
@@ -134,6 +134,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool) -> Option<Site> {
                     || best.is_some_and(|(score, _)| score <= cost)
                     || !source(w, p, water)
                     || !clear(w, p.up())
+                    || pinned.is_some_and(|target| target != &Json::from(p.arr()))
                 {
                     continue;
                 }
@@ -170,7 +171,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool) -> Option<Site> {
 
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     let water = !carried(s, "water_bucket");
-    let site = choose(s, w, water)?;
+    let site = choose(s, w, water, None)?;
     Some(
         Json::obj()
             .with("kind", "cast_obsidian")
@@ -206,7 +207,11 @@ fn select(item: &str) -> Step {
 impl Casting {
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         let water = plan.s("operation") == Some("fill_bucket");
-        let site = choose(s, w, water)?;
+        // One last walking tick can change the nearest source between the
+        // survey and handoff. Recheck the exact planned water cell from
+        // the current footing, never substitute another source or lava pour.
+        let pinned = if water { Some(plan.get("observedAt")?) } else { None };
+        let site = choose(s, w, water, pinned)?;
         if plan.get("observedAt") != Some(&Json::from(site.source.arr()))
             || self.failed.is_some_and(|(p, t)| p == site.source && s.tick < t)
             || !carried(s, if water { "bucket" } else { "water_bucket" })
@@ -316,8 +321,13 @@ impl Run {
                 return Some(("world.use_block".into(), args));
             }
         } else {
-            if !s.on_ground || s.in_water || s.feet() != self.site.stand {
+            if !s.on_ground || s.in_water || !dry(w, s.feet()) || s.feet().dist_sqr(self.site.stand) > 1 {
                 return None;
+            }
+            // Arrival momentum may carry us one cell along the bank.
+            // Settle before confirming the live source ray below.
+            if s.vel.horizontal_length() > 0.07 {
+                return Some(wait());
             }
             p
         };
@@ -459,6 +469,30 @@ mod tests {
         assert_ne!(plan(&sim, &goal()).s("kind"), Some("cast_obsidian"));
         sim.give(0, "iron_pickaxe", 1);
         assert_ne!(plan(&sim, &goal()).s("kind"), Some("cast_obsidian"));
+    }
+
+    #[test]
+    fn approaching_a_bank_preserves_the_observed_water_even_when_the_nearest_source_changes() {
+        let mut sim = setup();
+        let source = BlockPos::new(-2, 63, 0);
+        sim.world.set(source.offset(0, 0, 1), "water");
+        let plan = hint(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(plan.get("observedAt"), Some(&Json::from(source.arr())));
+        sim.pos.z += 1.;
+        sim.selected = 3;
+        let mut s = sim.snapshot();
+        assert_ne!(hint(&s, &sim.world).unwrap().get("observedAt"), plan.get("observedAt"));
+        s.vel.z = 0.1;
+        let mut casting = Casting::default();
+        assert_eq!(casting.start(&s, &sim.world, &plan).unwrap().0, "game.get_state");
+        s.pos.x -= 1.;
+        s.vel.z = 0.;
+        let (tool, aim) = casting.resume(&s, &sim.world).unwrap();
+        assert_eq!(tool, "player.look");
+        assert_eq!(aim.f("z"), Some(0.5));
+        sim.world.set(source, "air");
+        assert!(casting.resume(&s, &sim.world).is_none());
+        assert!(Casting::default().start(&s, &sim.world, &plan).is_none());
     }
 
     #[test]
