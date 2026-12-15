@@ -9,6 +9,37 @@ def damage(hits):
     return dict(ok=True,players=[dict(name='host',hurts=hits,attacks=[dict(target='private')])])
 
 
+class CycleSetup(unittest.TestCase):
+    def test_iron_requires_cycle_before_any_control(self):
+        with patch.object(arena, 'verify') as verify:
+            with self.assertRaisesRegex(RuntimeError, 'requires --bed-cycle'):
+                arena.setup('session', iron_kit=True)
+            verify.assert_not_called()
+
+    def test_cycle_equipment_and_server_receipt(self):
+        for iron, material, beds in ((False, 'diamond', 8), (True, 'iron', 6)):
+            armor = {slot:material+'_'+part for slot,part in
+                     dict(head='helmet', chest='chestplate', legs='leggings', feet='boots').items()}
+            hotbar = [(material+'_sword',1), ('bow',1), (material+'_pickaxe',1), ('water_bucket',1),
+                      ('cooked_beef',48), ('cobblestone',64), ('cobblestone',64), ('white_bed',1), ('shield',1)]
+            inventory = dict(armor=[dict(part=slot,item='minecraft:'+item) for slot,item in armor.items()],
+                             hotbar=[dict(item='minecraft:'+item,count=n) for item,n in hotbar])
+            stock = dict(hotbar, white_bed=beds, arrow=192, cobblestone=128)
+            stock.update(dict.fromkeys(armor.values(),1))
+            state = dict(gamemode='survival', player=dict(health=20, food=20, effects=[], block_pos=[100,49,0]))
+            def command(text):
+                return dict(ok=True, chat=['The difficulty is Normal' if text=='difficulty' else 'spawn true'])
+            with patch.multiple(arena, verify=Mock(return_value=state), cmd=Mock(side_effect=command),
+                                expect=Mock(), until=Mock(), server_items=Mock(), emit=Mock(),
+                                counts=Mock(return_value=stock), ctl=Mock(return_value=inventory)):
+                arena.setup('session', True, iron)
+                arena.server_items.assert_called_once_with('white_bed', beds)
+                arena.cmd.assert_any_call(f'give @s minecraft:white_bed {beds-1}')
+                arena.cmd.assert_any_call(f'item replace entity @s hotbar.0 with minecraft:{material}_sword 1')
+                arena.cmd.assert_any_call(f'item replace entity @s armor.chest with minecraft:{material}_chestplate')
+                self.assertEqual(arena.emit.call_args.kwargs.get('ironKit', False), iron)
+
+
 class ServerEvidence(unittest.TestCase):
     def test_bounded_poststop_source(self):
         hits=[dict(t=8,source='fall',taken=5),

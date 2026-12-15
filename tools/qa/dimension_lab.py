@@ -140,12 +140,17 @@ def verify_cycle(rows, epoch):
           ["result", "cycle_trace", "server_check", "restored"], "Missing cycle receipts")
     opening, result, trace, server = rows[0], rows[-4], rows[-3]["trace"], rows[-2]
     check("cycleFailure" not in result, "Cycle failure was latched")
-    check(opening["bedCycle"] is True and opening["inventory"]["white_bed"] == end_arena.BEDS
+    iron = opening.get("ironKit", False)
+    check(type(iron) is bool, "Invalid cycle kit tag")
+    if iron:
+        end_arena.verify_iron_stock(opening["inventory"])
+    beds = end_arena.IRON_BEDS if iron else end_arena.BEDS
+    check(opening["bedCycle"] is True and opening["inventory"]["white_bed"] == beds
           and result["campaign"]["respawns"] == 0 and result["campaign"]["creativeSeen"] is False
           and rows[-5]["beds"] == server["beds"] and server["absent"] == ["Test passed"],
           "Missing supplied bed, survival or server receipt")
     verify(rows[:-3]+rows[-1:], "end", epoch)
-    outcome = end_arena.classify(trace, result["campaign"], server["beds"], result["clearedCaps"])
+    outcome = end_arena.classify(trace, result["campaign"], server["beds"], result["clearedCaps"], iron_kit=iron)
     if server["crystals"] != ["Test passed. Count: 10"]:
         return "crystal_clearance" if result["clearedCaps"] else "unverified_crystals"
     return outcome
@@ -190,13 +195,16 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False):
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False):
+    check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     name, script, options = SUITES[suite]
     env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=name,
                PATH="/usr/bin", LANG="C.UTF-8")
     args = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name(script),
             "--epoch", epoch, "--seconds", str(seconds), *options]
+    if iron_kit:
+        args.append("--iron-kit")
     if stop_failed_cycle:
         args.append("--stop-failed-cycle")
     rows = []
@@ -231,6 +239,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         finally:
             stop(runner)
     guard(proc, name, epoch)
+    if suite == "cycle":
+        check(rows and rows[0].get("ironKit", False) is iron_kit, "Unexpected cycle kit")
     return verify(rows, suite, epoch)
 
 
@@ -238,7 +248,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite in ("end", "cycle") else 180)
 
 
-def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False):
+    check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
     check(valid_duration(suite, seconds), "Invalid trial")
     name = SUITES[suite][0]
@@ -266,7 +277,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False):
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
@@ -276,13 +287,16 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False):
                 check(outcome in ("zero_cycle", "one_cycle"), f"Failed cycle: {outcome}")
         finally:
             course.NAME, mq.RUN = previous
-    emit(dict(event="verdict", passed=True, outcome=outcome, version=version), suite, epoch)
+    emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
+              **({"ironKit": True} if iron_kit else {})), suite, epoch)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--iron-kit", action="store_true",
+                        help="Only for --suite cycle. Supply iron armor, sword, pickaxe and six beds.")
     parser.add_argument("--stop-failed-cycle", action="store_true",
                         help="Only for --suite cycle. Stop after irreversible failure and telemetry.")
     parser.add_argument("--suite", choices=SUITES, required=True)
@@ -297,6 +311,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")

@@ -40,6 +40,20 @@ def verify(epoch):
 
 BEDS = 8
 BED_KIT = [*KIT[:7], ('white_bed', 1), KIT[8]]
+IRON_BEDS = 6
+IRON_KIT = [(item.replace('diamond_', 'iron_'), n) for item, n in BED_KIT]
+IRON_ARMOR = {slot: item.replace('diamond_', 'iron_') for slot, item in ARMOR.items()}
+
+
+def verify_iron_stock(stock):
+    # Horizon inventory counts include the four equipped pieces.
+    expected = dict(arrow=192, white_bed=IRON_BEDS-1)
+    for item, n in IRON_KIT:
+        expected[item] = expected.get(item, 0) + n
+    expected.update(dict.fromkeys(IRON_ARMOR.values(), 1))
+    check(stock == expected and all(type(n) is int for n in stock.values()),
+          'Incorrect iron cycle inventory')
+
 PERCH = (5, 6, 7)
 
 
@@ -171,7 +185,7 @@ def witness(stop, recorder=None):
     return trace
 
 
-def classify(trace, campaign, remaining, cleared):
+def classify(trace, campaign, remaining, cleared, *, iron_kit=False):
     """Only observed bed damage finishing the first window can earn a cycle."""
     if cleared:
         return 'crystal_clearance'
@@ -219,7 +233,9 @@ def classify(trace, campaign, remaining, cleared):
     damage = sum(a['hp'] - b['hp'] for a,b in hits)
     if pre == len(hits) and perched:
         return 'ambiguous_perch'
-    if not (report['placed'] == report['uses'] == report['confirmed'] == BEDS-remaining == len(hits)
+    initial = IRON_BEDS if iron_kit else BEDS
+    if not (type(remaining) is int and 0 <= remaining <= initial
+            and report['placed'] == report['uses'] == report['confirmed'] == initial-remaining == len(hits)
             and report['beforePerch'] == pre and report['firstPerch'] == len(hits)-pre
             and report['bossDamage'] > 0 and abs(report['bossDamage'] - damage) <= len(hits)
             and damage >= 199 and report['failures'] == 0):
@@ -259,8 +275,11 @@ def verify_crystals(epoch, remaining):
     emit('server_check', crystals=receipt, absent=absent, spectatorProbe=probe, beds=remaining)
 
 
-def setup(epoch, cycle=False):
-    kit = BED_KIT if cycle else KIT
+def setup(epoch, cycle=False, iron_kit=False):
+    check(not iron_kit or cycle, '--iron-kit requires --bed-cycle')
+    kit = IRON_KIT if iron_kit else BED_KIT if cycle else KIT
+    armor = IRON_ARMOR if iron_kit else ARMOR
+    beds = IRON_BEDS if iron_kit else BEDS
     def run(command):
         verify(epoch)
         result = cmd(command)
@@ -272,17 +291,19 @@ def setup(epoch, cycle=False):
     run('clear @s')
     for i, (item, n) in enumerate(kit):
         run(f'item replace entity @s hotbar.{i} with minecraft:{item} {n}')
-    for slot, item in ARMOR.items():
+    for slot, item in armor.items():
         run(f'item replace entity @s armor.{slot} with minecraft:{item}')
     run('give @s minecraft:arrow 192')
     if cycle:
-        run(f'give @s minecraft:white_bed {BEDS-1}')
-        server_items('white_bed', BEDS)
+        run(f'give @s minecraft:white_bed {beds-1}')
+        server_items('white_bed', beds)
     run('effect clear @s')
     run('effect give @s minecraft:instant_health 1 10 true')
     run('effect give @s minecraft:saturation 1 20 true')
     inventory = ctl('inventory')
-    check(all(s['item'] == 'minecraft:' + ARMOR[s['part']] for s in inventory['armor'])
+    check(len(inventory['armor']) == len(armor)
+          and {s['part']:s['item'] for s in inventory['armor']}
+          == {slot:'minecraft:' + item for slot, item in armor.items()}
           and [(s['item'], s.get('count')) for s in inventory['hotbar']]
           == [('minecraft:' + item, n) for item, n in kit]
           and counts().get('arrow') == 192, inventory)
@@ -301,7 +322,11 @@ def setup(epoch, cycle=False):
     check(st['gamemode'] == 'survival' and not p['effects'] and p['health'] == 20
           and p['food'] == 20 and p['block_pos'] in ([100, 49, 0], [100, 50, 0]), p)
     expect((100, p['block_pos'][1]-1, 0), 'obsidian')
-    emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=counts(), difficulty='normal')
+    stock = counts()
+    if iron_kit:
+        verify_iron_stock(stock)
+    emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+         **({'ironKit': True} if iron_kit else {}))
 
 
 def server_tick():
@@ -564,11 +589,15 @@ def score(epoch, seconds, cycle=False, stop_failed=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bed-cycle', action='store_true')
+    parser.add_argument('--iron-kit', action='store_true',
+                        help='Only for --bed-cycle. Supply full iron armor, iron sword and pickaxe, and six beds.')
     parser.add_argument('--stop-failed-cycle', action='store_true',
                         help='Only for --bed-cycle. Collect first-window evidence before stopping a failed attempt.')
     parser.add_argument('--epoch', required=True)
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
+    if args.iron_kit and not args.bed_cycle:
+        parser.error('--iron-kit requires --bed-cycle')
     if args.stop_failed_cycle and not args.bed_cycle:
         parser.error('--stop-failed-cycle requires --bed-cycle')
     epoch = args.epoch
@@ -585,7 +614,7 @@ def main():
     won = False
     started = False
     try:
-        setup(epoch, args.bed_cycle)
+        setup(epoch, args.bed_cycle, args.iron_kit)
         start_tick = server_tick()
         started = True
         if not args.bed_cycle:

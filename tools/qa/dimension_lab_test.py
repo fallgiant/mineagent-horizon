@@ -57,7 +57,33 @@ def cycle_rows(pre=False):
             restored]
 
 
+def iron_rows(pre=False):
+    rows = cycle_rows(pre)
+    rows[0].update(ironKit=True, inventory=dict(arrow=192, bow=1, cobblestone=128,
+                   cooked_beef=48, iron_boots=1, iron_chestplate=1, iron_helmet=1,
+                   iron_leggings=1, iron_pickaxe=1, iron_sword=1, shield=1, water_bucket=1,
+                   white_bed=6))
+    rows[1]["beds"] = rows[-2]["beds"] = 2
+    return rows
+
+
 class Cycle(unittest.TestCase):
+    def test_iron_replay(self):
+        for pre, result in ((True, "zero_cycle"), (False, "one_cycle")):
+            rows = iron_rows(pre)
+            self.assertEqual(lab.verify(rows, "cycle", "session"), result)
+            rows[1]["beds"] = rows[-2]["beds"] = 4
+            self.assertEqual(lab.verify(rows, "cycle", "session"), "conflicting_receipts")
+        for extra in (dict(iron_helmet=0), dict(diamond_sword=1), dict(white_bed=8), dict(iron_pickaxe=True)):
+            rows = iron_rows()
+            rows[0]["inventory"].update(extra)
+            with self.assertRaises(RuntimeError):
+                lab.verify(rows, "cycle", "session")
+        rows = iron_rows()
+        del rows[0]["ironKit"]
+        with self.assertRaises(RuntimeError):
+            lab.verify(rows, "cycle", "session")
+
     def test_window(self):
         for pre, outcome in [(True, "zero_cycle"),(False, "one_cycle")]:
             self.assertEqual(lab.verify(cycle_rows(pre), "cycle", "session"), outcome)
@@ -231,7 +257,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -253,6 +279,7 @@ class DimensionTests(unittest.TestCase):
                                                bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
             self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
+                             + (["--iron-kit"] if iron else [])
                              + (["--stop-failed-cycle"] if quick else []))
             stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
             stdout.flush()
@@ -267,7 +294,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
@@ -277,6 +304,21 @@ class DimensionTests(unittest.TestCase):
                 if code or tail or cancel or exit_code:
                     self.assertNotIn('"verdict"', out.getvalue())
         return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_iron_scope_and_disposal(self):
+        with patch.object(lab.course, "build") as build:
+            for suite in ("end", "blaze", "bastion", "barter"):
+                with self.assertRaisesRegex(RuntimeError, "requires --suite cycle"):
+                    lab.run("version", lambda: False, suite, iron_kit=True)
+            build.assert_not_called()
+        with patch.object(lab, "saved_cycle", return_value={}):
+            trial = self.simulate("cycle", events=iron_rows(), quick=True, iron=True)
+            self.assertIs(trial[-1]["ironKit"], True)
+            self.assertEqual(trial[-1]["outcome"], "one_cycle")
+            self.assertTrue(all(r["supplied"] and not r["creditsEligible"] for r in trial))
+            for iron, rows in ((True, cycle_rows()), (False, iron_rows())):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected cycle kit"):
+                    self.simulate("cycle", events=rows, iron=iron)
 
     def test_fast_cycle_scope_and_failure_disposal(self):
         with patch.object(lab.course, "build") as build:
