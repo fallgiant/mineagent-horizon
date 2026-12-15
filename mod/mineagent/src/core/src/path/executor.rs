@@ -87,6 +87,7 @@ pub struct Navigator {
     planned_danger: Vec<Danger>,
     planned_at: u64,
     dimension: Option<String>,
+    return_cut: bool,
 }
 
 impl Default for Navigator {
@@ -117,6 +118,7 @@ impl Default for Navigator {
             planned_danger: Vec::new(),
             planned_at: 0,
             dimension: None,
+            return_cut: false,
         }
     }
 }
@@ -131,6 +133,7 @@ enum Phase {
 
 impl Navigator {
     pub fn start(&mut self, goal: Goal, settings: NavSettings) {
+        self.return_cut = false;
         // Refreshing the same active request must not restart the watchdog.
         if self.active() && self.goal.as_ref() == Some(&goal) && self.settings == settings {
             return;
@@ -138,6 +141,7 @@ impl Navigator {
         *self = Navigator { goal: Some(goal), settings, state: NavState::Moving, ..Default::default() };
     }
     pub fn stop(&mut self) {
+        self.return_cut = false;
         self.pending_block = None;
         self.goal = None;
         self.moves.clear();
@@ -211,6 +215,7 @@ impl Navigator {
     }
 
     fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
+        self.return_cut = false;
         let Some(goal) = self.goal.clone() else { return };
         let start = self.supported_position(s, world);
         self.failed_edges.retain(|e| e.until > s.tick);
@@ -439,9 +444,44 @@ impl Navigator {
         Phase::Walk
     }
 
+    // Only campaign's single pinned exit step can opt in. Never carry
+    // this exception to a replan, even when it keeps the same goal.
+    pub(crate) fn mark_return_cut(&mut self) {
+        self.return_cut = true;
+    }
+
+    fn last_return_pick(&self, s: &Snapshot, p: BlockPos, block: &BlockInfo) -> Option<usize> {
+        if !self.return_cut || !s.integrated || !s.in_world || s.dead || s.creative
+            || !matches!(s.dimension.as_str(),"overworld"|"minecraft:overworld")
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.screen_open
+            || s.players.iter().any(|(id,_)|id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e|e.is_player || e.short_kind()=="player")
+            || !self.settings.allow_break || self.index!=0 || self.moves.len()!=1
+            || !matches!(block.id.as_str(),"stone"|"deepslate"|"granite"|"andesite"|"diorite"|"tuff"|"cobblestone"|"cobbled_deepslate")
+        {return None;}
+        let m=&self.moves[0];
+        if m.from!=s.feet() || !matches!(m.kind,MoveKind::Ascend|MoveKind::Traverse)
+            || m.to.y<m.from.y || !m.breaks.contains(&p) || m.place.is_some()
+            || p==m.from.down() || p==m.to.down() || self.goal!=Some(Goal::Block(m.to))
+        {return None;}
+        // Spend replaceable picks only after normal selection found no
+        // working tool. Never spend the iron pick needed for the next ore.
+        let backup=s.inventory.iter().take(36).enumerate().filter_map(|(i,slot)|{
+            let it=slot.as_ref()?;
+            (matches!(it.short(),"stone_pickaxe"|"wooden_pickaxe") && it.count==1
+                && it.enchantments.is_empty() && matches!(it.durability_left(),Some(1..=3)))
+                .then_some((it.short()=="wooden_pickaxe",i!=s.selected as usize,i))
+        }).min();
+        if let Some((_,_,i)) = backup { return Some(i); }
+        // A final pick can break mid-step. Protect a newly selected
+        // precious tool before allowing the ordinary hand fallback.
+        if s.held()?.max_damage==0 {return None;}
+        (0..9).find(|&i|s.item(i).is_none_or(|it|it.max_damage==0))
+    }
+
     fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
         let info = world.block(b).unwrap_or_else(BlockInfo::air);
-        if let Some(i) = inventory::best_tool_for(s, &info) {
+        if let Some(i) = inventory::best_tool_for(s, &info).or_else(||self.last_return_pick(s,b,&info)) {
             let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
             if sel != Some(s.selected) || !ops.is_empty() {
                 c.select = sel;
@@ -689,6 +729,41 @@ mod tests {
         let mut c = Controls::idle();
         walk(&s,&sim.world,&m,&mut c);
         assert!(!c.sprint && c.sneak && c.forward > 0.);
+    }
+
+    #[test]
+    fn only_the_pinned_return_cut_spends_plain_cheap_retired_picks() {
+        let mut sim=Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+        for (slot,id,left) in [(2,"iron_pickaxe",3),(8,"wooden_pickaxe",2),(14,"stone_pickaxe",3)] {
+            sim.give(slot,id,1);
+            let pick=sim.inventory[slot].as_mut().unwrap();
+            pick.damage=pick.max_damage-left;
+        }
+        let mut s=sim.snapshot();
+        s.integrated=true;
+        let f=s.feet();
+        let to=f.offset(1,1,0);
+        let p=to.up();
+        let mut nav=Navigator::default();
+        nav.start(Goal::Block(to),NavSettings::default());
+        nav.moves=vec![Move{from:f,to,kind:MoveKind::Ascend,breaks:vec![p],place:None,cost:1.,sprint:false}];
+        let rock=crate::blocks::classify("stone");
+        assert_eq!(inventory::best_tool_for(&s,&rock),None);
+        assert_eq!(nav.last_return_pick(&s,p,&rock),None);
+        nav.mark_return_cut();
+        assert_eq!(nav.last_return_pick(&s,p,&rock),Some(14));
+        assert_eq!(nav.last_return_pick(&s,p,&crate::blocks::classify("iron_ore")),None);
+        assert_eq!(nav.last_return_pick(&s,to,&rock),None);
+        s.inventory[14].as_mut().unwrap().enchantments.push(("unbreaking".into(),1));
+        assert_eq!(nav.last_return_pick(&s,p,&rock),Some(8));
+        s.inventory[8]=None;
+        s.selected=2;
+        assert_eq!(nav.last_return_pick(&s,p,&rock),Some(0));
+        s.integrated=false;
+        assert_eq!(nav.last_return_pick(&s,p,&rock),None);
+        s.integrated=true;
+        nav.start(Goal::Block(to), NavSettings::default());
+        assert_eq!(nav.last_return_pick(&s,p,&rock),None);
     }
 
     #[test]

@@ -174,6 +174,7 @@ pub(super) struct Campaign {
     lake_rearmed: bool,
     ignition_recycled: bool,
     ignition_crafted: bool,
+    return_for_handles: bool,
     ore_surveys: Vec<BlockPos>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
@@ -183,6 +184,47 @@ pub(super) struct Campaign {
 impl Campaign {
     pub(super) fn can_recycle(&self, s: &Snapshot, w: &dyn BlockView, next: &Json) -> bool {
         self.stages.get(self.index).is_some_and(|stage| self.gravel.available(s,w,next,stage))
+    }
+
+    // A coal pickup on the way up may satisfy the smelting job that
+    // first requested timber. Keep the return priority across that handoff
+    // until actual replacement handles or material for them are carried.
+    fn reserve_return(&mut self, s:&Snapshot, stage:&Json) -> bool {
+        if stage.s("goal")!=Some("credits") || stage.b("freshWorld")!=Some(true)
+            || stage.b("allowBreak")==Some(false) || stage.b("explore")==Some(false)
+            || !s.integrated || !s.in_world || s.dead || s.creative
+            || !matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player")
+        {
+            self.return_for_handles=false;
+            return false;
+        }
+        let mut uses=0u32;
+        let mut boards=0;
+        let mut sticks=0;
+        for i in s.inventory.iter().take(36).flatten().filter(|i| i.count>0) {
+            if i.short().ends_with("_pickaxe") {
+                uses=uses.saturating_add(i.durability_left().unwrap_or_default().saturating_sub(3));
+            } else if i.short().ends_with("_log") || i.short().ends_with("_stem") {
+                boards+=4;
+            } else if i.short().ends_with("_planks") {
+                boards+=i.count;
+            } else if i.short()=="stick" {
+                sticks+=i.count;
+            }
+        }
+        if sticks>=2 || boards>=2 {
+            self.return_for_handles=false;
+        } else if let Some((dim,top))=&self.stair_exit
+            && dim==&s.dimension && top.y>=s.feet().y+8
+        {
+            // Three cuts per rising step, plus the next four-step descent,
+            // the corresponding climb and a short detour around unstable rock.
+            let budget=3*top.y.abs_diff(s.feet().y)+36;
+            self.return_for_handles |= uses<=budget;
+        }
+        self.return_for_handles
     }
 
     const DEFAULT_LAKE_LEGS: u32 = 48;
@@ -290,6 +332,7 @@ impl Campaign {
     }
 
     fn reset_stage_routes(&mut self) {
+        self.return_for_handles = false;
         self.surface_surveys.clear();
         self.lake_recovery = Default::default();
         self.detour = Default::default();
@@ -592,6 +635,7 @@ impl Brain {
             lake_rearmed: false,
             ignition_recycled: false,
             ignition_crafted: false,
+            return_for_handles: false,
             ore_surveys: Vec::new(),
             surface_surveys: VecDeque::new(),
             last_survey: None,
@@ -1432,7 +1476,8 @@ impl Brain {
             return Some("attempt_limit");
         }
         c.attempts += 1;
-        let mut args = stage.with("pinnedGather", true);
+        let returning = c.reserve_return(s, &stage);
+        let mut args = stage.with("pinnedGather", true).with("returnForHandles",returning);
         // Bound surface detours independently of the total campaign budget.
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {
@@ -2369,6 +2414,11 @@ impl Brain {
         } else if let Some(m) = return_step {
             self.nav.moves = vec![m];
             self.nav.segment_complete = true;
+            if strategy=="cut_return_step" && stage.s("goal")==Some("credits")
+                && stage.b("freshWorld")==Some(true) && allow_break && s.integrated
+            {
+                self.nav.mark_return_cut();
+            }
         } else if stair {
             self.nav.moves = stair_moves;
             self.nav.segment_complete = true;
@@ -4919,6 +4969,37 @@ mod tests {
         sim.selected = 5;
         sim.give(6, "cobblestone", 64);
         sim
+    }
+
+    #[test]
+    fn climb_budget_survives_a_midway_coal_receipt_until_real_restock() {
+        let (mut b,mut s,w)=fixture();
+        s.integrated=true;
+        let stage=goal("credits").with("freshWorld",true);
+        start(&mut b,&s,&w,stage.clone());
+        let c=b.campaign.as_mut().unwrap();
+        c.stair_exit=Some((s.dimension.clone(),BlockPos::new(0,88,0)));
+        for (i,(id,left)) in [("iron_pickaxe",17),("stone_pickaxe",70),("wooden_pickaxe",56),("stone_pickaxe",3)].into_iter().enumerate() {
+            let mut pick=Item::new(id,1);
+            pick.damage=pick.max_damage-left;
+            s.inventory[i]=Some(pick);
+        }
+        assert!(!c.reserve_return(&s,&stage),"all spare picks contribute");
+        s.pos.y=52.;
+        assert!(c.reserve_return(&s,&stage));
+        s.pos.y=72.;
+        s.inventory[4]=Some(Item::new("coal",2));
+        assert!(c.reserve_return(&s,&stage));
+        s.inventory[5]=Some(Item::new("stick",1));
+        assert!(c.reserve_return(&s,&stage));
+        s.inventory[6]=Some(Item::new("oak_log",1));
+        assert!(!c.reserve_return(&s,&stage));
+        s.inventory[6]=None;
+        assert!(!c.reserve_return(&s,&stage));
+        s.pos.y=52.;
+        assert!(!c.reserve_return(&s,&stage.clone().with("allowBreak",false)));
+        s.integrated=false;
+        assert!(!c.reserve_return(&s,&stage));
     }
 
     #[test]

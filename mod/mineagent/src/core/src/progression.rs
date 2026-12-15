@@ -2694,6 +2694,18 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             next = step;
         }
     }
+    // Do not spend the reserved climb on a new blind mining leg after
+    // a midway coal pickup. Safety, food, active veins and workshop
+    // receipts still take priority; the campaign owns the return latch.
+    if fresh_miner && args.b("creditsRun")==Some(true) && args.b("returnForHandles")==Some(true)
+        && s.integrated && s.food>14 && s.health>10. && survey.ore_trip(&next).is_some()
+        && survey.count("log")==0 && survey.count("planks")<2 && s.count("stick")<2
+        && s.inventory.iter().take(36).any(Option::is_none)
+    {
+        stage="tools";
+        next=survey.gather(LOGS,"log").with("returnForHandles",true)
+            .with("reason","Recover replacement handles before spending the remaining picks on a deeper stair.");
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -4256,6 +4268,26 @@ mod tests {
             s.inventory[15]=Some(Item::new(item,1));
             assert_eq!(ask(&s,&events,&a,"craft").unwrap().s("kind"),Some("finish_ignition"));
         }
+    }
+
+    #[test]
+    fn return_for_handles_replaces_only_an_unfunded_blind_ore_trip() {
+        let mut s=lake_runner();
+        s.integrated=true;
+        s.inventory[11]=None;
+        let mut w=GridWorld::flat();
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true).with("returnForHandles",true);
+        let planned=go(&s,&w,a.clone());
+        assert_eq!(next(&planned).b("returnForHandles"),Some(true),"{planned}");
+        assert_eq!(next(&planned).get("lookFor"),Some(&Json::from(LOGS.to_vec())));
+        s.inventory[11]=Some(Item::new("stick",2));
+        assert_ne!(next(&go(&s,&w,a.clone())).b("returnForHandles"),Some(true));
+        s.inventory[11]=None;
+        w.set(s.feet().offset(1,0,0),"iron_ore");
+        let local=go(&s,&w,a);
+        assert_eq!(next(&local).s("kind"),Some("gather"),"{local}");
+        assert_ne!(next(&local).b("returnForHandles"),Some(true));
     }
 
     #[test]
