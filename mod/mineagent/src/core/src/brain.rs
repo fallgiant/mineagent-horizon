@@ -9,6 +9,7 @@
 mod authorization;
 mod mission;
 mod mining;
+mod prospect;
 mod campaign;
 mod modules;
 mod extra;
