@@ -82,6 +82,24 @@ fn aimed(s: &Snapshot, w: &dyn BlockView, water: BlockPos, reach: f64) -> bool {
     false
 }
 
+// A ray grazing a corner can pass the sampled visibility test while
+// vanilla's exact hit test selects the wall. Prefer an interior point
+// with a margin on both axes, then require the actual top-face hit.
+fn pour_aim(s: &Snapshot, w: &dyn BlockView, bank: BlockPos) -> Option<Vec3> {
+    let center = bank.bottom_center().add(Vec3::new(0., 0.001, 0.));
+    let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
+    [(0., 0.), (0.24, 0.24), (0.24, -0.24), (-0.24, 0.24), (-0.24, -0.24)]
+        .into_iter()
+        .map(|(x, z)| center.add(Vec3::new(x, 0., z)))
+        .find(|&p| {
+            s.eye().distance(p) < reach
+                && crate::combat::line_of_sight(w, s.eye(), p)
+                && SIDES.into_iter().all(|(x, z)| {
+                    crate::combat::line_of_sight(w, s.eye(), p.add(Vec3::new(x as f64 * 0.12, 0., z as f64 * 0.12)))
+                })
+        })
+}
+
 fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
     safe_floor(w, p.down()) && clear(w, p) && clear(w, p.up())
 }
@@ -362,7 +380,11 @@ impl Run {
                 // the command returns. Aim separately until the exact face
                 // is already selected so the pour clock starts on the click.
                 if !c.use_click {
-                    return Some(("player.look".into(), Json::obj().with("yaw", c.yaw?).with("pitch", c.pitch?)));
+                    let aim = pour_aim(s, w, bank)?;
+                    return Some((
+                        "player.look".into(),
+                        Json::obj().with("x", aim.x).with("y", aim.y).with("z", aim.z),
+                    ));
                 }
                 self.poured = Some(s.tick);
                 self.click = Some(s.tick);
@@ -664,7 +686,13 @@ mod tests {
         let mut cast = Casting::default();
         assert_eq!(cast.start(&s, &sim.world, &plan).unwrap().0, "game.get_state");
         s.vel.z = 0.;
-        assert_eq!(cast.resume(&s, &sim.world).unwrap().0, "player.look");
+        let (tool, aim) = cast.resume(&s, &sim.world).unwrap();
+        assert_eq!(tool, "player.look");
+        // The center ray runs exactly through the corner of the buttress.
+        // Cross x=2 before z=0 to miss the wall at (1,-40,0).
+        let x = aim.f("x").unwrap();
+        let z = aim.f("z").unwrap();
+        assert!(1.5 / (x - s.pos.x) < 1.5 / (z - s.pos.z), "{aim}");
         sim.world.set(s.feet().down(), "gravel");
         assert!(cast.resume(&s, &sim.world).is_none());
     }
