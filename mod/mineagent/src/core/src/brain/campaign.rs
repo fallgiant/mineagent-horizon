@@ -234,6 +234,7 @@ pub(super) struct Campaign {
     creative: bool,
     credits: bool,
     search_origin: Option<BlockPos>,
+    survey_pending: Option<BlockPos>,
     bearing: u32,
     heading: u32,
     resurvey: u64,
@@ -427,6 +428,8 @@ impl Campaign {
     fn reset_stage_routes(&mut self) {
         self.return_for_handles = false;
         self.surface_surveys.clear();
+        self.search_origin = None;
+        self.survey_pending = None;
         self.lake_recovery = Default::default();
         self.detour = Default::default();
         self.trail = Default::default();
@@ -697,6 +700,7 @@ impl Brain {
             creative: false,
             credits: false,
             search_origin: None,
+            survey_pending: None,
             bearing: 0,
             heading: 0,
             resurvey: 0,
@@ -802,7 +806,6 @@ impl Brain {
             c.entry = None;
             c.ore_surveys.clear();
             c.last_survey = None;
-            c.search_origin = None;
             c.evade.stop();
             c.pursuers.clear();
             c.pillager_gap = None;
@@ -2212,10 +2215,18 @@ impl Brain {
         c.stationary_surveys = if c.last_survey.replace(origin) == Some(origin) {
             c.stationary_surveys.saturating_add(1)
         } else { 0 };
-        if let Some(from) = c.search_origin.take()
-            && (from.x - origin.x).abs() + (from.z - origin.z).abs() <= 3
-        {
-            c.bearing = c.bearing.wrapping_add(1);
+        let mut survey_angle = None;
+        let pending = c.survey_pending.take();
+        if let Some(from) = c.search_origin.take() {
+            let (dx, dz) = (origin.x - from.x, origin.z - from.z);
+            if dx.abs() + dz.abs() <= 3 && pending != Some(origin) {
+                c.bearing = c.bearing.wrapping_add(1);
+                if let Some(failed) = pending { c.remember_surface(failed, s.tick); }
+            } else if pending.is_some() && (dx != 0 || dz != 0) {
+                // A successful terrain detour can point away from our initial
+                // heading. Continue the observed leg even after a partial walk.
+                survey_angle = Some((dz as f64).atan2(dx as f64));
+            }
         }
         let angle = c.bearing as f64 * 2.3999632297;
         c.heading += 1;
@@ -2501,12 +2512,14 @@ impl Brain {
             && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
         {
             c.remember_surface(origin, s.tick);
-            if let Some((moves, preferred)) = survey_walk(s, w, &goal, angle, span, &c.surface_surveys) {
+            if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys) {
                 let end = moves.last().unwrap().to;
                 goal = Goal::Block(end);
                 surface_walk = Some(moves);
                 if !preferred {
-                    c.remember_surface(end, s.tick);
+                    // An interrupted destination is still unexplored. Mark it
+                    // only on arrival (above) or when this approach stalls.
+                    c.survey_pending = Some(end);
                     strategy = "change_bearing";
                 }
             } else if allow_break && stage.b("freshWorld") == Some(true)
@@ -6354,6 +6367,37 @@ mod tests {
             s.pos = moves.last().unwrap().to.bottom_center();
         }
         assert!(goal.is_in_goal(s.feet()));
+    }
+
+    #[test]
+    fn interrupted_surface_walk_keeps_the_actual_detour_heading() {
+        for (dx, dz) in [(-1, 0), (0, 1), (0, -1), (1, 0)] {
+            let (mut b, mut s, w) = fixture();
+            let stage = resource("oak_log");
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+            let from = s.feet();
+            c.remember_surface(from, s.tick);
+            c.search_origin = Some(from);
+            c.survey_pending = Some(from.offset(dx * 16, 0, dz * 16));
+            for _ in 0..4 {
+                s.pos = s.feet().offset(dx * 8, 0, dz * 8).bottom_center();
+                s.tick += 40;
+                c.last = Json::obj();
+                b.scout(&mut c, &s, &w, &stage, &hint);
+                let end = s.feet().offset(dx * 16, 0, dz * 16);
+                assert!(matches!(b.nav.goal, Some(Goal::Block(p)) if p == end));
+                assert_eq!(c.survey_pending, Some(end));
+                assert!(!c.surface_surveys.iter().any(|&(p, _)| p == end));
+            }
+            let blocked = c.survey_pending.unwrap();
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_ne!(c.survey_pending, Some(blocked));
+            assert!(c.surface_surveys.iter().any(|&(p, _)| p == blocked));
+            c.reset_stage_routes();
+            assert!(c.survey_pending.is_none() && c.search_origin.is_none());
+        }
     }
 
     #[test]
