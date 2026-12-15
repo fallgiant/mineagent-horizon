@@ -1,0 +1,149 @@
+{
+  "scenario": "FleetLab Nether, normal difficulty, two blazes, iron armor and shield, one rod goal",
+  "deadlineSeconds": 20,
+  "trialsPerArm": 3,
+  "caveats": [
+    "All baseline trials ran before the enabled trials. Mob motion and drops varied.",
+    "Trials ended on pickup or timeout. Different exposure times and only three trials per arm limit comparison.",
+    "Server damage and jumps include short verification delays. Health minima are sampled. Health-loss ticks can include burning.",
+    "Only the enabled arm adds jump requests for incoming blaze volleys. Both arms retain normal jumps and shield behavior."
+  ],
+  "arms": {
+    "baseline": {
+      "build": "native-7ec3f5b-70066321d907",
+      "trials": [
+        {
+          "serverDamageHP": 2.5,
+          "serverJumps": 2,
+          "kill": true,
+          "rod": true,
+          "restored": true,
+          "seconds": 11.08,
+          "finalHealth": 20,
+          "minimumSampledHealth": 20,
+          "burningTicks": 0,
+          "hurtEvents": 1,
+          "observedTicks": 243,
+          "pressureTicks": 48,
+          "trial": 1,
+          "jumpRequests": 0
+        },
+        {
+          "serverDamageHP": 9.6,
+          "serverJumps": 3,
+          "kill": true,
+          "rod": false,
+          "restored": true,
+          "seconds": 20.24,
+          "finalHealth": 20,
+          "minimumSampledHealth": 17.5,
+          "burningTicks": 98,
+          "hurtEvents": 5,
+          "observedTicks": 416,
+          "pressureTicks": 64,
+          "trial": 2,
+          "jumpRequests": 0
+        },
+        {
+          "serverDamageHP": 13.0,
+          "serverJumps": 2,
+          "kill": true,
+          "rod": true,
+          "restored": true,
+          "seconds": 20.58,
+          "finalHealth": 19.333332061767578,
+          "minimumSampledHealth": 17.5,
+          "burningTicks": 196,
+          "hurtEvents": 10,
+          "observedTicks": 424,
+          "pressureTicks": 44,
+          "trial": 3,
+          "jumpRequests": 0
+        }
+      ],
+      "summary": {
+        "serverDamageHP": 25.1,
+        "serverJumps": 7,
+        "burningTicks": 294,
+        "observedTicks": 1083,
+        "hurtEvents": 16,
+        "kill": 3,
+        "rod": 2,
+        "restored": 3,
+        "meanSeconds": 17.3,
+        "meanFinalHealth": 19.78,
+        "meanMinimumSampledHealth": 18.33,
+        "burningFraction": 0.2715,
+        "serverDamageHPPer100ObservedTicks": 2.318
+      }
+    },
+    "volleyJump": {
+      "build": "native-7ec3f5b-0e2093042248",
+      "trials": [
+        {
+          "serverDamageHP": 3.1,
+          "serverJumps": 6,
+          "kill": true,
+          "rod": true,
+          "restored": true,
+          "seconds": 13.97,
+          "finalHealth": 18.880001068115234,
+          "minimumSampledHealth": 16.880001068115234,
+          "burningTicks": 0,
+          "hurtEvents": 1,
+          "observedTicks": 293,
+          "pressureTicks": 55,
+          "trial": 1,
+          "jumpRequests": 7
+        },
+        {
+          "serverDamageHP": 12.5,
+          "serverJumps": 4,
+          "kill": true,
+          "rod": true,
+          "restored": true,
+          "seconds": 13.22,
+          "finalHealth": 17.5,
+          "minimumSampledHealth": 17,
+          "burningTicks": 132,
+          "hurtEvents": 8,
+          "observedTicks": 278,
+          "pressureTicks": 26,
+          "trial": 2,
+          "jumpRequests": 5
+        },
+        {
+          "serverDamageHP": 6.5,
+          "serverJumps": 6,
+          "kill": true,
+          "rod": true,
+          "restored": true,
+          "seconds": 15.25,
+          "finalHealth": 20,
+          "minimumSampledHealth": 17.5,
+          "burningTicks": 98,
+          "hurtEvents": 5,
+          "observedTicks": 318,
+          "pressureTicks": 53,
+          "trial": 3,
+          "jumpRequests": 7
+        }
+      ],
+      "summary": {
+        "serverDamageHP": 22.1,
+        "serverJumps": 16,
+        "burningTicks": 230,
+        "observedTicks": 889,
+        "hurtEvents": 14,
+        "kill": 3,
+        "rod": 3,
+        "restored": 3,
+        "meanSeconds": 14.15,
+        "meanFinalHealth": 18.79,
+        "meanMinimumSampledHealth": 17.13,
+        "burningFraction": 0.2587,
+        "serverDamageHPPer100ObservedTicks": 2.486
+      }
+    }
+  }
+}
