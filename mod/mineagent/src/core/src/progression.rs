@@ -1271,6 +1271,64 @@ impl<'a> Survey<'a> {
         6 + 2 * u32::from(stock("stick") < 2) + (11u32.saturating_sub(fuel) * 2).div_ceil(3)
     }
 
+    // Upgrade only an already scheduled full iron load. Both the craft and
+    // the following smelt are independently replanned from live inventory.
+    fn split_iron(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        if !self.fast_start || !self.can_cast || next.s("tool") != Some("furnace.smelt") {
+            return None;
+        }
+        let a = next.get("arguments")?;
+        let fuel = a.s("fuel")?;
+        let s = self.s;
+        let stack = |id: &str, n| s.inventory.iter().take(36).flatten().any(|i| i.id == id && i.count >= n);
+        if a.s("input") != Some("minecraft:raw_iron") || a.s("output") != Some("minecraft:iron_ingot")
+            || a.i("count") != Some(8) || a.b("privateFurnace") != Some(true) || a.b("cleanupAfter") != Some(true)
+            || !fuel.ends_with("_planks") || workshop::burn_ticks(fuel) != Some(300)
+            || !stack(fuel, 6) || !stack("minecraft:raw_iron", 8) || !stack("minecraft:furnace", 1)
+            || workshop::split_sites(s, self.world).is_none()
+        { return None; }
+
+        // Preserve the ordinary job after an interrupted split. Re-entering
+        // immediately could leave additional stations at the same site.
+        let mut attempted = false;
+        for e in events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(), "world_joined" | "world_left") && s.millis.saturating_sub(e.at_ms) < 180_000)
+        {
+            let step = if e.kind == "mission_ended" { e.data.get("next") } else { Some(&e.data) };
+            if matches!(e.kind.as_str(), "furnace_failed" | "workshop_interrupted" | "mission_ended")
+                && step.is_some_and(|v| v.b("splitFurnace") == Some(true))
+            { return None; }
+            attempted |= matches!(e.kind.as_str(), "mission_step_started" | "mission_ended")
+                && step.is_some_and(|v| v.b("secondFurnace") == Some(true));
+        }
+        if stack("minecraft:furnace", 2) {
+            let mut step = next.clone();
+            let args = step.get_mut("arguments")?;
+            args.set("splitFurnace", true);
+            args.set("fastStart", true);
+            args.set("freshWorld", true);
+            return Some(step.with("splitFurnace", true)
+                .with("reason", "Smelt four iron in each private furnace and recover both stations."));
+        }
+
+        // Keep sixteen blocks for scaffolding and tool repairs. Never use
+        // need() here: missing materials must not trigger another survey.
+        if attempted || s.count("furnace") != 1 || !stack("minecraft:crafting_table", 1)
+            || self.stock.get("minecraft:cobblestone").copied().unwrap_or(0) < 8 + 16
+        { return None; }
+        let r = workshop::find_recipe(s, "furnace")?;
+        if r.id != "minecraft:furnace" || r.result_count != 1 || r.width != 3 || r.height != 3
+            || r.ingredients.len() != 8 || !r.ingredients.iter().all(|opts|
+                opts.iter().any(|id| short(id) == "cobblestone")
+                    && opts.iter().all(|id| short(id) == "cobblestone" || !self.stock.contains_key(&normalize(id))))
+            || !workshop::can_craft(r, &self.stock)
+        { return None; }
+        let mut step = self.craft("furnace", true);
+        step.get_mut("arguments")?.set("recipeId", r.id.as_str());
+        Some(step.with("secondFurnace", true)
+            .with("reason", "Craft one more furnace from surplus cobblestone for this eight-ore load."))
+    }
+
     // Keep these optional preparations local to a healthy first food leg.
     // A failed verification immediately hands control back to provision().
     fn kitchen_prep(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
@@ -2097,6 +2155,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                     || n.b("departureSupply") == Some(true)))
         {
             survey.reserve_handles(&mut next);
+            if args.b("splitFurnace") != Some(false) && let Some(step) = survey.split_iron(&next, events) {
+                next = step;
+            }
             if let Some(step) = survey.departure(&next) {
                 next = step.with("departureSupply", true);
             }
@@ -3101,6 +3162,89 @@ mod tests {
         s.inventory[7] = Some(Item::new("shield", 1));
         s.inventory[16] = Some(Item::new("bucket", 2));
         assert_eq!(next(&go(&s, &w, a)).s("tool"), Some("furnace.smelt"));
+    }
+
+    fn full_iron_load() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[("stone_pickaxe",1), ("stone_axe",1), ("cooked_beef",1),
+            ("shield",1), ("raw_iron",8), ("birch_planks",8), ("furnace",1),
+            ("cobblestone",24), ("crafting_table",1), ("stick",2)]);
+        s.recipes = vec![recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        let a = mining("dragon").with("surveyLakes",true).with("freshWorld",true).with("fastStart",true);
+        (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn split_iron_crafts_once_and_rechecks_sites_before_dispatch() {
+        let (mut s, mut w, a) = full_iron_load();
+        let p = go(&s,&w,a.clone());
+        let prep = next(&p);
+        assert_eq!(prep.b("secondFurnace"), Some(true), "{p}");
+        assert_eq!(prep.s("tool"), Some("crafting.craft"));
+        let args = prep.get("arguments").unwrap();
+        assert_eq!(args.s("recipeId"), Some("minecraft:furnace"));
+        assert_eq!(args.i("count"), Some(1));
+        assert_eq!(prep.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+        let mut events = EventStore::new("split".into());
+        events.push("mission_step_started",0,prep.clone());
+        let fallback = plan(&s,&w,&events,&a);
+        assert_eq!(next(&fallback).s("tool"), Some("furnace.smelt"));
+        assert_ne!(next(&fallback).b("splitFurnace"), Some(true));
+        s.inventory[6] = Some(Item::new("furnace",2));
+        s.inventory[7] = Some(Item::new("cobblestone",16));
+        let split = plan(&s,&w,&events,&a);
+        let args = next(&split).get("arguments").unwrap();
+        for key in ["splitFurnace","freshWorld","fastStart","privateFurnace","cleanupAfter"] {
+            assert_eq!(args.b(key), Some(true), "{split}");
+        }
+        assert_eq!(args.i("count"),Some(8));
+        assert_eq!(args.s("fuel"),Some("minecraft:birch_planks"));
+        assert_eq!(next(&split).get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(8));
+        let [_,second] = workshop::split_sites(&s,&w).unwrap();
+        w.set(second,"water");
+        assert_eq!(next(&plan(&s,&w,&events,&a)),next(&fallback));
+        w.set(second,"air");
+        events.push("furnace_failed",0,Json::obj().with("splitFurnace",true));
+        assert_eq!(next(&plan(&s,&w,&events,&a)),next(&fallback));
+    }
+
+    #[test]
+    fn split_iron_preserves_single_job_without_spare_supplies_or_exact_feeds() {
+        let (s, w, a) = full_iron_load();
+        let ordinary = |s:&Snapshot,w:&GridWorld,a:Json| {
+            let p = go(s,w,a);
+            let n = next(&p);
+            assert_eq!(n.s("tool"), Some("furnace.smelt"), "{p}");
+            assert_ne!(n.get("arguments").unwrap().b("splitFurnace"),Some(true),"{p}");
+        };
+        for (slot, replacement) in [(7,Some(Item::new("cobblestone",23))),(8,None),
+            (5,Some(Item::new("coal",1))),(5,Some(Item::new("birch_planks",5)))] {
+            let mut other = s.clone();
+            other.inventory[slot] = replacement;
+            ordinary(&other,&w,a.clone());
+        }
+        let mut other = s.clone();
+        other.recipes = vec![].into();
+        ordinary(&other,&w,a.clone());
+        let mut blocked = w.clone();
+        blocked.set(workshop::split_sites(&s,&w).unwrap()[1],"stone");
+        ordinary(&s,&blocked,a.clone());
+        for furnaces in [1,2] {
+            let mut other = s.clone();
+            other.inventory[6] = Some(Item::new("furnace",furnaces));
+            ordinary(&other,&w,a.clone().with("splitFurnace",false));
+            ordinary(&other,&w,a.clone().with("allowPlace",false));
+            ordinary(&other,&w,a.clone().with("fastStart",false));
+            ordinary(&other,&w,a.clone().with("freshWorld",false));
+            other.health = 17.;
+            ordinary(&other,&w,a.clone());
+            other.health = 20.;
+            other.entities.push(EntityInfo { is_player:true, alive:true, ..Default::default() });
+            ordinary(&other,&w,a.clone());
+            other.entities.clear();
+            other.inventory[4] = Some(Item::new("raw_iron",4));
+            other.inventory[10] = Some(Item::new("raw_iron",4));
+            ordinary(&other,&w,a.clone());
+        }
     }
 
     #[test]
