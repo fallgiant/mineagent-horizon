@@ -764,7 +764,8 @@ mod tests {
         assert_eq!(nav.last_reason.as_deref(), Some("empty_path"));
         nav.start(goal, NavSettings::default());
         nav.tick(&sim.snapshot(), &sim.world);
-        assert!(nav.active() && nav.moves[0].kind == MoveKind::Downward);
+        assert!(nav.active() && nav.moves.first().is_some_and(|m| m.kind == MoveKind::Downward),
+            "retry after enabling digging: {}", nav.status());
     }
 
     #[test]

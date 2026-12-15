@@ -873,10 +873,13 @@ fn repeated_movement_rejection_exhausts_the_walk_only_retry_budget() {
         let (mut sim, mut nav) = equipped_walker(cell(0, 0), cell(6, 0));
         let mut attempted = false;
         for tick in 0..360 {
-            // The server accepts time updates but rejects every displacement.
+            // Reject displacement only. The client still turns before pressing
+            // forward, including when the course starts behind the player.
             sim.tick = tick;
             nav.start(Goal::Block(cell(6, 0)), nav.settings.clone());
             let c = walk_without_edits(&sim, &mut nav);
+            if let Some(yaw) = c.yaw { sim.yaw = yaw; }
+            if let Some(pitch) = c.pitch { sim.pitch = pitch.clamp(-90., 90.); }
             attempted |= c.forward != 0.0 || c.strafe != 0.0;
             if !nav.active() { break; }
         }
