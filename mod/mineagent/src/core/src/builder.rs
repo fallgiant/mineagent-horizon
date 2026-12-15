@@ -284,7 +284,17 @@ impl Builder {
             let want = material(row.s("block").ok_or("missing block")?)?;
             let replace = row
                 .get("replace")
-                .map(|v| material(v.as_str().unwrap_or("")))
+                .map(|v| {
+                    // Low wild vegetation is only valid as the explicitly
+                    // named old state. It is not a material we can build with.
+                    let id = normalize(v.as_str().unwrap_or(""));
+                    match id.as_str() {
+                        "minecraft:short_grass" | "minecraft:fern" | "minecraft:dead_bush" => {
+                            Ok(id)
+                        }
+                        _ => material(&id),
+                    }
+                })
                 .transpose()?;
             let original =
                 observed(w, pos).ok_or_else(|| format!("unloaded cell {:?}", pos.arr()))?;
@@ -832,6 +842,22 @@ mod tests {
             if height < 1.5 {
                 assert!(pick.at.z < target.center().z)
             }
+        }
+    }
+
+    #[test]
+    fn vegetation_requires_exact_replacement_and_is_never_a_building_block() {
+        let mut sim = sim();
+        let p = BlockPos::new(2, 64, 0);
+        for name in ["short_grass", "fern", "dead_bush"] {
+            sim.world.set(p, name);
+            assert!(start(&sim, vec![cell(2, 64)]).is_err());
+            assert!(start(&sim, vec![cell(2, 64).with("replace", "dirt")]).is_err());
+            assert!(start(&sim, vec![cell(2, 64).with("replace", name)]).is_ok());
+            assert!(start(&sim, vec![cell(2, 64).with("block", name)]).is_err());
+            sim.world.set(p.offset(0, 0, -1), "lava");
+            assert!(start(&sim, vec![cell(2, 64).with("replace", name)]).is_err());
+            sim.world.set(p.offset(0, 0, -1), "air");
         }
     }
 }
