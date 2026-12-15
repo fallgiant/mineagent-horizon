@@ -95,6 +95,7 @@ struct Site {
     rear: (i32, i32),
     bank: BlockPos,
     pool: Vec<BlockPos>,
+    compact: bool,
 }
 impl Site {
     fn p(&self, x: i32, y: i32, z: i32) -> BlockPos {
@@ -110,7 +111,7 @@ impl Site {
         }
     }
     fn mould(&self) -> Vec<BlockPos> {
-        let mut v = Vec::with_capacity(35);
+        let mut v = Vec::with_capacity(39);
         // Build rear access stairs first, so the builder can see the upper faces.
         for y in 0..3 {
             for x in y..3 {
@@ -118,7 +119,11 @@ impl Site {
             }
         }
         for y in 0..5 {
-            for x in [2, 1, 3, 0] {
+            for x in if self.compact && y == 3 {
+                [1, 2, 3, 0]
+            } else {
+                [2, 1, 3, 0]
+            } {
                 // No pour uses the far upper corner. It has no easy
                 // viewpoint once the other three cells are in place.
                 if y != 4 || x != 0 {
@@ -129,12 +134,30 @@ impl Site {
         for x in [-1, 4] {
             v.push(self.p(x, 0, 0))
         }
-        for x in 0..4 {
-            v.push(self.p(x, 0, -1))
+        if self.compact {
+            // Lower the front channel into a catch basin, raise the work
+            // deck across its full width, and give it a direct dry stair.
+            for x in [-1, 4] {
+                v.push(self.p(x, 0, -1))
+            }
+            for x in [0, 3] {
+                for y in 0..2 {
+                    v.push(self.p(x, y, -2))
+                }
+            }
+        } else {
+            for x in 0..4 {
+                v.push(self.p(x, 0, -1))
+            }
         }
         for y in 0..2 {
             for x in [1, 2] {
                 v.push(self.p(x, y, -2))
+            }
+        }
+        if self.compact {
+            for x in [1, 2] {
+                v.push(self.p(x, 0, -3))
             }
         }
         v
@@ -172,6 +195,14 @@ impl Site {
         let deck = self.p(1, 2, -2);
         plan(&ctx, self.bank, &Goal::Block(deck), 320).complete
             && plan(&ctx, deck, &Goal::Block(self.bank), 320).complete
+    }
+    fn dry_access(&self, w: &dyn BlockView) -> bool {
+        [1, 2]
+            .into_iter()
+            .all(|x| air(w, self.p(x, 2, -2)) && air(w, self.p(x, 1, -3)))
+            && [-1, 4]
+                .into_iter()
+                .all(|x| air(w, self.p(x, 1, -1)) && air(w, self.p(x, 1, 0)))
     }
     fn clear_site(&self, w: &dyn BlockView) -> bool {
         (-1..=4).all(|x| {
@@ -226,9 +257,19 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
         if pool.len() < 10 {
             continue;
         }
-        for distance in [9, 10, 11] {
+        for distance in [6, 7, 9, 10, 11] {
+            let compact = distance < 9;
+            if compact && throwaway_count(s) < 39 {
+                continue;
+            }
             for height in [0, -1, 1, 2, -2] {
+                if compact && height != 0 {
+                    continue;
+                }
                 for shift in [-1, -2, 0, -3, 1, -4] {
+                    if compact && ![-1, -2].contains(&shift) {
+                        continue;
+                    }
                     let base =
                         bank.offset(distance * a + shift * b, height, distance * b - shift * a);
                     let site = Site {
@@ -236,6 +277,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
                         rear: (a, b),
                         bank,
                         pool: pool.clone(),
+                        compact,
                     };
                     if site.clear_site(w) {
                         route_checks += 1;
@@ -262,6 +304,7 @@ pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
             .with("kind", "speedcast")
             .with("observedAt", site.bank.arr())
             .with("base", site.base.arr())
+            .with("compact", site.compact)
             .with("sources", site.pool.len()),
     )
 }
@@ -278,7 +321,7 @@ struct Run {
     index: usize,
     water: Option<BlockPos>,
     until: u64,
-    pending: Option<(BlockPos, u64)>,
+    pending: Option<(BlockPos, u64, u32)>,
 }
 impl Speedcast {
     pub(crate) fn active(&self) -> bool {
@@ -400,7 +443,7 @@ impl Run {
         if item == "water_bucket" {
             self.water = Some(p)
         } else if item == "lava_bucket" {
-            self.pending = Some((p, s.tick))
+            self.pending = Some((p, s.tick, s.count("lava_bucket")))
         }
         Some(("world.use_block".into(), args))
     }
@@ -411,7 +454,7 @@ impl Run {
             .take(36)
             .flatten()
             .filter(|i| is_throwaway(&i.id))
-            .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(36) as usize));
+            .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(39) as usize));
         let mut cells = vec![];
         for p in self.site.mould() {
             if solid(w, p) && w.block(p).is_some_and(|b| is_throwaway(&b.id)) {
@@ -448,14 +491,14 @@ impl Run {
                 None
             };
         }
-        if let Some((p, t)) = self.pending {
-            if obs(w, p) && s.count("lava_bucket") == 0 {
+        if let Some((p, t, before)) = self.pending {
+            if obs(w, p) && s.count("lava_bucket") + 1 == before {
                 self.pending = None;
                 self.index += 1;
                 self.progress = s.tick;
             } else if s.tick - t < 24 {
                 return Some(pause());
-            } else if s.count("lava_bucket") > 0 {
+            } else if s.count("lava_bucket") == before && !obs(w, p) {
                 self.pending = None
             } else {
                 return None;
@@ -473,7 +516,9 @@ impl Run {
                 self.until = s.tick + 12;
                 return Some(pause());
             }
-            if Some(src) != desired || s.count("lava_bucket") == 0 {
+            if Some(src) != desired
+                || (s.count("lava_bucket") == 0 && (!self.site.compact || !self.site.dry_access(w)))
+            {
                 if !can_collect(s, w, src) {
                     return (s.feet() != stand).then(|| walk(stand));
                 }
@@ -503,11 +548,20 @@ impl Run {
         {
             return None;
         }
-        // Never leave an unattended waterfall across the route to the bank.
-        // Fetch lava while the mould is dry; after every conversion recover
-        // the water from the elevated platform and allow runoff to drain.
-        if s.count("lava_bucket") == 0 {
-            if (0..4).any(|x| w.block(self.site.p(x, 1, -1)).is_some_and(|b| b.is_water())) {
+        // A contained stream can service multiple adjacent placements. With
+        // no dam, recover the source and drain before walking through runoff.
+        let lava = s.count("lava_bucket") as usize;
+        let extra = lava > 0
+            && lava < (CAST.len() - self.index).min(4)
+            && s.count("bucket") > 0
+            && (s.count("water_bucket") > 0 || self.water.is_some() && s.count("bucket") > 1)
+            && s.feet().dist_sqr(self.site.bank) <= 4
+            && s.inventory.iter().take(36).any(Option::is_none);
+        if lava == 0 || extra {
+            if self.site.compact && !self.site.dry_access(w)
+                || !self.site.compact
+                    && (0..4).any(|x| w.block(self.site.p(x, 1, -1)).is_some_and(|b| b.is_water()))
+            {
                 return Some(pause());
             }
             let pick = self
@@ -519,6 +573,9 @@ impl Run {
                 .min_by_key(|&q| q.dist_sqr(s.feet()));
             if let Some(q) = pick {
                 return self.collect(s, w, q);
+            }
+            if extra {
+                return Some(walk(stand));
             }
             let bank = self.site.bank;
             for side in [0, -1, 1, -2, 2] {
@@ -544,9 +601,6 @@ impl Run {
             return Some(walk(stand));
         }
         if self.water.is_none() {
-            if s.feet() != stand {
-                return Some(walk(stand));
-            }
             let src = desired?;
             if !air(w, src) {
                 return Some(pause());
@@ -622,42 +676,44 @@ mod tests {
 
     #[test]
     fn builder_can_construct_the_mould_from_flat_ground() {
-        let mut sim = fixture((1, 0));
-        let s = sim.snapshot();
-        let mut r = Speedcast::default();
-        let (t, a) = r
-            .start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
-            .unwrap();
-        let mut b = Builder::start(&t, &a, &s, &sim.world).unwrap();
-        let mut updates = vec![];
-        for _ in 0..1500 {
-            let mut state = sim.snapshot();
-            state.block_updates = std::mem::take(&mut updates);
-            let c = b.tick(&state, &sim.world);
-            if b.finished() {
-                break;
-            }
-            let before = sim.placed;
-            sim.apply(&c);
-            if before != sim.placed {
-                for p in r.run.as_ref().unwrap().site.mould() {
-                    if solid(&sim.world, p) {
-                        updates.push((p, sim.world.state(p)))
+        for dir in DIR {
+            let mut sim = fixture(dir);
+            let s = sim.snapshot();
+            let mut r = Speedcast::default();
+            let (t, a) = r
+                .start(&s, &sim.world, &hint(&s, &sim.world).unwrap())
+                .unwrap();
+            let mut b = Builder::start(&t, &a, &s, &sim.world).unwrap();
+            let mut updates = vec![];
+            for _ in 0..1500 {
+                let mut state = sim.snapshot();
+                state.block_updates = std::mem::take(&mut updates);
+                let c = b.tick(&state, &sim.world);
+                if b.finished() {
+                    break;
+                }
+                let before = sim.placed;
+                sim.apply(&c);
+                if before != sim.placed {
+                    for p in r.run.as_ref().unwrap().site.mould() {
+                        if solid(&sim.world, p) {
+                            updates.push((p, sim.world.state(p)))
+                        }
                     }
                 }
             }
+            let status = b.status();
+            assert_eq!(
+                status.b("completed"),
+                Some(true),
+                "placed {} at {:?}, target {:?}, reason {:?}",
+                sim.placed,
+                sim.pos,
+                status.get("target"),
+                status.s("reason")
+            );
+            assert_eq!(sim.placed, 39);
         }
-        let status = b.status();
-        assert_eq!(
-            status.b("completed"),
-            Some(true),
-            "placed {} at {:?}, target {:?}, reason {:?}",
-            sim.placed,
-            sim.pos,
-            status.get("target"),
-            status.s("reason")
-        );
-        assert_eq!(sim.placed, 35);
     }
 
     #[test]
@@ -729,7 +785,7 @@ mod tests {
         for p in run.site.mould() {
             sim.world.set(p, "cobblestone")
         }
-        run.pending = Some((run.site.p(1, 0, 0), 0));
+        run.pending = Some((run.site.p(1, 0, 0), 0, 1));
         sim.tick = 12;
         assert_eq!(
             r.resume(&sim.snapshot(), &sim.world).unwrap().0,
@@ -788,10 +844,15 @@ mod tests {
     // Fluid updates are supplied observations here. The game test exercises
     // the real fluid simulation, while this regression verifies the complete
     // bucket sequence and actual client ray picks for all ten distinct pours.
-    #[test]
-    fn recover_every_source_before_leaving_for_the_next_bucket() {
+    fn full_sequence(blocks: u32, buckets: usize) -> (usize, usize) {
+        let mut trips = 0;
+        let mut sources = 0;
         let mut sim = fixture((1, 0));
         let mut policy = Speedcast::default();
+        sim.give(0, "cobblestone", blocks);
+        for j in 1..buckets {
+            sim.give(3 + j, "bucket", 1);
+        }
         let s = sim.snapshot();
         let plan = hint(&s, &sim.world).unwrap();
         let (tool, _) = policy.start(&s, &sim.world, &plan).unwrap();
@@ -800,8 +861,9 @@ mod tests {
         for p in site.mould() {
             sim.world.set(p, "cobblestone")
         }
+        sim.pos = site.p(1, 5, 1).bottom_center();
         let mut poured = vec![];
-        let mut water = None;
+        let mut water: Option<BlockPos> = None;
         let mut lit = false;
         for _ in 0..500 {
             sim.tick += 6;
@@ -818,7 +880,10 @@ mod tests {
             };
             match tool.as_str() {
                 "baritone.goto" => {
-                    assert!(water.is_none());
+                    assert!(water.is_none() || site.compact && site.dry_access(&sim.world));
+                    if pos() == site.bank {
+                        trips += 1
+                    }
                     sim.pos = pos().bottom_center()
                 }
                 "inventory.ensure_hotbar" => {
@@ -849,7 +914,8 @@ mod tests {
                 "player.use_item" => {
                     assert!(held(&s, "bucket"));
                     let dir = view_vector(s.yaw, s.pitch);
-                    if let Some(p) = water.take() {
+                    if let Some(p) = water.filter(|&p| ray(&s, &sim.world, p, dir)) {
+                        water = None;
                         assert!(ray(&s, &sim.world, p, dir));
                         sim.give(s.selected as usize, "water_bucket", 1);
                         sim.world.blocks.retain(|_, v| !v.starts_with("water"));
@@ -869,7 +935,8 @@ mod tests {
                     match s.held().unwrap().short() {
                         "water_bucket" => {
                             assert!(water.replace(p).is_none());
-                            assert_eq!(s.count("lava_bucket"), 1);
+                            sources += 1;
+                            assert!(s.count("lava_bucket") > 0);
                             sim.world.set(p, "water");
                             for h in 1..=4 {
                                 let q = p.offset(0, -h, 0);
@@ -906,6 +973,18 @@ mod tests {
         );
         assert!(!policy.active());
         assert_eq!(sim.snapshot().count("water_bucket"), 1);
+        (trips, sources)
+    }
+
+    #[test]
+    fn recover_every_source_before_leaving_for_the_next_bucket() {
+        assert_eq!(full_sequence(35, 1), (10, 10));
+    }
+
+    #[test]
+    fn compact_dam_reuses_the_flow_and_batches_spare_buckets() {
+        assert_eq!(full_sequence(39, 1), (10, 3));
+        assert_eq!(full_sequence(39, 3), (4, 3));
     }
 
     #[test]
