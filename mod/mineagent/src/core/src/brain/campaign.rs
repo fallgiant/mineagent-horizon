@@ -656,6 +656,7 @@ impl Brain {
             && stage.b("freshWorld") == Some(true)
             && stage.b("allowBreak").unwrap_or(true)
             && stage.b("allowPlace").unwrap_or(true);
+        c.forage.prefer_wool = c.forage.allow_kitchen && stage.b("endBeds") != Some(false);
         let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && (matches!(self.nav_task, Some(NavTask::Mine { .. }))
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
