@@ -781,6 +781,7 @@ pub struct Endgame {
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
     ocean: Option<ocean::Approach>,
+    landing: Option<ocean::Landing>,
     doors: doors::Doors,
     room_target: Option<BlockPos>,
     sight_survey: bool,
@@ -1300,10 +1301,11 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        if self.ocean.is_some() && (s.dead || !s.in_world
+        if (self.ocean.is_some() || self.landing.is_some()) && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
         {
             self.ocean = None;
+            self.landing = None;
             self.room_steps.clear();
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
@@ -2338,6 +2340,7 @@ impl Endgame {
             self.room_target = None;
             self.room_steps.clear();
             self.ocean = None;
+            self.landing = None;
             self.room_search = 0;
             self.destination = None;
             self.survey = Survey::default();

@@ -127,6 +127,18 @@ fn surface(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
 // Dismounting without a bank may put the player on the hull. Only step
 // off over clear, deep source water with enough time to take a breath.
 fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
+    // Natural kelp and seagrass are swimmable source cells. Keep the
+    // airspace and depth requirements; bubble columns are not safe exits.
+    let swimmable = |p| {
+        w.block(p).is_some_and(|b| {
+            matches!(
+                b.id.as_str(),
+                "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
+            ) && b.passable()
+                && !b.dangerous
+                && matches!(b.fluid, Fluid::Water { source: true, .. })
+        })
+    };
     let p = pos.block();
     !hazard(s, pos)
         && !s.eye_in_water
@@ -136,10 +148,11 @@ fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
         && (-1..=1).all(|x| {
             (-1..=1).all(|z| {
                 let q = BlockPos::new(p.x + x, y, p.z + z);
-                water(w, q)
-                    && w.block(q.down()).is_some_and(|b| {
-                        b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. })
-                    })
+                swimmable(q)
+                    && swimmable(q.down())
+                    && [q.up(), q.up().up()]
+                        .into_iter()
+                        .all(|r| w.block(r).is_some_and(|b| b.is_air()))
             })
         })
 }
@@ -1068,10 +1081,12 @@ impl Boat {
         }
         // There is no dry launch bank to retreat to after a swimming start.
         let stuck_afloat = self.afloat && s.tick.saturating_sub(self.progress) > 160;
-        if !self.returning && (remaining <= 4.5 || stuck_afloat) && clear_pool(s, w, pos, water_y) {
+        // Start coasting while there is still a safe pool under the
+        // occupied hull. At full speed the hull drifts several more blocks.
+        if !self.returning && (remaining <= 5.5 || stuck_afloat) && clear_pool(s, w, pos, water_y) {
             c.yaw = Some(desired);
             if speed < 0.055 && old.is_some_and(|(t, _, _)| s.tick > t && s.tick - t <= 6) {
-                self.outcome = if remaining <= 4.5 {
+                self.outcome = if remaining <= 5.5 {
                     "column_dismount"
                 } else {
                     "swim_dismount"
@@ -1810,6 +1825,27 @@ mod tests {
             s.tick += 121;
         }
         assert!(!b.wants(&s, &w, target));
+    }
+
+    #[test]
+    fn sea_grass_is_a_swimmable_exit_but_bubbles_or_a_ceiling_are_not() {
+        let (mut s, mut w, _) = shore(100);
+        let pos = Vec3::new(0.5, 63.6, 45.5);
+        s.air = 300;
+        for x in -1..=1 {
+            for z in 44..=46 {
+                w.set(BlockPos::new(x, 62, z), "seagrass");
+            }
+        }
+        let p = BlockPos::new(0, 63, 45);
+        w.set(p, "kelp");
+        w.set(p.down(), "kelp_plant");
+        assert!(clear_pool(&s, &w, pos, 63));
+        w.set(p.down(), "bubble_column");
+        assert!(!clear_pool(&s, &w, pos, 63));
+        w.set(p.down(), "water");
+        w.set(p.up(), "ice");
+        assert!(!clear_pool(&s, &w, pos, 63));
     }
 
     #[test]

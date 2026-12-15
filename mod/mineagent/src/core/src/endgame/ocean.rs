@@ -9,6 +9,94 @@ pub(super) struct Approach {
     steps: usize,
 }
 
+// Keep a fixed offshore bearing between surveys. Re-selecting the nearest
+// bank every tick can oscillate between two islands indefinitely.
+pub(super) struct Landing {
+    surface: i32,
+    dest: Vec3,
+    direction: Vec3,
+    leg: Option<BlockPos>,
+    bank: Option<BlockPos>,
+    since: u64,
+    progress: u64,
+    previous: Vec3,
+    rejected: Option<(BlockPos, u64)>,
+}
+
+fn headroom(w: &dyn BlockView, p: BlockPos) -> bool {
+    [p, p.up()].into_iter().all(|q| {
+        w.block(q).is_some_and(|b| {
+            b.passable() && b.fluid == Fluid::None && !b.dangerous && !b.id.ends_with("_portal")
+        })
+    })
+}
+
+fn open_water(w: &dyn BlockView, p: BlockPos) -> bool {
+    headroom(w, p)
+        && w.block(p.down()).is_some_and(|b| {
+            b.is_water() && b.passable() && b.id != "bubble_column" && !b.dangerous
+        })
+}
+
+// Stop at the first real obstruction. A dry floor behind a cliff, a cave
+// ceiling or a gap in the client's loaded terrain is not a landing.
+fn sightline(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    from: BlockPos,
+    dir: Vec3,
+    n: i32,
+) -> (Option<BlockPos>, Option<BlockPos>) {
+    let mut prev = from;
+    let mut leg = None;
+    for r in 1..=n {
+        let p = from.bottom_center().add(dir.scale(r as f64)).block();
+        if p == prev {
+            continue;
+        }
+        if p.x != prev.x
+            && p.z != prev.z
+            && [
+                BlockPos::new(prev.x, p.y, p.z),
+                BlockPos::new(p.x, p.y, prev.z),
+            ]
+            .iter()
+            .any(|&q| !headroom(w, q))
+        {
+            break;
+        }
+        if s.entities.iter().any(|e| {
+            e.alive
+                && (e.targeting_me || e.hostile || e.fuse_lit)
+                && e.pos.distance_sqr(p.center()) < 36.
+        }) {
+            break;
+        }
+        if !open_water(w, p) {
+            if footing(w, p) && crate::combat::line_of_sight(w, s.eye(), p.center()) {
+                return (Some(p), leg);
+            }
+            break;
+        }
+        if (3..=14).contains(&r) {
+            leg = Some(p)
+        }
+        prev = p;
+    }
+    (None, leg)
+}
+
+fn on_surface(s: &Snapshot) -> bool {
+    s.in_world
+        && !s.dead
+        && !s.in_lava
+        && !s.gliding
+        && s.pos.is_finite()
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+}
+
 fn healthy(s: &Snapshot) -> bool {
     s.in_world
         && !s.dead
@@ -67,18 +155,26 @@ fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 fn pick(s: &Snapshot, reserve: u32) -> bool {
-    s.inventory.iter().take(36).flatten().any(|it| {
-        it.count > 0
-            && matches!(
-                it.short(),
-                "stone_pickaxe"
-                    | "copper_pickaxe"
-                    | "iron_pickaxe"
-                    | "diamond_pickaxe"
-                    | "netherite_pickaxe"
-            )
-            && it.durability_left().is_some_and(|n| n >= reserve)
-    })
+    // Count usable wear across spare picks. Keep the room cutter's final
+    // six uses on each tool, and never assume unknown durability is fresh.
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|it| {
+            it.count > 0
+                && matches!(
+                    it.short(),
+                    "stone_pickaxe"
+                        | "copper_pickaxe"
+                        | "iron_pickaxe"
+                        | "diamond_pickaxe"
+                        | "netherite_pickaxe"
+                )
+        })
+        .map(|it| it.durability_left().unwrap_or(0).saturating_sub(6))
+        .fold(0u32, u32::saturating_add)
+        >= reserve.saturating_sub(6).max(1)
 }
 
 // Check the surface around the solved XZ, never use an inferred dungeon Y.
@@ -167,9 +263,171 @@ fn inland(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
 }
 
 impl Endgame {
+    pub(crate) fn surface_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        let dest = self.approach_target()?;
+        if !on_surface(s)
+            || self.ocean.is_some()
+            || s.eye_in_water
+            || (!s.in_water && (self.landing.is_none() || s.on_ground))
+        {
+            return None;
+        }
+        let f = s.feet();
+        let surface = [f, f.up(), f.up().up()]
+            .into_iter()
+            .find(|&p| open_water(w, p))?;
+        if self.landing.is_none() {
+            if dest.sub(s.pos).horizontal_length() > 10. {
+                return None;
+            }
+            let origin = BlockPos::new(dest.block().x, surface.y, dest.block().z);
+            if !open_water(w, origin)
+                || [(4, 0), (-4, 0), (0, 4), (0, -4)]
+                    .into_iter()
+                    .filter(|&(x, z)| open_water(w, origin.offset(x, 0, z)))
+                    .count()
+                    < 3
+            {
+                return None;
+            }
+            let delta = dest.sub(s.pos).horizontal();
+            self.landing = Some(Landing {
+                surface: surface.y,
+                dest,
+                direction: if delta.length() < 0.5 {
+                    crate::geom::view_vector(s.yaw, 0.)
+                } else {
+                    delta.normalize()
+                },
+                leg: None,
+                bank: None,
+                since: s.tick,
+                progress: s.tick,
+                previous: s.pos,
+                rejected: None,
+            });
+        }
+        let l = self.landing.as_mut()?;
+        l.leg = None;
+        if l.dest.sub(dest).horizontal_length() > 1.
+            || l.surface != surface.y
+            || s.tick.saturating_sub(l.since) > 3000
+            || dest.sub(s.pos).horizontal_length() > 104.
+        {
+            return None;
+        }
+        if s.pos.sub(l.previous).horizontal_length() >= 1. {
+            l.progress = s.tick;
+            l.previous = s.pos;
+        }
+        let stalled = s.tick.saturating_sub(l.progress) > 65;
+        if stalled {
+            if let Some(bank) = l.bank.take() {
+                l.rejected = Some((bank, s.tick + 220));
+            }
+            l.direction = Vec3::new(-l.direction.z, 0., l.direction.x);
+            l.progress = s.tick;
+        }
+        if let Some(bank) = l.bank {
+            let delta = bank.bottom_center().sub(surface.bottom_center());
+            if delta.length() > 0.
+                && sightline(
+                    s,
+                    w,
+                    surface,
+                    delta.normalize(),
+                    delta.length().ceil() as i32 + 1,
+                )
+                .0 == Some(bank)
+            {
+                return Some(bank);
+            }
+            l.bank = None;
+        }
+        let mut best = None;
+        for i in 0..64 {
+            let (x, z) = (i as f64 * std::f64::consts::TAU / 64.).sin_cos();
+            let dir = Vec3::new(x, 0., z);
+            let Some(bank) = sightline(s, w, surface, dir, 80).0 else {
+                continue;
+            };
+            let d = bank.bottom_center().sub(dest).horizontal_length();
+            if d > 104.
+                || l.rejected
+                    .is_some_and(|(p, until)| s.tick < until && p.dist_sqr(bank) <= 36)
+            {
+                continue;
+            }
+            let score = bank.dist_sqr(surface) + if dry(w, bank) { 0 } else { 64 };
+            if best.is_none_or(|(old, _)| score < old) {
+                best = Some((score, bank));
+            }
+        }
+        if let Some((_, bank)) = best {
+            l.bank = Some(bank);
+            return Some(bank);
+        }
+        for angle in [0., 45., -45., 90., -90.] {
+            let dir = crate::geom::view_vector(crate::geom::yaw_of(l.direction) + angle, 0.);
+            if let Some(p) = sightline(s, w, surface, dir, 14).1 {
+                l.leg = Some(p);
+                l.direction = dir;
+                break;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn surface_swim(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        bank: Option<BlockPos>,
+    ) -> Option<crate::snapshot::Controls> {
+        let l = self.landing.as_ref()?;
+        if !on_surface(s) || s.on_ground && !s.in_water && !s.eye_in_water {
+            return None;
+        }
+        let mut c = crate::snapshot::Controls {
+            active: true,
+            jump: true,
+            ..crate::snapshot::Controls::idle()
+        };
+        // Never dive to an inferred Y. Take a breath first even if the
+        // previous survey had a direct line to shore.
+        if s.eye_in_water || s.air < s.max_air / 2 {
+            return Some(c);
+        }
+        if bank.is_some() {
+            return None;
+        }
+        let p = l.leg?;
+        let delta = p.bottom_center().sub(s.pos).horizontal();
+        if delta.length() > 0.6 && open_water(w, p) && s.tick.saturating_sub(l.since) <= 3000 {
+            c.yaw = Some(crate::geom::yaw_of(delta));
+            c.pitch = Some(0.);
+            c.forward = 1.;
+        }
+        Some(c)
+    }
+
+    fn landed_surface(&self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
+        let l = self.landing.as_ref()?;
+        (l.dest.sub(dest).horizontal_length() <= 1.
+            && dest.sub(s.pos).horizontal_length() <= 108.
+            && s.feet().y.abs_diff(l.surface) <= 2
+            && footing(w, s.feet())
+            && !s.in_water
+            && s.on_ground)
+            .then_some(l.surface)
+    }
+
     pub(crate) fn shore_approach(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
-        self.approach_target()
-            .is_some_and(|dest| self.ocean.is_some() || sea(s, w, dest).is_some())
+        self.approach_target().is_some_and(|dest| {
+            self.ocean.is_some()
+                || self.landed_surface(s, w, dest).is_some()
+                || sea(s, w, dest).is_some()
+        })
     }
 
     pub(super) fn sea_step(&mut self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<Step> {
@@ -183,22 +441,21 @@ impl Endgame {
             return None;
         }
         if self.ocean.is_none() {
-            let surface = sea(s, w, dest)?;
+            let surface = self
+                .landed_surface(s, w, dest)
+                .or_else(|| sea(s, w, dest))?;
+            self.landing = None;
             self.ocean = Some(Approach {
                 surface,
                 origin: f,
                 steps: 0,
             });
             if !dry(w, f) {
-                if let Some(step) = inland(s, w, dest) {
-                    return Some(step);
-                }
-                self.ocean = None;
-                return None;
+                return inland(s, w, dest);
             }
         }
         let a = self.ocean.as_ref()?;
-        if a.steps >= 96 || a.origin.dist_sqr(f) > 96 * 96 || !dry(w, f) {
+        if a.steps >= 164 || a.origin.dist_sqr(f) > 144 * 144 || !dry(w, f) {
             return None;
         }
         let depth = a.surface - f.y;
@@ -214,9 +471,15 @@ impl Endgame {
                     .then(|| self.room_cut(s, w, point(f.y - 1)))
                     .flatten()
             })
-        }?;
+        };
+        if step.is_none() && depth <= 1 && self.ocean.as_ref()?.steps == 0 {
+            // A solid one-cell lip can still have water beside every cut.
+            // Try a single dry setback rather than walking back to sea.
+            self.ocean.as_mut()?.steps += 1;
+            return inland(s, w, dest);
+        }
         self.ocean.as_mut()?.steps += 1;
-        Some(step)
+        step
     }
 }
 
@@ -251,6 +514,95 @@ mod tests {
             args.i("y").unwrap() as i32,
             args.i("z").unwrap() as i32,
         )
+    }
+
+    #[test]
+    fn verified_dismount_routes_to_a_distinct_bank_then_stays_underground() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        // A wide strait. No landing in the ordinary 24-block search.
+        for x in 1..=96 {
+            for z in -48..=48 {
+                for y in 61..=63 {
+                    w.set(BlockPos::new(x, y, z), "water");
+                }
+            }
+        }
+        s.pos = Vec3::new(38.5, 63.6, 0.5);
+        s.on_ground = false;
+        s.in_water = true;
+        s.vehicle_id = Some(51);
+        assert!(policy.surface_bank(&s, &w).is_none());
+        s.vehicle_id = None;
+        let bank = policy.surface_bank(&s, &w).unwrap();
+        assert_eq!(bank, BlockPos::new(0, 64, 0));
+        s.in_water = false; // bob above the fluid for one observation
+        assert_eq!(policy.surface_bank(&s, &w), Some(bank));
+        s.in_water = true;
+        s.eye_in_water = true;
+        s.air = 55;
+        let c = policy.surface_swim(&s, &w, Some(bank)).unwrap();
+        assert!(c.jump && c.forward == 0. && !c.sneak);
+        assert!(policy.locate(&s, &w, &plan).is_none());
+        s.air = s.max_air;
+        s.eye_in_water = false;
+        s.in_water = false;
+        s.on_ground = true;
+        s.pos = bank.bottom_center();
+        assert!(policy.shore_approach(&s, &w));
+        let (_, step) = policy.locate(&s, &w, &plan).unwrap();
+        assert!(step.get("y").is_some());
+        assert_eq!(step.b("allowWater"), Some(false));
+        assert!(destination(&step).y < bank.y);
+        assert!(policy.ocean.is_some() && policy.landing.is_none());
+        assert_eq!(policy.destination, Some(Vec3::new(40.5, 64., 0.5)));
+    }
+
+    #[test]
+    fn offshore_search_uses_loaded_surface_only_and_recovers_air_first() {
+        let (mut s, mut w, mut policy, _) = beach();
+        for x in 22..=58 {
+            for z in -18..=18 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        // The entire visible square is water and the horizon is unloaded.
+        struct Loaded(GridWorld);
+        impl BlockView for Loaded {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                ((p.x - 40).abs() <= 18 && p.z.abs() <= 18)
+                    .then(|| self.0.block(p))
+                    .flatten()
+            }
+        }
+        let w = Loaded(w);
+        s.pos = Vec3::new(38.5, 63.6, 0.5);
+        s.on_ground = false;
+        s.in_water = true;
+        assert!(policy.surface_bank(&s, &w).is_none());
+        let c = policy.surface_swim(&s, &w, None).unwrap();
+        assert!(c.jump && c.forward > 0. && !c.sneak && c.pitch == Some(0.));
+        assert!(policy.landing.as_ref().unwrap().leg.unwrap().x <= 58);
+        s.air = 55;
+        assert_eq!(policy.surface_swim(&s, &w, None).unwrap().forward, 0.);
+        s.air = s.max_air;
+        s.tick += 3100;
+        assert!(policy.surface_bank(&s, &w).is_none());
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        s.dead = true;
+        policy.observe(&s, &w);
+        assert!(policy.landing.is_none());
+    }
+
+    #[test]
+    fn spare_pickaxes_contribute_only_their_verified_usable_wear() {
+        let (mut s, w, policy, _) = beach();
+        s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+        s.inventory[0].as_mut().unwrap().damage = 50;
+        assert!(!policy.shore_approach(&s, &w));
+        s.inventory[1] = s.inventory[0].clone();
+        assert!(policy.shore_approach(&s, &w));
+        s.inventory[1].as_mut().unwrap().damage = 128;
+        assert!(!policy.shore_approach(&s, &w));
     }
 
     #[test]
