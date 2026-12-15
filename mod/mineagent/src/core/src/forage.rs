@@ -568,7 +568,11 @@ fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
 }
 
 fn roofed(w: &dyn BlockView, p: BlockPos) -> bool {
-    (2..=7).any(|y| {
+    rock_above(w, p, 2..=7)
+}
+
+fn rock_above(w: &dyn BlockView, p: BlockPos, mut heights: std::ops::RangeInclusive<i32>) -> bool {
+    heights.any(|y| {
         w.block(p.offset(0, y, 0)).is_none_or(|b| {
             matches!(
                 b.id.as_str(),
@@ -751,12 +755,26 @@ impl Forage {
             });
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
+        let food_search = coverage.is_none() && self.food_miss == Some(s.tick);
+        let wounded = food_search && s.health <= 6.;
+        if wounded {
+            // Even a visible herd can be unusable from a cliff or across
+            // a stream. Count the actual failed observation, not a dispatch.
+            self.missed_food(s);
+        }
         let can_cook = self.can_cook_chicken(s);
         let mut herd = s
             .entities
             .iter()
             .filter(|e| {
                 prey(s, e, can_cook).is_some()
+                    // Don't keep steering back to stock that already
+                    // failed its close-range safety checks. The live local
+                    // decision always runs first and can still take a meal.
+                    && (!wounded || self.allow_kitchen && s.health > 4.
+                        && matches!(e.short_kind(), "cow" | "pig" | "sheep")
+                        && !self.empty_ground.iter().any(|&(tick, p)|
+                            s.tick - tick < 1200 && p.bottom_center().distance(e.pos) <= 8.))
                     // A rabbit beyond hunting range can lead us in circles
                     // across an entire dune while the wood goal is pending.
                     && !(desert && e.short_kind() == "rabbit" && e.pos.distance_sqr(s.pos) > 32. * 32.)
@@ -770,8 +788,8 @@ impl Forage {
         let herd = herd.into_iter().take(4)
             .find(|e| line_of_sight(w, s.eye(), e.eye()))
             .map(|e| e.pos);
-        let boundary = if herd.is_none() && !desert && coverage.is_none() && self.food_miss == Some(s.tick) {
-            self.missed_food(s);
+        let boundary = if herd.is_none() && !desert && food_search {
+            if !wounded { self.missed_food(s); }
             self.empty_boundary(s)
         } else {
             None
@@ -833,6 +851,16 @@ impl Forage {
                         // Prefer traversing a contour to repeated jumps up
                         // steep ridges, particularly on a depleted food bar.
                         cost += f64::from(dy.max(0)) * if s.food <= 14 { 13. } else { 6. };
+                    }
+                    // The short ceiling probe accepts tall caves. A food
+                    // scout should prefer an open contour to another long
+                    // descent and climb. Keep this a fallback if boxed in.
+                    if food_search && s.food <= 14 && dy < 0
+                        && matches!(floor.id.as_str(), "stone" | "andesite" | "granite"
+                            | "diorite" | "deepslate" | "tuff" | "dripstone_block")
+                        && rock_above(w, p, 8..=22)
+                    {
+                        cost += 180. + 12. * f64::from(-dy);
                     }
                     if snowy && herd.is_none() {
                         cost += f64::from(dy) * 14.;
@@ -1074,7 +1102,12 @@ impl Forage {
             return Some(("world.use_block".into(), coords(p)));
         }
         if s.health <= 6. {
-            let (drop, action) = self.emergency_meal(s, w)?;
+            let Some((drop, action)) = self.emergency_meal(s, w) else {
+                if edible == 0 && s.food <= 14 {
+                    self.food_miss = Some(s.tick);
+                }
+                return None;
+            };
             if let Some(uuid) = action.1.s("uuid") {
                 let animal = s.entities.iter().find(|e| e.uuid == uuid)?;
                 self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
@@ -2007,6 +2040,53 @@ mod tests {
             let mut f = empty_clearing(&mut s, &w, dx, dz);
             let p = f.frontier(&s, &w, 0, 16., None).unwrap();
             assert!(p.x * dx + p.z * dz <= -12, "{dx} {dz} {p:?}");
+        }
+    }
+
+    #[test]
+    fn wounded_food_misses_escape_the_same_loop_even_with_an_unusable_herd() {
+        for sign in [-1, 1] {
+            let (mut s, mut w) = fixture();
+            let mut f = empty_clearing(&mut s, &w, sign, 0);
+            f.allow_kitchen = true;
+            s.tick += 100;
+            s.health = 5.41;
+            s.food = 10;
+            // A cow just beyond a gap is visible but not a safe meal.
+            s.entities.push(entity("cow", 5, 6 * sign));
+            w.set(s.feet().offset(3 * sign, -1, 0), "air");
+            assert!(f.next(&s, &w).is_none());
+            assert_eq!(f.food_miss, Some(s.tick));
+            let q = f.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(q.x * sign <= -12, "{q:?}");
+            assert!(f.empty_boundary(&s).is_some());
+            // Close-range authorization is never suppressed by this memory.
+            w.blocks.clear();
+            s.tick += 1;
+            assert!(f.hunt_available(&s, &w));
+            assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+            assert!(f.food_miss.is_none());
+        }
+    }
+
+    #[test]
+    fn hungry_walk_avoids_repeated_descent_into_a_high_rock_gallery() {
+        for sign in [-1, 1] {
+            let (mut s, mut w) = fixture();
+            s.health = 5.41;
+            let mut f = Forage::default();
+            f.record_survey(&s);
+            f.bearing = Some(Vec3::new(sign as f64, 0., 0.));
+            for x in 2..=20 {
+                for z in -20..=20 {
+                    w.set(BlockPos::new(x * sign, 63, z), "air");
+                    w.set(BlockPos::new(x * sign, 74, z), "stone");
+                }
+            }
+            assert!(f.next(&s, &w).is_none());
+            let q = f.frontier(&s, &w, 0, 16., None).unwrap();
+            assert_eq!(q.y, 64, "{q:?}");
+            assert!(q.x * sign <= 1 && q.dist_sqr(s.feet()) >= 100);
         }
     }
 
