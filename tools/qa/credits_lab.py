@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,16 +75,15 @@ def owns_control(proc, name):
     if not path.is_socket() or path.is_symlink():
         return False
     try:
-        sockets = set()
-        for fd in Path(f"/proc/{proc.pid}/fd").iterdir():
-            try:
-                sockets.add(os.readlink(fd))
-            except FileNotFoundError:
-                continue
-        return any(len(row) == 8 and row[-1] == str(path) and f"socket:[{row[6]}]" in sockets
-                   for line in Path("/proc/net/unix").read_text().splitlines()
-                   if (row := line.split(maxsplit=7)))
-    except FileNotFoundError:
+        # Horizon binds a private temporary socket, then renames it. Linux
+        # retains the pre-rename name in /proc/net/unix. Verify the real peer.
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(2)
+            conn.connect(str(path))
+            cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            pid, uid, _ = struct.unpack("3i", cred)
+            return pid == proc.pid and uid == os.getuid() and proc.poll() is None
+    except OSError:
         return False
 
 
