@@ -89,7 +89,7 @@ fn feed(game: &Game<'_>) {
     }
     // A nearby hull is not proof of boarding. Read the client passenger
     // relationship directly, including an observed empty seat after leaving.
-    let ride = game.player.as_ref().map(|p| {
+    let frame = game.player.as_ref().map(|p| {
         let mut boats = ::std::vec::Vec::new();
         for b in game.boats.iter() {
             let dx = b.position.x - p.position.x;
@@ -111,11 +111,15 @@ fn feed(game: &Game<'_>) {
                 });
             }
         }
-        mod_mineagent::feed::Ride {
+        mod_mineagent::feed::PlayerFrame {
             dimension: game.dim.id().to_string(),
+            // The display clock may be overridden by local visual settings.
+            day_time: game.world.day_time,
+            can_sleep_now: game.bed_can_sleep_now(),
+            sleeping_head: game.sleeping,
             mounted: game.riding,
             boats,
         }
     });
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id, eyes, ride);
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath, crystals, players, dragon_id, eyes, frame);
 }

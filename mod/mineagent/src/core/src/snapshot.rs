@@ -128,6 +128,12 @@ pub struct Snapshot {
     pub screen_open: bool,
     pub screen: Option<String>,
     pub dimension: String,
+    /// Unmodified level clock modulo 24,000. None on a stale or missing player frame.
+    pub day_time: Option<u32>,
+    /// Dimension and weather/time rule only. Does not check bed geometry or nearby mobs.
+    pub can_sleep_now: Option<bool>,
+    /// Current bed head. None means awake only when day_time was observed this tick.
+    pub sleeping_head: Option<BlockPos>,
     pub player_name: String,
     pub player_uuid: String,
     pub pos: Vec3,
