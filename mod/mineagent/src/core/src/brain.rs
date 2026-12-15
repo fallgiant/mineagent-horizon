@@ -1104,6 +1104,7 @@ impl Brain {
                             return self.reject_mine_target(t, "source changed");
                         }
                         mined += 1;
+                        self.mining.reset_progress();
                         mined_at.push(t);
                         if mined_at.len() > 64 {
                             mined_at.remove(0);
@@ -1126,18 +1127,23 @@ impl Brain {
                 if let Some(d) = drop.filter(|_| !gave_up) {
                     // The item cell can be too low to stand in (a log under a
                     // canopy). Approach an open neighbor within pickup range.
-                    let goal = pickup_position(world,d.pos);
-                    if walking_to != Some(goal) || !self.nav.active() {
-                        self.nav.start(Goal::Block(goal), NavSettings {allow_break:false,allow_place:false,..Default::default()});
+                    let goal = pickup_position(world, d.pos);
+                    let failed = walking_to == Some(goal) && matches!(self.nav.state, NavState::Failed(_));
+                    if failed {
+                        // Check failure before starting the same impossible route
+                        // again. The child mission still verifies the actual drop.
+                        self.nav.stop();
+                        mined_at.retain(|m| m.center().distance(d.pos) > 4.0);
+                        self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: Some((since, None)) });
+                        return Controls::idle();
                     }
                     self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: None, mined_at, collecting: Some((since, Some(goal))) });
-                    if matches!(self.nav.state, NavState::Failed(_)) {
-                        // Unreachable drop: forget the mined block it lies by.
-                        if let Some(NavTask::Mine { mined_at, .. }) = &mut self.nav_task {
-                            mined_at.retain(|m| m.center().distance(d.pos) > 4.0);
-                        }
+                    if goal == s.feet() && s.on_ground {
                         self.nav.stop();
-                        return Controls::idle();
+                        return mining::close_pickup(s, world, d.pos);
+                    }
+                    if walking_to != Some(goal) || !self.nav.active() {
+                        self.nav.start(Goal::Block(goal), NavSettings {allow_break:false,allow_place:false,allow_water:false,allow_parkour:false,max_fall:1,..Default::default()});
                     }
                     return self.nav.tick(s, world);
                 }
@@ -1198,9 +1204,9 @@ fn pickup_position(world:&dyn BlockView, drop:Vec3)->BlockPos {
         for dz in -1..=1 {
             let q=p.offset(dx,0,dz);
             let offset=q.bottom_center().sub(drop);
-            if offset.x.abs()<=1.25 && offset.z.abs()<=1.25
+            if offset.x.abs()<=1.5 && offset.z.abs()<=1.5
                 && world.block(q.down()).is_some_and(|b|b.standable())
-                && [q,q.up()].iter().all(|cell|world.block(*cell).is_some_and(|b|b.passable() && !b.dangerous)) {
+                && [q,q.up()].iter().all(|cell|world.block(*cell).is_some_and(|b|b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None)) {
                 candidates.push(q);
             }
         }

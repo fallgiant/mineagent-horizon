@@ -11,6 +11,13 @@ pub(super) struct Search {
     pub(super) settings: NavSettings,
     pub(super) rejected: HashSet<BlockPos>,
     missed_pick: Option<(BlockPos, u8)>,
+    approach: Option<Approach>,
+}
+
+struct Approach {
+    target: BlockPos,
+    best: i64,
+    remaining: u64,
 }
 
 impl Search {
@@ -24,13 +31,98 @@ impl Search {
             },
             rejected: HashSet::new(),
             missed_pick: None,
+            approach: None,
         }
+    }
+
+    // Count only navigation ticks actually spent on this target. Walking
+    // back and forth under a canopy, tool changes and individual crosshair
+    // hits do not constitute progress. Reserve time for slow legitimate digs.
+    fn stalled(&mut self, s: &Snapshot, world: &dyn BlockView, target: BlockPos) -> bool {
+        let distance = s.feet().dist_sqr(target);
+        if self
+            .approach
+            .as_ref()
+            .is_none_or(|a| a.target != target || distance < a.best)
+        {
+            let ticks = world
+                .block(target)
+                .and_then(|b| inventory::best_break_ticks(s, &b))
+                .unwrap_or(0.);
+            self.approach = Some(Approach {
+                target,
+                best: distance,
+                remaining: 120 + ticks.ceil().clamp(0., 600.) as u64,
+            });
+        }
+        let Some(a) = self.approach.as_mut() else { return false };
+        a.remaining = a.remaining.saturating_sub(1);
+        a.remaining == 0
+    }
+
+    pub(super) fn reset_progress(&mut self) {
+        self.approach = None;
+        self.missed_pick = None;
+    }
+}
+
+/// Navigation declares arrival as soon as the player crosses a cell
+/// boundary. A drop under a one-block roof can still be out of range at
+/// that point. Approach the lip while keeping the player's box on land.
+pub(super) fn close_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Controls {
+    let p = s.feet();
+    if !s.on_ground
+        || !drop.is_finite()
+        || !w.block(p.down()).is_some_and(|b| b.standable())
+        || [p, p.up()].iter().any(|q| {
+            w.block(*q)
+                .is_none_or(|b| !b.passable() || b.fluid != crate::blocks::Fluid::None)
+        })
+    {
+        return Controls::idle();
+    }
+    let center = p.bottom_center();
+    let delta = drop.sub(center);
+    let point = center.add(Vec3::new(delta.x.clamp(-0.18, 0.18), 0., delta.z.clamp(-0.18, 0.18)));
+    let to = point.sub(s.pos).horizontal();
+    if to.length() < 0.04 {
+        return Controls::idle();
+    }
+    Controls {
+        active: true,
+        yaw: Some(crate::geom::yaw_of(to)),
+        sneak: true,
+        forward: 1.,
+        ..Controls::idle()
     }
 }
 
 fn stances(world: &dyn BlockView, t: BlockPos, allow_break: bool) -> Vec<Goal> {
     let mut open = Vec::new();
     let mut dig = Vec::new();
+    // The open trunk column beneath a high log can be the only stance
+    // with a sightline when leaves surround the tree on every side.
+    if world
+        .block(t)
+        .is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"))
+        && world
+            .block(t.up())
+            .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+    {
+        for dy in 2..=5 {
+            let p = t.offset(0, -dy, 0);
+            if world.block(p.down()).is_some_and(|b| b.standable())
+                && [p, p.up()].iter().all(|q| {
+                    world
+                        .block(*q)
+                        .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
+                })
+                && exposed_hit(world, p.bottom_center().add(Vec3::new(0., 1.62, 0.)), t).is_some()
+            {
+                open.push(Goal::Block(p));
+            }
+        }
+    }
     for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
         for y in -3..=2 {
             let p = t.offset(x, y, z);
@@ -82,6 +174,7 @@ pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -
 impl Brain {
     pub(super) fn reject_mine_target(&mut self, t: BlockPos, reason: &str) -> Controls {
         self.nav.stop();
+        self.mining.reset_progress();
         self.trace(
             "mine_target_unreachable",
             Json::obj().with("pos", t.arr()).with("reason", reason),
@@ -107,7 +200,14 @@ impl Brain {
 
     pub(super) fn mine_block(&mut self, s: &Snapshot, world: &dyn BlockView, t: BlockPos) -> Controls {
         let support = s.feet().down();
-        if s.on_ground
+        if self.mining.stalled(s, world, t) {
+            return self.reject_mine_target(t, "mining approach made no progress");
+        }
+        // A moving eye can see through a one-tick gap in the leaves. Let
+        // the chosen stance finish instead of stopping and restarting a path.
+        let walking_to_stance = self.nav.active() && matches!(self.nav.goal, Some(Goal::Any(_)));
+        if !walking_to_stance
+            && s.on_ground
             && support != t
             && world.block(support).is_some_and(|b| b.standable())
             && let Some(hit) = exposed_hit(world, s.eye(), t)
@@ -247,6 +347,99 @@ mod tests {
             assert!(!controls.attack_hold && !controls.attack_click);
         }
         assert!(b.mining.rejected.contains(&t));
+    }
+
+    #[test]
+    fn canopy_log_reached_from_empty_trunk_column() {
+        let mut w = GridWorld::flat();
+        let target = BlockPos::new(0, 67, 0);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                w.set(target.offset(dx, -1, dz), "spruce_leaves");
+            }
+        }
+        w.set(target.down(), "air");
+        w.set(target, "spruce_log");
+        let mut sim = Sim::new(w, Vec3::new(2.5, 64., 1.5));
+        let mut b = start(&sim, "spruce_log", false);
+        run(&mut b, &mut sim, target);
+        assert_eq!(sim.broken, 1);
+    }
+
+    #[test]
+    fn repeated_transient_picks_cannot_reset_a_stalled_approach() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let t = BlockPos::new(1, 64, 0);
+        sim.world.set(t, "oak_log");
+        let mut b = start(&sim, "oak_log", false);
+        for tick in 0..230 {
+            let mut s = sim.snapshot();
+            s.tick = tick;
+            if tick % 3 == 0 {
+                s.crosshair = Some(Crosshair::Block {
+                    pos: t,
+                    face: [-1, 0, 0],
+                });
+            }
+            b.navigate(&s, &sim.world);
+            if b.mining.rejected.contains(&t) {
+                return;
+            }
+        }
+        panic!("stalled target retained");
+    }
+
+    #[test]
+    fn failed_pickup_route_is_not_reset_before_failure_is_seen() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let t = BlockPos::new(2, 64, 0);
+        sim.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:item".into(),
+            alive: true,
+            pos: t.bottom_center(),
+            ..Default::default()
+        });
+        let mut b = Brain::new("test", "epoch".into());
+        b.nav_task = Some(NavTask::Mine {
+            blocks: vec!["minecraft:stone".into()],
+            quantity: 1,
+            mined: 1,
+            target: None,
+            mined_at: vec![t],
+            collecting: Some((0, Some(t))),
+        });
+        b.nav.state = NavState::Failed("no_path".into());
+        let mut s = sim.snapshot();
+        s.millis = 1000;
+        b.navigate(&s, &sim.world);
+        assert!(!b.nav.active());
+        b.navigate(&s, &sim.world);
+        assert!(b.nav_task.is_none());
+    }
+
+    #[test]
+    fn far_drop_under_low_packed_ice_is_picked_from_the_last_open_cell() {
+        let mut w = GridWorld::flat();
+        w.ground = 135;
+        let t = BlockPos::new(22, 135, -15);
+        let edge = t.offset(0, 0, 1);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if (dx, dz) != (0, 1) {
+                    w.set(t.offset(dx, 1, dz), "packed_ice");
+                }
+            }
+        }
+        let drop = Vec3::new(22.5, 135., -14.89);
+        assert_eq!(pickup_position(&w, drop), edge);
+        let mut sim = Sim::new(w, Vec3::new(22.5, 135., -13.04));
+        for _ in 0..15 {
+            let c = close_pickup(&sim.snapshot(), &sim.world, drop);
+            assert!(!c.attack_hold && !c.jump);
+            sim.apply(&c);
+            assert_eq!(sim.snapshot().feet(), edge);
+        }
+        assert!((sim.pos.z - drop.z).abs() < 1.3, "{:?}", sim.pos);
     }
 
     #[test]
