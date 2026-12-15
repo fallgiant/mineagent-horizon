@@ -152,3 +152,11 @@ All four [rescue cases](results/rescue-visible.jsonl) passed. Water landings fro
 The [twelve visible courses](results/navigation-visible.jsonl) on 908504b6686d all retained 20 HP, including changed walls and floors, magma, webs and protected terrain.
 
 Seed 5471920751843204731 stalled on the wood search after one respawn. In a [resumed trial](results/mine-route.jsonl) on 20743c9a59a1, six picks had one to three uses left. The bot bypassed a coal ceiling and climbed from Y82 to Y87 by 104 seconds. A subsequent horizontal search accepted a route from Y87 to Y40. Repeated descent and ascent produced no completed mission steps. The trial was stopped at 186 seconds and failed. Its route record includes an independent navigation snapshot followed by excerpts from the campaign log.
+
+### Observed recovery and swim baseline
+
+A [second resume](results/mine-escape.jsonl) on 66bf9422361a climbed from Y63 to Y88, reached a tree and held four oak planks by 50.18 seconds. A sixth stone pick appeared at 52.88 seconds. The bot then gathered water and searched for lava. The run was stopped at 186 seconds. This is evidence of successful mine exit and resupply only.
+
+A [supplied swim and walk](results/stronghold/990671-travel.jsonl) on 908504b6686d froze the two-eye estimate at 27.02 seconds and reached the predicted stronghold column at 522.59 seconds, stopping 6.34 blocks away horizontally. The server measured zero coordinate error. Of the sampled travel decisions, 52 were swims. The kit contained eyes and food, with terrain edits disabled. An earlier travel attempt on this build lost the client status connection before arrival.
+
+The [second visible rescue suite](results/rescue-early.jsonl) on 20743c9a59a1 kept all three fall trials at full health. The lava trial settled at 12 HP, up from 4 HP in the earlier single trial. Repetition is needed to estimate reliability.

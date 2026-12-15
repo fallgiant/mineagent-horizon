@@ -1,0 +1,4 @@
+{"case":"fall20","minHealth":20,"entered":true,"source":true,"position":[-30.5,124.0,0.5],"health":20.0,"clicks":2,"passed":true,"instance":"mineagent-lab-2","suite":"rescue"}
+{"case":"fall30","minHealth":20,"entered":true,"source":true,"position":[-30.5,124.0,0.5],"health":20.0,"clicks":2,"passed":true,"instance":"mineagent-lab-2","suite":"rescue"}
+{"case":"slime","minHealth":20,"entered":true,"source":false,"position":[-30.5,125.0,0.5],"health":20.0,"clicks":1,"passed":true,"instance":"mineagent-lab-2","suite":"rescue"}
+{"case":"lava","minHealth":12.0,"entered":true,"source":false,"position":[-26.483941473130272,124.0,0.5288977833277853],"health":12.0,"settledHealth":12.0,"clicks":2,"passed":true,"instance":"mineagent-lab-2","suite":"rescue"}
