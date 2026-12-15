@@ -694,6 +694,9 @@ impl Brain {
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
                     Some("stone_stair" | "prospect_level" | "change_stair_origin")));
         c.trail.observe(s,w,recording);
+        if recording && c.forage.allow_kitchen {
+            c.forage.observe_quarry_gravel(s, w);
+        }
         c.revisit.observe(s);
         c.rest.observe(s);
         c.bed_supply.observe(s, w);
@@ -1925,6 +1928,13 @@ impl Brain {
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if fresh_scout && seek_lake && ids.as_slice() == ["gravel"]
+            && let Some(moves) = c.forage.quarry_gravel(s, w)
+            && let Some(last) = moves.last()
+        {
+            goal = Goal::Block(last.to);
+            surface_walk = Some(moves);
+            strategy = "approach_gravel";
         } else if fresh_scout && ids.iter().any(|id| matches!(*id, "iron_ore" | "deepslate_iron_ore"))
             && let Some(moves) = c.revisit.route(s, w)
             && let Some(last) = moves.last()

@@ -21,12 +21,16 @@ pub(super) struct Memory {
     tick: u64,
     scan: Option<(u64, BlockPos)>,
     sites: VecDeque<Site>,
+    quarry: Option<Site>,
+    quarry_scan: Option<u64>,
 }
 
 impl Memory {
     pub(super) fn refresh(&mut self, s: &Snapshot) {
         if !s.in_world || s.dead || self.dimension != s.dimension || s.tick < self.tick {
             self.sites.clear();
+            self.quarry = None;
+            self.quarry_scan = None;
             self.scan = None;
             self.dimension.clone_from(&s.dimension);
         }
@@ -87,7 +91,117 @@ fn visible(s: &Snapshot, w: &dyn BlockView, eye: Vec3, site: Site) -> bool {
     supported(w, floor) && interact::exposed_hit(w, eye, p).is_some()
 }
 
+fn quarry_ready(s: &Snapshot, w: &dyn BlockView) -> bool {
+    s.health >= 16.
+        && s.food >= 16
+        && !s.creative
+        && !s.screen_open
+        && s.vehicle.is_none()
+        && !s.on_fire
+        && s.hurt_time == 0
+        && !s.gliding
+        && s.damage_taken == 0.
+        && can_survey(s, w, None)
+        && !near_threat(s, s.pos)
+        && ["flint", "gravel", "flint_and_steel", "fire_charge"]
+            .iter()
+            .all(|id| s.count(id) == 0)
+}
+
+fn quarry_face(s: &Snapshot, w: &dyn BlockView, site: Site, eye: Vec3) -> bool {
+    let p = site.target;
+    let q = site.stand;
+    w.block(p).is_some_and(|b| b.id == "gravel")
+        && visible(s, w, eye, site)
+        && safe(w, q)
+        && !near_threat(s, q.center())
+        && w.block(q.down()).is_some_and(|b| b.full() && !b.falls)
+        && (p.y == q.y
+            || [q.up().up(), p.up().up()]
+                .into_iter()
+                .all(|at| w.block(at).is_some_and(|b| b.is_air())))
+        && interact::exposed_hit(w, eye, p).is_some_and(|hit| eye.distance(hit) <= s.block_reach)
+}
+
 impl Forage {
+    // During ordinary mining, remember one exposed side face or floor cap.
+    // Keep this distinct from surface banks. A sighting inside a mine never
+    // authorizes a return underground or a cut to reopen a blocked corridor.
+    pub(crate) fn observe_quarry_gravel(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        self.banks.refresh(s);
+        if self
+            .banks
+            .quarry_scan
+            .is_some_and(|t| s.tick.saturating_sub(t) < 6)
+            || !quarry_ready(s, w)
+        {
+            return;
+        }
+        self.banks.quarry_scan = Some(s.tick);
+        let stand = s.feet();
+        for y in [0, -1] {
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let site = Site {
+                    stand,
+                    target: stand.offset(x, y, z),
+                    water: false,
+                    tick: s.tick,
+                };
+                if quarry_face(s, w, site, s.eye()) {
+                    self.banks.quarry = Some(site);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn quarry_gravel(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        self.banks.refresh(s);
+        let site = self.banks.quarry?;
+        let origin = s.feet();
+        if !quarry_ready(s, w)
+            || s.tick.saturating_sub(site.tick) > 3600
+            || !(4..=16 * 16).contains(&origin.dist_sqr(site.stand))
+            || site.stand.y < origin.y
+            || self.avoided(site.stand)
+            || !quarry_face(
+                s,
+                w,
+                site,
+                site.stand.bottom_center().add(s.eye().sub(s.pos)),
+            )
+        {
+            return None;
+        }
+        self.banks.quarry = None;
+        let mut ctx = dry_context(w);
+        ctx.allow_sprint = false;
+        let walk = |a, b| {
+            let route = path::plan(&ctx, a, &Goal::Block(b), 192);
+            (route.end() == Some(b)
+                && route.moves.len() <= 18
+                && safe_route(s, w, &route)
+                && route.moves.iter().all(|m| {
+                    m.breaks.is_empty()
+                        && m.place.is_none()
+                        && m.to.y >= origin.y
+                        && m.to.y <= site.stand.y
+                        && m.to.down() != site.target
+                        && matches!(
+                            m.kind,
+                            MoveKind::Traverse
+                                | MoveKind::Diagonal
+                                | MoveKind::Ascend
+                                | MoveKind::Descend
+                        )
+                }))
+            .then_some(route.moves)
+        };
+        let forward = walk(origin, site.stand)?;
+        walk(site.stand, origin)?;
+        Some(forward)
+    }
+
     /// Sample only the bank immediately visible from the current dry footing.
     pub(crate) fn observe_bank(&mut self, s: &Snapshot, w: &dyn BlockView) {
         self.banks.refresh(s);
@@ -246,6 +360,66 @@ mod tests {
         sim.tick = 120;
         sim.pos.z = 10.5;
         (forage, sim)
+    }
+
+    #[test]
+    fn remembers_one_exposed_quarry_site_only_on_a_reversible_route() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 40., 0.5));
+        let start = sim.pos.block();
+        for z in 0..=10 {
+            for y in 0..=2 {
+                sim.world.set(start.offset(0, y, z), "air");
+            }
+        }
+        let target = start.offset(1, 0, 0);
+        sim.world.set(target, "gravel");
+        sim.world.set(target.up(), "air");
+        let mut initial = sim.snapshot();
+        initial.block_reach = 4.5;
+        for issue in [
+            "none",
+            "wet",
+            "sealed",
+            "buried",
+            "removed",
+            "late",
+            "lower",
+            "injured",
+            "fulfilled",
+        ] {
+            let mut w = sim.world.clone();
+            let mut f = Forage::default();
+            if issue == "buried" {
+                w.set(target.up(), "stone");
+            }
+            f.observe_quarry_gravel(&initial, &w);
+            let mut s = initial.clone();
+            s.pos = start.offset(0, 0, 9).bottom_center();
+            match issue {
+                "wet" => w.set(target.offset(1, 0, 0), "water"),
+                "sealed" => w.set(start.offset(0, 1, 5), "stone"),
+                "buried" => w.set(target.up(), "air"),
+                "removed" => w.set(target, "air"),
+                "late" => s.tick += 3601,
+                "lower" => {
+                    s.pos.y += 1.;
+                    w.set(start.offset(0, 0, 9), "stone");
+                }
+                "injured" => s.health = 10.,
+                "fulfilled" => s.inventory[0] = Some(crate::snapshot::Item::new("gravel", 1)),
+                _ => {}
+            }
+            let path = f.quarry_gravel(&s, &w);
+            assert_eq!(path.is_some(), issue == "none", "{issue}");
+            if let Some(path) = path {
+                assert_eq!(path.last().unwrap().to, start);
+                assert!(
+                    path.iter()
+                        .all(|m| m.breaks.is_empty() && m.place.is_none())
+                );
+                assert!(f.quarry_gravel(&s, &w).is_none());
+            }
+        }
     }
 
     #[test]
