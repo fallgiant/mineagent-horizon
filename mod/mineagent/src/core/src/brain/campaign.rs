@@ -70,6 +70,30 @@ impl LakeRecovery {
     }
 }
 
+// RunAway constrains the endpoint, so a complete route behind the
+// shooters can otherwise beat a partial escape along a wall. Once clear
+// of close combat, keep that firing lane out of this tick's dry search.
+// Only passable cells are withheld. Never synthesize support or hide hazards.
+struct EscapeMargin<'a> {
+    world: &'a dyn BlockView,
+    archers: &'a [(i32, BlockPos)],
+    min_sq: f64,
+}
+
+impl BlockView for EscapeMargin<'_> {
+    fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+        let b = self.world.block(p)?;
+        if b.passable() && !b.is_water() && self.archers.iter().any(|(_, a)| {
+            (p.offset(0, a.y - p.y, 0).dist_sqr(*a) as f64) < self.min_sq
+        }) {
+            return None;
+        }
+        Some(b)
+    }
+    fn min_y(&self) -> i32 { self.world.min_y() }
+    fn max_y(&self) -> i32 { self.world.max_y() }
+}
+
 pub(super) struct Campaign {
     stages: Vec<Json>,
     index: usize,
@@ -1446,7 +1470,7 @@ impl Brain {
             shooter_present |= shooter;
             if !crate::combat::line_of_sight(w, s.eye(), e.eye()) { continue; }
             if shooter {
-                visible_shooters.push(e.id);
+                visible_shooters.push((e.id, e.pos.block()));
                 engaged |= known;
             }
             shooter_near_or_multiple |= shooter && (d < 100. || ranged);
@@ -1468,7 +1492,7 @@ impl Brain {
         let pressure = ranged && (wounded || engaged || shooter_near_or_multiple || c.evade.active())
             || recovering && (close || ranged);
         if pressure {
-            for id in visible_shooters {
+            for &(id, _) in &visible_shooters {
                 let expires = s.millis.saturating_add(4000);
                 if let Some((_, until)) = c.pursuers.iter_mut().find(|(key, _)| *key == id) {
                     *until = expires;
@@ -1528,7 +1552,22 @@ impl Brain {
             c.retry_evade = s.millis + 1200;
         }
         if !c.evade.active() { return None; }
-        let controls = c.evade.tick(s, w);
+        let f = s.feet();
+        visible_shooters.sort_unstable_by_key(|(_, a)| f.offset(0, a.y - f.y, 0).dist_sqr(*a));
+        visible_shooters.truncate(12);
+        let range = visible_shooters.first().map_or(0., |&(_, a)| {
+            (f.offset(0, a.y - f.y, 0).dist_sqr(a) as f64).sqrt()
+        });
+        let controls = if range >= 12. {
+            // Allow a small lateral adjustment on angled approaches. At
+            // long range preserve space to turn around terrain obstacles.
+            let margin = (range - 0.75).min(21.);
+            c.evade.tick(s, &EscapeMargin {
+                world: w, archers: &visible_shooters, min_sq: margin * margin,
+            })
+        } else {
+            c.evade.tick(s, w)
+        };
         // If boxed in, leave the ordinary defensive controller available.
         c.evade.active().then_some(controls)
     }
@@ -3028,6 +3067,33 @@ mod tests {
         s.millis += 4100;
         s.entities.push(pressure_mob(1, "skeleton", -7.5, 0.5));
         assert!(b.mission_escape(&s, &w).is_none());
+    }
+
+    #[test]
+    fn ranged_retreat_flanks_at_a_wall_instead_of_crossing_the_firing_lane() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        // The only complete 28-block endpoint lies beyond the archers.
+        // Each side aisle still allows substantial safe partial progress.
+        for y in 64..=66 {
+            for z in -10..=10 { w.set(BlockPos::new(-1, y, z), "glass"); }
+            for x in 0..=50 {
+                for z in [-10, 10] { w.set(BlockPos::new(x, y, z), "glass"); }
+            }
+        }
+        s.entities = vec![pressure_mob(1, "skeleton", 18.5, -0.5),
+                          pressure_mob(2, "skeleton", 18.5, 1.5)];
+        b.campaign.as_mut().unwrap().pursuers = vec![(1, 4000), (2, 4000)];
+        assert!(b.mission_escape(&s, &w).is_some());
+        let route = &b.campaign.as_ref().unwrap().evade;
+        assert!(!route.segment_complete);
+        assert!(route.moves.last().is_some_and(|m| m.to.z.abs() >= 5));
+        for step in &route.moves {
+            assert!(step.breaks.is_empty() && step.place.is_none());
+            for e in &s.entities {
+                assert!(step.to.dist_sqr(e.pos.block()) >= 17 * 17, "{step:?}");
+            }
+        }
     }
 
     #[test]
