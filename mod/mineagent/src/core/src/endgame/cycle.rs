@@ -1,5 +1,7 @@
 //! One bounded window at the sealed End podium. No guessed beds, phase
 //! timers or scripted hits: every click still goes through the client pick.
+mod elevated;
+
 use super::*;
 use crate::{
     geom::{Aabb, look_angles, wrap_degrees},
@@ -328,6 +330,7 @@ struct Placed {
 #[derive(Default)]
 pub(super) struct Cycle {
     lab: bool,
+    lift: elevated::Lift,
     armed: Option<u64>,
     site: Option<Site>,
     spent: Option<Site>,
@@ -363,6 +366,7 @@ impl Cycle {
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
+            .with("elevated", self.lift.report())
             .with("arrivalTick", self.arrived)
             .with("approachTick", self.start)
             .with("descentTick", self.descent)
@@ -630,6 +634,7 @@ impl Cycle {
 
     pub(super) fn approach(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if self.done
+            || self.lift.active()
             || !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
             || !solo(s, self.lab)
             || !ready(s)
@@ -751,9 +756,20 @@ impl Cycle {
             }
             return None;
         }
-        if let Some(input) = self.reset(s, w) {
+        let elevated = supplied && stage.b("suppliedElevatedCycle") == Some(true);
+        if self.lift.active() && !elevated {
+            self.stop("elevation_permission_lost");
+            return None;
+        }
+        if !self.lift.active()
+            && let Some(input) = self.reset(s, w)
+        {
             self.armed = Some(s.tick);
             return Some(input);
+        }
+        if self.lift.active() && (!ready(s) || !matches!(s.dragon_phase, Some(2 | 3 | 5..=7))) {
+            self.leave_lift("interrupted");
+            return None;
         }
         if !equipped(s) {
             self.status = Some("unsafe");
@@ -818,6 +834,12 @@ impl Cycle {
             return None;
         }
         self.start.get_or_insert(s.tick);
+        if elevated {
+            self.try_lift(s, w);
+            if self.lift.active() {
+                return self.lift_tick(s, w);
+            }
+        }
         if let Some((from, start)) = self.sidestep {
             let to = self.site?;
             if s.tick.saturating_sub(start) > 12
@@ -1845,5 +1867,130 @@ mod tests {
         w.set(BlockPos::new(0, 62, 2), "fire");
         assert!(c.tick(&s, &w, &stage).is_none());
         assert_eq!(c.status, Some("blocked_corner_shift"));
+    }
+
+    fn cap_fixture() -> (Cycle, Snapshot, GridWorld, Json) {
+        let (mut s, _, stage) = fixture();
+        let stage = stage.with("suppliedElevatedCycle", true);
+        s.inventory[2..6].fill(Some(Item::new("red_bed", 1)));
+        s.inventory[6] = Some(Item::new("cobblestone", 64));
+        s.selected = 6;
+        s.pos = Vec3::new(1.5, 62., 0.5);
+        s.dragon_phase = Some(2);
+        s.entities[0].pos = Vec3::new(25., 70., 0.);
+        s.entities[1].pos = Vec3::new(26., 70., 0.);
+        s.crosshair = None;
+        let w = podium();
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        c.approach(&s, &w).unwrap();
+        assert_eq!(c.site.unwrap().stand, s.feet());
+        (c, s, w, stage)
+    }
+
+    #[test]
+    fn elevated_route_requires_explicit_lab_permission_clearance_and_a_safe_exit() {
+        for cause in 0..6 {
+            let (mut c, mut s, mut w, mut stage) = cap_fixture();
+            let old = c.site.unwrap();
+            match cause {
+                0 => stage = stage.with("suppliedElevatedCycle", false),
+                1 => {
+                    stage = stage
+                        .with("suppliedBedCycle", false)
+                        .with("freshWorld", true)
+                }
+                2 => s.fleet_lab = false,
+                3 => w.set(s.feet().offset(0, 5, 0), "stone"),
+                4 => w.set(BlockPos::new(2, 62, 0), "fire"),
+                _ => s.inventory[6] = None,
+            }
+            let input = c.tick(&s, &w, &stage);
+            assert!(!c.lift.active());
+            assert_eq!(old.foot, c.site.unwrap().foot);
+            assert!(input.is_none_or(|v| !v.jump && !v.use_click));
+        }
+    }
+
+    #[test]
+    fn elevated_support_needs_real_inventory_and_block_receipts() {
+        let (mut c, mut s, mut w, stage) = cap_fixture();
+        let p = s.feet();
+        let align = c.tick(&s, &w, &stage).unwrap();
+        assert!(c.lift.active());
+        pick(&mut s, &w, align);
+        assert!(c.tick(&s, &w, &stage).unwrap().jump);
+        s.pos.y += 1.17;
+        s.on_ground = false;
+        s.tick += 5;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(p, "cobblestone");
+        s.tick += 2;
+        let pending = c.tick(&s, &w, &stage).unwrap();
+        assert!(!pending.jump && !pending.use_click);
+        s.tick += 8;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(!c.lift.active() && c.site.is_none());
+        assert_eq!(c.status, Some("corner_fallback"));
+        s.pos.y = 63.;
+        s.on_ground = true;
+        assert!(c.approach(&s, &w).is_some());
+        assert_ne!(c.site.unwrap().stand, p);
+    }
+
+    #[test]
+    fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
+        let (mut c, mut s, mut w, stage) = cap_fixture();
+        for step in 0..2 {
+            let p = s.feet();
+            let align = c.tick(&s, &w, &stage).unwrap();
+            pick(&mut s, &w, align);
+            assert!(c.tick(&s, &w, &stage).unwrap().jump);
+            s.pos.y += 1.17;
+            s.on_ground = false;
+            s.tick += 5;
+            assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+            w.set(p, "cobblestone");
+            s.inventory[6] = Some(Item::new("cobblestone", 63 - step));
+            s.pos.y = p.y as f64 + 1.;
+            s.on_ground = true;
+            s.tick += 5;
+            s.crosshair = None;
+        }
+        s.selected = 0;
+        s.dragon_phase = Some(3);
+        let site = c.site.unwrap();
+        assert_eq!(site.foot, BlockPos::new(0, 66, 0));
+        assert!(site.survivable(&s));
+        s.entities[0].pos = site.head.center().add(Vec3::new(0., 3., 0.));
+        s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+        let launch = c.tick(&s, &w, &stage).unwrap();
+        assert!(launch.jump && !launch.use_click);
+        s.pos.y += 1.17;
+        s.on_ground = false;
+        s.tick += 5;
+        let align = c.tick(&s, &w, &stage).unwrap();
+        assert!(!align.use_click);
+        pick(&mut s, &w, align);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        s.inventory[0] = None;
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.tick += 3;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot,
+            face: interact::UP,
+        });
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.pos.y = 64.;
+        s.on_ground = true;
+        s.crosshair = None;
+        let align = c.tick(&s, &w, &stage).unwrap();
+        pick(&mut s, &w, align);
+        assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!((c.placed, c.uses), (1, 1));
     }
 }
