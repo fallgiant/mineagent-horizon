@@ -1043,6 +1043,13 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "reach_return_step";
+            } else if allow_break && stage.b("freshWorld") == Some(true)
+                && (origin.y < 48 || exit.is_some() || buried(w, origin))
+                && let Some(m) = lateral_escape(s,w)
+            {
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "cut_return_step";
             } else if food_search && exit.is_none() && !buried(w, origin)
                 && let Some(p) = c.forage.field_waypoint(s,w)
             {
@@ -1447,6 +1454,49 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
                 })
         })
         .min_by_key(|m| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to))))
+}
+
+// Under a dungeon floor or aquifer the next rising cut may be unsafe.
+// Prove a short level corridor to a dry rising cut. Commit only its
+// first move, then repeat the survey from new client observations.
+fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> {
+    let start = s.feet();
+    if !s.on_ground || s.health < 10. || s.on_fire || s.in_lava || s.in_water
+        || !footing(w,start) || !s.inventory.iter().take(36).flatten().any(|it|
+            it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n > 16))
+    { return None; }
+    let cost = |b: &crate::blocks::BlockInfo| {
+        (soil_or_rock(&b.id) && !b.falls && !b.avoid_break)
+            .then(|| inventory::best_break_ticks(s,b)).flatten()
+    };
+    let mut ctx = crate::path::PathContext::new(w,&cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    let mut moves = Vec::new();
+    ctx.neighbours(start,&mut moves);
+    let usable = |p| ctx.clear_cost(p) < crate::path::cost::INF;
+    let mut best = None;
+    for m in moves {
+        if m.kind != crate::path::MoveKind::Traverse || m.to.dist_sqr(start) != 1 || m.place.is_some() { continue; }
+        let (x,z) = (m.to.x-start.x,m.to.z-start.z);
+        for i in 1..=6 {
+            let p = start.offset(x*i,0,z*i);
+            if !w.block(p.down()).is_some_and(|b| b.standable() && b.full() && !b.falls && !b.dangerous)
+                || !usable(p) || !usable(p.up())
+                || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(p.center()) < 36.)
+            { break; }
+            let tread = p.offset(x,0,z);
+            if usable(p.up().up()) && w.block(tread).is_some_and(|b| b.full() && soil_or_rock(&b.id))
+                && usable(tread.up()) && usable(tread.up().up())
+            {
+                if best.as_ref().is_none_or(|(d,_)| i < *d) { best = Some((i,m)); }
+                break;
+            }
+        }
+    }
+    best.map(|(_,m)| m)
 }
 
 // Check actual elevations along several bearings. Do not target a basement
@@ -2403,6 +2453,28 @@ mod tests {
             assert!(sim.world.block(old.down()).unwrap().standable());
         }
         assert_eq!(sim.snapshot().feet().y, 64);
+    }
+
+    #[test]
+    fn bypass_a_dungeon_ceiling_without_cutting_it_or_an_aquifer() {
+        let mut sim = soil_lane(5);
+        let at = BlockPos::new(0,35,0);
+        sim.pos = at.bottom_center();
+        sim.give(0,"stone_pickaxe",1);
+        for x in -3..=3 { for z in -3..=3 {
+            sim.world.set(at.offset(x,2,z),"mossy_cobblestone");
+        }}
+        sim.world.set(at,"air");
+        sim.world.set(at.up(),"air");
+        let s = sim.snapshot();
+        assert!(upwards_step(&s,&sim.world,1,None).is_none());
+        let m = lateral_escape(&s,&sim.world).unwrap();
+        assert_eq!(m.to.y,at.y);
+        assert!(m.breaks.iter().all(|p| p.y >= at.y && p.y <= at.y+1));
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            sim.world.set(at.offset(2*x,1,2*z),"water");
+        }
+        assert!(lateral_escape(&s,&sim.world).is_none());
     }
 
     #[test]
