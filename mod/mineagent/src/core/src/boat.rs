@@ -17,6 +17,24 @@ const WOOD: &[&str] = &[
 ];
 const MIN_WATER: i32 = 24;
 
+// Gathering three trunks, converting them, deploying a table and collecting
+// it can take longer than swimming a short channel. Keep short crossings
+// available when the hull has already been paid for.
+fn crossing_span(s: &Snapshot) -> i32 {
+    if s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .any(|i| i.count > 0 && hull(i.short()))
+    {
+        MIN_WATER
+    } else if enough_wood(s) {
+        32
+    } else {
+        44
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 enum Phase {
     #[default]
@@ -58,6 +76,9 @@ pub struct Boat {
     returning: bool,
     afloat: bool,
     launch_failures: u8,
+    bypass: Option<(Vec3, u64)>,
+    diversions: u8,
+    probe_after: u64,
     outcome: &'static str,
 }
 
@@ -166,8 +187,9 @@ fn high_coast(s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
     // The last tree can be well inland. Check farther stretches before
     // dropping below its elevation. Never extrapolate beyond the goal or
     // skip a broken near crossing to count the far side as a continuous bay.
+    let span = crossing_span(s);
     for start in [10, 20, 30] {
-        let end = start + MIN_WATER;
+        let end = start + span;
         if delta.length() < end as f64 {
             break;
         }
@@ -208,6 +230,12 @@ fn unoccupied(s: &Snapshot, hit: Vec3) -> bool {
 }
 
 fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
+    launch_lane(w, bank, target, MIN_WATER)
+}
+fn launch_lane(w: &dyn BlockView, bank: Vec3, target: Vec3, span: i32) -> Option<Vec3> {
+    if target.sub(bank).horizontal_length() < span as f64 + 2. {
+        return None;
+    }
     let yaw = yaw_of(target.sub(bank));
     for turn in [0., -22.5, 22.5] {
         let dir = view_vector(yaw + turn, 0.);
@@ -219,7 +247,10 @@ fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
             if !footprint(w, hit) {
                 continue;
             }
-            if (1..=MIN_WATER).all(|i| footprint(w, hit.add(dir.scale(i as f64)))) {
+            if (1..=span).all(|i| {
+                let p = hit.add(dir.scale(i as f64));
+                water(w, p.block()) && footprint(w, p)
+            }) {
                 return Some(hit);
             }
         }
@@ -470,6 +501,7 @@ impl Boat {
             .with("outcome", self.outcome)
             .with("preparation", self.preparation)
             .with("shoreWalks", self.shore_walks)
+            .with("islandDetours", self.diversions)
             .with("supplyRefusals", self.refusals)
             .with("coast", self.coast.map(|(p, _, _)| p.arr()))
             .with("timberLegs", self.detours)
@@ -571,8 +603,12 @@ impl Boat {
             }
         }
         let dir = delta.normalize();
+        let span = crossing_span(s);
+        if delta.length() < span as f64 + 2. {
+            return false;
+        }
         [1, 2, 3, 4].into_iter().any(|depth| {
-            [10., 18., 26.].into_iter().all(|dist| {
+            [10., 18., 26., span as f64 + 2.].into_iter().all(|dist| {
                 water(
                     w,
                     s.feet()
@@ -642,7 +678,8 @@ impl Boat {
         {
             return Some(p);
         }
-        if bank_launch(w, s.pos, target).is_some() {
+        let span = crossing_span(s);
+        if launch_lane(w, s.pos, target, span).is_some() {
             return Some(s.feet());
         }
         let dir = target.sub(s.pos).horizontal().normalize();
@@ -651,7 +688,7 @@ impl Boat {
             for dy in [0, -1, -2, -3, 1] {
                 let q = path.offset(0, dy, 0);
                 if dry(w, q)
-                    && bank_launch(w, q.bottom_center(), target).is_some()
+                    && launch_lane(w, q.bottom_center(), target, span).is_some()
                     && walk(s, w, q).is_some()
                 {
                     return Some(q);
@@ -759,6 +796,9 @@ impl Boat {
         self.id = None;
         self.previous = None;
         self.returning = false;
+        self.bypass = None;
+        self.diversions = 0;
+        self.probe_after = 0;
         self.outcome = "launching";
         self.old = s
             .entities
@@ -1029,6 +1069,80 @@ impl Boat {
         Some(c)
     }
 
+    fn clear_lane(&self, s: &Snapshot, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+        let delta = to.sub(from).horizontal();
+        let n = (delta.length() * 2.).ceil() as i32;
+        (1..=n).all(|i| {
+            let p = from.add(delta.scale(i as f64 / n as f64));
+            water(w, p.block())
+                && footprint(w, p)
+                && !hazard(s, p)
+                && !s.entities.iter().any(|e| {
+                    e.alive
+                        && Some(e.id) != self.id
+                        && (e.is_player || hull(e.short_kind()))
+                        && e.pos.distance_sqr(p) < 3.
+                })
+        })
+    }
+
+    // Prefer an observed wet passage around a small island to getting out
+    // and losing the hull. There must be water beyond the obstruction on
+    // the original line AND a full hull-width side lane that rejoins travel.
+    fn island_leg(&mut self, s: &Snapshot, w: &dyn BlockView, mut pos: Vec3) -> Option<Vec3> {
+        pos.y = self.launch.block().y as f64 + 0.5;
+        let delta = self.target.sub(pos).horizontal();
+        if self.returning || delta.length() < 20. {
+            self.bypass = None;
+            return None;
+        }
+        if let Some((p, until)) = self.bypass {
+            if s.tick < until && p.distance(pos) > 3. && self.clear_lane(s, w, pos, p) {
+                return Some(p);
+            }
+            self.bypass = None;
+        }
+        if self.diversions >= 8 || s.tick < self.probe_after || delta.length() < 44. {
+            return None;
+        }
+        self.probe_after = s.tick + 5;
+        let forward = delta.normalize();
+        let at = |i: i32| pos.add(forward.scale(i as f64));
+        let contact = (1..=16).find(|&i| !footprint(w, at(i)) || !water(w, at(i).block()))?;
+        // Unloaded chunks, fluid hazards and traffic are not evidence of land.
+        if !(contact..=contact + 2).any(|i| {
+            w.block(at(i).block()).is_some_and(|b| {
+                b.full() && b.standable() && !b.dangerous && b.fluid == Fluid::None
+            })
+        }) {
+            return None;
+        }
+        let clear = (contact + 2..=contact + 20)
+            .find(|&i| (i..i + 6).all(|n| water(w, at(n).block()) && footprint(w, at(n))))?;
+        let side = Vec3::new(-forward.z, 0., forward.x);
+        let end = at(clear + 4);
+        for offset in [5., 9., 14., 20., 26.] {
+            for sign in [1., -1.] {
+                let via = end.add(side.scale(sign * offset));
+                // Leave room for the hull to coast while the paddles turn.
+                let drift = at(4.min(contact.saturating_sub(1)));
+                if !self.clear_lane(s, w, pos, via) || !self.clear_lane(s, w, drift, via) {
+                    continue;
+                }
+                let onward = via.add(self.target.sub(via).horizontal().normalize().scale(10.));
+                if !self.clear_lane(s, w, via, onward)
+                    || !crate::combat::line_of_sight(w, s.eye(), via.add(Vec3::new(0., 1., 0.)))
+                {
+                    continue;
+                }
+                self.bypass = Some((via, s.tick + 155));
+                self.diversions += 1;
+                return Some(via);
+            }
+        }
+        None
+    }
+
     fn pilot(&mut self, s: &Snapshot, w: &dyn BlockView, pos: Vec3, yaw: f32) -> Controls {
         let mut c = Controls {
             active: true,
@@ -1061,13 +1175,15 @@ impl Boat {
             self.progress = s.tick;
             self.outcome = "returning";
         }
-        let desired = yaw_of(self.target.sub(pos));
+        let via = self.island_leg(s, w, pos);
+        let desired = yaw_of(via.unwrap_or(self.target).sub(pos));
         let near_goal = remaining < 16.;
         // The vanilla boat dismount uses rider yaw, independently of the
         // hull's yaw. Check the actual landing vector before pressing sneak.
         let water_y = self.launch.block().y;
-        if let Some(landing) =
-            landing_angle(s, w, pos, water_y, desired, near_goal || self.returning)
+        if via.is_none()
+            && let Some(landing) =
+                landing_angle(s, w, pos, water_y, desired, near_goal || self.returning)
         {
             c.yaw = Some(landing);
             if speed < 0.065
@@ -1118,9 +1234,10 @@ impl Boat {
                     break;
                 }
                 if !footprint(w, q) {
-                    shore = [q, q.add(dir.scale(0.8))]
-                        .into_iter()
-                        .any(|p| dry(w, p.block().up()));
+                    shore = via.is_none()
+                        && [q, q.add(dir.scale(0.8))]
+                            .into_iter()
+                            .any(|p| dry(w, p.block().up()));
                     break;
                 }
                 reach = i;
@@ -1893,10 +2010,88 @@ mod tests {
     }
 
     #[test]
+    fn short_channels_only_use_a_supplied_hull_and_long_courses_can_gather() {
+        let (mut s, mut w, target) = shore(36);
+        let mut b = Boat::default();
+        s.inventory.clear();
+        let p = s.feet().offset(2, 0, 0);
+        w.set(p, "oak_log");
+        w.set(p.up(), "oak_leaves");
+        assert!(!b.wants(&s, &w, target));
+        assert!(b.start(&s, &w, target, true, true).is_none());
+        assert_eq!((b.preparation, b.gathered, b.refusals), (0, 0, 0));
+        s.inventory = vec![Some(Item::new("oak_boat", 1))];
+        assert_eq!(
+            b.start(&s, &w, target, true, true).unwrap().0,
+            "game.get_state"
+        );
+        let (s, w, target) = cliff(10, 39, false);
+        assert!(!Boat::default().wants(&s, &w, target));
+        let (mut s, mut w, target) = shore(72);
+        s.inventory.clear();
+        w.set(p, "oak_log");
+        w.set(p.up(), "oak_leaves");
+        assert_eq!(
+            Boat::default().start(&s, &w, target, true, true).unwrap().0,
+            "baritone.mine"
+        );
+    }
+
+    #[test]
+    fn an_obstruction_requires_a_real_passage_and_a_continuation() {
+        let (mut s, mut w, target) = shore(112);
+        let mut b = Boat::default();
+        b.start(&s, &w, target, true, true).unwrap();
+        let p = Vec3::new(0.5, 63.6, 37.5);
+        ride(&mut s, p, 0.);
+        for x in -5..=5 {
+            for z in 52..=58 {
+                w.set(BlockPos::new(x, 63, z), "stone");
+            }
+        }
+        assert!(b.island_leg(&s, &w, p).is_none()); // blocked side lanes
+        for x in 6..=32 {
+            for z in 1..=111 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        for z in 59..=111 {
+            w.set(BlockPos::new(0, 63, z), "stone");
+        }
+        s.tick += 6;
+        assert!(b.island_leg(&s, &w, p).is_none()); // no water ahead beyond land
+        for z in 59..=111 {
+            w.set(BlockPos::new(0, 63, z), "water");
+        }
+        s.tick += 6;
+        let via = b.island_leg(&s, &w, p).unwrap();
+        assert!(via.x > 6.);
+        w.set(via.block(), "lava");
+        assert!(b.island_leg(&s, &w, p).is_none()); // stale lane is cancelled immediately
+    }
+
+    #[test]
     fn paddle_feedback_reaches_the_far_bank_without_false_landing() {
         // Replay the pinned client's water drag and delayed input update.
-        for (length, initial) in [(32, 0.), (72, 22.), (140, -35.)] {
-            let (mut s, w, target) = shore(length);
+        for (length, initial, island) in [
+            (32, 0., false),
+            (72, 22., false),
+            (140, -35., false),
+            (112, 0., true),
+        ] {
+            let (mut s, mut w, target) = shore(length);
+            if island {
+                for x in -32..=32 {
+                    for z in 1..length {
+                        let id = if (-2..=2).contains(&x) && (52..=58).contains(&z) {
+                            "stone"
+                        } else {
+                            "water"
+                        };
+                        w.set(BlockPos::new(x, 63, z), id);
+                    }
+                }
+            }
             let mut b = Boat::default();
             b.start(&s, &w, target, true, true).unwrap();
             b.id = Some(17);
@@ -1932,13 +2127,20 @@ mod tests {
                     p.z = length as f64 - 0.6875;
                     vel.z = 0.;
                 }
-                assert!(p.x.abs() < 4.8, "left channel {p:?}");
+                if island {
+                    if (50.0..=61.0).contains(&p.z) {
+                        assert!(footprint(&w, p), "grounded on island at {p:?}");
+                    }
+                } else {
+                    assert!(p.x.abs() < 4.8, "left channel {p:?}");
+                }
                 if let Some(a) = c.yaw {
                     s.yaw = a;
                 }
                 input = c;
             }
             assert_eq!(b.phase, Phase::Land, "length {length} at {p:?}");
+            assert_eq!(b.diversions > 0, island);
             s.vehicle = None;
             s.vehicle_id = None;
             s.vehicle_yaw = None;
