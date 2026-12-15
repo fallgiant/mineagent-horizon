@@ -97,31 +97,37 @@ impl Site {
 }
 
 fn bed(s: &Snapshot) -> Option<&Item> {
-    s.inventory.iter().take(36).flatten().find(|i| {
-        i.id.starts_with("minecraft:")
-            && i.count == 1
-            && matches!(
-                i.short().strip_suffix("_bed"),
-                Some(
-                    "white"
-                        | "orange"
-                        | "magenta"
-                        | "light_blue"
-                        | "yellow"
-                        | "lime"
-                        | "pink"
-                        | "gray"
-                        | "light_gray"
-                        | "cyan"
-                        | "purple"
-                        | "blue"
-                        | "brown"
-                        | "green"
-                        | "red"
-                        | "black"
-                )
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .find(|i| colored_bed(i))
+}
+
+fn colored_bed(i: &Item) -> bool {
+    i.id.starts_with("minecraft:")
+        && i.count == 1
+        && matches!(
+            i.short().strip_suffix("_bed"),
+            Some(
+                "white"
+                    | "orange"
+                    | "magenta"
+                    | "light_blue"
+                    | "yellow"
+                    | "lime"
+                    | "pink"
+                    | "gray"
+                    | "light_gray"
+                    | "cyan"
+                    | "purple"
+                    | "blue"
+                    | "brown"
+                    | "green"
+                    | "red"
+                    | "black"
             )
-    })
+        )
 }
 
 fn solo(s: &Snapshot, lab: bool) -> bool {
@@ -221,6 +227,8 @@ pub(super) struct Cycle {
     armed: Option<u64>,
     site: Option<Site>,
     staging_since: Option<u64>,
+    arrived: Option<u64>,
+    extended: bool,
     start: Option<u64>,
     perched: bool,
     done: bool,
@@ -247,6 +255,8 @@ impl Cycle {
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
+            .with("arrivalTick", self.arrived)
+            .with("extended", self.extended)
             .with("foot", self.site.map(|p| Json::from(p.foot.arr())))
             .with("head", self.site.map(|p| Json::from(p.head.arr())))
             .with("phase", self.phase.map(u32::from))
@@ -345,9 +355,7 @@ impl Cycle {
             && self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
             && solo(s, self.lab)
             && ready(s)
-            && self
-                .staging_since
-                .is_some_and(|t| s.tick.saturating_sub(t) <= 2400 || self.start.is_some())
+            && self.staging_since.is_some()
             && (self.placing.is_some() || self.waiting || bed(s).is_some())
     }
 
@@ -454,9 +462,36 @@ impl Cycle {
             return None;
         }
         let staging = *self.staging_since.get_or_insert(s.tick);
-        if self.start.is_none() && s.tick.saturating_sub(staging) > 2400 {
-            self.stop("landing_timeout");
-            return None;
+        // Do not spend the landing wait crossing from the outer spawn
+        // platform. Once inside, grant one extension only if we can afford
+        // another orbit and still have a fighting reserve for fallback.
+        if s.pos.horizontal_length() <= 26. && s.on_ground {
+            self.arrived.get_or_insert(s.tick);
+        }
+        if self.start.is_none() {
+            let waited = s.tick.saturating_sub(self.arrived.unwrap_or(staging));
+            if waited > 2400 && !self.extended && self.arrived.is_some() {
+                let meals: u32 = s
+                    .inventory
+                    .iter()
+                    .take(36)
+                    .flatten()
+                    .filter(|i| inventory::food_value(&i.id).is_some_and(|(n, _)| n >= 5))
+                    .map(|i| i.count)
+                    .sum();
+                let beds = s
+                    .inventory
+                    .iter()
+                    .take(36)
+                    .flatten()
+                    .filter(|i| colored_bed(i))
+                    .count();
+                self.extended = s.health >= 17. && s.food >= 17 && beds >= 5 && meals >= 4;
+            }
+            if waited > if self.extended { 4800 } else { 2400 } {
+                self.stop("landing_timeout");
+                return None;
+            }
         }
         self.armed = Some(s.tick);
         if self.start.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
@@ -477,14 +512,10 @@ impl Cycle {
         }
         // Navigation may stop on the rear edge of this block. Settle
         // against the rim before assessing cover at the measured position.
-        let target = site.stand.bottom_center().add(
-            site.foot
-                .center()
-                .sub(site.stand.center())
-                .horizontal()
-                .scale(0.11),
-        );
-        if target.sub(s.pos).horizontal_length() > 0.20 && self.centers < 10 {
+        let outward = site.foot.center().sub(site.stand.center()).horizontal();
+        let target = site.stand.bottom_center().add(outward.scale(0.19));
+        let offset = target.sub(s.pos).horizontal();
+        if (offset.dot(outward) > 0.035 || offset.length() > 0.16) && self.centers < 10 {
             self.centers += 1;
             let (yaw, _) = look_angles(s.pos, target);
             return Some(Controls {
@@ -594,7 +625,7 @@ mod tests {
             difficulty: 2,
             dragon_phase: Some(3),
             on_ground: true,
-            pos: Vec3::new(2.5, 64., 0.5),
+            pos: Vec3::new(2.69, 64., 0.5),
             yaw: -90.,
             inventory: vec![None; 41],
             crosshair: Some(Crosshair::Block {
@@ -743,7 +774,7 @@ mod tests {
         s.entities[0].hostile = false;
         assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
         s = clean.clone();
-        s.health = 11.;
+        s.health = 10.;
         assert!(c.tick(&s, &w, &stage).is_none());
         assert_eq!(c.uses, 0);
         let (mut s, mut w, stage) = fixture();
@@ -808,5 +839,85 @@ mod tests {
         s.integrated = true;
         w.set(BlockPos::new(3, 64, 0), "end_stone");
         assert!(c.approach(&s, &w).is_none());
+    }
+
+    #[test]
+    fn an_ample_kit_waits_for_landing_from_arrival_with_tracking_gaps() {
+        let (mut s, w, stage) = fixture();
+        let mut c = Cycle::default();
+        s.pos = Vec3::new(99.5, 58., 0.5);
+        s.inventory[2..8].fill(Some(Item::new("red_bed", 1)));
+        s.inventory[8] = Some(Item::new("cooked_beef", 8));
+        s.dragon_phase = None;
+        c.tick(&s, &w, &stage);
+        assert!(c.staging(&s));
+        s.tick += 610;
+        s.pos = Vec3::new(19.5, 65., 0.5);
+        s.dragon_phase = Some(0);
+        c.tick(&s, &w, &stage);
+        assert_eq!(c.arrived, Some(s.tick));
+        for elapsed in [1850, 700, 1200] {
+            s.tick += elapsed;
+            s.dragon_phase = None;
+            c.observe(&s, &w);
+            c.tick(&s, &w, &stage);
+            assert!(c.staging(&s));
+        }
+        assert!(c.extended);
+        s.tick += 1051;
+        c.tick(&s, &w, &stage);
+        assert!(!c.staging(&s));
+        assert_eq!(c.status, Some("landing_timeout"));
+    }
+
+    #[test]
+    fn a_blocked_head_forces_another_side_and_close_cover_before_placement() {
+        let (mut s, mut w, stage) = fixture();
+        // Natural podium with one side covered by the surrounding slope.
+        w.set(BlockPos::new(4, 65, 0), "end_stone");
+        w.set(BlockPos::new(0, 63, 2), "bedrock");
+        w.set(BlockPos::new(0, 64, 3), "bedrock");
+        s.pos = Vec3::new(0.5, 64., 2.5);
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        c.approach(&s, &w).unwrap();
+        let site = c.site.unwrap();
+        assert_eq!(site.facing, "south");
+        let step = c.tick(&s, &w, &stage).unwrap();
+        assert!(step.moving() && !step.use_click);
+        s.health = 11.;
+        assert!(!site.survivable(&s));
+        s.pos.z += 0.19;
+        assert!(site.survivable(&s));
+    }
+
+    #[test]
+    fn resumed_orbit_avoids_the_last_injury_patch_without_permanent_blacklisting() {
+        let (mut s, mut w, stage) = fixture();
+        s.dragon_phase = Some(1);
+        s.pos = Vec3::new(12.5, 64., 0.5);
+        for x in -8..=20 {
+            for z in -8..=20 {
+                w.set(BlockPos::new(x, 63, z), "end_stone");
+            }
+        }
+        let mut policy = Endgame::default();
+        let hurt = BlockPos::new(9, 64, 7);
+        policy.arena_hurt = Some((s.tick, hurt));
+        s.tick += 1100;
+        policy.cycle_tick(&s, &w, &stage);
+        policy.sector = 1;
+        let plan = Json::obj().with("kind", "observe");
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "game.get_state");
+        assert!(args.get("x").is_none());
+        assert_eq!(policy.sector, 2);
+        s.tick += 501;
+        policy.cycle_tick(&s, &w, &stage);
+        policy.sector = 1;
+        let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(9));
+        assert_eq!(args.i("z"), Some(7));
     }
 }

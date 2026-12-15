@@ -933,44 +933,77 @@ impl Endgame {
         Some((tool, args.with("seconds", 2)))
     }
 
-    // Dragon breath lingers after an initial retreat. Leave the line
-    // through the fountain and the old attack position before eating.
-    // A crystal draw and the subsequent wait for impact together outlast
-    // a dragon fireball's final approach. React before either action.
-    fn breath_dodge(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        if !w
-            .block(s.feet().down())
-            .is_some_and(|b| b.id == "end_stone")
+    // The client exposes radius as half the cloud's width. Reserve room
+    // for growth and a motion tick, but never cancel a leg leaving a cloud.
+    fn cloud_blocks(s: &Snapshot, from: Vec3, to: Vec3) -> bool {
+        let delta = to.sub(from);
+        s.entities.iter().any(|e| {
+            if !e.alive || e.short_kind() != "area_effect_cloud" || !e.pos.is_finite() {
+                return false;
+            }
+            let radius = (e.width * 0.5).clamp(3., 7.) + 1.5;
+            let offset = e.pos.sub(from);
+            let t = (offset.horizontal().dot(delta.horizontal()) / delta.horizontal().length_sqr().max(0.001)).clamp(0., 1.);
+            let nearest = offset.sub(delta.scale(t));
+            if nearest.y.abs() > 2.5 || nearest.horizontal_length() > radius {
+                return false;
+            }
+            // Continuing to flee is safer than stopping to issue the same
+            // command. Tangential movement inside a cloud is not an exit.
+            t > 0. || offset.horizontal_length() + 0.2 >= e.pos.sub(to).horizontal_length()
+        })
+    }
+
+    fn incoming_fireball(s: &Snapshot, e: &crate::snapshot::EntityInfo) -> bool {
+        if !e.alive || e.short_kind() != "dragon_fireball" || !e.pos.is_finite() {
+            return false;
+        }
+        let d = s.eye().sub(e.pos);
+        if !e.vel.is_finite() || e.vel.length_sqr() < 0.0001 {
+            return d.length_sqr() <= 16. * 16.;
+        }
+        let direction = e.vel.normalize();
+        let along = d.dot(direction);
+        d.length_sqr() <= 32. * 32. && along > 0.
+            && d.sub(direction.scale(along)).length_sqr() < 6. * 6.
+    }
+
+    pub(crate) fn interrupt_for_breath(&self, s: &Snapshot, next: BlockPos) -> bool {
+        if !matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+            || !s.in_world || s.dead || !s.on_ground || !s.pos.is_finite()
         {
+            return false;
+        }
+        let to = next.bottom_center();
+        if Self::cloud_blocks(s, s.pos, to) {
+            return true;
+        }
+        s.entities.iter().any(|e| {
+            if !Self::incoming_fireball(s, e) { return false; }
+            // A leg already carrying us across the trajectory need not be
+            // cancelled if it will move fully clear before impact.
+            let ray = if e.vel.length_sqr() > 0.0001 && e.vel.is_finite() {
+                e.vel.normalize()
+            } else {
+                s.eye().sub(e.pos).normalize()
+            };
+            let end = s.eye().add(to.sub(s.pos)).sub(e.pos);
+            end.sub(ray.scale(end.dot(ray))).length_sqr() < 36.
+        })
+    }
+
+    pub(crate) fn breath_dodge(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if !w.block(s.feet().down()).is_some_and(|b| matches!(b.id.as_str(), "end_stone" | "bedrock")) {
             return None;
         }
-        let incoming = s
-            .entities
-            .iter()
-            .filter(|e| {
-                if !e.alive || !e.pos.is_finite() {
-                    return false;
-                }
-                let d = s.eye().sub(e.pos);
-                match e.short_kind() {
-                    "area_effect_cloud" => d.length_sqr() < 7. * 7.,
-                    "dragon_fireball" if d.length_sqr() <= 32. * 32. => {
-                        if !e.vel.is_finite() || e.vel.length_sqr() < 0.0001 {
-                            // Some client snapshots supply only a position.
-                            return d.length_sqr() <= 16. * 16.;
-                        }
-                        let direction = e.vel.normalize();
-                        let along = d.dot(direction);
-                        along > 0. && d.sub(direction.scale(along)).length_sqr() < 6. * 6.
-                    }
-                    _ => false,
-                }
-            })
-            .min_by(|a, b| {
-                a.pos
-                    .distance_sqr(s.pos)
-                    .total_cmp(&b.pos.distance_sqr(s.pos))
-            });
+        let incoming = s.entities.iter().filter(|e| {
+            Self::incoming_fireball(s, e)
+                || e.alive && e.short_kind() == "area_effect_cloud"
+                    && (e.pos.y - s.pos.y).abs() <= 2.5
+                    && e.pos.sub(s.pos).horizontal_length() <= (e.width * 0.5).clamp(3., 7.) + 2.5
+        }).min_by_key(|e| (
+            e.short_kind() != "area_effect_cloud", (e.pos.distance_sqr(s.pos) * 10.) as u64
+        ));
         let fresh_hit = self
             .arena_hurt
             .is_some_and(|(t, p)| s.tick.saturating_sub(t) < 100 && p.dist_sqr(s.feet()) < 36);
@@ -987,8 +1020,14 @@ impl Endgame {
             Vec3::new(1., 0., 0.)
         };
         let side = Vec3::new(-away.z, 0., away.x);
-        for direction in [side, side.scale(-1.), away, away.scale(-1.)] {
-            let target = s.pos.add(direction.scale(8.)).block();
+        let cloud = incoming.is_some_and(|e| e.short_kind() == "area_effect_cloud");
+        let directions = if cloud {
+            [away, away.add(side).normalize(), away.sub(side).normalize(), side, side.scale(-1.)]
+        } else {
+            [side, side.scale(-1.), away, away.scale(-1.), away.add(side).normalize()]
+        };
+        for direction in directions {
+            let target = s.pos.add(direction.scale(if cloud { 10. } else { 8. })).block();
             for rise in [0, 1, -1, 2, -2, 3, -3] {
                 let q = target.offset(0, rise, 0);
                 if !w.block(q.down()).is_some_and(|b| b.id == "end_stone")
@@ -1002,15 +1041,17 @@ impl Endgame {
                     continue;
                 }
                 if checked_leg(s, w, q, false, |route| {
-                    route.moves.len() <= 10
+                    route.moves.len() <= 12
                         && route.moves.iter().all(|m| {
                             let d = m.to.bottom_center().sub(s.pos).horizontal();
+                            if Self::cloud_blocks(s, s.pos, m.to.bottom_center()) { return false; }
                             d.dot(direction) >= -0.1 && d.dot(direction) + 1. >= d.length()
                         })
                 })
                 .is_some()
                 {
-                    return Some(travel(q));
+                    let (tool, args) = travel(q);
+                    return Some((tool, args.with("breathEscape", true)));
                 }
                 break;
             }
@@ -1403,7 +1444,11 @@ impl Endgame {
         for side in [0, -2, 2, -4, 4] {
             for rise in (-8..=12).rev() {
                 let p = target.offset(side, rise, -side);
-                if w.block(p.down()).is_some_and(|b| b.id == "end_stone") && dry(w, p) {
+                if w.block(p.down()).is_some_and(|b| b.id == "end_stone") && dry(w, p)
+                    && !Self::cloud_blocks(s, s.pos, p.bottom_center())
+                    && !(staging && self.arena_hurt.is_some_and(|(tick, at)|
+                        s.tick.saturating_sub(tick) < 1600 && p.dist_sqr(at) <= 64))
+                {
                     if survey && delta.length() <= 16. {
                         self.advance_sector();
                     }
@@ -3244,6 +3289,48 @@ mod tests {
             s.pos = Vec3::new(p.x as f64 + 0.5, 64., p.z as f64 + 0.5);
             assert!((11.0..13.0).contains(&s.pos.horizontal_length()));
         }
+    }
+
+    #[test]
+    fn wide_dragon_clouds_interrupt_arrivals_without_reversing_an_escape() {
+        let mut s=player("the_end");
+        let mut w=GridWorld::flat();
+        s.pos=Vec3::new(16.5,64.,0.5);
+        for x in 0..=36 {
+            for z in -12..=12 { w.set(BlockPos::new(x,63,z),"end_stone"); }
+        }
+        let policy=Endgame::default();
+        let mut cloud=mob("area_effect_cloud",810);
+        cloud.pos=Vec3::new(10.5,64.,0.5);
+        cloud.width=14.;
+        s.entities.push(cloud);
+        assert!(policy.interrupt_for_breath(&s,BlockPos::new(14,64,0)));
+        let (tool,args)=policy.breath_dodge(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.b("breathEscape"),Some(true));
+        let q=BlockPos::new(args.i("x").unwrap() as i32,64,args.i("z").unwrap() as i32);
+        assert!(q.x>=25);
+        assert!(!policy.interrupt_for_breath(&s,q));
+        s.entities[0].pos.y=75.;
+        assert!(!policy.interrupt_for_breath(&s,BlockPos::new(14,64,0)));
+        s.entities[0].pos.y=64.;
+        s.dimension="minecraft:overworld".into();
+        assert!(!policy.interrupt_for_breath(&s,BlockPos::new(14,64,0)));
+    }
+
+    #[test]
+    fn an_incoming_fireball_does_not_preempt_a_clear_perpendicular_leg(){
+        let mut s=player("the_end");
+        s.pos=Vec3::new(8.5,64.,0.5);
+        let mut ball=mob("dragon_fireball",21);
+        ball.pos=s.eye().add(Vec3::new(17.,0.,0.));
+        ball.vel=Vec3::new(-0.8,0.,0.);
+        s.entities.push(ball);
+        let policy=Endgame::default();
+        assert!(policy.interrupt_for_breath(&s,BlockPos::new(11,64,0)));
+        assert!(!policy.interrupt_for_breath(&s,BlockPos::new(8,64,9)));
+        s.entities[0].vel.x=0.8;
+        assert!(!policy.interrupt_for_breath(&s,BlockPos::new(11,64,0)));
     }
 
     #[test]
