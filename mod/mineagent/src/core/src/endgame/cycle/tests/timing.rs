@@ -26,6 +26,16 @@ const RECEDING_1704: Pair = [
     [0.8231, 4.3182, 2.9831, 0.005, -0.1043, 0.5003],
 ];
 
+// Both measured head positions are close. Only the first is converging.
+const CLOSE_1729: Pair = [
+    [-2.0091, 1.1971, 0.6992, 0.0915, -0.0568, -0.1342],
+    [-1.4971, 1.2867, 1.5535, 0.0723, -0.0626, -0.12],
+];
+const TURNING_OUT_1732: Pair = [
+    [-0.6081, 1.0263, -1.2102, 0.4312, -0.0493, -0.6616],
+    [-0.403, 1.1032, -0.2345, 0.3315, -0.0542, -0.631],
+];
+
 fn sample(s: &mut Snapshot, site: Site, pair: Pair) {
     let out = site.outward();
     // Original approach faces north. Rotate velocity with position.
@@ -89,7 +99,7 @@ fn prime(c: &mut Cycle, s: &mut Snapshot, w: &mut GridWorld, stage: &Json) {
 }
 
 #[test]
-fn pre_perch_velocity_reversal_and_neck_only_contact_rotate_together() {
+fn pre_perch_velocity_reversal_waits_past_neck_contact_for_the_close_head() {
     for (dx, dz, dir) in [
         (0, -1, "north"),
         (1, 0, "east"),
@@ -99,12 +109,17 @@ fn pre_perch_velocity_reversal_and_neck_only_contact_rotate_together() {
         let (mut c, mut s, mut w, stage) = facing(dx, dz, dir);
         prime(&mut c, &mut s, &mut w, &stage);
         let site = c.site.unwrap();
-        // In range next tick, but receding too quickly to use the bed.
-        s.tick += 2;
-        sample(&mut s, site, RECEDING_1704);
-        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
-        s.tick += 1;
-        sample(&mut s, site, NECK_ONLY_1700);
+        // The former neck-or-head gate fired at 1700. Keep the bed
+        // through that pass and the outward turn, then use the close head.
+        for (elapsed, pair) in [(0, RETURN_1695), (5, NECK_ONLY_1700), (4, RECEDING_1704)] {
+            s.tick += elapsed;
+            sample(&mut s, site, pair);
+            assert!(parts(&s).is_some());
+            assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+            assert_eq!((c.uses, c.confirmed), (0, 0));
+        }
+        s.tick += 25;
+        sample(&mut s, site, CLOSE_1729);
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!(c.phase, Some(3));
         assert_eq!((c.uses, c.confirmed), (1, 0));
@@ -117,9 +132,12 @@ fn rapid_pre_perch_repeats_wait_for_each_separate_health_receipt() {
     for n in 0..5 {
         s.selected = n;
         prime(&mut c, &mut s, &mut w, &stage);
-        s.tick += 2;
-        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         let site = c.site.unwrap();
+        // Compress the timing for repeat stress, but use a measured
+        // close pass for each click and keep the actual cooldown.
+        s.tick += 2;
+        sample(&mut s, site, CLOSE_1729);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         w.set(site.foot, "air");
         w.set(site.head, "air");
         s.tick += 1;
@@ -144,6 +162,13 @@ fn rapid_pre_perch_repeats_wait_for_each_separate_health_receipt() {
 fn fast_early_landing_waits_for_cooldown_and_takeoff_closes_the_window() {
     let (mut c, mut s, mut w, stage) = facing(0, -1, "north");
     prime(&mut c, &mut s, &mut w, &stage);
+    let site = c.site.unwrap();
+    // A close head can still be leaving too quickly. Both distances
+    // are inside the radius, so the velocity guard must reject it.
+    sample(&mut s, site, TURNING_OUT_1732);
+    assert!(parts(&s).is_some());
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    sample(&mut s, site, CLOSE_1729);
     // A jump ending early cannot override the independent use deadline.
     c.uses = 1;
     c.confirmed = 1;
