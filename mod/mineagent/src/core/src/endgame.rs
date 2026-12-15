@@ -87,8 +87,11 @@ fn ready_eye(s: &Snapshot) -> Option<Step> {
 }
 
 fn portal_near(s: &Snapshot, w: &dyn BlockView, id: &str, radius: i32) -> Option<BlockPos> {
+    portal_near_cell(s.feet(), w, id, radius)
+}
+
+fn portal_near_cell(f: BlockPos, w: &dyn BlockView, id: &str, radius: i32) -> Option<BlockPos> {
     let mut best = None;
-    let f = s.feet();
     let mut distance = i64::MAX;
     for y in -6..=6 {
         for x in -radius..=radius {
@@ -856,6 +859,7 @@ pub struct Endgame {
     nether_bearing: u32,
     last_survey: Option<BlockPos>,
     last_portal_scan: Option<u64>,
+    nether_arrival: Option<(BlockPos, u64)>,
     hunt: Option<Hunt>,
     ranged_targets: Vec<(&'static str, String)>,
     visited: std::collections::VecDeque<BlockPos>,
@@ -2025,17 +2029,35 @@ impl Endgame {
                 hunt.seen = s.tick;
             }
         }
-        if s.dimension.trim_start_matches("minecraft:") == "the_nether"
-            && self.return_portal.is_none()
-            && self
-                .last_portal_scan
-                .is_none_or(|tick| tick > s.tick || s.tick - tick >= 20)
-        {
-            self.last_portal_scan = Some(s.tick);
-            self.return_portal = portal_near(s, w, "nether_portal", 4).map(|p| portal_floor(w, p));
+        let in_nether = s.dimension.trim_start_matches("minecraft:") == "the_nether";
+        if !in_nether || self.nether_arrival.is_some_and(|(_, t)| s.tick < t) {
+            self.nether_arrival = None;
         }
-        if matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
-            && self.return_portal.is_some()
+        if in_nether && self.return_portal.is_none() {
+            // The dimension change can precede the first loaded aperture.
+            // Remember where to look, not a presumed portal. One second of
+            // movement is enough to leave the four-block search radius.
+            let (arrival, since) = *self.nether_arrival.get_or_insert((s.feet(),s.tick));
+            let early = s.tick.saturating_sub(since) < 60;
+            let scan = self.last_portal_scan.is_none_or(|tick|
+                tick > s.tick || s.tick - tick >= if early { 5 } else { 20 });
+            let inside = |p| w.block(p).is_some_and(|b| b.id == "nether_portal");
+            let observed = if early && inside(arrival) {
+                Some(arrival)
+            } else if inside(s.feet()) {
+                Some(s.feet())
+            } else if scan {
+                self.last_portal_scan = Some(s.tick);
+                portal_near_cell(if early { arrival } else { s.feet() },w,"nether_portal",4)
+            } else { None };
+            if let Some(p) = observed {
+                self.return_portal = Some(portal_floor(w,p));
+                self.nether_arrival = None;
+            }
+        }
+        if in_nether
+            && (self.return_portal.is_some()
+                || self.nether_arrival.is_some_and(|(_, t)| s.tick.saturating_sub(t) < 60))
             && s.on_ground
             && !self.returning
             && self.trail.back().is_none_or(|q| q.dist_sqr(s.feet()) >= 16)
@@ -2396,9 +2418,19 @@ impl Endgame {
 
     fn return_home(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         self.returning = true;
-        let p = self
-            .return_portal
-            .or_else(|| portal_near(s, w, "nether_portal", 12).map(|p| portal_floor(w, p)))?;
+        let p = self.return_portal.or_else(|| {
+            // Do not accidentally replace an unobserved arrival with a
+            // second gate near the end of an early food or evasion leg.
+            if let Some((at, tick)) = self.nether_arrival
+                && s.tick.saturating_sub(tick) < 60 && at.dist_sqr(s.feet()) > 16
+            {
+                return portal_near_cell(at, w, "nether_portal", 4);
+            }
+            portal_near(s, w, "nether_portal", 12)
+        })?;
+        let p = if w.block(p).is_some_and(|b| b.id == "nether_portal") {
+            portal_floor(w, p)
+        } else { p };
         self.return_portal = Some(p);
         match w.block(p) {
             Some(b) if b.id == "nether_portal" => {
@@ -2409,6 +2441,20 @@ impl Endgame {
                 }
                 if let Some(step) = nether_leg(s, w, p, true) {
                     return Some(step);
+                }
+                // A lava edge can veto one column without making the
+                // entire aperture unsafe. Try only a contiguous live
+                // column of this same gate, with the same route checks.
+                for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                    let q = p.offset(x,0,z);
+                    if [p, q].into_iter().all(|at|
+                        w.block(at.down()).is_some_and(|b| b.id == "obsidian")
+                        && w.block(at).is_some_and(|b| b.id == "nether_portal")
+                        && w.block(at.up()).is_some_and(|b| b.id == "nether_portal"))
+                        && let Some(step) = nether_leg(s, w, q, true)
+                    {
+                        return Some(step);
+                    }
                 }
             }
             Some(_) => {
@@ -3251,6 +3297,7 @@ impl Endgame {
             ("overworld", "enter_portal") => {
                 self.return_portal = None;
                 self.last_portal_scan = None;
+                self.nether_arrival = None;
                 self.trail.clear();
                 self.visited.clear();
                 self.returning = false;
@@ -5331,6 +5378,68 @@ mod tests {
         }
         assert!(policy.triangulated);
         assert!(policy.destination.unwrap().distance(target) < 0.001);
+    }
+
+    #[test]
+    fn return_uses_the_other_live_column_when_one_side_is_burning() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let p = s.feet();
+        let q = p.offset(1,0,0);
+        for at in [p,q] {
+            w.set(at.down(),"obsidian");
+            for y in 0..3 { w.set(at.offset(0,y,0),"nether_portal"); }
+        }
+        let mut policy = Endgame::default();
+        policy.observe(&s,&w);
+        w.set(p.offset(-1,0,0),"fire");
+        s.pos = q.offset(0,0,5).bottom_center();
+        assert!(nether_leg(&s,&w,p,true).is_none());
+        let step = policy.next(&s,&w,&hint("return")).unwrap();
+        assert_eq!(checked_destination(&step.1),q);
+        assert_eq!(policy.return_portal,Some(p));
+        w.set(q.offset(1,0,0),"lava");
+        assert!(nether_leg(&s,&w,q,true).is_none());
+    }
+
+    #[test]
+    fn delayed_nether_load_keeps_the_arrival_gate_and_initial_trail() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let original = s.feet().offset(1,0,0);
+        policy.observe(&s,&w);
+        assert!(policy.return_portal.is_none());
+        s.tick += 10;
+        s.pos.x += 4.;
+        policy.observe(&s,&w);
+        assert!(policy.return_portal.is_none());
+        assert_eq!(policy.trail.back(),Some(&s.feet()));
+        s.tick += 10;
+        s.pos.x += 4.;
+        let unrelated = s.feet().offset(0,0,2);
+        for p in [original,unrelated] {
+            for dy in 0..3 { w.set(p.offset(0,dy,0),"nether_portal"); }
+        }
+        policy.observe(&s,&w);
+        assert_eq!(policy.return_portal,Some(original));
+        let step = policy.next(&s,&w,&hint("return")).unwrap();
+        assert_eq!(checked_destination(&step.1),original);
+    }
+
+    #[test]
+    fn actual_portal_contact_overrides_the_scan_cooldown() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        policy.observe(&s,&w);
+        s.tick += 1;
+        let gate = s.feet().offset(1,0,0);
+        w.set(gate,"nether_portal");
+        w.set(gate.up(),"nether_portal");
+        s.pos = gate.up().bottom_center();
+        policy.observe(&s,&w);
+        assert_eq!(policy.return_portal,Some(gate));
     }
 
     #[test]
