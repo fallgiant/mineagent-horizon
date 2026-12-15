@@ -1,0 +1,7 @@
+{"case":"walk_gap","instance":"mineagent-lab-2","target":[-25,124,0],"lowHealth":20,"end":[-25,124,0],"seconds":3.8,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"sprint_two","instance":"mineagent-lab-2","target":[-25,124,0],"lowHealth":20,"end":[-25,124,0],"seconds":3.1,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"sprint_three","instance":"mineagent-lab-2","target":[-25,124,0],"lowHealth":20,"end":[-25,124,0],"seconds":2.88,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"double_gap","instance":"mineagent-lab-2","target":[-25,124,0],"lowHealth":20,"end":[-25,124,0],"seconds":3.32,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"rise_gap","instance":"mineagent-lab-2","target":[-25,125,0],"lowHealth":20,"end":[-25,125,0],"seconds":3.12,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"ladder_east","instance":"mineagent-lab-2","target":[-26,128,0],"lowHealth":20,"end":[-26,128,0],"seconds":5.46,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
+{"case":"ladder_west","instance":"mineagent-lab-2","target":[-36,128,0],"lowHealth":20,"end":[-36,128,0],"seconds":5.74,"passed":true,"suite":"parkour","version":"native-7ec3f5b-1e2c0fbfc1e0"}
