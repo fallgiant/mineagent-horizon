@@ -258,6 +258,11 @@ impl Combat {
             self.reset_round();
             return None;
         }
+        // Target selection skips the dead, so the kill must be seen here, during the death
+        // animation, before the entity is removed and would read as lost.
+        if let Some(dead) = self.target_id.and_then(|id| s.entity(id)).filter(|e| !e.alive || e.health.is_some_and(|h| h <= 0.0)).cloned() {
+            return self.defeated(s, &dead);
+        }
         let target = self.choose_target(s, trust).cloned();
         let Some(target) = target else {
             return self.lost_target(s, world);

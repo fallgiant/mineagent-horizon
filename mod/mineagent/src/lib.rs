@@ -39,18 +39,29 @@ pub mod feed {
     pub struct Feed {
         pub slots: Vec<(u32, String, u32, u32)>,
         pub selected: u32,
-        pub mob_health: HashMap<u32, f32>,
+        /// Network id → (health, in its death animation).
+        pub mob_health: HashMap<u32, (f32, bool)>,
+        pub breath: Option<Breath>,
         /// Bumped on every publish, so a reader can tell a live feed from a stale one.
         pub serial: u64,
+    }
+
+    /// The local player's air and fluid state, which the mod API reads only on servers.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Breath {
+        pub air: i32,
+        pub eye_in_water: bool,
+        pub in_water: bool,
+        pub fire_ticks: i32,
     }
 
     static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
     /// Called by the mixin helper on the game thread.
-    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32)>) {
+    pub fn publish(slots: Vec<(u32, String, u32, u32)>, selected: u32, mobs: Vec<(u32, f32, bool)>, breath: Option<Breath>) {
         let mut g = FEED.lock().unwrap_or_else(|e| e.into_inner());
         let serial = g.as_ref().map(|f| f.serial + 1).unwrap_or(1);
-        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().collect(), serial });
+        *g = Some(Feed { slots, selected, mob_health: mobs.into_iter().map(|(id, hp, dying)| (id, (hp, dying))).collect(), breath, serial });
     }
 
     pub fn read() -> Option<Feed> {
@@ -329,6 +340,13 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             }
         }
         s.selected = f.selected as u8;
+        // The SDK's air read is server-only and its fallback of 300 hid drowning entirely.
+        if let Some(b) = f.breath {
+            s.air = b.air;
+            s.eye_in_water = b.eye_in_water;
+            s.in_water = b.in_water;
+            s.on_fire = b.fire_ticks > 0 && !s.in_water;
+        }
     } else if let Some(slots) = player.inventory_slots(host) {
         for (i, stack) in slots {
             if (i as usize) < 41 {
@@ -387,10 +405,20 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             // Entity UUIDs are a server read in this SDK; the client names entities by network id.
             info.uuid = format!("{}", e.id());
             if let Some(living) = host.living(e) {
-                // `living.health` is a server read for other entities; the feed has the client's.
-                info.health = living.health(host).or_else(|| fed.as_ref().and_then(|f| f.mob_health.get(&(e.id() as u32)).copied()));
+                info.health = living.health(host);
                 info.alive = living.alive(host).unwrap_or(true);
                 info.blocking = living.is_blocking(host).unwrap_or(false);
+            }
+            // `living.health` is a server read for other entities: the feed has the client's copy
+            // of every tracked mob's health and death animation, which is how a kill is observed.
+            if let Some((hp, dying)) = fed.as_ref().and_then(|f| f.mob_health.get(&(e.id() as u32)).copied()) {
+                if info.health.is_none() {
+                    info.health = Some(hp);
+                }
+                if dying || hp <= 0.0 {
+                    info.alive = false;
+                    info.health = Some(info.health.unwrap_or(0.0).min(0.0));
+                }
             }
             s.entities.push(info);
         }

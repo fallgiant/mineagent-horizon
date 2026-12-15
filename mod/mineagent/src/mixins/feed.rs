@@ -21,7 +21,13 @@ fn feed(game: &Game<'_>) {
     }
     let mut mobs = ::std::vec::Vec::new();
     for m in (&game.mobs).into_iter() {
-        mobs.push((m.id, m.health));
+        mobs.push((m.id, m.health, m.death_time > 0));
     }
-    mod_mineagent::feed::publish(slots, game.selected as u32, mobs);
+    let breath = game.player.as_ref().map(|p| mod_mineagent::feed::Breath {
+        air: p.air,
+        eye_in_water: p.is_eye_in_fluid(horizon_client::motion::WATER),
+        in_water: p.fluid_height(horizon_client::motion::WATER) > 0.0,
+        fire_ticks: p.fire_ticks,
+    });
+    mod_mineagent::feed::publish(slots, game.selected as u32, mobs, breath);
 }
