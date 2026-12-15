@@ -1061,7 +1061,7 @@ impl Brain {
                 strategy = "approach_bank";
             } else if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
                 .or_else(|| (c.stationary_surveys < 2 && (exit.is_some() || origin.y < 48 || buried(w, origin)))
-                    .then(|| open_ascent(s, w, exit)).flatten())
+                    .then(|| open_ascent(s, w, exit, allow_break)).flatten())
             {
                 goal = Goal::Block(p);
                 strategy = "leave_stone_stair";
@@ -1398,7 +1398,7 @@ fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
 
 // A single missing tread invalidates the full route. Walk up any
 // connected stretch of the old mine before carving another staircase.
-fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<BlockPos> {
+fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>, allow_break: bool) -> Option<BlockPos> {
     let start = s.feet();
     if !s.on_ground || !footing(w, start) { return None; }
     let cost = |_: &crate::blocks::BlockInfo| None;
@@ -1413,8 +1413,12 @@ fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Optio
     let mut queue = VecDeque::from([start]);
     let mut moves = Vec::new();
     let mut best = None;
+    let mut landings = Vec::new();
     while let Some(p) = queue.pop_front() {
         if seen.len() >= 160 { break; }
+        if allow_break && w.block(p.up().up()).is_some_and(|b| soil_or_rock(&b.id)) {
+            landings.push(p);
+        }
         moves.clear();
         ctx.neighbours(p, &mut moves);
         for m in &moves {
@@ -1430,7 +1434,37 @@ fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Optio
             }
         }
     }
-    best.map(|(_, q)| q).filter(|&q| dry_route(w, start, q))
+    if let Some((_, q)) = best.filter(|&(_, q)| dry_route(w, start, q)) {
+        return Some(q);
+    }
+    // A two-high prospecting tunnel can meet an intact stair with one
+    // block of missing jump clearance. Approach its foot over the dry
+    // corridor first. Never grant permission to dig on this walking leg.
+    // At the foot the normal single-step policy rechecks the actual roof.
+    if landings.is_empty() { return None; }
+    let mut preview = s.clone();
+    for p in landings {
+        if ![(1,0), (-1,0), (0,1), (0,-1)].into_iter()
+            .any(|(dx,dz)| footing(w, p.offset(dx,1,dz)))
+        {
+            continue;
+        }
+        preview.pos = p.bottom_center();
+        let Some(step) = upwards_step(&preview, w, 0, exit) else { continue };
+        if step.breaks.as_slice() != [p.up().up()] || !footing(w, step.to) { continue; }
+        // Require an actual second open riser. An isolated wall notch
+        // must not lure us back down the corridor after every fresh cut.
+        moves.clear();
+        ctx.neighbours(step.to, &mut moves);
+        if moves.iter().any(|m| m.kind == crate::path::MoveKind::Ascend
+            && m.place.is_none() && m.breaks.is_empty() && footing(w, m.to)
+            && !s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 36.))
+        {
+            if p == start { return None; }
+            if dry_route(w, start, p) { return Some(p); }
+        }
+    }
+    None
 }
 
 fn soil_or_rock(id: &str) -> bool {
@@ -2453,9 +2487,59 @@ mod tests {
             for y in 0..=2 { sim.world.set(q.offset(0,y,0), "air"); }
         }
         let exit = start.offset(8,6,0);
-        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit)), Some(start.offset(5,3,0)));
+        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), Some(start.offset(5,3,0)));
         sim.world.set(start.offset(2,0,0), "lava");
-        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit)), None);
+        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), None);
+    }
+
+    #[test]
+    fn lake_scout_returns_through_seven_block_probe_to_a_low_stair_entrance() {
+        let mut sim = soil_lane(4);
+        let foot = BlockPos::new(815, 49, 742);
+        let start_pos = foot.offset(7, 0, 0);
+        let exit = foot.offset(0, 4, 4);
+        sim.pos = start_pos.bottom_center();
+        for x in 0..=7 {
+            for y in 0..=1 { sim.world.set(foot.offset(x, y, 0), "air"); }
+        }
+        for z in 1..=4 {
+            for y in 0..=2 { sim.world.set(foot.offset(0, z+y, z), "air"); }
+        }
+        let s = sim.snapshot();
+        assert!(!dry_route(&sim.world, start_pos, exit));
+        assert_eq!(open_ascent(&s, &sim.world, Some(exit), false), None);
+        let mut b = Brain::new("qa", "session".into());
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &sim.world, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.stair_exit = Some((s.dimension.clone(), exit));
+        let hint = Json::obj().with("kind", "scout").with("seekLake", true).with("lookFor", vec!["gravel"]);
+        c.last = Json::obj();
+        b.scout(&mut c, &s, &sim.world, &stage, &hint);
+        assert_eq!(c.last.s("strategy"), Some("leave_stone_stair"));
+        assert_eq!(b.nav.goal, Some(Goal::Block(foot)));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+
+        sim.pos = foot.bottom_center();
+        b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
+        assert_eq!(c.last.s("strategy"), Some("cut_return_step"));
+        assert_eq!(b.nav.moves[0].breaks, vec![foot.up().up()]);
+        assert_eq!(b.nav.moves[0].to, foot.offset(0, 1, 1));
+        sim.world.set(foot.up().up(), "air");
+        sim.pos = foot.offset(0, 1, 1).bottom_center();
+        b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
+        assert_eq!(b.nav.goal, Some(Goal::Block(exit)));
+        assert!(!b.nav.settings.allow_break);
+        assert_eq!(c.lake_legs, 0);
+
+        sim.world.set(foot.up().up(), "stone");
+        for hazard in ["lava", "water", "gravel"] {
+            sim.world.set(foot.offset(0, 3, 0), hazard);
+            assert_eq!(open_ascent(&s, &sim.world, Some(exit), true), None, "{hazard}");
+        }
+        sim.world.set(foot.offset(0, 3, 0), "stone");
+        sim.world.set(foot.offset(3, 0, 0), "lava");
+        assert_eq!(open_ascent(&s, &sim.world, Some(exit), true), None);
     }
 
     #[test]
