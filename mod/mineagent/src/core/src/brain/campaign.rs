@@ -2738,6 +2738,14 @@ impl Brain {
                     strategy = "change_bearing";
                 }
             } else if allow_break && stage.b("freshWorld") == Some(true)
+                && next.s("kind") == Some("scout") && ids.contains(&"stone")
+                && self.nav_task.is_none() && self.mission.is_none()
+                && let Some(m) = super::canopy::shore_step(s, w)
+            {
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "leave_canopy";
+            } else if allow_break && stage.b("freshWorld") == Some(true)
                 && ids.iter().any(|id| id.ends_with("_log"))
                 && s.on_ground && !s.in_lava && !s.in_water && !s.on_fire
                 && let Some(m) = upwards_step(s, w, c.heading, None)

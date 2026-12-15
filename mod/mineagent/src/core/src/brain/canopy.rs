@@ -13,6 +13,10 @@ fn dry(b: &BlockInfo) -> bool {
 }
 
 fn natural(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
+    foliage(w, p).filter(|d| *d <= 6)
+}
+
+fn foliage(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
     let b = w.block(p)?;
     if !b.id.ends_with("_leaves") || !dry(&b) || !b.full() || !b.breakable() {
         return None;
@@ -29,7 +33,7 @@ fn natural(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
         .find_map(|v| v.strip_prefix("distance="))?
         .parse::<u8>()
         .ok()
-        .filter(|d| (1..=6).contains(d))
+        .filter(|d| (1..=7).contains(d))
 }
 
 // A leaf's current distance may rely on exactly the branch we intend to
@@ -105,6 +109,7 @@ enum Route {
     Ordinary,
     Trunk,
     SpruceStair,
+    Shore,
 }
 
 fn candidate(
@@ -122,7 +127,11 @@ fn candidate(
         return None;
     }
     let leaf = b.id.ends_with("_leaves");
-    if (level || route != Route::Ordinary) && !leaf && !branch(&b) {
+    if route == Route::Shore {
+        if !soil(&b) {
+            return None;
+        }
+    } else if (level || route != Route::Ordinary) && !leaf && !branch(&b) {
         return None;
     }
     if !level
@@ -179,7 +188,15 @@ fn candidate(
         if pass(&block) {
             continue;
         }
-        if route != Route::SpruceStair || !upright_spruce(w, p) || !upright_spruce(w, p.down()) {
+        if route == Route::Shore {
+            foliage(w, p)?;
+            if !w.state_string(p)?.contains("waterlogged=false") {
+                return None;
+            }
+        } else if route != Route::SpruceStair
+            || !upright_spruce(w, p)
+            || !upright_spruce(w, p.down())
+        {
             natural(w, p)?;
         }
         let extra = ctx.clear_cost(p);
@@ -190,7 +207,9 @@ fn candidate(
         breaks.push(p);
         cost += extra;
     }
-    if (!branch(&w.block(from.down())?) && !anchored(w, from.down(), &breaks))
+    if (route != Route::Shore
+        && !branch(&w.block(from.down())?)
+        && !anchored(w, from.down(), &breaks))
         || (leaf && !anchored(w, floor, &breaks))
     {
         return None;
@@ -463,6 +482,63 @@ fn spruce_approach(s: &Snapshot, w: &dyn BlockView, start: BlockPos) -> Option<M
     None
 }
 
+fn soil(b: &BlockInfo) -> bool {
+    dry(b)
+        && b.full()
+        && b.standable()
+        && matches!(
+            b.id.as_str(),
+            "grass_block" | "dirt" | "coarse_dirt" | "podzol" | "rooted_dirt" | "stone"
+        )
+}
+
+// A shoreline stump can be surrounded by distance-seven foliage after
+// harvesting the trunk. These leaves are safe obstructions to remove,
+// never supports. Only dispatch a single tread after proving a connected
+// shelf beyond it. Recheck from the new stance before cutting again.
+pub(super) fn shore_step(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let start = origin(s, w, false)?;
+    let floor = w.block(start.down())?;
+    if s.health < 12. || s.food < 12 || !(soil(&floor) || branch(&floor)) {
+        return None;
+    }
+    let mut seen = vec![start];
+    let mut queue = std::collections::VecDeque::from([(start, None::<Move>, Vec::new(), 0)]);
+    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+        let view = Cleared(w, &cuts);
+        if !cuts.is_empty() && at.offset(0, start.y - at.y, 0).dist_sqr(start) >= 9 {
+            return first;
+        }
+        if depth >= 5 || seen.len() >= 40 {
+            continue;
+        }
+        for dir in SIDES {
+            for level in [true, false] {
+                if !level && (at != start || !branch(&floor)) {
+                    continue;
+                }
+                let q = at.offset(dir.0, if level { 0 } else { -1 }, dir.1);
+                if seen.contains(&q) {
+                    continue;
+                }
+                let Some((_, m)) = candidate(s, &view, at, dir, level, Route::Shore) else {
+                    continue;
+                };
+                // Navigation may finish near a block edge. Even with an
+                // offset stance, no cut may touch any support underfoot.
+                if m.breaks.iter().any(|p| p.y < at.y) || cuts.len() + m.breaks.len() > 4 {
+                    continue;
+                }
+                let mut next = cuts.clone();
+                next.extend_from_slice(&m.breaks);
+                seen.push(q);
+                queue.push_back((q, first.clone().or(Some(m)), next, depth + 1));
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     let from = origin(s, w, false)?;
     if s.health >= 12.
@@ -498,6 +574,82 @@ mod tests {
 
     const SPRUCE: &str = "minecraft:spruce_log[axis=y]";
     const NEEDLE: &str = "spruce_leaves[distance=1,persistent=false,waterlogged=false]";
+
+    const DECAY: &str = "minecraft:spruce_leaves[distance=7,persistent=false,waterlogged=false]";
+
+    fn stump(direction: i32) -> (Snapshot, GridWorld) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.574, 64., 0.69999));
+        let s = sim.snapshot();
+        let mut w = sim.world;
+        let start = s.feet();
+        w.ground = 60;
+        for x in -6..=6 {
+            for z in -3..=3 {
+                w.set(start.offset(x, -2, z), "water");
+            }
+        }
+        w.set(start.down(), SPRUCE);
+        w.set(start.down().down(), "dirt");
+        for (x, z) in SIDES {
+            w.set(start.offset(x, 0, z), DECAY);
+        }
+        w.set(start.offset(direction, 1, 0), DECAY);
+        w.set(start.offset(direction, -2, 0), "grass_block");
+        w.set(start.offset(-direction, -2, 0), "grass_block");
+        for i in 1..=5 {
+            w.set(start.offset(i * direction, -2, -1), "grass_block");
+        }
+        w.set(start.offset(direction * 2, 0, -1), DECAY);
+        (s, w)
+    }
+
+    #[test]
+    fn stump_scout_uses_connected_dry_bank_instead_of_isolated_grass() {
+        for d in [-1, 1] {
+            let (mut s, mut w) = stump(d);
+            let f = s.feet();
+            assert!(descent(&s, &w).is_none());
+            for (x, z, n) in [(d, 0, 2), (d, -1, 0), (2 * d, -1, 1)] {
+                let m = shore_step(&s, &w).unwrap();
+                assert_eq!(m.to, f.offset(x, -1, z));
+                assert_eq!(m.breaks.len(), n);
+                assert!(m.place.is_none() && !m.sprint);
+                for p in m.breaks {
+                    assert_eq!(foliage(&w, p), Some(7));
+                    assert!(natural(&w, p).is_none());
+                    w.set(p, "air");
+                }
+                s.pos = m.to.bottom_center();
+            }
+            assert!(shore_step(&s, &w).is_none());
+            assert_eq!(w.state(f.down()), SPRUCE);
+        }
+    }
+
+    #[test]
+    fn shore_rejects_unsafe_floor_cut_and_incomplete_continuation() {
+        let (s, w) = stump(1);
+        let f = s.feet();
+        for (p, id) in [
+            (f.offset(1, -2, 0), "water"),
+            (f.offset(1, -2, 0), NEEDLE),
+            (f.offset(2, -2, -1), "air"),
+            (
+                f.offset(1, 0, 0),
+                "spruce_leaves[distance=7,persistent=true,waterlogged=false]",
+            ),
+            (
+                f.offset(1, 0, 0),
+                "spruce_leaves[distance=7,persistent=false,waterlogged=true]",
+            ),
+            (f.offset(2, 0, -1), "spruce_log"),
+            (f.offset(2, 0, 0), "lava"),
+        ] {
+            let mut blocked = w.clone();
+            blocked.set(p, id);
+            assert!(shore_step(&s, &blocked).is_none(), "{p:?} {id}");
+        }
+    }
 
     fn giant() -> (Snapshot, GridWorld) {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 90., 0.5));
