@@ -1,4 +1,4 @@
-//! Collect fresh water and cool the shallow edge of a surface lava pool.
+//! Collect fresh water and cool the shallow edge of a lava pool.
 //! No block is treated as mineable until the normal gather survey sees it
 //! as dry obsidian with a stable floor and an accessible mining position.
 use super::{BlockPos, BlockView, Json, Snapshot, Step, clear, coords, occupied, safe_floor};
@@ -45,7 +45,7 @@ fn safe(s: &Snapshot) -> bool {
 fn water_ray(eye: Vec3, w: &dyn BlockView, water: BlockPos, reach: f64) -> Option<Vec3> {
     let point = water.bottom_center().add(Vec3::new(0., 0.75, 0.));
     let d = point.sub(eye);
-    if d.length() > reach || eye.y <= point.y || !source(w, water, true) {
+    if d.length() > reach || !source(w, water, true) {
         return None;
     }
     let n = (d.length() * 24.).ceil() as i32;
@@ -119,48 +119,85 @@ struct Site {
     stand: BlockPos,
 }
 
-fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<&Json>) -> Option<Site> {
+fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>) -> Option<Site> {
     if !safe(s) || !s.on_ground || s.in_water {
         return None;
     }
     let feet = s.feet();
+    let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
+    let grounded = dry(w, feet);
     let mut best = None;
-    for y in [-1, 0, -2, -3, 1] {
+    for y in [-1, 0, -2, -3, 1, 2, 3, 4] {
+        if !water && y > 1 || pinned.is_some_and(|p| p.y != feet.y + y) {
+            continue;
+        }
         for dx in -9..=9 {
             for dz in -9..=9 {
                 let p = feet.offset(dx, y, dz);
                 let cost = p.dist_sqr(feet);
                 if cost > 90
                     || best.is_some_and(|(score, _)| score <= cost)
+                    || pinned.is_some_and(|target| target != p)
                     || !source(w, p, water)
-                    || !clear(w, p.up())
-                    || pinned.is_some_and(|target| target != &Json::from(p.arr()))
+                    || (!water && !clear(w, p.up()))
                 {
+                    continue;
+                }
+                // A spring can be in a wall, under an overhang or over
+                // flowing water. A dry stance and an unobstructed bucket
+                // ray suffice, even without a walkable lip at spring height.
+                if water && grounded && water_ray(s.eye(), w, p, reach).is_some() {
+                    best = Some((cost, Site { source: p, bank: None, stand: feet }));
                     continue;
                 }
                 for (x, z) in SIDES {
                     let bank = p.offset(x, 1, z);
-                    if !dry(w, bank) || !water && !pour_site(s, w, p, bank) {
+                    if water {
+                        // Prefer the level shore. Also check one step back
+                        // from a flowing spring and a lowered cave ledge.
+                        for (back, down) in [(0, 0), (1, 0), (0, 1), (1, 1), (1, 2)] {
+                            let at = bank.offset(x * back, -down, z * back);
+                            let score = cost + 100 + at.dist_sqr(feet);
+                            if at == feet || best.is_some_and(|(old, _)| score >= old) || !dry(w, at) || occupied(s, at)
+                            {
+                                continue;
+                            }
+                            let eye = at.bottom_center().add(Vec3::new(0., 1.62, 0.));
+                            if water_ray(eye, w, p, reach).is_some() {
+                                best = Some((score, Site { source: p, bank: None, stand: at }));
+                            }
+                        }
                         continue;
                     }
-                    let at = if water { bank } else { bank.offset(x, 0, z) };
-                    if !dry(w, at) || at != feet && occupied(s, at) {
+                    if !pour_site(s, w, p, bank) {
                         continue;
                     }
-                    let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
-                    let here = if water {
-                        water_ray(s.eye(), w, p, reach).is_some()
-                    } else {
-                        let point = bank.bottom_center().add(Vec3::new(0., 0.001, 0.));
-                        s.eye().distance(point) < reach
-                            && s.eye().y > point.y
-                            && crate::combat::line_of_sight(w, s.eye(), point)
-                            && s.pos.sub(bank.bottom_center()).horizontal_length() >= 0.8
-                    };
-                    let stand = if here { feet } else { at };
-                    let score = cost + if here { 0 } else { 100 + at.dist_sqr(feet) };
+                    // A corner or a wall behind the pour does not matter
+                    // when the current dry shelf already exposes the face.
+                    let point = bank.bottom_center().add(Vec3::new(0., 0.001, 0.));
+                    let here = grounded
+                        && s.eye().distance(point) < reach
+                        && crate::interact::reachable(s, bank.down())
+                        && s.eye().y > point.y
+                        && crate::combat::line_of_sight(w, s.eye(), point)
+                        && s.pos.sub(bank.bottom_center()).horizontal_length() >= 0.8;
+                    let stand = if here { feet } else { bank.offset(x, 0, z) };
+                    if !here && (stand == feet || !dry(w, stand) || occupied(s, stand)) {
+                        continue;
+                    }
+                    // A shallow cluster gives usable edges even after
+                    // nearby deep sources cool above a second lava layer.
+                    let yield_penalty = SIDES
+                        .into_iter()
+                        .filter(|&(a, b)| {
+                            let q = p.offset(a, 0, b);
+                            !source(w, q, false) || !safe_floor(w, q.down())
+                        })
+                        .count() as i64
+                        * 3;
+                    let score = cost + yield_penalty + if here { 0 } else { 100 + stand.dist_sqr(feet) };
                     if best.is_none_or(|(old, _)| score < old) {
-                        best = Some((score, Site { source: p, bank: (!water).then_some(bank), stand }));
+                        best = Some((score, Site { source: p, bank: Some(bank), stand }));
                     }
                 }
             }
@@ -206,12 +243,19 @@ fn select(item: &str) -> Step {
 
 impl Casting {
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
-        let water = plan.s("operation") == Some("fill_bucket");
+        let water = match plan.s("operation")? {
+            "fill_bucket" => true,
+            "cool_pool" => false,
+            _ => return None,
+        };
         // One last walking tick can change the nearest source between the
-        // survey and handoff. Recheck the exact planned water cell from
+        // survey and handoff. Recheck the exact planned fluid cell from
         // the current footing, never substitute another source or lava pour.
-        let pinned = if water { Some(plan.get("observedAt")?) } else { None };
-        let site = choose(s, w, water, pinned)?;
+        let [x, y, z] = plan.get("observedAt")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let pinned = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+        let site = choose(s, w, water, Some(pinned))?;
         if plan.get("observedAt") != Some(&Json::from(site.source.arr()))
             || self.failed.is_some_and(|(p, t)| p == site.source && s.tick < t)
             || !carried(s, if water { "bucket" } else { "water_bucket" })
@@ -297,10 +341,14 @@ impl Run {
                 if !s.on_ground
                     || s.in_water
                     || s.feet() != self.site.stand
+                    || !dry(w, s.feet())
                     || !pour_site(s, w, p, bank)
                     || !carried(s, "water_bucket")
                 {
                     return None;
+                }
+                if s.vel.horizontal_length() > 0.07 {
+                    return Some(wait());
                 }
                 if !held(s, "water_bucket") {
                     return Some(select("water_bucket"));
@@ -550,5 +598,110 @@ mod tests {
         assert!(aimed(&s, &w, bank, 4.5));
         w.set(BlockPos::new(1, 65, 0), "lava");
         assert!(!aimed(&s, &w, bank, 4.5));
+    }
+
+    #[test]
+    fn raised_spring_under_a_ceiling_uses_a_real_bucket_ray_from_dry_ground() {
+        let mut sim = setup();
+        sim.world.ground = -19;
+        sim.pos.y = -19.;
+        sim.selected = 3;
+        let spring = BlockPos::new(2, -17, 0);
+        sim.world.set(spring, "water[level=0]");
+        sim.world.set(spring.up(), "deepslate");
+        sim.world.set(spring.down(), "water[level=8]");
+        sim.world.set(spring.down().down(), "water[level=8]");
+        let mut s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        assert_eq!(plan.get("stand"), Some(&Json::from(s.feet().arr())));
+        let mut casting = Casting::default();
+        assert_eq!(casting.start(&s, &sim.world, &plan).unwrap().0, "player.look");
+        (s.yaw, s.pitch) = crate::geom::look_angles(s.eye(), spring.bottom_center().add(Vec3::new(0., 0.75, 0.)));
+        assert_eq!(casting.resume(&s, &sim.world).unwrap().0, "player.use_item");
+        s.tick += 7;
+        sim.world.set(spring.offset(-1, 0, 0), "stone");
+        assert!(casting.resume(&s, &sim.world).is_none());
+    }
+
+    #[test]
+    fn approach_a_spring_from_a_lower_dry_shelf_not_the_waterfall() {
+        let mut sim = setup();
+        sim.world = GridWorld::flat();
+        let spring = BlockPos::new(7, 65, 0);
+        sim.world.set(spring, "water");
+        sim.world.set(spring.down(), "water[level=8]");
+        sim.world.set(spring.offset(-1, -1, 0), "water[level=1]");
+        let s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        assert_eq!(plan.get("stand"), Some(&Json::from([5, 64, 0])));
+        let (tool, args) = Casting::default().start(&s, &sim.world, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        for flag in ["allowBreak", "allowPlace", "allowWater", "allowParkour"] {
+            assert_eq!(args.b(flag), Some(false));
+        }
+    }
+
+    #[test]
+    fn offset_cave_pour_keeps_its_source_and_rechecks_footing_before_use() {
+        let mut sim = setup();
+        sim.world.ground = -40;
+        sim.pos.y = -40.;
+        sim.pos.z = -1.5;
+        sim.give(3, "water_bucket", 1);
+        sim.selected = 3;
+        let source = BlockPos::new(3, -41, 0);
+        sim.world.set(source, "lava");
+        for (x, z) in [(1, 0), (0, 1), (0, -1), (-2, 0)] {
+            sim.world.set(source.offset(x, 1, z), "deepslate");
+        }
+        let mut s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        assert_eq!(plan.get("stand"), Some(&Json::from(s.feet().arr())));
+        assert_eq!(plan.get("bank"), Some(&Json::from(source.offset(-1, 1, 0).arr())));
+        sim.world.set(BlockPos::new(-2, -41, -2), "lava");
+        assert_ne!(hint(&s, &sim.world).unwrap().get("observedAt"), plan.get("observedAt"));
+        s.vel.z = 0.12;
+        let mut cast = Casting::default();
+        assert_eq!(cast.start(&s, &sim.world, &plan).unwrap().0, "game.get_state");
+        s.vel.z = 0.;
+        assert_eq!(cast.resume(&s, &sim.world).unwrap().0, "player.look");
+        sim.world.set(s.feet().down(), "gravel");
+        assert!(cast.resume(&s, &sim.world).is_none());
+    }
+
+    #[test]
+    fn prefer_several_coolable_shallow_sources_over_one_nearer_pocket() {
+        let mut sim = setup();
+        sim.give(3, "water_bucket", 1);
+        sim.world.set(BlockPos::new(-2, 63, 0), "lava");
+        let s = sim.snapshot();
+        let site = choose(&s, &sim.world, false, None).unwrap();
+        assert_eq!(site.source, BlockPos::new(3, 63, 0));
+        for x in 3..=5 {
+            for z in -1..=1 {
+                sim.world.set(BlockPos::new(x, 62, z), "lava");
+            }
+        }
+        assert_eq!(choose(&s, &sim.world, false, None).unwrap().source, BlockPos::new(-2, 63, 0));
+    }
+
+    #[test]
+    fn handoff_rechecks_only_the_planned_fluid_and_rejects_unknown_operations() {
+        struct LocalView(GridWorld);
+        impl BlockView for LocalView {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                assert!(p.z == 0 && (-2..=0).contains(&p.x), "unexpected resurvey at {p:?}");
+                self.0.block(p)
+            }
+        }
+        let mut sim = setup();
+        let s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        let view = LocalView(sim.world.clone());
+        assert_eq!(Casting::default().start(&s, &view, &plan).unwrap().0, "inventory.ensure_hotbar");
+        sim.give(3, "water_bucket", 1);
+        let s = sim.snapshot();
+        let invalid = hint(&s, &sim.world).unwrap().with("operation", "unknown");
+        assert!(Casting::default().start(&s, &sim.world, &invalid).is_none());
     }
 }
