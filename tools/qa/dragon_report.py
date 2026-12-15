@@ -10,7 +10,11 @@ attack counter, supply changes, healing, cap clearance, cycle use or boss HP los
 It cannot distinguish aiming or waiting from an actual control stall.
 Inventory decreases are not proof of a hit. Health changes are sampled net
 deltas, not damage attribution. The optional faster witness uses game ticks
-without converting to wall time. No score or outcome is computed here.
+without converting to wall time. Add --replay to compare a completed log
+to the live verifier and list missing evidence. No save files are accessed.
+Only a matching recorded wrapper verdict can corroborate a supplied win.
+An early null dragon is normal until tracking begins. A live dragon leaving
+tracking range, zero player HP or a dragon dying animation cannot prove a win.
 """
 import argparse
 from collections import Counter
@@ -232,7 +236,105 @@ def summarize(rows):
                 witness=summarize_boss(events["cycle_trace"]["trace"],True) if "cycle_trace" in events else None)
 
 
-def read(path):
+def tracking(trace):
+    """Mirror the live classifier's tracked interval, keeping early nulls separate."""
+    tracked = [r for r in trace if r.get("hp") is not None]
+    start = tracked[0]["tick"] if tracked else None
+    gaps = []
+    last = lethal = None
+    for r in tracked:
+        if last is not None and r["tick"] - last > 8:
+            gaps.append(dict(after=last, before=r["tick"], ticks=r["tick"]-last))
+        last = r["tick"]
+        if r["hp"] <= 0 or r.get("phase") == 9 or r.get("dying",0)>0:
+            if r["hp"]==0:
+                lethal = "boss_zero_hp"
+            elif r["hp"]==1 and r.get("phase")==9:
+                lethal = "boss_dying_flight"
+            break
+    pairs = []
+    for r in tracked:
+        if len(r.get("beds") or []) == 2 and r["beds"] not in pairs:
+            pairs.append(r["beds"])
+    return dict(firstTrackedTick=start, leadingNulls=next(
+                    (i for i,r in enumerate(trace) if r.get("hp") is not None), len(trace)),
+                initialBossHP=tracked[0]["hp"] if tracked else None,
+                distinctBossIds=len({r["boss"] for r in tracked if r.get("boss") is not None}),
+                gaps=gaps, lethalObservation=lethal,
+                approach=any(r.get("phase")==2 for r in tracked),
+                landing=any(r.get("phase")==3 for r in tracked),
+                perch=any(r.get("phase") in (5,6,7) for r in tracked),
+                bedPair=bool(pairs), observedPairs=pairs)
+
+
+def replay(rows, partial=False):
+    """Replay only the pure verifier. Never launch, score a new win or inspect a save."""
+    import dimension_lab
+    if not rows or rows[0].get("event") != "platform" or rows[0].get("supplied") is not True:
+        raise ValueError("Expected supplied End platform")
+    header = rows[0]
+    cycle = header.get("bedCycle") is True
+    suite = "cycle" if cycle else "end"
+    events = {r["event"]:r for r in rows}
+    samples = [r for r in rows if r["event"]=="sample"]
+    last = samples[-1] if samples else {}
+    result = events.get("result",{})
+    campaign = result.get("campaign",{})
+    server = events.get("server_check",{})
+    saved = events.get("cycle_audit",{})
+    verdict = events.get("verdict",{})
+    restored = events.get("restored",{})
+    witness = tracking(events.get("cycle_trace",{}).get("trace",[])) if cycle else None
+    counts = Counter(r["event"] for r in rows)
+    repeated = [key for key,n in counts.items() if n>1 and key not in ("sample","inventory_gain","cleared_cap")]
+    scoped = bool(header.get("epoch")) and all(
+        r.get("epoch")==header["epoch"] and r.get("instance")==dimension_lab.END
+        and r.get("supplied") is True and r.get("creditsEligible") is False and r.get("suite")==suite
+        for r in rows)
+    core = list(rows)
+    if core[-1]["event"]=="verdict":
+        core.pop()
+    if cycle and core and core[-1]["event"]=="cycle_audit":
+        core.pop()
+    try:
+        raw = dimension_lab.verify(core,suite,header["epoch"])
+    except (IndexError, KeyError, TypeError, RuntimeError, ValueError):
+        raw = None
+    # The wrapper's final verdict follows normal shutdown and cleanup. A
+    # result, server check or saved audit alone is never a recorded win.
+    milestones = dict(
+        scopedWrapper=scoped,
+        completeRecords=not partial and not repeated,
+        winScreen=last.get("screen")=="win",
+        campaignCredits=all(campaign.get(k) is True for k in ("complete","creditsSeen","visitedEnd")),
+        suppliedResult=result.get("ok") is True,
+        noDeathScreen=not any(r.get("screen")=="dead" for r in samples),
+        restoredOverworld=restored.get("dimension")==dimension_lab.OVERWORLD,
+        childOutcome=raw in (("zero_cycle","one_cycle") if cycle else ("supplied_end_win",)),
+        wrapperVerdict=rows[-1]["event"]=="verdict" and verdict.get("passed") is True
+                       and bool(verdict.get("version")) and verdict.get("outcome")==raw and raw is not None)
+    if cycle:
+        milestones.update(
+            lethalWitness=witness["lethalObservation"] is not None,
+            singleTrackedBoss=witness["distinctBossIds"]==1 and witness["initialBossHP"]==200,
+            trackedContinuously=witness["firstTrackedTick"] is not None and not witness["gaps"],
+            noObservedCapClearance=not counts["cleared_cap"] and result.get("clearedCaps")==[],
+            tenServerCrystals=server.get("crystals")==["Test passed. Count: 10"],
+            serverBossAbsent=server.get("absent")==["Test passed"],
+            savedDragonKill=saved.get("dragonKilled") is True,
+            savedCredits=saved.get("seenCredits") is True,
+            auditMatches=raw is not None and saved.get("outcome")==raw)
+    missing = [k for k,v in milestones.items() if not v]
+    return dict(diagnosticOnly=True,supplied=True,creditsEligible=False,suite=suite,
+                lastScreen=last.get("screen"),playerHP=last.get("hp"),
+                playerDeathScreen=any(r.get("screen")=="dead" for r in samples),
+                clearedCaps=result.get("clearedCaps"),serverCrystalReceipt=server.get("crystals"),
+                tracking=witness, verifierOutcome=raw, recordedOutcome=verdict.get("outcome"),
+                corroboratedSuppliedWin=raw if not missing else None,
+                milestones=milestones,unverified=missing,serverDamage=restored.get("serverDamage"))
+
+
+def read(path, replay_mode=False):
     data = path.read_bytes()
     rows = []
     partial = False
@@ -243,7 +345,8 @@ def read(path):
             if line.endswith(b"\n"):
                 raise ValueError(f"Malformed record {i+1}") from exc
             partial=True
-    return dict(file=str(path),partialTail=partial,**summarize(rows))
+    data = replay(rows,partial) if replay_mode else summarize(rows)
+    return dict(file=str(path),partialTail=partial,**data)
 
 
 def compact(value):
@@ -256,7 +359,8 @@ def compact(value):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay",action="store_true",help="check existing receipts and identify unverified milestones")
     parser.add_argument("logs",nargs="+",type=Path)
     args=parser.parse_args()
     for file in args.logs:
-        print(json.dumps(compact(read(file)),allow_nan=False))
+        print(json.dumps(compact(read(file,args.replay)),allow_nan=False))

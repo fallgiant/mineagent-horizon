@@ -100,3 +100,91 @@ class Diagnostics(unittest.TestCase):
                       dict(seconds=float("nan")),dict(dimension="minecraft:overworld")]:
             with self.subTest(other=other),self.assertRaises(ValueError):
                 report.summarize(trace(sample(1),dict(sample(2),**other)))
+
+
+def wrapper(cycle="one_cycle"):
+    from dimension_lab_test import cycle_rows, evidence
+    suite="end" if cycle=="supplied_end_win" else "cycle"
+    if suite=="cycle":
+        rows=cycle_rows(pre=cycle=="zero_cycle")
+        rows.append(dict(event="cycle_audit",outcome=cycle,dragonKilled=True,seenCredits=True))
+    else:
+        rows=evidence("end")
+    rows.append(dict(event="verdict",outcome=cycle,passed=True,version="test"))
+    return [dict(row,supplied=True,creditsEligible=False,epoch="session",instance="mineagent-lab-3",suite=suite)
+            for row in rows]
+
+
+class Replay(unittest.TestCase):
+    def test_zero_and_one_and_conventional(self):
+        for mode in ("zero_cycle","one_cycle","supplied_end_win"):
+            rows=wrapper(mode)
+            if mode!="supplied_end_win":
+                frames=rows[3]["trace"]
+                frames[:0]=[dict(tick=-300,hp=None,phase=None,boss=None,beds=None,dying=0)]
+                frames[-2]["beds"]=[[3,64,1],[4,64,1]]
+            r=report.replay(rows)
+            self.assertEqual(r["corroboratedSuppliedWin"],mode)
+            self.assertEqual(r["unverified"],[])
+            self.assertFalse(r["creditsEligible"])
+            if mode!="supplied_end_win":
+                t=r["tracking"]
+                self.assertEqual(t["leadingNulls"],1)
+                self.assertEqual(len(t["observedPairs"]),2)
+                self.assertEqual(t["lethalObservation"],"boss_zero_hp" if mode=="one_cycle" else "boss_dying_flight")
+
+    def test_kill_without_win_and_dead_player(self):
+        rows=wrapper()
+        rows[1].update(hp=0,screen="dead")
+        r=report.replay(rows)
+        self.assertIsNone(r["corroboratedSuppliedWin"])
+        self.assertEqual(r["tracking"]["lethalObservation"],"boss_zero_hp")
+        self.assertTrue(r["playerDeathScreen"])
+        self.assertIn("winScreen",r["unverified"])
+        self.assertIn("noDeathScreen",r["unverified"])
+
+    def test_caps_and_missing_crystals(self):
+        for index,delta,raw in [(2,dict(clearedCaps=[12]),"crystal_clearance"),
+                                (4,dict(crystals=["Test passed. Count: 9"]),"unverified_crystals"),
+                                (4,dict(absent=[]),None)]:
+            rows=wrapper()
+            rows[index].update(delta)
+            r=report.replay(rows)
+            self.assertEqual(r["verifierOutcome"],raw)
+            self.assertIsNone(r["corroboratedSuppliedWin"])
+
+    def test_hidden_boss_gap(self):
+        rows=wrapper()
+        frames=rows[3]["trace"]
+        for frame in frames[2:]:
+            frame["tick"]+=20
+        frames.insert(2,dict(tick=12,hp=None,phase=None,boss=None,dying=0,beds=None))
+        r=report.replay(rows)
+        self.assertEqual(r["tracking"]["gaps"],[dict(after=4,before=31,ticks=27)])
+        self.assertEqual(r["verifierOutcome"],"observation_gap")
+        self.assertIsNone(r["corroboratedSuppliedWin"])
+
+    def test_reject_missing_shutdown_persistence_and_conflicts(self):
+        for i,delta in [(7,dict(outcome="zero_cycle")),(6,dict(seenCredits=False)),
+                        (6,dict(dragonKilled=False)),(0,dict(epoch="changed")),
+                        (2,dict(creditsEligible=True)),(4,dict(instance="mineagent-lab-2")),
+                        (5,dict(dimension="minecraft:the_end"))]:
+            rows=wrapper()
+            rows[i].update(delta)
+            with self.subTest(i=i,delta=delta):
+                self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+        for n in (1,2,3,4):
+            self.assertIsNone(report.replay(wrapper()[:-n])["corroboratedSuppliedWin"])
+
+    def test_unfinished_tail_and_no_execution(self):
+        from unittest.mock import patch
+        import dimension_lab
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dimension_lab,"run") as launch, \
+                patch.object(dimension_lab,"saved_cycle") as saves:
+            path=Path(tmp)/"file"
+            path.write_text("".join(json.dumps(r)+"\n" for r in wrapper())+"{")
+            out=report.read(path,replay_mode=True)
+            self.assertIsNone(out["corroboratedSuppliedWin"])
+            self.assertIn("completeRecords",out["unverified"])
+            launch.assert_not_called()
+            saves.assert_not_called()
