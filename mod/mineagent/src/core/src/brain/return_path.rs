@@ -189,26 +189,46 @@ fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind
     Some(Move { from,to,kind,cost,breaks:Vec::new(),place:None,sprint:false })
 }
 
-// An interrupted campaign can restart at the bottom of a mine with
-// no movement history. Reconstruct only a short, straight staircase
-// directly from loaded geometry. Two rises give a new branch room to
-// descend without immediately revisiting the rejected bottom cell.
+// A resumed campaign can have no history at a fork. Two open downward
+// stair treads identify an old branching point even in that case.
+fn fork(w: &dyn BlockView, p: BlockPos) -> bool {
+    [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().filter(|&(dx, dz)| {
+        let q = p.offset(dx, -1, dz);
+        tread(w, q) && clear(w, q.up().up())
+    }).take(2).count() == 2
+}
+
+// Reconstruct a short ascent from loaded geometry. Old landings may
+// connect two flights, but are never survey destinations. Never descend
+// into a sibling shaft. The visited set also bounds flat landing loops.
 pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option<Vec<Move>> {
     let start = s.feet();
     if !grounded(s) || s.screen_open || s.menu.is_some() || !safe(s, w, start) {
         return None;
     }
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let mut moves = Vec::new();
-        let mut from = start;
-        for rise in 1..=4 {
-            let to = from.offset(dx, 1, dz);
-            let Some(step) = dry_step(s, w, from, to, MoveKind::Ascend) else { break };
-            moves.push(step);
-            if rise >= 2 && !recent.contains(&to) {
-                return Some(moves);
+    let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
+    let mut seen = BTreeSet::from([start]);
+    while let Some((from, prefix)) = queue.pop_front() {
+        if prefix.len() >= 10 { continue; }
+        for dy in [1, 0] {
+            // Permit short level connections, never a general cave search.
+            if dy == 0 && prefix.len() as i32 - (from.y - start.y) >= 3 { continue; }
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let to = from.offset(dx, dy, dz);
+                if seen.len() >= 48 || seen.contains(&to) { continue; }
+                let kind = if dy == 1 { MoveKind::Ascend } else { MoveKind::Traverse };
+                let Some(step) = dry_step(s, w, from, to, kind) else { continue };
+                seen.insert(to);
+                let mut moves = prefix.clone();
+                moves.push(step);
+                if dy == 1 && to.y >= start.y + 2
+                    && recent.iter().all(|p| p.dist_sqr(to) > 4)
+                    && !fork(w, to) && !fork(w, from)
+                {
+                    return Some(moves);
+                }
+                queue.push_back((to, moves));
             }
-            from = to;
         }
     }
     None
@@ -252,6 +272,45 @@ mod tests {
             record(&mut path, &mut s, &w, p);
         }
         (w, s, path, cells)
+    }
+
+    #[test]
+    fn retreat_crosses_an_old_fork_and_turns_above_a_sealed_aquifer() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for flat in [0, 1, 2] {
+                let mut w = GridWorld::flat();
+                let f = BlockPos::new(0, 50, 0);
+                let at = |x, y, z| f.offset(dx*x - dz*z, y, dz*x + dx*z);
+                let fork = at(2, 2, 0);
+                let old = at(2, 0, -2);
+                let mut open = |p: BlockPos| {
+                    for y in 0..=2 { w.set(p.offset(0, y, 0), "air"); }
+                    w.set(BlockPos::new(p.x, f.y-2, p.z), "water");
+                };
+                for i in 0..=2 {
+                    open(at(i, i, 0));
+                    open(at(2, i, i-2));
+                }
+                for i in 1..=flat { open(at(2, 2, i)); }
+                for i in 1..=4 { open(at(2, 2+i, flat+i)); }
+                let s = Sim::new(w.clone(), f.bottom_center()).snapshot();
+                for history in [vec![old, fork, f], vec![f]] {
+                    let route = branch_ascent(&s, &w, &history).unwrap();
+                    assert_eq!(route[1].to, fork);
+                    assert!(route.last().unwrap().to.y >= f.y+3);
+                    assert!(route.iter().all(|m| m.to != old && m.to.y >= m.from.y
+                        && m.breaks.is_empty() && m.place.is_none() && !m.sprint));
+                    let mut visited = BTreeSet::from([f]);
+                    assert!(route.iter().all(|m| visited.insert(m.to)));
+                }
+                for (p, block) in [(fork.up(), "water"), (fork.down(), "gravel"),
+                    (at(1,3,0), "stone"), (at(2,3,flat+1), "lava")] {
+                    let mut blocked = w.clone();
+                    blocked.set(p, block);
+                    assert!(branch_ascent(&s, &blocked, &[old, fork, f]).is_none(), "{p:?} {block}");
+                }
+            }
+        }
     }
 
     #[test]
