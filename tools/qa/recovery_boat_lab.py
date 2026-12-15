@@ -65,6 +65,8 @@ class Pickup:
 
 
 class RecoveryCourse(course.Course):
+    proof_type = Pickup
+    recovery_interval = .15
     policy = dict(course.Course.policy, allowBreak=True, allowPlace=True, freshWorld=True)
     header = dict(course.Course.header, case="recovery", fixture="boat_pickup", campaign=policy)
 
@@ -82,7 +84,7 @@ class RecoveryCourse(course.Course):
 
     def reach(self, target, start, seconds, cursors):
         check(all(v % 16 == 0 for v in target), "Expected a predicted chunk corner")
-        proof = Pickup()
+        self.proof = proof = self.proof_type()
         audit_at = start
         while time.monotonic() - start < seconds:
             if time.monotonic() >= audit_at:
@@ -98,9 +100,12 @@ class RecoveryCourse(course.Course):
                   and status["active"] is True and status["creativeSeen"] is False
                   and status["respawns"] == 0, "Invalid recovery session")
             a = bridge["adapter"]
+            water = [v for v in a["motion"].split() if v.startswith("water=")]
+            check(water in (["water=true"], ["water=false"]), "Missing water observation")
             elapsed = time.monotonic()-start
             row = dict(elapsed=elapsed, player=state["position"], health=state["health"],
-                       onGround=state["onGround"], inWater="water=false" not in a["motion"].split(),
+                       onGround=state["onGround"], air=state.get("air"),
+                       inWater=water == ["water=true"],
                        oakBoats=boat_stock(state), boat=status["boat"], phase=status.get("phase"),
                        **{k: a[k] for k in ("vehicleObserved", "vehicle","vehicleId","vehicleYaw")})
             eye.emit("water", **row)
@@ -109,7 +114,7 @@ class RecoveryCourse(course.Course):
                 check(course.far_bank(observed) and time.monotonic()-start <= seconds, "Unverified landing")
                 self.landing = (cursors, target, observed, proof.course.crossed, elapsed)
                 raise course.Landed
-            time.sleep(.15)
+            time.sleep(self.recovery_interval if status["boat"]["phase"] == "Recover" else .15)
         raise RuntimeError("No verified boat pickup at the far bank within the time limit")
 
     def measure(self, seconds, reach=False):
