@@ -42,14 +42,15 @@ CASES = {
     "building": "repair shortage occupied unsupported",
     "navigation": "wall changed_wall changed_floor dry_route half_slabs step_up reserve turn_back lava_channel magma_appears web_detour protected_detour",
     "utility": "hotbar transfer clicks placement discards invalid_inputs",
-    "expedition": "locate missing explore immature seedless harvest_only wheat carrots potatoes beetroots nether_wart",
+    "expedition": "locate missing explore immature seedless harvest_only wheat carrots potatoes beetroots nether_wart turn_carrots turn_potatoes turn_beetroots",
+    "underground": "underfoot_stone underfoot_log covered_stone covered_log buried_stone buried_log",
     "field": "craft craft_table craft_borrow craft_short smelt smelt_food smelt_occupied smelt_interrupt inventory_sort hunger food_cancel oxygen mine_pickup rollback cancel_resume",
     "rescue": "fall20 fall30 slime lava",
     "scenarios": "clear_area pillar bridge fall_clutch fall_clutch_20 lava eat self_defense creeper",
 }
 COMBAT = {"combat_matrix": "style", "combat_skills": "test"}
 MODES = ("legit", "insane")
-FIELD = {"campaign", "building", "utility", "field"}
+FIELD = {"campaign", "building", "utility", "field", "underground"}
 
 
 def full_plan():

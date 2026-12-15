@@ -77,3 +77,32 @@ or unattributed deaths abort the run. Inspect zero attacks or movement
 and high start skew before interpreting win rates. Keep incomplete runs
 separate. Live startup, control compatibility, respawn and score parsing
 still need verification on the first authorized run.
+
+## Mixed loadouts and starting positions
+
+The initial [36 recorded bouts](results/duels.jsonl) contain eight same-mode mirrors and 28 mixed-mode trials. Every bout finished with one server-recorded kill. The first two groups used the same kit and mode on both clients. In the mixed trials the assigned kit and spawn side swapped within each group. The mode assigned to each account changed between the two sets of scenarios. The results therefore cannot separate all client, matchup and mode effects.
+
+| Scenario | Legit wins | Insane wins |
+|---|---:|---:|
+| Close turn | 1 | 3 |
+| Axe versus shield | 2 | 2 |
+| Bow rush | 2 | 2 |
+| Crossbow flank | 2 | 2 |
+| Cobweb control | 2 | 2 |
+| Wind charge and mace versus adaptive | 2 | 2 |
+| Adaptive versus sword | 1 | 3 |
+| **Total** | **12** | **16** |
+
+In the initial wind and mace trial, the adaptive kit won all four bouts. The mace player recorded no utility clicks. A kit name alone does not verify that its special technique was executed. These opponents ran the same agent software with different equipment or settings. No human player skill level was measured.
+
+To repeat the mixed trials, use the installed native version. Rerun both commands with the mode order reversed to test account effects.
+
+```sh
+V=$(cat ~/.local/state/horizon-mineagent/native-version)
+python3 -B tools/qa/duel.py run "$V" "$V" --modes legit insane --scenarios close-turn shield-break bow-rush --seconds 18
+python3 -B tools/qa/duel.py run "$V" "$V" --modes insane legit --scenarios crossbow-flank web-control wind-mace adaptive --seconds 18
+```
+
+### Wind charge retest
+
+On `native-7ec3f5b-556af9514ee4`, the server recorded one charge use by the mace player in each of eight bouts. The sword won all four open bouts and the adaptive kit won all four shield matchups. Both modes lost as the mace player. The median duration was 7.42 seconds. The launch fix succeeded, but the follow-up attack still needs work. See [all 44 scored bouts](results/duels.jsonl).
