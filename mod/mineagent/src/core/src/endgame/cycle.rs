@@ -2629,6 +2629,75 @@ mod tests {
     }
 
     #[test]
+    fn trial_23_reuses_a_spent_fire_pick_and_lands_before_the_next_inbound_pass() {
+        let (mut c, mut s, mut w, stage) = raised_first_use();
+        let site = c.site.unwrap();
+        // Rotate the north-facing samples to the west-facing test podium.
+        let point = |x: f64,y: f64,z: f64| Vec3::new(z,y,1.-x);
+        s.pos = point(0.54,64.,1.5);
+        let origin = s.tick;
+        s.tick = origin + 3;
+        s.health = 19.58;
+        s.selected = 1;
+        w.set(site.foot, "fire");
+        w.set(site.head, "air");
+        s.entities[0].pos = point(0.68,67.67,-2.25);
+        s.entities[1].pos = point(-0.10,67.79,-1.63);
+        s.entities[0].vel = Vec3::new(-0.236,-0.107,0.201);
+        s.entities[1].vel = Vec3::new(-0.201,-0.112,0.174);
+        for e in &mut s.entities { e.health = Some(142.44); }
+        c.observe(&s,&w);
+        let jump = c.tick(&s,&w,&stage).unwrap();
+        assert!(jump.jump && !jump.use_click);
+        s.yaw = jump.yaw.unwrap();
+        s.pitch = jump.pitch.unwrap();
+        s.on_ground = false;
+        s.tick = origin + 7;
+        s.pos.y = 65.0;
+        s.entities[0].pos = point(1.59,67.85,-1.13);
+        s.entities[1].pos = point(0.69,67.90,-0.70);
+        for (pos, face) in [(site.head, interact::UP), (site.foot,[1,0,0])] {
+            s.crosshair = Some(Crosshair::Block { pos, face });
+            assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        }
+        s.crosshair = Some(Crosshair::Block { pos:site.foot, face:interact::UP });
+        s.pitch = 10.;
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!(c.lift.report().s("lastRejection"), Some("fire_ray"));
+        s.pitch = jump.pitch.unwrap();
+        w.set(site.foot, "air");
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        w.set(site.foot, "fire");
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!(c.lift.report().i("fireTopPicks"), Some(1));
+        assert_eq!(c.lift.report().i("fireReplacementAttempts"), Some(1));
+        w.set(site.foot,"red_bed[facing=west,part=foot]");
+        w.set(site.head,"red_bed[facing=west,part=head]");
+        s.inventory[1] = None;
+        s.tick += 1;
+        c.observe(&s,&w);
+        assert_eq!(c.placed,2);
+        s.tick = origin + 12;
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        s.tick = origin + 29;
+        s.on_ground = true;
+        s.pos.y = 64.;
+        s.entities[0].pos = point(0.95,69.0,-5.88);
+        s.entities[1].pos = point(1.67,69.06,-5.19);
+        let align = c.tick(&s,&w,&stage).unwrap();
+        assert!(!align.use_click && !align.jump);
+        pick(&mut s,&w,align);
+        s.tick = origin + 32;
+        s.entities[0].pos = point(-0.38,68.77,-2.11);
+        s.entities[1].pos = point(0.62,68.84,-2.08);
+        s.entities[0].vel = Vec3::ZERO;
+        s.entities[1].vel = Vec3::new(1.545,-0.116,0.321);
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        // Two use requests are still only one observed damage receipt.
+        assert_eq!((c.confirmed,c.uses),(1,2));
+    }
+
+    #[test]
     fn a_verified_cap_hit_can_replace_its_own_fire_through_a_fresh_top_pick() {
         let (mut c, mut s, mut w, stage) = raised_first_use();
         let site = c.site.unwrap();

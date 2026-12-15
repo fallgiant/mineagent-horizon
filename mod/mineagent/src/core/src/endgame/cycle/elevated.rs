@@ -15,6 +15,7 @@ pub(super) struct Lift {
     picked: u32,
     collisions: u32,
     fire_replacements: u32,
+    fire_picks: u32,
     preload_for: Option<u64>,
     preloads: u32,
     quick_returns: u32,
@@ -51,6 +52,7 @@ impl Lift {
             .with("topPicks", self.picked)
             .with("entityConflicts", self.collisions)
             .with("fireReplacementAttempts", self.fire_replacements)
+            .with("fireTopPicks", self.fire_picks)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
             .with("displacedAt", self.displaced)
@@ -452,8 +454,9 @@ impl Cycle {
         }
         // A verified explosion may leave fire on the permanent pillar.
         // A normal bed placement can replace it. Only reuse this exact
-        // spent pair, with the support's real top pick below. Never punch
-        // out an obstruction, or accept a pre-existing fire on setup.
+        // spent pair, with a fresh top pick at the intended cell or
+        // its bedrock support. Never punch out a block or accept a
+        // pre-existing fire on setup.
         let replace_fire = !site.clear(w);
         if self.lift.missed >= 3 || self.perched {
             self.leave_lift(if self.perched {
@@ -543,7 +546,26 @@ impl Cycle {
             && (0.55..=0.95).contains(&(s.eye().y - at.y))
         {
             self.lift.apex += 1;
-            if !matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+            // Trial 23: the flame at the spent foot intercepted every
+            // apex pick. PlacementContext replaces clicked fire in place.
+            // If it expires before dispatch the same ray must still land
+            // inside the top face of the permanent bedrock underneath.
+            let fire_pick = replace_fire
+                && w.block(site.foot).is_some_and(|b| b.id == "fire")
+                && matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot)
+                && interact::reachable(s, site.foot);
+            if fire_pick {
+                let ray = crate::geom::view_vector(s.yaw, s.pitch);
+                let t = (s.eye().y - at.y) / -ray.y;
+                let point = s.eye().add(ray.scale(t));
+                if !t.is_finite() || t <= 0. || !point.is_finite()
+                    || (point.x - at.x).abs() >= 0.45 || (point.z - at.z).abs() >= 0.45
+                {
+                    self.lift.last_rejection = Some("fire_ray");
+                    return Some(c);
+                }
+                self.lift.fire_picks += 1;
+            } else if !matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
             {
                 self.lift.last_rejection = Some("top_pick");
                 return Some(c);
