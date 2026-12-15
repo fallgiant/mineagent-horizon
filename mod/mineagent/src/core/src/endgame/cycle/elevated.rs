@@ -21,6 +21,10 @@ pub(super) struct Lift {
 }
 
 impl Lift {
+    pub(super) fn bystander_nearby(&self) -> bool {
+        self.started.is_none() && self.failure.is_none() && self.last_rejection == Some("near_enderman")
+    }
+
     pub(super) fn active(&self) -> bool {
         self.started.is_some() && self.failure.is_none()
     }

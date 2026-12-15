@@ -272,14 +272,27 @@ fn threat(s: &Snapshot) -> bool {
 }
 
 fn threat_at(s: &Snapshot, pos: Vec3) -> bool {
-    s.entities.iter().any(|e| {
-        e.alive
-            && match e.short_kind() {
-                "dragon_fireball" => e.pos.distance(pos) < 28.,
-                "area_effect_cloud" => e.pos.distance(pos) < 9.,
-                "ender_dragon" => false,
-                _ => e.hostile && e.pos.distance(pos) < 9.,
-            }
+    hazard(s, pos, 0.).is_some()
+}
+
+// The current danger checks also govern the next few ticks before a
+// placement receipt. Never extrapolate a threat away from the player.
+fn hazard(s: &Snapshot, pos: Vec3, horizon: f64) -> Option<&'static str> {
+    s.entities.iter().filter(|e| e.alive).find_map(|e| {
+        let (radius, kind) = match e.short_kind() {
+            "dragon_fireball" => (28., "dragon_fireball"),
+            "area_effect_cloud" => (9., "area_effect_cloud"),
+            "ender_dragon" => return None,
+            "enderman" if e.hostile => (9., "hostile_enderman"),
+            _ if e.hostile => (9., "other_hostile"),
+            _ => return None,
+        };
+        let offset = pos.sub(e.pos);
+        let t = if horizon > 0. && e.vel.is_finite() && e.vel.length_sqr() > 0.0001 {
+            (offset.dot(e.vel) / e.vel.length_sqr()).clamp(0., horizon)
+        } else { 0. };
+        (offset.length() < radius || t > 0. && offset.sub(e.vel.scale(t)).length() < radius)
+            .then_some(kind)
     })
 }
 
@@ -318,6 +331,15 @@ fn opportunity(s: &Snapshot, site: Site, place: bool) -> bool {
     [h, n].into_iter().any(|e| {
         let next = e.pos.add(e.vel.scale(frames));
         let d = e.pos.distance(center);
+        // A high pass can enter the six-block placement sphere without
+        // ever descending into use range. Wait until a real corner could
+        // be ready within eight ticks, including placement confirmation.
+        if place && site.corner() && s.dragon_phase == Some(3)
+            && e.pos.y + e.vel.y.min(0.) * 8. > center.y + 4.2
+        { return false; }
+        if place && matches!(s.dragon_phase, Some(5 | 7)) && e.vel.length() < 0.1
+            && next.distance(center) > 4.2
+        { return false; }
         d <= reach + if place { 6. } else { 1. }
             && next.distance(center) <= reach
             && (s.dragon_phase != Some(3) || next.distance(center) <= d + 0.1)
@@ -350,6 +372,9 @@ pub(super) struct Cycle {
     growl_since: Option<u64>,
     turn_step: Option<(u64, Site, Step)>,
     turns: u8,
+    lift_turn: bool,
+    last_hazard: Option<(&'static str, u64)>,
+    bed_hazard: Option<(&'static str, u64)>,
     done: bool,
     walks: u8,
     next_orbit_probe: u64,
@@ -381,6 +406,11 @@ impl Cycle {
             .with("terminal", self.done)
             .with("perchSeen", self.perched)
             .with("perchTurns", self.turns)
+            .with("liftTurn", self.lift_turn)
+            .with("lastHazard", self.last_hazard.map(|(reason, _)| reason))
+            .with("lastHazardTick", self.last_hazard.map(|(_, tick)| tick))
+            .with("firstBedHazard", self.bed_hazard.map(|(reason, _)| reason))
+            .with("firstBedHazardTick", self.bed_hazard.map(|(_, tick)| tick))
             .with("elevated", self.lift.report())
             .with("alignmentPulses", self.centers as u32)
             .with("approachWalks", self.walks)
@@ -710,13 +740,17 @@ impl Cycle {
             return None;
         }
         if let Some((_, site, step)) = self.turn_step.take().filter(|(at, _, _)| *at == s.tick)
-            && s.dragon_phase == Some(7)
+            && matches!(s.dragon_phase, Some(2 | 7))
         {
             self.site = Some(site);
             self.spent = None;
             self.centers = 0;
             self.fine_prep = None;
-            self.turns += 1;
+            if s.dragon_phase == Some(2) {
+                self.lift_turn = true;
+            } else {
+                self.turns += 1;
+            }
             self.walks += 1;
             self.status = Some("turning_corner");
             return Some(step);
@@ -740,13 +774,17 @@ impl Cycle {
     // fixed facing for 41 ticks. Once per window, use its first few ticks
     // for a two-step turn around the pillar if the spent lane cannot hit.
     fn growl_turn(&self, s: &Snapshot, w: &dyn BlockView, old: Site) -> Option<(Site, Step)> {
-        if self.turns != 0 || self.walks >= 4 || self.confirmed == 0 || self.confirmed != self.uses
+        if self.turns != 0 || self.walks >= 4 || self.confirmed != self.uses
             || !old.corner() || !self.can_approach(s) || s.dragon_phase != Some(7)
             || s.tick.checked_sub(self.growl_since?)? > 10 || s.health < 16. || s.hurt_time > 0
             || s.damage_taken > 0. || s.vel.horizontal_length() > 0.055 || opportunity(s,old,true)
         { return None; }
         let (h, n) = parts(s)?;
-        if h.vel.length() > 0.1 || n.vel.length() > 0.1 || Some(h.id) != self.boss { return None; }
+        if h.vel.length() > 0.1 || n.vel.length() > 0.1 || self.boss.is_some_and(|id| h.id != id) { return None; }
+        self.adjacent_corner(s, w, old, false)
+    }
+
+    fn adjacent_corner(&self, s: &Snapshot, w: &dyn BlockView, old: Site, lift: bool) -> Option<(Site, Step)> {
         let center = old.pillar();
         for (x, z, facing) in [(1,0,"east"),(-1,0,"west"),(0,1,"south"),(0,-1,"north")] {
             if x * old.stand.x + z * old.stand.z != 0 { continue; }
@@ -754,11 +792,13 @@ impl Cycle {
             for sign in [-1, 1] {
                 let foot = center.offset(2*(x-z*sign), 1, 2*(z+x*sign));
                 let site = Site { stand, foot, head: foot.offset(x,0,z), facing };
-                if !site.clear(w) || !Self::safe_site(s,w,site) || !opportunity(s,site,false)
+                if !site.clear(w) || !Self::safe_site(s,w,site)
+                    || (lift && self.lift_site(s,w,site).is_err())
+                    || (!lift && !opportunity(s,site,false))
                     || s.entities.iter().any(|e| e.alive && [site.foot,site.head].into_iter()
                         .any(|p| e.aabb().intersects(&Aabb::block(p))))
                 { continue; }
-                let (tool, args) = checked_leg(s,w,stand,false,|route| {
+                let Some((tool, args)) = checked_leg(s,w,stand,false,|route| {
                     route.moves.len() == 2 && route.moves.iter().all(|m|
                         m.from.manhattan(m.to) == 1 && m.to.y == old.stand.y
                         && w.block(m.to.down()).is_some_and(|b| b.id == "bedrock")
@@ -766,7 +806,7 @@ impl Cycle {
                         && !Endgame::cloud_blocks(s, m.from.bottom_center(), m.to.bottom_center())
                         && !s.entities.iter().any(|e| e.alive && e.aabb()
                             .intersects(&Aabb::entity(m.to.bottom_center(),1.,1.8))))
-                })?;
+                }) else { continue; };
                 return Some((site,(tool,args.with("cycleApproach",true))));
             }
         }
@@ -975,7 +1015,11 @@ impl Cycle {
         // Evading a transient hazard is part of staging. Keep the bow
         // idle until the same bounded window closes. Placement, approach
         // and use still require the complete safety check.
-        if !ready(s) {
+        if let Some(kind) = hazard(s, s.pos, 0.) {
+            if self.placing.is_some() {
+                self.bed_hazard.get_or_insert((kind, s.tick));
+            }
+            self.last_hazard = Some((kind, s.tick));
             self.status = Some("avoiding_hazard");
             return None;
         }
@@ -1024,6 +1068,17 @@ impl Cycle {
         }
         let site = self.site?;
         if s.feet() != site.stand || !Self::safe_site(s, w, site) {
+            return None;
+        }
+        // A bystander may have moved into the selected launch exclusion
+        // zone during the walk. Revalidate a different corner once, while
+        // the dragon is still distant. Never relax the original clearance.
+        if elevated && !self.lift_turn && self.walks < 4 && site.corner()
+            && s.dragon_phase == Some(2) && self.uses == 0 && self.can_approach(s)
+            && self.lift.bystander_nearby() && s.hurt_time == 0 && s.damage_taken == 0.
+            && let Some((other, step)) = self.adjacent_corner(s,w,site,true)
+        {
+            self.turn_step = Some((s.tick, other, step));
             return None;
         }
         if let Some((new_site, step)) = self.growl_turn(s, w, site) {
@@ -1182,6 +1237,11 @@ impl Cycle {
                 .iter()
                 .any(|e| e.alive && e.aabb().intersects(&Aabb::block(site.foot)));
         self.status = Some("tracking");
+        if input.use_click && let Some(kind) = hazard(s, s.pos, 5.) {
+            self.last_hazard = Some((kind, s.tick));
+            self.status = Some("waiting_for_clearance");
+            input.use_click = false;
+        }
         if input.use_click {
             self.placing = Some(Placed {
                 id: i.id.clone(),
@@ -2181,6 +2241,79 @@ mod tests {
         c.approach(&s, &w).unwrap();
         assert_eq!(c.site.unwrap().stand, s.feet());
         (c, s, w, stage)
+    }
+
+    #[test]
+    fn high_pass_does_not_commit_a_corner_bed_before_the_head_can_descend() {
+        // Trial 19 at tick 2790. Even a well-aimed five-tick projection
+        // enters the placement sphere too high for the upcoming use.
+        let (_, mut s, _, _) = cap_fixture();
+        let site = Site {
+            stand: BlockPos::new(1,62,0), foot: BlockPos::new(-2,63,2),
+            head: BlockPos::new(-3,63,2), facing: "west",
+        };
+        s.dragon_phase = Some(3);
+        s.entities[0].pos = Vec3::new(-0.064,69.291,-1.903);
+        s.entities[0].vel = Vec3::new(-0.300,-0.116,0.486);
+        s.entities[1].pos = Vec3::new(0.914,69.414,-1.738);
+        s.entities[1].vel = Vec3::new(-0.281,-0.119,0.406);
+        let head = &s.entities[0];
+        assert!(head.pos.add(head.vel.scale(5.)).distance(site.head.center()) < 6.);
+        assert!(!opportunity(&s,site,true));
+        for p in &mut s.entities { p.pos.y -= 1.5; }
+        assert!(opportunity(&s,site,true));
+        s.dragon_phase = Some(7);
+        for p in &mut s.entities { p.vel = Vec3::ZERO; }
+        assert!(!opportunity(&s,site,true));
+    }
+
+    #[test]
+    fn a_new_bystander_can_prompt_one_checked_lift_turn_without_relaxing_clearance() {
+        let (mut c, mut s, w, stage) = cap_fixture();
+        s.entities.push(EntityInfo {
+            kind: "minecraft:enderman".into(), id: 202, alive: true,
+            pos: Vec3::new(0.5,66.5,12.3), ..Default::default()
+        });
+        let old = c.site.unwrap();
+        assert_eq!(c.lift_site(&s,&w,old).err(), Some("near_enderman"));
+        assert!(c.tick(&s,&w,&stage).is_none());
+        let (tool,args) = c.approach(&s,&w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!(c.lift_turn && !c.lift.active());
+        assert_eq!(args.b("allowSprint"), Some(false));
+        let new = c.site.unwrap();
+        assert_eq!(new.stand, BlockPos::new(0,62,1));
+        assert!(c.lift_site(&s,&w,new).is_ok());
+        s.pos = new.stand.bottom_center();
+        s.tick += 16;
+        c.tick(&s,&w,&stage);
+        assert!(c.lift.active());
+    }
+
+    #[test]
+    fn hostile_approach_during_placement_latency_defers_the_click_and_reports_why() {
+        let (mut s, w, stage) = fixture();
+        let mut c = Cycle::default();
+        c.tick(&s,&w,&stage);
+        c.approach(&s,&w).unwrap();
+        s.entities.push(EntityInfo {
+            kind: "minecraft:enderman".into(), id: 201, alive: true, hostile: true,
+            pos: s.pos.add(Vec3::new(10.,0.,0.)), vel: Vec3::new(-0.3,0.,0.), ..Default::default()
+        });
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        assert!(c.placing.is_none());
+        assert_eq!(c.report().s("lastHazard"),Some("hostile_enderman"));
+        assert_eq!(c.status,Some("waiting_for_clearance"));
+        s.entities[2].vel = Vec3::new(0.3,0.,0.);
+        s.tick += 1;
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        s.entities[2].pos = s.pos;
+        c.tick(&s,&w,&stage);
+        s.entities[2].kind = "minecraft:area_effect_cloud".into();
+        s.tick += 1;
+        c.tick(&s,&w,&stage);
+        assert_eq!(c.report().s("firstBedHazard"),Some("hostile_enderman"));
+        assert_eq!(c.report().s("lastHazard"),Some("area_effect_cloud"));
     }
 
     #[test]
