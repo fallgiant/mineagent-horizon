@@ -237,3 +237,13 @@ The [six-step shoreline test](results/stronghold/bank-seam.jsonl) on 23ddb06d158
 ```sh
 python3 -B tools/qa/bank_descent_lab.py --seam --audit docs/results/stronghold/bank-seam.jsonl
 ```
+
+### Reaching shore after the final ocean crossing
+
+The [column docking test](results/boat-recovery/column-dock.jsonl) on 47fc2a5e224f supplied a launch deck and kit. After two eye flights, the bot sailed 238.1 blocks in 33.1 seconds. It approached the solved column before choosing a natural bank. The server confirmed one oak boat pickup and one boat in inventory after the first supported step down. The item stayed close to shore, so this run did not test the offshore swim. The trial ended at 58.81 seconds.
+
+```sh
+python3 -B tools/qa/dock_lab.py --audit docs/results/boat-recovery/column-dock.jsonl
+```
+
+The separate long crossing on 9acb0751aa78 missed an island pickup and swam the second crossing. It reached masonry at Y−18 after one verified backtrack. The [independent membership probe](results/stronghold/roof-probe.jsonl) on seed 990671 confirmed that the structure ended at Y−19 under the player. The roof attempt failed. Neither test demonstrates portal entry or credits.

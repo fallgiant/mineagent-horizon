@@ -1,0 +1,29 @@
+{"event": "trial", "version": "native-7ec3f5b-47fc2a5e224f", "seed": "990671", "seconds": 1800, "reach": false, "maxError": 32, "kit": {}, "case": "membership_probe", "supplied": true, "creditsEligible": false}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 if block ~ -19 ~ stone_bricks", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 if biome ~ 62 ~ #minecraft:is_ocean", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 if block ~ 62 ~ water", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 if block ~ 61 ~ water", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ 120 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ ~1 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -32 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -31 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -30 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -29 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -28 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -27 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -26 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -25 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -24 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -23 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -22 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -21 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -20 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -19 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test passed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -18 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -17 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -16 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe", "command": "execute positioned -333.5 -18 -1375.5 positioned ~ -15 ~ if predicate {\"type\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:stronghold\"}}", "chat": ["Test failed"]}
+{"event": "probe_column", "matchedY": [-27, -26, -25, -24, -23, -22, -21, -20, -19], "feet": false, "head": false, "surface": [true, true, true]}
+{"event": "shutdown", "exitCode": 0}
+{"event": "probe_complete", "supplied": true, "creditsEligible": false}
