@@ -139,6 +139,26 @@ fn fight(s: &Snapshot, kind: &str, uuid: Option<&str>, skip: Option<&str>) -> Op
     ))
 }
 
+/// Conservative geometric visibility for the opt-in stronghold policy.
+/// Use the same loaded-cell occlusion checks as block interaction, including
+/// an exposed top face when the centre is hidden by the rest of a floor.
+pub(crate) fn stronghold_visible(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let eye = s.eye();
+    let center = p.center();
+    if !eye.is_finite() || eye.distance_sqr(center) > 24. * 24. || w.block(p).is_none() {
+        return false;
+    }
+    crate::interact::clear_pick_in_reach(w, eye, p, center, 24.)
+        || (eye.y > p.y as f64 + 1.
+            && crate::interact::clear_pick_in_reach(
+                w,
+                eye,
+                p,
+                center.add(Vec3::new(0., 0.499, 0.)),
+                24.,
+            ))
+}
+
 fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     let sockets = plan.get("emptySockets")?.as_array()?;
     if sockets.is_empty() || s.count("ender_eye") < sockets.len() as u32 {
@@ -147,6 +167,7 @@ fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     let mut cells: Vec<_> = sockets
         .iter()
         .filter_map(position)
+        .filter(|&p| plan.b("sightLimitedStronghold") != Some(true) || stronghold_visible(s, w, p))
         .filter(|&p| {
             w.state_string(p).is_some_and(|state| {
                 let mut parts = state.split(['[', ',', ']']);
@@ -632,6 +653,8 @@ pub struct Endgame {
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
     room_target: Option<BlockPos>,
+    sight_survey: bool,
+    sight_corridor: bool,
     room_steps: Vec<BlockPos>,
     resurveyed: bool,
     // Targets that survived an entire combat budget should not capture
@@ -1580,7 +1603,7 @@ impl Endgame {
         self.surface_leg(s, w, Some(p)).map(|(_, step)| step)
     }
 
-    fn track(&mut self, s: &Snapshot) -> Option<Step> {
+    fn track(&mut self, s: &Snapshot, w: &dyn BlockView, sight: bool) -> Option<Step> {
         let flight = self.flight.as_mut()?;
         let age = s.tick.saturating_sub(flight.tick);
         if let Some(eye) = s
@@ -1592,6 +1615,7 @@ impl Endgame {
                     && e.pos.is_finite()
                     && flight.id.is_none_or(|id| e.id == id)
                     && e.pos.distance(flight.origin) < 24.
+                    && (!sight || crate::combat::line_of_sight(w, s.eye(), e.pos))
             })
             .min_by(|a, b| {
                 a.pos
@@ -1638,6 +1662,7 @@ impl Endgame {
                     && e.alive
                     && e.pos.sub(last).horizontal_length() < 2.5
                     && (e.pos.y - last.y).abs() < 10.
+                    && (!sight || crate::combat::line_of_sight(w, s.eye(), e.pos))
             })
             .map(|e| approach(e.pos.block(), 1.0))
     }
@@ -1666,7 +1691,7 @@ impl Endgame {
         p: BlockPos,
         dig: bool,
     ) -> Option<Step> {
-        use crate::path::{self, Goal, MoveKind, PathContext};
+        use crate::path::{self, Goal, PathContext};
         let f = s.feet();
         let frame = Self::room_cue(w, p)? == 0;
         if f == p || (frame && f.dist_sqr(p) <= 9) || self.room_steps.len() >= 192 || !dry(w, f) {
@@ -1698,7 +1723,25 @@ impl Endgame {
                 return Some(step);
             }
         }
-        if !dig
+        if !dig {
+            return None;
+        }
+        let step = self.room_cut(s, w, p)?;
+        self.room_target = Some(p);
+        Some(step)
+    }
+
+    fn room_cut(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+        use crate::path::{self, Goal, MoveKind, PathContext};
+        let f = s.feet();
+        let cost = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s, b);
+        let mut ctx = PathContext::new(w, &cost);
+        ctx.allow_place = false;
+        ctx.allow_parkour = false;
+        ctx.allow_sprint = false;
+        ctx.allow_water = false;
+        ctx.max_fall = 1;
+        if self.room_steps.len() >= 192
             || p.y > f.y
             || s.health < 12.
             || s.food < 10
@@ -1776,13 +1819,72 @@ impl Endgame {
                 continue;
             }
             self.room_steps.push(f);
-            self.room_target = Some(p);
             let mut step = travel(m.to);
             step.1.set("allowBreak", !m.breaks.is_empty());
             step.1.set("allowSprint", false);
             return Some(step);
         }
         None
+    }
+
+    // With sightLimitedStronghold the estimate controls only horizontal
+    // alignment. A direction one level down is not a prediction of a room.
+    // Loaded terrain still vetoes unsafe cuts and unreachable walk orders.
+    fn sight_room(&mut self, s: &Snapshot, w: &dyn BlockView, dig: bool) -> Option<Step> {
+        let f = s.feet();
+        let anchor = self.destination?.block();
+        self.room_target = None;
+        if !self.triangulated
+            || self.bearing.is_none()
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.vehicle.is_some()
+            || !dry(w, f)
+            || self.room_search >= 192
+        {
+            return None;
+        }
+        self.room_search += 1;
+        let mut seen = Vec::new();
+        for dx in -10..=10 {
+            for dz in -10..=10 {
+                for dy in -5..=4 {
+                    let q = f.offset(dx, dy, dz);
+                    let Some(priority) = Self::room_cue(w, q) else {
+                        continue;
+                    };
+                    if !stronghold_visible(s, w, q.down()) {
+                        continue;
+                    }
+                    self.sight_corridor = true;
+                    let d = q.dist_sqr(f);
+                    if d >= 4 && !self.visited.iter().any(|v| v.dist_sqr(q) < 9) {
+                        seen.push((priority, std::cmp::Reverse(d), q));
+                    }
+                }
+            }
+        }
+        seen.sort_unstable();
+        for (_, _, q) in seen.into_iter().take(6) {
+            if let Some(step) = self.room_leg(s, w, q, false) {
+                self.visit(q);
+                return Some(step);
+            }
+        }
+        // Once in a corridor, leave unexplored doors to ordinary scouting.
+        // Never resume blind descent through a discovered structure.
+        if self.sight_corridor
+            || !dig
+            || self.room_steps.last() == Some(&f)
+            || f.y <= w.min_y() + 8
+            || self.room_steps.len() >= 128
+            || (f.x - anchor.x).abs().max((f.z - anchor.z).abs()) > 10
+        {
+            return None;
+        }
+        self.room_cut(s, w, BlockPos::new(anchor.x, f.y - 1, anchor.z))
     }
 
     // Bearings identify an entrance column, never a portal or depth. Shift
@@ -1866,6 +1968,9 @@ impl Endgame {
             // Bearings give a column, never a room or depth. Let exploration
             // survey the area for actual frames before using more eyes.
             if self.triangulated {
+                if self.sight_survey {
+                    return self.sight_room(s, w, plan.b("allowBreak") == Some(true));
+                }
                 let step = self.room(s, w, plan.b("allowBreak").unwrap_or(false));
                 // A shallow intersection can miss the entrance. After an
                 // empty surface survey allow one correction, preserving
@@ -1900,10 +2005,14 @@ impl Endgame {
         if let Some(step) = ready_eye(s) {
             return Some(step);
         }
-        if s.entities
-            .iter()
-            .any(|e| e.alive && e.short_kind() == "eye_of_ender")
-        {
+        if s.entities.iter().any(|e| {
+            e.alive
+                && e.short_kind() == "eye_of_ender"
+                && (!self.sight_survey
+                    || (e.pos.is_finite()
+                        && e.pos.distance(s.pos) <= 24.
+                        && crate::combat::line_of_sight(w, s.eye(), e.pos)))
+        }) {
             return Some(observe());
         }
         if s.crosshair.is_some() {
@@ -1933,6 +2042,18 @@ impl Endgame {
             .strip_prefix("minecraft:")
             .unwrap_or(&s.dimension);
         let kind = plan.s("kind")?;
+        if plan.b("sightLimitedStronghold") == Some(true) && !self.sight_survey {
+            // A mission may opt in after a previous unrestricted survey.
+            // Discard its target and any readings gathered without sight.
+            self.sight_survey = true;
+            self.room_target = None;
+            self.room_steps.clear();
+            self.room_search = 0;
+            self.destination = None;
+            self.bearing = None;
+            self.triangulated = false;
+            self.flight = None;
+        }
         if dim != "overworld" {
             self.flight = None
         }
@@ -1973,11 +2094,21 @@ impl Endgame {
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
             ("the_nether", "return") => Some(self.return_home(s, w).unwrap_or_else(observe)),
             ("overworld", "enter_end") => {
-                enter(s, w, position(plan.get("observedAt")?)?, "end_portal")
+                let p = position(plan.get("observedAt")?)?;
+                if self.sight_survey && !stronghold_visible(s, w, p) {
+                    return None;
+                }
+                enter(s, w, p, "end_portal")
+            }
+            ("overworld", "activate_portal") if self.sight_survey => {
+                fill(s, w, &plan.clone().with("sightLimitedStronghold", true))
             }
             ("overworld", "activate_portal") => fill(s, w, plan),
             ("overworld", "inspect_frames") => {
                 let p = position(plan.get("observedAt")?)?;
+                if self.sight_survey && !stronghold_visible(s, w, p) {
+                    return None;
+                }
                 (p.dist_sqr(s.feet()) > 4).then(|| approach(p, 2.))
             }
             ("overworld", _)
@@ -1987,7 +2118,8 @@ impl Endgame {
                         && s.count("ender_eye") >= 12
                         && plan.get("frameCenter").is_none()) =>
             {
-                self.track(s).or_else(|| self.locate(s, w, plan))
+                self.track(s, w, self.sight_survey)
+                    .or_else(|| self.locate(s, w, plan))
             }
             ("overworld", "enter_portal") => {
                 self.return_portal = None;
@@ -3151,6 +3283,117 @@ mod tests {
         assert_eq!(args.i("x"), Some(1));
         assert_eq!(args.i("y"), Some(64));
         assert_eq!(args.b("allowBreak"), Some(true));
+    }
+
+    fn sight_policy(s: &Snapshot) -> Endgame {
+        Endgame {
+            sight_survey: true,
+            triangulated: true,
+            destination: Some(s.pos.add(Vec3::new(4., 0., 0.))),
+            bearing: Some(Bearing {
+                origin: s.pos,
+                dir: Vec3::new(1., 0., 0.),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hidden_frame_never_changes_an_eye_directed_stair() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
+        let mut w = GridWorld::flat();
+        let plan = hint("locate")
+            .with("sightLimitedStronghold", true)
+            .with("allowBreak", true);
+        let first = sight_policy(&s).next(&s, &w, &plan).unwrap();
+        assert_eq!(first.1.i("x"), Some(1));
+        assert_eq!(first.1.i("y"), Some(63));
+        let floor = BlockPos::new(-4, 59, 0);
+        w.set(floor, "end_portal_frame");
+        w.set(floor.up(), "air");
+        w.set(floor.up().up(), "air");
+        assert!(!stronghold_visible(&s, &w, floor));
+        let mut policy = sight_policy(&s);
+        assert_eq!(policy.next(&s, &w, &plan).unwrap(), first);
+        assert!(!policy.sight_corridor);
+        assert!(policy.room_target.is_none());
+        assert!(
+            policy.next(&s, &w, &plan).is_none(),
+            "no repeat after a stalled step"
+        );
+        assert!(
+            sight_policy(&s)
+                .next(&s, &w, &plan.with("allowBreak", false))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sight_survey_requires_new_eye_evidence_then_prefers_exposed_corridors() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        s.inventory[0].as_mut().unwrap().count = 12;
+        let mut w = GridWorld::flat();
+        let floor = BlockPos::new(7, 63, 0);
+        w.set(floor, "stone_bricks");
+        assert!(stronghold_visible(&s, &w, floor));
+        let plan = hint("locate")
+            .with("sightLimitedStronghold", true)
+            .with("allowBreak", true);
+        let mut old = sight_policy(&s);
+        old.sight_survey = false;
+        old.room_target = Some(floor.up());
+        assert!(old.next(&s, &w, &plan).is_none());
+        assert!(old.bearing.is_none() && old.room_target.is_none() && old.sight_survey);
+        let (_, args) = sight_policy(&s).next(&s, &w, &plan).unwrap();
+        assert_eq!(args.i("x"), Some(7));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        for y in 64..=67 {
+            w.set(BlockPos::new(3, y, 0), "stone");
+        }
+        assert!(!stronghold_visible(&s, &w, floor));
+        assert!(sight_policy(&s).next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn sight_mode_rejects_hidden_planner_hints_and_occluded_eye_entities() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(6, 64, 0);
+        for y in 64..=68 {
+            w.set(BlockPos::new(3, y, 0), "stone");
+        }
+        let mut policy = Endgame::default();
+        for kind in ["enter_end", "inspect_frames", "activate_portal"] {
+            w.set(
+                p,
+                if kind == "enter_end" {
+                    "end_portal"
+                } else {
+                    "end_portal_frame[eye=false]"
+                },
+            );
+            let plan = hint(kind)
+                .with("sightLimitedStronghold", true)
+                .with("observedAt", p.arr())
+                .with("emptySockets", vec![p.arr()]);
+            assert!(policy.next(&s, &w, &plan).is_none());
+        }
+        let mut eye = mob("eye_of_ender", 7);
+        eye.pos = Vec3::new(6.5, 66., 0.5);
+        s.entities.push(eye);
+        policy.flight = Some(Flight {
+            origin: s.pos,
+            tick: 0,
+            id: None,
+            last: None,
+        });
+        s.tick = 41;
+        assert!(policy.track(&s, &w, true).is_none());
+        assert!(policy.bearing.is_none());
     }
 
     #[test]
