@@ -112,6 +112,24 @@ class Pace(unittest.TestCase):
         self.assertEqual(analyze(dict(event="credits", seconds=1, ok=True),
                                  dict(event="shutdown", seconds=2, exitCode=0))["outcome"], "shutdown")
 
+    def test_series_has_independent_clocks_and_no_victory_inference(self):
+        events = [dict(event="series", evidence="/never/open/this")]
+        for i in range(3):
+            events.extend([dict(event="launch", version="v", seconds=0),
+                           sample(2, health=16-i), sample(10+i, health=16-i),
+                           dict(event="shutdown", seconds=20, exitCode=0)])
+        events.append(dict(verifiedConsecutiveCredits=3, seeds=[1, 2, 3]))
+        runs = list(pace.attempts(map(json.dumps, events), 5))
+        self.assertEqual([r["ordinal"] for r in runs], [1, 2, 3])
+        self.assertEqual([r["sameSteps"][0]["seconds"] for r in runs], [8, 9, 10])
+        self.assertTrue(all(r["healthLost"] == 0 and r["outcome"] == "shutdown" for r in runs))
+
+    def test_series_preserves_partial_and_malformed_attempts(self):
+        header = [dict(event="series"), dict(event="launch", version="v", seconds=0), sample(2)]
+        self.assertEqual(next(pace.attempts(map(json.dumps, header), 5))["outcome"], "unfinished")
+        for tail in [[sample(1)], [dict(event="resume_launch", seconds=3)], [None]]:
+            self.assertEqual(next(pace.attempts(map(json.dumps, header + tail), 5))["outcome"], "invalid")
+
     def test_groups_and_first_observation(self):
         with tempfile.TemporaryDirectory() as folder:
             paths = []

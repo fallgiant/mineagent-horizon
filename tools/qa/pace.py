@@ -1,4 +1,4 @@
-"""Offline pace diagnostics. Pass one credits_lab JSONL file per attempt.
+"""Offline pace diagnostics. Pass credits_lab or credits_streak stdout JSONL files.
 
 Times are audit seconds, including startup. Milestones are first observations
 (resumes may inherit inventory). Spans require matching consecutive samples,
@@ -10,11 +10,12 @@ extends through the next campaign sample, excluding open tails. Positive
 inventory changes are observations, not proof of production. Exit deltas
 can include subsequent crafts. Nominal cook time assumes 10 s per requested
 iron ingot in a regular furnace at 20 TPS, even for unfinished requests.
-Use credits_report for verification. Groups rank by mean longest step plateau.
+Use credits_streak --audit on the series ledger for verification. Groups rank by mean longest step plateau.
 """
 import argparse
 from collections import Counter, defaultdict
 import json
+from itertools import chain
 import math
 from pathlib import Path
 
@@ -236,15 +237,64 @@ def analyze(lines, top=5):
     return run
 
 
+def attempts(stream, top):
+    """Separate the independent clocks in a streak without reading linked files."""
+    def parse(line):
+        try:
+            value = json.loads(line)
+            return value if isinstance(value, dict) else {}
+        except (ValueError, UnicodeError):
+            return {}
+
+    first = next(stream, None)
+    if first is None:
+        yield analyze((), top)
+        return
+    if parse(first).get("event") != "series":
+        yield analyze(chain((first,), stream), top)
+        return
+
+    # A launch starts a new world. Never combine health, travel or inventory
+    # across worlds. The terminal summary is not an audit or a timing sample.
+    pending = next(stream, None)
+    ordinal = 0
+    while pending is not None:
+        ordinal += 1
+
+        def world():
+            nonlocal pending
+            yield pending
+            pending = None
+            for line in stream:
+                event = parse(line)
+                if event.get("event") == "launch":
+                    pending = line
+                    break
+                if set(event) == {"verifiedConsecutiveCredits", "seeds"}:
+                    if next(stream, None) is not None:
+                        yield line  # trailing data after a summary is invalid
+                    break
+                yield line
+
+        lines = world()
+        launch = parse(pending).get("event") == "launch"
+        row = analyze(lines, top)
+        if not launch or row["outcome"] == "invalid":
+            row["outcome"] = "invalid"
+            yield dict(row, ordinal=ordinal)
+            return
+        yield dict(row, ordinal=ordinal)
+
+
 def report(paths, top=5):
     runs = []
     groups = defaultdict(list)
     for path in paths:
         with path.open("rb") as stream:
-            row = analyze(stream, top)
-        row["path"] = str(path)
-        runs.append(row)
-        groups[row["origin"], row["outcome"], row["version"]].append(row)
+            for row in attempts(stream, top):
+                row["path"] = str(path)
+                runs.append(row)
+                groups[row["origin"], row["outcome"], row["version"]].append(row)
 
     def stats(values):
         return dict(count=len(values), mean=round(sum(values)/len(values), 3) if values else None)
