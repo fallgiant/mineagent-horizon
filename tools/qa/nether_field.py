@@ -30,7 +30,7 @@ class Trial:
         self.blaze_only = blaze_only
         self.extra_blaze = extra_blaze
         self.objectives = {}
-        self.damage_objective = None
+        self.stats = {}
         self.tag = "nqa" + uuid4().hex[:8]
         self.playing = False
 
@@ -94,11 +94,12 @@ class Trial:
             chat = self.command(f"scoreboard objectives add {name} minecraft.killed:minecraft.{mob}", NETHER)
             check(chat and "Created" in chat[-1], chat)
             self.objectives[mob] = name
-        dmg = self.tag + "d"
-        chat = self.command(f"scoreboard objectives add {dmg} minecraft.custom:minecraft.damage_taken", NETHER)
-        check(chat and "Created" in chat[-1], chat)
-        self.damage_objective = dmg
-        self.command(f"scoreboard players set @s {dmg} 0", NETHER)
+        for stat in ("damage_taken", "jump"):
+            name = self.tag + stat[0]
+            chat = self.command(f"scoreboard objectives add {name} minecraft.custom:minecraft.{stat}", NETHER)
+            check(chat and "Created" in chat[-1], chat)
+            self.stats[stat] = name
+            self.command(f"scoreboard players set @s {name} 0", NETHER)
         self.command("difficulty normal", NETHER)
         self.command("difficulty", NETHER, "The difficulty is Normal")
         emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze)
@@ -166,8 +167,10 @@ class Trial:
         self.stop()
         after = call("combat.get_entity_status").get("blazeDefense", {})
         if not s["dead"]:
-            damage = self.command(f"scoreboard players get @s {self.damage_objective}", NETHER)
-            emit("damage_taken", server=damage)
+            for stat, name in self.stats.items():
+                server = self.command(f"scoreboard players get @s {name}", NETHER)
+                check(server and " has " in server[-1], server)
+                emit(stat, server=server)
         emit("exposure", minimumHealth=low, finalHealth=s["health"], seconds=elapsed,
              combat={k: after[k] - before[k] for k in before}, loot=loot)
         check(not s["dead"], "death")
@@ -197,9 +200,7 @@ class Trial:
         if self.guard()["screen"] != "playing":
             ctl("close")
         self.command("difficulty peaceful")
-        if self.damage_objective:
-            self.command(f"scoreboard objectives remove {self.damage_objective}")
-        for name in self.objectives.values():
+        for name in (*self.stats.values(), *self.objectives.values()):
             self.command(f"scoreboard objectives remove {name}")
         self.command("gamemode spectator @s")
         if self.guard()["dimension"] == NETHER:
