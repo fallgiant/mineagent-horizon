@@ -533,6 +533,7 @@ impl Tactics {
             }
             return Some(Controls {
                 active: true,
+                sneak: true,
                 ..Default::default()
             });
         }
@@ -690,6 +691,11 @@ impl Tactics {
                 return Some(c);
             }
         }
+        if self.style == Crystal && explicit && t.is_player
+            && let Some(c) = self.cross_duel_ledge(s, t, w)
+        {
+            return Some(c);
+        }
         let ammo = ["arrow", "spectral_arrow", "tipped_arrow"].iter().any(|id| s.count(id) > 0);
         let style = match self.style {
             Auto if ammo && gap >= 7.0 && usable(s, "bow").is_some() => Bow,
@@ -716,6 +722,13 @@ impl Tactics {
                 return Some(c);
             }
         }
+        // A ranged player who has committed to closing also needs to
+        // be able to step off high ground, not orbit the upper edge.
+        if explicit && melee_backup && matches!(self.style, Bow | Crossbow) && self.draw.is_none()
+            && let Some(c) = self.cross_duel_ledge(s, t, w)
+        {
+            return Some(c);
+        }
         if self.draw.take().is_some() {
             // Changing slots cancels item use if a bystander moves into the line.
             let mut c = Controls {
@@ -736,15 +749,21 @@ impl Tactics {
             Trident => (2.5, 12),
             _ => (3., if self.mode == Mode::Insane && gap < 12. { 18 } else { 21 }),
         };
+        // At short range a single interpolation tick and the shooter's
+        // own strafe are a large fraction of a moving player's hitbox.
+        let duel = style == Bow && t.is_player && gap <= 12.;
+        let speed = if duel && charge == 18 { 2.61 } else { speed };
+        let relative = if duel { t.vel.sub(s.vel.horizontal()) } else { t.vel };
+        let origin = if duel {
+            t.aabb().center().add(t.vel.horizontal().scale(1.25))
+        } else {
+            t.aabb().center()
+        };
         let mut flight = gap / speed;
         for _ in 0..3 {
-            flight = s.eye().distance(t.aabb().center().add(t.vel.scale(flight))) / speed
+            flight = s.eye().distance(origin.add(relative.scale(flight))) / speed
         }
-        let aim = t
-            .aabb()
-            .center()
-            .add(t.vel.scale(flight))
-            .add(Vec3::new(0., 0.025 * flight * flight, 0.));
+        let aim = origin.add(relative.scale(flight)).add(Vec3::new(0., 0.025 * flight * flight, 0.));
         if !open(w, s.eye(), aim) || !clear_entity_ray(s, t.id, aim) || !clear_entity_ray(s, t.id, t.aabb().center()) {
             return None;
         }
@@ -821,7 +840,11 @@ impl Tactics {
         // current cell is screened by the player. Cover their return lane.
         let return_lane = (self.style == Cobweb && t.is_player)
             .then(|| t.pos.block().offset(dx, 0, dz));
-        for p in cells.into_iter().chain(return_lane) {
+        // A moving target can occupy the inner cell while its outer
+        // shoulders are beyond follow-up reach. Check the near corners too.
+        let corners = [cell.offset(dx-dz, 0, dz+dx), cell.offset(dx+dz, 0, dz-dx)];
+        let extra = corners.into_iter().take(if self.style == Crystal { 2 } else { 0 });
+        for p in cells.into_iter().chain(return_lane).chain(extra) {
             let pos = p.bottom_center();
             if pos.distance(s.pos) < 1.45
                 || pos.distance(s.eye()) > if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 }
@@ -836,6 +859,9 @@ impl Tactics {
                 && (!w.block(p.down()).is_some_and(|b| matches!(b.id.as_str(), "obsidian" | "bedrock"))
                     || !w.block(p.up()).is_some_and(|b| b.is_air())
                     || !crystal_safe(s, t, w, pos)
+                    || hitbox_contact(&Aabb::entity(pos, 2., 2.), s.eye(),
+                        if s.entity_reach > 0. { s.entity_reach.min(3.) } else { 3. },
+                        |q| open(w, s.eye(), q) && clear_entity_ray(s, -1, q)).is_none()
                     || s.entities
                         .iter()
                         .any(|e| e.alive && (e.aabb().intersects(&Aabb::block(p)) || e.aabb().intersects(&Aabb::block(p.up())))))
@@ -864,12 +890,93 @@ impl Tactics {
                 self.action = "place";
                 self.next_place = s.tick + if self.mode == Mode::Insane { 24 } else { 46 };
                 if self.style == Crystal {
+                    // Reduce the exposed body above the protective lip
+                    // before the entity arrives, and hold cover through use.
+                    c.sneak = true;
                     self.crystal = Some((p, s.tick))
                 }
             }
             return Some(c);
         }
         None
+    }
+
+    // Ordinary flat footwork deliberately rejects steps and drops. After
+    // the crystal clears, cross a *single* validated rise or descent instead
+    // of repeatedly strafing parallel to the lip out of melee range.
+    fn cross_duel_ledge(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
+        let gap = t.pos.sub(s.pos).horizontal();
+        if !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.gliding
+            || s.vehicle.is_some()
+            || s.using_item
+            || s.vel.horizontal_length() > 0.37
+            || !(3.4..10.).contains(&gap.length())
+            || (s.pos.y - t.pos.y).abs() > 1.6
+            || !open(w, s.eye(), t.eye())
+            || !clear_entity_ray(s, t.id, t.eye())
+            || s.entities
+                .iter()
+                .any(|e| e.alive && e.short_kind() == "end_crystal" && e.pos.distance(s.pos) < 7.)
+        {
+            return None;
+        }
+        let dir = gap.normalize();
+        let across = Vec3::new(-dir.z, 0., dir.x);
+        let mut change = 0;
+        let mut seen = [BlockPos::default(); 24];
+        let mut used = 0;
+        for distance in [0., 0.4, 0.8, 1.2, 1.6, 2., 2.4, 2.8] {
+            for offset in [-0.31, 0., 0.31] {
+                let p = s.pos.add(dir.scale(distance)).add(across.scale(offset)).block();
+                if seen[..used].contains(&p) {
+                    continue;
+                }
+                seen[used] = p;
+                used += 1;
+                let solid = |p| w.block(p).is_some_and(|b| b.standable() && b.full() && !b.falls);
+                let dy = if solid(p) {
+                    1
+                } else if solid(p.down()) {
+                    0
+                } else if solid(p.down().down()) {
+                    -1
+                } else {
+                    return None;
+                };
+                if !(dy..=3).all(|y| w.block(p.offset(0, y, 0)).is_some_and(|b| b.is_air())) {
+                    return None;
+                }
+                if dy != 0 {
+                    if (distance == 0. && dy > 0) || (change == 0 && distance > 1.6) || (change != 0 && change != dy) {
+                        return None;
+                    }
+                    change = dy;
+                } else if distance >= 2. && change != 0 {
+                    return None;
+                }
+            }
+        }
+        if change == 0 {
+            return None;
+        }
+        let mut c = Controls {
+            active: true,
+            ..Default::default()
+        };
+        if !self.aim(s, &mut c, t.eye()) {
+            return None;
+        }
+        if let Some(slot) = best_weapon_for(s, |id| id.ends_with("_sword")) {
+            select(s, &mut c, slot);
+        }
+        c.forward = 1.;
+        c.jump = change > 0;
+        self.active = self.style;
+        self.action = if c.jump { "climb_ledge" } else { "descend_ledge" };
+        Some(c)
     }
 
     fn crystal_followup(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Controls> {
@@ -896,6 +1003,7 @@ impl Tactics {
         };
         self.active = Crystal;
         self.action = "crystal_followup";
+        c.sneak = true;
         if self.aim(s, &mut c, point) {
             c.attack_click = true;
             self.crystal = None
@@ -1627,6 +1735,114 @@ mod tests {
         assert_eq!(b.tactics.action, "smash");
         s.tick += 1;
         assert!(!b.tick(&s, &sim.world, &TrustAlice).unwrap().attack_click);
+    }
+
+    #[test]
+    fn crystal_and_high_bow_pursuit_crosses_a_mirrored_ledge_and_reaches_the_player() {
+        for role in ["crystal", "bow"] {
+            for mode in ["legit", "insane"] {
+                for sign in [-1, 1] {
+                    for up in [false, true] {
+                        let (mut sim, mut b) = setup(7.);
+                        sim.give(0, "diamond_sword", 1);
+                        sim.yaw = -90. * sign as f32;
+                        b.configure(Some(mode), Some(role)).unwrap();
+                        if role == "bow" {
+                            sim.give(1, "bow", 1);
+                            sim.give(2, "arrow", 8);
+                        }
+                        let target = &mut sim.entities[0];
+                        target.is_player = true;
+                        target.main_hand = Some("minecraft:bow".into());
+                        target.pos = Vec3::new(0.5 + 7. * sign as f64, if up { 65. } else { 64. }, 0.5);
+                        if !up {
+                            sim.pos.y += 1.;
+                        }
+                        for x in -4..=10 {
+                            if (x >= 3) == up {
+                                for z in -5..=5 {
+                                    sim.world.set(BlockPos::new(sign * x, 64, z), "obsidian");
+                                }
+                            }
+                        }
+                        let mut crossed = false;
+                        let mut hit = false;
+                        for _ in 0..80 {
+                            let c = step(&mut b, &sim);
+                            crossed |= b.state == if up { "climb_ledge" } else { "descend_ledge" };
+                            if c.attack_click {
+                                hit = true;
+                                break;
+                            }
+                            sim.apply(&c);
+                        }
+                        assert!(
+                            crossed && hit,
+                            "{role} {mode} sign={sign} up={up} {:?} {} crossed={crossed}",
+                            sim.pos,
+                            b.state
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_bow_leads_opposing_strafes_and_accounts_for_own_motion() {
+        let (mut sim, mut b) = setup(7.);
+        sim.give(0, "bow", 1);
+        sim.entities[0].is_player = true;
+        sim.entities[0].vel.x = 0.17;
+        let mut s = sim.snapshot();
+        s.vel.x = -0.12;
+        let c = b.tactics.ranged(&s, &sim.entities[0], &sim.world, Bow, 7.).unwrap();
+        assert!(c.use_hold && c.yaw.unwrap() < -6.);
+        s.vel.x = 0.17;
+        let matched = b.tactics.ranged(&s, &sim.entities[0], &sim.world, Bow, 7.).unwrap();
+        assert!(matched.yaw.unwrap().abs() < 3.);
+    }
+
+    #[test]
+    fn crystal_pursuit_rejects_dangerous_landings_and_live_crystals() {
+        let (mut sim, mut b) = setup(6.);
+        sim.entities[0].pos.y += 1.;
+        for z in 2..=6 {
+            sim.world.set(BlockPos::new(0, 64, z), "obsidian");
+        }
+        let attempt = |sim: &Sim, b: &mut Combat| b.tactics.cross_duel_ledge(&sim.snapshot(), &sim.entities[0], &sim.world);
+        assert!(attempt(&sim, &mut b).unwrap().jump);
+        for (y, block) in [(65, "lava"), (66, "cobweb"), (67, "stone"), (64, "magma_block"), (64, "air")] {
+            let p = BlockPos::new(0, y, 3);
+            sim.world.set(p, block);
+            assert!(attempt(&sim, &mut b).is_none(), "{block}");
+            sim.world.set(p, if y == 64 { "obsidian" } else { "air" });
+        }
+        sim.entities.push(EntityInfo {
+            id: 9,
+            alive: true,
+            kind: "end_crystal".into(),
+            pos: Vec3::new(0.5, 65., 2.5),
+            ..Default::default()
+        });
+        assert!(attempt(&sim, &mut b).is_none());
+    }
+
+    #[test]
+    fn crystal_uses_reachable_near_corners_when_center_lane_is_blocked() {
+        for sign in [-1, 1] {
+            let (mut sim, mut b) = setup(4.);
+            protect(&mut sim);
+            sim.give(0, "end_crystal", 1);
+            b.configure(Some("insane"), Some("crystal")).unwrap();
+            sim.entities[0].pos.y += 1.;
+            sim.world.set(BlockPos::new(sign, 64, 3), "obsidian");
+            let place = step(&mut b, &sim);
+            assert!(place.use_click && place.sneak);
+            assert_eq!(b.tactics.crystal.unwrap().0, BlockPos::new(sign, 65, 3));
+            sim.tick += 1;
+            assert!(step(&mut b, &sim).sneak);
+        }
     }
 
     #[test]
