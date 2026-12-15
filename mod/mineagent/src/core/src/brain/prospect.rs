@@ -176,6 +176,62 @@ fn seams(
     targets
 }
 
+// A level approach can bring an entire seam just inside the six-block
+// survey, but the gatherer's bounded route can still miss a buried corner.
+// Take one short straight leg to line up with it. Never follow the same ore
+// again after this resurvey, or remove the floor of an earlier tunnel.
+fn iron_corner(
+    s: &Snapshot, ctx: &PathContext<'_>, ids: &[&str], recent: &[BlockPos], remaining: u32,
+) -> Option<BlockPos> {
+    let f = s.feet();
+    let last = *recent.iter().rev().find(|&&p|p != f)?;
+    if last.y != f.y || !(4..=25).contains(&last.dist_sqr(f))
+        || (last.x != f.x && last.z != f.z)
+    { return None; }
+    let w = ctx.world;
+    let safe = |q: BlockPos| dry_sides(w,q) && ctx.clear_cost(q) < INF
+        && !s.entities.iter().any(|e|e.alive && (e.hostile || e.targeting_me || e.fuse_lit || e.is_player)
+            && e.pos.distance_sqr(q.center()) < 36.);
+    let iron = |q: BlockPos| w.block(q).is_some_and(|b| ids.contains(&b.id.as_str())
+        && matches!(b.id.as_str(),"iron_ore"|"deepslate_iron_ore") && b.breakable());
+    let clear = |q: BlockPos| w.block(q).is_some_and(|b| !b.falls && !b.climbable && !b.dangerous
+        && (b.is_air() || matches!(b.id.as_str(),"stone"|"deepslate"|"andesite"|"granite"|
+            "diorite"|"calcite"|"tuff"|"dirt")) && safe(q));
+    let tread = |q: BlockPos| footing(w,q.down()) && !iron(q.down()) && clear(q) && clear(q.up())
+        && w.block(q.up().up()).is_some_and(|b|!b.falls && !b.dangerous && !b.is_water());
+    let mut best = None;
+    for (dx,dz) in AXES {
+        if return_riser(w,f,dx,dz,recent) || return_hall(w,f,dx,dz,recent) { continue; }
+        for i in 2..=4 {
+            let end = f.offset(dx*i,0,dz*i);
+            if recent.iter().any(|&p|p!=f && p.dist_sqr(end)<=4) { continue; }
+            for side in [-1,1] {
+                let at = |j| end.offset(side*dz*j,0,-side*dx*j);
+                for j in 2..=3 {
+                    let ore = at(j).down();
+                    // Two blocks per level step, one landing cut, one ore,
+                    // and the three ordinary reserved tool uses.
+                    if remaining < (2*(i+j)+5) as u32
+                        || recent.iter().any(|&p|p!=f && p.dist_sqr(ore)<=36)
+                        || !iron(ore) || !footing(w,ore.down()) || !safe(ore)
+                        || w.block(ore).and_then(|b| inventory::best_tool_for(s,&b))
+                            .and_then(|i| s.item(i)).is_none_or(|it| !matches!(it.short(),
+                                "stone_pickaxe"|"copper_pickaxe"|"iron_pickaxe"|"diamond_pickaxe"|"netherite_pickaxe"))
+                        || !AXES.iter().any(|&(x,z)| iron(ore.offset(x,0,z)))
+                        || !(1..=i).all(|n| tread(f.offset(dx*n,0,dz*n)))
+                        || !(1..j).all(|n| tread(at(n)))
+                        || !clear(ore.up()) || !clear(ore.up().up())
+                        || !clear(at(j-1).down()) || !footing(w,at(j-1).down().down())
+                    { continue; }
+                    let rank = (i+j,j,end);
+                    if best.is_none_or(|old| rank < old) { best=Some(rank); }
+                }
+            }
+        }
+    }
+    best.map(|(_,_,end)|end)
+}
+
 // A survey can report iron three or four levels below the last landing
 // while the ordinary gather planner cannot prove a route to it within its
 // search budget. Before writing off the entire inner sphere, check only
@@ -454,6 +510,11 @@ pub(super) fn unvisited_route(
             }
         }
     }
+    if tier==2 && !best.is_some_and(|((in_range,_,_,_),_,_,cuts)| in_range && cuts==0)
+        && let Some(end) = iron_corner(s,&ctx,ids,recent,remaining)
+    {
+        return Some((Goal::Block(end),"prospect_level"));
+    }
     // Keep a free walk into survey range or a cheaper direct approach.
     // Otherwise prefer a verified side stance over another partial leg.
     if let Some(((cost, _, _), end)) = landing
@@ -699,6 +760,76 @@ mod tests {
         }
         let previous = f.offset(8, 0, 0);
         assert_eq!(unvisited_route(&s, &sim.world, IRON, true, 10, &[previous,f]).unwrap().1, "stone_stair");
+    }
+
+    #[test]
+    fn first_level_approach_lines_up_a_fresh_shallow_iron_corner_for_gathering() {
+        // Series 9: after the first three-block approach, five ore blocks
+        // were inside the sphere but the gatherer still requested a scout.
+        for (dx,dz) in AXES {
+            let mut sim = miner();
+            sim.pos.y = 59.;
+            let mut s = sim.snapshot();
+            let f = s.feet();
+            let at = |a:i32,y:i32,b:i32|f.offset(dx*a+dz*b,y,dz*a-dx*b);
+            for x in -4..=5 {
+                for z in -4..=5 {
+                    for y in 0..=1 {
+                        sim.world.set(at(x,y,z),if z==0 && (-3..=0).contains(&x) {"air"} else {"dirt"});
+                    }
+                }
+            }
+            let vein = [at(3,-1,3),at(4,-1,3),at(3,-1,4),at(4,-1,4),at(3,-2,4)];
+            for p in vein {sim.world.set(p,"iron_ore");}
+            // The other lower pair should not displace this close opportunity.
+            sim.world.set(at(2,-6,-3),"iron_ore");
+            sim.world.set(at(3,-6,-4),"iron_ore");
+            let recent = [at(-3,0,0),f];
+            let Some((Goal::Block(end),"prospect_level")) =
+                unvisited_route(&s,&sim.world,IRON,true,0,&recent) else {panic!("missed corner")};
+            assert!(end==at(3,0,0) || end==at(0,0,3),"{end:?}");
+            let delta = ((end.x-f.x).signum(),(end.z-f.z).signum());
+            for i in 1..=3 {
+                let p = f.offset(delta.0*i,0,delta.1*i);
+                sim.world.set(p,"air");
+                sim.world.set(p.up(),"air");
+            }
+            s.pos=end.bottom_center();
+            let args = Json::obj().with("goal","resource").with("item","raw_iron")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let plan=crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+            let next=plan.get("next").unwrap();
+            assert_eq!(next.s("tool"),Some("baritone.mine"),"{plan}");
+            assert!(vein.iter().any(|p| next.get("observedAt")==Some(&Json::from(p.arr()))));
+        }
+    }
+
+    #[test]
+    fn shallow_iron_corner_rejects_spent_unsafe_and_underfunded_turns() {
+        let mut sim=miner();
+        let s=sim.snapshot();
+        let f=s.feet();
+        let ore=f.offset(3,-1,3);
+        sim.world.set(ore,"iron_ore");
+        sim.world.set(ore.offset(0,0,1),"iron_ore");
+        let last=f.offset(-3,0,0);
+        let check = |w:&GridWorld, recent:&[BlockPos],uses| {
+            let cost=|b:&crate::blocks::BlockInfo|inventory::best_break_ticks(&s,b);
+            let mut ctx=PathContext::new(w,&cost);
+            ctx.allow_water=false;
+            iron_corner(&s,&ctx,IRON,recent,uses)
+        };
+        assert!(check(&sim.world,&[last,f],17).is_some());
+        assert!(check(&sim.world,&[last,f],16).is_none());
+        assert!(check(&sim.world,&[f.offset(1,0,1),last,f],131).is_none());
+        assert!(check(&sim.world,&[f],131).is_none());
+        assert!(unvisited_route(&s,&sim.world,IRON,false,0,&[last,f]).is_none());
+        for (q,id) in [(ore.down(),"gravel"),(ore.up(),"water"),(ore.up(),"chest"),
+            (ore.offset(1,0,0),"lava"),(ore.offset(0,0,1),"stone")] {
+            let mut bad=sim.world.clone();
+            bad.set(q,id);
+            assert!(check(&bad,&[last,f],17).is_none(),"{q:?} {id}");
+        }
     }
 
     #[test]
