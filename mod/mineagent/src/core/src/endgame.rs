@@ -786,6 +786,7 @@ pub struct Endgame {
     room_target: Option<BlockPos>,
     sight_survey: bool,
     sight_corridor: bool,
+    room_branches: Vec<BlockPos>,
     room_steps: Vec<BlockPos>,
     // Keep the return treads for loop checks without spending the room
     // survey's excavation allowance on the separate ocean approach.
@@ -1310,12 +1311,14 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        if (self.ocean.is_some() || self.landing.is_some()) && (s.dead || !s.in_world
+        if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty())
+            && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
         {
             self.ocean = None;
             self.landing = None;
             self.room_steps.clear();
+            self.room_branches.clear();
             self.ocean_cuts = 0;
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
@@ -2104,8 +2107,57 @@ impl Endgame {
             }
         }
         seen.sort_unstable();
-        for (_, _, q) in seen.into_iter().take(6) {
+        // Keep a few distinct, witnessed floor patches at a fork. Walking
+        // around a corner hides the other exits from the next sight scan.
+        self.room_branches.retain(|&p| {
+            p.dist_sqr(f) >= 9 && !self.visited.iter().any(|v| v.dist_sqr(p) < 9)
+        });
+        let mut alternatives = Vec::new();
+        for &(priority, _, q) in &seen {
+            if priority == 1 && q.dist_sqr(f) >= 9
+                && self.room_branches.iter().chain(&alternatives)
+                    .all(|v| v.dist_sqr(q) >= 9)
+            {
+                alternatives.push(q);
+                if alternatives.len() == 4 {
+                    break;
+                }
+            }
+        }
+        for (_, _, q) in seen.iter().take(6).copied() {
             if let Some(step) = self.room_leg(s, w, q, false) {
+                // Remember the junction too, so going back along the same
+                // hallway does not look like a new discovery.
+                self.visit(f);
+                self.visit(q);
+                for other in alternatives.into_iter().rev() {
+                    if other.dist_sqr(q) >= 9 {
+                        if self.room_branches.len() == 24 {
+                            self.room_branches.remove(0);
+                        }
+                        self.room_branches.push(other);
+                    }
+                }
+                return Some(step);
+            }
+        }
+        // No new local exit. Consume each witness once, rechecking the
+        // complete walk. Occluded blocks may veto a route, never supply a
+        // new destination. No partial walk toward an unreachable branch.
+        for _ in 0..6 {
+            let Some(q) = self.room_branches.pop() else { break };
+            if Self::room_cue(w, q) != Some(1) {
+                continue;
+            }
+            if let Some(step) = checked_leg(s, w, q, false, |route| {
+                route.moves.len() <= 18 && route.moves.iter().all(|m| {
+                    !s.entities.iter().any(|e| {
+                        e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(m.to.center()) < 16.
+                    })
+                })
+            }) {
+                self.visit(f);
                 self.visit(q);
                 return Some(step);
             }
@@ -2391,6 +2443,7 @@ impl Endgame {
             self.doors = Default::default();
             self.room_target = None;
             self.room_steps.clear();
+            self.room_branches.clear();
             self.ocean_cuts = 0;
             self.ocean = None;
             self.landing = None;
@@ -3940,6 +3993,59 @@ mod tests {
             survey: Survey::with_test_ray(s.pos),
             ..Default::default()
         }
+    }
+
+    fn blind_fork() -> (Snapshot, GridWorld, Endgame) {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut w = GridWorld::flat();
+        for i in 0..=5 {
+            w.set(BlockPos::new(i, 63, 0), "stone_bricks");
+            if i < 5 {
+                w.set(BlockPos::new(0, 63, i), "mossy_stone_bricks");
+            }
+        }
+        for x in 1..=5 {
+            for z in 1..=4 {
+                for y in 64..=67 {
+                    w.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        let mut policy = sight_policy(&s);
+        let (_, first) = policy.sight_room(&s, &w, true).unwrap();
+        assert_eq!(first.i("x"), Some(5));
+        s.pos = Vec3::new(5.5, 64., 0.5);
+        assert!(!stronghold_visible(&s, &w, BlockPos::new(0, 63, 4)));
+        (s, w, policy)
+    }
+
+    #[test]
+    fn dead_end_recovers_a_previously_witnessed_branch_once() {
+        let (s, w, mut policy) = blind_fork();
+        let mut unwitnessed = sight_policy(&s);
+        unwitnessed.visited = policy.visited.clone();
+        assert!(unwitnessed.sight_room(&s, &w, true).is_none());
+        let (tool, step) = policy.sight_room(&s, &w, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!((step.i("x"), step.i("z")), (Some(0), Some(4)));
+        for key in ["allowBreak", "allowPlace", "allowWater", "allowSprint", "allowParkour"] {
+            assert_eq!(step.b(key), Some(false));
+        }
+        assert!(policy.sight_room(&s, &w, true).is_none());
+    }
+
+    #[test]
+    fn dead_end_rechecks_remembered_floor_and_route_threats() {
+        let (s, mut w, mut policy) = blind_fork();
+        w.set(BlockPos::new(0, 64, 4), "water");
+        assert!(policy.sight_room(&s, &w, true).is_none());
+        let (mut s, w, mut policy) = blind_fork();
+        let mut threat = mob("silverfish", 3);
+        threat.pos = Vec3::new(0.5, 64., 3.5);
+        threat.hostile = true;
+        s.entities.push(threat);
+        assert!(policy.sight_room(&s, &w, true).is_none());
     }
 
     #[test]
