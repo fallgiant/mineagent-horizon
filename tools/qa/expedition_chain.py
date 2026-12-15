@@ -132,6 +132,30 @@ def lake(log, dx, dz, *, depth=1, replenish=False, buckets=1, craft=False, block
         cmd(f"fill {field.xyz(left)} {field.xyz(right)} air")
 
 
+def pocket(log):
+    """Reproduce the trapped stone-pickaxe job from the dark forest run."""
+    supply(wooden_pickaxe=1, crafting_table=1, cobblestone=3, stick=2)
+    field.tp(X+5,Y,Z)
+    ticks()
+    cmd(f"fill {X-3} {Y} {Z-3} {X+3} {Y+3} {Z+3} stone")
+    cmd(f"setblock {X} {Y} {Z} gravel")
+    cmd(f"fill {X} {Y+1} {Z} {X} {Y+2} {Z} air")
+    field.tp(X,Y+1,Z)
+    ticks()
+    stage = dict(goal="resource",item="stone_pickaxe",count=1,allowPlace=True,allowBreak=True)
+    execute(log,stage,"stone_pickaxe",1,60)
+    check(any(mark[3]=="cut_workshop" for mark,_,_ in log["changes"]), "no workshop cut")
+    server_items("crafting_table",1)
+    for x in range(-1,2):
+        for z in range(-1,2):
+            expect((X+x,Y-1,Z+z),"smooth_stone")
+    cells=ctl("blocks",X-3,Y,Z-3,X+3,Y+3,Z+3)["blocks"]
+    expect((X,Y,Z),"gravel")
+    removed = 7*7*4 - 3 - sum(p[3]=="minecraft:stone" for p in cells)
+    log["excavated"] = removed
+    check(removed in (2,4),("unexpected excavation",removed))
+
+
 def recycle(log):
     """One gravel item and no natural gravel. Verify the actual random drop."""
     supply(gravel=1)
@@ -142,7 +166,7 @@ def recycle(log):
     server_items("gravel",0)
 
 
-def bootstrap(log):
+def bootstrap(log, rotation=0):
     """Empty inventory on a prepared resource field. No ingredient grants."""
     guard()
     y = Y+32
@@ -150,7 +174,10 @@ def bootstrap(log):
     high = (X+17, y+8, Z+17)
     cmd(f"fill {field.xyz(low)} {field.xyz(high)} glass hollow")
     try:
+        log["quarterTurns"]=rotation
         def fill(x1,y1,z1,x2,y2,z2,block):
+            for _ in range(rotation):
+                x1,z1,x2,z2=-z1,x1,-z2,x2
             cmd(f"fill {X+x1} {y+y1} {Z+z1} {X+x2} {y+y2} {Z+z2} {block}")
         fill(-16,-4,-16,16,-1,16,"stone")
         fill(3,-1,-2,7,-1,2,"lava")
@@ -284,7 +311,9 @@ def frame(log):
 
 
 if __name__=="__main__":
-    field.CASES={"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    field.CASES={"pocket":pocket,"recycle":recycle,"bootstrap":bootstrap,"pool":pool,"iron":iron,"frame":frame,"transit":transit}
+    for turn in range(1,4):
+        field.CASES[f"bootstrap_{turn}"]=lambda log,q=turn: bootstrap(log,q)
     for name,dx,dz in [("east",1,0),("west",-1,0),("north",0,-1),("south",0,1)]:
         field.CASES["lake_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz)
         field.CASES["batch_"+name]=lambda log,dx=dx,dz=dz: lake(log,dx,dz,buckets=3)
