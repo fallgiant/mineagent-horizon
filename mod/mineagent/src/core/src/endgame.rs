@@ -247,6 +247,16 @@ fn portal_floor(w: &dyn BlockView, mut p: BlockPos) -> BlockPos {
 // The same restrictive options must reach the executor. A successful A*
 // estimate alone does not authorize terrain editing or an incomplete path.
 fn nether_leg(s: &Snapshot, w: &dyn BlockView, to: BlockPos, portal: bool) -> Option<Step> {
+    checked_leg(s, w, to, portal, |_| true)
+}
+
+fn checked_leg(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    to: BlockPos,
+    portal: bool,
+    affordable: impl FnOnce(&crate::path::PlanResult) -> bool,
+) -> Option<Step> {
     use crate::path::{self, Goal, PathContext};
     if to == s.feet() || to.dist_sqr(s.feet()) > 64 * 64 || (!portal && !dry(w, to)) {
         return None;
@@ -259,7 +269,7 @@ fn nether_leg(s: &Snapshot, w: &dyn BlockView, to: BlockPos, portal: bool) -> Op
     ctx.allow_sprint = false;
     ctx.max_fall = 1;
     let route = path::plan(&ctx, s.feet(), &Goal::Block(to), 900);
-    if !route.complete || route.moves.is_empty() {
+    if !route.complete || route.moves.is_empty() || !affordable(&route) {
         return None;
     }
     for m in &route.moves {
@@ -636,6 +646,7 @@ pub struct Endgame {
     survey: Survey,
     retry_after: u64,
     eye_aim: Option<(BlockPos, u8)>,
+    old_eye_drops: std::collections::BTreeSet<i32>,
     destination: Option<Vec3>,
     triangulated: bool,
     shots: std::collections::BTreeMap<String, u8>,
@@ -1137,6 +1148,12 @@ impl Endgame {
         if s.dimension.trim_start_matches("minecraft:") == "overworld" {
             if let Some(flight) = &mut self.flight {
                 flight.sample(s, w, self.sight_survey);
+                if s.entities
+                    .iter()
+                    .any(|e| e.alive && e.short_kind() == "eye_of_ender")
+                {
+                    self.note_drops(s);
+                }
             }
         } else {
             self.flight = None;
@@ -1606,19 +1623,66 @@ impl Endgame {
             // A missing or occluded eye cannot justify a rapid repeat.
             self.retry_after = s.tick.saturating_add(100);
         }
-        let last = flight.last()?;
-        // A drop near the end of the flight is a pickup candidate only.
-        // Inventory in the next snapshot decides whether it was recovered.
-        s.entities
-            .iter()
-            .find(|e| {
-                e.short_kind() == "item"
-                    && e.alive
-                    && e.pos.sub(last).horizontal_length() < 2.5
-                    && (e.pos.y - last.y).abs() < 10.
-                    && (!sight || crate::combat::line_of_sight(w, s.eye(), e.pos))
-            })
-            .map(|e| approach(e.pos.block(), 1.0))
+        self.eye_pickup(s, w, flight.last()?)
+    }
+
+    fn note_drops(&mut self, s: &Snapshot) {
+        self.old_eye_drops.extend(
+            s.entities
+                .iter()
+                .filter(|e| e.short_kind() == "item")
+                .map(|e| e.id),
+        );
+    }
+
+    // The adapter cannot verify an item stack in flight. Ignore ambiguous,
+    // stale or airborne drops and rely on inventory to establish recovery.
+    fn eye_pickup(&self, s: &Snapshot, w: &dyn BlockView, last: Vec3) -> Option<Step> {
+        if !s.on_ground
+            || s.in_lava
+            || s.in_water
+            || s.on_fire
+            || s.vehicle.is_some()
+            || !s.pos.is_finite()
+            || !dry(w, s.feet())
+            || s.health < 10.
+        {
+            return None;
+        }
+        let mut drops = s.entities.iter().filter(|e| {
+            e.alive
+                && e.short_kind() == "item"
+                && !self.old_eye_drops.contains(&e.id)
+                && e.pos.is_finite()
+                && e.pos.sub(last).horizontal_length() < 2.5
+                && (e.pos.y - last.y).abs() < 10.
+        });
+        let drop = drops.next()?;
+        let to = drop.pos.block();
+        let distance = drop.pos.sub(s.pos).horizontal_length();
+        if drops.next().is_some()
+            || distance > 15.
+            || (to.y - s.feet().y).abs() > 2
+            || drop.vel.y.abs() > 0.1
+            || !crate::combat::line_of_sight(w, s.eye(), drop.pos)
+        {
+            return None;
+        }
+        // A routine retrieval should take at most a few seconds. Allow
+        // slightly more time when another throw would use the frame reserve.
+        let budget = if s.count("ender_eye") <= 12 { 18. } else { 14. };
+        checked_leg(s, w, to, false, |route| {
+            route.moves.len() <= 18
+                && route.cost <= (distance + 3.).min(budget) * crate::path::cost::WALK_ONE_BLOCK
+                && route.moves.iter().all(|m| {
+                    (m.to.y - s.feet().y).abs() <= 2
+                        && !s.entities.iter().any(|e| {
+                            e.alive
+                                && (e.hostile || e.fuse_lit || e.targeting_me)
+                                && e.pos.distance_sqr(m.to.center()) < 36.
+                        })
+                })
+        })
     }
 
     fn room_cue(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
@@ -2007,6 +2071,8 @@ impl Endgame {
             ));
         }
         self.eye_aim = None;
+        self.old_eye_drops.clear();
+        self.note_drops(s);
         self.flight = Some(Flight::new(s.pos, s.tick));
         Some((
             "player.use_item".into(),
@@ -3011,6 +3077,59 @@ mod tests {
         assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "world.use_block");
         w.set(p, "minecraft:end_portal_frame[eye=true,facing=west]");
         assert!(policy.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn eye_pickup_ignores_old_ambiguous_and_unsafe_drops() {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let mut item = mob("item", 8);
+        item.pos = Vec3::new(10.5, 64.1, 0.5);
+        let last = Vec3::new(11., 71., 0.5);
+        s.entities.push(item.clone());
+        assert_eq!(
+            policy.locate(&s, &w, &hint("locate")).unwrap().0,
+            "player.use_item"
+        );
+        assert!(policy.eye_pickup(&s, &w, last).is_none());
+        item.id = 9;
+        s.entities.push(item.clone());
+        let (tool, args) = policy.eye_pickup(&s, &w, last).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        for key in [
+            "allowBreak",
+            "allowPlace",
+            "allowWater",
+            "allowParkour",
+            "allowSprint",
+        ] {
+            assert_eq!(args.b(key), Some(false));
+        }
+        assert_eq!(args.i("maxFall"), Some(1));
+        item.id = 10;
+        s.entities.push(item);
+        assert!(policy.eye_pickup(&s, &w, last).is_none());
+        s.entities.pop();
+        w.set(BlockPos::new(10, 63, 1), "minecraft:lava");
+        assert!(policy.eye_pickup(&s, &w, last).is_none());
+        w.set(BlockPos::new(10, 63, 1), "minecraft:stone");
+        for z in -5..=5 {
+            w.set(BlockPos::new(5, 63, z), "minecraft:water");
+        }
+        assert!(policy.eye_pickup(&s, &w, last).is_none());
+        // Even a visible landing below the canopy is not worth an
+        // eight-block descent to recover an unconfirmed stack.
+        w = GridWorld::flat();
+        w.ground = 56;
+        w.set(s.feet().down(), "minecraft:stone");
+        s.entities[1].pos.y = 56.1;
+        assert!(
+            policy
+                .eye_pickup(&s, &w, Vec3::new(11., 65., 0.5))
+                .is_none()
+        );
     }
 
     #[test]
