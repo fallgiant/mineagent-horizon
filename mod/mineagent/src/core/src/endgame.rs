@@ -874,6 +874,7 @@ pub struct Endgame {
     next_flank: u64,
     flank_leg: Option<(BlockPos, String, u64)>,
     flank_miss: Option<(BlockPos, BlockPos, u64)>,
+    outer_turn: Option<(i32, f64, u64)>,
     cage_visits: Vec<(i32, BlockPos)>,
     cage_shots: Vec<(i32, BlockPos)>,
 }
@@ -1390,6 +1391,68 @@ impl Endgame {
         Some((tool, args.with("seconds", 2)))
     }
 
+    // The seated dragon ignores arrows. A player inside 20 blocks feeds
+    // another flame after 25 scan ticks. Outside that radius for 100 ticks
+    // it can charge the player's position at launch. Keep crossing that
+    // line instead of stopping to aim, including while phase 8 is active.
+    fn outer_perch_leg(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if !matches!(s.dragon_phase, Some(3 | 5..=8)) || !s.on_ground || s.using_item
+            || s.health < 18. || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0.
+            || self.arena_hurt.is_some_and(|(at, _)| s.tick.saturating_sub(at) < 100)
+            || !dry(w,s.feet()) || !w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+        { return None; }
+        let h = s.entity_by_uuid(plan.s("uuid")?)?;
+        if !h.alive || !h.hostile || h.short_kind() != "ender_dragon" || !h.pos.is_finite()
+            || !(0.9..=1.1).contains(&h.width) || h.custom_named || h.is_player || h.tamed
+            || s.entities.iter().any(|e| e.alive && (e.is_player || e.tamed || e.custom_named
+                || e.short_kind() == "end_crystal" || Self::incoming_fireball(s,e)))
+        { return None; }
+        let turn = self.outer_turn.filter(|&(id, _, expiry)| id == h.id && s.tick <= expiry);
+        let charge = s.dragon_phase == Some(8);
+        if charge {
+            // Only extend our own recent arc. A different charge may have
+            // an unrelated bearing and must not inherit a stale direction.
+            turn?;
+        } else if !Self::bow_reserve(s, h.health) || h.pos.horizontal_length() >= 12.
+            || h.pos.y >= s.pos.y + 14.
+        { return None; }
+        let radius = s.pos.horizontal_length();
+        if !(13.0..=32.).contains(&radius) { return None; }
+        let out = s.pos.horizontal().normalize();
+        let side = Vec3::new(-out.z, 0., out.x);
+        let sign = turn.map_or(1., |(_, sign, _)| sign);
+        // Move primarily outward until clear of the scan. Maintain enough
+        // room for the offset podium, voxel rounding and a chord's sagitta.
+        let across = if radius < 21. && !charge { 7. } else { 11. };
+        let radial = if charge { radius.min(27.) } else { 25.5 };
+        for direction in [sign, -sign] {
+            let target = out.scale(radial).add(side.scale(across * direction));
+            let column = Vec3::new(target.x, s.pos.y, target.z).block();
+            let Some(p) = [0, 1, -1, 2, -2, 3, -3].into_iter()
+                .map(|dy| column.offset(0, dy, 0))
+                .find(|&p| dry(w,p) && w.block(p.down()).is_some_and(|b| b.id == "end_stone"))
+            else { continue; };
+            let minimum = radius.min(23.) - 0.75;
+            let Some((tool,args)) = checked_leg(s,w,p,false,|route| {
+                route.moves.len() <= 16 && route.moves.iter().all(|m| {
+                    let at = m.to.bottom_center();
+                    let along = at.sub(s.pos).dot(side) * direction;
+                    at.horizontal_length() >= minimum && along >= -0.75
+                        && at.distance_sqr(h.pos) >= 25.
+                        && (!charge || along + 1.5 >= at.sub(s.pos).horizontal_length() * 0.75)
+                        && w.block(m.to.down()).is_some_and(|b| b.id == "end_stone")
+                        && !self.interrupt_for_breath(s,m.to)
+                        && !s.entities.iter().any(|e| e.alive && e.id != h.id
+                            && (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && at.distance_sqr(e.pos) < 64.)
+                })
+            }) else { continue; };
+            self.outer_turn = Some((h.id, direction, s.tick.saturating_add(100)));
+            return Some((tool, args.with("outerPerch", true).with("chargeDodge", charge)));
+        }
+        None
+    }
+
     // The wide crystal orbit is usually outside melee range even on the
     // correct side of the podium. Close the angle by one short chord,
     // rechecking the moving jaw and clouds at the next decision. Keep a
@@ -1625,6 +1688,11 @@ impl Endgame {
             && let Some(step) = self.cage_vantage(s, w) {
             return Some(step);
         }
+        if !staging && s.dragon_phase == Some(8)
+            && let Some(step) = self.outer_perch_leg(s, w, plan)
+        {
+            return Some(step);
+        }
         if !staging && !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
         }
@@ -1633,7 +1701,9 @@ impl Endgame {
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
         if !staging && perched
             && ranged
-            && let Some(step) = self.flank(s, w, plan).or_else(|| self.perch_chord(s,w,plan))
+            && let Some(step) = self.flank(s, w, plan)
+                .or_else(|| self.perch_chord(s,w,plan))
+                .or_else(|| self.outer_perch_leg(s,w,plan))
         {
             return Some(step);
         }
@@ -3756,6 +3826,74 @@ mod tests {
         s.entities.pop();
         for z in -20..=20 { w.set(BlockPos::new(-14,63,z),"air"); }
         assert!(policy.perch_chord(&s,&w,&plan).is_none());
+    }
+
+    fn surplus_perch() -> (Snapshot, GridWorld, Json) {
+        let (mut s, mut w, plan) = ordinary_perch();
+        s.pos = Vec3::new(18.5, 64., 0.5);
+        s.entities[0].health = Some(80.);
+        s.dragon_phase = Some(6);
+        for x in -34..=34 {
+            for z in -34..=34 { w.set(BlockPos::new(x,63,z), "end_stone"); }
+        }
+        (s,w,plan)
+    }
+
+    #[test]
+    fn reserve_orbit_leaves_the_scan_and_keeps_crossing_the_charge_line() {
+        let (mut s,w,plan) = surplus_perch();
+        let mut policy = Endgame::default();
+        let (tool,args) = policy.next(&s,&w,&plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("outerPerch"), Some(true));
+        s.pos = checked_destination(&args).bottom_center();
+        assert!(s.pos.horizontal_length() > 24.);
+        for phase in [6, 6, 8] {
+            s.tick += 55;
+            s.dragon_phase = Some(phase);
+            if phase == 8 {
+                s.entities[0].pos = s.pos.horizontal().normalize().scale(14.)
+                    .add(Vec3::new(0., 67., 0.));
+            }
+            let (tool, args) = policy.next(&s,&w,&plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("chargeDodge"), Some(phase == 8));
+            let next = checked_destination(&args).bottom_center();
+            let along = s.pos.horizontal().normalize();
+            let tangent = Vec3::new(-along.z, 0., along.x);
+            assert!(next.dot(tangent) > 8., "{args}");
+            assert!(next.horizontal_length() > 24.);
+            s.pos = next;
+        }
+    }
+
+    #[test]
+    fn outer_perch_never_overrides_contact_shortage_or_danger() {
+        let (mut s,mut w,plan) = surplus_perch();
+        let mut policy = Endgame::default();
+        s.pos = Vec3::new(7.5, 64., 2.5);
+        assert_eq!(policy.next(&s,&w,&plan).unwrap().0, "combat.start_entity");
+        s.pos = Vec3::new(18.5, 64., 0.5);
+        s.entities[0].health = Some(200.);
+        assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
+        s.entities[0].health = Some(80.);
+        s.health = 16.;
+        assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
+        s.health = 20.;
+        s.dragon_phase = Some(8);
+        assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
+        s.dragon_phase = Some(6);
+        let mut cloud = mob("area_effect_cloud", 123);
+        cloud.pos = Vec3::new(25.5, 64., 7.5);
+        s.entities.push(cloud);
+        let (_, args) = policy.outer_perch_leg(&s,&w,&plan).unwrap();
+        assert!(checked_destination(&args).z < 0);
+        s.entities.pop();
+        for z in -34..=34 { w.set(BlockPos::new(22,63,z), "air"); }
+        assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
+        s.dragon_phase = Some(8);
+        s.tick += 101;
+        assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
     }
 
     #[test]
