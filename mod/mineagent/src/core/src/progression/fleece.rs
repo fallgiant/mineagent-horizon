@@ -248,7 +248,23 @@ pub(super) fn hunt_supply(survey: &Survey<'_>, args: &Json, events: &EventStore)
     {
         return None;
     }
-    supply(survey, args, events, true).map(|step| step.with("huntShears", true))
+    let step = supply(survey, args, events, true)?;
+    // Use actual displacement while the shears are crafted. Client mob
+    // velocity can be zero while interpolated entity positions are changing.
+    let flock: Vec<_> = s
+        .entities
+        .iter()
+        .filter(|e| e.short_kind() == "sheep" && e.pos.distance(s.pos) <= 4.75)
+        .take(8)
+        .filter(|e| eligible(s, survey.world, e, 4.75))
+        .map(|e| {
+            Json::obj()
+                .with("id", e.id)
+                .with("uuid", e.uuid.as_str())
+                .with("range", e.pos.distance(s.pos))
+        })
+        .collect();
+    Some(step.with("huntShears", true).with("flock", flock))
 }
 
 fn supply(survey: &Survey<'_>, args: &Json, events: &EventStore, hunt: bool) -> Option<Json> {
@@ -335,6 +351,7 @@ struct Stop {
     first_gain: Option<u64>,
     pause_since: Option<u64>,
     hunt: bool,
+    intercept: bool,
 }
 
 #[derive(Default)]
@@ -344,6 +361,7 @@ pub(crate) struct Fleece {
     clicks: u32,
     received: u32,
     hunt_stop: Option<(u64, Vec3)>,
+    receding: Option<(i32, String)>,
     receipts: Vec<Json>,
     after: u64,
     status: Option<&'static str>,
@@ -394,6 +412,23 @@ impl Fleece {
                 .find(|e| e.kind == "mission_step_verified" && e.data.b("huntShears") == Some(true))
         {
             self.hunt_stop = Some((receipt.at_ms, s.pos));
+            self.receding = receipt
+                .data
+                .get("flock")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .take(8)
+                .filter_map(|seen| {
+                    let e = s.entity(i32::try_from(seen.i("id")?).ok()?)?;
+                    let gain = e.pos.distance(s.pos) - seen.f("range")?;
+                    (seen.s("uuid") == Some(e.uuid.as_str())
+                        && (0.18..=1.75).contains(&gain)
+                        && eligible(s, w, e, 4.75))
+                    .then_some((gain, e))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, e)| (e.id, e.uuid.clone()));
         }
         self.tick(s, w, stage)
     }
@@ -419,7 +454,11 @@ impl Fleece {
         // after the approach. Release all input while it clears, without
         // yielding to crafting or forgetting the click. Never extend a
         // pickup window, chase a falling player, or defer real danger.
-        if !s.on_ground || s.using_item || s.sprinting {
+        let closing = self
+            .stop
+            .as_ref()
+            .is_some_and(|a| a.intercept && a.approach.is_some());
+        if !s.on_ground || s.using_item || (s.sprinting && !closing) {
             let a = self.stop.as_mut()?;
             if let Some((tick, _, _)) = a.clicked
                 && (tick..tick.saturating_add(24)).contains(&s.tick)
@@ -450,7 +489,7 @@ impl Fleece {
             s.food == 20
                 && s.health >= 20.
                 && s.millis.checked_sub(start).is_some_and(|dt| dt < 5_000)
-                && s.pos.distance(origin) <= 4.75
+                && s.pos.distance(origin) <= if self.receding.is_some() { 5.75 } else { 4.75 }
         });
         if self.hunt_stop.is_some()
             && hunt.is_none()
@@ -493,7 +532,17 @@ impl Fleece {
             {
                 return None;
             }
-            let e = opportunity(s, w, &self.tried, follow)?;
+            let nearest = opportunity(s, w, &self.tried, follow)?;
+            let moving = self.receding.as_ref().and_then(|(id, uuid)| {
+                s.entity(*id).filter(|e| {
+                    hunt.is_some()
+                        && self.tried.is_empty()
+                        && &e.uuid == uuid
+                        && e.pos.distance(s.pos) <= nearest.pos.distance(s.pos) + 1.5
+                        && eligible(s, w, e, 4.75)
+                })
+            });
+            let e = moving.unwrap_or(nearest);
             if hunt.is_some_and(|(_, origin)| e.pos.distance(origin) > 4.75) {
                 return None;
             }
@@ -513,6 +562,7 @@ impl Fleece {
                 first_gain: None,
                 pause_since: None,
                 hunt: hunt.is_some(),
+                intercept: moving.is_some(),
             });
         }
         let a = self.stop.as_mut()?;
@@ -629,13 +679,17 @@ impl Fleece {
             let Some(e) = s.entity(a.id).filter(|e| {
                 e.uuid == a.uuid
                     && eligible(s, w, e, 4.75)
-                    && (e.pos.distance(at) <= 0.6 || e.pos.distance(s.pos) <= 2.75)
+                    && (e.pos.distance(at) <= 0.6
+                        || e.pos.distance(s.pos) <= 2.75
+                        || a.intercept
+                            && e.pos.distance(at) <= 2.4
+                            && e.pos.distance(s.pos) <= a.origin.distance(at) + 0.25)
             }) else {
                 return self.finish(s, "lost_target");
             };
             if shears_slot(s).is_none()
                 || s.tick.saturating_sub(a.start) >= 22
-                || s.pos.distance(a.origin) > 2.85
+                || s.pos.distance(a.origin) > if a.intercept { 4.25 } else { 2.85 }
             {
                 return self.finish(s, "approach_expired");
             }
@@ -643,7 +697,27 @@ impl Fleece {
             // Closing the extra block before shearing keeps the ejected
             // wool near pickup range. If the sheep moved into reach on
             // its own, stop immediately instead of following the motion.
-            if delta.length() > 1.5 && e.pos.distance(at) <= 0.6 && s.pos.distance(a.origin) < 2.5 {
+            if a.intercept
+                && self.status != Some("braking_intercept")
+                && delta.length() > 2.1
+                && s.pos.distance(a.origin) < 3.9
+            {
+                // Close only on the verified flat corridor. Brake in reach;
+                // no sprint through a click, chase renewal or horizon change.
+                let yaw = yaw_of(delta);
+                c.yaw = Some(yaw);
+                if wrap_degrees(yaw - s.yaw).abs() < 8. {
+                    c.forward = 1.;
+                    c.sprint = true;
+                }
+                self.status = Some("intercepting_flock");
+                return Some(c);
+            }
+            if !a.intercept
+                && delta.length() > 1.5
+                && e.pos.distance(at) <= 0.6
+                && s.pos.distance(a.origin) < 2.5
+            {
                 let yaw = yaw_of(delta);
                 c.yaw = Some(yaw);
                 if wrap_degrees(yaw - s.yaw).abs() < 8. && s.vel.horizontal_length() < 0.22 {
@@ -652,7 +726,10 @@ impl Fleece {
                 self.status = Some("approaching_flock");
                 return Some(c);
             }
-            if s.vel.horizontal_length() > 0.08 {
+            if s.sprinting || s.vel.horizontal_length() > 0.08 {
+                if a.intercept {
+                    self.status = Some("braking_intercept");
+                }
                 return Some(c);
             }
             a.approach = None;
@@ -1181,6 +1258,58 @@ mod tests {
                 .and_then(|n| n.b("huntShears")),
             Some(true)
         );
+    }
+
+    #[test]
+    fn craft_motion_prioritizes_departing_sheep_then_returns_to_stationary_partner() {
+        let (mut s, w, args) = hunt_kit();
+        s.entities[0].pos = Vec3::new(3.75, 64., -0.1);
+        s.entities[1].pos = Vec3::new(3.75, 64., 1.1);
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        let mut events = EventStore::new("hunt".into());
+        let plan = super::super::plan(&s, &w, &events, &args);
+        let job = plan.get("next").unwrap().clone();
+        assert_eq!(job.get("flock").unwrap().as_array().unwrap().len(), 2);
+        events.push("mission_step_verified", 0, job);
+        s.inventory[0] = Some(Item::new("shears", 1));
+        s.inventory[6] = Some(Item::new("iron_ingot", 2));
+        s.entities[1].pos = Vec3::new(4.5, 64., 2.38);
+        let mut f = Fleece::default();
+        s.yaw = f
+            .campaign_tick(&s, &w, &stage, &events)
+            .unwrap()
+            .yaw
+            .unwrap();
+        assert_eq!(f.stop.as_ref().unwrap().id, 13);
+        s.tick += 1;
+        let close = f.tick(&s, &w, &stage).unwrap();
+        assert!(close.sprint && close.forward > 0. && !close.use_click);
+        s.tick += 8;
+        s.sprinting = true;
+        s.pos = Vec3::new(2.5, 64., 1.5);
+        s.entities[1].pos = Vec3::new(5.1, 64., 3.);
+        assert!(f.tick(&s, &w, &stage).unwrap().sprint);
+        s.tick += 6;
+        s.pos = Vec3::new(4., 64., 2.5);
+        s.entities[1].pos = Vec3::new(5.6, 64., 3.5);
+        let brake = f.tick(&s, &w, &stage).unwrap();
+        assert!(!brake.sprint && !brake.moving() && !brake.use_click);
+        s.sprinting = false;
+        s.tick += 1;
+        let aim = f.tick(&s, &w, &stage).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 13 });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &stage).unwrap().use_click);
+        s.inventory[7] = Some(Item::new("white_wool", 3));
+        s.tick += 8;
+        assert!(!f.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 1;
+        assert!(!f.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(f.stop.as_ref().unwrap().id, 12);
+        assert_eq!(f.tried, ["sheep-13", "sheep-12"]);
+        assert_eq!(f.receipts.len(), 1);
     }
 
     #[test]
