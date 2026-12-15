@@ -591,3 +591,119 @@ fn rejected_bridge_clicks_keep_the_player_on_the_original_ledge() {
         assert_eq!(nav.index, 0);
     }
 }
+
+fn sky_lane() -> (Sim, NavSettings) {
+    let mut w = GridWorld::flat();
+    w.ground = 62;
+    w.set(p(0, 0).down(), "stone");
+    let sim = Sim::new(w, p(0, 0).bottom_center());
+    let settings = NavSettings {
+        max_fall: 0,
+        max_nodes: 40_000,
+        scaffold_reserve: 2,
+        // Keep the test at one level so search time tests the horizontal
+        // route, rather than enumerating all possible towers.
+        no_break: vec![Region::new(P::new(-100, 64, -100), P::new(100, 320, 100))],
+        ..walk_only_with_place()
+    };
+    (sim, settings)
+}
+
+#[test]
+fn sixty_four_scaffolds_in_eight_directions_with_jitter_and_dropped_clicks() {
+    for (dx, dz) in [(64, 0), (-64, 0), (0, 64), (0, -64), (32, 32), (32, -32), (-32, 32), (-32, -32)] {
+        let (mut sim, settings) = sky_lane();
+        sim.give(0, "cobblestone", 7);
+        sim.give(10, "cobblestone", 59);
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(p(dx, dz)), settings);
+        let mut pending: Option<(u64, P, usize)> = None;
+        let mut requests = 0;
+        let mut ignored = 0;
+        for _ in 0..2500 {
+            if let Some((due, target, slot)) = pending
+                && sim.tick >= due
+            {
+                assert!(sim.world.block(target).unwrap().is_air());
+                sim.world.set(target, "cobblestone");
+                let stack = sim.inventory[slot].as_mut().unwrap();
+                stack.count -= 1;
+                if stack.count == 0 {
+                    sim.inventory[slot] = None;
+                }
+                pending = None;
+                sim.placed += 1;
+            }
+            let s = sim.snapshot();
+            let mut c = nav.tick(&s, &sim.world);
+            if c.use_click {
+                let m = &nav.moves[nav.index];
+                assert_eq!(m.kind, MoveKind::Bridge);
+                let target = m.place.unwrap();
+                assert!(c.sneak);
+                assert!(matches!(s.crosshair,Some(crate::snapshot::Crosshair::Block{pos,face})
+                    if pos==m.from.down() && pos.offset(face[0],face[1],face[2])==target));
+                // Simulate a server that sends inventory and block changes
+                // together after a variable delay. Coalesce duplicate clicks.
+                c.use_click = false;
+                if let Some((_, queued, _)) = pending {
+                    assert_eq!(target, queued);
+                    ignored += 1;
+                } else {
+                    requests += 1;
+                    if requests % 7 != 0 {
+                        let delay = [1, 2, 4, 7, 11, 17][sim.placed as usize % 6];
+                        pending = Some((sim.tick + delay, target, sim.selected as usize));
+                    }
+                }
+            }
+            sim.apply(&c);
+            assert!(sim.on_ground && sim.pos.y >= 63.99, "{dx},{dz} fell at {:?}", sim.pos);
+            if !nav.active() {
+                break;
+            }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "{dx},{dz} {}", nav.status());
+        assert_eq!(nav.blocks_placed, 64);
+        assert_eq!(sim.placed, 64);
+        assert_eq!(sim.snapshot().count("cobblestone"), 2);
+        assert!(ignored > 0 && requests > 64 && pending.is_none());
+    }
+}
+
+#[test]
+fn loses_half_the_supply_stops_at_reserve_then_completes_after_refill() {
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let (mut sim, settings) = sky_lane();
+        sim.give(0, "cobblestone", 18);
+        let mut nav = Navigator::default();
+        let goal = Goal::Block(p(16 * x, 16 * z));
+        for replenish in [false, true] {
+            if replenish {
+                sim.give(0, "cobblestone", 10);
+            }
+            nav.start(goal.clone(), settings.clone());
+            let mut withdrew = false;
+            for _ in 0..400 {
+                if !replenish && !withdrew && sim.placed >= 2 {
+                    sim.inventory[0].as_mut().unwrap().count -= 8;
+                    withdrew = true;
+                }
+                let c = nav.tick(&sim.snapshot(), &sim.world);
+                sim.apply(&c);
+                assert!(sim.on_ground && sim.pos.y >= 63.99);
+                if !nav.active() {
+                    break;
+                }
+            }
+            assert_eq!(nav.blocks_placed, 8, "{}", nav.status());
+            assert_eq!(sim.snapshot().count("cobblestone"), 2);
+            if replenish {
+                assert_eq!(nav.state, NavState::Arrived);
+            } else {
+                assert!(matches!(nav.state, NavState::Failed(_)));
+                assert_eq!(sim.snapshot().feet(), p(8 * x, 8 * z));
+            }
+        }
+    }
+}
