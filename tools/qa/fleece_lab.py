@@ -139,6 +139,21 @@ def verify(rows, page, epoch, flock=False):
           "Incomplete campaign history")
     previous = start
     pickup = second = None
+    if flock:
+        receipts = end["fleece"].get("receipts")
+        check(isinstance(receipts,list) and len(receipts) == 2 and end["fleece"]["clicks"] == 2,
+              "Missing per-sheep pickup receipts")
+        check(sorted((r["id"],r["uuid"]) for r in receipts)==identities,
+              "Fleece receipt for a different animal")
+        first, last = receipts
+        for r in receipts:
+            check(all(type(r[k]) is int for k in ("clickTick","pickupTick","settledTick","woolBefore","woolAfter"))
+                  and 0 <= r["clickTick"] < r["pickupTick"] <= r["settledTick"]
+                  and 1 <= r["woolAfter"]-r["woolBefore"] <= 3, "Invalid wool receipt")
+        check(first["settledTick"] < last["clickTick"] and first["woolBefore"] == supplied
+              and first["woolAfter"] == last["woolBefore"]
+              and last["woolAfter"] == supplied + end["fleece"]["woolGained"],
+              "Unordered clicks or discontinuous wool stock")
     for row in rows:
         x, y, z = row["pos"]
         status = row["fleece"]
@@ -151,13 +166,14 @@ def verify(rows, page, epoch, flock=False):
               and 0 <= status["woolGained"] <= 3*status["clicks"], "Invalid shearing evidence")
         wool = row["inventory"].get("white_wool", 0)
         if flock:
-            # Drops can arrive one entity at a time. Use the maximum stock
-            # after each click, before the table removes any ingredients.
-            if status["clicks"] == 1 and wool > supplied and (
-                    pickup is None or wool > pickup["inventory"]["white_wool"]):
+            # Inventory and campaign status are separate reads. A new
+            # click can occur after the inventory snapshot. Require both
+            # independently sampled stocks AND ordered native receipts.
+            if status["clicks"] == 1:
+                check(wool <= first["woolAfter"], "Stock exceeds first shearing")
+            if status["clicks"] >= 1 and wool == first["woolAfter"] and pickup is None:
                 pickup = row
-            if status["clicks"] == 2 and pickup and wool > pickup["inventory"]["white_wool"] and (
-                    second is None or wool > second["inventory"]["white_wool"]):
+            if status["clicks"] == 2 and wool == last["woolAfter"] and second is None:
                 second = row
         elif pickup is None and wool > supplied:
             pickup = row
@@ -171,7 +187,7 @@ def verify(rows, page, epoch, flock=False):
         # Require separate pickups against the first and second click.
         # A single high roll is not evidence of two animals yielding wool.
         check(second and pickup["tick"] < second["tick"] < end["tick"]
-              and pickup["pos"][0] > X and pickup["fleece"]["clicks"] == 1
+              and pickup["pos"][0] > X and first["position"][0] > X
               and second["inventory"].get("white_bed",0) == 0
               and second["inventory"]["white_wool"] == supplied + gain
               and 1 <= pickup["inventory"]["white_wool"] - supplied <= 3
@@ -198,7 +214,7 @@ def verify(rows, page, epoch, flock=False):
                   "Unverified craft")
             completed[pending], pending = event["id"], None
     check(completed.keys() == jobs.keys() and pending is None, "Missing bed jobs")
-    details = dict(secondPickupTick=second["tick"], batchSize=2) if flock else {}
+    details = dict(secondPickupTick=second["tick"], batchSize=2, receipts=receipts) if flock else {}
     return dict(sheep=[uuid for _,uuid in identities] if flock else identities[0][1],
                 pickupTick=pickup["tick"], woolGained=gain, **details,
                 crafts=completed, inventory=expected, elapsedTicks=end["tick"]-start["tick"])

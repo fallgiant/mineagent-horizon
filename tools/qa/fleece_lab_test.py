@@ -100,6 +100,11 @@ def flock_sample(first_gain=1, second_gain=3):
     total = first_gain+second_gain
     second = dict(first, tick=33, inventory=dict(lab.FLOCK_KIT, white_wool=4+total),
                   fleece=dict(clicks=2, attempts=2, woolGained=total))
+    first["fleece"]["receipts"] = [dict(id=17,uuid="tagged",position=first["pos"],
+        clickTick=8,pickupTick=14,settledTick=17,woolBefore=4,woolAfter=4+first_gain)]
+    second["fleece"]["receipts"] = first["fleece"]["receipts"] + [dict(id=18,uuid="other",
+        position=second["pos"],clickTick=22,pickupTick=29,settledTick=33,
+        woolBefore=4+first_gain,woolAfter=4+total)]
     finish = dict(second, tick=55, cursor=8, inventory=lab.remainder(total, True))
     page.update(cursor=8, events=page["events"][:3])
     page["events"][1]["data"]["arguments"].update(count=2, recipeId="white_bed")
@@ -124,6 +129,17 @@ class Flock(TestCase):
                 self.assertEqual(proof["secondPickupTick"],33)
                 self.assertEqual(proof["batchSize"],2)
                 self.assertEqual(proof["crafts"],{"white_bed":8})
+
+    def test_click_between_reads_requires_both_independent_stock_observations_and_receipts(self):
+        rows, page = flock_sample()
+        rows[1]["fleece"].update(attempts=2,clicks=2)
+        self.assertEqual(lab.verify(rows,page,"local",True)["batchSize"],2)
+        for key,value in (("uuid","tagged"),("clickTick",17),("settledTick",22),
+                          ("woolBefore",4),("woolAfter",9),("id",99)):
+            rows,page = flock_sample()
+            rows[-1]["fleece"]["receipts"][1][key]=value
+            with self.assertRaises(RuntimeError,msg=key):
+                lab.verify(rows,page,"local",True)
 
     def test_two_distinct_healthy_sheep_and_pickups(self):
         for case in ("same", "replacement", "damage", "reach", "stationary", "single", "late",
