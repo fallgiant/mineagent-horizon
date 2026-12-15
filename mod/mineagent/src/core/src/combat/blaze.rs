@@ -125,3 +125,123 @@ impl Volley {
         c.jump |= self.holding;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+
+    fn arena() -> (Snapshot, GridWorld, Controls) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.tick = 1;
+        s.on_ground = true;
+        s.entities = vec![
+            EntityInfo {
+                alive: true,
+                kind: "minecraft:blaze".into(),
+                pos: Vec3::new(0.5, 65., 9.),
+                ..Default::default()
+            },
+            EntityInfo {
+                alive: true,
+                kind: "minecraft:small_fireball".into(),
+                pos: Vec3::new(0.5, 65., 6.),
+                vel: Vec3::new(0., 0., -0.55),
+                ..Default::default()
+            },
+        ];
+        let c = Controls {
+            active: true,
+            yaw: Some(0.),
+            forward: 1.,
+            use_hold: true,
+            ..Default::default()
+        };
+        (s, sim.world, c)
+    }
+
+    #[test]
+    fn keeps_shield_and_rechecks_every_takeoff_until_volley_expires() {
+        let (mut s, w, c) = arena();
+        let mut v = Volley::default();
+        for tick in 1..=20 {
+            let mut input = c.clone();
+            s.tick = tick;
+            s.on_ground = tick == 1 || tick == 13;
+            v.apply(&s, &w, &mut input);
+            assert_eq!(input.jump, tick <= 17);
+            assert!(input.use_hold);
+            assert_eq!(input.yaw, c.yaw);
+            s.entities.truncate(1);
+        }
+        assert_eq!(v.takeoffs, 2);
+        assert_eq!(v.pressure, 17);
+    }
+
+    #[test]
+    fn rejects_ledge_lava_fire_head_collision_and_unsafe_landing() {
+        for (y, id) in [
+            (63, "air"),
+            (63, "lava"),
+            (64, "fire"),
+            (66, "stone"),
+            (67, "stone"),
+        ] {
+            let (s, mut w, mut c) = arena();
+            w.set(BlockPos::new(0, y, 2), id);
+            Volley::default().apply(&s, &w, &mut c);
+            assert!(!c.jump, "{y} {id}");
+        }
+        let (mut s, mut w, mut c) = arena();
+        let mut v = Volley::default();
+        v.apply(&s, &w, &mut c);
+        assert!(c.jump);
+        s.tick += 1;
+        c.jump = false;
+        w.set(BlockPos::new(0, 63, 2), "air");
+        v.apply(&s, &w, &mut c);
+        assert!(!c.jump);
+    }
+
+    #[test]
+    fn ignores_departing_shots_other_projectiles_and_stale_pressure() {
+        for case in 0..6 {
+            let (mut s, mut w, mut c) = arena();
+            match case {
+                0 => s.entities[1].vel.z = 0.1,
+                1 => s.entities[1].kind = "arrow".into(),
+                2 => s.entities[1].pos.x = 8.,
+                3 => {
+                    s.entities.remove(0);
+                }
+                4 => w.set(BlockPos::new(0, 65, 4), "stone"),
+                _ => c.sneak = true,
+            }
+            Volley::default().apply(&s, &w, &mut c);
+            assert!(!c.jump, "{case}");
+        }
+        let (mut s, w, mut c) = arena();
+        let mut v = Volley::default();
+        v.apply(&s, &w, &mut c);
+        s.entities.truncate(1);
+        s.tick += 2;
+        c.jump = false;
+        v.apply(&s, &w, &mut c);
+        assert!(!c.jump);
+    }
+
+    #[test]
+    fn counts_hurt_edges_and_burn_ticks_once_per_snapshot() {
+        let (mut s, w, c) = arena();
+        let mut v = Volley::default();
+        for (i, hurt) in [0, 10, 9, 8, 10, 9].into_iter().enumerate() {
+            s.tick = i as u64;
+            s.hurt_time = hurt;
+            s.on_fire = i >= 2;
+            v.apply(&s, &w, &mut c.clone());
+            v.apply(&s, &w, &mut c.clone());
+        }
+        assert_eq!((v.hits, v.fire_ticks, v.ticks), (2, 4, 6));
+    }
+}
