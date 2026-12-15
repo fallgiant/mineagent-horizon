@@ -48,9 +48,14 @@ impl BlockView for Survey<'_> {
 
 // Follow the visible terrain surface instead of probing layers underneath
 // roofs. Local water or lava may be slightly above or below the player.
-fn surface(w: &dyn BlockView, mut p: BlockPos) -> Option<BlockPos> {
+fn surface(w: &dyn BlockView, mut p: BlockPos, water: bool) -> Option<BlockPos> {
     if w.block(p)?.is_air() {
-        for _ in 0..6 {
+        // A dry frontier leg can descend seven levels. Look two layers
+        // beyond the usual six for visible lava instead of spending reads
+        // on the river probe. Even an all-air inner disk costs at most
+        // 797 columns x 9 reads, leaving room for the outer sweep.
+        let depth = if water { 6 } else { 8 };
+        for _ in 0..depth {
             p = p.down();
             if !w.block(p)?.is_air() {
                 return Some(p);
@@ -59,7 +64,7 @@ fn surface(w: &dyn BlockView, mut p: BlockPos) -> Option<BlockPos> {
         // From a hill the river can be well below the six local layers.
         // One extra probe at the Overworld waterline avoids tracing every
         // air column to bedrock. A lead still needs a visible, dry route.
-        if (63..=88).contains(&p.y) {
+        if water && (63..=88).contains(&p.y) {
             let shore = BlockPos::new(p.x, 62, p.z);
             if source(w, shore, true) && air(w, shore.up()) {
                 return Some(shore);
@@ -298,7 +303,7 @@ fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
             if dx * dx + dz * dz > RADIUS * RADIUS {
                 continue;
             }
-            let Some(p) = surface(w, f.offset(dx, -1, dz)) else {
+            let Some(p) = surface(w, f.offset(dx, -1, dz), water) else {
                 continue;
             };
             if source(w, p, water) {
@@ -377,7 +382,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
                 if !(32 * 32 + 1..=80 * 80).contains(&(dx * dx + dz * dz)) {
                     continue;
                 }
-                let Some(p) = surface(w, f.offset(dx, -1, dz)) else {
+                let Some(p) = surface(w, f.offset(dx, -1, dz), water) else {
                     continue;
                 };
                 if !source(w, p, water) || !seen.insert(p) {
@@ -745,6 +750,50 @@ mod tests {
         sim.pos = at.bottom_center();
         let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
         assert_eq!(hint.get("stand"), Some(&Json::from(at.arr())));
+    }
+
+    #[test]
+    fn lava_below_a_walkable_ridge_requires_open_sight_and_a_dry_descent() {
+        for rise in [7, 8] {
+            let mut sim = prep();
+            sim.pos.y += f64::from(rise);
+            for x in 0..rise {
+                for y in 64..64 + rise - x {
+                    for z in -2..=2 {
+                        sim.world.set(BlockPos::new(x, y, z), "stone");
+                    }
+                }
+            }
+            pond(&mut sim.world, (1, 0), 16, "lava");
+            let bank = BlockPos::new(15, 64, 0);
+            assert_eq!(approach_bank(&sim.snapshot(), &sim.world), Some(bank));
+            // A wall across the sightline still hides the entire pool.
+            for z in -4..=4 {
+                for y in 64..=74 {
+                    sim.world.set(BlockPos::new(10, y, z), "stone");
+                }
+            }
+            assert!(approach_bank(&sim.snapshot(), &sim.world).is_none());
+            // Removing the ramp leaves a visible but inaccessible cliff.
+            sim.world.blocks.clear();
+            sim.world.set(BlockPos::new(0, 63 + rise, 0), "stone");
+            pond(&mut sim.world, (1, 0), 16, "lava");
+            assert!(approach_bank(&sim.snapshot(), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn downhill_lava_probe_keeps_outer_sweep_and_route_reserve() {
+        let mut sim = prep();
+        sim.pos.y = 90.;
+        let s = sim.snapshot();
+        let world = Survey { world: &sim.world, seen: RefCell::new(HashMap::new()) };
+        assert!(leads(&s, &world, false).is_empty());
+        let inner = world.seen.borrow().len();
+        assert!(inner <= LIMIT - 4000);
+        assert!(horizon(&s, &world, Purpose::CastFrame).is_empty());
+        let total = world.seen.borrow().len();
+        assert!(total > inner && total <= LIMIT - 3000);
     }
 
     #[test]
