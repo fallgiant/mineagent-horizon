@@ -84,16 +84,18 @@ pub(super) fn bank(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
 // space and a verified side exit. Re-evaluate after every movement tick.
 fn pocket_exit(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
     let f = s.feet();
-    if !s.in_water
-        || s.in_lava
-        || s.air < s.max_air / 2
-        || !w.block(f)?.is_water()
-        || clear(w, f.up().up())
-    {
+    if !s.in_water || s.in_lava || s.air < s.max_air / 2 || !w.block(f)?.is_water() {
         return None;
     }
     let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    for (x, z) in dirs {
+    // The feet change cells 0.3 blocks before the whole body clears the
+    // old roof. Keep swimming through that boundary against the current.
+    let centered = f.bottom_center().sub(s.pos).horizontal_length() < 0.16;
+    let open = clear(w, f.up().up());
+    if open && centered {
+        return None;
+    }
+    for &(x, z) in if open { &[(0, 0)][..] } else { &dirs[..] } {
         let q = f.offset(x, 0, z);
         if ![q, q.up()]
             .into_iter()
@@ -162,6 +164,11 @@ mod tests {
             }
             assert!(bank(&s, &sim.world).is_none());
             assert_eq!(pocket_exit(&s, &sim.world), Some(q));
+            let mut crossing = s.clone();
+            crossing.pos = s.pos.add(Vec3::new(x as f64 * 0.51, 0., z as f64 * 0.51));
+            assert_eq!(pocket_exit(&crossing, &sim.world), Some(q));
+            crossing.pos = q.bottom_center();
+            assert_eq!(pocket_exit(&crossing, &sim.world), None);
             let c = swim(&s, &sim.world, None);
             assert!(c.jump && c.forward > 0. && c.yaw.is_some());
             s.air = 10;

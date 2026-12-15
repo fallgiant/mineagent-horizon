@@ -421,6 +421,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      inventory=control("inventory")["counts"], **forage_telemetry(observed),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),
                      position=state["player"].get("block_pos"),
+                     planSnapshot=(campaign.get("mission") or {}).get("lastPlanSnapshot"),
+                     previousPlanSnapshot=prior.get("lastPlanSnapshot"),
                      next=(campaign.get("mission") or {}).get("next"),
                      strategy=(campaign.get("lastResult") or {}).get("strategy"),
                      destination=(campaign.get("lastResult") or {}).get("destination"),

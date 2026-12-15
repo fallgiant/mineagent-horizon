@@ -11,6 +11,7 @@ pub(super) struct Mission {
     max_steps: u32,
     next_check: u64,
     next: Json,
+    last_plan: Json,
     waypoints: VecDeque<BlockPos>,
     origin: BlockPos,
     patrol: bool,
@@ -37,6 +38,7 @@ impl Mission {
             .with("steps", self.steps)
             .with("maxSteps", self.max_steps)
             .with("next", self.next.clone())
+            .with("lastPlanSnapshot", self.last_plan.clone())
             .with("origin", self.origin.arr())
             .with("remainingWaypoints", self.waypoints.len())
             .with("job", self.job.clone())
@@ -112,6 +114,7 @@ impl Brain {
             step_deadline: 0,
             next_check: 0,
             next: Json::Null,
+            last_plan: Json::Null,
             escape: Navigator::default(),
             danger_until: 0,
             safety_since: None,
@@ -513,6 +516,13 @@ impl Brain {
             } else {
                 crate::progression::plan(s, w, &self.events, args)
             };
+            m.last_plan = Json::obj()
+                .with("tick", s.tick)
+                .with("block", s.feet().arr())
+                .with("onGround", s.on_ground)
+                .with("inWater", s.in_water)
+                .with("surveyLakes", args.b("surveyLakes"))
+                .with("stage", plan.s("stage"));
             if plan.b("complete") == Some(true) {
                 travel = true;
             } else {
