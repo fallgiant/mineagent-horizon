@@ -33,3 +33,7 @@ MQ_INSTANCE=mineagent-lab-4 python3 -B tools/qa/nether_field.py --epoch "$EPOCH"
 ```
 
 For the separate one-eye milestone, omit both blaze flags and allow a longer deadline. The campaign must collect actual drops and craft an Eye of Ender. The harness checks the two kill objectives and inventory on the integrated server, removes temporary scoreboards and returns the lab to the Overworld. This setup tests a supplied arena and kit. It does not test portal construction, fortress discovery or a full survival run.
+
+## One-eye field test
+
+With `--open-field --seconds 68`, a 47×47 chamber starts with one blaze and four Endermen. [Three consecutive trials](results/nether-eyes.jsonl) on the volley-jump build produced one success. The first blaze dropped no visible rod. Two Endermen overwhelmed the bot in the second run. In the third, the bot collected a rod at 15.21 seconds and a pearl at 29.16 seconds. It moved clear of another Enderman, crafted powder and finished with one verified eye, one spare powder and 20 HP at 31.86 seconds. The lab returned to the Overworld after all three trials.

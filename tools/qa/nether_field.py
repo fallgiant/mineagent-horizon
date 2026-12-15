@@ -26,11 +26,12 @@ def emit(event, **data):
 class Trial:
     allowed_instances = ("mineagent-lab-4",)
 
-    def __init__(self, epoch, blaze_only, extra_blaze=False):
+    def __init__(self, epoch, blaze_only, extra_blaze=False, open_field=False):
         check(INSTANCE in self.allowed_instances, f"refusing {INSTANCE}")
         self.epoch = epoch
         self.blaze_only = blaze_only
         self.extra_blaze = extra_blaze
+        self.open_field = open_field
         self.objectives = {}
         self.stats = {}
         self.tag = "nqa" + uuid4().hex[:8]
@@ -66,10 +67,11 @@ class Trial:
     def setup(self):
         self.command("gamemode spectator @s", OVER)
         self.transfer(OVER, NETHER, "0.5 112 0.5")
+        x, z = (23, 23) if self.open_field else (12, 8)
         for text in (
-            "fill -12 111 -8 12 117 8 obsidian hollow",
-            "fill -11 116 -7 11 116 7 shroomlight",
-            "kill @e[type=minecraft:item,x=-12,y=111,z=-8,dx=24,dy=6,dz=16]",
+            f"fill {-x} 111 {-z} {x} 117 {z} obsidian hollow",
+            f"fill {1-x} 116 {1-z} {x-1} 116 {z-1} shroomlight",
+            f"kill @e[type=minecraft:item,x={-x},y=111,z={-z},dx={2*x},dy=6,dz={2*z}]",
             "tp @s 0.5 112 0.5 -90 0",
             "gamemode survival @s", "clear @s", "effect clear @s",
             "effect give @s instant_health 1 10 true", "effect give @s saturation 1 20 true",
@@ -104,10 +106,14 @@ class Trial:
             self.command(f"scoreboard players set @s {name} 0", NETHER)
         self.command("difficulty normal", NETHER)
         self.command("difficulty", NETHER, "The difficulty is Normal")
-        emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze)
+        emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze,
+             openField=self.open_field)
         if not self.blaze_only:
             self.summon("enderman", -8, -5)
             self.summon("enderman", -8, 5)
+            if self.open_field:
+                self.summon("enderman", 4, -15)
+                self.summon("enderman", 4, 15)
         if self.extra_blaze:
             self.summon("blaze", 10, -6)
         self.summon("blaze", 6)
@@ -239,6 +245,7 @@ if __name__ == "__main__":
     parser.add_argument("--epoch", required=True)
     parser.add_argument("--blaze-only", action="store_true")
     parser.add_argument("--extra-blaze", action="store_true", help="start under pressure from a second blaze")
+    parser.add_argument("--open-field", action="store_true", help="47×47 room with two additional Endermen")
     parser.add_argument("--seconds", type=int, default=50, choices=range(10, 181), metavar="10..180")
     args = parser.parse_args()
-    Trial(args.epoch, args.blaze_only, args.extra_blaze).run(args.seconds)
+    Trial(args.epoch, args.blaze_only, args.extra_blaze, args.open_field).run(args.seconds)
