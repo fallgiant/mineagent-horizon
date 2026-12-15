@@ -3638,6 +3638,75 @@ mod tests {
     }
 
     #[test]
+    fn sustained_perch_rechecks_contact_after_each_order_and_yields_to_breath() {
+        // Trial 16 at 403s, translated up one block onto the flat fixture.
+        // Preserve the measured offset of the head and neck from the eye.
+        // Sim records ray contacts only. It cannot verify server damage.
+        let (mut s, w, plan) = ordinary_perch();
+        let mut sim = crate::sim::Sim::new(w, Vec3::new(-6.709, 64., 1.523));
+        sim.give(0, "cooked_beef", 32);
+        sim.give(1, "diamond_sword", 1);
+        sim.give(2, "bow", 1);
+        sim.give(3, "arrow", 166);
+        sim.give(40, "shield", 1);
+        let mut head = s.entities.remove(0);
+        head.pos = Vec3::new(-4.633, 66.325, 3.092);
+        head.health = Some(147.5);
+        let mut neck = head.clone();
+        neck.id = 228;
+        neck.uuid = "228".into();
+        neck.hostile = false;
+        neck.width = 3.;
+        neck.height = 3.;
+        neck.pos = Vec3::new(-3.729, 66.325, 2.665);
+        sim.entities = vec![head, neck];
+        let snapshot = |sim: &crate::sim::Sim| Snapshot {
+            dimension: "minecraft:the_end".into(),
+            integrated: true,
+            dragon_phase: Some(5),
+            entity_reach: 3.,
+            ..sim.snapshot()
+        };
+        let mut policy = Endgame::default();
+        let mut brain = crate::brain::Brain::new("qa", "perch".into());
+        for round in 0..3 {
+            let state = snapshot(&sim);
+            if round > 0 {
+                // The cooldown limits new approaches, not charged hits
+                // already in reach. Each renewal rechecks all safety gates.
+                assert!(state.tick < policy.next_flank);
+            }
+            let (tool, args) = policy.next(&state, &sim.world, &plan).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(args.i("seconds"), Some(1));
+            assert_eq!(args.s("uuid"), Some("227"));
+            let reply = brain.call(&tool, &args, &state, &sim.world);
+            assert_eq!(reply.b("active"), Some(true), "{reply}");
+            let before = sim.attacks.len();
+            for _ in 0..22 {
+                let now = snapshot(&sim);
+                let controls = brain.tick(&now, &sim.world);
+                assert!(!controls.jump && !controls.use_click);
+                sim.apply(&controls);
+                if brain.combat.order.is_none() { break; }
+            }
+            assert!(brain.combat.order.is_none());
+            assert!(sim.attacks.len() > before, "order {round} never swung");
+            assert!(sim.attacks[before..].iter().all(|hit| matches!(hit.1, Some(227 | 228))));
+        }
+        let mut threatened = snapshot(&sim);
+        let mut cloud = mob("area_effect_cloud", 951);
+        cloud.pos = threatened.pos;
+        threatened.entities.push(cloud);
+        let (tool, _) = policy.next(&threatened, &sim.world, &plan).unwrap();
+        assert_ne!(tool, "combat.start_entity");
+        let mut hurt = snapshot(&sim);
+        hurt.health = 17.13;
+        let (tool, _) = policy.next(&hurt, &sim.world, &plan).unwrap();
+        assert_ne!(tool, "combat.start_entity");
+    }
+
+    #[test]
     fn quiet_outer_perch_recovers_before_hunger_prevents_the_next_flank() {
         let (mut s,w,_)=ordinary_perch();
         s.health=17.;
