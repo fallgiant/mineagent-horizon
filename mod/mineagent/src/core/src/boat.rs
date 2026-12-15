@@ -2044,6 +2044,11 @@ mod tests {
         b.start(&s, &w, target, true, true).unwrap();
         let p = Vec3::new(0.5, 63.6, 37.5);
         ride(&mut s, p, 0.);
+        // pilot() is only entered after the passenger link verifies this
+        // identity. Without it the traffic check sees our hull as a blocker.
+        b.id = s.vehicle_id;
+        b.phase = Phase::Sail;
+        assert!(b.clear_lane(&s, &w, p, p.add(Vec3::new(0., 0., 5.))));
         for x in -5..=5 {
             for z in 52..=58 {
                 w.set(BlockPos::new(x, 63, z), "stone");
