@@ -253,3 +253,7 @@ The separate long crossing on 9acb0751aa78 missed an island pickup and swam the 
 In a [supplied bed trial](results/bed-dawn.jsonl) on 616e967c8801, the agent used one ordinary bed once. The lab recorded 22 sleeping samples, then a morning clock of 24002. A short delay between waking and the daylight update caused an earlier false refusal. The controller now waits up to eight ticks for confirmation. A fresh solo credits campaign with auto-shelter enabled can use a safe nearby bed. Bed use can change the respawn point even if the game refuses sleep.
 
 In the [supplied ore trial](results/ignition-reserve.jsonl) on the same build, the bot collected adjacent gravel at tick 214 and resumed gathering iron at tick 285. The drop was gravel. The trial does not establish that the bot can find gravel in every biome or obtain flint on the first attempt.
+
+The [repeat docking trial](results/boat-recovery/column-dock-repeat.jsonl) on 616e967c8801 also passed. It recorded a 236.45-block crossing with a verified boat in inventory and a supported first descending step. Both trials use the same seed and supplied launch deck. Long open-water retrieval still needs separate evidence.
+
+In a [supplied archer retreat](results/archer-retreat.jsonl) on 09a8d717caf6, two pursuing skeletons remained beyond 16 blocks for 67 observed ticks after the retreat. Health stayed at or above 16.64. Two earlier trials failed when the archers closed the gap or the bot doubled back at a wall. This test covers escape only.
