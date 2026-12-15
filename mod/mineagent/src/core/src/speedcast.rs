@@ -793,6 +793,58 @@ mod tests {
         sim
     }
     #[test]
+    fn charge_reserve_only_counts_selectable_stock_and_prefers_usable_steel() {
+        let mut sim = fixture((1,0));
+        sim.give(4,"fire_charge",1);
+        sim.give(40,"fire_charge",1);
+        assert_eq!(igniter(&sim.snapshot()),Some("flint_and_steel"));
+        let mut s = sim.snapshot();
+        let tool = s.inventory[3].as_mut().unwrap();
+        tool.max_damage = 64;
+        tool.damage = 64;
+        assert!(igniter(&s).is_none());
+        assert!(hint(&s,&sim.world).is_none());
+        s.inventory.swap(40,35);
+        assert_eq!(igniter(&s),Some("fire_charge"));
+        assert!(hint(&s,&sim.world).is_some());
+    }
+
+    #[test]
+    fn no_second_charge_after_ambiguous_or_interrupted_click() {
+        for case in ["stale", "inventory_only", "world_only", "abort"] {
+            let mut sim = fixture((1,0));
+            sim.give(3,"fire_charge",3);
+            let s = sim.snapshot();
+            let plan = hint(&s,&sim.world).unwrap();
+            let mut policy = Speedcast::default();
+            policy.start(&s,&sim.world,&plan).unwrap();
+            policy.charge = Some((s.tick,3));
+            match case {
+                "inventory_only" => sim.give(3,"fire_charge",2),
+                "world_only" => {
+                    let site = &policy.run.as_ref().unwrap().site;
+                    for x in 1..=2 {
+                        for y in 1..=3 { sim.world.set(site.p(x,y,0),"nether_portal"); }
+                    }
+                }
+                "abort" => policy.abort(),
+                _ => {}
+            }
+            if case != "abort" {
+                sim.tick += 29;
+                assert_eq!(policy.resume(&sim.snapshot(),&sim.world).unwrap().0,"game.get_state");
+                sim.tick += 1;
+                assert!(policy.resume(&sim.snapshot(),&sim.world).is_none());
+            }
+            assert!(!policy.active());
+            assert!(!policy.can_light(&sim.snapshot()));
+            assert!(policy.start(&sim.snapshot(),&sim.world,&plan).is_none());
+            sim.give(4,"flint_and_steel",1);
+            assert!(policy.can_light(&sim.snapshot()));
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_kit_small_pools_and_stale_bank() {
         let mut sim = fixture((0, 1));
         let s = sim.snapshot();
@@ -1052,11 +1104,16 @@ mod tests {
     // the real fluid simulation, while this regression verifies the complete
     // bucket sequence and actual client ray picks for all ten distinct pours.
     fn full_sequence(blocks: u32, buckets: usize) -> (usize, usize) {
+        sequence_with_igniter(blocks,buckets,false)
+    }
+
+    fn sequence_with_igniter(blocks: u32, buckets: usize, charge: bool) -> (usize, usize) {
         let mut trips = 0;
         let mut sources = 0;
         let mut sim = fixture((1, 0));
         let mut policy = Speedcast::default();
         sim.give(0, "cobblestone", blocks);
+        if charge { sim.give(3, "fire_charge", 2); }
         for j in 1..buckets {
             sim.give(3 + j, "bucket", 1);
         }
@@ -1162,6 +1219,19 @@ mod tests {
                             sim.world.set(p, "obsidian");
                             poured.push(p);
                         }
+                        "fire_charge" => {
+                            assert!(charge && !lit && water.is_none());
+                            assert_eq!(poured.len(),10);
+                            assert_eq!(policy.charge,Some((s.tick,2)));
+                            sim.give(s.selected as usize,"fire_charge",1);
+                            sim.tick += 2;
+                            assert_eq!(policy.resume(&sim.snapshot(),&sim.world).unwrap().0,"game.get_state");
+                            for x in 1..=2 {
+                                for y in 1..=3 { sim.world.set(site.p(x,y,0),"nether_portal"); }
+                            }
+                            lit = true;
+                            continue;
+                        }
                         "flint_and_steel" => {
                             assert!(water.is_none());
                             assert_eq!(poured.len(), 10);
@@ -1184,7 +1254,17 @@ mod tests {
         );
         assert!(!policy.active());
         assert_eq!(sim.snapshot().count("water_bucket"), 1);
+        if charge {
+            assert_eq!(charges(&sim.snapshot()),1);
+            assert!(policy.charge.is_none());
+        }
         (trips, sources)
+    }
+
+    #[test]
+    fn fire_charge_lights_both_moulds_once_after_ten_casts() {
+        assert_eq!(sequence_with_igniter(20,1,true),(10,10));
+        assert_eq!(sequence_with_igniter(39,1,true),(10,3));
     }
 
     #[test]
