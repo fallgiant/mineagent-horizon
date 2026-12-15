@@ -327,3 +327,7 @@ The [conventional portal rerun](results/portal-visible.jsonl) on 0a85e14223fa re
 [Three early shearing trials](results/early-shears.jsonl) on 3fa2bdc0d6d0 began with four iron ingots, no shears, no wool and no food. Trials 8 and 10 spent two ingots each, picked up five wool each from two distinct sheep and resumed foraging. Trial 9 collected two wool from one sheep and failed the second pickup check. No beds were crafted in these tests.
 
 [Fresh series 11 inventory observations](results/series-11-milestones.jsonl) on 0a85e14223fa include a first stone pick at 261.46 seconds, all four iron armor pieces by 1,550.38 seconds and a diamond pick at 1,876.27 seconds. The first sample with at least three matching wool came later, at 2,205.01 seconds. Timings measure the first inventory sample, and the milestone file does not establish a portal crossing or win.
+
+[Early shearing trials 11–13](results/early-shears.jsonl) include two failures on d11fa8d622c0 and one pass on 87fa2afa19bf. The latter collected five wool from two sheep. A single pass after the tracking change does not establish repeatability.
+
+The first [supplied underground cooling trial](results/deep-lake.jsonl) on 87fa2afa19bf followed the mine down to Y−54, cooled a lava source at Y−55 and picked up one obsidian by tick 721. This trial preceded the independent server damage and mining statistic checks. Ten obsidian and portal transit still need separate verification.
