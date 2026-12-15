@@ -1448,7 +1448,14 @@ impl<'a> Survey<'a> {
         let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
         let bow = usable_bow(s);
         let arrows = ammo(s);
-        let want_bow = !bow && stock("string") >= 3;
+        // A damaged skeleton drop can still shoot but may not even cover
+        // one shot at each crystal. Count usable durability across all
+        // carried bows before making a spare from already collected string.
+        let short_bow = bow && arrows >= 10 && s.inventory.iter().take(36).flatten()
+            .filter(|i| i.short() == "bow" && i.count > 0)
+            .map(|i| i.durability_left().unwrap_or(12).saturating_sub(2).min(10))
+            .sum::<u32>() < 10;
+        let want_bow = (!bow || short_bow) && stock("string") >= 3;
         let want_arrows = (bow || want_bow) && arrows < 24 && stock("feather") > 0;
         if !want_bow && !want_arrows {
             return None;
@@ -1460,15 +1467,70 @@ impl<'a> Survey<'a> {
         let reserve = u32::from(crate::speedcast::igniter(s).is_none());
         let craft = if want_bow { "bow" } else { "arrow" };
         let r = workshop::find_recipe(s, craft)?;
-        if (want_bow || stock("flint") > reserve) && !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock) {
-            return Some(self.craft(craft, true));
-        }
-        if stock("stick") < if want_bow { 3 } else { 1 }
-            && self.count("planks") >= 4
-            && workshop::find_recipe(s, "stick")
-                .is_some_and(|r| !r.ingredients.is_empty() && workshop::can_craft(r, &self.stock))
+        // Pin the inspected recipe. An unfamiliar arrow variant that
+        // consumes two flints could otherwise take the ignition reserve.
+        let expected: &[&str] = if want_bow {
+            &["stick", "stick", "stick", "string", "string", "string"]
+        } else {
+            &["feather", "flint", "stick"]
+        };
+        let mut cells = r.ingredients.iter().map(|options| {
+            let id = short(options.first()?);
+            options.iter().all(|v| short(v) == id).then_some(id)
+        }).collect::<Option<Vec<_>>>()?;
+        cells.sort_unstable();
+        let output = if want_bow { 1 } else { 4 };
+        if cells != expected || r.result_count != output { return None; }
+        if (want_bow || stock("flint") > reserve && stock("stick") > 2)
+            && workshop::can_craft(r, &self.stock)
         {
-            return Some(self.craft("stick", false));
+            // The workshop accepts a requested gain and performs one
+            // recipe at a time. Protect two tool handles from extra batches
+            // and never spend an extra feather beyond the ammo target.
+            let batches = if want_bow { 1 } else {
+                (24 - arrows).div_ceil(4)
+                    .min(stock("flint").saturating_sub(reserve))
+                    .min(stock("feather"))
+                    .min(stock("stick").saturating_sub(2))
+            };
+            let count = output * batches;
+            let args = Json::obj().with("item", normalize(craft)).with("count", count)
+                .with("recipeId", r.id.as_str()).with("autoCraftingTable", true)
+                .with("cleanupPlacedTable", true);
+            return Some(gain("craft", "Prepare ranged supplies from verified carried ingredients.",
+                "crafting.craft", args, craft, s.count(craft) + count).with("recipe", r.id.as_str()));
+        }
+        if stock("stick") < 3 {
+            // Do not convert wood just because a feather is present.
+            if !want_bow && stock("flint") <= reserve { return None; }
+            let stick = workshop::find_recipe(s, "stick")?;
+            if stick.result_count != 4 || stick.ingredients.len() != 2 || !stick.fits_2x2()
+                || !stick.ingredients.iter().all(|cell| !cell.is_empty()
+                    && cell.iter().all(|id| short(id).ends_with("_planks")))
+            { return None; }
+            let boards = self.stock.iter().filter(|(id, _)| id.ends_with("_planks"))
+                .map(|(_, &n)| n).sum::<u32>();
+            if boards >= 4 && workshop::can_craft(stick, &self.stock) {
+                return Some(self.craft("stick", false));
+            }
+            if boards < 4 {
+                let log = self.plank_source(LOGS)?;
+                let item = planks(log);
+                let recipe = workshop::find_recipe(s, &item)?;
+                if recipe.result_count == 4 && recipe.fits_2x2() && recipe.ingredients.len() == 1
+                    && recipe.ingredients[0].iter().all(|id| {
+                        let id = short(id);
+                        let base = id.strip_prefix("stripped_").unwrap_or(id);
+                        base == log || base.strip_suffix("_wood").is_some_and(|v| log.strip_suffix("_log") == Some(v))
+                            || base.strip_suffix("_hyphae").is_some_and(|v| log.strip_suffix("_stem") == Some(v))
+                    })
+                    && workshop::can_craft(recipe, &self.stock)
+                    && stick.ingredients.iter().all(|cell| cell.iter().any(|id| short(id) == item))
+                {
+                    return Some(self.craft(&item, false));
+                }
+            }
+            return None;
         }
         if !self.dig
             || !want_arrows
@@ -5170,6 +5232,62 @@ mod tests {
         s.inventory[8] = Some(Item::new("flint_and_steel", 1));
         assert_eq!(step(&s).s("kind"), Some("craft"));
         s.inventory[9] = Some(Item::new("spectral_arrow", 18));
+        assert_eq!(step(&s).s("kind"), Some("locate"));
+    }
+
+    #[test]
+    fn ranged_batches_fund_the_target_without_spending_ignition_or_extra_handles() {
+        let mut s = ranged_inventory();
+        let w = GridWorld::flat();
+        let step = |s: &Snapshot| next(&go(s, &w, args("dragon").with("pinnedGather", true))).clone();
+        s.inventory[4] = Some(Item::new("bow", 1));
+        s.inventory[5] = Some(Item::new("feather", 9));
+        s.inventory[6] = Some(Item::new("flint", 6));
+        s.inventory[7] = Some(Item::new("arrow", 2));
+        for (sticks, igniter, spectral, expected) in [
+            (8, false, 0, 20), (8, true, 0, 24), (5, true, 0, 12), (8, true, 14, 8),
+        ] {
+            s.inventory[3] = Some(Item::new("stick", sticks));
+            s.inventory[8] = igniter.then(|| Item::new("flint_and_steel", 1));
+            s.inventory[9] = (spectral > 0).then(|| Item::new("spectral_arrow", spectral));
+            let action = step(&s);
+            let craft = action.get("arguments").unwrap();
+            assert_eq!(craft.s("recipeId"), Some("minecraft:arrow"));
+            assert_eq!(craft.i("count"), Some(expected));
+            assert_eq!(action.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2 + expected));
+        }
+        s.inventory[3] = Some(Item::new("stick", 2));
+        assert_eq!(step(&s).s("kind"), Some("locate"), "retain handles at the next replan");
+        s.inventory[3] = Some(Item::new("stick", 5));
+        // A different layout must not silently exceed the per-batch budget.
+        s.recipes = vec![recipe("arrow", 4, &["flint", "flint", "feather"], 1, 3)].into();
+        assert_eq!(step(&s).s("kind"), Some("locate"));
+    }
+
+    #[test]
+    fn a_damaged_drop_can_fund_one_spare_bow_from_carried_timber_and_string() {
+        let mut s = ranged_inventory();
+        let w = GridWorld::flat();
+        let step = |s: &Snapshot| next(&go(s, &w, args("dragon").with("pinnedGather", true))).clone();
+        let mut recipes = s.recipes.to_vec();
+        let mut boards = recipe("oak_planks", 4, &["oak_log"], 1, 1);
+        boards.ingredients[0].push(normalize("stripped_oak_wood"));
+        recipes.push(boards);
+        recipes.push(recipe("stick", 4, &["oak_planks"; 2], 1, 2));
+        s.recipes = recipes.into();
+        s.inventory[3] = Some(Item::new("oak_log", 1));
+        s.inventory[7] = Some(Item::new("arrow", 24));
+        let mut worn = Item::new("bow", 1);
+        worn.damage = worn.max_damage - 6;
+        s.inventory[8] = Some(worn);
+        assert_eq!(step(&s).get("arguments").unwrap().s("item"), Some("minecraft:oak_planks"));
+        s.inventory[3] = Some(Item::new("oak_planks", 4));
+        assert_eq!(step(&s).get("arguments").unwrap().s("item"), Some("minecraft:stick"));
+        s.inventory[3] = Some(Item::new("stick", 4));
+        let action = step(&s);
+        assert_eq!(action.get("arguments").unwrap().s("item"), Some("minecraft:bow"));
+        assert_eq!(action.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+        s.inventory[9] = Some(Item::new("bow", 1));
         assert_eq!(step(&s).s("kind"), Some("locate"));
     }
 
