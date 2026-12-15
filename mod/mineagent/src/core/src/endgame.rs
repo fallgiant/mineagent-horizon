@@ -209,6 +209,124 @@ fn travel(p: BlockPos) -> Step {
     )
 }
 
+/// Resolve a fully drawn bow's low arc using discrete drag and gravity. Trace
+/// the actual curve, since a straight ray can clip a spike or miss a cage.
+fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64)> {
+    use crate::geom::{Aabb, look_angles, view_vector};
+    let origin = eye.add(Vec3::new(0., -0.1, 0.));
+    let hit = Aabb::entity(crystal, 2., 2.);
+    let near = origin.sub(crystal).horizontal().normalize();
+    // A lower shot from the side can enter underneath a cage, if it
+    // actually clears both the bedrock cap and the iron bars.
+    for aim in [
+        crystal.add(Vec3::new(0., 1., 0.)),
+        crystal.add(near.scale(0.83)).add(Vec3::new(0., 0.16, 0.)),
+    ] {
+        let d = aim.sub(origin);
+        let mut lift = 0.;
+        for _ in 0..6 {
+            let ticks =
+                (1. - 0.01 * d.add(Vec3::new(0., lift, 0.)).length() / 3.).ln() / 0.99_f64.ln();
+            if !ticks.is_finite() || ticks > 36. {
+                return None;
+            }
+            lift = 5. * (ticks - (1. - 0.99_f64.powf(ticks)) / 0.01);
+        }
+        let (yaw, pitch) = look_angles(origin, aim.add(Vec3::new(0., lift, 0.)));
+        let mut velocity = view_vector(yaw, pitch).scale(3.);
+        let mut at = origin;
+        for t in 1..=36 {
+            let segment = velocity.normalize();
+            let contact = hit.ray_hit(at, segment).filter(|d| *d <= velocity.length());
+            let end = at.add(segment.scale(contact.unwrap_or_else(|| velocity.length())));
+            if !crate::combat::line_of_sight(w, at, end) {
+                break;
+            }
+            if contact.is_some() {
+                return Some((yaw, pitch, t));
+            }
+            at = end;
+            velocity = velocity.scale(0.99).sub(Vec3::new(0., 0.05, 0.));
+        }
+    }
+    None
+}
+
+/// The End entrance may be a suspended obsidian pad or a pocket buried in
+/// end stone. Never start a partial bridge with no known, affordable landing.
+fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+    use crate::path::{Goal, PathContext};
+    let f = s.feet();
+    if !(56..=104).contains(&f.x) || f.z.abs() > 16 || !(42..=64).contains(&f.y) {
+        return None;
+    }
+    let floor = w.block(f.down())?;
+    if floor.id != "obsidian" && !crate::inventory::is_throwaway(&floor.id) {
+        return None;
+    }
+    if floor.id == "end_stone"
+        && w.block(f.up().up()).is_some_and(|b| b.passable())
+        && w.block(f.offset(0, 4, 0)).is_some_and(|b| b.passable())
+    {
+        return None;
+    }
+    if !s.on_ground {
+        return Some(observe());
+    }
+    let place = plan.b("allowPlace") == Some(true);
+    let dig = plan.b("allowBreak") == Some(true)
+        && s.inventory
+            .iter()
+            .flatten()
+            .any(|i| i.short().ends_with("_pickaxe") && i.count > 0);
+    let can_break = |b: &crate::blocks::BlockInfo| (b.id == "end_stone").then_some(15.);
+    let mut ctx = PathContext::new(w, &can_break);
+    ctx.allow_break = dig;
+    ctx.allow_place = place;
+    ctx.throwaway = crate::inventory::throwaway_count(s);
+    ctx.allow_parkour = false;
+    ctx.allow_water = false;
+    ctx.max_fall = 1;
+    let mut goals = vec![];
+    'search: for distance in 1..=48 {
+        for side in [0, -1, 1, -2, 2, -4, 4, -6, 6] {
+            for rise in (-1..=18).rev() {
+                let p = f.offset(-distance, rise, side);
+                if w.block(p.down()).is_some_and(|b| b.id == "end_stone")
+                    && dry(w, p)
+                    && w.block(p.up().up()).is_some_and(|b| b.passable())
+                    && w.block(p.offset(0, 4, 0)).is_some_and(|b| b.passable())
+                {
+                    goals.push(Goal::Block(p));
+                    break;
+                }
+            }
+            if goals.len() >= 10 {
+                break 'search;
+            }
+        }
+    }
+    if !goals.is_empty() {
+        let route = crate::path::plan(&ctx, f, &Goal::Any(goals), 2400);
+        if route.complete
+            && let Some(to) = route.end()
+        {
+            let (tool, args) = travel(to);
+            return Some((
+                tool,
+                args.with("allowPlace", route.moves.iter().any(|m| m.place.is_some()))
+                    .with(
+                        "allowBreak",
+                        route.moves.iter().any(|m| !m.breaks.is_empty()),
+                    )
+                    .with("scaffoldReserve", 0)
+                    .with("allowSprint", false),
+            ));
+        }
+    }
+    Some(observe())
+}
+
 fn ingredient(kind: &str) -> &'static str {
     if kind == "blaze" {
         "blaze_rod"
@@ -274,9 +392,142 @@ pub struct Endgame {
     bearing: Option<Bearing>,
     destination: Option<Vec3>,
     triangulated: bool,
+    shots: std::collections::BTreeMap<String, u8>,
+    wait_for_arrow: u64,
+    sector: u8,
 }
 
 impl Endgame {
+    fn crystals(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        use crate::geom::wrap_degrees;
+        if s.tick < self.wait_for_arrow {
+            return Some(observe());
+        }
+        if !s.on_ground
+            || !dry(w, s.feet())
+            || s.health < 10.
+            || s.count("bow") == 0
+            || !["arrow", "spectral_arrow", "tipped_arrow"]
+                .iter()
+                .any(|id| s.count(id) > 0)
+        {
+            return None;
+        }
+        let mut crystals: Vec<_> = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.short_kind() == "end_crystal"
+                    && e.alive
+                    && !e.uuid.is_empty()
+                    && e.pos.is_finite()
+                    && e.pos.distance(s.pos) > 14.
+                    && !s.entities.iter().any(|p| {
+                        (p.is_player || p.tamed || p.custom_named) && p.pos.distance(e.pos) < 14.
+                    })
+                    && self.shots.get(&e.uuid).is_none_or(|n| *n < 3)
+            })
+            .collect();
+        crystals.sort_by_key(|e| {
+            (
+                self.shots.get(&e.uuid).copied().unwrap_or(0),
+                e.pos.distance_sqr(s.pos) as u64,
+                e.id,
+            )
+        });
+        for e in crystals {
+            let Some((yaw, pitch, flight)) = bow_arc(w, s.eye(), e.pos) else {
+                continue;
+            };
+            if !s.held().is_some_and(|i| i.short() == "bow") {
+                return Some((
+                    "inventory.ensure_hotbar".into(),
+                    Json::obj().with("item", "bow"),
+                ));
+            }
+            if wrap_degrees(yaw - s.yaw).abs() > 0.2 || (pitch - s.pitch).abs() > 0.2 {
+                return Some((
+                    "player.look".into(),
+                    Json::obj()
+                        .with("yaw", yaw as f64)
+                        .with("pitch", pitch as f64),
+                ));
+            }
+            if s.using_item || s.vel.horizontal_length() > 0.03 {
+                return Some(observe());
+            }
+            self.wait_for_arrow = s.tick + 22 + flight + 4;
+            let attempt = self.shots.entry(e.uuid.clone()).or_default();
+            *attempt += 1;
+            return Some((
+                "player.use_item_for".into(),
+                Json::obj().with("item", "bow").with("ticks", 22),
+            ));
+        }
+        None
+    }
+
+    // The entity feed has a finite radius. Survey the ring from the inside
+    // instead of pursuing an airborne dragon off the rim to find the fight.
+    fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        let attack = if plan.s("kind") == Some("dragon") {
+            Some(fight(s, "ender_dragon", Some(plan.s("uuid")?), None)?)
+        } else {
+            None
+        };
+        if let Some(step) = island_landing(s, w, plan).or_else(|| self.crystals(s, w)) {
+            return Some(step);
+        }
+        if !w
+            .block(s.feet().down())
+            .is_some_and(|b| b.id == "end_stone")
+        {
+            return attack;
+        }
+        let radius = s.pos.horizontal_length();
+        let perched = plan
+            .s("uuid")
+            .and_then(|id| s.entity_by_uuid(id))
+            .is_some_and(|e| e.pos.horizontal_length() < 12. && e.pos.y < s.pos.y + 14.);
+        let survey = !perched && s.count("bow") > 0 && s.count("arrow") > 0 && self.sector < 10;
+        if radius < 36. && !survey && attack.is_some() {
+            return attack;
+        }
+        let to = if survey {
+            let angle = std::f64::consts::TAU * self.sector as f64 / 10.;
+            Vec3::new(angle.cos() * 24., 0., angle.sin() * 24.)
+        } else {
+            s.pos.horizontal().normalize().scale(7.)
+        };
+        let delta = to.sub(s.pos.horizontal());
+        if delta.length() < 4. {
+            if survey {
+                self.sector += 1;
+                return Some(observe());
+            }
+            return attack;
+        }
+        let target = s
+            .pos
+            .add(delta.normalize().scale(delta.length().min(16.)))
+            .block();
+        for side in [0, -2, 2, -4, 4] {
+            for rise in (-8..=12).rev() {
+                let p = target.offset(side, rise, -side);
+                if w.block(p.down()).is_some_and(|b| b.id == "end_stone") && dry(w, p) {
+                    if survey && delta.length() <= 16. {
+                        self.sector += 1
+                    }
+                    return Some(travel(p));
+                }
+            }
+        }
+        if survey {
+            self.sector += 1
+        }
+        attack
+    }
+
     pub(crate) fn tracking_stronghold(&self) -> bool {
         self.flight.is_some() || self.bearing.is_some()
     }
@@ -590,7 +841,7 @@ impl Endgame {
             {
                 enter(s, w, portal_near(s, w, "end_portal", 12)?, "end_portal")
             }
-            ("the_end", "dragon") => fight(s, "ender_dragon", Some(plan.s("uuid")?), None),
+            ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
             ("the_nether", "return") => {
                 let p = self
@@ -670,6 +921,139 @@ mod tests {
 
     fn hint(kind: &str) -> Json {
         Json::obj().with("kind", kind)
+    }
+
+    #[test]
+    fn off_platform_arrival_requires_a_loaded_affordable_route_even_without_a_dragon() {
+        let mut w = GridWorld::flat();
+        w.ground = 0;
+        let mut s = player("the_end");
+        s.pos = Vec3::new(100.5, 49., 0.5);
+        for x in 98..=102 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 48, z), "obsidian")
+            }
+        }
+        let mut policy = Endgame::default();
+        let next = hint("observe").with("allowPlace", true);
+        assert_eq!(policy.next(&s, &w, &next).unwrap().0, "game.get_state");
+        for x in 86..=89 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 48, z), "end_stone")
+            }
+        }
+        s.inventory.push(Some(Item::new("dirt", 7)));
+        assert_eq!(policy.next(&s, &w, &next).unwrap().0, "game.get_state");
+        s.inventory.push(Some(Item::new("stone", 1)));
+        assert_eq!(
+            policy.next(&s, &w, &hint("observe")).unwrap().0,
+            "game.get_state"
+        );
+        let (t, a) = policy.next(&s, &w, &next).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(a.i("x"), Some(89));
+        assert_eq!(a.b("allowPlace"), Some(true));
+        assert_eq!(a.b("allowParkour"), Some(false));
+        assert_eq!(a.b("allowBreak"), Some(false));
+        assert_eq!(a.b("allowSprint"), Some(false));
+        s.entities.push(mob("ender_dragon", 1));
+        let order = hint("dragon").with("uuid", "1").with("allowPlace", true);
+        assert_eq!(policy.next(&s, &w, &order).unwrap().0, "baritone.goto");
+    }
+
+    #[test]
+    fn buried_arrival_needs_pick_and_permission_for_end_stone_stairs() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(100.5, 49., 0.5);
+        w.ground = 49;
+        for x in 89..=105 {
+            for z in -7..=7 {
+                for y in 48..=54 {
+                    let id = if (98..=102).contains(&x) && z >= -2 && z <= 2 && y < 52 {
+                        if y == 48 { "obsidian" } else { "air" }
+                    } else {
+                        "end_stone"
+                    };
+                    w.set(BlockPos::new(x, y, z), id);
+                }
+            }
+        }
+        let dig = hint("observe").with("allowBreak", true);
+        assert_eq!(island_landing(&s, &w, &dig).unwrap().0, "game.get_state");
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
+        assert_eq!(
+            island_landing(&s, &w, &hint("observe")).unwrap().0,
+            "game.get_state"
+        );
+        let (t, a) = island_landing(&s, &w, &dig).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(a.b("allowBreak"), Some(true));
+        assert_eq!(a.i("y"), Some(55));
+    }
+
+    #[test]
+    fn crystals_need_verified_aim_then_draw_then_observation() {
+        let w = GridWorld::flat();
+        let mut s = player("the_end");
+        let mut crystal = mob("end_crystal", 11);
+        crystal.pos = Vec3::new(37.5, 83., 0.5);
+        s.entities = vec![mob("ender_dragon", 2), crystal.clone()];
+        s.inventory.push(Some(Item::new("bow", 1)));
+        let order = hint("dragon").with("uuid", "2");
+        let mut policy = Endgame::default();
+        assert_eq!(
+            policy.next(&s, &w, &order).unwrap().0,
+            "combat.start_entity"
+        );
+        s.inventory.push(Some(Item::new("arrow", 12)));
+        assert_eq!(
+            policy.next(&s, &w, &order).unwrap().0,
+            "inventory.ensure_hotbar"
+        );
+        s.selected = 2;
+        let (t, a) = policy.next(&s, &w, &order).unwrap();
+        assert_eq!(t, "player.look");
+        s.yaw = a.f("yaw").unwrap() as f32;
+        s.pitch = a.f("pitch").unwrap() as f32;
+        assert!(s.pitch < crate::geom::look_angles(s.eye(), crystal.pos).1);
+        for _ in 0..3 {
+            let (t, a) = policy.next(&s, &w, &order).unwrap();
+            assert_eq!(t, "player.use_item_for");
+            assert_eq!(a.i("ticks"), Some(22));
+            s.tick += 25;
+            assert_eq!(policy.next(&s, &w, &order).unwrap().0, "game.get_state");
+            s.tick += 30;
+        }
+        assert_eq!(
+            policy.next(&s, &w, &order).unwrap().0,
+            "combat.start_entity"
+        );
+    }
+
+    #[test]
+    fn crystal_shots_refuse_close_protected_and_occluded_targets() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.inventory.push(Some(Item::new("bow", 1)));
+        s.inventory.push(Some(Item::new("arrow", 5)));
+        let mut c = mob("end_crystal", 9);
+        c.pos = Vec3::new(11., 65., 0.);
+        s.entities.push(c);
+        let mut policy = Endgame::default();
+        assert!(policy.crystals(&s, &w).is_none());
+        s.entities[0].pos = Vec3::new(31., 79., 0.5);
+        let mut other = mob("player", 13);
+        other.pos = s.entities[0].pos;
+        other.is_player = true;
+        s.entities.push(other);
+        assert!(policy.crystals(&s, &w).is_none());
+        s.entities.pop();
+        assert!(policy.crystals(&s, &w).is_some());
+        for y in 64..100 {
+            w.set(BlockPos::new(10, y, 0), "iron_bars");
+        }
+        assert!(policy.crystals(&s, &w).is_none());
     }
 
     #[test]
