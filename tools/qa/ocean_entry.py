@@ -5,7 +5,9 @@ python3 -B tools/qa/ocean_entry.py --audit ocean.jsonl
 
 A dry approach below the seabed is valid. Surface arrival at the predicted
 column is diagnostic only. A successful stop requires an actual stronghold
-piece below ocean water, independent of the horizontal prediction radius.
+piece below ocean water within the existing 128-block entry limit.
+The first sustained dry surface within the planner's 160 cardinal steps
+is diagnostic only. Neither a bank nor a surface arrival proves entry.
 """
 import argparse
 import math
@@ -26,15 +28,24 @@ CHECKS = [
     f"execute if predicate {PIECE} positioned ~ ~1 ~ if predicate {PIECE}",
     "execute if biome ~ 62 ~ #minecraft:is_ocean if block ~ 62 ~ water if block ~ 61 ~ water",
 ]
+BANK_STEPS = 160  # endgame/ocean.rs horizontal_work, integer X/Z cells
+ENTRY_RADIUS = 128  # Existing Euclidean bound on sampled room and final stop
 BRICKS = {"stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks",
           "infested_stone_bricks", "infested_mossy_stone_bricks", "infested_cracked_stone_bricks",
           "stone_brick_stairs", "stone_brick_slab", "end_portal_frame"}
 
 
+def bank_steps(player, target):
+    return sum(abs(math.floor(x) - math.floor(t)) for x, t in zip(player[::2], target))
+
+
 def dry(row):
     return (row["vehicleObserved"] is True and row["vehicle"] is None and row["vehicleId"] is None
+            and row["vehicleYaw"] is None
+            and (row.get("boat") is None or row["boat"].get("active") is False)
             and row["onGround"] is True and row["inWater"] is False and row["hazard"] is False
-            and type(row["air"]) is int and row["air"] >= 270 and row["health"] >= 10)
+            and type(row["air"]) is int and row["air"] >= 270
+            and type(row["health"]) in (float, int) and 10 <= row["health"] <= 20)
 
 
 def room(row):
@@ -49,6 +60,7 @@ def room(row):
         a, b, c = eye.point(block["pos"], 3)
         check(block["block"] in BRICKS and all(type(n) is int for n in (a, b, c))
               and max(abs(a-x), abs(c-z)) <= 2 and -2 <= b-y <= 3, "Invalid masonry sample")
+        check((a, b, c) not in marks, "Repeated masonry cell")
         marks.add((a, b, c))
     return (x, y-1, z) in marks and len(marks) >= 3
 
@@ -59,6 +71,7 @@ class Journey:
         self.ride = boat.Evidence("supplied")
         self.last = self.dry_since = None
         self.milestones = {}
+        self.bank_since = self.bank = None
 
     def observe(self, row):
         t = row["elapsed"]
@@ -69,7 +82,17 @@ class Journey:
         d = eye.remaining(pos, self.target)
         if d <= eye.RADIUS and pos[1] >= 60:
             self.milestones.setdefault("surfaceArrival", t)
-        if self.ride.best and d <= 128 and dry(row):
+        # Preserve the original milestone schema for trials in progress.
+        # This replayable diagnostic does not certify footing or tool wear.
+        steps = bank_steps(pos, self.target)
+        if self.ride.best and pos[1] >= 60 and steps <= BANK_STEPS and dry(row):
+            if self.bank_since is None or t - self.last > 1.5:
+                self.bank_since = t
+            if self.bank is None and t - self.bank_since >= 1:
+                self.bank = dict(elapsed=t, player=list(pos), cardinalSteps=steps)
+        else:
+            self.bank_since = None
+        if self.ride.best and d <= ENTRY_RADIUS and dry(row):
             if self.dry_since is None or t - self.last > 1.5:
                 self.dry_since = t
             if t - self.dry_since >= 1:
@@ -104,7 +127,7 @@ class Ocean(boat.trial_type("supplied")):
                    inWater="water=false" not in motion, boat=status.get("boat"),
                    hazard="lava=false" not in motion or "fire=false" not in motion,
                    **{k: adapter[k] for k in ("vehicleObserved", "vehicleId", "vehicle", "vehicleYaw")})
-        if dry(row) and row["player"][1] <= 54 and eye.remaining(row["player"], self.target) <= 128:
+        if dry(row) and row["player"][1] <= 54 and eye.remaining(row["player"], self.target) <= ENTRY_RADIUS:
             nearby = self.native("world.inspect_movement", radius=2)
             if nearby["feet"] == list(map(math.floor, row["player"])):
                 row["masonry"] = [dict(pos=b["pos"], block=b["block"])
@@ -121,7 +144,8 @@ class Ocean(boat.trial_type("supplied")):
             row = self.sample(True)
             row["elapsed"] = time.monotonic()-start
             hit = self.journey.observe(row)
-            eye.emit("ocean", **row, milestones=self.journey.milestones)
+            eye.emit("ocean", **row, milestones=self.journey.milestones,
+                     dryBank=self.journey.bank)
             if hit:
                 self.entry = row["player"]
                 return
@@ -131,7 +155,7 @@ class Ocean(boat.trial_type("supplied")):
     def validate_stop(self, target, player):
         # EyeLab cancelled the campaign. Continue the input audit through
         # five unassisted seconds before asking any server-side questions.
-        check(same_cell(player, self.entry) and eye.remaining(player, target) <= 128,
+        check(same_cell(player, self.entry) and eye.remaining(player, target) <= ENTRY_RADIUS,
               "Moved away from the observed room during cancellation")
         self.stop = player
         first = previous = None
@@ -178,15 +202,26 @@ def verify_membership(text, chat, player, stop):
 
 
 def validate_hold(row, seconds, stop):
-    check(room(row) and row["elapsed"] <= seconds
+    check(room(row) and type(row["elapsed"]) in (int, float)
+          and math.isfinite(row["elapsed"]) and row["elapsed"] <= seconds
           and same_cell(eye.point(row["observed"], 3), stop)
           and same_cell(row["player"], stop), "Lost safe room after cancellation")
 
 
 def audit_result(rows):
+    check(rows, "Missing ocean trial")
     trial = rows[0]
     check(trial["event"] == "trial" and trial["reach"] is True and trial["kit"] == Ocean.kit
-          and all(trial[k] == v for k,v in Ocean.header.items()), "Wrong ocean policy")
+          and all(type(v) is int for v in trial["kit"].values())
+          and trial["supplied"] is True and trial["creditsEligible"] is False
+          and type(trial["seconds"]) is int and trial["seconds"] > 0
+          and type(trial["maxError"]) in (int,float) and trial["maxError"] >= 0
+          and isinstance(trial["version"], str) and trial["version"].strip()
+          and isinstance(trial["seed"], str) and trial["seed"].isascii() and trial["seed"].isdecimal()
+          and 0 < int(trial["seed"]) < 2**63
+          and all(trial[k] == v for k,v in Ocean.header.items())
+          and all(type(trial["campaign"][k]) is type(v) for k,v in Ocean.policy.items()),
+          "Wrong ocean policy")
     freeze = next((i for i, row in enumerate(rows) if row["event"] == "frozen"), None)
     check(freeze and len(rows) > freeze+14, "Incomplete ocean evidence")
     stopped, *checks = rows[-7:-4]
@@ -204,15 +239,17 @@ def audit_result(rows):
               <= trial["seconds"], "Reordered ocean samples")
         candidate = journey.observe(row)
         check(row["milestones"] == journey.milestones, "Invalid progress evidence")
+        if "dryBank" in row:
+            check(row["dryBank"] == journey.bank, "Invalid bank evidence")
     check(candidate, "No dry entry after a mounted crossing")
     player = eye.point(stopped["player"], 3)
-    check(eye.remaining(player, score["target"]) == stopped["remaining"] <= 128
+    check(eye.remaining(player, score["target"]) == stopped["remaining"] <= ENTRY_RADIUS
           and same_cell(player, rows[-14]["player"]), "Unexpected stronghold")
     hold = rows[-13:-7]
     last = journey.last
     previous = None
     for row in hold:
-        check(row["event"] == "hold" and last <= row["elapsed"] and type(row.get("tick")) is int
+        check(row["event"] == "hold" and last < row["elapsed"] and type(row.get("tick")) is int
               and row["tick"] >= 0 and (previous is None or row["tick"]-previous >= 20),
               "Invalid survival evidence")
         previous = row["tick"]
@@ -222,7 +259,8 @@ def audit_result(rows):
     for text, row in zip(CHECKS, checks):
         check(row["command"] == text, "Wrong membership predicate")
         verify_membership(text, row["chat"], eye.point(row["player"], 3), player)
-    return dict(score, crossing=journey.ride.result(), milestones=journey.milestones,
+    return dict(score, case="ocean_entry", supplied=True, creditsEligible=False, kit=Ocean.kit,
+                crossing=journey.ride.result(), milestones=journey.milestones, dryBank=journey.bank,
                 entrySeconds=journey.last, survivedSeconds=last-hold[0]["elapsed"], player=player)
 
 

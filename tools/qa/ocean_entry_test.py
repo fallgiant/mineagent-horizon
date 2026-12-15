@@ -49,6 +49,54 @@ class Tests(unittest.TestCase):
                 r["player"]=[50,63,0]
         self.assertNotIn("surfaceArrival",ocean.audit_result(rows)["milestones"])
 
+    def test_bank_work_uses_floored_cells_and_never_scores_as_a_room(self):
+        for x, z, expected in [(-128, 0, 160), (-128.01, 0, 161), (122, 90, 180)]:
+            rows = log()
+            for row in rows[7:-13]:
+                row["milestones"].pop("surfaceArrival", None)
+                if row["elapsed"] in (6, 7):
+                    row["player"] = [x, 63, z]
+                if ocean.eye.remaining([x, 63, z], [32, 0]) > 128:
+                    if row["elapsed"] >= 31:
+                        row["milestones"]["dismounted"] = 31
+                    else:
+                        row["milestones"].pop("dismounted", None)
+            self.assertEqual(ocean.bank_steps([x,63,z], [32,0]), expected)
+            score = ocean.audit_result(rows)
+            self.assertIs(score["supplied"], True)
+            self.assertIs(score["creditsEligible"], False)
+            self.assertEqual(score["entrySeconds"], 31)
+            if expected <= 160:
+                self.assertEqual(score["dryBank"], dict(elapsed=7, player=[x,63,z], cardinalSteps=160))
+            else:
+                self.assertIsNone(score["dryBank"])
+            with self.assertRaises(RuntimeError):
+                ocean.audit_result(rows[:13])
+
+    def test_bank_evidence_is_recomputed_for_legacy_and_new_logs(self):
+        rows = log()
+        bank = ocean.audit_result(rows)["dryBank"]
+        for row in rows[7:-13]:
+            row["dryBank"] = bank if row["elapsed"] >= 7 else None
+        self.assertEqual(ocean.audit_result(rows)["dryBank"], bank)
+        rows[-14]["dryBank"] = dict(bank, cardinalSteps=160)
+        with self.assertRaises(RuntimeError):
+            ocean.audit_result(rows)
+
+    def test_malformed_policy_and_contradictory_hold_fail(self):
+        for index, fields in [
+                (0, dict(supplied=1)), (0, dict(creditsEligible=0)), (0, dict(seconds=float("inf"))),
+                (0, dict(kit=dict(ocean.Ocean.kit, oak_boat=True))),
+                (0, dict(campaign=dict(ocean.Ocean.policy, freshWorld=1))),
+                (0, dict(version="")), (0, dict(seed="0")), (-13, dict(health=21)),
+                (-13, dict(vehicleYaw=30)), (-12, dict(boat=dict(active=True))),
+                (-12, dict(elapsed=32)), (-11, dict(health=float("inf"))),
+                (-10, dict(masonry=foot(0,STOP)["masonry"]*2))]:
+            rows = log()
+            rows[index].update(fields)
+            with self.subTest(index=index,fields=fields), self.assertRaises(RuntimeError):
+                ocean.audit_result(rows)
+
     def test_incomplete_misleading_or_unhealthy_entry_fails(self):
         for index, changes in [(0,dict(kit=ocean.eye.KIT)),(7,dict(vehicleObserved=False)),
                 (-14,dict(player=[49,63,0])),(-14,dict(masonry=[])),(-14,dict(inWater=True)),
