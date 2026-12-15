@@ -1,0 +1,17 @@
+{"event": "hit", "tick": 145, "furnace": "-30 124 0", "job": "job-1", "response": {"chat": ["Applied 6.0 damage to CourseQA2"], "ok": true}}
+{"event": "sample", "tick": 153, "host": "container", "screen": null, "hp": 14, "dead": false, "active": true, "respawns": 0, "job": {"id": "job-1", "requestId": "mission-132-19-0", "startedAt": "2026-12-15T07:36:48.874Z", "state": "running", "tool": "furnace.smelt"}}
+{"event": "sample", "tick": 160, "host": "playing", "screen": null, "hp": 14, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 166, "host": "playing", "screen": null, "hp": 16, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 172, "host": "playing", "screen": null, "hp": 17, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 177, "host": "playing", "screen": null, "hp": 17, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 183, "host": "playing", "screen": null, "hp": 18, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 189, "host": "playing", "screen": null, "hp": 19, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 195, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 201, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 207, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 213, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 219, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 225, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 231, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "sample", "tick": 237, "host": "playing", "screen": null, "hp": 20, "dead": false, "active": true, "respawns": 0, "job": null}
+{"event": "verdict", "passed": true, "fixtureDamage": true, "instance": "mineagent-lab-2", "epoch": "3180034-1797320202522", "job": "job-1", "minHealth": 14, "closeTicks": 15, "survivedTicks": 77, "closeAttempts": 1}
