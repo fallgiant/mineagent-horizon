@@ -337,3 +337,5 @@ The [ten-source trial](results/deep-lake.jsonl) on 87fa2afa19bf recorded ten dis
 [Series 11 continued](results/series-11-milestones.jsonl) through ten obsidian in an unassisted world. Inventory samples first showed one at 3,966.98 seconds and ten at 4,062.27 seconds. Every pickup sample showed full health, full hunger and zero respawns. The bot still needed ignition supplies.
 
 [Series 11 ended as a failure](results/series-11-stop.jsonl). After smelting the ignition ingot, the bot repeated an idle gravel survey at step 149 for over 90 seconds. I terminated the run at 4,223.65 seconds. The client exited cleanly and the streak runner recorded a failed first attempt. A saved checkpoint can test recovery but cannot qualify for the streak.
+
+The [checkpoint replay](results/ignition-replay.jsonl) on 8f5268110d5f left the stalled stair and recorded gravel at 31.04 seconds, flint and steel at 90.61 seconds and the first Nether campaign sample at 104.28 seconds. The replay used the original survival inventory and terrain. The build change and restart disqualify it from the fresh streak.

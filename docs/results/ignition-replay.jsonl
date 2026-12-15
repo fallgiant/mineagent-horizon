@@ -1,0 +1,5 @@
+{"observed":"stair","resumed":true,"creditsEligible":false,"seconds":6.71,"dimension":"minecraft:overworld","position":[-1031,52,696],"steps":0,"health":20.0,"food":20,"respawns":0,"supplies":{"iron_ingot":1,"obsidian":10}}
+{"observed":"gravel","resumed":true,"creditsEligible":false,"seconds":31.04,"dimension":"minecraft:overworld","position":[-1059,62,691],"steps":1,"health":20.0,"food":20,"respawns":0,"supplies":{"gravel":1,"iron_ingot":1,"obsidian":10}}
+{"observed":"ignition","resumed":true,"creditsEligible":false,"seconds":90.61,"dimension":"minecraft:overworld","position":[-1044,64,690],"steps":5,"health":20.0,"food":20,"respawns":0,"supplies":{"flint_and_steel":1,"gravel":1,"obsidian":10}}
+{"observed":"build","resumed":true,"creditsEligible":false,"seconds":92.21,"dimension":"minecraft:overworld","position":[-1046,64,690],"steps":5,"health":20.0,"food":20,"respawns":0,"supplies":{"flint_and_steel":1,"gravel":1,"obsidian":9}}
+{"observed":"nether","resumed":true,"creditsEligible":false,"seconds":104.28,"dimension":"minecraft:the_nether","position":[-134,63,89],"steps":5,"health":20.0,"food":20,"respawns":0,"supplies":{"flint_and_steel":1,"gravel":1}}
