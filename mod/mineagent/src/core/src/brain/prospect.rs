@@ -262,7 +262,7 @@ pub(super) fn unvisited_route(
                     let approach = if descend { dist } else { dist.max(16) };
                     let rank = (
                         dist <= 36,
-                        bonus - old - approach - 2 * cuts,
+                        bonus - old - approach - 2 * i64::from(cuts),
                         -dist,
                         std::cmp::Reverse(p),
                     );
