@@ -114,6 +114,8 @@ fn feed(game: &Game<'_>) {
         mod_mineagent::feed::PlayerFrame {
             dimension: game.dim.id().to_string(),
             // The display clock may be overridden by local visual settings.
+            integrated: game.integrated.is_some(),
+            fleet_lab: game.integrated.as_ref().is_some_and(|server| server.world_name == "FleetLab"),
             day_time: game.world.day_time,
             can_sleep_now: game.bed_can_sleep_now(),
             sleeping_head: game.sleeping,

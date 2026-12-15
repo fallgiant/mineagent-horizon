@@ -128,6 +128,9 @@ pub struct Snapshot {
     pub screen_open: bool,
     pub screen: Option<String>,
     pub dimension: String,
+    /// From a fresh same-dimension client frame. Both default to false.
+    pub integrated: bool,
+    pub fleet_lab: bool,
     /// Unmodified level clock modulo 24,000. None on a stale or missing player frame.
     pub day_time: Option<u32>,
     /// Dimension and weather/time rule only. Does not check bed geometry or nearby mobs.
