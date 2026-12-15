@@ -414,6 +414,21 @@ impl Navigator {
         // A host crosshair sample may still point at the previous block
         // while the view turns. In particular never mine our own support
         // when aiming at the next step of a downwards staircase.
+        // A walk-through plant on the planned tread can intercept the
+        // downward pick ray. Clear only that exact cover on a permitted cut.
+        if let Some(Crosshair::Block { pos, .. }) = s.crosshair
+            && pos == b.up()
+            && self.settings.allow_break && s.on_ground
+            && self.moves.get(self.index).is_some_and(|m| m.kind == MoveKind::Descend
+                && m.to == b && m.breaks.contains(&b))
+            && !self.settings.no_break.iter().any(|r| r.contains(pos) || r.contains(b))
+            && world.block(pos).is_some_and(|v| v.breakable() && v.passable()
+                && matches!(v.id.as_str(), "leaf_litter" | "short_grass" | "wildflowers" | "pink_petals" | "fern"))
+        {
+            c.attack_hold = true;
+            self.pending_block = Some(Phase::Break(pos));
+            return;
+        }
         if matches!(s.crosshair, Some(Crosshair::Block {pos, ..}) if pos != b)
             || matches!(s.crosshair, Some(Crosshair::Entity {..})) {
             return;
@@ -691,6 +706,30 @@ mod tests {
         assert!(attempts > 0);
         assert_eq!(nav.blocks_placed, 0);
         assert!(matches!(nav.state, NavState::Failed(_)), "{}", nav.status());
+    }
+
+    #[test]
+    fn only_permitted_ground_cover_above_a_planned_cut_can_be_removed() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut snap = sim.snapshot();
+        let b = snap.feet().offset(1, -1, 0);
+        let mut nav = Navigator::default();
+        nav.settings.allow_break = true;
+        nav.moves.push(Move { from: snap.feet(), to: b, kind: MoveKind::Descend,
+            breaks: vec![b], cost: 1., sprint: false, place: None });
+        for (id, allowed, protected, expected) in [
+            ("leaf_litter", true, false, true), ("wildflowers", true, false, true),
+            ("wheat", true, false, false), ("fern", false, false, false),
+            ("leaf_litter", true, true, false),
+        ] {
+            sim.world.set(b.up(), id);
+            nav.settings.allow_break = allowed;
+            nav.settings.no_break = if protected { vec![Region::new(b.up(),b.up())] } else { vec![] };
+            snap.crosshair = Some(Crosshair::Block { pos: b.up(), face: [0,1,0] });
+            let mut c = Controls::idle();
+            nav.mine(&snap, &sim.world, b, &mut c);
+            assert_eq!(c.attack_hold, expected, "{id} {allowed} {protected}");
+        }
     }
 
     #[test]
