@@ -5,7 +5,7 @@ Repeat with --case gather and --case swim, then --audit FILE for each.
 Compare completed routes with --compare swim.jsonl supplied.jsonl or --compare swim.jsonl gather.jsonl.
 The total includes natural movement, provisioning, steering and landing delays.
 Gather requires a fresh recording with unmounted inventory and native event evidence.
-The audit certifies the first boat for this crossing. Older request-only logs cannot pass.
+The audit certifies each mounted boat separately. Older request-only logs cannot pass.
 """
 import argparse
 import json
@@ -30,12 +30,15 @@ def command(target):
 
 class Evidence:
     """Score one contiguous stretch. Mount changes and telemetry gaps break the chain."""
-    def __init__(self, case):
+    def __init__(self, case, provision=None):
         self.case = case
+        self.provision = provision
         self.first = self.last = self.best = None
         self.steps = 0
 
     def observe(self, row):
+        if self.provision is not None:
+            self.provision.observe(row)
         t = row["elapsed"]
         pos = eye.point(row["player"], 3)[::2]
         boat = row["boat"]
@@ -53,8 +56,8 @@ class Evidence:
                      and type(boat["id"]) is int and boat["id"] == ident
                      and type(yaw) in (int, float) and math.isfinite(yaw)
                      and isinstance(vehicle, str) and vehicle.removeprefix("minecraft:") in HULLS
-                     and (self.case != "gather" or (type(boat["gatheredRequests"]) is int
-                          and boat["gatheredRequests"] > 0)))
+                     and (self.case != "gather" or self.provision is not None
+                          or (type(boat["gatheredRequests"]) is int and boat["gatheredRequests"] > 0)))
         if not valid:
             self.last = None
             return
@@ -97,17 +100,20 @@ def history(trial, after, until):
 
 
 class Provision:
-    """Only certify a boat built before the first observed mount."""
+    """Each new vehicle consumes its own prior receipt. Reboarding that ID is free."""
     def __init__(self):
         self.cursor = None
         self.mined = set()
         self.logs = set()
         self.planks = {}
-        self.table = False
-        self.hull = self.mounted = None
+        self.tables = 0
+        self.spent = {}
+        self.pending = []
+        self.mounted = {}
+        self.request_count = None
 
     def capture(self, trial, state, row):
-        if self.mounted is None and row["vehicleId"] is None:
+        if row["vehicleId"] is None:
             cursor = state["cursor"]
             logs = [i["item"] for i in state["inventory"] if i["item"].endswith("_log")
                     and type(i["count"]) is int and i["count"] > 0]
@@ -115,16 +121,24 @@ class Provision:
                 events=list(history(trial, self.cursor, cursor)) if self.cursor is not None else [])
 
     def observe(self, row):
-        if self.mounted is not None:
-            check("provision" not in row, "Late provisioning evidence")
-            return
         check(row["vehicleObserved"] is True, "Unobserved vehicle before boarding")
-        if row["vehicleId"] is not None:
-            check("provision" not in row and type(row["vehicleId"]) is int and row["vehicleId"] > 0
-                  and self.hull is not None and row["vehicle"] == self.hull,
-                  "First mount lacks a matching pre-boarding boat receipt")
-            self.mounted = row["vehicleId"]
+        ident = row["vehicleId"]
+        if ident is not None:
+            check(type(ident) is int and ident > 0 and "provision" not in row, "Invalid mounted sample")
+            if ident not in self.mounted:
+                receipt = next((r for r in self.pending if r["item"] == row["vehicle"]), None)
+                check(receipt, "New vehicle lacks an unused pre-boarding boat receipt")
+                self.pending.remove(receipt)
+                self.mounted[ident] = dict(receipt, vehicleId=ident, beforeMount=self.cursor)
+            check(self.mounted[ident]["item"] == row["vehicle"], "Changed hull on an existing vehicle")
+            # A campaign may reset the counter before launch. It cannot
+            # harvest during the same uninterrupted mounted stretch.
+            count = row["boat"]["gatheredRequests"]
+            check(type(count) is int and count >= 0 and self.request_count in (None, (ident, count)),
+                  "Inconsistent provisioning counter while mounted")
+            self.request_count = (ident, count)
             return
+        self.request_count = None
         check(row["vehicle"] is None and "provision" in row, "Missing unmounted inventory evidence")
         sample = row["provision"]
         cursor = sample["cursor"]
@@ -149,7 +163,8 @@ class Provision:
                       and len(data["completed"]) == 1, "Incomplete workshop receipt")
                 item = data["completed"][0]
                 name, gain = item["item"], item["verifiedGain"]
-                check(type(gain) is int and gain > 0 and item["requestedGain"] == gain,
+                check(type(gain) is int and gain > 0 and type(item["requestedGain"]) is int
+                      and item["requestedGain"] == gain,
                       "Invalid workshop gain")
                 wood = name.removeprefix("minecraft:").removesuffix("_planks")
                 if wood in WOODS and name == f"minecraft:{wood}_planks":
@@ -157,27 +172,33 @@ class Provision:
                           "Missing independent harvest evidence")
                     self.planks[wood] = self.planks.get(wood, 0) + gain
                 elif name == "minecraft:crafting_table":
-                    check(gain == 1 and sum(self.planks.values()) >= 4, "Unverified table supplies")
-                    self.table = True
+                    self.tables += 1
+                    check(gain == 1 and self.available() >= 0, "Unverified table supplies")
                 elif name.endswith("_boat"):
                     species = name.removeprefix("minecraft:").removesuffix("_boat")
-                    check(gain == 1 and self.table and self.hull is None
+                    self.spent[species] = self.spent.get(species, 0) + 5
+                    check(gain == 1 and self.tables and self.available() >= 0
                           and f"minecraft:{species}_log" in self.logs
-                          and self.planks.get(species, 0) >= 5 and sum(self.planks.values()) >= 9,
+                          and self.planks.get(species, 0) >= self.spent[species],
                           "Unverified timber or boat supplies")
-                    self.hull = name
+                    self.pending.append(dict(item=name, craftEvent=self.cursor))
             else:
                 check(event["type"] == "other", "Unexpected provisioning event")
         check(self.cursor == cursor, "Missing provisioning events")
         if self.mined:
             self.logs.update(sample["logs"])
 
+    def available(self):
+        # Tables accept mixed planks. Reserve each boat's five matching planks
+        # separately so the same nine planks can never pay for two hulls.
+        return sum(self.planks.values()) - 4 * self.tables - sum(self.spent.values())
+
     def verify(self, crossing):
-        check(self.mounted is not None and self.mounted == crossing["vehicleId"]
-              and self.hull == crossing["vehicle"], "Crossing used a different boat")
+        receipt = self.mounted.get(crossing["vehicleId"])
+        check(receipt and receipt["item"] == crossing["vehicle"], "Crossing used an unverified boat")
         return dict(distinctMinedBlocks=len(self.mined), observedLogs=sorted(self.logs),
-                    plankGains=self.planks, craftedTable=self.table, craftedBoat=self.hull,
-                    lastUnmountedCursor=self.cursor, firstVehicleId=self.mounted)
+                    plankGains=self.planks, craftedTable=bool(self.tables), craftedBoat=receipt["item"],
+                    boats=list(self.mounted.values()), crossingCraftEvent=receipt["craftEvent"])
 
 
 def trial_type(case):
@@ -192,8 +213,8 @@ def trial_type(case):
 
         def __init__(self, *args):
             super().__init__(*args)
-            self.evidence = Evidence(case)
             self.provision = Provision() if case == "gather" else None
+            self.evidence = Evidence(case, self.provision)
             self.next_sample = 0
 
         def travel_sample(self, state, status, elapsed):
@@ -209,7 +230,6 @@ def trial_type(case):
                           **{k: adapter[k] for k in ("vehicleObserved", "vehicle", "vehicleId", "vehicleYaw")})
             if self.provision:
                 self.provision.capture(self, state, fields)
-                self.provision.observe(fields)
             eye.emit("water", **fields)
             self.evidence.observe(fields)
 
@@ -231,8 +251,8 @@ def audit_result(rows):
     cls = trial_type(case)
     check(trial.get("reach") is True and all(trial[k] == v for k, v in cls.header.items()),
           "Wrong trial policy")
-    evidence = Evidence(case)
     provision = Provision() if case == "gather" else None
+    evidence = Evidence(case, provision)
     base = []
     frozen = last = arrival = None
     for row in rows:
@@ -240,8 +260,6 @@ def audit_result(rows):
         if event == "water":
             check(frozen and not arrival and last <= row["elapsed"] <= trial["seconds"],
                   "Invalid water sample ordering")
-            if provision:
-                provision.observe(row)
             evidence.observe(row)
             last = row["elapsed"]
             continue

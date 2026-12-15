@@ -181,6 +181,52 @@ class BoatTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 list(lab.history(trial, 10, 11))
 
+    def test_two_boats_require_two_receipts_and_separate_planks(self):
+        rows = records("gather")
+        for row in rows[11:15]:
+            row["boat"]["gatheredRequests"] = 0  # Real boat3 cleared this before launch.
+        self.assertEqual(lab.audit_result(rows)["provision"]["crossingCraftEvent"], 18)
+        second = deepcopy(rows[11:15])
+        for i,row in enumerate(second):
+            row.update(vehicleId=42, elapsed=6+i, player=[5*i, 63, 0])
+            row["boat"]["id"] = 42
+        land = deepcopy(rows[9])
+        land["elapsed"] = 5.5
+        events = [deepcopy(rows[9]["provision"]["events"][0]),
+                  deepcopy(rows[10]["provision"]["events"][0]),
+                  deepcopy(rows[10]["provision"]["events"][-1])]
+        events[0]["data"]["pos"] = [30,64,0]
+        for i,event in enumerate(events):
+            event["id"] = 19+i
+        land["provision"].update(cursor=21, events=events)
+        rows[15:15] = [land, *second]
+        rows[-7]["elapsed"] = 11
+        rows[-5]["crossing"].update(vehicleId=42, blocks=15)
+        score = lab.audit_result(rows)
+        self.assertEqual(score["provision"]["crossingCraftEvent"], 21)
+        self.assertEqual([m["vehicleId"] for m in score["provision"]["boats"]], [8,42])
+        self.assertEqual(score["crossing"]["blocks"],15)
+        for i in range(3):
+            changed = deepcopy(rows)
+            changed[15]["provision"]["events"][i]["type"] = "other"
+            with self.subTest(missing=i), self.assertRaises(RuntimeError):
+                lab.audit_result(changed)
+        with self.assertRaises(RuntimeError):
+            lab.audit_result(rows[:15]+rows[16:])
+
+    def test_same_id_can_be_reboarded_without_reusing_receipt_for_new_id(self):
+        p = lab.Provision()
+        for row in preboarding() + [sample(2,8)]:
+            p.observe(row)
+        land = preboarding()[0]
+        land["provision"]["cursor"] = 18
+        p.observe(land)
+        p.observe(sample(3,8))
+        self.assertEqual(len(p.mounted),1)
+        p.observe(land)
+        with self.assertRaises(RuntimeError):
+            p.observe(dict(sample(4,10),vehicleId=9))
+
     def test_only_compare_matching_swim_and_boat_routes(self):
         swim, boat = records("swim"), records("supplied")
         swim[-7]["elapsed"] += 2
