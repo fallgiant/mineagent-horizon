@@ -15,6 +15,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod bed_stock;
+pub(crate) mod obsidian;
 pub(crate) mod deep_supply;
 pub(crate) mod fleece;
 
@@ -482,7 +483,10 @@ impl<'a> Survey<'a> {
             }
             routes += 1;
             let below = p.x == feet.x && p.z == feet.z && p.y < feet.y;
-            let accessible = if below { self.side_stance(p, id) } else { self.accessible(p) };
+            let cooled = self.pinned && id == "obsidian";
+            let accessible = if cooled {
+                obsidian::reachable(self.s, self.world, p)
+            } else if below { self.side_stance(p, id) } else { self.accessible(p) };
             if !accessible {
                 continue;
             }
@@ -505,8 +509,10 @@ impl<'a> Survey<'a> {
             )
             .with("observedAt", p.arr())
             .with("dimension", self.s.dimension.as_str());
-            if capped {
+            if cooled || capped {
                 step.set("noTerrainEdits", true);
+            }
+            if capped {
                 step.set("gravelCap", true);
             }
             return step;

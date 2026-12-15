@@ -1,5 +1,6 @@
 use super::*;
 use crate::interact::exposed_hit;
+use crate::progression::obsidian;
 use crate::path::moves::Region;
 use crate::snapshot::Crosshair;
 use std::collections::HashSet;
@@ -406,17 +407,25 @@ impl Brain {
         let low_timber = block.as_ref().is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"));
         let low_stone = block.is_some_and(|b| matches!(b.id.as_str(),
             "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate" | "blackstone"));
+        // Water or a neighboring dig can expose lava during the long
+        // break animation. Never rely on the original survey alone.
+        let cooled = self.mission.is_some() && world.block(t).is_some_and(|b| b.id == "obsidian");
+        if cooled && !obsidian::safe(world, t) {
+            return self.reject_mine_target(t, "obsidian lost its dry pickup floor");
+        }
         let needs_step = low_timber || low_stone;
+        let at_stance = if cooled { obsidian::stance(world,t,s.feet()) }
+            else { !needs_step || pickup_reach(world,t,s.feet()) };
         // The feet cell can match the single valid quarry stance several
         // ticks before the descending player's box lands. Do not prune it
         // as an already visited failure, or keep driving over the far edge.
         // The ordinary approach watchdog still bounds an unconfirmed landing.
-        if low_stone && !s.on_ground && s.vel.y <= 0. && pickup_reach(world, t, s.feet())
+        if (low_stone || cooled) && !s.on_ground && s.vel.y <= 0. && at_stance
         {
             return Controls::idle();
         }
         if !walking_to_stance
-            && (!needs_step || pickup_reach(world, t, s.feet()))
+            && at_stance
             && s.on_ground
             && support != t
             && world.block(support).is_some_and(|b| b.standable())
@@ -487,10 +496,18 @@ impl Brain {
             let mut settings = self.nav.settings.clone();
             let mut goals = match self.nav.goal.take() {
                 Some(Goal::Any(previous)) => previous,
+                _ if cooled => obsidian::goals(world, t),
                 _ if low_stone => quarry_stances(world, t, &settings),
                 _ if low_timber => pickup_stances(world, t, settings.allow_break),
                 _ => stances(world, t, settings.allow_break),
             };
+            if cooled {
+                settings.allow_break = false;
+                settings.allow_place = false;
+                settings.allow_sprint = false;
+                settings.max_fall = 1;
+                goals.retain(|g| matches!(g, Goal::Block(p) if obsidian::stance(world,t,*p)));
+            }
             if needs_step {
                 settings.max_fall = 1;
                 settings.allow_place = false;
@@ -561,6 +578,39 @@ mod tests {
         assert!(sim.world.block(t).unwrap().is_air(), "{:?} {}", sim.pos, b.nav.status());
         assert_eq!(sim.broken, 1);
         assert!(b.events.events.iter().any(|e| e.kind == "mine_completed"));
+    }
+
+    #[test]
+    fn mission_steps_off_the_final_obsidian_and_stops_on_substrate_change() {
+        let mut sim = Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
+        let t = sim.snapshot().feet().down();
+        sim.world.set(t,"obsidian");
+        sim.give(0, "diamond_pickaxe", 1);
+        sim.give(1, "obsidian", 9);
+        let mut b = Brain::new("test","epoch".into());
+        let args = Json::obj().with("goal","resource").with("item","obsidian")
+            .with("count",10).with("allowBreak",true).with("allowPlace",true).with("pinnedGather",true);
+        let s=sim.snapshot();
+        b.mission_start(&args,&s,&sim.world);
+        b.mission_tick(&s,&sim.world);
+        assert!(matches!(b.nav_task,Some(NavTask::Mine{target:Some(p),..}) if p==t));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        for _ in 0..100 {
+            let s=sim.snapshot();
+            let c=b.navigate(&s,&sim.world);
+            if c.attack_hold {
+                assert_ne!(s.feet().down(),t);
+                assert!(matches!(s.crosshair,Some(Crosshair::Block {pos,..}) if pos==t));
+                sim.apply(&c);
+                sim.world.set(t.down(),"lava");
+                assert!(!b.navigate(&sim.snapshot(),&sim.world).attack_hold);
+                assert!(b.nav_task.is_none());
+                assert_eq!(sim.broken,0);
+                return;
+            }
+            sim.apply(&c);
+        }
+        panic!("no dry side approach at {:?} {}",sim.pos,b.nav.status());
     }
 
     #[test]
