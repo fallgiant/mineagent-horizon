@@ -381,6 +381,10 @@ impl Combat {
             self.nav.stop();
             return Some(special);
         }
+        let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
+        let withdraw = self
+            .motion
+            .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some());
         let eye = s.eye();
         let reach = if s.entity_reach > 0.0 { s.entity_reach } else { 3.0 };
         let bbox = target.aabb();
@@ -402,7 +406,7 @@ impl Combat {
             self.movement = "turning";
             c.use_hold = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
             if target.is_player && distance < 5. && !s.gliding && !s.in_water {
-                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, s.health <= 6.);
+                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, withdraw);
                 c.sprint = false;
             }
             return Some(c);
@@ -453,7 +457,7 @@ impl Combat {
             self.state = "lowering_shield";
             self.movement = "hold_range";
             if target.is_player && !s.gliding && !s.in_water {
-                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, s.health <= 6.);
+                self.movement = self.motion.steer(s, &target, world, &mut c, self.tactics.mode, withdraw);
             }
             return Some(c);
         }
@@ -562,9 +566,8 @@ impl Combat {
         let separation = s.pos.horizontal().distance(target.pos.horizontal());
         let height = target.pos.y - s.pos.y;
         let spacing = pursuit_spacing(reach, target.is_player);
-        let retreat = target.fuse_lit
-            || (target.short_kind() == "creeper" && separation < 3.25 && !attack_now)
-            || (s.health <= 6.0 && separation < 6.0);
+        let retreat =
+            target.fuse_lit || (target.short_kind() == "creeper" && separation < 3.25 && !attack_now) || (withdraw && separation < 6.0);
         let chase = direct_chase(separation, line_of_sight(world, eye, target.eye()), height);
         if target.is_player && !s.in_water && !s.gliding && (retreat || footwork::diving(s, &target) || (chase && separation < 12.)) {
             self.nav.stop();

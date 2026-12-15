@@ -6,6 +6,8 @@ pub(super) struct Motion {
     last: Option<(u64, Vec3, Option<f32>)>,
     velocity: Vec3,
     hurt_at: Option<u64>,
+    close_out: bool,
+    reset_at: Option<u64>,
     side: f32,
     until: u64,
 }
@@ -54,6 +56,33 @@ impl Motion {
         t.vel = v;
     }
 
+    // A mirrored duel cannot progress if both players back away at the
+    // same HP threshold. Only a specific fight order permits recommitting.
+    // When the server hides other players' health, take a short reset first.
+    pub fn withdraw(&mut self, s: &Snapshot, t: &EntityInfo, ordered: bool, can_heal: bool) -> bool {
+        self.close_out = false;
+        if s.health > 6. {
+            self.reset_at = None;
+            return false;
+        }
+        if !ordered
+            || !t.is_player
+            || can_heal
+            || s.entities
+                .iter()
+                .any(|e| e.alive && e.id != t.id && (e.hostile || e.fuse_lit || e.targeting_me) && e.pos.distance_sqr(s.pos) < 36.)
+        {
+            self.reset_at = None;
+            return true;
+        }
+        let at = *self.reset_at.get_or_insert(s.tick);
+        self.close_out = match t.health {
+            Some(hp) => hp <= s.health + s.absorption + 1.5,
+            None => s.tick.saturating_sub(at) >= 18,
+        };
+        !self.close_out
+    }
+
     pub fn pressing(&self, tick: u64) -> bool {
         self.hurt_at.is_some_and(|at| tick.saturating_sub(at) < 7)
     }
@@ -77,6 +106,8 @@ impl Motion {
             gap.length().clamp(8., 20.)
         } else if retreat || descending {
             6.5
+        } else if self.close_out && s.attack_strength >= 0.7 {
+            reach - 0.65
         } else if t.blocking {
             reach - 0.85
         } else if charging || exposed {

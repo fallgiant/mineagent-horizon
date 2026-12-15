@@ -261,6 +261,27 @@ impl Tactics {
         Some(c)
     }
 
+    pub fn meal_slot(s: &Snapshot) -> Option<usize> {
+        (0..36)
+            .filter_map(|idx| {
+                let it = s.item(idx)?;
+                if it.count == 0 {
+                    return None;
+                }
+                let (nutrition, saturation) = inventory::food_value(&it.id)?;
+                let priority = match it.short() {
+                    "enchanted_golden_apple" if s.health <= 6. => 100,
+                    "golden_apple" if s.health <= 12. => 90,
+                    "enchanted_golden_apple" | "golden_apple" | "chicken" => return None,
+                    _ if s.food >= 18 => return None,
+                    _ => nutrition + saturation as u32,
+                };
+                Some((idx, priority))
+            })
+            .max_by_key(|(_, p)| *p)
+            .map(|(idx, _)| idx)
+    }
+
     // Recovery owns a bounded use window. An item count change is the only
     // success signal. A hotbar switch or a new close threat cancels the attempt.
     fn recover(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> Option<Controls> {
@@ -296,20 +317,7 @@ impl Tactics {
             if gap < 6. || (s.health > 12. && s.food > 6) || s.using_item {
                 return None;
             }
-            let (slot, _) = (0..36)
-                .filter_map(|idx| {
-                    let it = s.item(idx)?;
-                    let (nutrition, saturation) = inventory::food_value(&it.id)?;
-                    let priority = match it.short() {
-                        "enchanted_golden_apple" if s.health <= 6. => 100,
-                        "golden_apple" if s.health <= 12. => 90,
-                        "enchanted_golden_apple" | "golden_apple" | "chicken" => return None,
-                        _ if s.food >= 18 => return None,
-                        _ => nutrition + saturation as u32,
-                    };
-                    Some((idx, priority))
-                })
-                .max_by_key(|(_, p)| *p)?;
+            let slot = Self::meal_slot(s)?;
             self.action = "prepare_food";
             if !select(s, &mut c, slot) {
                 return Some(c);
@@ -1212,6 +1220,81 @@ mod tests {
             assert!(c.yaw.unwrap() < 0.);
             let ray = view_vector(c.yaw.unwrap(), c.pitch.unwrap());
             assert!(sim.entities[0].aabb().ray_hit(sim.snapshot().eye(), ray).is_some_and(|d| d <= 3.));
+        }
+    }
+    #[test]
+    fn mirrored_low_health_duels_return_to_contact_when_no_healing_is_available() {
+        for mode in ["legit", "insane"] {
+            for hp in [Some(4.88), None] {
+                let (mut a, mut one) = setup(5.8);
+                let (mut b, mut two) = setup(5.8);
+                b.pos = a.entities[0].pos;
+                b.yaw = 180.;
+                for (sim, bot) in [(&mut a, &mut one), (&mut b, &mut two)] {
+                    sim.health = 4.88;
+                    sim.give(0, "diamond_sword", 1);
+                    sim.entities[0].is_player = true;
+                    sim.entities[0].kind = "minecraft:player".into();
+                    sim.entities[0].name = Some("DuelQA".into());
+                    sim.entities[0].health = hp;
+                    bot.order.as_mut().unwrap().target = TargetSpec::Player("DuelQA".into());
+                    bot.configure(Some(mode), Some("sword")).unwrap();
+                }
+                for _ in 0..100 {
+                    a.entities[0].pos = b.pos;
+                    b.entities[0].pos = a.pos;
+                    let c1 = step(&mut one, &a);
+                    let c2 = step(&mut two, &b);
+                    a.apply(&c1);
+                    b.apply(&c2);
+                    if !a.attacks.is_empty() && !b.attacks.is_empty() {
+                        break;
+                    }
+                }
+                for sim in [&a, &b] {
+                    assert!(
+                        sim.attacks.iter().any(|(_, target)| *target == Some(1)),
+                        "{mode} {hp:?}: {:?} at {:?} {:?}",
+                        sim.attacks,
+                        a.pos,
+                        b.pos
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn food_stronger_targets_and_extra_hostiles_still_warrant_a_reset() {
+        for mode in ["legit", "insane"] {
+            for reason in ["food", "stronger", "mob", "self_defense"] {
+                let (mut sim, mut bot) = setup(4.);
+                sim.health = 4.88;
+                sim.give(0, "diamond_sword", 1);
+                sim.entities[0].is_player = true;
+                sim.entities[0].health = Some(4.88);
+                bot.configure(Some(mode), Some("sword")).unwrap();
+                match reason {
+                    "food" => sim.give(3, "golden_apple", 1),
+                    "stronger" => sim.entities[0].health = Some(16.),
+                    "mob" => sim.entities.push(EntityInfo {
+                        id: 2,
+                        hostile: true,
+                        alive: true,
+                        pos: sim.pos.add(Vec3::new(2., 0., 1.)),
+                        ..Default::default()
+                    }),
+                    _ => {
+                        bot.stop_all("test");
+                        sim.entities[0].targeting_me = true;
+                    }
+                }
+                let mut s = sim.snapshot();
+                if reason == "self_defense" {
+                    s.attacker = Some(1);
+                }
+                let c = bot.tick(&s, &sim.world, &TrustAlice).unwrap();
+                assert!(c.forward < 0. && !c.attack_click, "{mode} {reason}");
+            }
         }
     }
 }
