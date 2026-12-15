@@ -231,3 +231,9 @@ The [island crossing log](results/boat-recovery/island-reuse.jsonl) records a su
 ```sh
 python3 -B tools/qa/voyage.py --audit-reuse docs/results/boat-recovery/island-reuse.jsonl
 ```
+
+The [six-step shoreline test](results/stronghold/bank-seam.jsonl) on 23ddb06d1581 passed on a supplied dirt-over-stone shelf. The client solved the target from two throws in 18.56 seconds with zero horizontal error, then descended six adjacent treads in 18.81 seconds. After cancellation the server confirmed headroom and support on every step and the final player position. This exercise stops at Y164 and gives no credit for finding the portal room.
+
+```sh
+python3 -B tools/qa/bank_descent_lab.py --seam --audit docs/results/stronghold/bank-seam.jsonl
+```
