@@ -1719,6 +1719,16 @@ impl<'a> Survey<'a> {
             .with("seekLake", true)
     }
 
+    fn lake_ignition(&mut self) -> Json {
+        // Keep the reserved ingot while a bounded survey looks for gravel.
+        let ignition = self.need("flint_and_steel", 1);
+        if ignition.s("kind") == Some("scout") {
+            ignition.with("seekLake", true)
+        } else {
+            ignition
+        }
+    }
+
     // Avoid a diamond detour only when the local bank offers enough sources.
     // Take water opportunistically on the approach, before reaching the lake.
     fn direct_frame(&mut self) -> Option<Json> {
@@ -1736,10 +1746,22 @@ impl<'a> Survey<'a> {
             // A navigation handoff can land between jumping and touching
             // down. Casting needs dry footing, but a temporary loss of it
             // must not turn a funded lake survey into a diamond-pick bill.
-            return (searching && !s.gliding && s.vehicle.is_none()
-                && buckets >= needed
-                && s.count("flint_and_steel") > 0
-                && crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS)
+            if !searching || s.gliding || s.vehicle.is_some() || s.count("iron_ingot") < self.lake_iron() {
+                return None;
+            }
+            // A furnace pickup can finish between ground contacts. The
+            // ingots already fund the missing kit, even if none of it has
+            // been crafted. Never start a bucket interaction while moving
+            // through water, or place a workstation there.
+            if !s.in_water {
+                if buckets < needed {
+                    return Some(self.need("bucket", buckets + 1));
+                }
+                if s.count("flint_and_steel") == 0 {
+                    return Some(self.lake_ignition());
+                }
+            }
+            return (crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS)
                 .then(|| Self::lake_scout(water));
         }
         if searching && s.count("iron_ingot") < self.lake_iron() {
@@ -1777,13 +1799,7 @@ impl<'a> Survey<'a> {
         }
         if searching {
             if s.count("flint_and_steel") == 0 {
-                let ignition = self.need("flint_and_steel", 1);
-                // Look for gravel on the bounded surface route if none is
-                // accessible here. Keep the reserved ingot until it drops.
-                if ignition.s("kind") != Some("scout") {
-                    return Some(ignition);
-                }
-                return Some(ignition.with("seekLake", true));
+                return Some(self.lake_ignition());
             }
             if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
                 return Some(Self::lake_scout(water));
@@ -3016,6 +3032,87 @@ mod tests {
         assert_eq!(go(&s,&w,a.clone().with("surveyLakes", false)).s("stage"),Some("iron"));
         s.fall_distance = 6.;
         assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("escape"));
+    }
+
+    #[test]
+    fn airborne_furnace_pickup_preserves_iron_for_each_unmade_lake_component() {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1),
+            ("stone_axe", 1),
+            ("shield", 1),
+            ("iron_chestplate", 1),
+            ("cooked_beef", 2),
+            ("iron_ingot", 7),
+            ("stick", 2),
+            ("acacia_planks", 2),
+            ("cobblestone", 64),
+            ("crafting_table", 1),
+            ("furnace", 1),
+        ]);
+        s.inventory[0].as_mut().unwrap().damage = 18;
+        s.recipes = vec![
+            recipe(
+                "bucket",
+                1,
+                &["iron_ingot", "iron_ingot", "iron_ingot"],
+                3,
+                2,
+            ),
+            recipe(
+                "iron_pickaxe",
+                1,
+                &["iron_ingot", "iron_ingot", "iron_ingot", "stick", "stick"],
+                3,
+                3,
+            ),
+            recipe("flint_and_steel", 1, &["iron_ingot", "flint"], 0, 0),
+        ]
+        .into();
+        let a = mining("dragon")
+            .with("freshWorld", true)
+            .with("fastStart", true)
+            .with("surveyLakes", true);
+        let w = GridWorld::flat();
+        for ground in [false, true] {
+            s.on_ground = ground;
+            for made in 0..=2 {
+                s.inventory[5] = Some(Item::new("iron_ingot", 7 - 3 * made));
+                s.inventory[11] = (made > 0).then(|| Item::new("bucket", made));
+                s.inventory[12] = (made == 2).then(|| Item::new("flint", 1));
+                let plan = go(&s, &w, a.clone());
+                let target = if made == 2 {
+                    "minecraft:flint_and_steel"
+                } else {
+                    "minecraft:bucket"
+                };
+                assert_eq!(
+                    next(&plan).get("arguments").and_then(|j| j.s("item")),
+                    Some(target),
+                    "{plan}"
+                );
+            }
+        }
+        s.on_ground = false;
+        s.inventory[12] = None;
+        let gravel = go(&s, &w, a.clone());
+        assert_eq!(next(&gravel).b("seekLake"), Some(true), "{gravel}");
+        assert_eq!(
+            next(&gravel).get("lookFor"),
+            Some(&Json::from(vec!["gravel"]))
+        );
+        s.inventory[11] = None;
+        s.inventory[5] = Some(Item::new("iron_ingot", 6));
+        assert_eq!(go(&s, &w, a.clone()).s("stage"), Some("iron"));
+        s.inventory[5] = Some(Item::new("iron_ingot", 7));
+        assert_eq!(
+            go(&s, &w, a.clone().with("surveyLakes", false)).s("stage"),
+            Some("iron")
+        );
+        s.in_water = true;
+        let swimming = go(&s, &w, a);
+        assert_eq!(next(&swimming).b("seekLake"), Some(true), "{swimming}");
+        assert!(next(&swimming).get("tool").is_none());
+        assert!(next(&swimming).get("operation").is_none());
     }
 
     #[test]
