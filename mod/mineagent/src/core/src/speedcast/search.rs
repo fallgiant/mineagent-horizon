@@ -126,6 +126,53 @@ pub(super) struct Memory {
     failed: VecDeque<(BlockPos, u64, bool)>,
 }
 impl Speedcast {
+    // A diamond pick can harvest a shallow cooled edge even when a
+    // lake is too small for a mould. Preview the actual bucket policy
+    // from a dry stance before sending the player towards the source.
+    pub(crate) fn mining_bank(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        if !safe(s) || !s.on_ground || s.in_water || s.screen_open {
+            return None;
+        }
+        let water = s.count("water_bucket") == 0;
+        if water && s.count("bucket") == 0 {
+            return None;
+        }
+        let w = &Survey {
+            world,
+            seen: RefCell::new(HashMap::new()),
+        };
+        let mut tested = 0;
+        for p in leads(s, w, water) {
+            if !visible(s, w, p) || !water && !solid(w, p.down()) {
+                continue;
+            }
+            for d in DIR {
+                let bank = p.offset(d.0, 1, d.1);
+                let at = if water {
+                    bank
+                } else {
+                    bank.offset(d.0, 0, d.1)
+                };
+                if at == s.feet() || !clean_bank(s, w, bank, d) {
+                    continue;
+                }
+                let Some(leg) = dry_route(s, w, at) else {
+                    continue;
+                };
+                tested += 1;
+                let mut arrival = s.clone();
+                arrival.pos = at.bottom_center();
+                if crate::portal::casting_hint(&arrival, w).is_some() {
+                    return Some(leg);
+                }
+                if tested >= 4 {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
             return None;
@@ -392,6 +439,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn mining_bank_uses_a_shallow_edge_without_a_spare_bucket() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "water_bucket", 1);
+        let p = BlockPos::new(16, 63, 0);
+        sim.world.set(p, "lava");
+        for dx in [-2, -1] {
+            sim.world.set(p.offset(dx, 0, 0), "lava");
+            sim.world.set(p.offset(dx, -1, 0), "lava");
+        }
+        let stance = Speedcast::mining_bank(&sim.snapshot(), &sim.world).unwrap();
+        assert!(stance.dist_sqr(p) <= 5);
+        sim.world.set(p.down(), "lava");
+        assert_eq!(Speedcast::mining_bank(&sim.snapshot(), &sim.world), None);
+        sim.world.set(p, "water");
+        sim.give(0, "bucket", 1);
+        assert!(Speedcast::mining_bank(&sim.snapshot(), &sim.world).is_some());
+    }
+
     #[test]
     fn distant_cardinal_banks_lead_to_the_local_casting_planner() {
         for d in DIR {

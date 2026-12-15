@@ -1025,7 +1025,13 @@ impl Brain {
                 .as_ref()
                 .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
                 .map(|(_, p)| *p);
-            if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
+            if ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))
+                && c.stationary_surveys < 2
+                && let Some(p) = crate::speedcast::Speedcast::mining_bank(s,w)
+            {
+                goal = Goal::Block(p);
+                strategy = "approach_bank";
+            } else if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
                 .or_else(|| (c.stationary_surveys < 2 && (exit.is_some() || origin.y < 48 || buried(w, origin)))
                     .then(|| open_ascent(s, w, exit)).flatten())
             {
