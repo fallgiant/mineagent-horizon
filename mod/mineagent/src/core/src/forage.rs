@@ -15,6 +15,9 @@ type Action = (String, Json);
 #[derive(Default)]
 pub struct Forage {
     source: Option<Source>,
+    surveys: std::collections::VecDeque<BlockPos>,
+    survey_dimension: String,
+    last_choice: Option<BlockPos>,
 }
 
 struct Source {
@@ -24,6 +27,7 @@ struct Source {
     animal: Option<String>,
     old_drops: Vec<i32>,
     attempts: u8,
+    uses: u8,
 }
 
 fn coords(p: BlockPos) -> Json {
@@ -277,6 +281,126 @@ fn berries(s: &Snapshot, w: &dyn BlockView, skip: Option<BlockPos>) -> Option<(B
 }
 
 impl Forage {
+    /// Keep moving out of a depleted patch even when nearby hills repeatedly
+    /// invalidate the preferred bearing. Only record actual survey positions.
+    pub(crate) fn frontier(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        heading: u32,
+        span: f64,
+        exit: Option<BlockPos>,
+    ) -> Option<BlockPos> {
+        let origin = s.feet();
+        if !s.in_world
+            || s.dead
+            || !s.pos.is_finite()
+            || !s.on_ground
+            || exit.is_some()
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || !safe(w, origin)
+        {
+            return None;
+        }
+        if self.survey_dimension != s.dimension {
+            self.survey_dimension.clone_from(&s.dimension);
+            self.surveys.clear();
+            self.last_choice = None;
+        }
+        if self.surveys.back().is_none_or(|p| p.dist_sqr(origin) > 4) {
+            self.surveys.push_back(origin);
+            if self.surveys.len() > 64 {
+                self.surveys.pop_front();
+            }
+        }
+        // A remote herd gives a useful bearing. This only selects a survey
+        // position. A fresh hunt decision still checks every target and route.
+        let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
+        let herd = s
+            .entities
+            .iter()
+            .filter(|e| {
+                prey(e, can_cook).is_some()
+                    && e.pos.distance_sqr(s.pos) <= 80. * 80.
+                    && (e.pos.y - s.pos.y).abs() < 15.
+                    && !near_threat(s, e.pos)
+                    && !s.players.iter().any(|(id, _)| same_id(id, &e.uuid))
+            })
+            .min_by_key(|e| e.pos.block().dist_sqr(origin))
+            .map(|e| e.pos);
+        let heading_angle = heading as f64 * 0.095;
+        let mut candidates = Vec::new();
+        for i in 0..16 {
+            let angle = heading_angle + i as f64 * std::f64::consts::TAU / 16.;
+            for r in [span.min(16.), span.min(9.)] {
+                let dx = (angle.cos() * r).round() as i32;
+                let dz = (angle.sin() * r).round() as i32;
+                for dy in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7] {
+                    let p = origin.offset(dx, dy, dz);
+                    if !safe(w, p) || near_threat(s, p.center()) || self.last_choice == Some(p) {
+                        continue;
+                    }
+                    let Some(floor) = w.block(p.down()) else {
+                        continue;
+                    };
+                    // Stay on natural land. A roof of solid rock distinguishes
+                    // a cave from spruce branches in the observed taiga.
+                    if floor.falls
+                        || floor.id.ends_with("_leaves")
+                        || (2..=7).any(|y| {
+                            w.block(p.offset(0, y, 0)).is_none_or(|b| {
+                                matches!(
+                                    b.id.as_str(),
+                                    "stone"
+                                        | "granite"
+                                        | "diorite"
+                                        | "andesite"
+                                        | "deepslate"
+                                        | "tuff"
+                                        | "dirt"
+                                        | "grass_block"
+                                        | "podzol"
+                                )
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                    let d = p.bottom_center();
+                    let mut cost = 0.;
+                    for previous in &self.surveys {
+                        let distance = previous.bottom_center().sub(d).horizontal_length();
+                        cost += (24. - distance).max(0.).powi(2);
+                    }
+                    if let Some(animal) = herd {
+                        cost += 14. * (d.distance(animal) - s.pos.distance(animal));
+                    }
+                    if floor.id == "grass_block" {
+                        cost -= 28.;
+                    }
+                    candidates.push((cost, p));
+                    break;
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let cost = |_: &crate::blocks::BlockInfo| None;
+        let mut ctx = crate::path::PathContext::new(w, &cost);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = false;
+        ctx.max_fall = 1;
+        for (_, p) in candidates.into_iter().take(5) {
+            let path = crate::path::plan(&ctx, origin, &crate::path::Goal::Block(p), 360);
+            if path.complete && path.moves.iter().all(|m| !near_threat(s, m.to.center())) {
+                self.last_choice = Some(p);
+                return Some(p);
+            }
+        }
+        None
+    }
+
     fn remember(&mut self, s: &Snapshot, at: Vec3, animal: Option<String>) {
         self.source = Some(Source {
             dimension: s.dimension.clone(),
@@ -284,6 +408,7 @@ impl Forage {
             at,
             animal,
             attempts: 0,
+            uses: 0,
             old_drops: s
                 .entities
                 .iter()
@@ -345,7 +470,7 @@ impl Forage {
                     && !source.old_drops.contains(&e.id)
                     && e.pos.distance_sqr(source.at) <= 9.
                     && (0.8..=324.).contains(&e.pos.distance_sqr(s.pos))
-                    && line_of_sight(w, s.eye(), e.pos)
+                    && !near_threat(s, e.pos)
                     && !s
                         .entities
                         .iter()
@@ -353,7 +478,7 @@ impl Forage {
             })
             .min_by(|a, b| a.pos.distance_sqr(source.at).total_cmp(&b.pos.distance_sqr(source.at)))?;
         let p = item.pos.block();
-        let target = if approach(s, w, p.bottom_center()) {
+        let target = if line_of_sight(w, s.eye(), item.pos) && approach(s, w, p.bottom_center()) {
             p
         } else if w.block(p).is_some_and(|b| b.id == "sweet_berry_bush") {
             [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -361,6 +486,21 @@ impl Forage {
                 .map(|(x, z)| p.offset(x, 0, z))
                 .filter(|q| approach(s, w, q.bottom_center()))
                 .min_by_key(|q| q.dist_sqr(s.feet()))?
+        } else if safe(w, p) {
+            // The animal may have run behind a trunk or a step before
+            // dropping its food. Never dig, jump a gap or enter water.
+            let cost = |_: &crate::blocks::BlockInfo| None;
+            let mut ctx = crate::path::PathContext::new(w, &cost);
+            ctx.allow_break = false;
+            ctx.allow_place = false;
+            ctx.allow_water = false;
+            ctx.allow_parkour = false;
+            ctx.max_fall = 1;
+            let path = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(p), 240);
+            if !path.complete || path.moves.iter().any(|m| near_threat(s, m.to.center())) {
+                return None;
+            }
+            p
         } else {
             return None;
         };
@@ -420,13 +560,24 @@ impl Forage {
         let skip = self
             .source
             .as_ref()
-            .filter(|r| r.animal.is_none())
+            .filter(|r| r.animal.is_none() && r.uses >= 3)
             .map(|r| r.at.block());
         if let Some((p, side)) = berries(s, w, skip) {
             if !interact::reachable(s, p) || s.feet().dist_sqr(p) > 4 {
                 return Some(walk(side, 0.));
             }
-            self.remember(s, p.center(), None);
+            // First call may only turn the camera. Retry against the same
+            // still-ripe plant, preserving the original drop baseline.
+            if self
+                .source
+                .as_ref()
+                .is_none_or(|r| r.animal.is_some() || r.at.block() != p)
+            {
+                self.remember(s, p.center(), None);
+            }
+            if let Some(source) = self.source.as_mut() {
+                source.uses += 1;
+            }
             return Some(("world.use_block".into(), coords(p)));
         }
         let animal = hunt(s, w)?;
@@ -747,6 +898,62 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "furnace.smelt");
         s.inventory[0] = None;
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+    }
+
+    #[test]
+    fn revisiting_an_empty_patch_changes_bearing_and_follows_distant_herds() {
+        let (mut s, w) = fixture();
+        let mut f = Forage::default();
+        for heading in 1..=8 {
+            let p = f.frontier(&s, &w, heading, 16., None).unwrap();
+            assert!(f.surveys.iter().all(|q| q.dist_sqr(p) > 10 * 10));
+            s.pos = p.bottom_center();
+        }
+        let (mut s, w) = fixture();
+        s.entities = vec![entity("cow", 53, -54)];
+        let mut f = Forage::default();
+        let p = f.frontier(&s, &w, 1, 16., None).unwrap();
+        assert!(p.x < -12, "{p:?}");
+        assert!(f.next(&s, &w).is_none());
+        assert_ne!(f.frontier(&s, &w, 1, 16., None), Some(p));
+        assert!(f.frontier(&s, &w, 1, 16., Some(s.feet().up())).is_none());
+        s.dimension = "minecraft:the_nether".into();
+        assert!(f.frontier(&s, &w, 1, 16., None).is_none());
+    }
+
+    #[test]
+    fn fresh_drop_around_tree_uses_a_safe_detour_and_avoids_player_loot() {
+        let (mut s, mut w) = fixture();
+        let mut f = Forage::default();
+        s.entities = vec![entity("cow", 3, 4)];
+        assert_eq!(f.next(&s, &w).unwrap().0, "combat.start_entity");
+        s.entities = vec![entity("item", 7, 5)];
+        w.set(BlockPos::new(2, 64, 0), "oak_log");
+        w.set(BlockPos::new(2, 65, 0), "oak_log");
+        let (tool, args) = f.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("x"), Some(5));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        s.entities.push(EntityInfo {
+            is_player: true,
+            ..entity("player", 25, 6)
+        });
+        assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn berry_aim_needs_a_second_observation_before_the_click() {
+        let (mut s, mut w) = fixture();
+        let p = BlockPos::new(2, 64, 0);
+        w.set(p, "sweet_berry_bush[age=3]");
+        let mut f = Forage::default();
+        for _ in 0..3 {
+            assert_eq!(f.next(&s, &w).unwrap().0, "world.use_block");
+            s.tick += 10;
+        }
+        assert!(f.next(&s, &w).is_none());
+        w.set(p, "sweet_berry_bush[age=1]");
+        assert!(f.next(&s, &w).is_none());
     }
 
     #[test]
