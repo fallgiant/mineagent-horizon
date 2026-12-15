@@ -263,21 +263,46 @@ fn pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<BlockPos> {
         .min_by_key(|p| (p.dist_sqr(at), p.dist_sqr(s.feet())))
 }
 
+// A clear center ray can skim the corner of a buttress. Check the
+// width of the return throw before surrendering an ingot.
+fn clear_throw(w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+    let d = to.sub(from).horizontal().normalize();
+    let side = Vec3::new(-d.z, 0., d.x).scale(0.2);
+    let lift = Vec3::new(0., 1.15, 0.);
+    [-1., 1.].into_iter().all(|k| {
+        let offset = lift.add(side.scale(k));
+        crate::combat::line_of_sight(w, from.add(offset), to.add(offset))
+    })
+}
+
 // A walking piglin can push us onto the lip while admiring the ingot.
 // Back off before paying, never after sending an unconfirmed interaction.
 fn spacing(s: &Snapshot, w: &dyn BlockView, merchant: Vec3) -> Option<BlockPos> {
     let mut stance = s.clone();
-    [(1, 0), (-1, 0), (0, 1), (0, -1)]
-        .into_iter()
+    let max_distance_sq = if s.pos.distance(merchant) < 1.25 {
+        1
+    } else {
+        4
+    };
+    (-2..=2)
+        .flat_map(|x| (-2..=2).map(move |z| (x, z)))
+        .filter(|&(x, z)| (1..=max_distance_sq).contains(&(x * x + z * z)))
         .map(|(x, z)| s.feet().offset(x, 0, z))
         .filter(|p| {
             stance.pos = p.bottom_center();
             (1.55..=2.65).contains(&stance.pos.distance(merchant))
                 && lane(s, w, stance.pos)
                 && lane(&stance, w, merchant)
+                && clear_throw(w, stance.pos, merchant)
+                && !s.entities.iter().any(|e| {
+                    e.alive && (e.hostile || e.is_player) && e.pos.distance_sqr(stance.pos) < 1.
+                })
         })
         .min_by(|a, b| {
-            let cost = |p: BlockPos| (p.bottom_center().distance(merchant) - 2.).abs();
+            let cost = |p: BlockPos| {
+                (p.bottom_center().distance(merchant) - 2.).abs()
+                    + p.dist_sqr(s.feet()) as f64 * 0.08
+            };
             cost(*a).total_cmp(&cost(*b))
         })
 }
@@ -428,6 +453,14 @@ impl Session {
                 "inventory.ensure_hotbar".into(),
                 Json::obj().with("item", GOLD),
             ));
+        }
+        if s.pos.distance(e.pos) <= 3. && !clear_throw(w, s.pos, e.pos) {
+            if self.moves >= 3 {
+                return None;
+            }
+            let stance = spacing(s, w, e.pos)?;
+            self.moves += 1;
+            return Some(walk(stance));
         }
         if s.pos.distance(e.pos) < 1.25
             && self.moves < 3
@@ -695,5 +728,23 @@ mod tests {
         assert_eq!(args.b("allowPlace"), Some(false));
         w.set(BlockPos::new(-2, 63, 0), "lava");
         assert!(spacing(&s, &w, s.entities[0].pos).is_none());
+    }
+
+    #[test]
+    fn shifts_away_from_quartz_corner_before_opening_a_trade() {
+        let (mut s, mut w, p) = scene();
+        s.pos = Vec3::new(6.210108582076229, 64., 6.208485573252959);
+        s.entities[0].pos = Vec3::new(8.438232421875, 64., 7.1708984375);
+        for y in [64, 65] {
+            w.set(BlockPos::new(7, y, 7), "smooth_quartz");
+        }
+        let merchant = s.entities[0].pos;
+        assert!(lane(&s, &w, merchant));
+        assert!(!clear_throw(&w, s.pos, merchant));
+        let (tool, args) = Barter::default().next(&s, &w, &p).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let at = BlockPos::new(args.i("x").unwrap() as i32, 64, args.i("z").unwrap() as i32);
+        assert!(clear_throw(&w, at.bottom_center(), merchant));
+        assert!(lane(&s, &w, at.bottom_center()));
     }
 }
