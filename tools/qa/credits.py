@@ -33,6 +33,33 @@ def emit(event, **data):
                           instance=INSTANCE, **data), separators=(",", ":")), flush=True)
 
 
+def forage_telemetry(observed):
+    """Report observations only. Native prey checks also use size, taming and other hidden data."""
+    inventory = observed.get("inventory")
+    free = None
+    if inventory is not None:
+        free = 36 - len({stack["slot"] for stack in inventory if 0 <= stack["slot"] < 36})
+
+    # game.get_state returns only the nearest 24 entities, sorted by distance.
+    entities = observed.get("entities")
+    if entities is None:
+        return dict(freeSlots=free, entitySampleSize=None, foodAnimals=None)
+    animals = {}
+    for entity in entities:
+        kind = entity["type"].removeprefix("minecraft:")
+        if kind not in ("cow", "pig", "sheep", "chicken", "rabbit"):
+            continue
+        stats = animals.setdefault(kind, dict(count=0, nearest=entity["distance"], visiblyExcluded=0))
+        stats["count"] += 1
+        name = entity.get("name")
+        health = entity.get("health")
+        if (entity.get("hostile") or entity.get("player") or ("uuid" in entity and not entity["uuid"].strip())
+                or (health is not None and (not math.isfinite(health) or health <= 0))
+                or (name is not None and name.lower() != kind and name != entity["type"])):
+            stats["visiblyExcluded"] += 1
+    return dict(freeSlots=free, entitySampleSize=len(entities), foodAnimals=animals)
+
+
 def read_dat(path):
     """Read a bounded Java-edition NBT save without an external package."""
     with gzip.open(path, "rb") as stream:
@@ -298,7 +325,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],
                      respawns=campaign.get("respawns", 0), health=state["player"]["health"], food=state["player"]["food"],
-                     inventory=control("inventory")["counts"],
+                     inventory=control("inventory")["counts"], **forage_telemetry(observed),
                      position=state["player"].get("block_pos"),
                      next=(campaign.get("mission") or {}).get("next"),
                      strategy=(campaign.get("lastResult") or {}).get("strategy"),

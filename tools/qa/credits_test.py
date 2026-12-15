@@ -4,6 +4,32 @@ from unittest.mock import patch
 import credits
 
 
+class ForageTelemetryTests(unittest.TestCase):
+    def test_missing_snapshot_is_not_empty(self):
+        self.assertEqual(credits.forage_telemetry({}),
+                         dict(freeSlots=None, entitySampleSize=None, foodAnimals=None))
+        self.assertEqual(credits.forage_telemetry(dict(inventory=[], entities=[])),
+                         dict(freeSlots=36, entitySampleSize=0, foodAnimals={}))
+
+    def test_storage_excludes_equipment_and_counts_stacks_once(self):
+        stacks = [dict(slot=i, count=64) for i in range(41)]
+        self.assertEqual(credits.forage_telemetry(dict(inventory=stacks))["freeSlots"], 0)
+        stacks.pop(8)
+        self.assertEqual(credits.forage_telemetry(dict(inventory=stacks))["freeSlots"], 1)
+
+    def test_sample_retains_excluded_animals(self):
+        cow = dict(type="minecraft:cow", name="Cow", uuid="a", health=10, distance=2)
+        sample = [dict(cow, type="minecraft:zombie", hostile=True), cow,
+                  dict(cow, name="Bessie", distance=3), dict(cow, health=0, distance=4),
+                  dict(cow, type="pig", name=None, distance=5, uuid="")]
+        result = credits.forage_telemetry(dict(entities=sample))
+        self.assertEqual(result["entitySampleSize"], 5)
+        self.assertEqual(result["foodAnimals"], {
+            "cow": dict(count=3, nearest=2, visiblyExcluded=2),
+            "pig": dict(count=1, nearest=5, visiblyExcluded=1),
+        })
+
+
 class TransitionTests(unittest.TestCase):
     state = dict(world="fresh", gamemode="survival", player={"health":20})
     status = dict(creative=False, server=dict(address="local", players=["bot"], name="bot"))
