@@ -833,6 +833,86 @@ fn walk_without_edits(sim: &Sim, nav: &mut Navigator) -> crate::snapshot::Contro
     c
 }
 
+// Two dry galleries end directly below a solid surface. The optional side
+// passage climbs one block every two cells, away from both gallery roofs.
+fn stacked_galleries(cell: &impl Fn(i32, i32) -> P, ramp: bool) -> GridWorld {
+    let mut world = GridWorld::flat();
+    for forward in 0..=26 {
+        for depth in [6, 12] {
+            let feet = cell(forward, 0).offset(0, -depth, 0);
+            world.set(feet, "air");
+            world.set(feet.up(), "air");
+        }
+    }
+    if ramp {
+        for right in 1..=3 {
+            let feet = cell(0, right).offset(0, -12, 0);
+            world.set(feet, "air");
+            world.set(feet.up(), "air");
+        }
+        for forward in 0..=24 {
+            let feet = cell(forward, 3).offset(0, forward / 2 - 12, 0);
+            for y in 0..4 {
+                world.set(feet.offset(0, y, 0), "air");
+            }
+        }
+    }
+    world
+}
+
+#[test]
+fn surface_route_climbs_the_side_ramp_instead_of_finishing_in_a_lower_gallery() {
+    for cell in movement_courses() {
+        let surface = cell(26, 0);
+        let start = cell(0, 0).offset(0, -12, 0);
+        let deep = surface.offset(0, -12, 0);
+        let world = stacked_galleries(&cell, true);
+        let ctx = PathContext {
+            allow_break: false, allow_place: false, allow_parkour: false, allow_water: false,
+            max_fall: 0, ..PathContext::new(&world, &bt)
+        };
+        let column = plan(&ctx, start, &Goal::Xz { x: surface.x, z: surface.z }, 400);
+        let exact = plan(&ctx, start, &Goal::Block(surface), 400);
+        assert!(column.complete && exact.complete, "{} / {}", column.summary(), exact.summary());
+        assert_eq!(column.end(), Some(deep));
+        assert_eq!(exact.end(), Some(surface));
+        assert!(exact.moves.iter().any(|m| m.to == cell(12, 3).offset(0, -6, 0)));
+        assert_eq!(exact.moves.iter().filter(|m| m.kind == MoveKind::Ascend).count(), 12);
+        assert!(exact.moves.iter().all(|m| m.to != deep && m.to != surface.offset(0, -6, 0)));
+        assert!(column.moves.iter().chain(&exact.moves).all(|m| m.breaks.is_empty() && m.place.is_none()));
+    }
+}
+
+#[test]
+fn switching_from_xz_to_a_sealed_surface_never_reports_underground_arrival() {
+    for cell in movement_courses() {
+        let surface = cell(26, 0);
+        for depth in [6, 12] {
+            let start = cell(0, 0).offset(0, -depth, 0);
+            let deep = surface.offset(0, -depth, 0);
+            let (mut sim, mut nav) = equipped_walker(start, surface);
+            sim.world = stacked_galleries(&cell, false);
+            nav.start(Goal::Xz { x: surface.x, z: surface.z }, walk_only());
+            for _ in 0..180 {
+                let c = walk_without_edits(&sim, &mut nav);
+                sim.apply(&c);
+                if !nav.active() { break; }
+            }
+            assert_eq!(nav.state, NavState::Arrived, "deep={deep:?} {}", nav.status());
+            assert_eq!(sim.snapshot().feet(), deep);
+            nav.start(Goal::Block(surface), walk_only());
+            for _ in 0..60 {
+                let c = walk_without_edits(&sim, &mut nav);
+                sim.apply(&c);
+                assert_eq!(sim.snapshot().feet(), deep);
+                if !nav.active() { break; }
+            }
+            assert!(matches!(nav.state, NavState::Failed(_)), "surface={surface:?} {}", nav.status());
+            assert_eq!((sim.broken, sim.placed), (0, 0));
+        }
+    }
+}
+
 #[test]
 fn new_wall_forces_a_walk_only_detour_in_every_heading() {
     for cell in movement_courses() {
