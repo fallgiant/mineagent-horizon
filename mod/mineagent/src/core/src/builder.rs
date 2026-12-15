@@ -183,11 +183,36 @@ fn aim(w: &dyn BlockView, c: &Cell, feet: Vec3, eye: Vec3, reach: f64) -> Option
     }
     supports(w, p).find_map(|(support, face)| {
         let normal = Vec3::new(face[0] as f64, face[1] as f64, face[2] as f64);
-        let at = support.center().add(normal.scale(0.501));
-        (eye.sub(at).dot(normal) > 0.
-            && eye.distance(at) <= reach
-            && crate::combat::line_of_sight(w, eye, at))
-        .then_some(Aim { support, face, at })
+        let center = support.center().add(normal.scale(0.5));
+        if eye.sub(center).dot(normal) <= 0.
+            || eye.distance(center) > reach
+            || !crate::combat::line_of_sight(w, eye, center)
+        {
+            return None;
+        }
+        // A sampled ray can miss a thin corner of an adjacent block. Check
+        // the exact view ray before waiting for the crosshair, then displace
+        // along the same face, never onto a different placement cell.
+        let a = if face[0] == 0 {
+            Vec3::new(0.24, 0., 0.)
+        } else {
+            Vec3::new(0., 0., 0.24)
+        };
+        let b = if face[1] == 0 {
+            Vec3::new(0., 0.24, 0.)
+        } else {
+            Vec3::new(0., 0., 0.24)
+        };
+        [
+            center,
+            center.add(a),
+            center.sub(a),
+            center.add(b),
+            center.sub(b),
+        ]
+        .into_iter()
+        .find(|&at| interact::clear_pick_in_reach(w, eye, support, at, reach))
+        .map(|at| Aim { support, face, at })
     })
 }
 
@@ -705,5 +730,42 @@ mod tests {
         assert!(start(&sim, vec![cell(2, 64)]).is_err());
         sim.world.set(BlockPos::new(2, 64, 0), "minecraft:chest");
         assert!(start(&sim, vec![cell(2, 64).with("replace", "chest")]).is_err());
+    }
+
+    #[test]
+    fn crouched_builder_aims_around_a_corner_that_the_sampled_ray_misses() {
+        let mut sim = sim();
+        sim.world.ground = 156;
+        let neighbor = BlockPos::new(-37, 156, 1);
+        sim.world.set(neighbor, "cobblestone");
+        sim.pos = Vec3::new(-34.85710997046005, 156., 0.8436717713082874);
+        let mut s = sim.snapshot();
+        s.eye_height = 1.2699999809265;
+        let target = BlockPos::new(-37, 156, 2);
+        let b = start(
+            &sim,
+            vec![
+                Json::obj()
+                    .with("x", target.x)
+                    .with("y", target.y)
+                    .with("z", target.z)
+                    .with("block", "cobblestone"),
+            ],
+        );
+        let center = target.bottom_center();
+        assert!(crate::combat::line_of_sight(&sim.world, s.eye(), center));
+        assert!(!interact::clear_pick_in_reach(
+            &sim.world,
+            s.eye(),
+            target.down(),
+            center,
+            4.5
+        ));
+        let a = aim(&sim.world, &b.unwrap().cells[0], s.pos, s.eye(), 4.5).unwrap();
+        assert_eq!(a.support, target.down());
+        assert_eq!(a.face, [0, 1, 0]);
+        assert_ne!(a.at, center);
+        let dir = a.at.sub(s.eye()).normalize();
+        assert!(Aabb::block(neighbor).ray_hit(s.eye(), dir).is_none());
     }
 }

@@ -253,7 +253,11 @@ mod tests {
 // enter. Sampling at a fixed stride missed a 0.0176-block slice of dirt
 // above a live target and kept the crosshair on that dirt indefinitely.
 fn clear_pick(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3) -> bool {
-    if eye.distance_sqr(at) > 4.2 * 4.2 {
+    clear_pick_in_reach(world, eye, target, at, 4.2)
+}
+
+pub(crate) fn clear_pick_in_reach(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3, reach: f64) -> bool {
+    if eye.distance_sqr(at) > reach * reach {
         return false;
     }
     let (yaw, pitch) = look_angles(eye, at);
@@ -261,7 +265,7 @@ fn clear_pick(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3) -> b
     let Some(entry) = Aabb::block(target).ray_hit(eye, dir) else {
         return false;
     };
-    if entry > 4.2 {
+    if entry > reach {
         return false;
     }
     let start = eye.block();
