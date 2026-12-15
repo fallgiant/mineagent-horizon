@@ -45,6 +45,7 @@ struct Source {
     tick: u64,
     at: Vec3,
     animal: Option<String>,
+    emergency_start: Option<(i32, f32, Vec3)>,
     food_drop: &'static str,
     old_drops: Vec<i32>,
     attempts: u8,
@@ -412,23 +413,38 @@ pub(crate) fn emergency_in_reach(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo
 
 impl Forage {
     fn emergency_meal(&self, s: &Snapshot, w: &dyn BlockView) -> Option<(&'static str, Action)> {
-        if !self.allow_kitchen
-            || self.emergency_orders.iter().filter(|&&t| t <= s.tick && s.tick-t < 160).count() >= 3
-        { return None; }
-        let (animal, drop) = emergency_prey(s, w, None)?;
+        if !self.allow_kitchen { return None; }
+        let orders = self.emergency_orders.iter().filter(|&&t| t <= s.tick && s.tick-t < 160).count();
+        // A first hit can knock an animal out of range. Two short
+        // approaches can then exhaust the normal budget before the next
+        // swing. Reserve one approach and one stationary follow-up for
+        // the same continuously observed animal after a real HP decrease.
+        let follow = self.source.as_ref().and_then(|src| {
+            let (id, hp, origin) = src.emergency_start?;
+            let e = s.entity(id)?;
+            (s.dimension == src.dimension && s.tick.checked_sub(src.tick)? <= 100
+                && Some(&e.uuid) == src.animal.as_ref() && e.alive
+                && e.health.is_some_and(|now| now > 0. && now < hp)
+                && e.pos.distance(origin) <= 7. && s.pos.distance(origin) <= 7.
+                && prey(s, e, false)?.0 == src.food_drop).then_some(id)
+        });
+        if orders >= 5 || orders >= 3 && follow.is_none() { return None; }
+        let (animal, drop) = emergency_prey(s, w, follow)?;
         if animal.pos.distance(s.pos) <= 2.8 {
             return Some((drop, ("combat.start_entity".into(), Json::obj()
                 .with("uuid", animal.uuid.as_str()).with("continuous", false).with("allowAerial", false)
                 .with("requestId", format!("{EMERGENCY_MEAL}{}", s.millis))
                 .with("seconds", 2).with("mode", "legit").with("style", "sword"))));
         }
+        if orders >= 4 { return None; }
         let goal = crate::path::Goal::Block(animal.pos.block());
         let path = crate::path::plan(&dry_context(w), s.feet(), &goal, 96);
         if !safe_route(s, w, &path) || path.moves.len() > 8 { return None; }
         for m in path.moves {
             if !matches!(m.kind, crate::path::MoveKind::Traverse | crate::path::MoveKind::Diagonal)
                 || !quiet_shelf(s, w, m.to.bottom_center()) { return None; }
-            if m.to.bottom_center().distance(animal.pos) <= 2.4 {
+            let stand_off = if follow.is_some() { 1.5 } else { 2.4 };
+            if m.to.bottom_center().distance(animal.pos) <= stand_off {
                 return Some((drop, walk(m.to, 0.)));
             }
         }
@@ -915,6 +931,7 @@ impl Forage {
             tick: s.tick,
             at,
             animal,
+            emergency_start: None,
             food_drop,
             attempts: 0,
             uses: 0,
@@ -960,6 +977,13 @@ impl Forage {
                 return;
             }
             source.at = e.pos;
+            if source.emergency_start.is_some_and(|(initial, _, _)| initial != e.id) {
+                source.emergency_start = None;
+            }
+        } else {
+            // Keep the pickup baseline but never reconnect an attack to a
+            // disappeared entity, even if a numeric ID is reused.
+            source.emergency_start = None;
         }
     }
 
@@ -1110,9 +1134,17 @@ impl Forage {
             };
             if let Some(uuid) = action.1.s("uuid") {
                 let animal = s.entities.iter().find(|e| e.uuid == uuid)?;
-                self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
+                let same = self.source.as_ref().is_some_and(|src| src.animal.as_deref() == Some(uuid)
+                    && src.emergency_start.is_some_and(|(id, _, _)| id == animal.id)
+                    && s.tick.saturating_sub(src.tick) <= 100);
+                if !same {
+                    self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
+                    if let Some(src) = self.source.as_mut() {
+                        src.emergency_start = animal.health.map(|hp| (animal.id, hp, s.pos));
+                    }
+                }
             }
-            if self.emergency_orders.len() == 3 { self.emergency_orders.pop_front(); }
+            if self.emergency_orders.len() == 5 { self.emergency_orders.pop_front(); }
             self.emergency_orders.push_back(s.tick);
             return Some(action);
         }
@@ -1198,6 +1230,53 @@ mod tests {
             assert!(f.next(&s, &w).is_none());
             s.inventory[0] = Some(Item::new("mutton", 1));
             assert_eq!(f.next(&s, &w).unwrap().0, "player.eat");
+        }
+    }
+
+    #[test]
+    fn observed_hit_reserves_a_short_safe_follow_up_for_that_animal_only() {
+        for reason in ["safe", "gap", "lost", "stale", "new_id", "unhurt", "pet", "distant"] {
+            let (mut s, mut w) = fixture();
+            let mut f = Forage::default();
+            f.allow_kitchen = true;
+            s.health = 5.4;
+            s.entities = vec![EntityInfo { health: Some(8.), ..entity("sheep", 44, 2) }];
+            assert_eq!(f.next(&s, &w).unwrap().0, "combat.start_entity");
+            // Consume the remaining ordinary requests before the animal
+            // settles. A fresh target closer than the injured one must not
+            // borrow the extra budget.
+            f.emergency_orders.extend([5, 15]);
+            s.tick = 55;
+            s.entities[0].health = Some(0.368);
+            s.entities[0].pos.x = 4.5;
+            s.entities.push(entity("pig", 30, -2));
+            match reason {
+                "gap" => w.set(s.feet().offset(2, -1, 0), "air"),
+                "lost" => {
+                    let sheep = s.entities.remove(0);
+                    f.observe(&s);
+                    s.entities.push(sheep);
+                }
+                "stale" => s.tick = 101,
+                "new_id" => s.entities[0].id = 45,
+                "unhurt" => s.entities[0].health = Some(8.),
+                "pet" => s.entities[0].tamed = true,
+                "distant" => { s.pos.x = 5.5; s.entities[0].pos.x = 8.5; }
+                _ => {}
+            }
+            if reason != "safe" {
+                assert!(f.next(&s, &w).is_none(), "{reason}");
+                continue;
+            }
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("x"), Some(3));
+            s.pos.x = 3.5;
+            s.tick += 15;
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(args.s("uuid"), Some("44"));
+            assert!(f.next(&s, &w).is_none());
         }
     }
 
