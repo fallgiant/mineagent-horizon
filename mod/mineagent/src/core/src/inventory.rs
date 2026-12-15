@@ -1,7 +1,7 @@
 //! Item knowledge, survival readiness and the organize plan (MineAgent's
 //! `inventory.survival_readiness` and `inventory.organize_survival`).
 
-use crate::blocks::{break_ticks, BlockInfo};
+use crate::blocks::{break_ticks, BlockInfo, Tool};
 use crate::json::Json;
 use crate::snapshot::{InvOp, Item, Snapshot, ARMOR_FEET, HOTBAR, MAIN, OFFHAND};
 
@@ -212,23 +212,43 @@ pub fn throwaway_count(s: &Snapshot) -> u32 {
     s.inventory.iter().flatten().filter(|i| is_throwaway(&i.id)).map(|i| i.count).sum()
 }
 
-/// The inventory index holding the best tool for `block`, by break time (ties keep the hand).
+const TOOL_RESERVE: u32 = 3;
+
+/// Index to hold for a break. Equal-speed ties keep the current hand so
+/// mining progress never resets. Otherwise finish one usable copy first.
 pub fn best_tool_for(s: &Snapshot, block: &BlockInfo) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
+    let hand = break_ticks(block, "minecraft:air")?;
+    let mut best: Option<(usize, f32, u32)> = None;
     let held = s.selected as usize;
-    for i in std::iter::once(held).chain((0..36).filter(|i| *i != held)) {
+    for i in MAIN {
         let Some(item) = s.item(i) else { continue };
-        // Never burn the last few uses of a tool.
-        if item.durability_left().is_some_and(|d| d <= 3) {
+        let left = item.durability_left().unwrap_or(u32::MAX);
+        if item.count == 0 || left <= TOOL_RESERVE {
             continue;
         }
         let Some(t) = break_ticks(block, &item.id) else { continue };
-        if best.is_none_or(|(_, bt)| t < bt) {
-            best = Some((i, t));
+        if t < hand && best.is_none_or(|(slot, time, uses)| {
+            t < time || (t == time && slot != held && (i == held ||
+                (left < uses && s.item(slot).is_some_and(|other| other.id == item.id))))
+        }) {
+            best = Some((i, t, left));
         }
     }
-    let hand = break_ticks(block, "minecraft:air").unwrap_or(f32::MAX);
-    best.filter(|(_, t)| *t < hand).map(|(i, _)| i)
+    if let Some((slot, _, _)) = best {
+        return Some(slot);
+    }
+
+    // None means "continue swinging the current item" to mining, path
+    // cuts and cleanup. When dirt, wood or foliage breaks just as fast
+    // by hand, switch away from a damageable tool without a menu swap.
+    // Keep harvest-sensitive pickaxe and shears targets out of this path.
+    if hand <= 1. || !matches!(block.tool, Tool::Shovel | Tool::Axe | Tool::Hoe | Tool::Any)
+        || s.held()?.max_damage == 0
+    {
+        return None;
+    }
+    HOTBAR.clone().find(|&i| s.inventory.get(i).is_some_and(Option::is_none))
+        .or_else(|| HOTBAR.clone().find(|&i| s.item(i).is_some_and(|it| it.count > 0 && it.max_damage == 0)))
 }
 
 pub(crate) fn route_break_ticks(s: &Snapshot, block: &BlockInfo) -> Option<f64> {
@@ -326,21 +346,21 @@ pub fn readiness(s: &Snapshot, req: &Requirements) -> Json {
     let mut tools = Json::arr();
     for class in &req.tools {
         let suffix = format!("_{}", class.trim_start_matches("minecraft:"));
-        let best = s
-            .inventory
-            .iter()
-            .flatten()
-            .filter(|i| i.short().ends_with(&suffix))
-            .max_by_key(|i| (tier_rank(&i.id), i.durability_left().unwrap_or(0)));
+        let needed = req.estimated_tool_uses.max(1).saturating_add(TOOL_RESERVE);
+        let best = s.inventory.iter().take(36).flatten()
+            .filter(|i| i.count > 0 && i.short().ends_with(&suffix))
+            .max_by_key(|i| {
+                let left = i.durability_left().unwrap_or(0);
+                (left >= needed, tier_rank(&i.id), left)
+            });
         match best {
             Some(item) => {
                 let left = item.durability_left().unwrap_or(0);
-                let reserve = 3;
-                let ok = req.estimated_tool_uses == 0 || left >= req.estimated_tool_uses + reserve;
+                let ok = left >= needed;
                 tools.push(Json::obj().with("class", class.as_str()).with("item", item.id.as_str()).with("durabilityLeft", left).with("sufficient", ok));
                 if !ok {
                     missing.push(Json::from(format!("{class}_durability")));
-                    next.push(Json::from(format!("craft or repair a {class} with at least {} uses", req.estimated_tool_uses + reserve)));
+                    next.push(Json::from(format!("craft or repair a {class} with at least {} uses", needed)));
                 }
             }
             None => {
@@ -457,7 +477,15 @@ pub fn organize_plan(s: &Snapshot) -> Vec<InvOp> {
     let layout: [(&str, fn(&Item) -> i64); 7] = [
         ("sword", |i| if i.short().ends_with("_sword") { tier_rank(&i.id) as i64 * 10_000 + i.durability_left().unwrap_or(0) as i64 } else { -1 }),
         ("axe", |i| if i.short().ends_with("_axe") { tier_rank(&i.id) as i64 * 10_000 + i.durability_left().unwrap_or(0) as i64 } else { -1 }),
-        ("pickaxe", |i| if i.short().ends_with("_pickaxe") { tier_rank(&i.id) as i64 * 10_000 + i.durability_left().unwrap_or(0) as i64 } else { -1 }),
+        ("pickaxe", |i| {
+            let left = i.durability_left().unwrap_or(0);
+            if i.count == 0 || !i.short().ends_with("_pickaxe") || left <= TOOL_RESERVE {
+                return -1;
+            }
+            // Keep a viable pick in use instead of rotating in a pristine
+            // duplicate each time the campaign reorganizes the hotbar.
+            i64::from(tier_rank(&i.id)) * 10_000 - i64::from(left.min(9_999))
+        }),
         ("shovel", |i| if i.short().ends_with("_shovel") { tier_rank(&i.id) as i64 * 10_000 + i.durability_left().unwrap_or(0) as i64 } else { -1 }),
         ("food", |i| food_value(&i.id).map(|(n, s)| (n as f32 * 10.0 + s) as i64 * 100 + i.count as i64).unwrap_or(-1)),
         ("blocks", |i| if is_throwaway(&i.id) { i.count as i64 } else { -1 }),
@@ -467,8 +495,9 @@ pub fn organize_plan(s: &Snapshot) -> Vec<InvOp> {
         let best = MAIN.clone().filter(|i| inv[*i].as_ref().is_some_and(|it| score(it) >= 0)).max_by_key(|i| (score(inv[*i].as_ref().unwrap()), -(*i as i64)));
         if let Some(b) = best {
             if b != slot {
-                // Don't steal an item already placed in an earlier layout slot.
-                if b < slot {
+                // A missing sword or axe leaves its slot unassigned. A
+                // working pick there can still replace a retired one.
+                if b < slot && (layout[b].1)(inv[b].as_ref().unwrap()) >= 0 {
                     continue;
                 }
                 ops.push(InvOp::Swap { index: b, hotbar: slot as u8 });
@@ -516,6 +545,65 @@ mod tests {
         assert!(missing.contains(&"axe".to_string()) && missing.contains(&"shield".to_string()) && missing.contains(&"food".to_string()));
         assert!(!missing.contains(&"freeSlots".to_string()), "full inventory never blocks combat");
     }
+    #[test]
+    fn mining_and_organizing_prefer_a_used_pick_without_spending_the_reserve() {
+        let mut s = snap(&[
+            (2, "stone_pickaxe", 1), (10, "stone_pickaxe", 1),
+            (11, "stone_pickaxe", 1), (12, "diamond_pickaxe", 1),
+        ]);
+        for (i, left) in [(10, 36), (11, 3), (12, 2)] {
+            let it = s.inventory[i].as_mut().unwrap();
+            it.damage = it.max_damage - left;
+        }
+        let stone = crate::blocks::classify("stone");
+        assert_eq!(best_tool_for(&s, &stone), Some(10));
+        assert!(organize_plan(&s).contains(&InvOp::Swap { index: 10, hotbar: 2 }));
+        s.selected = 2;
+        assert_eq!(best_tool_for(&s, &stone), Some(2), "never restart an equal-speed swing");
+        s.selected = 8;
+        s.inventory[10].as_mut().unwrap().damage = 128;
+        assert_eq!(best_tool_for(&s, &stone), Some(2));
+        assert!(!organize_plan(&s).iter().any(|op| matches!(op, InvOp::Swap { hotbar: 2, .. })));
+        s.inventory.swap(2, 0);
+        s.inventory.swap(2, 10);
+        assert!(organize_plan(&s).contains(&InvOp::Swap { index: 0, hotbar: 2 }));
+    }
+
+    #[test]
+    fn hand_harvest_uses_a_free_slot_then_a_nonwearing_stack_without_swaps() {
+        let mut s = snap(&[(0, "stone_pickaxe", 1), (1, "cobblestone", 12)]);
+        for id in ["dirt", "gravel", "oak_log", "oak_leaves"] {
+            let block = crate::blocks::classify(id);
+            assert_eq!(best_tool_for(&s, &block), Some(2), "{id}");
+            assert_eq!(best_break_ticks(&s, &block), break_ticks(&block, "air").map(f64::from));
+        }
+        for i in 2..9 {
+            s.inventory[i] = Some(Item::new("stone_pickaxe", 1));
+        }
+        let dirt = crate::blocks::classify("dirt");
+        assert_eq!(best_tool_for(&s, &dirt), Some(1));
+        s.selected = 1;
+        assert_eq!(best_tool_for(&s, &dirt), None, "stay on the harmless stack");
+        s.selected = 0;
+        s.inventory[10] = Some(Item::new("stone_shovel", 1));
+        assert_eq!(best_tool_for(&s, &dirt), Some(10), "a faster tool still wins");
+        assert_eq!(best_tool_for(&s, &crate::blocks::classify("bedrock")), None);
+    }
+
+    #[test]
+    fn readiness_uses_a_working_spare_and_ignores_retired_or_offhand_picks() {
+        let mut s = snap(&[(2, "diamond_pickaxe", 1), (10, "stone_pickaxe", 1), (40, "netherite_pickaxe", 1)]);
+        s.inventory[2].as_mut().unwrap().damage = 1558;
+        let mut req = Requirements { tools: vec!["pickaxe".into()], estimated_tool_uses: 128, ..Default::default() };
+        let r = readiness(&s, &req);
+        let tool = &r.get("tools").unwrap().as_array().unwrap()[0];
+        assert_eq!(tool.s("item"), Some("minecraft:stone_pickaxe"));
+        assert_eq!(tool.b("sufficient"), Some(true));
+        s.inventory[10] = None;
+        req.estimated_tool_uses = 0;
+        assert_eq!(readiness(&s, &req).b("ready"), Some(false));
+    }
+
     #[test]
     fn best_tool() {
         let s = snap(&[(3, "stone_pickaxe", 1), (5, "diamond_pickaxe", 1), (6, "diamond_shovel", 1)]);
