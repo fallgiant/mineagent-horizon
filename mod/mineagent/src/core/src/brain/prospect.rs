@@ -52,7 +52,7 @@ fn seams(
     origin: BlockPos,
     ids: &[&str],
     recent: &[BlockPos],
-) -> Vec<(BlockPos, i64)> {
+) -> Vec<Vec<(BlockPos, i64)>> {
     let w = ctx.world;
     let mut ore = std::collections::BinaryHeap::with_capacity(ORE_LIMIT + 1);
     // The progression planner already handled the inner six blocks.
@@ -103,10 +103,11 @@ fn seams(
                 }
             }
         }
-        // Around eight blocks out, each extra ore justifies approximately
-        // one additional block of travel. Cap the lure of distant deposits.
-        let bonus = 15 * (vein.len().min(5) as i64 - 1);
-        targets.extend(vein.into_iter().map(|p| (p, bonus)));
+        // A partial approach must beat every previous survey stance.
+        targets.push(vein.into_iter().map(|p| {
+            let closest = recent.iter().fold(origin.dist_sqr(p), |d, q| d.min(q.dist_sqr(p)));
+            (p, closest)
+        }).collect());
     }
     targets
 }
@@ -185,17 +186,7 @@ pub(super) fn unvisited_route(
     }
     // Mining has already tested the inner survey at each of these
     // stances. Do not alternate between two rejected seams forever.
-    let targets: Vec<_> = seams(&ctx, origin, ids, recent)
-        .into_iter()
-        .map(|(p, bonus)| {
-            // A partial approach must beat every previous stance, even if
-            // none was close enough to put this ore in the inner survey.
-            let closest = recent
-                .iter()
-                .fold(origin.dist_sqr(p), |d, q| d.min(q.dist_sqr(p)));
-            (p, bonus, closest)
-        })
-        .collect();
+    let targets = seams(&ctx, origin, ids, recent);
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
@@ -275,29 +266,38 @@ pub(super) fn unvisited_route(
                         fallback = Some((rank, to, descend));
                     }
                 }
-                for &(p, bonus, closest) in &targets {
-                    let old = origin.dist_sqr(p);
-                    let dist = to.dist_sqr(p);
-                    // The gather planner rejects ore directly below the
-                    // player. An open ledge can safely step down beside a
-                    // higher seam, but never dig below it to get closer.
-                    if dist >= closest
-                        || (to.x == p.x && to.z == p.z && to.y > p.y)
-                        || (descend && to.y < p.y && cuts > 0)
-                    {
-                        continue;
+                for vein in &targets {
+                    // Only credit members brought into the inner survey by
+                    // this approach. A connected tail can still be out of reach.
+                    let mut surveyed = 0u32;
+                    let mut candidate = None;
+                    for &(p, closest) in vein {
+                        let dist = to.dist_sqr(p);
+                        // Keep the ore out from underfoot. An open ledge
+                        // may step down beside a higher seam, but never
+                        // dig below it just to get closer.
+                        if dist >= closest
+                            || (to.x == p.x && to.z == p.z && to.y > p.y)
+                            || (descend && to.y < p.y && cuts > 0)
+                        {
+                            continue;
+                        }
+                        surveyed += u32::from(dist <= 36);
+                        // Leave the last four blocks of level cuts to gathering.
+                        let approach = if descend { dist } else { dist.max(16) };
+                        let rank = (dist <= 36, -origin.dist_sqr(p) - approach, -dist, std::cmp::Reverse(p));
+                        candidate = Some(candidate.map_or(rank, |old| rank.max(old)));
                     }
-                    // Prefer getting into the survey on this leg. Beyond
-                    // that, avoid spending a pick on unnecessary tunneling.
-                    // Within four blocks on level ground, take free
-                    // walking progress but leave further cuts to gathering.
-                    let approach = if descend { dist } else { dist.max(16) };
-                    let rank = (
-                        dist <= 36,
-                        bonus - old - approach - 2 * i64::from(cuts),
-                        -dist,
-                        std::cmp::Reverse(p),
-                    );
+                    let Some((in_range, proximity, distance, ore)) = candidate else { continue };
+                    // An extra member is worth about one block of travel
+                    // at eight blocks out. Four cuts or return steps halve
+                    // the credit, eight reduce it to a third. Reserve
+                    // the final three uses as progression does. No new reads.
+                    let available = remaining.saturating_sub(3 + cuts as u32);
+                    let extra = surveyed.min(available).min(5).saturating_sub(1);
+                    let effort = cuts + origin.y - to.y;
+                    let bonus = 60 * i64::from(extra) / (4 + i64::from(effort));
+                    let rank = (in_range, proximity + bonus - 2 * i64::from(cuts), distance, ore);
                     if best.is_none_or(|(v, _, _)| rank > v) {
                         best = Some((rank, to, descend));
                     }
@@ -519,6 +519,51 @@ mod tests {
             assert_eq!(mode, "prospect_level");
             assert!(goal.is_in_goal(BlockPos::new(-5, 64, 0)));
         }
+    }
+
+    #[test]
+    fn four_approach_cuts_make_the_open_singleton_cheaper_than_the_mixed_vein() {
+        let mut sim = ore_routes();
+        for x in [-1, -2] {
+            for y in [64, 65] {
+                sim.world.set(BlockPos::new(x, y, 0), "stone");
+            }
+        }
+        for heading in [0, 5, 10, 15] {
+            let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, heading).unwrap();
+            assert_eq!(mode, "prospect_level");
+            assert!(goal.is_in_goal(BlockPos::new(5, 64, 0)), "{goal:?}");
+        }
+    }
+
+    #[test]
+    fn last_serviceable_use_cannot_justify_chasing_a_larger_vein() {
+        let mut sim = miner();
+        for (x, z) in [(6, 1), (-6, 2), (-6, 3)] {
+            sim.world.set(BlockPos::new(x, 63, z), "iron_ore");
+        }
+        let mut s = sim.snapshot();
+        for (uses, x) in [(4, 1), (5, -2)] {
+            let pick = s.inventory[0].as_mut().unwrap();
+            pick.damage = pick.max_damage - uses;
+            let (goal, _) = route(&s, &sim.world, IRON, true, 0).unwrap();
+            assert!(goal.is_in_goal(BlockPos::new(x, 64, 0)), "{uses} uses: {goal:?}");
+        }
+    }
+
+    #[test]
+    fn distant_connected_tail_cannot_inflate_the_current_survey() {
+        let mut sim = miner();
+        sim.world.set(BlockPos::new(6, 63, 2), "iron_ore");
+        for z in 3..=5 {
+            sim.world.set(BlockPos::new(-6, 63, z), "iron_ore");
+        }
+        // Only the first member fits in a six-block survey after one step.
+        for x in [-2, 2] {
+            sim.world.set(BlockPos::new(x, 64, 0), "bedrock");
+        }
+        let (goal, _) = route(&sim.snapshot(), &sim.world, IRON, true, 0).unwrap();
+        assert!(goal.is_in_goal(BlockPos::new(1, 64, 0)), "{goal:?}");
     }
 
     #[test]
