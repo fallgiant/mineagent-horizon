@@ -8,6 +8,7 @@ pub mod executor;
 pub mod goals;
 pub mod moves;
 mod policy;
+mod precision;
 
 pub use astar::{plan, PlanResult};
 pub use goals::Goal;

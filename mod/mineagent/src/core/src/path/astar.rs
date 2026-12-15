@@ -28,7 +28,11 @@ impl PlanResult {
     pub fn summary(&self) -> Json {
         Json::obj()
             .with("moves", self.moves.len())
+            .with("jumps", self.moves.iter().filter(|m| m.kind == super::MoveKind::Parkour).count())
+            .with("climbs", self.moves.iter().filter(|m| m.kind == super::MoveKind::Climb).count())
+            .with("pillars", self.moves.iter().filter(|m| m.kind == super::MoveKind::Pillar).count())
             .with("complete", self.complete)
+            .with("scaffoldPath", self.moves.iter().filter_map(|m| m.place.map(|p| p.arr())).take(64).collect::<Vec<_>>())
             .with("scaffolds", self.moves.iter().filter(|m| m.place.is_some()).count())
             .with("digCells", self.moves.iter().map(|m| m.breaks.len()).sum::<usize>())
             .with("cost", (self.cost * 10.0).round() / 10.0)
@@ -109,6 +113,9 @@ pub(super) fn plan_with(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nod
         if expanded >= max_nodes { reason = "budget"; break; }
         expanded += 1;
         let support = node.parent.as_ref().and_then(|(_, m)| m.place);
+        // Alternating perpendicular supports let the player cut across
+        // the inside of each corner while keeping a clickable side face.
+        let last_bridge = node.parent.as_ref().and_then(|(_, m)| (m.kind == super::MoveKind::Bridge).then_some(m.from));
         let (placed, air) = (node.placed, node.breath);
         ctx.neighbours_after(pos, support, &mut buf);
         for mut m in buf.drain(..) {
@@ -116,6 +123,9 @@ pub(super) fn plan_with(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nod
             if used > ctx.throwaway || policy.denied(&m) { continue; }
             let Some(breath) = policy.remaining_air(&world, &m, air) else { continue };
             let to = m.to;
+            if m.kind == super::MoveKind::Bridge && last_bridge.is_some_and(|from| from.x != to.x && from.z != to.z) {
+                m.cost -= 1.5;
+            }
             m.cost += policy.risk(to);
             let ng = g + m.cost;
             let at = labels.entry(to).or_default();

@@ -41,6 +41,7 @@ pub(super) struct FailedEdge {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Danger {
     center: BlockPos,
+    forecast: BlockPos,
     radius: i32,
     peak: f64,
 }
@@ -52,7 +53,7 @@ impl Danger {
             .iter()
             .filter(|e| e.alive && e.hostile && !e.is_player && e.pos.is_finite() && e.pos.distance_sqr(s.pos) < 32.0 * 32.0)
             .collect::<Vec<_>>();
-        mobs.sort_by_key(|e| e.pos.distance_sqr(s.pos) as u32);
+        mobs.sort_by_key(|e| (!e.fuse_lit, e.pos.distance_sqr(s.pos) as u32));
         let vulnerable = s.health + s.absorption < 10.0 || s.food <= 6;
         mobs.into_iter()
             .take(16)
@@ -63,7 +64,16 @@ impl Danger {
                     "skeleton" | "stray" | "blaze" | "witch" | "pillager" => (7, 11.0),
                     _ => (4, 18.0),
                 };
-                Self { center: e.pos.block(), radius, peak: if vulnerable { peak * 2.0 } else { peak } }
+                // Bias away from intersections, keeping the current cell dangerous
+                // in case the mob stops. Cap knockback and ignore invalid motion.
+                let mut forecast = e.pos;
+                if e.vel.is_finite() {
+                    let dt = (3.0 / e.vel.horizontal_length().max(0.5)).min(6.0);
+                    forecast.x += e.vel.x * dt;
+                    forecast.z += e.vel.z * dt;
+                }
+                let peak = if e.targeting_me { peak * 1.25 } else { peak };
+                Self { center: e.pos.block(), forecast: forecast.block(), radius, peak: if vulnerable { peak * 2.0 } else { peak } }
             })
             .collect()
     }
@@ -72,7 +82,7 @@ impl Danger {
             return 0.0;
         }
         let r2 = (self.radius * self.radius) as f64;
-        let d2 = p.dist_sqr(self.center) as f64;
+        let d2 = p.dist_sqr(self.center).min(p.dist_sqr(self.forecast)) as f64;
         if d2 >= r2 {
             return 0.0;
         }

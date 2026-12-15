@@ -342,3 +342,165 @@ fn no_dry_drop_disables_even_mining_underfoot() {
     ctx.neighbours(p(0, 0), &mut moves);
     assert!(moves.iter().all(|m| m.to.y >= 64));
 }
+
+fn scaffold_trial(destination: P) {
+    let mut w = GridWorld::flat();
+    w.ground = 62;
+    w.set(p(0, 0).down(), "stone");
+    let n = (destination.x.abs() + destination.z.abs() + destination.y - 64) as u32;
+    let mut sim = Sim::new(w, p(0, 0).bottom_center());
+    sim.give(0, "cobblestone", n + 2);
+    let mut nav = Navigator::default();
+    nav.start(Goal::Block(destination), NavSettings { max_fall: 0, scaffold_reserve: 2, max_nodes: 10000, ..walk_only_with_place() });
+    for tick in 0..n * 17 {
+        let c = nav.tick(&sim.snapshot(), &sim.world);
+        if tick == 0 {
+            assert!(nav.segment_complete, "{}", nav.status());
+            if destination.x.abs() == destination.z.abs() && destination.x != 0 {
+                assert!(nav.moves.iter().all(|m| (m.to.x.abs() - m.to.z.abs()).abs() <= 1), "{}", nav.status());
+            }
+        }
+        sim.apply(&c);
+        assert!(sim.pos.y >= 63.99, "fall {tick} {:?} {}", sim.pos, nav.status());
+        if !nav.active() {
+            break;
+        }
+    }
+    assert_eq!(nav.state, NavState::Arrived, "{:?} {}", sim.pos, nav.status());
+    assert_eq!(nav.blocks_placed, n as u64);
+    assert_eq!(sim.placed, n as u64);
+    assert_eq!(nav.replans, 1);
+    assert!(sim.tick <= (n * 14) as u64, "slow bridge {} ticks for {n} blocks", sim.tick);
+}
+#[test]
+fn fast_diagonal_bridges_all_quadrants() {
+    for dx in [-1, 1] {
+        for dz in [-1, 1] {
+            scaffold_trial(p(8 * dx, 8 * dz));
+        }
+    }
+}
+#[test]
+fn fast_straight_bridges_both_directions() {
+    for dx in [-1, 1] {
+        scaffold_trial(p(12 * dx, 0));
+    }
+}
+#[test]
+fn six_high_tower_with_reserve() {
+    scaffold_trial(P::new(0, 70, 0));
+}
+#[test]
+fn off_center_tower_sneaks_before_jumping() {
+    let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.97, 64., 0.96));
+    sim.give(0, "cobblestone", 3);
+    let mut nav = Navigator::default();
+    nav.start(Goal::YLevel(65), walk_only_with_place());
+    let c = nav.tick(&sim.snapshot(), &sim.world);
+    assert!(c.sneak && !c.jump && !c.use_click && c.forward > 0.);
+}
+#[test]
+fn tower_refuses_slippery_or_interactive_basement() {
+    for floor in ["blue_ice", "barrel", "oak_slab[type=bottom]"] {
+        let mut w = GridWorld::flat();
+        w.set(p(0, 0).down(), floor);
+        let ctx = PathContext::new(&w, &bt);
+        let mut choices = vec![];
+        ctx.neighbours(p(0, 0), &mut choices);
+        assert!(!choices.iter().any(|m| m.kind == MoveKind::Pillar), "{floor}");
+    }
+}
+#[test]
+fn immediate_primed_creeper_replan_once() {
+    let mut sim = Sim::new(GridWorld::flat(), p(0, 0).bottom_center());
+    let mut nav = Navigator::default();
+    nav.start(Goal::Block(p(12, 0)), walk_only());
+    nav.tick(&sim.snapshot(), &sim.world);
+    sim.entities.push(EntityInfo {
+        alive: true,
+        hostile: true,
+        fuse_lit: true,
+        kind: "creeper".into(),
+        pos: p(5, 0).bottom_center(),
+        ..Default::default()
+    });
+    for i in 1..=4 {
+        sim.tick = i;
+        nav.tick(&sim.snapshot(), &sim.world);
+    }
+    assert_eq!(nav.replans, 2);
+    assert_eq!(nav.last_reason.as_deref(), Some("hostile_on_route"));
+}
+#[test]
+fn approaching_mob_penalizes_intersection_without_erasing_current_risk() {
+    let mut sim = Sim::new(GridWorld::flat(), p(0, 0).bottom_center());
+    sim.entities.push(EntityInfo {
+        alive: true,
+        hostile: true,
+        kind: "zombie".into(),
+        pos: p(5, 4).bottom_center(),
+        vel: Vec3::new(0., 0., -0.5),
+        ..Default::default()
+    });
+    let dangers = super::policy::Danger::nearby(&sim.snapshot());
+    let policy = Policy { mobs: &dangers, ..Default::default() };
+    assert!(policy.risk(p(5, 0)) > 12. && policy.risk(p(5, 4)) > 12.);
+    assert_eq!(policy.risk(p(5, -4)), 0.);
+}
+
+#[test]
+fn sim_jumps_without_descending_into_the_gap() {
+    for gap in 1..=3 {
+        let mut w = GridWorld::flat();
+        trench(&mut w, 1..=gap, -10..=10);
+        let mut sim = Sim::new(w, p(-3, 0).bottom_center());
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(p(6, 0)), NavSettings { max_fall: 0, allow_parkour: true, allow_sprint: gap != 1, ..walk_only() });
+        for _ in 0..100 {
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            sim.apply(&c);
+            assert!(sim.pos.y >= 63.99, "gap {gap} {:?} {}", sim.pos, nav.status());
+            if !nav.active() {
+                break;
+            }
+        }
+        assert_eq!(nav.state, NavState::Arrived, "gap {gap} {}", nav.status());
+        assert_eq!(nav.replans, 1);
+    }
+}
+
+#[test]
+fn ladder_faces_wall_and_replans_on_missing_rung() {
+    for dx in [-1, 1] {
+        let mut w = GridWorld::flat();
+        for y in 64..68 {
+            w.set(P::new(0, y, 0), "ladder");
+            w.set(P::new(dx, y, 0), "stone");
+        }
+        let mut sim = Sim::new(w, p(0, 0).bottom_center());
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(P::new(dx, 68, 0)), walk_only());
+        let c = nav.tick(&sim.snapshot(), &sim.world);
+        assert!(c.jump && c.yaw.unwrap().signum() == -dx as f32 && c.forward == 0.);
+        sim.world.set(p(0, 0).up(), "air");
+        let c = nav.tick(&sim.snapshot(), &sim.world);
+        assert!(!c.jump && nav.last_reason.as_deref() == Some("terrain_changed"));
+    }
+}
+
+#[test]
+fn bridge_holds_position_on_stale_crosshair() {
+    let mut w = GridWorld::flat();
+    trench(&mut w, 1..=1, -4..=4);
+    let mut sim = Sim::new(w, p(0, 0).bottom_center());
+    sim.give(0, "cobblestone", 2);
+    let mut nav = Navigator::default();
+    nav.start(Goal::Block(p(1, 0)), walk_only_with_place());
+    nav.tick(&sim.snapshot(), &sim.world);
+    sim.pos.x = 1.15;
+    sim.tick = 10;
+    let mut s = sim.snapshot();
+    s.crosshair = Some(crate::snapshot::Crosshair::Block { pos: p(0, 0).down(), face: [0, 1, 0] });
+    let c = nav.tick(&s, &sim.world);
+    assert!(c.sneak && !c.use_click && c.forward == 0.);
+}

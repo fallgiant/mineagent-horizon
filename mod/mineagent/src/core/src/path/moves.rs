@@ -136,6 +136,11 @@ impl<'a> PathContext<'a> {
         self.get(p).is_some_and(|b| b.standable() && b.collision <= 1.0)
     }
 
+    fn tower_base(&self, p: BlockPos) -> bool {
+        self.get(p).is_some_and(|b| b.collision == 1.0 && b.standable() && !b.avoid_break
+            && !matches!(b.id.as_str(), "ice" | "blue_ice" | "packed_ice" | "slime_block"))
+    }
+
     fn is_water(&self, p: BlockPos) -> bool {
         self.get(p).is_some_and(|b| b.is_water())
     }
@@ -477,9 +482,10 @@ impl<'a> PathContext<'a> {
             }
             MoveKind::Ascend => clear(m.from.up().up()) && supports(floor),
             MoveKind::Bridge => self.standable(m.from.down()) && supports(floor),
-            MoveKind::Pillar => self.standable(m.from.down()) && supports(floor),
+            MoveKind::Pillar => self.tower_base(m.from.down()) && supports(floor),
             MoveKind::Downward => self.max_fall >= 1 && (self.standable(floor) || self.allow_water && self.is_water(floor)),
-            MoveKind::Swim | MoveKind::Climb => self.supported(m.to) || self.climbable(m.from),
+            MoveKind::Swim => self.supported(m.to) || self.is_water(m.from),
+            MoveKind::Climb => self.climbable(m.to) && (m.to.y < m.from.y || self.climbable(m.from)),
             _ => self.standable(floor) || self.climbable(m.to),
         }
     }
@@ -488,7 +494,7 @@ impl<'a> PathContext<'a> {
         let up = p.up();
         let head = up.up();
         // Swim or climb up.
-        if (in_water || self.climbable(p)) && self.occupiable(up) {
+        if (in_water || self.climbable(p) && self.climbable(up)) && self.occupiable(up) {
             let c = self.clear_cost(head);
             if c < INF {
                 self.push(out, Move {
@@ -501,7 +507,7 @@ impl<'a> PathContext<'a> {
                     sprint: false,
                 });
             }
-        } else if self.standable(p.down()) && self.placeable(p) {
+        } else if !self.climbable(p) && self.tower_base(p.down()) && self.placeable(p) {
             // Pillar: jump and place under ourselves.
             let c = self.clear_cost(head);
             if c < INF {

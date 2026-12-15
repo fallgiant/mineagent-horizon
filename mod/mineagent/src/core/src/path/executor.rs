@@ -325,8 +325,8 @@ impl Navigator {
             self.replan(s, world, "terrain_changed");
             return Controls { active: true, sneak: s.on_ground, ..Controls::idle() };
         }
-        if self.settings.avoid_hostiles && s.on_ground && s.tick.saturating_sub(self.planned_at) >= 15
-            && s.tick % 5 == 0 && !s.entities.is_empty() && !matches!(m.kind, MoveKind::Bridge | MoveKind::Pillar)
+        if self.settings.avoid_hostiles && s.on_ground && ((s.tick.saturating_sub(self.planned_at) >= 15 && s.tick % 5 == 0)
+            || s.entities.iter().any(|e| e.fuse_lit && e.hostile && e.alive)) && !s.entities.is_empty() && !matches!(m.kind, MoveKind::Bridge | MoveKind::Pillar)
         {
             let mobs = Danger::nearby(s);
             let old = Policy { mobs: &self.planned_danger, ..Default::default() };
@@ -413,6 +413,8 @@ impl Navigator {
     }
 
     fn place(&mut self, s: &Snapshot, world: &dyn BlockView, m: &Move, p: BlockPos, c: &mut Controls) {
+        // Keep the ledge locked even while changing slots or replanning.
+        c.sneak = m.kind == MoveKind::Bridge;
         // Hold a scaffold block.
         let Some(i) = inventory::find(s, |it| inventory::is_throwaway(&it.id)) else {
             self.replan(s, world, "no_scaffold");
@@ -427,38 +429,31 @@ impl Navigator {
         match m.kind {
             MoveKind::Pillar => {
                 // Look straight down, jump, place under the feet near the jump's peak.
-                c.yaw = Some(s.yaw);
+                let correction = p.bottom_center().sub(s.pos);
                 c.pitch = Some(90.0);
+                if s.on_ground && (correction.horizontal_length() > 0.23 || s.vel.horizontal_length() > 0.075) {
+                    c.sneak = true;
+                    if correction.horizontal_length() > 0.23 {
+                        c.yaw = Some(yaw_of(correction));
+                        c.forward = 1.0;
+                    }
+                    return;
+                }
+                if correction.horizontal_length() > 0.42 { return; }
+                c.yaw = Some(s.yaw);
                 c.jump = true;
-                if !s.on_ground && s.pos.y >= p.y as f64 + 1.02 && s.tick > self.place_attempt_tick + 3 {
+                if !s.on_ground && s.pos.y >= p.y as f64 + 1.02 && s.tick > self.place_attempt_tick + 3
+                    && matches!(s.crosshair, Some(Crosshair::Block {pos, face:[0,1,0]}) if pos == p.down()) {
                     c.use_click = true;
                     self.place_attempt_tick = s.tick;
                     self.pending_block = Some(Phase::Place(p));
                 }
             }
             MoveKind::Bridge => {
-                // Back toward the edge while sneaking, facing where we came from, then click the
-                // side face of the block we stand on.
-                let dir = Vec3::new((m.to.x - m.from.x) as f64, 0.0, (m.to.z - m.from.z) as f64);
-                let support = m.from.down();
-                let face = support.center().add(dir.scale(0.5)).add(Vec3::new(0.0, -0.25, 0.0));
-                let past_edge = s.pos.sub(m.from.bottom_center()).dot(dir);
-                c.sneak = true;
-                let back_yaw = yaw_of(dir.scale(-1.0));
-                // The eye must be beyond the side plane to hit the side, not the top.
-                if past_edge < 0.6 {
-                    c.yaw = Some(back_yaw);
-                    c.pitch = Some(75.0);
-                    c.forward = -1.0; // walking backwards moves us toward the gap
-                } else {
-                    let (yaw, pitch) = look_angles(s.eye(), face);
-                    c.yaw = Some(yaw);
-                    c.pitch = Some(pitch);
-                    if s.tick > self.place_attempt_tick + 4 {
-                        c.use_click = true;
-                        self.place_attempt_tick = s.tick;
-                        self.pending_block = Some(Phase::Place(p));
-                    }
+                if super::precision::bridge(s, m, c) && s.tick > self.place_attempt_tick + 3 {
+                    c.use_click = true;
+                    self.place_attempt_tick = s.tick;
+                    self.pending_block = Some(Phase::Place(p));
                 }
             }
             _ => {
@@ -515,24 +510,11 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
     c.sprint = m.sprint && aligned && horizontal > 1.0 && s.food > 6 && !s.in_water;
     match m.kind {
         MoveKind::Ascend => {
-            c.jump = s.on_ground && aligned && horizontal < 1.3 || s.in_water;
+            c.jump = s.on_ground && aligned && horizontal < 1.3 || s.in_water
+                || world.block(m.from).is_some_and(|b| b.climbable);
         }
-        MoveKind::Parkour => {
-            c.sprint = m.sprint && aligned && s.food > 6;
-            // Jump at the edge of the take-off block.
-            let along = s.pos.sub(m.from.bottom_center()).dot(Vec3::new(
-                (m.to.x - m.from.x).signum() as f64,
-                0.0,
-                (m.to.z - m.from.z).signum() as f64,
-            ));
-            c.jump = s.on_ground && aligned && along > 0.2;
-        }
-        MoveKind::Pillar | MoveKind::Climb if m.to.y > m.from.y => {
-            c.jump = true;
-            if m.kind == MoveKind::Climb {
-                c.forward = 1.0;
-            }
-        }
+        MoveKind::Parkour => super::precision::jump(s, m, c),
+        MoveKind::Pillar => c.forward = 0.0,
         MoveKind::Swim => {
             if m.to.y >= m.from.y || s.eye_in_water && s.air < s.max_air / 2 {
                 c.jump = true;
@@ -540,10 +522,7 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
                 c.sneak = true;
             }
         }
-        MoveKind::Climb => {
-            c.sneak = false;
-            c.forward = 0.0;
-        }
+        MoveKind::Climb => super::precision::climb(s, world, m, c),
         MoveKind::Downward => {
             c.forward = 0.0;
         }
@@ -581,7 +560,9 @@ mod tests {
         let before = nav.tick(&sim.snapshot(), &sim.world);
         assert!(before.sneak && before.forward < 0.0 && !before.use_click);
         sim.pos.x = 1.15;
-        let beyond = nav.tick(&sim.snapshot(), &sim.world);
+        let mut aimed = sim.snapshot();
+        aimed.crosshair = Some(Crosshair::Block { pos: BlockPos::new(0, 63, 0), face: [1,0,0] });
+        let beyond = nav.tick(&aimed, &sim.world);
         assert!(beyond.sneak && beyond.use_click);
         assert!(nav.active());
         sim.world.set(goal.down(), "minecraft:cobblestone");
