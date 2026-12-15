@@ -24,6 +24,7 @@ pub(super) struct Mission {
     safe_ticks: u32,
     pickup_until: Option<u64>,
     alcove: Option<(BlockPos, BlockPos)>,
+    tried_split_cut: bool,
 }
 
 impl Mission {
@@ -124,6 +125,7 @@ impl Brain {
             safe_ticks: 0,
             pickup_until: None,
             alcove: None,
+            tried_split_cut: false,
         };
         let status = mission.status();
         self.mission = Some(mission);
@@ -279,6 +281,17 @@ impl Brain {
                 .into_iter()
                 .find(|p| w.block(*p).is_some_and(|b| !b.is_air()))
             {
+                // An optional cut loses priority immediately if the pair
+                // no longer fits or the player needs to resume survival.
+                if m.next.b("splitWorksite") == Some(true)
+                    && (self.campaign_work_unsafe(s) || !split_cut_ready(s, w, site))
+                {
+                    m.alcove = None;
+                    m.next = Json::Null;
+                    m.step_deadline = 0;
+                    self.mission = Some(m);
+                    return Some(Controls::idle());
+                }
                 self.mission = Some(m);
                 if s.screen_open {
                     return Some(Controls::idle());
@@ -700,13 +713,23 @@ impl Brain {
                     }
                     if m.args.b("pinnedGather") == Some(true)
                         && m.args.b("allowBreak") == Some(true)
-                        && let Some(site) = worksite(s, w, tool, &args)
+                        && let Some((site, optional)) = worksite(s, w, tool, &args)
+                            .map(|p| (p, false))
+                            .or_else(|| {
+                                if tool != "furnace.smelt" { return None; }
+                                let view = self.mining.survey(s, w);
+                                split_worksite(s, &view, m, &self.events).map(|p| (p, true))
+                            })
                     {
                         m.alcove = Some((s.feet(), site));
                         m.phase = "clearing_worksite";
                         m.next = Json::obj()
                             .with("kind", "clear_worksite")
                             .with("position", site.arr());
+                        if optional {
+                            m.tried_split_cut = true;
+                            m.next.set("splitWorksite", true);
+                        }
                         m.step_deadline = s.millis + 12000;
                         m.steps += 1;
                         return None;
@@ -819,6 +842,56 @@ impl BlockView for ClearedSite<'_> {
             self.0.block(p)
         }
     }
+}
+
+// A second furnace saves roughly forty seconds on a full iron batch.
+// Only consider the cell opposite an already usable adjacent station.
+// Reuse the real planner on a preview, never dispatch its speculative step.
+fn split_worksite(s: &Snapshot, w: &dyn BlockView, m: &Mission, events: &EventStore) -> Option<BlockPos> {
+    if m.tried_split_cut || m.args.s("goal") != Some("dragon")
+        || m.args.b("pinnedGather") != Some(true) || m.args.b("allowBreak") != Some(true)
+        || m.args.b("allowPlace") == Some(false) || m.args.b("splitFurnace") == Some(false)
+        || m.args.b("fastStart") != Some(true) || m.args.b("freshWorld") != Some(true)
+        || m.next.s("tool") != Some("furnace.smelt") || m.next.b("splitFurnace") == Some(true)
+    { return None; }
+    let a = m.next.get("arguments")?;
+    if a.s("input") != Some("minecraft:raw_iron") || a.i("count") != Some(8)
+        || !a.s("fuel")?.ends_with("_planks") || a.b("privateFurnace") != Some(true)
+        || a.b("cleanupAfter") != Some(true)
+    { return None; }
+    let f = s.feet();
+    let first = crate::workshop::station_site(s, w, &[])?;
+    if first.y != f.y || first.dist_sqr(f) != 1 { return None; }
+    let p = f.offset(f.x - first.x, 0, f.z - first.z);
+    if !safe_cut(s, w, p) || !split_cut_ready(s, w, p) { return None; }
+    let preview = crate::progression::plan(s, &ClearedSite(w, p), events, &m.args);
+    let next = preview.get("next")?;
+    let craft = next.b("secondFurnace") == Some(true);
+    let remaining = m.max_steps.saturating_sub(m.steps);
+    let required = if craft { 3 } else { 2 };
+    (remaining >= required && (craft || next.b("splitFurnace") == Some(true))).then_some(p)
+}
+
+fn split_cut_ready(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let mut cuts = 0;
+    let mut ticks = 0.;
+    for q in [p.up(), p] {
+        let Some(b) = w.block(q) else { return false; };
+        if b.is_air() { continue; }
+        if !matches!(b.id.as_str(), "stone" | "andesite" | "granite" | "diorite" | "deepslate" | "tuff")
+            || cuts == 0 && crate::interact::exposed_hit(w, s.eye(), q).is_none()
+        { return false; }
+        let Some(cost) = inventory::best_break_ticks(s, &b) else { return false; };
+        ticks += cost;
+        cuts += 1;
+    }
+    // Budget the pickup slots and remaining pick uses before the first
+    // swing so mining itself cannot consume the pair's safety reserve.
+    cuts > 0 && ticks <= 80.
+        && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 4 + cuts
+        && s.inventory.iter().take(36).flatten().any(|it| it.short().ends_with("_pickaxe")
+            && it.count > 0 && it.durability_left().is_some_and(|n| n >= 6 + cuts as u32))
+        && crate::workshop::split_sites(s, &ClearedSite(w, p)).is_some_and(|sites| sites.contains(&p))
 }
 
 fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<BlockPos> {
@@ -1432,6 +1505,96 @@ mod tests {
         sim.give(2, "furnace", 1);
         sim.give(0, "stone_pickaxe", 1);
         sim
+    }
+
+    fn iron_pocket() -> (Snapshot, GridWorld, Json, BlockPos) {
+        let mut sim = pocket();
+        for (i, item, n) in [(1, "stone_axe", 1), (3, "cooked_beef", 1), (4, "raw_iron", 8),
+            (5, "birch_planks", 8), (6, "cobblestone", 24), (7, "crafting_table", 1),
+            (8, "stick", 2), (crate::snapshot::OFFHAND, "shield", 1)]
+        {
+            sim.give(i, item, n);
+        }
+        let mut s = sim.snapshot();
+        s.recipes = vec![crate::snapshot::RecipeInfo {
+            id: "minecraft:furnace".into(), result: "minecraft:furnace".into(), result_count: 1,
+            width: 3, height: 3, ingredients: vec![vec!["minecraft:cobblestone".into()]; 8],
+        }].into();
+        let first = s.feet().offset(1, 0, 0);
+        let site = s.feet().offset(-1, 0, 0);
+        for p in [first, first.up()] { sim.world.set(p, "air"); }
+        for p in [site, site.up()] { sim.world.set(p, "andesite"); }
+        let args = Json::obj().with("goal", "dragon").with("pinnedGather", true)
+            .with("allowBreak", true).with("allowPlace", true).with("surveyLakes", true)
+            .with("fastStart", true).with("freshWorld", true);
+        (s, sim.world, args, site)
+    }
+
+    #[test]
+    fn optional_iron_niche_replans_on_actual_clearance() {
+        for stocked in [false, true] {
+            let (mut s, mut w, args, p) = iron_pocket();
+            if stocked {
+                s.inventory[2].as_mut().unwrap().count = 2;
+                w.set(p.up(), "air");
+            }
+            let mut b = Brain::new("test", "epoch".into());
+            b.mission_start(&args, &s, &w);
+            b.mission_tick(&s, &w);
+            let status = b.mission_status();
+            assert_eq!(status.s("phase"), Some("clearing_worksite"), "{status}");
+            assert_eq!(b.mission.as_ref().unwrap().alcove, Some((s.feet(), p)));
+            assert!(b.jobs.running().is_none());
+            w.set(p.up(), "air");
+            assert!(b.mission_tick(&s, &w).is_some());
+            assert!(b.jobs.running().is_none());
+            w.set(p, "air");
+            b.mission_tick(&s, &w);
+            let status = b.mission_status();
+            let flag = if stocked { "splitFurnace" } else { "secondFurnace" };
+            assert_eq!(status.get("next").unwrap().b(flag), Some(true), "{status}");
+        }
+    }
+
+    #[test]
+    fn optional_iron_niche_rejects_failed_previews_and_changed_conditions() {
+        let (s, w, args, p) = iron_pocket();
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(&args, &s, &w);
+        let m = b.mission.as_mut().unwrap();
+        m.next = crate::progression::plan(&s, &w, &b.events, &args).get("next").unwrap().clone();
+        assert_eq!(split_worksite(&s, &w, m, &b.events), Some(p));
+        for flag in ["allowBreak", "allowPlace", "fastStart", "freshWorld", "splitFurnace"] {
+            m.args = args.clone().with(flag, false);
+            assert_eq!(split_worksite(&s, &w, m, &b.events), None, "{flag}");
+        }
+        m.args = args;
+        for (pos, id) in [(p, "dirt"), (p, "iron_ore"), (p.up().up(), "gravel"),
+                          (p.offset(-1, 0, 0), "water")] {
+            let mut changed = w.clone();
+            changed.set(pos, id);
+            assert_eq!(split_worksite(&s, &changed, m, &b.events), None, "{id}");
+        }
+        let mut low = s.clone();
+        low.inventory[6].as_mut().unwrap().count = 23;
+        assert_eq!(split_worksite(&low, &w, m, &b.events), None);
+        b.events.push("furnace_failed", 0, Json::obj().with("splitFurnace", true));
+        assert_eq!(split_worksite(&s, &w, m, &b.events), None);
+    }
+
+    #[test]
+    fn interrupted_iron_niche_falls_back_without_more_cuts() {
+        let (mut s, w, args, _) = iron_pocket();
+        let mut b = Brain::new("test", "epoch".into());
+        b.mission_start(&args, &s, &w);
+        b.mission_tick(&s, &w);
+        assert!(b.mission.as_ref().unwrap().alcove.is_some());
+        s.food = 17;
+        assert!(!b.mission_tick(&s, &w).unwrap().attack_hold);
+        s.food = 20;
+        b.mission_tick(&s, &w);
+        assert!(b.mission.as_ref().unwrap().alcove.is_none());
+        assert_eq!(b.mission_status().s("phase"), Some("smelting"));
     }
 
     #[test]
