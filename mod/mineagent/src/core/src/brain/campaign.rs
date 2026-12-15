@@ -997,7 +997,10 @@ impl Brain {
                 .as_ref()
                 .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
                 .map(|(_, p)| *p);
-            if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p)) {
+            if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
+                .or_else(|| (c.stationary_surveys < 2 && (exit.is_some() || origin.y < 48 || buried(w, origin)))
+                    .then(|| open_ascent(s, w, exit)).flatten())
+            {
                 goal = Goal::Block(p);
                 strategy = "leave_stone_stair";
             } else if allow_break
@@ -1255,6 +1258,43 @@ fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
     ctx.allow_parkour = false;
     ctx.max_fall = 1;
     crate::path::plan(&ctx, start, &Goal::Block(end), 320).complete
+}
+
+// A single missing tread invalidates the full route. Walk up any
+// connected stretch of the old mine before carving another staircase.
+fn open_ascent(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<BlockPos> {
+    let start = s.feet();
+    if !s.on_ground || !footing(w, start) { return None; }
+    let cost = |_: &crate::blocks::BlockInfo| None;
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    ctx.max_fall = 1;
+    let mut seen = std::collections::BTreeSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    let mut moves = Vec::new();
+    let mut best = None;
+    while let Some(p) = queue.pop_front() {
+        if seen.len() >= 160 { break; }
+        moves.clear();
+        ctx.neighbours(p, &mut moves);
+        for m in &moves {
+            let q = m.to;
+            if q.y < start.y - 1 || q.dist_sqr(start) > 24*24 || !seen.insert(q)
+                || !footing(w, q) || m.place.is_some() || !m.breaks.is_empty()
+                || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(q.center()) < 36.)
+            { continue; }
+            queue.push_back(q);
+            if q.y >= start.y + 2 {
+                let rank = (q.y, -q.dist_sqr(exit.unwrap_or(start)));
+                if best.is_none_or(|(old, _)| rank > old) { best = Some((rank, q)); }
+            }
+        }
+    }
+    best.map(|(_, q)| q).filter(|&q| dry_route(w, start, q))
 }
 
 fn soil_or_rock(id: &str) -> bool {
@@ -2155,6 +2195,21 @@ mod tests {
         let m = &b.nav.moves[0];
         assert_eq!(m.from, p);
         assert!(m.breaks.iter().all(|q| q.y > p.y));
+    }
+
+    #[test]
+    fn return_uses_open_stairs_beyond_a_side_tunnel_before_digging() {
+        let mut sim = soil_lane(6);
+        let start = BlockPos::new(0, 55, 0);
+        sim.pos = start.bottom_center();
+        for x in 0..=5 {
+            let q = start.offset(x, (x-2).max(0), 0);
+            for y in 0..=2 { sim.world.set(q.offset(0,y,0), "air"); }
+        }
+        let exit = start.offset(8,6,0);
+        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit)), Some(start.offset(5,3,0)));
+        sim.world.set(start.offset(2,0,0), "lava");
+        assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit)), None);
     }
 
     #[test]
