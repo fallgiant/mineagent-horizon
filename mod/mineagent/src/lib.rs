@@ -401,6 +401,11 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
         s.attacker = living.last_attacker(host).map(|e| e.id() as i32);
     }
     s.dead = s.health <= 0.0 || screen.as_deref() == Some("death");
+    // Horizon reports "dead" on the vanilla death screen. Keep the campaign
+    // gate strict when the player is alive or a different menu is open.
+    if s.health <= 0.0 && screen.as_deref() == Some("dead") {
+        s.screen = Some("death".into());
+    }
     if let Some(food) = player.food(host) {
         s.food = food.level.max(0) as u32;
         s.saturation = food.saturation;
