@@ -215,8 +215,9 @@ pub fn throwaway_count(s: &Snapshot) -> u32 {
 /// The inventory index holding the best tool for `block`, by break time (ties keep the hand).
 pub fn best_tool_for(s: &Snapshot, block: &BlockInfo) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
-    for (i, slot) in s.inventory.iter().enumerate().take(36) {
-        let Some(item) = slot else { continue };
+    let held = s.selected as usize;
+    for i in std::iter::once(held).chain((0..36).filter(|i| *i != held)) {
+        let Some(item) = s.item(i) else { continue };
         // Never burn the last few uses of a tool.
         if item.durability_left().is_some_and(|d| d <= 3) {
             continue;
@@ -504,5 +505,9 @@ mod tests {
         let s = snap(&[(3, "stone_pickaxe", 1), (5, "diamond_pickaxe", 1), (6, "diamond_shovel", 1)]);
         assert_eq!(best_tool_for(&s, &crate::blocks::classify("minecraft:stone")), Some(5));
         assert_eq!(best_tool_for(&s, &crate::blocks::classify("minecraft:dirt")), Some(6));
+        // An equal tool elsewhere never displaces the held one (a swap would reset digging).
+        let mut s = snap(&[(2, "diamond_shovel", 1), (8, "diamond_shovel", 1), (14, "diamond_shovel", 1)]);
+        s.selected = 8;
+        assert_eq!(best_tool_for(&s, &crate::blocks::classify("minecraft:dirt")), Some(8));
     }
 }

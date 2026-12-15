@@ -67,6 +67,10 @@ pub mod feed {
     pub fn read() -> Option<Feed> {
         FEED.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    pub fn serial() -> u64 {
+        FEED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |f| f.serial)
+    }
 }
 
 const ENTITY_RADIUS: f64 = 48.0;
@@ -103,7 +107,10 @@ struct State {
     info_cache: RefCell<HashMap<BlockState, BlockInfo>>,
     /// Keys the mod holds down (released when the brain goes idle).
     held: HashMap<&'static str, bool>,
+    last_controls: String,
     inv_queue: VecDeque<InvOp>,
+    /// New inventory requests wait until the feed reaches this publish.
+    inv_settle_serial: u64,
     opened_inventory: bool,
     fall_start_y: Option<f64>,
     was_active: bool,
@@ -231,7 +238,9 @@ impl State {
             pending: HashMap::new(),
             info_cache: RefCell::new(HashMap::new()),
             held: HashMap::new(),
+            last_controls: String::new(),
             inv_queue: VecDeque::new(),
+            inv_settle_serial: 0,
             opened_inventory: false,
             fall_start_y: None,
             was_active: false,
@@ -512,15 +521,30 @@ fn apply(st: &mut State, host: &mut dyn ClientHost, c: &Controls, s: &Snapshot) 
             let _ = host.send_packet(ServerboundPlayPacket::new(id, vec![0]));
         }
     }
-    st.inv_queue.extend(c.inventory.iter().cloned());
-    if !st.inv_queue.is_empty() {
-        run_inventory(st, host);
+    // Controllers re-request a move every tick until they see it done, and a queued move takes
+    // a tick or two (open the screen, click). Taking requests only once the queue is empty and
+    // the feed shows the last click keeps a duplicate swap from undoing the first one.
+    let settled = feed::serial() >= st.inv_settle_serial;
+    if st.inv_queue.is_empty() && settled {
+        st.inv_queue.extend(c.inventory.iter().cloned());
+    }
+    if !st.inv_queue.is_empty() || !c.inventory.is_empty() {
+        if !st.inv_queue.is_empty() {
+            run_inventory(st, host);
+        }
         release_all(st, host);
         return;
     }
     if st.opened_inventory {
         host.close_screen();
         st.opened_inventory = false;
+        release_all(st, host);
+        return;
+    }
+    // Closing a screen resets key mappings to the physical keyboard, so keys recorded as held
+    // may be up in the game: forget them and press again what this tick wants down.
+    if st.last.as_ref().is_some_and(|l| l.screen.is_some()) && s.screen.is_none() {
+        st.held.clear();
     }
     if !c.active {
         if st.was_active {
@@ -581,6 +605,9 @@ fn run_inventory(st: &mut State, host: &mut dyn ClientHost) {
     if !menu.click(host, &[click]) {
         eprintln!("mineagent: inventory click refused");
     }
+    // Without a feed (the mixin did not apply) there is nothing to wait for.
+    let serial = feed::serial();
+    st.inv_settle_serial = if serial == 0 { 0 } else { serial + 2 };
 }
 
 impl Mod {
@@ -606,7 +633,11 @@ impl Hooks for Mod {
                     st.brain.on_chat(&line, &world);
                 }
                 while let Ok(req) = st.requests.try_recv() {
-                    let r = st.brain.call(&req.tool, &req.args, &s, &world);
+                    let mut r = st.brain.call(&req.tool, &req.args, &s, &world);
+                    if req.tool == "mineagent.bridge_status" {
+                        let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
+                        r.set("adapter", Json::obj().with("held", held.join(",")).with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()));
+                    }
                     let _ = req.reply.send(r);
                 }
                 st.brain.tick(&s, &world)
@@ -617,6 +648,10 @@ impl Hooks for Mod {
                 let _ = std::fs::write(goal_path(), st.brain.goals.to_json().to_string());
             }
             if s.in_world {
+                st.last_controls = format!(
+                    "active={} attack_hold={} attack_click={} select={:?} inv={} fwd={} sneak={}",
+                    controls.active, controls.attack_hold, controls.attack_click, controls.select, controls.inventory.len(), controls.forward, controls.sneak
+                );
                 apply(st, host, &controls, &s);
             }
             st.last = Some(s);

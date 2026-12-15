@@ -12,13 +12,13 @@ CTL = str(Path.home() / '.local/bin/horizon-ctl')
 _id = 0
 
 
-def call(tool, timeout=20, instance=None, **args):
+def call(_tool, timeout=20, instance=None, **args):
     global _id
     _id += 1
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(timeout)
     s.connect(str(RUN / f'{instance or INSTANCE}.sock'))
-    s.sendall((json.dumps({'id': _id, 'tool': tool, 'arguments': args}) + '\n').encode())
+    s.sendall((json.dumps({"id": _id, "tool": _tool, "arguments": args}) + '\n').encode())
     line = s.makefile().readline()
     s.close()
     obj = json.loads(line)
@@ -47,8 +47,7 @@ def player(instance=None):
 
 
 def inv(instance=None):
-    r = call('inventory.summary', instance=instance)
-    return {i['item']: i['count'] for i in r.get('items', [])} if isinstance(r, dict) else r
+    return ctl('inventory', instance=instance).get('counts', {})
 
 
 def wait_until(pred, timeout=30, step=0.5):
