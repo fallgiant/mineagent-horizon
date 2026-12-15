@@ -1,12 +1,14 @@
-"""Run parkour.py --precision on a disposable private agentdesk FleetLab copy.
+"""Run a guarded movement suite on a disposable private agentdesk FleetLab copy.
 
 eval "$(agentdesk env)"
-python3 -B tools/qa/bounded.py --mib 2336 --seconds 480 -- python3 -B -u tools/qa/course_lab.py VERSION
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/course_lab.py VERSION
 
-Watch only. Stdout contains parkour JSONL. The original profile is never launched.
+Use --suite to select a course. Precision parkour is the default.
+Watch only. Stdout contains per-case JSONL. The original profile is never launched.
 """
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -21,6 +23,9 @@ from credits_lab import owns_control, shutdown
 from duel import RESOURCES, build, stop
 from field import check
 import mq
+import navigation
+import parkour
+import speedbridge
 from qa_display import private_display
 
 NAME = "mineagent-lab-2"
@@ -28,6 +33,13 @@ WORLD = "FleetLab"
 SOURCE = Path.home()/".local/share/horizon/instances"/NAME/"saves"/WORLD
 CACHE = Path.home()/".cache/horizon-mineagent/tmp"
 COURSE = Path(__file__).resolve().with_name("parkour.py")
+SUITES = {
+    "precision": (COURSE, ("--precision",), parkour.PRECISION),
+    "parkour": (COURSE, (), tuple(parkour.CASES)),
+    "navigation": (COURSE.with_name("navigation.py"), (), tuple(navigation.CASES)),
+    "rescue": (COURSE.with_name("rescue.py"), (), ("fall20", "fall30", "slime", "lava")),
+    "speedbridge": (COURSE.with_name("speedbridge.py"), (), tuple(speedbridge.CASES)),
+}
 
 
 def copy_world(game):
@@ -86,26 +98,91 @@ def wait_course(proc, cancelled):
     raise RuntimeError("Timed out opening copied FleetLab")
 
 
-def precision(proc, runtime, cancelled):
+def verify_case(suite, row, expected):
+    check(isinstance(row, dict) and row.get("case") == expected, f"Expected case {expected}")
+    # rescue.py is the only runner whose JSONL omits its guarded instance.
+    if suite == "rescue":
+        row.setdefault("instance", NAME)
+    check(row.get("instance") == NAME and type(row.get("passed")) is bool,
+          f"Invalid instance or verdict for {expected}")
+    if not row["passed"]:
+        return False
+    check("error" not in row, f"Conflicting verdict for {expected}")
+    if suite == "rescue":
+        check(row["entered"] is True and row["minHealth"] > 0 and row["health"] > 0
+              and row["clicks"] >= (1 if expected == "slime" else 2), "Missing rescue evidence")
+        if expected == "lava":
+            check(row["settledHealth"] >= row["health"], "Unstable lava escape")
+        else:
+            check(row["minHealth"] == row["health"] == 20
+                  and (expected == "slime" or row["source"] is True), "Unverified fall rescue")
+    else:
+        check(row["status"]["state"] == "arrived" and row["lowHealth"] == 20
+              and len(row["target"]) == 3 and row["end"] == row["target"], "Missing arrival evidence")
+        if suite == "precision":
+            check(len(row["landings"]) == (2 if expected.startswith("recover") else 1)
+                  and all(p["airborneTicks"] > 0 and p["peakHeight"] > parkour.HEIGHT + .5
+                          and len(p["position"]) == 3 for p in row["landings"])
+                  and abs(row["finalLateralError"]) <= .2, "Missing precision landing")
+        elif suite == "speedbridge":
+            start, end = speedbridge.CASES[expected]
+            blocks = sum(abs(a-b) for a, b in zip(start, end))
+            check(row["falls"] == 0 and row["expected"] == row["placed"] == blocks
+                  and row["blocksPerSecond"] > 0 and row["inventory"] == {"cobblestone": 2},
+                  "Missing bridge evidence")
+            if expected.startswith("straight_"):
+                check(row["angledTicks"] >= row["placed"], "Missing strafe evidence")
+        else:
+            check(row["visited"], "Missing route")
+    return True
+
+
+def run_suite(proc, runtime, cancelled, suite):
     check(owns_control(proc, NAME) and not cancelled(), "Lost course client")
-    # The unmodified runner imports its own field.guard with this exact socket
-    # namespace and lab identity. Neither game config nor global sockets change.
+    # The runner imports its own field.guard with this exact socket namespace.
+    script, options, expected = SUITES[suite]
     env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=NAME,
                PATH="/usr/bin", LANG="C.UTF-8")
-    runner = subprocess.Popen([sys.executable, "-B", "-u", COURSE, "--precision"],
-                              env=env, stdin=subprocess.DEVNULL)
-    try:
-        deadline = time.monotonic() + 240
-        while runner.poll() is None:
-            check(not cancelled() and proc.poll() is None, "Interrupted or lost course client")
-            check(time.monotonic() < deadline, "Precision trial timeout")
-            time.sleep(.25)
-        return runner.returncode
-    finally:
-        stop(runner)
+    # Use a disk-backed spool so long route records cannot fill a pipe while
+    # polling for a signal, and avoid retaining the file after teardown.
+    with tempfile.TemporaryFile(dir=CACHE) as spool:
+        runner = subprocess.Popen([sys.executable, "-B", "-u", script, *options],
+                                  env=env, stdin=subprocess.DEVNULL, stdout=spool)
+        try:
+            deadline = time.monotonic() + 60*len(expected)
+            received = offset = 0
+            pending = b""
+            failed = False
+            while True:
+                check(not cancelled() and proc.poll() is None, "Interrupted or lost course client")
+                check(time.monotonic() < deadline, f"{suite} timeout")
+                done = runner.poll() is not None
+                chunk = os.pread(spool.fileno(), 65536, offset)
+                offset += len(chunk)
+                *lines, pending = (pending + chunk).split(b"\n")
+                check(len(pending) <= 2**20, "Oversized evidence row")
+                for line in lines:
+                    check(received < len(expected), "Unexpected extra course result")
+                    row = json.loads(line)
+                    passed = verify_case(suite, row, expected[received])
+                    print(json.dumps(dict(row, suite=suite), allow_nan=False), flush=True)
+                    received += 1
+                    failed |= not passed
+                if not chunk:
+                    if done:
+                        break
+                    time.sleep(.25)
+            if pending or received != len(expected):
+                print(f"Missing or truncated {suite} evidence. Remaining {expected[received:]}",
+                      file=sys.stderr)
+                return 1
+            return int(failed or runner.returncode != 0)
+        finally:
+            stop(runner)
 
 
-def run(version, cancelled):
+def run(version, cancelled, suite="precision"):
+    check(suite in SUITES, "Unknown course")
     private_display()
     folder = build(version)
     check((RESOURCES/"horizon-resources.json").is_file(), "Missing pinned resources")
@@ -126,7 +203,7 @@ def run(version, cancelled):
             proc = launch(game, folder, runtime)
             try:
                 wait_course(proc, cancelled)
-                code = precision(proc, runtime, cancelled)
+                code = run_suite(proc, runtime, cancelled, suite)
             finally:
                 shutdown(proc, NAME)
                 print(f"Course client exited {proc.returncode}", file=sys.stderr, flush=True)
@@ -146,6 +223,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--suite", choices=SUITES, default="precision")
+    choice.add_argument("--precision", dest="suite", action="store_const", const="precision")
     args = parser.parse_args()
     interrupted = False
 
@@ -156,6 +236,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        sys.exit(run(args.version, lambda: interrupted))
+        sys.exit(run(args.version, lambda: interrupted, args.suite))
     except Exception as exc:
         sys.exit(f"Course failed: {exc}")
