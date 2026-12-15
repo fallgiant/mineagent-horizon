@@ -176,6 +176,66 @@ fn seams(
     targets
 }
 
+// A survey can report iron three or four levels below the last landing
+// while the ordinary gather planner cannot prove a route to it within its
+// search budget. Before writing off the entire inner sphere, check only
+// the edge of an already validated new stair. The side cell must let us
+// reach the ore at its own elevation without cutting a return tread.
+fn iron_at_landing(
+    s: &Snapshot,
+    ctx: &PathContext<'_>,
+    to: BlockPos,
+    axis: (i32, i32),
+    ids: &[&str],
+    recent: &[BlockPos],
+) -> Option<i32> {
+    let origin = s.feet();
+    let w = ctx.world;
+    let (dx, dz) = axis;
+    let safe = |p: BlockPos| {
+        footing(w, p.down()) && dry_sides(w, p) && ctx.clear_cost(p) < INF
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(p.center()) < 36.)
+    };
+    let fresh_ore = |p: BlockPos| {
+        origin.dist_sqr(p) <= 36
+            && recent.iter().all(|&v| v == origin || v.dist_sqr(p) > 36)
+            && w.block(p).is_some_and(|b| ids.contains(&b.id.as_str())
+                && matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore"))
+            && safe(p)
+    };
+    // Never inspect the axis behind us: the last stair rests there.
+    if fresh_ore(to.offset(dx, 0, dz)) {
+        return Some(0);
+    }
+    let mut best = None;
+    for sign in [-1, 1] {
+        let side = to.offset(sign * dz, 0, -sign * dx);
+        if fresh_ore(side) {
+            return Some(0);
+        }
+        if ![-1, 1].into_iter().any(|i| fresh_ore(side.offset(i * dx, 0, i * dz))) {
+            continue;
+        }
+        if !safe(side) || !dry_sides(w, side.up()) {
+            continue;
+        }
+        let mut extra = 0;
+        if [side, side.up()].into_iter().all(|p| w.block(p).is_some_and(|b| {
+            if b.passable() {
+                return !b.dangerous && !b.climbable && !b.is_water();
+            }
+            extra += 1;
+            !b.falls && matches!(b.id.as_str(), "stone" | "deepslate" | "granite"
+                | "diorite" | "andesite" | "tuff" | "calcite" | "dirt")
+                && ctx.clear_cost(p) < INF
+        })) {
+            best = Some(extra.min(best.unwrap_or(2)));
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 fn route(
     s: &Snapshot,
@@ -259,6 +319,9 @@ pub(super) fn unvisited_route(
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
+    let mut landing = None;
+    let new_iron_layer = tier == 2 && recent.iter().rev().find(|&&v| v != origin)
+        .is_some_and(|v| v.y > origin.y);
     let preserve = AXES.map(|(dx, dz)| return_riser(w, origin, dx, dz, recent));
     // Validate each corridor only once, then compare all veins against
     // those same endpoints. A blocked nearest ore cannot mask a safe vein.
@@ -278,6 +341,7 @@ pub(super) fn unvisited_route(
                 continue;
             }
             let mut cuts = 0;
+            let mut preserve_ore = new_iron_layer && descend;
             for i in 1..=depth {
                 let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
                 if to.y <= w.min_y() + 4
@@ -318,6 +382,19 @@ pub(super) fn unvisited_route(
                 };
                 if !cut(to) || !cut(to.up()) || descend && !cut(to.up().up()) {
                     break;
+                }
+                // Do not direct the next gathering job onto an ore block
+                // supporting this flight. Only a fresh lower layer qualifies.
+                preserve_ore = preserve_ore && w.block(to.down())
+                    .is_some_and(|b| !b.id.ends_with("_ore"));
+                if preserve_ore && i >= 3 && recent.iter().all(|p| p.x != to.x || p.z != to.z)
+                    && let Some(extra) = iron_at_landing(s, &ctx, to, (dx,dz), ids, recent)
+                    && remaining >= (cuts + extra + 4) as u32
+                {
+                    let rank = (cuts + extra, extra, i);
+                    if landing.is_none_or(|(old, _)| rank < old) {
+                        landing = Some((rank, to));
+                    }
                 }
                 if descend == default_descent && (!descend || i <= origin.y - level) {
                     // Do not return to a previous survey stance. Among equal
@@ -370,15 +447,23 @@ pub(super) fn unvisited_route(
                     let effort = cuts + origin.y - to.y;
                     let bonus = 60 * i64::from(extra) / (4 + i64::from(effort));
                     let rank = (in_range, proximity + bonus - 2 * i64::from(cuts), distance, ore);
-                    if best.is_none_or(|(v, _, _)| rank > v) {
-                        best = Some((rank, to, descend));
+                    if best.is_none_or(|(v, _, _, _)| rank > v) {
+                        best = Some((rank, to, descend, cuts));
                     }
                 }
             }
         }
     }
+    // Keep a free walk into survey range or a cheaper direct approach.
+    // Otherwise prefer a verified side stance over another partial leg.
+    if let Some(((cost, _, _), end)) = landing
+        && !best.is_some_and(|((in_range, _, neg_dist, _), _, _, cuts)|
+            in_range && (cuts == 0 || neg_dist >= -4 && cuts <= cost))
+    {
+        return Some((Goal::Block(end), "stone_stair"));
+    }
     let best = best
-        .map(|(_, p, down)| (down, p))
+        .map(|(_, p, down, _)| (down, p))
         .or_else(|| fallback.map(|(_, p, down)| (down, p)));
     best.map(|(descend, to)| {
         (
@@ -614,6 +699,68 @@ mod tests {
         }
         let previous = f.offset(8, 0, 0);
         assert_eq!(unvisited_route(&s, &sim.world, IRON, true, 10, &[previous,f]).unwrap().1, "stone_stair");
+    }
+
+    #[test]
+    fn newly_encountered_deep_iron_gets_a_side_landing_before_a_remote_detour() {
+        for (dx,dz) in AXES {
+            let mut sim = stair_foot(dz,-dx);
+            let s = sim.snapshot();
+            let f = s.feet();
+            let recent = [f.offset(4*dz,4,-4*dx),f];
+            // A buried seam behind the base of the next flight, beside
+            // the return tread. No cut should mine into either one.
+            let end = f.offset(3*dx,-3,3*dz);
+            let ore = f.offset(2*dx+dz,-3,2*dz-dx);
+            sim.world.set(ore,"iron_ore");
+            sim.world.set(ore.down(),"iron_ore");
+            sim.world.set(f.offset(-7*dx,-1,-7*dz),"iron_ore");
+            let (goal, mode) = unvisited_route(&s,&sim.world,IRON,true,0,&recent).unwrap();
+            assert_eq!(mode,"stone_stair");
+            assert!(goal.is_in_goal(end),"{goal:?} expected {end:?}");
+        }
+    }
+
+    #[test]
+    fn no_inner_iron_retry_through_wet_or_spent_landings() {
+        let mut sim = stair_foot(0,-1);
+        let s = sim.snapshot();
+        let f = s.feet();
+        let ore = f.offset(2,-3,-1);
+        sim.world.set(ore,"iron_ore");
+        sim.world.set(f.offset(-7,-1,0),"iron_ore");
+        let old = f.offset(0,4,-4);
+        let history = [old,f];
+        let chosen = |w: &GridWorld, history: &[BlockPos]| {
+            let (goal,_) = unvisited_route(&s,w,IRON,true,0,history).unwrap();
+            goal.is_in_goal(f.offset(3,-3,0))
+        };
+        assert!(chosen(&sim.world,&history));
+        assert!(!chosen(&sim.world,&[f.offset(2,0,-1),old,f]));
+        for (p,id) in [(ore.down(),"air"), (ore.up(),"gravel"), (ore.offset(0,0,-1),"lava"),
+            (f.offset(3,-2,-1),"bedrock"), (f.offset(3,-3,-1),"water"),
+            (f.offset(2,-3,0),"iron_ore")] {
+            let mut w = sim.world.clone();
+            w.set(p,id);
+            assert!(!chosen(&w,&history),"{p:?} {id}");
+        }
+    }
+
+    #[test]
+    fn free_gallery_still_beats_a_buried_iron_stair() {
+        let mut sim = stair_foot(0,-1);
+        let s = sim.snapshot();
+        let f = s.feet();
+        sim.world.set(f.offset(2,-3,-1),"iron_ore");
+        sim.world.set(f.offset(-7,0,0),"iron_ore");
+        for x in -6..0 {
+            sim.world.set(f.offset(x,0,0),"air");
+            sim.world.set(f.offset(x,1,0),"air");
+        }
+        let history = [f.offset(0,4,-4),f];
+        let (goal,mode) = unvisited_route(&s,&sim.world,IRON,true,0,&history).unwrap();
+        assert_eq!(mode,"prospect_level");
+        assert!(goal.is_in_goal(f.offset(-5,0,0)));
     }
 
     #[test]
