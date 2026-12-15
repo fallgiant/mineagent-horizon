@@ -364,6 +364,29 @@ mod tests {
     }
 
     #[test]
+    fn recovered_heading_prefers_a_fresh_oblique_lane_to_the_penalized_axis() {
+        for sign in [-1,1] {
+            let w = GridWorld::flat();
+            let mut s = Sim::new(w.clone(),Vec3::new(0.5,64.,0.5)).snapshot();
+            let mut f = Forage::default();
+            for x in [0,16,32,48] {
+                s.tick+=90;
+                s.pos=BlockPos::new(sign*x,64,0).bottom_center();
+                f.record_survey(&s);
+            }
+            f.expedition_tick=Some(s.tick);
+            f.issue_leg(s.feet(),s.feet().offset(16*sign,0,0));
+            s.tick+=300;
+            s.pos=BlockPos::new(0,64,48).bottom_center();
+            // Even a small positive coverage penalty must survive the
+            // direction bonus. Fully fresh alternatives remain available.
+            let q=f.scored_frontier(&s,&w,0,16.,None,Some(|from,p,_|
+                if (p.z-from.z).abs()<8 { 1. } else { 0. })).unwrap();
+            assert!((q.z-48).abs()>=8 && sign*q.x>0,"{q:?}");
+        }
+    }
+
+    #[test]
     fn recovery_expires_and_rejects_stationary_or_circling_surveys() {
         let sim = Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
         let mut s = sim.snapshot();

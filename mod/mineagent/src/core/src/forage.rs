@@ -943,17 +943,22 @@ impl Forage {
                         // an empty highland, prefer a dry descent if available.
                         if origin.y >= 96 && !snowy { cost += 9. * step.y; }
                     }
+                    let coverage_cost = coverage.map(|penalty| penalty(origin,p,&self.surveys));
                     if let Some(dir) = direction {
                         let forward = dir.dot(d.sub(origin.bottom_center()));
-                        // Prefer the old outbound half-plane for one decision.
-                        // Existing overlap costs still favor a fresh lane over
-                        // retracing the same valley in the original direction.
-                        cost -= if resume.is_some() {
-                            2. * forward + 5. * forward.min(0.)
-                        } else { 3. * forward };
+                        // A recovered direction can discourage reversal, but
+                        // must not buy back the penalty for an already surveyed
+                        // lane or a poor water-search contour.
+                        cost -= if resume.is_none() {
+                            3. * forward
+                        } else if forward < 0. {
+                            7. * forward
+                        } else if coverage_cost == Some(0.) {
+                            2. * forward
+                        } else { 0. };
                     }
-                    if let Some(penalty) = coverage {
-                        cost += penalty(origin, p, &self.surveys);
+                    if let Some(penalty) = coverage_cost {
+                        cost += penalty;
                     } else if matches!(floor.id.as_str(), "grass_block" | "podzol") {
                         cost -= if desert { 155. } else { 28. };
                     } else if green_ahead {
