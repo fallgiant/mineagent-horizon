@@ -1461,11 +1461,35 @@ impl Brain {
         // Resurvey the goal of this leg while preserving the mission result.
         c.scout_hint = next.clone();
         c.resurvey = s.millis + 800;
+        if strategy == "cut_return_step" && let Some(m) = &return_step {
+            // Two hand-mined stone cells can take 15 seconds. Budget
+            // this one pinned move once, without renewing stalled swings.
+            // The executor still checks every block and tracks progress.
+            let mut ticks = 0.;
+            let mut hand = false;
+            for &p in &m.breaks {
+                if let Some(block) = w.block(p) {
+                    ticks += inventory::best_break_ticks(s, &block).unwrap_or(0.);
+                    hand |= inventory::best_tool_for(s, &block).is_none();
+                }
+            }
+            if ticks > 160. {
+                c.resurvey = s.millis + (ticks.min(1080.) as u64 + 80) * 50;
+            }
+            if hand && s.held().is_some_and(|i| i.max_damage > 0) && self.pending_select.is_none() {
+                self.pending_select = (0u8..9).find(|&slot| s.item(slot as usize).is_none_or(|i| i.max_damage == 0));
+            }
+            for p in [m.from.down(), m.to.down(), m.from.up().up()] {
+                if !m.breaks.contains(&p) {
+                    protected.push(crate::path::moves::Region::new(p,p));
+                }
+            }
+        }
         self.nav.start(
             goal,
             NavSettings {
                 allow_break: allow_break && (!precision || strategy == "cut_workshop"),
-                allow_place: stage.b("allowPlace").unwrap_or(false) && !precision && !stair && !food_search,
+                allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: return_step.is_none() && !barren && !stair && !food_search && !seek_lake && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
@@ -1798,9 +1822,14 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
 fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> {
     let start = s.feet();
     if !s.on_ground || s.health < 10. || s.on_fire || s.in_lava || s.in_water
-        || !footing(w,start) || !s.inventory.iter().take(36).flatten().any(|it|
-            it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n > 16))
+        || !footing(w,start)
     { return None; }
+    // A wood scout can be out of handles and down to the durability
+    // reserve on every pick. Permit only a single sideways step by hand,
+    // with a proven rising cut immediately beyond it. Never hand-mine ore.
+    let span = if s.inventory.iter().take(36).flatten().any(|it|
+        it.count > 0 && it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n > 16))
+    { 6 } else { 1 };
     let cost = |b: &crate::blocks::BlockInfo| {
         (soil_or_rock(&b.id) && !b.falls && !b.avoid_break)
             .then(|| inventory::best_break_ticks(s,b)).flatten()
@@ -1817,7 +1846,7 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
     for m in moves {
         if m.kind != crate::path::MoveKind::Traverse || m.to.dist_sqr(start) != 1 || m.place.is_some() { continue; }
         let (x,z) = (m.to.x-start.x,m.to.z-start.z);
-        for i in 1..=6 {
+        for i in 1..=span {
             let p = start.offset(x*i,0,z*i);
             if !w.block(p.down()).is_some_and(|b| b.standable() && b.full() && !b.falls && !b.dangerous)
                 || !usable(p) || !usable(p.up())
@@ -3118,6 +3147,103 @@ mod tests {
             assert!(sim.world.block(old.down()).unwrap().standable());
         }
         assert_eq!(sim.snapshot().feet().y, 64);
+    }
+
+    // Reproduce the end of the observed staircase: coal in the only
+    // headroom cell, worked-out picks and a descending tunnel behind.
+    fn exhausted_wood_scout() -> Sim {
+        let mut w = GridWorld::flat();
+        w.ground = 89;
+        let p = BlockPos::new(804, 82, 799);
+        for q in [p, p.up(), p.offset(0, -1, 1), p.offset(0, 0, 1), p.offset(0, 1, 1)] {
+            w.set(q, "air");
+        }
+        for q in [p.up().up(), p.offset(0, 1, -1), p.offset(0, 2, -1), p.offset(1, 2, -1)] {
+            w.set(q, "coal_ore");
+        }
+        let mut sim = Sim::new(w, Vec3::new(804.489, 82., 799.637));
+        for (i, damage) in [128, 128, 128, 130, 128, 57].into_iter().enumerate() {
+            sim.give(i, if i == 5 { "wooden_pickaxe" } else { "stone_pickaxe" }, 1);
+            sim.inventory[i].as_mut().unwrap().damage = damage;
+        }
+        sim.selected = 5;
+        sim.give(6, "cobblestone", 64);
+        sim
+    }
+
+    #[test]
+    fn exhausted_wood_scout_executes_a_hand_dug_bypass_and_resumes_climbing() {
+        let mut sim = exhausted_wood_scout();
+        let origin = sim.snapshot().feet();
+        assert!(upwards_step(&sim.snapshot(), &sim.world, 1, None).is_none());
+        let mut b = Brain::new("qa", "session".into());
+        let stage = goal("credits").with("freshWorld", true).with("allowPlace", true);
+        start(&mut b, &sim.snapshot(), &sim.world, stage.clone());
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+        for dy in 0..=1 {
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            b.scout(&mut c, &sim.snapshot(), &sim.world, &stage, &hint);
+            assert_eq!(c.last.s("strategy"), Some("cut_return_step"), "{}", c.last);
+            assert_eq!(b.nav.moves.len(), 1);
+            let m = &b.nav.moves[0];
+            assert_eq!(m.to.y, origin.y + dy);
+            assert!(!m.breaks.contains(&origin.up().up()));
+            assert!(!b.nav.settings.allow_place);
+            assert!(c.resurvey > sim.snapshot().millis + 12000);
+            b.campaign = Some(c);
+            for _ in 0..600 {
+                let controls = b.tick(&sim.snapshot(), &sim.world);
+                sim.apply(&controls);
+                if b.nav_task.is_none() {
+                    break;
+                }
+            }
+            assert!(b.nav_task.is_none(), "{}", b.nav.status());
+            assert_eq!(
+                sim.snapshot().feet().y,
+                origin.y + dy,
+                "{} {:?}",
+                b.nav.status(),
+                sim.pos
+            );
+            assert_ne!(sim.snapshot().feet(), origin);
+            assert_eq!(sim.world.state(origin.up().up()), "coal_ore");
+            assert!(sim.world.block(origin.down()).unwrap().standable());
+            assert_eq!(sim.selected, 6);
+        }
+        assert!(sim.tick > 600);
+    }
+
+    #[test]
+    fn exhausted_scout_requires_permission_and_a_safe_adjacent_ascent() {
+        let mut sim = exhausted_wood_scout();
+        let s = sim.snapshot();
+        for stage in [
+            goal("credits").with("freshWorld", true).with("allowBreak", false),
+            goal("credits").with("allowBreak", true).with("freshWorld", false),
+        ] {
+            let mut b = Brain::new("qa", "session".into());
+            start(&mut b, &s, &sim.world, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            b.scout(
+                &mut c,
+                &s,
+                &sim.world,
+                &stage,
+                &Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]),
+            );
+            assert!(b.nav_task.is_none());
+            assert_eq!(b.pending_select, None);
+        }
+        let p = s.feet();
+        for hazard in ["water", "lava", "gravel", "chest", "iron_ore"] {
+            for dx in [-1, 1] {
+                sim.world.set(p.offset(dx, 2, 0), hazard);
+            }
+            assert!(lateral_escape(&s, &sim.world).is_none(), "{hazard}");
+        }
     }
 
     #[test]
