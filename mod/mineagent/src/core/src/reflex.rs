@@ -2,8 +2,8 @@
 //! suffocation, drowning and fall clutches. Each reflex owns the inputs only while the hazard
 //! lasts and reports when it starts and stalls (`survival_started`, `survival_stalled`).
 
-use crate::blocks::BlockView;
-use crate::geom::{look_angles, yaw_of, BlockPos, Vec3};
+use crate::blocks::{BlockView, Fluid};
+use crate::geom::{BlockPos, Vec3, look_angles, yaw_of};
 use crate::inventory;
 use crate::json::Json;
 use crate::snapshot::{Controls, Snapshot};
@@ -30,6 +30,14 @@ impl Hazard {
     }
 }
 
+struct Pour {
+    pos: BlockPos,
+    dimension: String,
+    slot: usize,
+    tick: u64,
+    pickup: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Reflexes {
     pub enabled: bool,
@@ -38,7 +46,8 @@ pub struct Reflexes {
     stalled_reported: bool,
     target: Option<BlockPos>,
     /// A water source we placed (clutch / extinguish) to pick back up.
-    placed_water: Option<(BlockPos, u64)>,
+    placed_water: Option<Pour>,
+    progress: Option<(Vec3, i32)>,
     pub events: Vec<(String, Json)>,
     pub handled: u64,
     /// Air-refill loop guard (fleet 2026-12-15): surfacing repeatedly at one work face.
@@ -67,6 +76,20 @@ impl Reflexes {
         if world.block(head).is_some_and(|b| b.full() && !b.passable() && b.fluid == crate::blocks::Fluid::None) && !s.creative {
             return Some(Hazard::Suffocation);
         }
+        if !s.on_ground
+            && !s.in_water
+            && !s.gliding
+            && !s.creative
+            && s.vehicle.is_none()
+            && s.vel.y < -0.5
+            && (s.fall_distance > 3.0 || s.vel.y < -0.85)
+            && clutch_item(s).is_some()
+        {
+            return Some(Hazard::Falling);
+        }
+        if self.active == Some(Hazard::Lava) && !s.on_ground && !s.in_water && world.block(s.feet().down()).is_some_and(|b| b.is_lava()) {
+            return Some(Hazard::Lava);
+        }
         if s.on_fire && !s.in_water {
             return Some(Hazard::Fire);
         }
@@ -75,16 +98,11 @@ impl Reflexes {
         // threshold never refills (the fleet's air loop).
         // In Horizon the swimmer briefly rises entirely above the surface.
         // Releasing jump at that instant makes the player sink again at half air.
-        let recovering = self.active == Some(Hazard::Drowning) && s.air < s.max_air
-            && (s.in_water || s.eye_in_water
-                || (!s.on_ground && world.block(s.feet().down()).is_some_and(|b| b.is_water())));
+        let recovering = self.active == Some(Hazard::Drowning)
+            && s.air < s.max_air
+            && (s.in_water || s.eye_in_water || (!s.on_ground && world.block(s.feet().down()).is_some_and(|b| b.is_water())));
         if (s.eye_in_water && low_air) || recovering {
             return Some(Hazard::Drowning);
-        }
-        if !s.on_ground && !s.in_water && !s.gliding && s.vel.y < -0.6 && s.fall_distance > 4.0 && !s.creative {
-            if inventory::find(s, |i| i.short() == "water_bucket").is_some() {
-                return Some(Hazard::Falling);
-            }
         }
         None
     }
@@ -92,38 +110,26 @@ impl Reflexes {
     /// Returns the inputs when a hazard is being handled.
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<Controls> {
         if !self.enabled || s.dead || !s.in_world {
+            self.active = None;
+            self.target = None;
+            self.placed_water = None;
             return None;
         }
-        // Pick up clutch water once safely landed.
-        if let Some((pos, at)) = self.placed_water {
-            if s.on_ground && !s.in_water && s.millis - at > 300 && s.millis - at < 4000 {
-                if let Some(b) = inventory::find(s, |i| i.short() == "bucket") {
-                    let mut c = Controls { active: true, ..Controls::idle() };
-                    if b != s.selected as usize {
-                        let (sel, ops) = inventory::hold(s, b, inventory::staging_slot(s));
-                        c.select = sel;
-                        c.inventory = ops;
-                    } else {
-                        let (yaw, pitch) = look_angles(s.eye(), pos.center());
-                        c.yaw = Some(yaw);
-                        c.pitch = Some(pitch);
-                        c.use_click = true;
-                        self.placed_water = None;
-                    }
-                    return Some(c);
-                }
-                self.placed_water = None;
-            } else if s.millis - at >= 4000 {
-                self.placed_water = None;
-            }
+        if self
+            .placed_water
+            .as_ref()
+            .is_some_and(|p| p.dimension != s.dimension || s.tick < p.tick || s.tick - p.tick > 60 || p.pos.dist_sqr(s.feet()) > 36)
+        {
+            self.placed_water = None;
         }
         let hazard = self.detect(s, world);
         if hazard != self.active {
+            self.target = None;
+            self.progress = Some((s.pos, s.air));
             if let Some(h) = hazard {
                 self.started_ms = s.millis;
                 self.stalled_reported = false;
                 self.handled += 1;
-                self.target = None;
                 self.events.push(("survival_started".into(), Json::obj().with("hazard", h.name()).with("health", s.health).with("air", s.air)));
             } else if let Some(prev) = self.active {
                 if prev == Hazard::Drowning && s.max_air > 0 && s.air >= s.max_air {
@@ -133,35 +139,77 @@ impl Reflexes {
             }
             self.active = hazard;
         }
-        let hazard = hazard?;
-        if !self.stalled_reported && s.millis - self.started_ms > 8000 {
+        let Some(hazard) = hazard else { return self.recover_water(s, world) };
+        // Refilling, rising or closing on the bank are progress. A fire's normal
+        // burn time on dry land isn't a failed escape.
+        if self.progress.is_some_and(|(pos, air)| match hazard {
+            Hazard::Drowning => s.air > air || s.pos.y > pos.y + 0.5,
+            Hazard::Falling => s.pos.y < pos.y - 0.5,
+            _ => self.target.is_some_and(|t| s.pos.distance(t.bottom_center()) + 0.4 < pos.distance(t.bottom_center())),
+        }) {
+            self.progress = Some((s.pos, s.air));
+            self.started_ms = s.millis;
+        }
+        if !self.stalled_reported
+            && s.millis.saturating_sub(self.started_ms) > 8000
+            && !(hazard == Hazard::Fire && safe_cell(world, s.feet()) && water_slot(s).is_none() && self.target.is_none())
+        {
             self.stalled_reported = true;
             self.events.push(("survival_stalled".into(), Json::obj().with("hazard", hazard.name()).with("health", s.health).with("air", s.air)));
         }
         let mut c = Controls { active: true, ..Controls::idle() };
         match hazard {
             Hazard::Lava => {
-                self.escape_to(s, world, &mut c, |w, p| safe_cell(w, p) && !near_lava(w, p), 6);
+                // Do not choose a cave under the pool. Keep swimming even when
+                // there is no loaded bank in search range.
+                let start = s.feet();
+                let bank = self.escape_to(
+                    s,
+                    world,
+                    &mut c,
+                    |w, p| {
+                        p.y >= start.y
+                            && safe_cell(w, p)
+                            && !near_lava(w, p)
+                            && crate::combat::line_of_sight(w, Vec3::new(s.pos.x, p.y as f64 + 0.5, s.pos.z), p.center())
+                    },
+                    6,
+                );
+                c.jump = true;
+                // Over a shallow pool with no bank, jump clear of the source
+                // before placing a disposable block against the submerged floor.
+                let below = start.down();
+                if !bank
+                    && world.block(below).is_some_and(|b| b.is_lava())
+                    && s.pos.y >= start.y as f64
+                    && s.eye().y - below.y as f64 <= reach(s)
+                    && solid_support(world, below.down())
+                    && let Some(slot) = (0..9).find(|i| s.item(*i).is_some_and(|it| inventory::is_throwaway(&it.id)))
+                {
+                    equip(s, slot, &mut c);
+                    c.pitch = Some(90.0);
+                    c.use_click = slot == s.selected as usize && !s.screen_open;
+                } else if let Some(slot) = water_slot(s).filter(|i| *i < 9) {
+                    c.select = Some(slot as u8);
+                }
             }
             Hazard::Fire => {
-                // Water nearby puts the fire out; otherwise a water bucket at our feet does.
-                if !self.escape_to(s, world, &mut c, |w, p| w.block(p).is_some_and(|b| b.is_water()), 6) {
-                    if let Some(b) = inventory::find(s, |i| i.short() == "water_bucket") {
-                        if s.on_ground {
-                            if b != s.selected as usize {
-                                let (sel, ops) = inventory::hold(s, b, inventory::staging_slot(s));
-                                c.select = sel;
-                                c.inventory = ops;
-                            } else {
-                                c.pitch = Some(90.0);
-                                c.use_click = true;
-                                self.placed_water = Some((s.feet(), s.millis));
-                            }
-                        }
-                    } else {
-                        // Keep moving out of any burning block.
-                        self.escape_to(s, world, &mut c, |w, p| safe_cell(w, p) && !w.block(p).is_some_and(|b| b.id.ends_with("fire")), 4);
-                    }
+                // Stop on the bank before pouring. Never replace the lava under
+                // our body with a solid block or chase water back through lava.
+                if s.on_ground
+                    && pour_floor(world, s.feet())
+                    && let Some(slot) = water_slot(s)
+                {
+                    self.pour(s, slot, s.feet(), &mut c);
+                } else if !self.escape_to(
+                    s,
+                    world,
+                    &mut c,
+                    |w, p| w.block(p).is_some_and(|b| b.is_water()) && !near_lava(w, p) && crate::combat::line_of_sight(w, s.eye(), p.center()),
+                    5,
+                ) && !safe_cell(world, s.feet())
+                {
+                    self.escape_to(s, world, &mut c, |w, p| safe_cell(w, p) && !near_lava(w, p), 4);
                 }
             }
             Hazard::Suffocation => {
@@ -197,41 +245,105 @@ impl Reflexes {
                 }
             }
             Hazard::Falling => {
-                let ground = (1..=24).map(|d| s.feet().offset(0, -d, 0)).find(|p| world.block(*p).is_some_and(|b| b.standable() || b.is_water()));
-                if let Some(g) = ground {
-                    if world.block(g).is_some_and(|b| b.is_water()) {
-                        return None; // landing in water already
+                let slot = clutch_item(s)?;
+                let water = s.item(slot)?.short() == "water_bucket";
+                // Arm early, including the inventory swap and screen close on
+                // long drops. Sneaking lowers the eyes, but cancels slime bounce.
+                equip(s, slot, &mut c);
+                c.pitch = Some(90.0);
+                c.sneak = water;
+                for d in 0..=5 {
+                    let floor = s.feet().offset(0, -d, 0);
+                    let Some(b) = world.block(floor) else { break };
+                    if b.is_air() {
+                        continue;
                     }
-                    let b = inventory::find(s, |i| i.short() == "water_bucket").unwrap();
-                    if b != s.selected as usize {
-                        if b < 9 {
-                            c.select = Some(b as u8);
-                        } else {
-                            let (sel, ops) = inventory::hold(s, b, inventory::staging_slot(s));
-                            c.select = sel;
-                            c.inventory = ops;
+                    if b.is_water() || b.id == "slime_block" {
+                        c.sneak = false;
+                        break;
+                    }
+                    let pos = floor.up();
+                    let gap = s.pos.y - pos.y as f64;
+                    if gap >= 0.0 && s.eye().y - pos.y as f64 <= reach(s) && pour_floor(world, pos) {
+                        if water {
+                            self.pour(s, slot, pos, &mut c);
+                        } else if gap >= 1.0 && slot == s.selected as usize && !s.screen_open {
+                            c.use_click = true;
                         }
                     }
-                    c.pitch = Some(90.0);
-                    let height = s.pos.y - (g.y as f64 + 1.0);
-                    // Click at the first tick the ground is within block reach: the water must
-                    // exist a server tick before landing, and a fast fall covers ~1.8 blocks a
-                    // tick, so a lower threshold often lands in the same tick as the click.
-                    let reach = if s.block_reach > 0.0 { s.block_reach } else { 4.5 };
-                    if height <= reach - s.eye_height - 0.05 && b == s.selected as usize {
-                        c.use_click = true;
-                        self.placed_water = Some((g.up(), s.millis));
-                    }
+                    break;
                 }
             }
         }
         Some(c)
     }
 
+    fn pour(&mut self, s: &Snapshot, slot: usize, pos: BlockPos, c: &mut Controls) {
+        equip(s, slot, c);
+        c.pitch = Some(90.0);
+        // The feed is copied after client_tick_pre. A repeat click on the
+        // following tick could use the now-empty bucket before we land.
+        if slot != s.selected as usize
+            || s.screen_open
+            || s.creative
+            || s.eye().y - pos.y as f64 > reach(s)
+            || self.placed_water.as_ref().is_some_and(|p| s.tick - p.tick < 3)
+        {
+            return;
+        }
+        c.use_click = true;
+        self.placed_water = Some(Pour { pos, dimension: s.dimension.clone(), slot, tick: s.tick, pickup: None });
+    }
+
+    fn recover_water(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let p = self.placed_water.as_mut()?;
+        let age = s.tick - p.tick;
+        if age < 8 || !s.on_ground || s.on_fire || s.eye_in_water || s.creative || s.screen_open {
+            return None;
+        }
+        // Require both halves of the placement, including a real source, not
+        // a waterlogged block or flowing water. A missed pickup can be retried.
+        let source = w.block(p.pos).is_some_and(|b| b.id == "water" && matches!(b.fluid, Fluid::Water { source: true, .. }));
+        if !source || !s.item(p.slot).is_some_and(|i| i.short() == "bucket") {
+            self.placed_water = None;
+            return None;
+        }
+        let point = p.pos.center();
+        // Empty buckets pick the first source along the ray, including lava.
+        let delta = point.sub(s.eye());
+        let steps = (delta.length() * 16.0).ceil() as i32;
+        if delta.length() > reach(s)
+            || (0..steps).any(|n| {
+                let q = s.eye().add(delta.scale(n as f64 / steps as f64)).block();
+                q != p.pos && w.block(q).is_none_or(|b| !b.is_air() && !matches!(b.fluid, Fluid::Water { source: false, .. }))
+            })
+            || p.pickup.is_some_and(|t| s.tick - t < 5)
+        {
+            return None;
+        }
+        let mut c = Controls { active: true, ..Controls::idle() };
+        equip(s, p.slot, &mut c);
+        let (yaw, pitch) = look_angles(s.eye(), point);
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+        if p.slot == s.selected as usize {
+            p.pickup = Some(s.tick);
+            c.use_click = true;
+        }
+        Some(c)
+    }
+
     /// Walk (and jump) toward the nearest cell satisfying `good`; false when none is found.
-    fn escape_to(&mut self, s: &Snapshot, world: &dyn BlockView, c: &mut Controls, good: impl Fn(&dyn BlockView, BlockPos) -> bool, radius: i32) -> bool {
+    fn escape_to(
+        &mut self,
+        s: &Snapshot,
+        world: &dyn BlockView,
+        c: &mut Controls,
+        good: impl Fn(&dyn BlockView, BlockPos) -> bool,
+        radius: i32,
+    ) -> bool {
         let start = s.feet();
-        if self.target.is_none_or(|t| t.dist_sqr(start) > (radius * radius * 2) as i64 || good(world, start) && t == start) {
+        if self.target.is_none_or(|t| !good(world, t) || t.dist_sqr(start) > (radius * radius * 2) as i64 || good(world, start) && t == start) {
             self.target = nearest(world, start, radius, &good);
         }
         let Some(t) = self.target else { return false };
@@ -247,10 +359,47 @@ impl Reflexes {
     }
 }
 
+fn reach(s: &Snapshot) -> f64 {
+    if s.block_reach > 0.0 { s.block_reach } else { 4.5 }
+}
+
+fn water_slot(s: &Snapshot) -> Option<usize> {
+    if s.dimension.ends_with("the_nether") {
+        return None;
+    }
+    inventory::find(s, |i| i.short() == "water_bucket")
+}
+
+fn clutch_item(s: &Snapshot) -> Option<usize> {
+    let water = water_slot(s);
+    if water.is_some_and(|i| i < 9) {
+        return water;
+    }
+    // Only use impact-absorbing blocks. Ordinary blocks don't reset a fall.
+    ["slime_block", "hay_block", "honey_block"]
+        .into_iter()
+        .find_map(|id| (0..9).find(|i| s.item(*i).is_some_and(|it| it.short() == id)))
+        .or(water)
+}
+
+fn equip(s: &Snapshot, slot: usize, c: &mut Controls) {
+    if slot != s.selected as usize {
+        (c.select, c.inventory) = inventory::hold(s, slot, inventory::staging_slot(s));
+    }
+}
+
+fn pour_floor(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.is_air()) && solid_support(w, p.down())
+}
+
+fn solid_support(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        b.full() && b.standable() && b.fluid == Fluid::None && !b.avoid_break && !b.id.ends_with("_stairs") && !b.id.ends_with("_slab")
+    })
+}
+
 fn safe_cell(w: &dyn BlockView, p: BlockPos) -> bool {
-    w.block(p).is_some_and(|b| b.passable())
-        && w.block(p.up()).is_some_and(|b| b.passable())
-        && w.block(p.down()).is_some_and(|b| b.standable())
+    w.block(p).is_some_and(|b| b.passable()) && w.block(p.up()).is_some_and(|b| b.passable()) && w.block(p.down()).is_some_and(|b| b.standable())
 }
 
 /// Lava in the cell, beside it, under it, or over the head (where it would pour in): a pocket
@@ -376,7 +525,9 @@ mod tests {
     fn surface_bob_keeps_refilling_until_full() {
         // Recorded in the Horizon 26.3 FleetLab source-water column.
         let mut w = GridWorld::flat();
-        for y in 124..132 { w.set(BlockPos::new(-37, y, 6), "minecraft:water"); }
+        for y in 124..132 {
+            w.set(BlockPos::new(-37, y, 6), "minecraft:water");
+        }
         let mut reflex = Reflexes::new();
         let mut s = Sim::new(w.clone(), Vec3::new(-36.5, 124.0, 6.5)).snapshot();
         s.on_ground = false;
@@ -393,4 +544,171 @@ mod tests {
         assert_eq!((reflex.handled, reflex.refills), (1, 1));
     }
 
+    fn fall_snapshot(height: f64, item: &str) -> (Snapshot, GridWorld) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64.0 + height, 0.5));
+        sim.give(0, item, 1);
+        let mut s = sim.snapshot();
+        s.on_ground = false;
+        s.vel.y = -1.5;
+        s.fall_distance = 15.0;
+        (s, sim.world)
+    }
+
+    #[test]
+    fn first_reachable_tick_for_both_drops() {
+        for h in [20.0, 30.0] {
+            let (mut s, w) = fall_snapshot(h, "water_bucket");
+            s.selected = 5;
+            let mut r = Reflexes::new();
+            let mut vy = 0.0;
+            let mut clicks = vec![];
+            while s.pos.y > 64.0 {
+                s.fall_distance = (64.0 + h - s.pos.y) as f32;
+                if let Some(c) = r.tick(&s, &w) {
+                    if let Some(slot) = c.select {
+                        s.selected = slot;
+                    }
+                    if c.use_click {
+                        assert_eq!(s.selected, 0);
+                        assert_eq!(c.pitch, Some(90.0));
+                        assert!(s.eye().y <= 68.5 && s.eye().y - s.vel.y > 68.5);
+                        clicks.push(s.pos.y);
+                    }
+                }
+                // Horizon's feed samples velocity before this tick's move;
+                // leave the bucket feed stale for the rest of the drop.
+                s.pos.y += vy;
+                s.vel.y = vy;
+                vy = (vy - 0.08) * 0.98;
+                s.tick += 1;
+            }
+            assert_eq!(clicks.len(), 1, "{h}: {clicks:?}");
+        }
+    }
+
+    #[test]
+    fn recover_confirmed_source_while_wet_and_retry_only_after_delay() {
+        let (mut s, mut w) = fall_snapshot(1.48, "water_bucket");
+        let mut r = Reflexes::new();
+        assert!(r.tick(&s, &w).unwrap().use_click);
+        s.pos.y = 64.0;
+        s.vel.y = 0.0;
+        s.in_water = true;
+        w.set(s.feet(), "water[level=0]");
+        s.inventory[0] = Some(crate::snapshot::Item::new("bucket", 1));
+        s.tick = 10;
+        assert!(r.tick(&s, &w).is_none());
+        s.on_ground = true;
+        assert!(r.tick(&s, &w).unwrap().use_click);
+        s.tick += 1;
+        assert!(r.tick(&s, &w).is_none());
+        s.tick += 5;
+        assert!(r.tick(&s, &w).unwrap().use_click);
+        w.set(s.feet(), "air");
+        s.tick += 5;
+        assert!(r.tick(&s, &w).is_none() && r.placed_water.is_none());
+    }
+
+    #[test]
+    fn no_pickup_of_unowned_or_obstructed_sources() {
+        for block in ["air", "water[level=2]", "oak_slab[waterlogged=true]", "lava", "water"] {
+            let (mut s, mut w) = fall_snapshot(2.0, "water_bucket");
+            let mut r = Reflexes::new();
+            assert!(r.tick(&s, &w).unwrap().use_click);
+            s.pos.y = 64.0;
+            w.set(s.feet(), block);
+            s.pos.x = 2.5;
+            w.set(BlockPos::new(1, 65, 0), "water");
+            w.set(BlockPos::new(1, 64, 0), "water");
+            s.tick = 10;
+            s.on_ground = true;
+            s.inventory[0] = Some(crate::snapshot::Item::new("bucket", 1));
+            assert!(r.tick(&s, &w).is_none(), "{block}");
+        }
+    }
+
+    #[test]
+    fn lava_prepares_bucket_but_pours_only_on_bank() {
+        let (mut s, mut w) = fall_snapshot(0.0, "water_bucket");
+        s.in_lava = true;
+        s.on_fire = true;
+        s.on_ground = true;
+        s.selected = 4;
+        w.set(s.feet(), "lava");
+        let mut r = Reflexes::new();
+        let c = r.tick(&s, &w).unwrap();
+        assert!(c.jump && c.forward > 0.0 && !c.use_click && c.select == Some(0));
+        s.pos.x = 2.5;
+        s.selected = 0;
+        s.in_lava = false;
+        assert!(r.tick(&s, &w).unwrap().use_click);
+    }
+
+    #[test]
+    fn swim_when_surrounded_and_do_not_report_progress_as_a_stall() {
+        let (mut s, mut w) = fall_snapshot(0.0, "water_bucket");
+        w.limit = 0;
+        w.set(s.feet(), "lava");
+        s.in_lava = true;
+        let mut r = Reflexes::new();
+        assert!(r.tick(&s, &w).unwrap().jump);
+        s.in_lava = false;
+        s.on_fire = true;
+        s.on_ground = true;
+        s.inventory[0] = None;
+        w.set(s.feet(), "air");
+        r.tick(&s, &w);
+        s.millis = 9000;
+        r.tick(&s, &w);
+        assert!(!r.stalled_reported);
+        s.on_fire = false;
+        s.in_water = true;
+        s.eye_in_water = true;
+        s.air = 50;
+        r.tick(&s, &w);
+        s.millis += 9000;
+        s.air = 100;
+        r.tick(&s, &w);
+        assert!(!r.stalled_reported);
+        s.millis += 9000;
+        r.tick(&s, &w);
+        assert!(r.stalled_reported);
+    }
+
+    #[test]
+    fn lava_bailout_waits_until_clear_of_block() {
+        let (mut s, mut w) = fall_snapshot(0.2, "cobblestone");
+        w.limit = 0;
+        w.set(s.feet(), "lava");
+        s.in_lava = true;
+        s.vel.y = 0.1;
+        let mut r = Reflexes::new();
+        assert!(!r.tick(&s, &w).unwrap().use_click);
+        s.pos.y = 65.1;
+        s.in_lava = false;
+        let c = r.tick(&s, &w).unwrap();
+        assert!(c.jump && c.use_click && c.pitch == Some(90.0));
+    }
+
+    #[test]
+    fn alternate_clutch_needs_free_space_and_never_sneaks_on_slime() {
+        for item in ["slime_block", "hay_block", "honey_block"] {
+            let (mut s, w) = fall_snapshot(1.48, item);
+            let mut r = Reflexes::new();
+            let c = r.tick(&s, &w).unwrap();
+            assert!(c.use_click && !c.sneak);
+            s.pos.y = 64.8;
+            assert!(!r.tick(&s, &w).unwrap().use_click);
+        }
+        let (mut s, mut w) = fall_snapshot(1.48, "water_bucket");
+        let mut r = Reflexes::new();
+        s.dimension = "minecraft:the_nether".into();
+        assert!(r.tick(&s, &w).is_none());
+        s.dimension = "minecraft:overworld".into();
+        for floor in ["slime_block", "water", "lava", "oak_stairs", "chest"] {
+            w.set(BlockPos::new(0, 63, 0), floor);
+            let c = r.tick(&s, &w).unwrap();
+            assert!(!c.use_click && (floor != "slime_block" || !c.sneak));
+        }
+    }
 }
