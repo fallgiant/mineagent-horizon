@@ -32,6 +32,7 @@ pub struct Forage {
     food_miss: Option<u64>,
     empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
     pub(crate) allow_kitchen: bool,
+    pub(crate) prefer_wool: bool,
     emergency_orders: std::collections::VecDeque<u64>,
     pending_leg: Option<(BlockPos, BlockPos)>,
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
@@ -333,13 +334,30 @@ fn hunt_candidates<'a>(
     candidates
 }
 
-fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool) -> Option<(&'a EntityInfo, &'static str)> {
+fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool, prefer_wool: bool) -> Option<(&'a EntityInfo, &'static str)> {
     let candidates = hunt_candidates(s, w, 0.0..=32.0, can_cook);
     // Keep a walk to a feeding ground separate from permission to swing.
     // Long approaches can go around trees or hills. At close range require
     // a fresh direct sightline and a safe pursuit on observed terrain.
     for &(e, _, drop) in candidates.iter().take(8) {
         if line_of_sight(w, s.eye(), e.eye()) && approach(s, w, e.pos) {
+            // An existing food order can also yield wool. Never extend a
+            // chase, change the emergency ranking or create another hunt.
+            if prefer_wool && drop != "mutton" && s.integrated && !s.creative
+                && s.food >= 18 && s.health >= 18. && s.hurt_time == 0 && s.damage_taken == 0.
+                && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+                && s.players.iter().all(|(id,_)| !id.is_empty() && same_id(id,&s.player_uuid))
+                && !s.entities.iter().any(|other| other.is_player || other.short_kind() == "player")
+                && s.count("shears") == 0 && e.pos.distance(s.pos) <= 5.
+                && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 5
+                && !crate::progression::fleece::stocked(s)
+                && let Some(&(sheep, _, wool_drop)) = candidates.iter().take(8).find(|(other, _, kind)| {
+                    *kind == "mutton" && other.pos.distance_sqr(s.pos) <= e.pos.distance_sqr(s.pos)
+                        && line_of_sight(w, s.eye(), other.eye()) && approach(s, w, other.pos)
+                })
+            {
+                return Some((sheep, wool_drop));
+            }
             return Some((e, drop));
         }
     }
@@ -480,7 +498,7 @@ impl Forage {
             return false;
         }
         let kitchen = self.can_cook_chicken(s);
-        if hunt(s, w, kitchen).is_some() {
+        if hunt(s, w, kitchen, false).is_some() {
             return true;
         }
         // A herd can enter the entity feed and disappear again during a
@@ -1150,7 +1168,7 @@ impl Forage {
             return Some(action);
         }
         let can_cook = self.can_cook_chicken(s);
-        let Some((animal, drop)) = hunt(s, w, can_cook) else {
+        let Some((animal, drop)) = hunt(s, w, can_cook, self.prefer_wool) else {
             let detour = self.herd.approach(s, w, can_cook);
             if detour.is_none() && edible == 0 {
                 self.food_miss = Some(s.tick);
@@ -1201,6 +1219,31 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    #[test]
+    fn healthy_food_order_also_gathers_wool_only_when_sheep_is_no_farther() {
+        for case in ["fresh", "ordinary", "hungry", "injured", "full", "shears", "farther", "young", "multiplayer"] {
+            let (mut s, w) = fixture();
+            s.integrated = true;
+            s.food = 20;
+            s.entities = vec![entity("cow", 10, 3), entity("sheep", 11, -3)];
+            match case {
+                "hungry" => s.food = 13,
+                "injured" => s.health = 14.,
+                "full" => s.inventory[0] = Some(Item::new("white_wool", 18)),
+                "shears" => s.inventory[0] = Some(Item::new("shears",1)),
+                "farther" => s.entities[1].pos.x -= 0.1,
+                "young" => s.entities[1].height = 0.8,
+                "multiplayer" => s.integrated = false,
+                _ => {}
+            }
+            let mut f = Forage::default();
+            f.prefer_wool = case != "ordinary";
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool,"combat.start_entity","{case}");
+            assert_eq!(args.s("uuid"), Some(if case == "fresh" {"11"} else {"10"}), "{case}");
+        }
     }
 
     #[test]
@@ -1946,7 +1989,7 @@ mod tests {
             };
             assert!(!safe(&w, s.feet()), "{base:?}");
             assert!(Forage::default().frontier(&s, &w, 89, 16., None).is_none());
-            assert!(hunt(&s, &w, false).is_none());
+            assert!(hunt(&s, &w, false, false).is_none());
         }
         assert!(!safe(
             &Dunes {

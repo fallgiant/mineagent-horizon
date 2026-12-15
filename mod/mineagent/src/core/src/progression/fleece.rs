@@ -1,5 +1,5 @@
 //! Opportunistic sheep shearing during idle Overworld handoffs.
-//! No routing, attack, block interaction or inferred fleece receipt.
+//! Short flat approaches only. No attacks, edits or inferred fleece receipt.
 use super::*;
 use crate::{
     blocks::Fluid,
@@ -39,7 +39,7 @@ pub(super) fn beds(s: &Snapshot) -> u32 {
         .map(|color| s.count(&format!("{color}_bed")))
         .sum()
 }
-fn stocked(s: &Snapshot) -> bool {
+pub(crate) fn stocked(s: &Snapshot) -> bool {
     beds(s)
         + COLORS
             .iter()
@@ -96,7 +96,7 @@ fn safe(s: &Snapshot) -> bool {
 
 fn dry(w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
     let d = to.sub(from);
-    if from.block().y != to.block().y || d.length() > 3. {
+    if from.block().y != to.block().y || d.length() > 4.75 {
         return false;
     }
     let steps = (d.length() * 4.).ceil().max(1.) as i32;
@@ -131,7 +131,7 @@ fn dry(w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
     })
 }
 
-fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, range: f64) -> bool {
     e.alive
         && e.kind == "minecraft:sheep"
         && e.id > 0
@@ -146,7 +146,7 @@ fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
             .is_none_or(|n| n.eq_ignore_ascii_case("sheep") || n == e.kind)
         && (0.85..=1.1).contains(&e.width)
         && (1.2..=1.7).contains(&e.height)
-        && e.pos.distance(s.pos) <= 2.75
+        && e.pos.distance(s.pos) <= range
         && s.entity_reach >= 2.75
         && !s.entities.iter().any(|other| {
             !std::ptr::eq(e, other)
@@ -160,6 +160,36 @@ fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
         && dry(w, s.pos, e.pos)
 }
 
+// A lone animal must already be in reach. For a visible flock permit
+// a short straight approach, never a navigation task or a moving chase.
+fn opportunity<'a>(s: &'a Snapshot, w: &dyn BlockView, tried: &[String]) -> Option<&'a EntityInfo> {
+    let mut nearest: Option<&EntityInfo> = None;
+    let mut count = 0;
+    for e in s
+        .entities
+        .iter()
+        .filter(|e| e.short_kind() == "sheep" && e.pos.distance_sqr(s.pos) <= 4.75 * 4.75)
+        .take(8)
+    {
+        if tried.contains(&e.uuid) || !eligible(s, w, e, 4.75) {
+            continue;
+        }
+        count += 1;
+        if nearest.is_none_or(|other| e.pos.distance_sqr(s.pos) < other.pos.distance_sqr(s.pos)) {
+            nearest = Some(e);
+        }
+    }
+    nearest.filter(|e| count > 1 || e.pos.distance(s.pos) <= 2.75)
+}
+
+fn shears_slot(s: &Snapshot) -> Option<usize> {
+    s.inventory.iter().take(36).position(|it| {
+        it.as_ref().is_some_and(|i| {
+            i.short() == "shears" && i.count == 1 && i.durability_left().is_none_or(|n| n > 1)
+        })
+    })
+}
+
 fn room(s: &Snapshot) -> bool {
     s.inventory.iter().take(36).filter(|v| v.is_none()).count() >= 5 && !stocked(s)
 }
@@ -168,23 +198,30 @@ fn room(s: &Snapshot) -> bool {
 // ignition costs, a replacement pick and all early defensive equipment.
 pub(super) fn craft(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Option<Json> {
     let s = survey.s;
+    // A working iron-tier pick already covers the conventional fallback.
+    // Keep the entire replacement budget if durability is low or unknown.
+    let pick = s.inventory.iter().take(36).flatten().any(|it| {
+        it.count > 0 && pick_tier(it.short()) >= 3 && it.durability_left().is_some_and(|n| n >= 128)
+    });
+    let iron = 2 + if pick { 0 } else { 3 };
     if args.b("creditsRun") != Some(true)
         || args.b("freshWorld") != Some(true)
         || args.b("endBeds") == Some(false)
         || !survey.can_cast
         || s.count("shears") > 0
-        || s.count("iron_ingot") < 5
+        || s.count("iron_ingot") < iron
         || !safe(s)
         || s.count("shield") == 0
         || s.count("iron_chestplate") + s.count("diamond_chestplate") == 0
         || survey.prepared_food() < TRAVEL_MINIMUM
         || !room(s)
         || s.count("iron_ingot")
-            < 5 + if s.count("ender_eye") >= 12 {
-                0
-            } else {
-                survey.lake_iron()
-            }
+            < iron
+                + if s.count("ender_eye") >= 12 {
+                    0
+                } else {
+                    survey.lake_iron()
+                }
         || events
             .events
             .iter()
@@ -208,7 +245,7 @@ pub(super) fn craft(survey: &Survey<'_>, args: &Json, events: &EventStore) -> Op
             .iter()
             .all(|v| v.len() == 1 && short(&v[0]) == "iron_ingot")
         || !workshop::can_craft(r, &survey.stock)
-        || !s.entities.iter().any(|e| eligible(s, survey.world, e))
+        || opportunity(s, survey.world, &[]).is_none()
     {
         return None;
     }
@@ -235,6 +272,7 @@ struct Stop {
     uuid: String,
     start: u64,
     origin: Vec3,
+    approach: Option<Vec3>,
     original: u8,
     moved: bool,
     clicked: Option<(u64, Vec3, u32)>,
@@ -294,7 +332,7 @@ impl Fleece {
         if self.stop.is_none() {
             if self.tried.len() >= 12
                 || s.tick < self.after
-                || s.count("shears") == 0
+                || shears_slot(s).is_none()
                 || !room(s)
                 || s.vel.horizontal_length() > 0.1
                 || s.selected > 8
@@ -309,21 +347,14 @@ impl Fleece {
             {
                 return None;
             }
-            let e = s
-                .entities
-                .iter()
-                .filter(|e| !self.tried.contains(&e.uuid) && eligible(s, w, e))
-                .min_by(|a, b| {
-                    a.pos
-                        .distance_sqr(s.pos)
-                        .total_cmp(&b.pos.distance_sqr(s.pos))
-                })?;
+            let e = opportunity(s, w, &self.tried)?;
             self.tried.push(e.uuid.clone());
             self.stop = Some(Stop {
                 id: e.id,
                 uuid: e.uuid.clone(),
                 start: s.tick,
                 origin: s.pos,
+                approach: (e.pos.distance(s.pos) > 2.75).then_some(e.pos),
                 original: s.selected,
                 moved: false,
                 clicked: None,
@@ -350,7 +381,20 @@ impl Fleece {
                     return Some(c);
                 }
                 self.received += gained;
-                return self.finish(s, "collected");
+                let restore = self.finish(s, "collected");
+                // A campaign can issue a long walk immediately after a
+                // handoff. Give a second sheep already in reach a chance
+                // before that walk, without waiting for a herd to arrive.
+                if self.tried.len() < 12
+                    && room(s)
+                    && s.entities
+                        .iter()
+                        .any(|e| !self.tried.contains(&e.uuid) && eligible(s, w, e, 2.75))
+                {
+                    self.after = s.tick;
+                    return Some(restore.unwrap_or(c));
+                }
+                return restore;
             }
             if s.tick.saturating_sub(tick) > 24 || s.pos.distance(a.origin) > 2.6 || gained > 3 {
                 return self.finish(s, "unconfirmed");
@@ -381,6 +425,7 @@ impl Fleece {
                 let delta = drop.pos.sub(s.pos).horizontal();
                 if delta.length() > 0.9
                     && drop.pos.distance(a.origin) <= 2.75
+                    && drop.pos.distance(s.pos) <= 3.
                     && dry(w, s.pos, drop.pos)
                 {
                     let yaw = yaw_of(delta);
@@ -394,20 +439,45 @@ impl Fleece {
             }
             return Some(c);
         }
+        if let Some(at) = a.approach {
+            let Some(e) = s.entity(a.id).filter(|e| {
+                e.uuid == a.uuid && e.pos.distance(at) <= 0.6 && eligible(s, w, e, 4.75)
+            }) else {
+                return self.finish(s, "lost_target");
+            };
+            if shears_slot(s).is_none()
+                || s.tick.saturating_sub(a.start) >= 22
+                || s.pos.distance(a.origin) > 2.85
+            {
+                return self.finish(s, "expired");
+            }
+            let delta = e.pos.sub(s.pos).horizontal();
+            if delta.length() > 2.35 {
+                let yaw = yaw_of(delta);
+                c.yaw = Some(yaw);
+                if wrap_degrees(yaw - s.yaw).abs() < 8. && s.vel.horizontal_length() < 0.22 {
+                    c.forward = 1.;
+                }
+                self.status = Some("approaching_flock");
+                return Some(c);
+            }
+            if s.vel.horizontal_length() > 0.08 {
+                return Some(c);
+            }
+            a.approach = None;
+            a.start = s.tick;
+            a.origin = s.pos;
+        }
         if s.tick.saturating_sub(a.start) > 14 || s.pos.distance(a.origin) > 0.35 {
             return self.finish(s, "expired");
         }
         let Some(e) = s
             .entity(a.id)
-            .filter(|e| e.uuid == a.uuid && eligible(s, w, e))
+            .filter(|e| e.uuid == a.uuid && eligible(s, w, e, 2.75))
         else {
             return self.finish(s, "lost_target");
         };
-        let Some(slot) = s.inventory.iter().take(36).position(|it| {
-            it.as_ref().is_some_and(|i| {
-                i.short() == "shears" && i.count == 1 && i.durability_left().is_none_or(|n| n > 1)
-            })
-        }) else {
+        let Some(slot) = shears_slot(s) else {
             return self.finish(s, "no_shears");
         };
         if slot >= 9 {
@@ -574,6 +644,66 @@ mod tests {
             assert!(Fleece::default().tick(&s, &w, &a).is_none(), "{why}");
         }
     }
+    fn flock() -> (Snapshot, GridWorld, Json) {
+        let (mut s, w, a) = field();
+        s.entities[0].pos.x = 4.5;
+        let mut other = s.entities[0].clone();
+        other.pos.z += 1.;
+        other.id = 13;
+        other.uuid = "sheep-13".into();
+        s.entities.push(other);
+        (s, w, a)
+    }
+
+    #[test]
+    fn dry_flock_approach_stops_short_and_rechecks_for_next_wool() {
+        let (mut s, w, a) = flock();
+        let mut f = Fleece::default();
+        let turn = f.tick(&s, &w, &a).unwrap();
+        assert!(!turn.use_click);
+        s.yaw = turn.yaw.unwrap();
+        s.tick += 1;
+        let walk = f.tick(&s, &w, &a).unwrap();
+        assert!(walk.forward > 0. && !walk.use_click && !walk.attack_click);
+        s.pos.x += 2.;
+        s.tick += 10;
+        let aim = f.tick(&s, &w, &a).unwrap();
+        assert!(!aim.moving() && !aim.use_click);
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        s.tick += 1;
+        assert!(f.tick(&s, &w, &a).unwrap().use_click);
+        s.inventory[2] = Some(Item::new("white_wool", 3));
+        s.tick += 10;
+        assert!(!f.tick(&s, &w, &a).unwrap().use_click);
+        s.tick += 1;
+        let follow = f.tick(&s, &w, &a).unwrap();
+        assert!(!follow.use_click && !follow.moving());
+        assert_eq!(f.stop.as_ref().unwrap().id, 13);
+        assert_eq!(f.received, 3);
+    }
+
+    #[test]
+    fn no_approach_after_hazard_movement_or_missing_shears() {
+        for why in ["liquid", "chase", "timeout", "tool", "threat"] {
+            let (mut s, mut w, a) = flock();
+            let mut f = Fleece::default();
+            s.yaw = f.tick(&s, &w, &a).unwrap().yaw.unwrap();
+            s.tick += 1;
+            match why {
+                "liquid" => w.set(BlockPos::new(1, 63, 0), "water"),
+                "chase" => s.entities[0].pos.x += 0.7,
+                "timeout" => s.tick += 25,
+                "tool" => s.inventory[0] = None,
+                _ => s.entities[1].hostile = true,
+            }
+            assert!(f.tick(&s, &w, &a).is_none(), "{why}");
+            assert!(f.stop.is_none());
+            assert_eq!(f.clicks, 0);
+        }
+    }
+
     #[test]
     fn spare_iron_only_after_defense_portal_and_pick_reserves() {
         let (mut s, w, a) = field();
@@ -604,6 +734,16 @@ mod tests {
         s.inventory[0] = Some(Item::new("iron_ingot", 11));
         assert!(check(&s, &events).is_none());
         s.inventory[4] = Some(Item::new("bucket", 2));
+        assert!(check(&s, &events).is_some());
+        s.inventory[0] = Some(Item::new("iron_ingot", 3));
+        s.inventory[5] = Some(Item::new("iron_pickaxe", 1));
+        assert!(check(&s, &events).is_some());
+        s.inventory[5].as_mut().unwrap().damage = 180;
+        assert!(check(&s, &events).is_none());
+        s.inventory[5].as_mut().unwrap().damage = 0;
+        s.inventory[0] = Some(Item::new("iron_ingot", 2));
+        assert!(check(&s, &events).is_none());
+        s.inventory[6] = Some(Item::new("flint_and_steel", 1));
         assert!(check(&s, &events).is_some());
         events.push("mission_step_started", 0, job);
         assert!(check(&s, &events).is_none());

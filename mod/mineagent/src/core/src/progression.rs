@@ -2550,7 +2550,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step.with("portalMeal", true);
     }
     if goal == "dragon" && dim == "overworld"
-        && (next.s("kind") == Some("locate") || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
+        && (next.s("kind") == Some("locate") || next.s("kind") == Some("scout")
+            && (next.b("seekLake") == Some(true) || !matches!(stage, "food" | "armor" | "iron" | "tools")
+                && s.count("iron_ingot") >= 2))
     {
         let stock = (next.s("kind") == Some("locate"))
             .then(|| bed_stock::next(&survey, args, events)).flatten();
