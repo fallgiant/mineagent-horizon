@@ -1,0 +1,585 @@
+//! One vanilla main-hand interaction per offer. Gold supply owns equipping.
+//! 26.3 PiglinAi.mobInteract consumes one ingot, canAdmire requires an adult,
+//! ADMIRE_DURATION = 119. gameplay/piglin_bartering awards 2–4 pearls.
+use crate::{
+    Json,
+    blocks::{BlockView, Fluid},
+    geom::{BlockPos, Vec3},
+    snapshot::{Crosshair, EntityInfo, MAIN, Snapshot},
+};
+
+type Step = (String, Json);
+const GOLD: &str = "gold_ingot";
+const PEARL: &str = "ender_pearl";
+
+#[derive(Default)]
+pub(crate) struct Barter {
+    session: Option<Session>,
+    retry_after: u64,
+}
+
+struct Session {
+    id: i32,
+    uuid: String,
+    origin: Vec3,
+    required: u32,
+    started: u64,
+    prepare_until: u64,
+    moves: u8,
+    spent: u8,
+    offer: Option<Offer>,
+}
+
+struct Offer {
+    sent: u64,
+    gold: u32,
+    pearls: u32,
+    carried: u32,
+    old_drops: Vec<i32>,
+    accepted: Option<u64>,
+    walks: u8,
+}
+
+// A non-pearl pickup may release the next offer but never advances the pearl goal.
+fn barter_loot(s: &Snapshot) -> u32 {
+    s.inventory
+        .iter()
+        .flatten()
+        .filter(|it| {
+            matches!(
+                it.short(),
+                "enchanted_book"
+                    | "iron_boots"
+                    | "potion"
+                    | "splash_potion"
+                    | "iron_nugget"
+                    | "dried_ghast"
+                    | "string"
+                    | "quartz"
+                    | "obsidian"
+                    | "crying_obsidian"
+                    | "fire_charge"
+                    | "leather"
+                    | "soul_sand"
+                    | "nether_brick"
+                    | "spectral_arrow"
+                    | "gravel"
+                    | "blackstone"
+            )
+        })
+        .map(|it| it.count)
+        .sum()
+}
+
+fn observe() -> Step {
+    ("game.get_state".into(), Json::obj())
+}
+
+fn walk(p: BlockPos) -> Step {
+    (
+        "baritone.goto".into(),
+        Json::obj()
+            .with("x", p.x)
+            .with("y", p.y)
+            .with("z", p.z)
+            .with("allowBreak", false)
+            .with("allowPlace", false)
+            .with("allowParkour", false)
+            .with("allowWater", false)
+            .with("allowSprint", false)
+            .with("maxFall", 0),
+    )
+}
+
+pub(crate) fn protected(s: &Snapshot) -> bool {
+    [
+        "golden_boots",
+        "golden_leggings",
+        "golden_chestplate",
+        "golden_helmet",
+    ]
+    .iter()
+    .enumerate()
+    .any(|(i, id)| {
+        s.item(36 + i).is_some_and(|it| {
+            it.short() == *id && it.count == 1 && it.durability_left().is_none_or(|n| n > 3)
+        })
+    })
+}
+
+fn room(s: &Snapshot) -> bool {
+    MAIN.map(|i| match s.item(i) {
+        None => 16,
+        Some(it) if it.short() == PEARL => 16u32.saturating_sub(it.count),
+        _ => 0,
+    })
+    .sum::<u32>()
+        >= 4
+}
+
+// Keep a grounded retreat lane. Refuse blind corners, edge cells and adjacent
+// fire, even if a pathfinder could reach the far side of the gap.
+fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
+    [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .all(|(x, z)| {
+            let q = p.offset(x, 0, z);
+            w.block(q.down())
+                .is_some_and(|b| b.standable() && b.full() && !b.falls && b.fluid == Fluid::None)
+                && [q, q.up()].into_iter().all(|a| {
+                    w.block(a).is_some_and(|b| {
+                        !b.dangerous
+                            && b.fluid == Fluid::None
+                            && b.id != "nether_portal"
+                            && (p != q || b.passable())
+                    })
+                })
+        })
+}
+
+pub(crate) fn lane(s: &Snapshot, w: &dyn BlockView, to: Vec3) -> bool {
+    let delta = to.sub(s.pos);
+    if !s.pos.is_finite() || !to.is_finite() || delta.length() > 8. || to.block().y != s.feet().y {
+        return false;
+    }
+    let n = (delta.length() * 4.).ceil().max(1.) as i32;
+    (0..=n).all(|i| safe(w, s.pos.add(delta.scale(i as f64 / n as f64)).block()))
+}
+
+// Only exempt a brute when a small volume is *completely* sealed. Do not
+// mistake a single blocked sightline for a wall it cannot walk around.
+pub(crate) fn enclosed(w: &dyn BlockView, e: &EntityInfo) -> bool {
+    sealed_away(w, e, &[])
+}
+
+fn sealed_away(w: &dyn BlockView, e: &EntityInfo, outside: &[BlockPos]) -> bool {
+    use std::collections::HashSet;
+    if !e.pos.is_finite() || e.short_kind() != "piglin_brute" || e.targeting_me {
+        return false;
+    }
+    let start = e.pos.block();
+    let mut todo = vec![start];
+    let mut seen = HashSet::new();
+    while let Some(p) = todo.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        if outside.contains(&p) || seen.len() > 384 || start.dist_sqr(p) > 12 * 12 {
+            return false;
+        }
+        let Some(b) = w.block(p) else {
+            return false;
+        };
+        if p != start
+            && b.full()
+            && !b.falls
+            && matches!(
+                b.id.as_str(),
+                "glass"
+                    | "obsidian"
+                    | "stone"
+                    | "blackstone"
+                    | "polished_blackstone"
+                    | "polished_blackstone_bricks"
+                    | "netherrack"
+                    | "basalt"
+                    | "nether_bricks"
+                    | "bedrock"
+            )
+        {
+            continue;
+        }
+        todo.extend([
+            p.up(),
+            p.down(),
+            p.offset(1, 0, 0),
+            p.offset(-1, 0, 0),
+            p.offset(0, 0, 1),
+            p.offset(0, 0, -1),
+        ]);
+    }
+    true
+}
+
+pub(crate) fn candidate(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    // hostile is usually an entity-type classification, not an anger signal.
+    e.short_kind() == "piglin"
+        && e.alive
+        && !e.is_player
+        && !e.tamed
+        && (1.7..=2.1).contains(&e.height)
+        && !e.targeting_me
+        && e.hurt_time == 0
+        && e.health.is_none_or(|h| h > 0.)
+        && s.attacker != Some(e.id)
+        && e.pos.is_finite()
+        && !s.entities.iter().any(|other| {
+            if other.id == e.id || !other.alive {
+                return false;
+            }
+            let r = match other.short_kind() {
+                "ghast" | "blaze" => 24.,
+                "piglin_brute" | "hoglin" | "zoglin" => 16.,
+                "piglin" | "zombified_piglin" | "player" => 8.,
+                _ if other.hostile || other.is_player || other.targeting_me => 12.,
+                _ => return false,
+            };
+            (other.pos.distance(s.pos) <= r || other.pos.distance(e.pos) <= r)
+                && !sealed_away(w, other, &[s.feet(), e.pos.block()])
+        })
+}
+
+fn reachable(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    e.pos.distance(s.pos) <= 8.
+        && candidate(s, w, e)
+        && crate::combat::line_of_sight(w, s.eye(), e.eye())
+        && lane(s, w, e.pos)
+}
+
+impl Barter {
+    pub(crate) fn active(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        let old = self.session.take();
+        if old.is_some() {
+            self.retry_after = s.tick.saturating_add(600);
+        }
+        if !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            || !s.in_world
+            || s.dead
+            || s.creative
+            || s.screen_open
+            || s.menu.is_some()
+            || s.using_item
+            || s.sneaking
+            || s.vehicle.is_some()
+            || !s.on_ground
+            || s.on_fire
+            || s.in_lava
+            || s.health < 14.
+            || s.food <= 14
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || !s.pos.is_finite()
+            || !protected(s)
+        {
+            return None;
+        }
+
+        let mut session = if let Some(session) = old {
+            session
+        } else {
+            if s.tick < self.retry_after || !room(s) || s.count(GOLD) == 0 {
+                return None;
+            }
+            let required = u32::try_from(plan.i("required").unwrap_or(14)).ok()?;
+            if s.count(PEARL) >= required {
+                return None;
+            }
+            let e = s.entities.iter().find(|e| reachable(s, w, e))?;
+            Session {
+                id: e.id,
+                uuid: e.uuid.clone(),
+                origin: s.pos,
+                required,
+                started: s.tick,
+                prepare_until: s.tick + 120,
+                moves: 0,
+                spent: 0,
+                offer: None,
+            }
+        };
+        if s.count(PEARL) >= session.required
+            || s.tick < session.started
+            || s.tick - session.started > 6400
+            || s.pos.distance(session.origin) > 10.
+        {
+            return None;
+        }
+        let e = s.entity(session.id)?;
+        if e.uuid != session.uuid || !reachable(s, w, e) {
+            return None;
+        }
+        let step = session.advance(s, w, e)?;
+        self.session = Some(session);
+        Some(step)
+    }
+}
+
+impl Session {
+    fn advance(&mut self, s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Step> {
+        let gold = s.count(GOLD);
+        let pearls = s.count(PEARL);
+        if let Some(o) = self.offer.as_mut() {
+            if gold == o.gold && o.accepted.is_none() {
+                return (s.tick.checked_sub(o.sent)? < 32).then(observe);
+            }
+            if gold != o.gold - 1 || pearls < o.pearls {
+                return None;
+            }
+            let accepted = *o.accepted.get_or_insert(s.tick);
+            let age = s.tick.checked_sub(accepted)?;
+            if age < 120 {
+                return Some(observe());
+            }
+            if pearls == o.pearls && barter_loot(s) <= o.carried {
+                // Nearby item entities are pickup candidates only. Never credit
+                // a vanished entity (or an unrelated barter result) as pearls.
+                let drop = s
+                    .entities
+                    .iter()
+                    .filter(|d| {
+                        d.alive
+                            && d.short_kind() == "item"
+                            && !o.old_drops.contains(&d.id)
+                            && d.pos.distance(e.pos) < 5.
+                            && d.pos.distance(s.pos) < 4.
+                    })
+                    .min_by(|a, b| a.pos.distance(s.pos).total_cmp(&b.pos.distance(s.pos)));
+                if let Some(d) = drop {
+                    if age >= 190 {
+                        return None;
+                    }
+                    if age >= 132
+                        && o.walks < 2
+                        && d.pos.block() != s.feet()
+                        && d.vel.horizontal_length() < 0.08
+                        && lane(s, w, d.pos)
+                        && lane(s, w, d.pos.block().bottom_center())
+                    {
+                        o.walks += 1;
+                        return Some(walk(d.pos.block()));
+                    }
+                    return Some(observe());
+                }
+                return (age < 190).then(observe);
+            }
+            self.offer = None;
+            self.prepare_until = s.tick + 80;
+            self.moves = 0;
+        }
+        if self.spent >= 32 || gold == 0 || !room(s) || s.tick >= self.prepare_until {
+            return None;
+        }
+        if !MAIN.into_iter().any(|i| {
+            s.item(i)
+                .is_some_and(|it| it.short() == GOLD && it.count > 0)
+        }) {
+            return None;
+        }
+        if !s.held().is_some_and(|i| i.short() == GOLD && i.count > 0) {
+            return Some((
+                "inventory.ensure_hotbar".into(),
+                Json::obj().with("item", GOLD),
+            ));
+        }
+        let aim = e.eye();
+        let reach = if s.entity_reach > 0. {
+            s.entity_reach.min(3.)
+        } else {
+            3.
+        };
+        if s.eye().distance(aim) > reach {
+            if self.moves >= 3 {
+                return None;
+            }
+            let d = e.pos.sub(s.pos);
+            let p = e.pos.sub(d.scale(1.8 / d.length())).block();
+            if p == s.feet() || !lane(s, w, p.bottom_center()) {
+                return None;
+            }
+            self.moves += 1;
+            return Some(walk(p));
+        }
+        if s.vel.horizontal_length() > 0.07 {
+            return Some(observe());
+        }
+        if s.crosshair != Some(Crosshair::Entity { id: e.id }) {
+            return Some((
+                "player.look".into(),
+                Json::obj()
+                    .with("x", aim.x)
+                    .with("y", aim.y)
+                    .with("z", aim.z),
+            ));
+        }
+        self.spent += 1;
+        self.offer = Some(Offer {
+            sent: s.tick,
+            gold,
+            pearls,
+            accepted: None,
+            walks: 0,
+            carried: barter_loot(s),
+            old_drops: s
+                .entities
+                .iter()
+                .filter(|d| d.short_kind() == "item")
+                .map(|d| d.id)
+                .collect(),
+        });
+        Some((
+            "player.interact_crosshair".into(),
+            Json::obj()
+                .with("action", "interact")
+                .with("item", GOLD)
+                .with("hand", "main"),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        sim::{GridWorld, Sim},
+        snapshot::Item,
+    };
+
+    fn scene() -> (Snapshot, GridWorld, Json) {
+        let w = GridWorld::flat();
+        let mut s = Sim::new(w.clone(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        s.inventory[0] = Some(Item::new(GOLD, 3));
+        s.entities.push(EntityInfo {
+            id: 7,
+            uuid: "merchant".into(),
+            alive: true,
+            kind: "minecraft:piglin".into(),
+            pos: Vec3::new(2.5, 64., 0.5),
+            height: 1.95,
+            hostile: true,
+            ..Default::default()
+        });
+        s.crosshair = Some(Crosshair::Entity { id: 7 });
+        (s, w, Json::obj().with("required", 2))
+    }
+
+    #[test]
+    fn one_offer_then_wait_for_receipt_and_inventory() {
+        let (mut s, w, p) = scene();
+        let mut b = Barter::default();
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.interact_crosshair");
+        assert!(b.active());
+        s.tick = 12;
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+        s.inventory[0] = Some(Item::new(GOLD, 2));
+        for t in [13, 80, 132] {
+            s.tick = t;
+            assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+        }
+        s.tick = 146;
+        s.entities.push(EntityInfo {
+            id: 8,
+            alive: true,
+            kind: "item".into(),
+            pos: Vec3::new(1.5, 64., 1.5),
+            ..Default::default()
+        });
+        let (tool, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        s.entities.pop();
+        s.inventory[2] = Some(Item::new("dirt", 1));
+        s.tick = 160;
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+        s.inventory[1] = Some(Item::new(PEARL, 2));
+        assert!(b.next(&s, &w, &p).is_none());
+        assert!(!b.active());
+    }
+
+    #[test]
+    fn non_pearl_receipt_allows_one_more_trade_only_after_appraisal() {
+        let (mut s, w, p) = scene();
+        let mut b = Barter::default();
+        b.next(&s, &w, &p).unwrap();
+        s.inventory[0] = Some(Item::new(GOLD, 2));
+        s.tick = 1;
+        b.next(&s, &w, &p).unwrap();
+        s.inventory[1] = Some(Item::new("gravel", 10));
+        s.tick = 120;
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+        s.tick = 125;
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.interact_crosshair");
+        s.tick = 158;
+        assert!(b.next(&s, &w, &p).is_none());
+        assert!(!b.active());
+        assert!(b.next(&s, &w, &p).is_none());
+    }
+
+    #[test]
+    fn refuses_babies_brutes_anger_missing_gold_and_hazards() {
+        let (s, mut w, p) = scene();
+        for change in 0..9 {
+            let mut bad = s.clone();
+            match change {
+                0 => bad.entities[0].height = 0.98,
+                1 => bad.entities[0].kind = "piglin_brute".into(),
+                2 => bad.entities[0].targeting_me = true,
+                3 => bad.inventory.swap(36, 1),
+                4 => bad.attacker = Some(7),
+                5 => bad.entities.push(EntityInfo {
+                    id: 8,
+                    ..bad.entities[0].clone()
+                }),
+                6 => bad.inventory[1..36].fill(Some(Item::new("stone", 64))),
+                7 => bad.entities[0].height = 0.,
+                _ => w.set(BlockPos::new(1, 63, 1), "lava"),
+            }
+            assert!(Barter::default().next(&bad, &w, &p).is_none(), "{change}");
+        }
+    }
+
+    #[test]
+    fn sealed_brute_exception_ends_at_first_opening() {
+        let (mut s, mut w, p) = scene();
+        let pos = BlockPos::new(5, 64, 0);
+        let brute = EntityInfo {
+            id: 9,
+            kind: "piglin_brute".into(),
+            pos: pos.bottom_center(),
+            ..s.entities[0].clone()
+        };
+        for x in -1..=1 {
+            for y in 0..=2 {
+                for z in -1..=1 {
+                    if x != 0 || z != 0 || y == 2 {
+                        w.set(pos.offset(x, y, z), "glass");
+                    }
+                }
+            }
+        }
+        assert!(enclosed(&w, &brute));
+        s.entities.push(brute);
+        let mut b = Barter::default();
+        assert!(b.next(&s, &w, &p).is_some());
+        w.set(pos.offset(1, 0, 0), "air");
+        assert!(b.next(&s, &w, &p).is_none());
+        assert!(!b.active());
+    }
+
+    #[test]
+    fn exact_target_only_and_no_unverified_retries() {
+        for left in [1, 2, 3] {
+            let (mut s, w, p) = scene();
+            let mut b = Barter::default();
+            s.crosshair = Some(Crosshair::Entity { id: 42 });
+            assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.look");
+            s.crosshair = Some(Crosshair::Entity { id: 7 });
+            assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.interact_crosshair");
+            s.tick = 2;
+            s.inventory[0] = Some(Item::new(GOLD, left));
+            if left == 1 {
+                assert!(b.next(&s, &w, &p).is_none());
+            } else {
+                assert_eq!(b.next(&s, &w, &p).unwrap().0, "game.get_state");
+                s.tick = 200;
+                assert!(b.next(&s, &w, &p).is_none());
+            }
+            assert!(!b.active());
+        }
+    }
+}
