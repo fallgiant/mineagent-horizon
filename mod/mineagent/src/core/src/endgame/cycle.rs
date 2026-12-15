@@ -147,15 +147,13 @@ fn solo(s: &Snapshot, lab: bool) -> bool {
             .any(|e| e.is_player || e.short_kind() == "player")
 }
 
-fn ready(s: &Snapshot) -> bool {
+fn kit(s: &Snapshot) -> bool {
     s.health >= 11.
         && s.food >= 12
         && !s.screen_open
         && s.menu.is_none()
         && !s.using_item
         && !s.in_lava
-        && !s.in_water
-        && !s.on_fire
         && !s.gliding
         && s.vehicle_id.is_none()
         && inventory::armor_total(s) >= 15
@@ -165,15 +163,26 @@ fn ready(s: &Snapshot) -> bool {
                     && i.durability_left().is_none_or(|d| d > 10)
             })
         })
-        && !s.entities.iter().any(|e| {
-            e.alive
-                && match e.short_kind() {
-                    "dragon_fireball" => e.pos.distance(s.pos) < 28.,
-                    "area_effect_cloud" => e.pos.distance(s.pos) < 9.,
-                    "ender_dragon" => false,
-                    _ => e.hostile && e.pos.distance(s.pos) < 9.,
-                }
-        })
+}
+
+fn equipped(s: &Snapshot) -> bool {
+    kit(s) && !s.on_fire && !s.in_water && !s.eye_in_water
+}
+
+fn ready(s: &Snapshot) -> bool {
+    equipped(s) && !threat(s)
+}
+
+fn threat(s: &Snapshot) -> bool {
+    s.entities.iter().any(|e| {
+        e.alive
+            && match e.short_kind() {
+                "dragon_fireball" => e.pos.distance(s.pos) < 28.,
+                "area_effect_cloud" => e.pos.distance(s.pos) < 9.,
+                "ender_dragon" => false,
+                _ => e.hostile && e.pos.distance(s.pos) < 9.,
+            }
+    })
 }
 
 // Native adapter removes the root and marks only the first part hostile.
@@ -362,6 +371,91 @@ impl Cycle {
             })
     }
 
+    // Only reclaim a position immediately after an observed hit on this
+    // very bed. A verified floor below a single shallow water layer lets
+    // the normal extinguish/pickup reflex finish without swimming uphill.
+    // These inputs never click, jump or move into fire or water.
+    fn reset(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let site = self.site?;
+        let age = s.tick.checked_sub(self.use_tick)?;
+        if age > 36
+            || self.uses >= 8
+            || self.confirmed != self.uses
+            || self.spent?.foot != site.foot
+            || self.placing.is_some()
+            || self.sidestep.is_some()
+            || !kit(s)
+            || s.eye_in_water
+            || threat(s)
+            || !matches!(s.dragon_phase, Some(3 | 5..=7))
+            || self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400)
+        {
+            return None;
+        }
+        let mut here = s.feet();
+        here.y = site.stand.y;
+        if !(0.0..=1.1).contains(&(s.pos.y - here.y as f64))
+            || here.manhattan(site.stand) > 1
+            || ![here.down(), site.stand.down(), site.foot.down()]
+                .into_iter()
+                .all(|p| w.block(p).is_some_and(|b| b.id == "bedrock"))
+            || !w
+                .block(here.up())
+                .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+        {
+            return None;
+        }
+        let cell = w.block(here)?;
+        let hold = Controls {
+            active: true,
+            ..Controls::idle()
+        };
+        if cell.is_water() || s.in_water {
+            if !s.on_fire
+                && s.air >= 200
+                && (cell.is_water() || cell.is_air())
+                && (s.count("bucket") > 0 || s.count("water_bucket") > 0)
+            {
+                self.status = Some("draining");
+                return Some(hold);
+            }
+            return None;
+        }
+        if s.on_fire || cell.id == "fire" {
+            // Defense has priority over campaign inputs. Don't launch a
+            // competing walk while the water-bucket reflex has a clear pour.
+            if age <= 12 && s.count("water_bucket") > 0 && (cell.id == "fire" || cell.is_air()) {
+                self.status = Some("extinguishing");
+                return Some(hold);
+            }
+            return None;
+        }
+        if !dry(w, here) || !Self::safe_site(s, w, site) {
+            return None;
+        }
+        if !s.on_ground || s.vel.horizontal_length() > 0.055 {
+            self.status = Some("settling");
+            return Some(hold);
+        }
+        if here != site.stand {
+            if s.entities.iter().any(|e| {
+                e.alive
+                    && e.aabb()
+                        .intersects(&Aabb::entity(site.stand.bottom_center(), 1., 1.8))
+            }) {
+                return None;
+            }
+            let (yaw, _) = look_angles(s.pos, site.stand.bottom_center());
+            self.status = Some("returning");
+            return Some(Controls {
+                yaw: Some(yaw),
+                forward: 1.,
+                ..hold
+            });
+        }
+        None
+    }
+
     // Fire can occupy either cell after a verified hit. Move across one
     // contiguous inner-ring tile only. Never attack fire, cross the rim,
     // replace terrain, or assume a bed at the new site belongs to us.
@@ -414,7 +508,7 @@ impl Cycle {
         !self.done
             && self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
             && solo(s, self.lab)
-            && ready(s)
+            && equipped(s)
             && self.staging_since.is_some()
             && (self.placing.is_some() || self.waiting || bed(s).is_some())
     }
@@ -518,7 +612,11 @@ impl Cycle {
             }
             return None;
         }
-        if !ready(s) {
+        if let Some(input) = self.reset(s, w) {
+            self.armed = Some(s.tick);
+            return Some(input);
+        }
+        if !equipped(s) {
             self.status = Some("unsafe");
             return None;
         }
@@ -567,6 +665,13 @@ impl Cycle {
         }
         if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400) || self.uses >= 8 {
             self.stop("budget");
+            return None;
+        }
+        // Evading a transient hazard is part of staging. Keep the bow
+        // idle until the same bounded window closes. Placement, approach
+        // and use still require the complete safety check.
+        if !ready(s) {
+            self.status = Some("avoiding_hazard");
             return None;
         }
         if !matches!(s.dragon_phase, Some(2 | 3 | 5..=7)) {
@@ -631,9 +736,8 @@ impl Cycle {
             self.stop("exposure");
             return None;
         }
-        if self.uses > 0 && s.tick.saturating_sub(self.use_tick) < 11 {
-            return Some(hold());
-        }
+        // Swap and align during the boss's hurt period. The damage
+        // cooldown applies to use, not the preparation of the next bed.
         if let Some(p) = &self.placing {
             let Some(t) = p.confirmed else {
                 return Some(hold());
@@ -652,6 +756,7 @@ impl Cycle {
                 ..hold()
             };
             if s.tick.saturating_sub(t) >= 3
+                && (self.uses == 0 || s.tick.saturating_sub(self.use_tick) >= 11)
                 && opportunity(s, site, false)
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
@@ -683,6 +788,9 @@ impl Cycle {
             return None;
         }
         let i = bed(s)?;
+        if self.uses > 0 && s.tick.saturating_sub(self.use_tick) < 4 {
+            return Some(hold());
+        }
         if let Some(input) = interact::hold_item(s, &i.id).ok()? {
             return Some(input);
         }
@@ -823,6 +931,32 @@ mod tests {
         let fresh = Json::obj().with("goal", "credits").with("freshWorld", true);
         c.tick(&s, &w, &fresh);
         assert!(c.approach(&s, &w).is_some());
+    }
+
+    #[test]
+    fn temporary_breath_never_spends_the_cycle_on_crystals() {
+        let (mut s, w, stage) = fixture();
+        s.dragon_phase = Some(0);
+        let mut c = Cycle::default();
+        c.tick(&s, &w, &stage);
+        s.tick += 30;
+        s.entities.push(EntityInfo {
+            kind: "minecraft:area_effect_cloud".into(),
+            pos: s.pos.add(Vec3::new(7., 0., 0.)),
+            alive: true,
+            ..Default::default()
+        });
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.staging(&s));
+        assert_eq!(c.status, Some("avoiding_hazard"));
+        s.dragon_phase = Some(3);
+        assert!(c.approach(&s, &w).is_none());
+        s.entities.pop();
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.approach(&s, &w).is_some());
+        s.tick += 401;
+        c.tick(&s, &w, &stage);
+        assert!(!c.staging(&s));
     }
 
     #[test]
@@ -1237,5 +1371,122 @@ mod tests {
         c.tick(&s, &w, &stage);
         assert_eq!(c.status, Some("approach_timeout"));
         assert!(!c.staging(&s));
+    }
+
+    #[test]
+    fn verified_hit_keeps_the_inner_tile_while_bucket_recovery_finishes() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        s.dragon_phase = Some(6);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        w.set(site.foot.offset(0, 0, -1), "fire");
+        s.entities[0].health = Some(157.41583);
+        s.entities[1].health = Some(157.41583);
+        s.health = 14.748558;
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.inventory[6] = Some(Item::new("water_bucket", 1));
+        s.air = 300;
+        s.pos = Vec3::new(2.338, 64., 0.495);
+        w.set(site.stand, "fire");
+        let wait = c.tick(&s, &w, &stage).unwrap();
+        assert_eq!(c.status, Some("extinguishing"));
+        assert!(!wait.moving() && !wait.use_click);
+        s.tick += 5;
+        s.inventory[6] = Some(Item::new("bucket", 1));
+        w.set(site.stand, "water[level=0]");
+        s.in_water = true;
+        let drain = c.tick(&s, &w, &stage).unwrap();
+        assert!(!drain.moving() && !drain.use_click && !drain.jump && drain.select.is_none());
+        assert_eq!(c.status, Some("draining"));
+        s.eye_in_water = true;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        s.eye_in_water = false;
+        s.tick += 10;
+        s.inventory[6] = Some(Item::new("water_bucket", 1));
+        s.in_water = false;
+        w.set(site.stand, "air");
+        let reset = c.tick(&s, &w, &stage).unwrap();
+        assert!(reset.forward > 0. && !reset.use_click);
+        s.pos = Vec3::new(2.69, 64., 0.495);
+        s.tick += 3;
+        let select = c.tick(&s, &w, &stage).unwrap();
+        assert_eq!(select.select, Some(1));
+        assert_eq!((c.confirmed, c.uses, c.failures), (1, 1, 0));
+        s.tick += 20;
+        s.in_water = true;
+        assert!(c.tick(&s, &w, &stage).is_none());
+    }
+
+    #[test]
+    fn knockback_reset_is_one_supported_step_and_never_enters_a_cloud() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(157.);
+        s.tick += 1;
+        c.observe(&s, &w);
+        let near = site.stand.offset(-1, 0, 0);
+        s.pos = near.bottom_center();
+        assert!(c.tick(&s, &w, &stage).is_none());
+        w.set(near.down(), "bedrock");
+        s.vel = Vec3::new(-0.23, 0., 0.);
+        assert!(!c.tick(&s, &w, &stage).unwrap().moving());
+        s.vel = Vec3::ZERO;
+        let back = c.tick(&s, &w, &stage).unwrap();
+        assert!(back.forward > 0. && !back.jump && !back.use_click);
+        s.entities.push(EntityInfo {
+            kind: "minecraft:area_effect_cloud".into(),
+            alive: true,
+            pos: site.stand.center(),
+            ..Default::default()
+        });
+        assert!(c.tick(&s, &w, &stage).is_none());
+        s.entities.pop();
+        w.set(site.stand, "fire");
+        assert!(c.tick(&s, &w, &stage).is_none());
+    }
+
+    #[test]
+    fn next_bed_can_be_placed_before_the_cooldown_but_use_waits() {
+        let (mut s, mut w, stage) = fixture();
+        let mut c = place(&mut s, &mut w, &stage);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(157.);
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.tick = c.use_tick + 4;
+        let input = c.tick(&s, &w, &stage).unwrap();
+        assert_eq!(input.select, Some(1));
+        s.selected = 1;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot.down(),
+            face: interact::UP,
+        });
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(site.foot, "red_bed[facing=east,part=foot]");
+        w.set(site.head, "red_bed[facing=east,part=head]");
+        s.inventory[1] = None;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot,
+            face: [-1, 0, 0],
+        });
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.tick = c.use_tick + 10;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!((c.confirmed, c.uses, c.placed), (1, 2, 2));
     }
 }
