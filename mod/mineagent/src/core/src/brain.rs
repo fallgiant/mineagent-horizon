@@ -931,6 +931,12 @@ impl Brain {
             self.event(kind, Json::obj().with("id", id).with("evidence", r));
         }
 
+        // Sleep is a server-confirmed state. A pending route or queued
+        // interact must not wake the player or repeat the bed click.
+        if self.campaign.is_some() && s.sleeping_head.is_some() && !s.dead {
+            return Controls::idle();
+        }
+
         // A menu blocks defense. Flush stale queued inputs before the adapter
         // closes it, even if another controller would normally win arbitration.
         // On the closing acknowledgment, defend on this very observation.

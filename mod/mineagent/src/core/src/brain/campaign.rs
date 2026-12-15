@@ -9,6 +9,8 @@ mod detour;
 mod return_path;
 #[path = "revisit.rs"]
 mod revisit;
+#[path = "rest.rs"]
+mod rest;
 
 // A repeated planning handoff from one gravel pit is not a new lake
 // survey. Keep a separate bound for a genuinely immobile player.
@@ -89,10 +91,11 @@ pub(super) struct Campaign {
     last_failure: String,
     death: Option<(u64, bool)>,
     reclaim: super::reclaim::Reclaim,
-    reclaim_input: Option<Controls>,
+    campaign_input: Option<Controls>,
     respawns: u32,
     max_respawns: u32,
     shelter: bool,
+    rest: rest::Rest,
     shelter_after: u64,
     evade: Navigator,
     retry_evade: u64,
@@ -231,6 +234,7 @@ impl Campaign {
         self.detour = Default::default();
         self.trail = Default::default();
         self.revisit = Default::default();
+        self.rest = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.timber_probe = 0;
@@ -252,7 +256,7 @@ impl Campaign {
             }
             self.entry = None;
         }
-        if let Some(input) = self.reclaim_input.take() {
+        if let Some(input) = self.campaign_input.take() {
             return Some(input);
         }
         if self.phase == "swimming_ashore" && !s.in_lava && !s.dead {
@@ -316,6 +320,10 @@ impl Campaign {
             .with("lakeStalls", self.lake_recovery.retries)
             .with("lakeRearmed", self.lake_rearmed)
             .with("reclaim", self.reclaim.report())
+            .with("rest", self.rest.report())
+            .with("dayTime", s.day_time)
+            .with("canSleepNow", s.can_sleep_now)
+            .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
             .with("stronghold", self.endgame.stronghold_report())
             .with("boat", self.boat.report())
             .with("stage", self.index)
@@ -446,7 +454,7 @@ impl Brain {
             last_failure: String::new(),
             death: None,
             reclaim: Default::default(),
-            reclaim_input: None,
+            campaign_input: None,
             respawns: 0,
             max_respawns: if a.b("autoRespawn") == Some(true) {
                 a.i("maxRespawns").unwrap_or(2) as u32
@@ -454,6 +462,7 @@ impl Brain {
                 0
             },
             shelter: a.b("autoShelter") == Some(true),
+            rest: Default::default(),
             shelter_after: 0,
             evade: Navigator::default(),
             retry_evade: 0,
@@ -546,7 +555,7 @@ impl Brain {
             return;
         };
         // Higher-priority reflexes can consume a tick. Never replay skipped movement.
-        c.reclaim_input = None;
+        c.campaign_input = None;
         if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
             c.reclaim = Default::default();
             // Absolute navigation targets and outstanding clicks belong to
@@ -585,6 +594,9 @@ impl Brain {
         }
         c.endgame.observe(s, w);
         let stage = &c.stages[c.index];
+        let rest_enabled = c.shelter && stage.s("goal") == Some("credits")
+            && stage.b("freshWorld") == Some(true)
+            && (c.entered || stage.get("when").is_none() && stage.get("unless").is_none());
         c.forage.allow_kitchen = stage.s("goal") == Some("credits")
             && stage.b("freshWorld") == Some(true)
             && stage.b("allowBreak").unwrap_or(true)
@@ -595,6 +607,7 @@ impl Brain {
                     Some("stone_stair" | "prospect_level" | "change_stair_origin")));
         c.trail.observe(s,w,recording);
         c.revisit.observe(s);
+        c.rest.observe(s);
         c.forage.observe(s);
         if c.phase == "exploring" && self.nav_task.is_some()
             && matches!(c.last.s("strategy"),Some("surface_forage" | "tree_waypoint" | "approach_trunk" | "approach_field"))
@@ -778,6 +791,9 @@ impl Brain {
             Some("completed")
         } else if s.dead || c.death.is_some() {
             self.recover_death(&mut c, s)
+        } else if s.sleeping_head.is_some() {
+            c.phase = "sleeping";
+            None
         } else if s.screen_open
             || s.menu.is_some()
             || !s.pos.is_finite()
@@ -799,8 +815,19 @@ impl Brain {
             None
         } else {
             if c.reclaim.active() && let Some(input) = c.reclaim.tick(s, w) {
-                c.reclaim_input = Some(input);
+                c.campaign_input = Some(input);
                 c.phase = "retrieving_drops";
+                None
+            } else if rest_enabled
+                && !c.awaiting && !c.reclaim.active() && c.entry.is_none()
+                && self.combat.guard.is_none()
+                && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+                && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+                && !s.entities.iter().any(|e| e.is_player)
+                && let Some(input) = c.rest.tick(s, w)
+            {
+                c.campaign_input = Some(input);
+                c.phase = "resting";
                 None
             } else {
                 self.campaign_plan(&mut c, s, w)
@@ -1456,7 +1483,7 @@ impl Brain {
             threats.sort_unstable_by_key(|p| p.dist_sqr(s.feet()));
             threats.truncate(12);
             c.reclaim = Default::default();
-            c.reclaim_input = None;
+            c.campaign_input = None;
             c.entry = None;
             c.evade.start(
                 Goal::RunAway { from: threats, distance: if ranged { 21. } else { 9. } },
@@ -3566,7 +3593,7 @@ mod tests {
             s.dimension = "minecraft:the_nether".into();
             tick(&mut b, &mut s, &w, 50);
             let c = b.campaign.as_ref().unwrap();
-            assert!(!c.reclaim.active() && c.reclaim_input.is_none());
+            assert!(!c.reclaim.active() && c.campaign_input.is_none());
         }
     }
 
@@ -3927,6 +3954,60 @@ mod tests {
         assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), Some(start.offset(5,3,0)));
         sim.world.set(start.offset(2,0,0), "lava");
         assert_eq!(open_ascent(&sim.snapshot(), &sim.world, Some(exit), true), None);
+    }
+
+    #[test]
+    fn only_authorized_fresh_credits_attempts_use_an_available_bed() {
+        for (fresh, shelter, objective, use_bed) in [
+            (true, true, "credits", true), (false, true, "credits", false),
+            (true, false, "credits", false), (true, true, "dragon", false),
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            let foot = s.feet().offset(2,0,0);
+            w.set(foot, "red_bed[facing=east,occupied=false,part=foot]");
+            w.set(foot.offset(1,0,0), "red_bed[facing=east,occupied=false,part=head]");
+            s.day_time = Some(16000);
+            s.can_sleep_now = Some(true);
+            s.block_reach = 4.5;
+            s.crosshair = Some(crate::snapshot::Crosshair::Block { pos: foot, face: [0,1,0] });
+            start(&mut b, &s, &w, goal(objective).with("freshWorld",fresh).with("autoShelter",shelter));
+            b.campaign_tick(&s, &w);
+            let c = b.campaign.as_mut().unwrap();
+            assert_eq!(c.phase == "resting", use_bed);
+            if use_bed {
+                let aim = c.gold_controls(&s, &w).unwrap();
+                assert!(aim.yaw.is_some() && !aim.use_click);
+                s.tick += 1;
+                s.millis += 50;
+                b.campaign_tick(&s, &w);
+                let c = b.campaign.as_mut().unwrap();
+                assert!(c.gold_controls(&s, &w).unwrap().use_click);
+                assert!(c.gold_controls(&s, &w).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sleeping_quiets_pending_actions_and_reports_independent_observations() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits").with("freshWorld",true).with("autoShelter",true));
+        s.day_time = Some(15000);
+        s.can_sleep_now = Some(true);
+        s.sleeping_head = Some(s.feet());
+        b.pending_look = Some((45., 45.));
+        assert_eq!(tick(&mut b, &mut s, &w, 50), Controls::idle());
+        let report = b.campaign.as_ref().unwrap().report(&s);
+        assert_eq!(report.s("phase"), Some("sleeping"));
+        assert_eq!(report.i("dayTime"), Some(15000));
+        assert_eq!(report.b("canSleepNow"), Some(true));
+        assert_eq!(report.get("sleepingHead"), Some(&Json::from(s.feet().arr())));
+        s.sleeping_head = None;
+        s.can_sleep_now = None;
+        s.day_time = None;
+        let stale = b.campaign.as_ref().unwrap().report(&s);
+        for field in ["sleepingHead","dayTime","canSleepNow"] {
+            assert_eq!(stale.get(field), Some(&Json::Null));
+        }
     }
 
     #[test]
