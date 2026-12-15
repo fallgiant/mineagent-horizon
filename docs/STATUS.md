@@ -146,3 +146,9 @@ The [supplied lake trial](results/portal-visible.jsonl) on b4d7b5c4258d ignited 
 ### Rescue and blaze trials on b4d7b5c4258d
 
 All four [rescue cases](results/rescue-visible.jsonl) passed. Water landings from 20 and 30 blocks and the slime landing retained 20 HP. The lava escape ended at 4 HP after bucket recovery. The [supplied blaze trial](results/blaze-visible.jsonl) failed the rod requirement. The server confirmed a kill, the bot retained 20 HP and the inventory check found no rod. The trace cannot establish whether a rod dropped.
+
+### Navigation and mine recovery
+
+The [twelve visible courses](results/navigation-visible.jsonl) on 908504b6686d all retained 20 HP, including changed walls and floors, magma, webs and protected terrain.
+
+Seed 5471920751843204731 stalled on the wood search after one respawn. In a [resumed trial](results/mine-route.jsonl) on 20743c9a59a1, six picks had one to three uses left. The bot bypassed a coal ceiling and climbed from Y82 to Y87 by 104 seconds. A subsequent horizontal search accepted a route from Y87 to Y40. Repeated descent and ascent produced no completed mission steps. The trial was stopped at 186 seconds and failed. Its route record includes an independent navigation snapshot followed by excerpts from the campaign log.
