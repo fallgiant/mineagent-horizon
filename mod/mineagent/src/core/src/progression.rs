@@ -147,6 +147,7 @@ struct Survey<'a> {
     nearest: BTreeMap<String, BlockPos>,
     pinned: bool,
     dig: bool,
+    can_cast: bool,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -187,6 +188,7 @@ impl<'a> Survey<'a> {
             nearest: BTreeMap::new(),
             pinned: false,
             dig: false,
+            can_cast: false,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -856,7 +858,20 @@ impl<'a> Survey<'a> {
         if !frame && obsidian < 10 {
             // The ordinary acquisition chain handles iron, three diamonds,
             // a recipe-book pick, then one verified pickup at a time.
-            return self.need("obsidian", s.count("obsidian") + (10 - obsidian));
+            let mut step = self.need("obsidian", s.count("obsidian") + (10 - obsidian));
+            if self.can_cast && self.tier >= 4 && step.s("kind") == Some("scout") {
+                let full = self.stock.contains_key("minecraft:water_bucket");
+                let bucket = self.stock.contains_key("minecraft:bucket");
+                if !full && !bucket {
+                    if self.near("obsidian").is_none() || self.s.count("iron_ingot") >= 3 {
+                        return self.need("bucket", 1);
+                    }
+                } else if let Some(hint) = crate::portal::casting_hint(s, self.world) {
+                    return hint;
+                }
+                step.set("lookFor", vec!["obsidian", if full { "lava" } else { "water" }]);
+            }
+            return step;
         }
         if !igniter {
             return self.need("flint_and_steel", s.count("flint_and_steel") + 1);
@@ -961,6 +976,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     let mut survey = Survey::new(s, world);
     survey.pinned = args.b("pinnedGather") == Some(true);
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
+    survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
     let count = count as u32;
     let dim = short(&s.dimension);
     let target = 12 + reserve as u32;

@@ -34,6 +34,7 @@ pub(super) struct Campaign {
     stair_exit: Option<(String, BlockPos)>,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
+    casting: crate::portal::Casting,
 }
 impl Campaign {
     fn report(&self, s: &Snapshot) -> Json {
@@ -182,6 +183,7 @@ impl Brain {
             stair_exit: None,
             forage: Default::default(),
             endgame: Default::default(),
+            casting: Default::default(),
         };
         let r = c.report(s);
         self.campaign = Some(c);
@@ -401,6 +403,13 @@ impl Brain {
             }
             c.entered = true;
         }
+        if let Some((tool, args)) = c.casting.resume(s, w) {
+            let reply = self.call_inner(&tool, &args, s, w);
+            c.last.set("action", tool);
+            c.last.set("reply", reply);
+            c.phase = "casting";
+            return None;
+        }
         if self.shelter_if_needed(c, s, w) {
             return None;
         }
@@ -462,6 +471,8 @@ impl Brain {
                 {
                     let action = if forage || before_mining {
                         c.forage.next(s, w)
+                    } else if next.s("kind") == Some("cast_obsidian") {
+                        c.casting.start(s, w, &next)
                     } else if next.s("kind") == Some("build_portal") {
                         crate::portal::next(s, w)
                     } else {
@@ -677,6 +688,7 @@ impl Brain {
             self.stop_all("death");
             c.forage = Default::default();
             c.endgame = Default::default();
+            c.casting = Default::default();
             self.campaign_failure(c, s, "death", &Json::Null);
             if c.max_respawns == 0 {
                 return Some("death");
@@ -762,7 +774,9 @@ impl Brain {
             // not send a tired player away toward the void.
             goal = Goal::Xz { x: 0, z: 0 };
             strategy = "find_fountain";
-        } else if food_search && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+        } else if (food_search || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        {
             // Never let a failed food search become a horizontal strip mine.
             // Prefer the open stair. A missing tread can strand us one block
             // below it after mining, so test a reachable route before use.
@@ -781,7 +795,11 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
-            } else if let Some(p) = forage_stance(s, w, c.heading, span, exit) {
+            } else if let Some(p) = food_search
+                .then(|| c.forage.frontier(s, w, c.heading, span, exit))
+                .flatten()
+                .or_else(|| forage_stance(s, w, c.heading, span, exit))
+            {
                 goal = Goal::Block(p);
                 strategy = "surface_forage";
             } else {
@@ -828,7 +846,7 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = (food_search && return_step.is_none())
+        let precision = ((food_search || ids.contains(&"water") || ids.contains(&"lava")) && return_step.is_none())
             || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
             || matches!(
                 strategy,

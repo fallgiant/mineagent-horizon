@@ -1,5 +1,7 @@
 //! Plan one overworld portal step. Builder verifies every placement; only
 //! observed portal blocks in the world constitute a successful ignition.
+mod casting;
+pub(crate) use casting::{Casting, hint as casting_hint};
 use crate::{
     blocks::BlockView,
     builder::Builder,
