@@ -18,6 +18,9 @@ pub(super) struct Approach {
     steps: usize,
     pending_cut: Option<(BlockPos, BlockPos, u64)>,
     pub(super) checked: Option<path::Move>,
+    pub(super) dead_ends: Vec<BlockPos>,
+    retreat: Option<(BlockPos, BlockPos, u64)>,
+    retreats: u8,
     interrupted: u8,
     setback: Option<u64>,
     setbacks: u8,
@@ -577,7 +580,9 @@ impl Endgame {
             .with("setbacks", a.map_or(0, |a| a.setbacks as u32))
             .with("interruptions", a.map_or(0, |a| a.interrupted as u32))
             .with("steps", a.map_or(0, |a| a.steps))
-            .with("cuts", self.ocean_cuts)
+            .with("backtrack", a.and_then(|a| a.retreat).map(|(_, q, _)| q.arr()))
+            .with("backtracks", a.map_or(0, |a| a.retreats as u32))
+            .with("cuts", self.ocean_cuts + a.map_or(0, |a| a.dead_ends.len()))
             .with("roomSearch", self.room_search)
     }
 
@@ -597,9 +602,9 @@ impl Endgame {
 
     pub(super) fn ocean_pending(&self, s: &Snapshot) -> bool {
         self.ocean.as_ref().is_some_and(|a| {
-            a.interrupted < 3
-                && a.pending_cut
-                    .is_some_and(|(_, _, t)| s.tick.saturating_sub(t) < 120)
+            a.retreat.is_some_and(|(_, _, t)| s.tick.saturating_sub(t) < 40)
+                || (a.interrupted < 3 && a.pending_cut
+                    .is_some_and(|(_, _, t)| s.tick.saturating_sub(t) < 120))
                 || a.setbacks < 3 && a.setback.is_some_and(|t| s.tick.saturating_sub(t) < 120)
         })
     }
@@ -685,6 +690,9 @@ impl Endgame {
                 steps: 0,
                 pending_cut: None,
                 checked: None,
+                dead_ends: Vec::new(),
+                retreat: None,
+                retreats: 0,
                 interrupted: 0,
                 setback: None,
                 setbacks: 0,
@@ -692,6 +700,21 @@ impl Endgame {
         }
         let a = self.ocean.as_mut()?;
         a.checked = None;
+        // A return request is not an arrival. Only retire a branch after
+        // seeing our feet on the previous dry tread, never at a nearby cell.
+        if let Some((from, back, at)) = a.retreat {
+            if self.ocean_cuts == 0 || self.room_steps.last() != Some(&back) {
+                return None;
+            }
+            if f == back && dry(w, f) {
+                self.room_steps.pop();
+                self.ocean_cuts -= 1;
+                a.dead_ends.push(from);
+            } else if f != from || s.tick.saturating_sub(at) < 40 {
+                return None;
+            }
+            a.retreat = None;
+        }
         // room_cut records the departure cell when dispatching a goto.
         // If navigation was interrupted before moving, that cell isn't a
         // completed tread. Retire only our own outstanding dispatch. Its
@@ -822,7 +845,26 @@ impl Endgame {
             self.ocean.as_mut()?.steps += 1;
             return inland(s, w, dest, 2);
         }
-        self.ocean.as_mut()?.steps += 1;
+        let a = self.ocean.as_mut()?;
+        a.steps += 1;
+        // No safe adjacent cut. Take one confirmed edge back without
+        // editing, then try a different branch. Count even failed walks.
+        if step.is_none() && self.ocean_cuts > 0 && a.retreats < 8 {
+            let back = *self.room_steps.last()?;
+            if !can_return(w, f, back) {
+                return None;
+            }
+            let walk = checked_leg(s, w, back, false, |route| {
+                route.moves.len() == 1
+                    && !s.entities.iter().any(|e| {
+                        e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+                            && e.pos.distance_sqr(back.center()) < 49.
+                    })
+            })?;
+            a.retreat = Some((f, back, s.tick));
+            a.retreats += 1;
+            return Some(walk);
+        }
         if let Some((_, args)) = &step {
             let expected = BlockPos::new(
                 args.i("x")? as i32,
@@ -830,7 +872,7 @@ impl Endgame {
                 args.i("z")? as i32,
             );
             self.ocean_cuts += 1;
-            self.ocean.as_mut()?.pending_cut = Some((f, expected, s.tick));
+            a.pending_cut = Some((f, expected, s.tick));
         }
         step
     }
@@ -1514,7 +1556,51 @@ mod tests {
             sim.pos = q.bottom_center();
             sim.tick += 50;
         }
+        let last = sim.pos.block();
+        let back = *policy.room_steps.last().unwrap();
+        let (_, walk) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
+        assert_eq!(destination(&walk), back);
+        for key in ["allowBreak", "allowPlace", "allowWater", "allowParkour", "allowSprint"] {
+            assert_eq!(walk.b(key), Some(false));
+        }
+        assert_eq!(policy.ocean_cuts, 7);
+        assert!(policy.ocean.as_ref().unwrap().dead_ends.is_empty());
+        sim.tick += 5;
+        assert_eq!(policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap().0, "game.get_state");
+        assert_eq!(policy.room_steps.last(), Some(&back));
+        sim.pos = back.bottom_center();
+        sim.tick += 10;
+        let (_, branch) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
+        assert_eq!(policy.ocean.as_ref().unwrap().dead_ends, [last]);
+        assert_ne!(destination(&branch), last);
+        assert_eq!(policy.ocean_report().i("backtracks"), Some(1));
+        assert_eq!(policy.ocean_report().i("cuts"), Some(8));
+    }
+
+    #[test]
+    fn dead_end_rechecks_the_return_and_bounds_unconfirmed_climbs() {
+        let (mut sim, mut policy, plan) = fourth_landing();
+        let f = sim.pos.block();
+        let back = *policy.room_steps.last().unwrap();
+        for (x, z) in [(-1, 0), (1, 0), (0, 1)] {
+            sim.world.set(f.offset(x, 0, z), "obsidian");
+        }
+        for attempt in 1..=8 {
+            let (tool, walk) = policy.locate(&sim.snapshot(), &sim.world, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(destination(&walk), back);
+            assert_eq!(walk.b("allowBreak"), Some(false));
+            assert_eq!(policy.ocean_report().i("backtracks"), Some(attempt));
+            assert_eq!(policy.ocean_cuts, 4);
+            sim.tick += 41;
+            if attempt == 1 {
+                sim.world.set(back, "water");
+                assert!(policy.locate(&sim.snapshot(), &sim.world, &plan).is_none());
+                sim.world.set(back, "air");
+            }
+        }
         assert!(policy.locate(&sim.snapshot(), &sim.world, &plan).is_none());
+        assert!(policy.ocean.as_ref().unwrap().dead_ends.is_empty());
     }
 
     #[test]

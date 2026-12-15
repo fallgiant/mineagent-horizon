@@ -1996,6 +1996,8 @@ impl Endgame {
                         .room_steps
                         .iter()
                         .any(|v| v.x == q.x && v.z == q.z && (v.y - q.y).abs() <= 4)
+                    && !self.ocean.as_ref().is_some_and(|a| a.dead_ends.iter().any(|v|
+                        v.x == q.x && v.z == q.z && (v.y - q.y).abs() <= 4))
                     && w.block(q.down()).is_some_and(|b| {
                         b.full() && b.standable() && !b.falls && b.fluid == Fluid::None
                     })
