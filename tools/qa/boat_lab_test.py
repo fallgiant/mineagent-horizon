@@ -254,6 +254,55 @@ class BoatTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.audit_result(rows[:15]+rows[16:])
 
+    def test_verified_recovery_can_fund_one_new_network_id(self):
+        rows = records("gather")
+        item = "minecraft:oak_boat"
+        proof = dict(vehicleId=8, item=item, before=0, after=1, launchTick=80, tick=200)
+        for r in rows[11:15]:
+            r.update(hullCounts={})
+            r["boat"].update(lastLaunch=dict(tick=80))
+        landed = dict(sample(5.5,20,True),inWater=False,hullCounts={item:1},
+                      provision=dict(cursor=18,logs=[],events=[]))
+        landed["boat"].update(id=8,outcome="landed",recovery="collected",lastRecovery=proof,
+                               lastLaunch=dict(tick=80,result="landed",
+                                    dismount=dict(reason="intermediate_bank",tick=185)))
+        second = deepcopy(rows[11:15])
+        for i,r in enumerate(second):
+            r.update(vehicleId=42,elapsed=6+i,player=[5*i,63,0])
+            r["boat"].update(id=42,lastRecovery=dict(proof),lastLaunch=dict(tick=220))
+        rows[15:15] = [landed,deepcopy(landed),*second]
+        rows[16]["elapsed"] = 5.7
+        rows[-7]["elapsed"] = 11
+        rows[-5]["crossing"].update(vehicleId=42, blocks=15)
+        summary = lab.audit_result(rows)["provision"]
+        self.assertEqual(summary["crossingCraftEvent"], 18)
+        self.assertEqual(summary["boats"][1]["recoveredFrom"], 8)
+        for key in ("no_gain","old_mount","no_baseline","no_receipt","no_spend","stale","identity",
+                    "wrong_species","wet","timing","invalid_count","changed_receipt","no_dismount"):
+            changed = deepcopy(rows)
+            for r in changed[15:17]:
+                if key == "no_gain": r["hullCounts"] = {}
+                if key == "no_receipt": r["boat"].pop("lastRecovery")
+                if key == "wet": r["inWater"] = True
+                if key == "identity": r["boat"]["lastRecovery"]["vehicleId"] = 9
+                if key == "timing": r["boat"]["lastRecovery"]["tick"] = 120
+                if key == "wrong_species": r["boat"]["lastRecovery"]["item"] = "minecraft:birch_boat"
+                if key == "no_dismount": r["boat"]["lastLaunch"].pop("dismount")
+                if key == "invalid_count": r["hullCounts"][item] = True
+            if key == "stale": changed[17]["boat"]["lastLaunch"]["tick"] = 199
+            if key == "old_mount": changed[17]["vehicleId"] = 8
+            if key == "no_baseline": changed[14].pop("hullCounts")
+            if key == "no_spend": changed[17]["hullCounts"] = {item:1}
+            if key == "changed_receipt": changed[16]["boat"]["lastRecovery"]["tick"] += 1
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                lab.audit_result(changed)
+        audit = lab.Provision()
+        for row in rows[8:21]:
+            audit.observe(row)
+        audit.observe(rows[16])
+        with self.assertRaisesRegex(RuntimeError,"unused"):
+            audit.observe(dict(sample(10,25),vehicleId=99))
+
     def test_same_id_can_be_reboarded_without_reusing_receipt_for_new_id(self):
         p = lab.Provision()
         for row in preboarding() + [sample(2,8)]:

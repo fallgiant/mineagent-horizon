@@ -7,7 +7,9 @@ For a long ocean crossing, require --audit FILE --min-ride 256. This measures
 net progress toward the frozen target in one continuous verified ride.
 The total includes natural movement, provisioning, steering and landing delays.
 Gather requires a fresh recording with unmounted inventory and native event evidence.
-The audit certifies each mounted boat separately. Older request-only logs cannot pass.
+The audit certifies each mounted boat separately. Recovery requires a prior
+craft, matching collection receipt and independent inventory gain and spend.
+Older request-only logs cannot pass.
 """
 import argparse
 import json
@@ -115,8 +117,16 @@ class Provision:
         self.pending = []
         self.mounted = {}
         self.request_count = None
+        self.ridden = None
+        self.recovered = {}
 
     def capture(self, trial, state, row):
+        counts = row["hullCounts"] = {}
+        for stack in state["inventory"]:
+            name = stack["item"]
+            if name.removeprefix("minecraft:") in HULLS:
+                check(type(stack["count"]) is int and stack["count"] > 0, "Invalid boat stack")
+                counts[name] = counts.get(name, 0) + stack["count"]
         if row["vehicleId"] is None:
             cursor = state["cursor"]
             logs = [i["item"] for i in state["inventory"] if i["item"].endswith("_log")
@@ -124,14 +134,62 @@ class Provision:
             row["provision"] = dict(cursor=cursor, logs=logs,
                 events=list(history(trial, self.cursor, cursor)) if self.cursor is not None else [])
 
+    def collect(self, row):
+        # Only an unmounted observation can issue one replacement receipt.
+        # A controller update may precede inventory by a frame. Keep waiting
+        # for the matching gain until the next mount, never guess it.
+        b = row["boat"]
+        proof = b.get("lastRecovery")
+        if not proof or b.get("recovery") != "collected":
+            return
+        check(all(type(proof.get(k)) is int for k in ("vehicleId","before","after","tick","launchTick")),
+              "Invalid hull recovery receipt")
+        ident = proof["vehicleId"]
+        if ident in self.recovered:
+            check(self.recovered[ident] == proof, "Changed hull recovery receipt")
+            return
+        item = proof.get("item")
+        launch = b.get("lastLaunch") or {}
+        exit = launch.get("dismount") or {}
+        check(self.ridden and self.ridden[:3] == (ident,item,proof["launchTick"])
+              and self.mounted[ident]["item"] == item and b.get("id") == ident
+              and b.get("phase") == "Idle" and b.get("active") is False
+              and b.get("outcome") == "landed" and row.get("inWater") is False
+              and launch.get("tick") == proof["launchTick"] and launch.get("result") == "landed"
+              and exit.get("reason") in ("goal_bank","intermediate_bank")
+              and type(exit.get("tick")) is int and 0 <= proof["launchTick"] < exit["tick"] < proof["tick"]
+              and 0 < row["elapsed"] - self.ridden[4] <= 6
+              and 0 <= proof["before"] == self.ridden[3] == proof["after"] - 1,
+              "Unverified boat recovery")
+        if row.get("hullCounts", {}).get(item) != proof["after"]:
+            return
+        check(not any(r["item"] == item for r in self.pending), "Ambiguous replacement boat")
+        self.recovered[ident] = dict(proof)
+        self.pending.append(dict(item=item,craftEvent=self.mounted[ident]["craftEvent"],
+                                 recoveredFrom=ident,recoveryTick=proof["tick"]))
+
     def observe(self, row):
         check(row["vehicleObserved"] is True, "Unobserved vehicle before boarding")
         ident = row["vehicleId"]
+        counts = row.get("hullCounts")
+        if counts is not None:
+            check(isinstance(counts, dict) and all(type(n) is int and n > 0 for n in counts.values()),
+                  "Malformed hull inventory")
         if ident is not None:
             check(type(ident) is int and ident > 0 and "provision" not in row, "Invalid mounted sample")
+            check(ident not in self.recovered, "Recovered entity cannot be reboarded")
+            launch = (row["boat"].get("lastLaunch") or {}).get("tick")
+            item = row["vehicle"]
+            carried = counts.get(item,0) if counts is not None else None
             if ident not in self.mounted:
                 receipt = next((r for r in self.pending if r["item"] == row["vehicle"]), None)
                 check(receipt, "New vehicle lacks an unused pre-boarding boat receipt")
+                if "recoveredFrom" in receipt:
+                    proof = self.recovered[receipt["recoveredFrom"]]
+                    check(type(launch) is int and launch > proof["tick"]
+                          and row["boat"].get("lastRecovery") == proof
+                          and row["boat"].get("id") == ident and carried == proof["before"],
+                          "Unverified redeployment")
                 self.pending.remove(receipt)
                 self.mounted[ident] = dict(receipt, vehicleId=ident, beforeMount=self.cursor)
             check(self.mounted[ident]["item"] == row["vehicle"], "Changed hull on an existing vehicle")
@@ -141,6 +199,10 @@ class Provision:
             check(type(count) is int and count >= 0 and self.request_count in (None, (ident, count)),
                   "Inconsistent provisioning counter while mounted")
             self.request_count = (ident, count)
+            self.ridden = ((ident,item,launch,carried,row["elapsed"])
+                           if type(launch) is int and row["boat"].get("id") == ident
+                           and row["boat"].get("active") is True
+                           and row["boat"].get("phase") in ("Sail","Land") else None)
             return
         self.request_count = None
         check(row["vehicle"] is None and "provision" in row, "Missing unmounted inventory evidence")
@@ -196,6 +258,7 @@ class Provision:
         check(self.cursor == cursor, "Missing provisioning events")
         if self.mined:
             self.logs.update(sample["logs"])
+        self.collect(row)
 
     def tables_possible(self):
         # Any species can fill a table, but all four planks must already have
