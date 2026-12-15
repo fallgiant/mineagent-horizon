@@ -2035,14 +2035,22 @@ impl Endgame {
             .collect::<Vec<_>>();
         candidates.sort_by_key(|m| (m.to.dist_sqr(p), m.breaks.len()));
         for m in candidates {
-            // Goto replans. Refuse a goal whose cheapest route would
-            // instead cut the old footing or go around the checked step.
-            let route = path::plan(&ctx, f, &Goal::Block(m.to), 96);
-            if !route.complete || route.moves.len() != 1 || route.moves[0] != m {
-                continue;
+            let mut step = travel(m.to);
+            if let Some(ocean) = &mut self.ocean {
+                // The campaign executes this exact reversible edge. At a
+                // dirt/stone boundary the cheaper generic route can mine
+                // the player's support instead of the adjacent headroom.
+                ocean.checked = Some(m.clone());
+                step.1.set("oceanCut", true);
+            } else {
+                // Generic goto replans. Refuse any route that would instead
+                // cut the old footing or go around the checked step.
+                let route = path::plan(&ctx, f, &Goal::Block(m.to), 96);
+                if !route.complete || route.moves.len() != 1 || route.moves[0] != m {
+                    continue;
+                }
             }
             self.room_steps.push(f);
-            let mut step = travel(m.to);
             step.1.set("allowBreak", !m.breaks.is_empty());
             step.1.set("allowSprint", false);
             return Some(step);

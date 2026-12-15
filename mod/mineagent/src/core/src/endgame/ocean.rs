@@ -17,6 +17,7 @@ pub(super) struct Approach {
     origin: BlockPos,
     steps: usize,
     pending_cut: Option<(BlockPos, BlockPos, u64)>,
+    pub(super) checked: Option<path::Move>,
     interrupted: u8,
     setback: Option<u64>,
     setbacks: u8,
@@ -580,6 +581,20 @@ impl Endgame {
             .with("roomSearch", self.room_search)
     }
 
+    // Only the exact dispatch frame may install the prevalidated edge.
+    // A retry, knockback or deferred call needs a new terrain check.
+    pub(crate) fn ocean_move(&self, s: &Snapshot, target: BlockPos) -> Option<path::Move> {
+        let a = self.ocean.as_ref()?;
+        let m = a.checked.as_ref()?;
+        (a.pending_cut == Some((s.feet(), target, s.tick))
+            && m.from == s.feet()
+            && m.to == target
+            && !m.breaks.contains(&m.from.down())
+            && !m.breaks.contains(&m.to.down())
+            && m.place.is_none())
+            .then(|| m.clone())
+    }
+
     pub(super) fn ocean_pending(&self, s: &Snapshot) -> bool {
         self.ocean.as_ref().is_some_and(|a| {
             a.interrupted < 3
@@ -669,12 +684,14 @@ impl Endgame {
                 origin: f,
                 steps: 0,
                 pending_cut: None,
+                checked: None,
                 interrupted: 0,
                 setback: None,
                 setbacks: 0,
             });
         }
         let a = self.ocean.as_mut()?;
+        a.checked = None;
         // room_cut records the departure cell when dispatching a goto.
         // If navigation was interrupted before moving, that cell isn't a
         // completed tread. Retire only our own outstanding dispatch. Its
@@ -778,7 +795,7 @@ impl Endgame {
         // remove the ceiling. room_cut verifies the whole opening and support.
         let anchor = dest.block();
         let point = |y| BlockPos::new(anchor.x, y, anchor.z);
-        let step = if depth < 32 {
+        let mut step = if depth < 32 {
             self.room_cut(s, w, point(f.y - 1))
         } else {
             self.room_cut(s, w, point(f.y)).or_else(|| {
@@ -787,6 +804,18 @@ impl Endgame {
                     .flatten()
             })
         };
+        // A shallow shelf can block every descent while leaving a dry
+        // lateral opening. Stay on this level for at most three steps,
+        // retrying descent first each time. Never remove the last tread.
+        if step.is_none() && (2..32).contains(&depth)
+            && self.room_steps.iter().rev().take_while(|q| q.y == f.y).count() < 3
+        {
+            let mut sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            sides.sort_by_key(|&(x, z)| f.offset(x, 0, z).dist_sqr(anchor));
+            step = sides.into_iter().find_map(|(x, z)| {
+                self.room_cut(s, w, f.offset(x, 0, z))
+            });
+        }
         if step.is_none() && depth <= 1 && self.ocean.as_ref()?.steps == 0 {
             // A solid one-cell lip can still have water beside every cut.
             // Try a single dry setback rather than walking back to sea.
@@ -1288,8 +1317,7 @@ mod tests {
         assert!(policy.approach_target().is_none());
     }
 
-    #[test]
-    fn natural_bank_first_cut_avoids_submerged_grass_and_executes_the_dry_step() {
+    fn natural_bank() -> (Sim, Endgame, Json) {
         // Translated central 9x9 of eye-cut4, feet through four blocks below.
         // Rows advance south, columns east. The water outside this patch is
         // synthetic, to exercise the competing long-crossing probe.
@@ -1359,13 +1387,19 @@ mod tests {
         ] {
             sim.give(slot, id, n);
         }
-        let mut s = sim.snapshot();
-        s.vehicle_observed = true;
         let dest = f.offset(-20, 0, 44).bottom_center();
-        let mut policy = Endgame::solved_for_test(dest);
         let plan = Json::obj().with("kind", "locate").with("freshWorld", true)
             .with("allowBreak", true).with("allowPlace", true);
-        assert!(crate::boat::Boat::default().wants(&s, &sim.world, dest));
+        (sim, Endgame::solved_for_test(dest), plan)
+    }
+
+    #[test]
+    fn natural_bank_first_cut_avoids_submerged_grass_and_executes_the_dry_step() {
+        let (mut sim, mut policy, plan) = natural_bank();
+        let mut s = sim.snapshot();
+        s.vehicle_observed = true;
+        let f = s.feet();
+        assert!(crate::boat::Boat::default().wants(&s, &sim.world, policy.destination.unwrap()));
         let (tool, args) = policy.locate(&s, &sim.world, &plan).unwrap();
         let tread = f.offset(0, -1, -1);
         assert_eq!(tool, "baritone.goto");
@@ -1397,6 +1431,90 @@ mod tests {
         let (_, next) = policy.locate(&landed, &sim.world, &plan).unwrap();
         assert_eq!(destination(&next).y, tread.y - 1);
         assert_eq!(policy.ocean_report().i("interruptions"), Some(0));
+    }
+
+    // Recreate the four observed dry landings before the dirt/stone seam.
+    fn fourth_landing() -> (Sim, Endgame, Json) {
+        let (mut sim, mut policy, plan) = natural_bank();
+        let f = sim.pos.block();
+        for (dx, dy, dz) in [(0, -1, -1), (1, -2, -1), (2, -3, -1), (2, -4, 0)] {
+            let s = sim.snapshot();
+            let (_, args) = policy.locate(&s, &sim.world, &plan).unwrap();
+            let to = f.offset(dx, dy, dz);
+            assert_eq!(destination(&args), to);
+            let m = policy.ocean_move(&s, to).unwrap();
+            for p in m.breaks {
+                sim.world.set(p, "air");
+            }
+            sim.pos = to.bottom_center();
+            sim.tick += 70;
+        }
+        (sim, policy, plan)
+    }
+
+    #[test]
+    fn dirt_over_stone_retains_the_whole_checked_edge_and_old_footing() {
+        let (mut sim, mut policy, plan) = fourth_landing();
+        let s = sim.snapshot();
+        let from = s.feet();
+        let (tool, args) = policy.locate(&s, &sim.world, &plan).unwrap();
+        assert_eq!(args.b("oceanCut"), Some(true));
+        let q = destination(&args);
+        assert_eq!(q.y, from.y - 1);
+        let edge = policy.ocean_move(&s, q).unwrap();
+        assert_eq!(edge.breaks, vec![q.up().up(), q.up(), q]);
+        assert_eq!(sim.world.block(q.up()).unwrap().id, "dirt");
+        assert_eq!(sim.world.block(from.down()).unwrap().id, "stone");
+        assert!(policy.ocean_move(&s, from.down()).is_none());
+        let mut stale = s.clone();
+        stale.tick += 1;
+        assert!(policy.ocean_move(&stale, q).is_none());
+
+        let mut brain = crate::brain::Brain::new("qa", "seam".into());
+        assert_eq!(brain.call(&tool, &args, &s, &sim.world).b("started"), Some(true));
+        brain.nav.moves = vec![edge];
+        brain.nav.segment_complete = true;
+        for _ in 0..180 {
+            let controls = brain.tick(&sim.snapshot(), &sim.world);
+            assert_eq!(brain.nav.replans, 0);
+            sim.apply(&controls);
+            let now = sim.snapshot();
+            assert!(sim.world.block(from.down()).unwrap().standable());
+            assert!(!now.in_water && !now.in_lava);
+            if now.on_ground && now.feet() == q {
+                break;
+            }
+        }
+        assert_eq!(sim.broken, 3);
+        assert_eq!(sim.snapshot().feet(), q);
+        assert!(can_return(&sim.world, q, from));
+    }
+
+    #[test]
+    fn blocked_descent_uses_bounded_level_steps_and_keeps_a_return_path() {
+        let (mut sim, mut policy, plan) = fourth_landing();
+        let f = sim.pos.block();
+        // Safe to walk on, forbidden to excavate.
+        for x in -5..=5 {
+            for z in -5..=5 {
+                sim.world.set(f.offset(x, -1, z), "obsidian");
+            }
+        }
+        for _ in 0..3 {
+            let s = sim.snapshot();
+            let (_, args) = policy.locate(&s, &sim.world, &plan).unwrap();
+            let q = destination(&args);
+            assert_eq!(q.y, f.y);
+            let edge = policy.ocean_move(&s, q).unwrap();
+            for cut in edge.breaks {
+                assert!(cut.y >= f.y);
+                sim.world.set(cut, "air");
+            }
+            assert!(can_return(&sim.world, q, s.feet()));
+            sim.pos = q.bottom_center();
+            sim.tick += 50;
+        }
+        assert!(policy.locate(&sim.snapshot(), &sim.world, &plan).is_none());
     }
 
     #[test]
