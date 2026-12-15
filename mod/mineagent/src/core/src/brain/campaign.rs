@@ -1798,6 +1798,14 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = if ids[0]=="gravel" { "approach_gravel" } else { "approach_bank" };
+            } else if seek_lake && !food_search && exit.is_none() && c.stationary_surveys < 2
+                && ids.as_slice() == ["gravel"]
+                && let Some(moves) = c.forage.gravel_valley(s, w)
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "survey_gravel_valley";
             } else if let Some(p) = (food_search || barren || seek_lake || seek_bank)
                 .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
@@ -1919,7 +1927,7 @@ impl Brain {
         c.last.set("surfaceWalk", surface_walk.is_some());
         // Digging back to daylight isn't a failed survey of a lake.
         if seek_lake && !c.lake_recovery.charged
-            && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel")
+            && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley")
         {
             c.lake_recovery.charged = true;
             c.lake_legs = c.lake_legs.saturating_add(1);
