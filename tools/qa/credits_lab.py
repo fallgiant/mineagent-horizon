@@ -132,7 +132,7 @@ def shutdown(proc, name):
         stop(proc)
 
 
-def run(args):
+def run(args, *, register=None):
     check(args.instance in credits.ISOLATED, "Invalid lab")
     check(args.seconds > 0 and (args.seed is None or 0 < args.seed < 1 << 63),
           "Use positive seconds and an optional positive signed 64-bit seed")
@@ -147,6 +147,8 @@ def run(args):
     else:
         game = trial_directory(args.instance)
     with credits_resume.exclusive(game, args.instance):
+        if register is not None:
+            register(game)
         evidence, resume = credits_resume.prepare(game, args.instance) if args.resume is not None else (game, None)
         with (evidence/"config.json").open("x") as stream:
             json.dump(dict(vars(args), inherited=resume), stream, indent=2)

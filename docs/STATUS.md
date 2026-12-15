@@ -2,6 +2,21 @@
 
 The reference is the December 15 fleet bridge with SHA-256 `ef0e9f4296d986a369d4a38588bd7550b93840ea9dbd46f924f2dff1ecab8ff8`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
+## Completion requires three consecutive unassisted wins
+
+Run [credits_streak.py](../tools/qa/credits_streak.py) on the same pinned build for three consecutive fresh Normal survival worlds. The runner draws each seed independently in the credits lab, registers the new world before launch and rejects duplicate seeds. Each player starts with an empty inventory, commands disabled and no bonus chest. Native survival respawns are permitted. Human input, supplied gear, a selected seed, a resumed world, a timeout, a crash or a failed audit breaks the series. Begin a new series at zero. Never combine wins across series.
+
+Each win requires End entry, observed credits, a matching saved world and player, and clean shutdown. The runner rechecks all three saves after the third win. Retain the full evidence folder and all three world directories. The general survival report counts individual wins and cannot certify a streak. Movement and combat benchmarks remain separate requirements.
+
+Use a bounded visible lab on the private agent desktop. The time limit applies per world. The runner stops at the first failure. Replay evidence with the second command.
+
+```bash
+python3 -B tools/qa/credits_streak.py VERSION --instance mineagent-credits-7 --seconds 14400
+python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/series.jsonl
+```
+
+Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
+
 ## Running the installed build
 
 Run `horizon-multi 5` to open five independent profiles at their title screens. Use `horizon-multi --status` to list responding instances. Each instance has separate saves, trust settings, goals and sockets. Pass `instance` explicitly to tools whenever multiple games are running. A shared online server needs a separate account per player. The launcher reads its build ID from `~/.local/state/horizon-mineagent/native-version`.
