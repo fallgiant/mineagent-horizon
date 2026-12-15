@@ -148,27 +148,41 @@ fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
 // Confirm the same broad water surface along the bearing, then check the
 // sightline from the actual eye. A ridge on the near side can hide it all.
 fn high_coast(s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
-    let dir = target.sub(s.pos).horizontal().normalize();
-    let end = s.pos.add(dir.scale(34.)).block();
-    for drop in 4..=18 {
-        let surface = end.offset(0, -drop - 1, 0);
-        if !water(w, surface) {
-            continue;
+    let delta = target.sub(s.pos).horizontal();
+    let dir = delta.normalize();
+    // The last tree can be well inland. Check farther stretches before
+    // dropping below its elevation. Never extrapolate beyond the goal or
+    // skip a broken near crossing to count the far side as a continuous bay.
+    for start in [10, 20, 30] {
+        let end = start + MIN_WATER;
+        if delta.length() < end as f64 {
+            break;
         }
-        let point = |i: i32| {
-            Vec3::new(
-                s.pos.x + dir.x * i as f64,
-                surface.y as f64 + 0.9,
-                s.pos.z + dir.z * i as f64,
-            )
-        };
-        if (10..=34).all(|i| water(w, point(i).block()) && footprint(w, point(i)))
-            && crate::combat::line_of_sight(w, s.eye(), point(34))
-            && [18, 24, 30]
-                .into_iter()
-                .any(|i| crate::combat::line_of_sight(w, s.eye(), point(i)))
-        {
-            return true;
+        let column = s.pos.add(dir.scale(end as f64)).block();
+        let min_drop = if start == 10 { 4 } else { 0 };
+        for drop in min_drop..=28 {
+            let surface = column.offset(0, -drop - 1, 0);
+            if !water(w, surface) {
+                continue;
+            }
+            let point = |i: i32| {
+                Vec3::new(
+                    s.pos.x + dir.x * i as f64,
+                    surface.y as f64 + 0.9,
+                    s.pos.z + dir.z * i as f64,
+                )
+            };
+            if (10..start).step_by(10).any(|i| water(w, point(i).block())) {
+                continue;
+            }
+            if (start..=end).all(|i| water(w, point(i).block()) && footprint(w, point(i)))
+                && crate::combat::line_of_sight(w, s.eye(), point(end))
+                && [4, 10, 16]
+                    .into_iter()
+                    .any(|offset| crate::combat::line_of_sight(w, s.eye(), point(end - offset)))
+            {
+                return true;
+            }
         }
     }
     false
@@ -287,7 +301,6 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
     };
     let table = s.count("crafting_table") > 0
         || crate::interact::nearest_block(s, w, "crafting_table", 4).is_some();
-    let mut logs = Vec::new();
     let mut species = WOOD.to_vec();
     species.sort_by_key(|wood| {
         std::cmp::Reverse(s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")))
@@ -319,38 +332,100 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
         {
             return Some(job);
         }
-        if gather
-            && !enough_wood(s)
-            && let Some(trunk) = crate::interact::nearest_block(s, w, &log, 3)
-            // Removing the eye-level logs can leave a stump below a gap.
-            // Keep checking upward in the same column for an exposed log
-            // still attached to the crown, without relaxing canopy evidence.
-            && let Some(p) = (0..=3).map(|dy|trunk.offset(0,dy,0)).find(|&p|
-                p.y>=s.feet().y && p.y<=s.feet().y+3
-                && w.block(p).is_some_and(|b|b.id==log && b.breakable())
-                && canopy(w,p,&log)
-                && crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2))
-            && !s
-                .entities
-                .iter()
-                .any(|e| e.alive && e.pos.block().down() == p)
-            && [
-                p.up(),
-                p.offset(1, 0, 0),
-                p.offset(-1, 0, 0),
-                p.offset(0, 0, 1),
-                p.offset(0, 0, -1),
-            ]
-            .into_iter()
-            .all(|q| {
-                w.block(q)
-                    .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == Fluid::None)
-            })
-        {
-            logs.push((log, p));
+    }
+    if !gather || enough_wood(s) {
+        return None;
+    }
+    adjacent_log(s, w)
+}
+
+/// Campaign owns route length, permission and retries. Never take a detour,
+/// dispatch crafting or assume a mine request produced an inventory gain.
+pub(crate) fn reserve_log(s: &Snapshot, w: &dyn BlockView) -> Option<(String, Json)> {
+    if !s.in_world
+        || s.dead
+        || !s.on_ground
+        || s.in_water
+        || s.in_lava
+        || s.on_fire
+        || s.gliding
+        || s.vehicle_id.is_some()
+        || s.vehicle.is_some()
+        || s.screen_open
+        || s.menu.is_some()
+        || !s.pos.is_finite()
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || s.health < 12.
+        || s.food < 10
+        || hazard(s, s.pos)
+        || !dry(w, s.feet())
+        || s.inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|i| i.count > 0 && hull(i.short()))
+        || enough_wood(s)
+        || WOOD
+            .iter()
+            .map(|wood| s.count(&format!("{wood}_planks")) + 4 * s.count(&format!("{wood}_log")))
+            .sum::<u32>()
+            >= 12
+    {
+        return None;
+    }
+    adjacent_log(s, w)
+}
+
+fn adjacent_log(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+    // Inspect one local volume regardless of how many species are supported.
+    // Detached stumps do not hide a still-attached upper log after two cuts.
+    let mut candidates = Vec::new();
+    for y in 0..=3 {
+        for x in -3..=3 {
+            for z in -3..=3 {
+                let p = s.feet().offset(x, y, z);
+                let Some(block) = w.block(p) else { continue };
+                let Some(wood) = block.id.strip_suffix("_log") else {
+                    continue;
+                };
+                if !WOOD.contains(&wood)
+                    || wood == "bamboo"
+                    || !block.breakable()
+                    || block.dangerous
+                    || !crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2)
+                    || !canopy(w, p, &block.id)
+                    || !crate::clear_area::visible_target(w, s.eye(), p)
+                    || s.entities
+                        .iter()
+                        .any(|e| e.alive && e.pos.block().down() == p)
+                    || [
+                        p.up(),
+                        p.offset(1, 0, 0),
+                        p.offset(-1, 0, 0),
+                        p.offset(0, 0, 1),
+                        p.offset(0, 0, -1),
+                    ]
+                    .into_iter()
+                    .any(|q| {
+                        w.block(q)
+                            .is_none_or(|b| b.falls || b.dangerous || b.fluid != Fluid::None)
+                    })
+                {
+                    continue;
+                }
+                let matching = s.count(&format!("{wood}_planks")) + 4 * s.count(&block.id);
+                candidates.push((
+                    std::cmp::Reverse(matching),
+                    p.center().distance_sqr(s.eye()),
+                    block.id,
+                    p,
+                ));
+            }
         }
     }
-    let (log, p) = logs.into_iter().next()?;
+    let (_, _, log, p) = candidates
+        .into_iter()
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))?;
     Some((
         "baritone.mine".into(),
         Json::obj()
@@ -362,6 +437,14 @@ fn prepare(s: &Snapshot, w: &dyn BlockView, gather: bool) -> Option<Step> {
 }
 
 impl Boat {
+    pub(crate) fn needs_reserve(&self) -> bool {
+        self.refusals >= 3 && self.outcome == "supply_unavailable"
+    }
+
+    pub(crate) fn note_reserve(&mut self) {
+        self.gathered = self.gathered.saturating_add(1);
+    }
+
     pub fn active(&self) -> bool {
         self.phase != Phase::Idle
     }
@@ -492,7 +575,7 @@ impl Boat {
     fn near_lookout(&self, s: &Snapshot, target: Vec3) -> bool {
         self.lookout.is_some_and(|(p, goal, until)| {
             s.tick <= until
-                && s.feet().dist_sqr(p) <= 4 * 4
+                && s.feet().dist_sqr(p) <= if self.detours > 0 { 20 * 20 } else { 4 * 4 }
                 && goal.sub(target).horizontal_length() < 1.
         })
     }
@@ -507,6 +590,28 @@ impl Boat {
                 .flatten()
                 .any(|i| i.count > 0 && hull(i.short()))
             && (self.near_lookout(s, target) || high_coast(s, w, target))
+    }
+
+    // Same short dry timber budget on tall cliffs and level beaches.
+    // Walking toward a canopy never authorizes mining it: prepare() must
+    // independently recheck the trunk and its surroundings after arrival.
+    fn timber_step(&mut self, s: &Snapshot, w: &dyn BlockView, origin: BlockPos) -> Option<Step> {
+        if self.detours >= 2 {
+            return None;
+        }
+        let logs: Vec<_> = WOOD
+            .iter()
+            .filter(|wood| **wood != "bamboo")
+            .map(|wood| format!("{wood}_log"))
+            .collect();
+        let ids: Vec<_> = logs.iter().map(String::as_str).collect();
+        let p = self.timber.tree_waypoint(s, w, &ids, 14., None)?;
+        if p.dist_sqr(origin) > 20 * 20 {
+            return None;
+        }
+        let step = walk(s, w, p)?;
+        self.detours += 1;
+        Some(step)
     }
 
     fn remembered(&self, s: &Snapshot, target: Vec3) -> Option<BlockPos> {
@@ -560,8 +665,8 @@ impl Boat {
         }
         self.supply_base.get_or_insert(s.feet());
         if self.remembered(s, target).is_none() && self.can_prepare_above(s, w, target) {
-            // Keep the observation briefly across a small pickup or table
-            // adjustment. Do not chase trees or walk back up to this point.
+            // Keep the observed crossing through two bounded dry timber
+            // legs. Do not navigate back up to the lookout after crafting.
             if !self.near_lookout(s, target) {
                 self.lookout = Some((s.feet(), target, s.tick + 600));
             }
@@ -570,6 +675,13 @@ impl Boat {
                 self.outcome = "coastal_preparation";
                 return self.request(s, step);
             }
+            if gather && let Some(step) = self.timber_step(s, w, self.lookout?.0) {
+                self.outcome = "coastal_timber";
+                return self.request(s, step);
+            }
+            // No timber here. Release travel and allow another sighting
+            // from a different angle rather than walking to the old lookout.
+            self.lookout = None;
             return self.refuse(s, 16);
         }
         let Some(coast) = (if s.in_water || self.shore_walks >= 2 || self.refusals >= 3 {
@@ -593,20 +705,8 @@ impl Boat {
             if let Some(step) = prepare(s, w, gather) {
                 return self.request(s, step);
             }
-            if gather && self.detours < 2 {
-                let logs: Vec<_> = WOOD
-                    .iter()
-                    .filter(|wood| **wood != "bamboo")
-                    .map(|wood| format!("{wood}_log"))
-                    .collect();
-                let ids: Vec<_> = logs.iter().map(String::as_str).collect();
-                if let Some(p) = self.timber.tree_waypoint(s, w, &ids, 14., None)
-                    && p.dist_sqr(coast) <= 20 * 20
-                    && let Some(step) = walk(s, w, p)
-                {
-                    self.detours += 1;
-                    return self.request(s, step);
-                }
+            if gather && let Some(step) = self.timber_step(s, w, coast) {
+                return self.request(s, step);
             }
             self.coast = None;
             return self.refuse(s, 100);
@@ -1219,6 +1319,100 @@ mod tests {
         }
         w.set(trunk.offset(0, 4, 0), "oak_leaves");
         (s, w, target)
+    }
+
+    #[test]
+    fn distant_visible_ocean_retains_a_short_dry_timber_leg_above_a_bare_slope() {
+        // Open terrain descends from a forest margin to a treeless shelf.
+        // Water starts beyond the old 10..34 probe and is invisible from
+        // behind the tree. A sighting must survive the short side trip.
+        let (mut s, mut w, target) = shore(90);
+        s.inventory.clear();
+        s.pos.y = 76.;
+        for x in -13..=5 {
+            for z in -4..=24 {
+                let height = if z <= 1 { 12 } else { (13 - z).max(1) };
+                w.set(BlockPos::new(x, 63, z), "stone");
+                for y in 64..64 + height {
+                    w.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        let trunk = s.feet().offset(-10, 0, 0);
+        for dy in 0..4 {
+            w.set(trunk.offset(0, dy, 0), "acacia_log");
+        }
+        w.set(trunk.offset(0, 4, 0), "acacia_leaves");
+        let mut b = Boat::default();
+        assert!(b.wants(&s, &w, target));
+        let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowWater"), Some(false));
+        let q = BlockPos::new(
+            args.i("x").unwrap() as i32,
+            args.i("y").unwrap() as i32,
+            args.i("z").unwrap() as i32,
+        );
+        assert!(q.dist_sqr(trunk) <= 4);
+        s.pos = q.bottom_center();
+        s.tick += 70;
+        assert!(!high_coast(&s, &w, target));
+        let (action, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(action, "baritone.mine");
+        assert_eq!(args.get("observedAt"), Some(&Json::from(trunk.up().arr())));
+        assert_eq!((b.gathered, b.detours, b.shore_walks), (1, 1, 0));
+        assert!(!b.active());
+        s.tick += 610;
+        assert!(!b.wants(&s, &w, target));
+    }
+
+    #[test]
+    fn reserve_is_local_only_and_preserves_existing_materials() {
+        let (mut s, mut w, _) = shore(10);
+        let p = s.feet().offset(2, 0, 0);
+        w.set(p, "acacia_log");
+        s.inventory.clear();
+        assert!(reserve_log(&s, &w).is_none()); // no canopy
+        w.set(p.up(), "acacia_leaves");
+        let (tool, args) = reserve_log(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.i("quantity"), Some(1));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.get("observedAt"), Some(&Json::from(p.arr())));
+        let mut b = Boat::default();
+        assert!(!b.needs_reserve());
+        for _ in 0..3 {
+            b.refuse(&s, 16);
+        }
+        assert!(b.needs_reserve());
+        b.note_reserve();
+        assert_eq!(
+            (b.gathered, b.preparation, b.detours, b.refusals),
+            (1, 0, 0, 3)
+        );
+        for stock in [
+            vec![Some(Item::new("acacia_boat", 1))],
+            vec![Some(Item::new("oak_log", 3))],
+            vec![
+                Some(Item::new("crafting_table", 1)),
+                Some(Item::new("oak_planks", 5)),
+            ],
+            vec![
+                Some(Item::new("oak_log", 1)),
+                Some(Item::new("birch_log", 1)),
+                Some(Item::new("acacia_log", 1)),
+            ],
+        ] {
+            s.inventory = stock;
+            assert!(reserve_log(&s, &w).is_none());
+        }
+        s.inventory.clear();
+        w.set(p.offset(-1, 0, 0), "stone");
+        w.set(p.offset(-1, 1, 0), "stone");
+        assert!(reserve_log(&s, &w).is_none()); // no mining through a wall
+        s.pos.x = -4.5;
+        assert!(reserve_log(&s, &w).is_none()); // no waypoint or speculative mine
     }
 
     #[test]
