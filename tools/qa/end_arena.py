@@ -147,6 +147,7 @@ def score(epoch, seconds):
              phase=c.get('phase'), steps=c.get('steps'), last=c.get('lastResult'),
              crystals=crystals, dragon=boss, exitSeen=exit_seen,
              target=(combat.get('order') or {}).get('target'), attacks=combat.get('attacks'),
+             targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
              attackState=combat.get('attackState'))
         if not c['active'] or st['screen'] in ('win', 'dead') or elapsed >= seconds:
             success = bool(st['screen'] == 'win' and st['dimension'] == END and c.get('complete')
@@ -184,8 +185,12 @@ def main():
         st = verify(epoch)
         call('agent.campaign_cancel')
         check(call('agent.campaign_status').get('active') is False, 'campaign still running')
-        if st['screen'] in ('dead', 'win'):
-            ctl('respawn' if st['screen'] == 'dead' else 'close')
+        if st['screen'] == 'dead':
+            ctl('respawn')
+        elif st['screen'] == 'win':
+            # An ordinary close bypasses WinScreen.onFinished and thus the
+            # integrated server's return to the overworld.
+            ctl('key', 'esc', 'tap')
         until('playing', lambda: ctl('state'), lambda s: s.get('screen') == 'playing', 30)
         verify(epoch)
         cmd(f'execute in {HOME} run tp @s {X+.5} {Y} {Z+.5}')
