@@ -139,6 +139,40 @@ impl Site {
         }
         v
     }
+    // Check both directions before spending the inventory. A one-way descent
+    // into a basin is no use for carrying ten buckets back to the frame.
+    fn accessible(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        use crate::path::{Goal, PathContext, plan};
+        let mut ctx = PathContext::new(w, &|_| None);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_parkour = false;
+        ctx.allow_water = false;
+        ctx.max_fall = 2;
+        if !plan(&ctx, s.feet(), &Goal::Block(self.bank), 240).complete {
+            return false;
+        }
+        // Project only the planned mould for this dry-route check. Runtime
+        // actions still require observed supports and verified conversions.
+        struct Built<'a>(&'a dyn BlockView, std::collections::HashSet<BlockPos>);
+        impl BlockView for Built<'_> {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                if self.1.contains(&p) {
+                    Some(crate::blocks::classify("cobblestone"))
+                } else {
+                    self.0.block(p)
+                }
+            }
+        }
+        let built = Built(w, self.mould().into_iter().collect());
+        let ctx = PathContext {
+            world: &built,
+            ..ctx
+        };
+        let deck = self.p(1, 2, -2);
+        plan(&ctx, self.bank, &Goal::Block(deck), 320).complete
+            && plan(&ctx, deck, &Goal::Block(self.bank), 320).complete
+    }
     fn clear_site(&self, w: &dyn BlockView) -> bool {
         (-1..=4).all(|x| {
             (-3..=2).all(|z| {
@@ -161,22 +195,25 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
     }
     let f = s.feet();
     let mut banks = vec![];
-    for dx in -9..=9 {
-        for dz in -9..=9 {
-            let p = f.offset(dx, -1, dz);
-            if !source(w, p, false) || !air(w, p.up()) {
-                continue;
-            }
-            for (a, b) in DIR {
-                let bank = p.offset(a, 1, b);
-                if solid(w, bank.down()) && air(w, bank) && air(w, bank.up()) {
-                    banks.push((f.dist_sqr(bank), bank, (a, b)));
+    for dy in [-1, 0, -2, -3, 1] {
+        for dx in -9..=9 {
+            for dz in -9..=9 {
+                let p = f.offset(dx, dy, dz);
+                if !source(w, p, false) || !air(w, p.up()) {
+                    continue;
+                }
+                for (a, b) in DIR {
+                    let bank = p.offset(a, 1, b);
+                    if solid(w, bank.down()) && air(w, bank) && air(w, bank.up()) {
+                        banks.push((f.dist_sqr(bank), bank, (a, b)));
+                    }
                 }
             }
         }
     }
     banks.sort_by_key(|v| v.0);
-    for (_, bank, (a, b)) in banks.into_iter().take(12) {
+    let mut route_checks = 0;
+    'banks: for (_, bank, (a, b)) in banks.into_iter().take(12) {
         let mut pool = vec![];
         for depth in 1..=3 {
             for side in [0, -1, 1, -2, 2, -3, 3] {
@@ -190,16 +227,27 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
             continue;
         }
         for distance in [9, 10, 11] {
-            for shift in [-1, -2, 0, -3] {
-                let base = bank.offset(distance * a + shift * b, 0, distance * b - shift * a);
-                let site = Site {
-                    base,
-                    rear: (a, b),
-                    bank,
-                    pool: pool.clone(),
-                };
-                if site.clear_site(w) {
-                    return Some(site);
+            for height in [0, -1, 1, 2, -2] {
+                for shift in [-1, -2, 0, -3, 1, -4] {
+                    let base =
+                        bank.offset(distance * a + shift * b, height, distance * b - shift * a);
+                    let site = Site {
+                        base,
+                        rear: (a, b),
+                        bank,
+                        pool: pool.clone(),
+                    };
+                    if site.clear_site(w) {
+                        route_checks += 1;
+                        if site.accessible(s, w) {
+                            return Some(site);
+                        }
+                        if route_checks >= 6 {
+                            return None;
+                        }
+                        // Try another rim instead of searching the same obstructed approach.
+                        continue 'banks;
+                    }
                 }
             }
         }
@@ -858,5 +906,25 @@ mod tests {
         );
         assert!(!policy.active());
         assert_eq!(sim.snapshot().count("water_bucket"), 1);
+    }
+
+    #[test]
+    fn hillside_approach_and_raised_worksite_must_be_reachable_both_ways() {
+        let mut sim = fixture((1, 0));
+        for x in -14..=0 {
+            for z in -8..=8 {
+                sim.world.set(BlockPos::new(x, 64, z), "grass_block")
+            }
+        }
+        sim.pos.y = 65.;
+        let site = choose(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!((site.bank.y, site.base.y), (64, 65));
+        assert!(site.accessible(&sim.snapshot(), &sim.world));
+        for z in -40..=40 {
+            for y in 65..=69 {
+                sim.world.set(BlockPos::new(-3, y, z), "stone")
+            }
+        }
+        assert!(!site.accessible(&sim.snapshot(), &sim.world));
     }
 }
