@@ -98,6 +98,54 @@ fn close_pass(s: &Snapshot, site: Site) -> bool {
 }
 
 impl Cycle {
+    // Rank candidate approaches using exactly the same geometry and
+    // clearance as the final on-foot check. No edits before arrival.
+    pub(super) fn lift_site(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        old: Site,
+    ) -> Result<Site, &'static str> {
+        let base = old.stand;
+        let foot = BlockPos::new(0, base.y + 4, 0);
+        let site = Site {
+            stand: base.up().up(),
+            foot,
+            head: foot.offset(-base.x, 0, -base.z),
+            facing: old.facing,
+        };
+        if s.health < 17. || s.food < 16 {
+            return Err("low_reserves");
+        }
+        if s.count("cobblestone") < 2 {
+            return Err("no_blocks");
+        }
+        if !Self::safe_site(s, w, old) {
+            return Err("unsafe_base");
+        }
+        if !geometry(w, site, 0) {
+            return Err("setup_geometry");
+        }
+        if !site.clear(w) {
+            return Err("blocked_cap");
+        }
+        if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 64) {
+            return Err("late_setup");
+        }
+        if let Some(e) = s
+            .entities
+            .iter()
+            .find(|e| e.alive && e.pos.distance(site.head.center()) < 12.)
+        {
+            return Err(match e.short_kind() {
+                "enderman" => "near_enderman",
+                "ender_dragon" => "near_dragon",
+                _ => "near_entity",
+            });
+        }
+        Ok(site)
+    }
+
     pub(super) fn try_lift(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !self.lab
             || !solo(s, true)
@@ -114,28 +162,22 @@ impl Cycle {
         let Some(old) = self.site.filter(|q| q.corner() && q.stand == s.feet()) else {
             return;
         };
-        let base = old.stand;
-        let foot = BlockPos::new(0, base.y + 4, 0);
-        let site = Site {
-            stand: base.up().up(),
-            foot,
-            head: foot.offset(-base.x, 0, -base.z),
-            facing: old.facing,
+        let site = match self.lift_site(s, w, old) {
+            Ok(site) => site,
+            Err(reason) => {
+                // A moving mob may leave during the long approach phase.
+                // Continue ordinary alignment, never wait in place or
+                // start a jump until the entire exclusion zone is clear.
+                self.lift.last_rejection = Some(reason);
+                if s.dragon_phase != Some(2)
+                    || !matches!(reason, "near_entity" | "near_enderman" | "near_dragon")
+                {
+                    self.lift.failure = Some(reason);
+                }
+                return;
+            }
         };
-        if s.health < 17.
-            || s.food < 16
-            || s.count("cobblestone") < 2
-            || !Self::safe_site(s, w, old)
-            || !geometry(w, site, 0)
-            || !site.clear(w)
-            || self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 64)
-            || s.entities
-                .iter()
-                .any(|e| e.alive && e.pos.distance(site.head.center()) < 12.)
-        {
-            self.lift.failure = Some("unsuitable");
-            return;
-        }
+        self.lift.last_rejection = None;
         self.site = Some(site);
         self.lift.started = Some(s.tick);
     }

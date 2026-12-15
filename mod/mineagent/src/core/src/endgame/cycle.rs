@@ -351,6 +351,8 @@ pub(super) struct Cycle {
     next_orbit_probe: u64,
     interrupted: u8,
     centers: u8,
+    fine_prep: Option<u64>,
+    lift_requested: bool,
     placing: Option<Placed>,
     waiting: bool,
     use_tick: u64,
@@ -373,6 +375,7 @@ impl Cycle {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
             .with("elevated", self.lift.report())
+            .with("alignmentPulses", self.centers as u32)
             .with("approachWalks", self.walks)
             .with("hazardInterrupts", self.interrupted)
             .with("arrivalTick", self.arrived)
@@ -749,7 +752,17 @@ impl Cycle {
                 sites.push(site);
             }
         }
-        sites.sort_by_key(|site| (!site.corner(), site.stand.dist_sqr(s.feet())));
+        let prioritize_lift = self.lift_requested
+            && self.lab
+            && self.uses == 0
+            && matches!(s.dragon_phase, Some(2 | 3));
+        sites.sort_by_cached_key(|site| {
+            (
+                !site.corner(),
+                prioritize_lift && site.corner() && self.lift_site(s, w, *site).is_err(),
+                site.stand.dist_sqr(s.feet()),
+            )
+        });
         let mut checked = Vec::new();
         for site in sites {
             // Different corner orientations share a single stance. A
@@ -815,6 +828,7 @@ impl Cycle {
             return None;
         }
         let elevated = supplied && stage.b("suppliedElevatedCycle") == Some(true);
+        self.lift_requested = elevated;
         if self.lift.active() && !elevated {
             self.stop("elevation_permission_lost");
             return None;
@@ -934,7 +948,11 @@ impl Cycle {
         if s.feet() != site.stand || !Self::safe_site(s, w, site) {
             return None;
         }
-        if !s.on_ground || s.vel.horizontal_length() > 0.055 || s.sneaking {
+        let primed = self
+            .fine_prep
+            .take()
+            .is_some_and(|t| t.checked_add(1) == Some(s.tick));
+        if !s.on_ground || s.vel.horizontal_length() > 0.055 || (s.sneaking && !primed) {
             return Some(hold());
         }
         // Navigation may stop on the rear edge of this block. Settle
@@ -960,9 +978,20 @@ impl Cycle {
                     self.stop("corner_alignment");
                     return None;
                 }
-                self.centers += 1;
                 self.status = Some("aligning_corner");
                 let (yaw, _) = look_angles(s.pos, target);
+                // A first simultaneous sneak + forward input can still
+                // coast a full walking step. Establish sneak on a separate
+                // tick before a fine pulse, then coast to rest and recheck.
+                if offset.length() < 0.22 && !primed {
+                    self.fine_prep = Some(s.tick);
+                    return Some(Controls {
+                        yaw: Some(yaw),
+                        sneak: true,
+                        ..hold()
+                    });
+                }
+                self.centers += 1;
                 return Some(Controls {
                     yaw: Some(yaw),
                     forward: 1.,
@@ -978,6 +1007,9 @@ impl Cycle {
                 forward: 1.,
                 ..hold()
             });
+        }
+        if s.sneaking || primed {
+            return Some(hold());
         }
         if !site.survivable(s) {
             self.stop("exposure");
@@ -1952,6 +1984,80 @@ mod tests {
         c.approach(&s, &w).unwrap();
         assert_eq!(c.site.unwrap().stand, s.feet());
         (c, s, w, stage)
+    }
+
+    #[test]
+    fn small_corner_pulses_settle_from_both_sides_of_the_observed_oscillation() {
+        for start in [Vec3::new(0.687, 62., 1.790), Vec3::new(0.758, 62., 1.973)] {
+            let (mut c, mut s, w, stage) = cap_fixture();
+            let site = Site {
+                stand: BlockPos::new(0, 62, 1),
+                foot: BlockPos::new(-2, 63, -2),
+                head: BlockPos::new(-2, 63, -3),
+                facing: "north",
+            };
+            c.site = Some(site);
+            s.pos = start;
+            s.selected = 0;
+            s.entities.push(EntityInfo {
+                kind: "minecraft:enderman".into(),
+                alive: true,
+                pos: Vec3::new(7.33, 64., 2.33),
+                ..Default::default()
+            });
+            let mut sim = crate::sim::Sim::new(w.clone(), s.pos);
+            for _ in 0..12 {
+                let mut input = c.tick(&s, &w, &stage).unwrap();
+                assert!(!input.use_click && !input.jump);
+                if c.status == Some("tracking") {
+                    pick(&mut s, &w, input);
+                    break;
+                }
+                // Reproduce a client which uses the previous pose for
+                // speed. A combined first keypress would go 0.216 blocks.
+                let sneak = input.sneak;
+                input.sneak = s.sneaking;
+                sim.apply(&input);
+                s.sneaking = sneak;
+                s.pos = sim.pos;
+                s.tick += 1;
+            }
+            assert_eq!(c.status, Some("tracking"));
+            assert!(
+                matches!(s.crosshair,Some(Crosshair::Block{pos,face:interact::UP}) if pos==site.foot.down())
+            );
+            assert!(site.survivable(&s) && c.centers <= 2);
+            assert_eq!(c.lift.report().s("lastRejection"), Some("near_enderman"));
+            assert!(!c.lift.active());
+            s.entities.pop();
+            s.tick += 1;
+            c.tick(&s, &w, &stage);
+            assert!(c.lift.active());
+        }
+    }
+
+    #[test]
+    fn supplied_lift_approaches_a_clear_side_without_relaxing_the_exit_check() {
+        let (mut c, s, mut w, stage) = cap_fixture();
+        let first = c.site.unwrap();
+        w.set(first.stand.offset(0, 5, 0), "end_stone");
+        assert_eq!(c.lift_site(&s, &w, first).err(), Some("setup_geometry"));
+        let (tool, _) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let alternative = c.site.unwrap();
+        assert_ne!(alternative.stand, first.stand);
+        assert!(c.lift_site(&s, &w, alternative).is_ok());
+        let mut arrived = s.clone();
+        arrived.pos = alternative.stand.bottom_center();
+        w.set(
+            alternative
+                .stand
+                .offset(alternative.stand.x, 0, alternative.stand.z),
+            "fire",
+        );
+        c.tick(&arrived, &w, &stage);
+        assert!(!c.lift.active());
+        assert_eq!(c.lift.report().s("failure"), Some("setup_geometry"));
     }
 
     #[test]
