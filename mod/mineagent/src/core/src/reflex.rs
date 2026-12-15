@@ -92,6 +92,18 @@ impl Reflexes {
         if self.active == Some(Hazard::Lava) && !s.on_ground && !s.in_water && world.block(s.feet().down()).is_some_and(|b| b.is_lava()) {
             return Some(Hazard::Lava);
         }
+        // A short waterfall over a lava lip can solidify the source before
+        // the swimmer has cleared the edge. Keep moving to the actual bank.
+        if self.active == Some(Hazard::Lava)
+            && let Some(p) = &self.placed_water
+            && self.target == Some(p.pos)
+            && s.tick.saturating_sub(p.tick) < 24
+            && p.pos != s.feet()
+            && s.pos.distance(p.pos.bottom_center()) < 2.0
+            && world.block(p.pos).is_some_and(|b| b.is_water())
+        {
+            return Some(Hazard::Lava);
+        }
         if s.on_fire && !s.in_water {
             return Some(Hazard::Fire);
         }
@@ -203,6 +215,23 @@ impl Reflexes {
                     c.use_click = slot == s.selected as usize && !s.screen_open;
                 } else if let Some(slot) = water_slot(s).filter(|i| *i < 9) {
                     c.select = Some(slot as u8);
+                    // Jump alone can settle just below the fluid climb probe
+                    // at a one-block lip. Pour onto the verified dry bank so
+                    // water reaches us while we continue swimming toward it.
+                    if let Some(p) = self.target
+                        && s.in_lava && p.y == start.y + 1
+                        && p.bottom_center().sub(s.pos).horizontal_length() <= 1.35
+                        && s.eye().y > p.y as f64
+                        && pour_floor(world, p)
+                        && s.eye().distance(p.bottom_center()) <= reach(s)
+                    {
+                        let (yaw,pitch) = look_angles(s.eye(),p.bottom_center());
+                        if matches!(s.crosshair,Some(crate::snapshot::Crosshair::Block{pos,face:[0,1,0]}) if pos==p.down()) {
+                            self.pour(s,slot,p,&mut c);
+                        }
+                        c.yaw=Some(yaw);
+                        c.pitch=Some(pitch);
+                    }
                 }
             }
             Hazard::Fire => {
@@ -687,6 +716,61 @@ mod tests {
             s.inventory[0] = Some(crate::snapshot::Item::new("bucket", 1));
             assert!(r.tick(&s, &w).is_none(), "{block}");
         }
+    }
+
+    #[test]
+    fn shallow_lava_lip_pours_over_bank_then_swims_and_recovers_source() {
+        let (mut s, mut w) = fall_snapshot(0., "water_bucket");
+        // Stalled live position relative to the pool: 0.30 from the wall,
+        // feet 0.587 below the bank. The collision jump never triggered.
+        s.pos = Vec3::new(1.7, 63.413046797, 0.5);
+        s.vel = Vec3::new(0., -0.04, 0.);
+        s.fall_distance = 0.;
+        s.in_lava = true;
+        for x in -1..=1 {
+            for z in -1..=1 {
+                w.set(BlockPos::new(x,63,z),"lava");
+            }
+        }
+        let bank=BlockPos::new(2,64,0);
+        let mut r=Reflexes::new();
+        let aim=r.tick(&s,&w).unwrap();
+        assert_eq!(r.target,Some(bank));
+        assert!(aim.pitch.unwrap()>0. && !aim.use_click && aim.jump && aim.forward>0.);
+        s.crosshair=Some(crate::snapshot::Crosshair::Block{pos:bank.down(),face:[-1,0,0]});
+        assert!(!r.tick(&s,&w).unwrap().use_click);
+        s.crosshair=Some(crate::snapshot::Crosshair::Block{pos:bank.down(),face:[0,1,0]});
+        let pour=r.tick(&s,&w).unwrap();
+        assert!(pour.use_click && pour.jump && pour.sprint && pour.forward>0.);
+        assert!(pour.pitch.unwrap()<90.);
+        s.tick+=1;
+        assert!(!r.tick(&s,&w).unwrap().use_click);
+        s.inventory[0]=Some(crate::snapshot::Item::new("bucket",1));
+        w.set(bank,"water[level=0]");
+        s.in_lava=false;
+        s.in_water=true;
+        s.pos.y=64.05;
+        s.tick+=5;
+        let swim=r.tick(&s,&w).unwrap();
+        assert!(swim.jump && swim.forward>0. && !swim.use_click);
+        s.pos=bank.bottom_center();
+        s.on_ground=true;
+        s.tick+=8;
+        let pickup=r.tick(&s,&w).unwrap();
+        assert!(pickup.use_click && !pickup.jump);
+        assert_eq!(r.active,None);
+    }
+
+    #[test]
+    fn lava_lip_keeps_swimming_without_water_in_nether() {
+        let (mut s,mut w)=fall_snapshot(0.,"water_bucket");
+        s.dimension="minecraft:the_nether".into();
+        s.pos=Vec3::new(0.7,63.4,0.5);
+        s.in_lava=true;
+        w.set(s.feet(),"lava");
+        s.crosshair=Some(crate::snapshot::Crosshair::Block{pos:BlockPos::new(1,63,0),face:[0,1,0]});
+        let c=Reflexes::new().tick(&s,&w).unwrap();
+        assert!(c.jump && c.forward>0. && !c.use_click);
     }
 
     #[test]
