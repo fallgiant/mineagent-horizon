@@ -91,8 +91,6 @@ fn safe(s: &Snapshot) -> bool {
         && s.block_reach >= 3.
         && s.yaw.is_finite()
         && s.vel.horizontal_length() < 0.04
-        && s.day_time.is_some_and(|t| (12000..24000).contains(&t))
-        && s.can_sleep_now == Some(true)
         && !s.entities.iter().any(|e| {
             e.alive
                 && (!e.pos.is_finite()
@@ -335,6 +333,61 @@ pub(crate) fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Jso
     None
 }
 
+// Two carried logs plus one board can cover a bed and a full furnace
+// load. Check the entire chain before converting either log. Only direct
+// bed recipes qualify here, never another string or timber expedition.
+fn sleep_boards(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Json> {
+    if enough_wood(s, 1) || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 5 {
+        return None;
+    }
+    for (slot, stack) in s.inventory.iter().take(36).enumerate() {
+        let Some(log) = stack else { continue };
+        let Some(species) = log.short().strip_suffix("_log") else {
+            continue;
+        };
+        let boards = format!("{species}_planks");
+        let Some(recipe) = workshop::find_recipe(s, &boards).filter(|r| {
+            r.fits_2x2()
+                && r.result_count == 4
+                && r.ingredients.len() == 1
+                && r.ingredients[0].iter().any(|id| normalize(id) == log.id)
+                && r.ingredients[0].iter().all(|id| {
+                    normalize(id) == log.id
+                        || stock(s, id.strip_prefix("minecraft:").unwrap_or(id)) == 0
+                })
+        }) else {
+            continue;
+        };
+        for n in 1..=log.count.min(2) {
+            let mut projected = s.clone();
+            if n == log.count {
+                projected.inventory[slot] = None;
+            } else {
+                projected.inventory[slot].as_mut()?.count -= n;
+            }
+            let space = projected
+                .inventory
+                .iter_mut()
+                .take(36)
+                .find(|v| v.is_none())?;
+            *space = Some(crate::snapshot::Item::new(&boards, 4 * n));
+            if craft(&projected, w, stage)
+                .is_some_and(|job| job.s("item").is_some_and(|id| id.ends_with("_bed")))
+            {
+                return Some(
+                    Json::obj()
+                        .with("item", normalize(&boards))
+                        .with("count", 4 * n)
+                        .with("recipeId", recipe.id.as_str())
+                        .with("autoCraftingTable", false)
+                        .with("closeAfter", true),
+                );
+            }
+        }
+    }
+    None
+}
+
 impl BedSupply {
     pub(super) fn report(&self) -> Json {
         Json::obj()
@@ -385,7 +438,17 @@ impl BedSupply {
         stage: &Json,
         enabled: bool,
     ) -> Option<Step> {
+        let night = s.day_time.is_some_and(|t| (12000..24000).contains(&t))
+            && s.can_sleep_now == Some(true);
+        // A short, healthy late-day pause can fund a portable bed before
+        // monsters spawn. Never hold the player here waiting for night.
+        let dusk = s.day_time.is_some_and(|t| (10500..13000).contains(&t))
+            && s.can_sleep_now == Some(false)
+            && s.health >= 18.
+            && s.food >= 18
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 5;
         if !enabled
+            || !(night || dusk)
             || stage.s("goal") != Some("credits")
             || stage.b("freshWorld") != Some(true)
             || !stage.b("allowPlace").unwrap_or(true)
@@ -395,7 +458,8 @@ impl BedSupply {
             return None;
         }
         // Let Rest's bounded scan retry after a miss before releasing movement.
-        if self.clicks > 0
+        if night
+            && self.clicks > 0
             && s.tick.saturating_sub(self.since) <= 24
             && (self.pending.is_some() || self.status == Some("placed"))
         {
@@ -432,6 +496,10 @@ impl BedSupply {
         // usable bed on sleep once collecting End supplies. A straw bed
         // or unknown modded variant cannot take its place in the cycle.
         let beds = portable(s);
+        if dusk && (beds > 0 || self.pending.is_some() || self.aim.is_some()) {
+            self.aim = None;
+            return None;
+        }
         let reserve =
             stage.b("endBeds") != Some(false) && beds <= TARGET && s.count("ender_eye") >= 12;
         if bed.is_some()
@@ -450,14 +518,20 @@ impl BedSupply {
         }
         if bed.is_none()
             && (self.crafts >= 6
-                || !enough_wood(s, 1)
+                || (!enough_wood(s, 1)
+                    && !s
+                        .inventory
+                        .iter()
+                        .take(36)
+                        .flatten()
+                        .any(|i| i.short().ends_with("_log")))
                 || !s
                     .inventory
                     .iter()
                     .take(36)
                     .flatten()
                     .any(|i| i.short().ends_with("_wool") && stock(s, i.short()) >= 3)
-                    && stock(s, "white_wool") + stock(s, "string") / 4 < 3)
+                    && (dusk || stock(s, "white_wool") + stock(s, "string") / 4 < 3))
         {
             return None;
         }
@@ -474,7 +548,8 @@ impl BedSupply {
             self.retry = s.tick + 100;
             return None;
         }
-        let Some(place) = site(s, w) else {
+        let place = if night { site(s, w) } else { None };
+        if night && place.is_none() {
             self.aim = None;
             self.retry = s.tick + 60;
             return None;
@@ -497,7 +572,12 @@ impl BedSupply {
         let Some(bed) = bed.filter(|_| spare.is_none()) else {
             self.aim = None;
             self.retry = s.tick + 60;
-            let args = spare.or_else(|| craft(s, w, stage))?;
+            let args = spare
+                .or_else(|| {
+                    craft(s, w, stage)
+                        .filter(|job| !dusk || job.s("item").is_some_and(|id| id.ends_with("_bed")))
+                })
+                .or_else(|| sleep_boards(s, w, stage))?;
             // A rejected workshop handoff can leave exactly the same kit.
             // Do not start that job again from another nearby stance.
             let output = args.s("item")?;
@@ -518,6 +598,7 @@ impl BedSupply {
             self.crafts += 1;
             return Some(Step::Tool("crafting.craft", args));
         };
+        let place = place?;
         let (target, start) = *self.aim.get_or_insert((place, s.tick));
         if target != place || s.tick.saturating_sub(start) > 10 {
             self.aim = None;
@@ -607,6 +688,77 @@ mod tests {
                 .collect(),
             },
         ]);
+    }
+
+    #[test]
+    fn dusk_converts_only_funded_logs_then_carries_bed_until_sleep_is_allowed() {
+        let (mut s, w, plan) = fixture();
+        supplies(&mut s);
+        s.inventory[0] = Some(Item::new("white_wool", 3));
+        s.inventory[3] = Some(Item::new("oak_planks", 1));
+        s.inventory[5] = Some(Item::new("shield", 1));
+        s.inventory[6] = Some(Item::new("stick", 2));
+        s.inventory[7] = Some(Item::new("oak_log", 2));
+        std::sync::Arc::make_mut(&mut s.recipes).push(RecipeInfo {
+            id: "oak_boards".into(),
+            result: normalize("oak_planks"),
+            result_count: 4,
+            width: 1,
+            height: 1,
+            ingredients: vec![vec![normalize("oak_log"), normalize("stripped_oak_log")]],
+        });
+        s.day_time = Some(11100);
+        s.can_sleep_now = Some(false);
+        for (index, item) in [
+            (7, Some(Item::new("oak_log", 1))),
+            (4, None),
+            (0, Some(Item::new("white_wool", 2))),
+        ] {
+            let mut short = s.clone();
+            short.inventory[index] = item;
+            assert!(BedSupply::default().tick(&short, &w, &plan, true).is_none());
+        }
+        let mut b = BedSupply::default();
+        let Some(Step::Tool("crafting.craft", job)) = b.tick(&s, &w, &plan, true) else {
+            panic!()
+        };
+        assert_eq!(job.s("recipeId"), Some("oak_boards"));
+        assert_eq!(job.i("count"), Some(8));
+        s.tick += 5;
+        s.inventory[7] = None;
+        s.inventory[3] = Some(Item::new("oak_planks", 9));
+        let Some(Step::Tool("crafting.craft", job)) = b.tick(&s, &w, &plan, true) else {
+            panic!()
+        };
+        assert_eq!(job.s("recipeId"), Some("white_bed"));
+        s.tick += 5;
+        s.inventory[0] = Some(Item::new("white_bed", 1));
+        s.inventory[3] = Some(Item::new("oak_planks", 6));
+        assert!(b.tick(&s, &w, &plan, true).is_none());
+        assert_eq!(b.clicks, 0);
+        s.day_time = Some(13000);
+        s.can_sleep_now = Some(true);
+        assert!(matches!(b.tick(&s, &w, &plan, true), Some(Step::Input(_))));
+    }
+
+    #[test]
+    fn no_early_craft_when_time_is_stale_or_health_or_hunger_low() {
+        let (mut s, w, plan) = fixture();
+        supplies(&mut s);
+        s.inventory[0] = Some(Item::new("white_wool", 3));
+        for (time, sleep, health, food) in [
+            (None, Some(false), 20., 20),
+            (Some(11000), None, 20., 20),
+            (Some(11000), Some(false), 16., 20),
+            (Some(11000), Some(false), 20., 16),
+            (Some(6000), Some(false), 20., 20),
+        ] {
+            s.day_time = time;
+            s.can_sleep_now = sleep;
+            s.health = health;
+            s.food = food;
+            assert!(BedSupply::default().tick(&s, &w, &plan, true).is_none());
+        }
     }
 
     #[test]
