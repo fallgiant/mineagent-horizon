@@ -62,6 +62,26 @@ fn water_ray(eye: Vec3, w: &dyn BlockView, water: BlockPos, reach: f64) -> Optio
     Some(point)
 }
 
+// The current can move the player between aim and use. A ray that
+// still hits the owned source is valid even if it misses the exact center.
+fn aimed(s: &Snapshot, w: &dyn BlockView, water: BlockPos, reach: f64) -> bool {
+    let view = view_vector(s.yaw, s.pitch);
+    for i in 0..=(reach * 32.) as i32 {
+        let point = s.eye().add(view.scale(i as f64 / 32.));
+        let cell = point.block();
+        if cell == water {
+            if point.y < water.y as f64 + 0.84 {
+                return source(w, water, true);
+            }
+            continue;
+        }
+        if !w.block(cell).is_some_and(|b| b.is_air() || matches!(b.fluid, Fluid::Water { source: false, .. })) {
+            return false;
+        }
+    }
+    false
+}
+
 fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
     safe_floor(w, p.down()) && clear(w, p) && clear(w, p.up())
 }
@@ -263,7 +283,7 @@ impl Run {
                 if !source(w, bank, true) || s.count("water_bucket") >= self.filled || !carried(s, "bucket") {
                     return (s.tick - t < 24).then(wait);
                 }
-                if s.tick - t < 32 && (s.tick - t < 15 || !w.block(p).is_some_and(|b| b.id == "obsidian")) {
+                if s.tick - t < 21 && (s.tick - t < 10 || !w.block(p).is_some_and(|b| b.id == "obsidian")) {
                     return Some(wait());
                 }
                 self.recovering = true;
@@ -309,7 +329,7 @@ impl Run {
         }
         let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
         let point = water_ray(s.eye(), w, water, reach)?;
-        if view_vector(s.yaw, s.pitch).dot(point.sub(s.eye()).normalize()) < 0.99995 {
+        if !aimed(s, w, water, reach) {
             return Some(("player.look".into(), Json::obj().with("x", point.x).with("y", point.y).with("z", point.z)));
         }
         if matches!(s.crosshair, Some(Crosshair::Entity { .. })) {
@@ -384,8 +404,7 @@ mod tests {
                     0 | 2 => {
                         assert!(held(&s, "bucket"));
                         let q = if clicks == 0 { spring } else { bank };
-                        let pt = water_ray(s.eye(), &sim.world, q, 4.5).unwrap();
-                        assert!(view_vector(s.yaw, s.pitch).dot(pt.sub(s.eye()).normalize()) > 0.9999);
+                        assert!(aimed(&s, &sim.world, q, 4.5));
                         sim.world.set(q, "air");
                         sim.give(sim.selected as usize, "water_bucket", 1);
                         if clicks == 2 {
@@ -480,5 +499,22 @@ mod tests {
         .into();
         let plan = crate::progression::plan(&s, &sim.world, &EventStore::new("test".into()), &goal());
         assert_eq!(plan.get("next").unwrap().get("arguments").unwrap().s("item"), Some("minecraft:bucket"), "{plan}");
+    }
+
+    #[test]
+    fn pickup_accepts_off_center_source_ray_before_current_pushes_out_of_reach() {
+        let sim = setup();
+        let mut s = sim.snapshot();
+        let mut w = sim.world;
+        let bank = BlockPos::new(2, 64, 0);
+        w.set(bank, "water[level=0]");
+        s.yaw = -90.;
+        s.pitch = 38.99;
+        s.pos.x -= 0.08;
+        assert!(aimed(&s, &w, bank, 4.5));
+        s.pitch = 23.51;
+        assert!(aimed(&s, &w, bank, 4.5));
+        w.set(BlockPos::new(1, 65, 0), "lava");
+        assert!(!aimed(&s, &w, bank, 4.5));
     }
 }
