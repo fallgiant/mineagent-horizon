@@ -85,6 +85,15 @@ pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -
     if !s.on_ground || s.in_water {
         return false;
     }
+    // Reserve the next full-speed stride plus braking room before
+    // the sneak limit (0.8 from block center). Shorten the stride for
+    // knockback or a large sideways error, even if the edge is far away.
+    let outward = s.vel.dot(delta).max(0.0);
+    let brake = along >= 0.36 || along + outward >= 0.53 || s.vel.horizontal_length() > 0.32;
+    let drop = s.eye().y - m.from.y as f64 + 0.52;
+    // Pre-aim before reaching the edge so that the live crosshair can
+    // already confirm the intended face on the first legal click tick.
+    let aim_edge = (along - 0.5 + outward).clamp(0.215, 0.273);
     if straight && side.horizontal_length() < 0.145 && s.vel.horizontal_length() <= 0.32 {
         // Back and left/right cancel the lateral component at 45°. Keep
         // the same yaw while extending the bridge. The side hit travels
@@ -93,11 +102,8 @@ pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -
         c.yaw = Some(wrap_degrees(yaw_of(delta.scale(-1.0)) - strafe * 45.0));
         c.forward = -1.0;
         c.strafe = strafe;
-        let outward = s.vel.dot(delta).max(0.0);
-        c.sneak = along >= 0.29 || along + outward >= 0.42;
-        let edge = (along - 0.5).clamp(0.08, 0.29);
-        let drop = s.eye().y - m.from.y as f64 + 0.52;
-        c.pitch = Some(drop.atan2(edge * std::f64::consts::SQRT_2).to_degrees() as f32);
+        c.sneak = brake;
+        c.pitch = Some(drop.atan2(aim_edge * std::f64::consts::SQRT_2).to_degrees() as f32);
         return along >= 0.58
             && matches!(s.crosshair, Some(Crosshair::Block {pos, face})
             if pos == m.from.down() && face == [m.to.x-m.from.x, 0, m.to.z-m.from.z]);
@@ -105,11 +111,10 @@ pub(super) fn bridge(s: &Snapshot, m: &Move, c: &mut Controls, straight: bool) -
     if along < 0.58 || side.horizontal_length() > 0.38 {
         // Uncrouch only for the supported portion of the stride. Leave
         // room for residual momentum and a full keyboard tick of latency.
-        let next = offset.add(s.vel.scale(1.5));
-        c.sneak = along >= 0.20 || next.dot(delta) >= 0.34 || s.vel.horizontal_length() > 0.24 || side.horizontal_length() > 0.44;
-        let toward = delta.scale(0.65 - along).sub(side);
+        c.sneak = brake || side.horizontal_length() > 0.44;
+        let toward = delta.scale(0.72 - along).sub(side).normalize();
         c.yaw = Some(yaw_of(toward.scale(-1.0)));
-        c.pitch = Some(85.0);
+        c.pitch = Some(drop.atan2(aim_edge / toward.dot(delta).max(0.5)).to_degrees() as f32);
         c.forward = -1.0;
         return false;
     }

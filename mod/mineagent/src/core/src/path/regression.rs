@@ -370,7 +370,8 @@ fn scaffold_trial(destination: P) {
     assert_eq!(nav.blocks_placed, n as u64);
     assert_eq!(sim.placed, n as u64);
     assert_eq!(nav.replans, 1);
-    assert!(sim.tick <= (n * 14) as u64, "slow bridge {} ticks for {n} blocks", sim.tick);
+    let ticks_per_block = if destination.y > 64 { 12 } else { 9 };
+    assert!(sim.tick <= (n * ticks_per_block) as u64, "slow route {} ticks for {n} blocks", sim.tick);
 }
 #[test]
 fn fast_diagonal_bridges_all_quadrants() {
@@ -561,5 +562,32 @@ fn straight_back_strafe_has_no_sideways_component_and_falls_back_on_drift() {
         let mut drift = Controls::idle();
         assert!(!super::precision::bridge(&s, &nav.moves[0], &mut drift, true));
         assert!(drift.sneak && drift.strafe == 0.);
+    }
+}
+
+#[test]
+fn rejected_bridge_clicks_keep_the_player_on_the_original_ledge() {
+    let mut world = GridWorld::flat();
+    world.ground = 62;
+    world.set(p(0, 0).down(), "stone");
+    for target in [p(6, 0), p(-6, 0), p(3, 3), p(-3, -3)] {
+        let mut sim = Sim::new(world.clone(), p(0, 0).bottom_center());
+        sim.give(0, "cobblestone", 6);
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(target), NavSettings { max_fall: 0, ..walk_only_with_place() });
+        let mut clicks = 0;
+        for _ in 0..50 {
+            let mut c = nav.tick(&sim.snapshot(), &sim.world);
+            if c.use_click {
+                assert!(c.sneak);
+                clicks += 1;
+                c.use_click = false;
+            }
+            sim.apply(&c);
+            assert!(sim.pos.y >= 63.99);
+        }
+        assert!(clicks > 1);
+        assert_eq!(nav.blocks_placed, 0);
+        assert_eq!(nav.index, 0);
     }
 }
