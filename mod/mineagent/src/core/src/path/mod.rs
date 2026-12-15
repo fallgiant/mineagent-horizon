@@ -7,6 +7,7 @@ pub mod astar;
 pub mod executor;
 pub mod goals;
 pub mod moves;
+mod policy;
 
 pub use astar::{plan, PlanResult};
 pub use goals::Goal;
@@ -46,3 +47,6 @@ pub mod cost {
     pub const PLACE_ONE_BLOCK: f64 = 20.0;
     pub const BREAK_ADDITIONAL: f64 = 2.0;
 }
+
+#[cfg(test)]
+mod regression;

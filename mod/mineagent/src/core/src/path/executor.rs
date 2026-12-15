@@ -3,14 +3,15 @@
 //! watches its own progress, re-plans when knocked off the path or stuck, and continues
 //! segment by segment until the goal is reached.
 
-use super::astar::{plan, PlanResult};
+use super::astar::{plan_with, PlanResult};
+use super::policy::{Danger, FailedEdge, Policy};
 use super::goals::Goal;
 use super::moves::{Move, MoveKind, PathContext, Region};
 use crate::blocks::{BlockInfo, BlockView};
 use crate::geom::{approach_angle, look_angles, yaw_of, BlockPos, Vec3};
 use crate::inventory;
 use crate::json::Json;
-use crate::snapshot::{Controls, Snapshot};
+use crate::snapshot::{Controls, Crosshair, Snapshot};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavState {
@@ -26,6 +27,13 @@ pub struct NavSettings {
     pub allow_place: bool,
     pub allow_parkour: bool,
     pub allow_sprint: bool,
+    pub allow_water: bool,
+    /// Maximum permitted dry drop in blocks. Capped at three.
+    pub max_fall: i32,
+    /// Cost routes near hostile mobs more heavily, especially at low health.
+    pub avoid_hostiles: bool,
+    /// Leave at least this many throwaway blocks for emergency shelter.
+    pub scaffold_reserve: u32,
     pub max_nodes: usize,
     pub no_break: Vec<Region>,
     /// Give up after this many re-plans without getting closer.
@@ -39,6 +47,10 @@ impl Default for NavSettings {
             allow_place: true,
             allow_parkour: true,
             allow_sprint: true,
+            allow_water: true,
+            max_fall: 3,
+            avoid_hostiles: true,
+            scaffold_reserve: 0,
             max_nodes: 40_000,
             no_break: Vec::new(),
             max_fruitless_replans: 6,
@@ -66,6 +78,10 @@ pub struct Navigator {
     pub blocks_broken: u64,
     pub blocks_placed: u64,
     pub last_reason: Option<String>,
+    failed_edges: Vec<FailedEdge>,
+    planned_danger: Vec<Danger>,
+    planned_at: u64,
+    dimension: Option<String>,
 }
 
 impl Default for Navigator {
@@ -88,6 +104,10 @@ impl Default for Navigator {
             blocks_broken: 0,
             blocks_placed: 0,
             last_reason: None,
+            failed_edges: Vec::new(),
+            planned_danger: Vec::new(),
+            planned_at: 0,
+            dimension: None,
         }
     }
 }
@@ -128,6 +148,12 @@ impl Navigator {
             .with("index", self.index)
             .with("segmentComplete", self.segment_complete)
             .with("replans", self.replans)
+            .with("avoidedEdges", self.failed_edges.len())
+            .with("nearbyThreats", self.planned_danger.len())
+            .with("scaffoldReserve", self.settings.scaffold_reserve)
+            .with("allowWater", self.settings.allow_water)
+            .with("maxFall", self.settings.max_fall.clamp(0,3))
+            .with("avoidHostiles", self.settings.avoid_hostiles)
             .with("blocksBroken", self.blocks_broken)
             .with("blocksPlaced", self.blocks_placed)
             .with("next", self.moves.get(self.index).map(|m| Json::obj().with("kind", m.kind.name()).with("to", m.to.arr())))
@@ -150,21 +176,47 @@ impl Navigator {
         feet
     }
 
-    fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
-        let Some(goal) = self.goal.clone() else { return };
-        let start = self.supported_position(s, world);
-        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
-        let mut ctx = PathContext::new(world, &bt);
+    fn context<'a>(&self, s: &Snapshot, world: &'a dyn BlockView,
+        bt: &'a dyn Fn(&BlockInfo) -> Option<f64>) -> PathContext<'a> {
+        let mut ctx = PathContext::new(world, bt);
         ctx.allow_break = self.settings.allow_break;
         ctx.allow_place = self.settings.allow_place;
         ctx.allow_parkour = self.settings.allow_parkour;
         ctx.allow_sprint = self.settings.allow_sprint && s.food > 6;
-        ctx.throwaway = if self.settings.allow_place { inventory::throwaway_count(s) } else { 0 };
+        ctx.allow_water = self.settings.allow_water;
+        ctx.max_fall = self.settings.max_fall.clamp(0,3);
+        ctx.throwaway = if self.settings.allow_place {
+            inventory::throwaway_count(s).saturating_sub(self.settings.scaffold_reserve)
+        } else { 0 };
         ctx.no_break = self.settings.no_break.clone();
-        let result: PlanResult = plan(&ctx, start, &goal, self.settings.max_nodes);
+        ctx
+    }
+
+    fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
+        let Some(goal) = self.goal.clone() else { return };
+        let start = self.supported_position(s, world);
+        self.failed_edges.retain(|e| e.until > s.tick);
+        if reason == "stuck" && let Some(m) = self.moves.get(self.index) {
+            // Direction- and move-specific: a failed jump doesn't prohibit
+            // bridging the same gap or approaching it from another side.
+            if self.failed_edges.len() >= 16 { self.failed_edges.remove(0); }
+            self.failed_edges.push(FailedEdge {
+                from: m.from, to: m.to, kind: m.kind, until: s.tick.saturating_add(200)
+            });
+        }
+        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
+        let ctx = self.context(s, world, &bt);
+        self.planned_at = s.tick;
+        self.planned_danger = if self.settings.avoid_hostiles { Danger::nearby(s) } else { Vec::new() };
+        let reserve = s.max_air * 2 / 5;
+        let policy = Policy {
+            failed: &self.failed_edges, mobs: &self.planned_danger,
+            breath: (s.max_air > 0 && !s.creative).then_some(((s.air - reserve).max(0), s.max_air - reserve)),
+        };
+        let result: PlanResult = plan_with(&ctx, start, &goal, self.settings.max_nodes, &policy);
         self.replans += 1;
         self.last_reason = Some(reason.to_string());
-        self.last_plan = Some(result.summary().with("reason", reason).with("start", start.arr()));
+        self.last_plan = Some(result.summary().with("searchReason", result.reason).with("reason", reason).with("start", start.arr()));
         let h = result.end().map(|e| goal.heuristic(e)).unwrap_or(f64::INFINITY);
         if h + 1.0 < self.best_h {
             self.best_h = h;
@@ -227,6 +279,13 @@ impl Navigator {
         if self.state != NavState::Moving {
             return Controls::idle();
         }
+        // Never continue a route into another world or across respawn.
+        let initial_dimension = self.dimension.get_or_insert_with(|| s.dimension.clone());
+        if !s.in_world || s.dead || *initial_dimension != s.dimension {
+            self.stop();
+            self.state = NavState::Failed("world_changed".into());
+            return Controls::idle();
+        }
         self.observe_block(s, world);
         let Some(goal) = self.goal.clone() else {
             self.state = NavState::Idle;
@@ -257,6 +316,26 @@ impl Navigator {
             return self.tick(s, world);
         }
         let m = self.moves[self.index].clone();
+        let bt = |b: &BlockInfo| inventory::best_break_ticks(s, b);
+        let ctx = self.context(s, world, &bt);
+        // Recheck before a commitment. A mid-air parkour or fall cannot be
+        // safely cancelled, but ground movement and digging can be stopped.
+        let committed = !s.on_ground && matches!(m.kind, MoveKind::Fall | MoveKind::Parkour | MoveKind::Descend);
+        if !committed && !ctx.valid_step(&m) {
+            self.replan(s, world, "terrain_changed");
+            return Controls { active: true, sneak: s.on_ground, ..Controls::idle() };
+        }
+        if self.settings.avoid_hostiles && s.on_ground && s.tick.saturating_sub(self.planned_at) >= 15
+            && s.tick % 5 == 0 && !s.entities.is_empty() && !matches!(m.kind, MoveKind::Bridge | MoveKind::Pillar)
+        {
+            let mobs = Danger::nearby(s);
+            let old = Policy { mobs: &self.planned_danger, ..Default::default() };
+            let new = Policy { mobs: &mobs, ..Default::default() };
+            if self.moves[self.index..].iter().take(5).any(|step| new.risk(step.to) > old.risk(step.to) + 12.0) {
+                self.replan(s, world, "hostile_on_route");
+                return Controls { active: true, sneak: true, ..Controls::idle() };
+            }
+        }
         // Off the path: neither at the move's start, its end, nor between them.
         let near_from = horiz_dist(s.pos, m.from) < 1.6 && (s.pos.y - m.from.y as f64).abs() < 2.5;
         let near_to = horiz_dist(s.pos, m.to) < 1.6 && (s.pos.y - m.to.y as f64).abs() < 3.5;
@@ -322,6 +401,13 @@ impl Navigator {
         c.pitch = Some(pitch);
         // Keep still while digging; sneak at edges so we don't walk off.
         c.sneak = !s.in_water;
+        // A host crosshair sample may still point at the previous block
+        // while the view turns. In particular never mine our own support
+        // when aiming at the next step of a downwards staircase.
+        if matches!(s.crosshair, Some(Crosshair::Block {pos, ..}) if pos != b)
+            || matches!(s.crosshair, Some(Crosshair::Entity {..})) {
+            return;
+        }
         c.attack_hold = true;
         self.pending_block = Some(Phase::Break(b));
     }
@@ -408,7 +494,7 @@ fn horiz_dist(p: Vec3, b: BlockPos) -> f64 {
 pub fn standing_pos(s: &Snapshot, world: &dyn BlockView) -> BlockPos {
     let f = s.feet();
     if world.block(f).is_some_and(|b| b.collision > 0.0 && !b.passable() && b.collision < 1.0 && s.pos.y - f.y as f64 > 0.0) {
-        return f;
+        return f.up();
     }
     f
 }
@@ -422,22 +508,24 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
     c.pitch = Some(if m.kind == MoveKind::Downward { 90.0 } else { 15.0 });
     let aligned = (crate::geom::wrap_degrees(want_yaw - s.yaw)).abs() < 45.0;
     if horizontal > 0.15 {
-        c.forward = if aligned { 1.0 } else { 0.3 };
+        // Rotate in place before committing. Fractional forward input is
+        // still a full key press on a digital keyboard.
+        c.forward = if aligned { 1.0 } else { 0.0 };
     }
     c.sprint = m.sprint && aligned && horizontal > 1.0 && s.food > 6 && !s.in_water;
     match m.kind {
         MoveKind::Ascend => {
-            c.jump = s.on_ground && horizontal < 1.3 || s.in_water;
+            c.jump = s.on_ground && aligned && horizontal < 1.3 || s.in_water;
         }
         MoveKind::Parkour => {
-            c.sprint = true;
+            c.sprint = m.sprint && aligned && s.food > 6;
             // Jump at the edge of the take-off block.
             let along = s.pos.sub(m.from.bottom_center()).dot(Vec3::new(
                 (m.to.x - m.from.x).signum() as f64,
                 0.0,
                 (m.to.z - m.from.z).signum() as f64,
             ));
-            c.jump = s.on_ground && along > 0.2;
+            c.jump = s.on_ground && aligned && along > 0.2;
         }
         MoveKind::Pillar | MoveKind::Climb if m.to.y > m.from.y => {
             c.jump = true;
@@ -461,7 +549,7 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
         }
         _ => {
             // Bump over small obstacles (stairs/slabs) and keep afloat.
-            let ahead = s.feet().offset((to.x.signum()) as i32, 0, (to.z.signum()) as i32);
+            let ahead = m.to;
             if s.on_ground && world.block(ahead).is_some_and(|b| b.collision > 0.0 && b.collision <= 1.0 && !b.passable()) && horizontal < 1.2 {
                 c.jump = true;
             }

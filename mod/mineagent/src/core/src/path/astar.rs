@@ -3,6 +3,7 @@
 //! end of a segment, and the executor re-plans from there.
 
 use super::goals::Goal;
+use super::policy::{Policy, SearchWorld};
 use super::moves::{Move, PathContext};
 use crate::geom::BlockPos;
 use crate::json::Json;
@@ -28,6 +29,8 @@ impl PlanResult {
         Json::obj()
             .with("moves", self.moves.len())
             .with("complete", self.complete)
+            .with("scaffolds", self.moves.iter().filter(|m| m.place.is_some()).count())
+            .with("digCells", self.moves.iter().map(|m| m.breaks.len()).sum::<usize>())
             .with("cost", (self.cost * 10.0).round() / 10.0)
             .with("expanded", self.expanded)
             .with("reason", self.reason)
@@ -39,13 +42,13 @@ impl PlanResult {
 struct Open {
     f: f64,
     g: f64,
-    pos: BlockPos,
+    index: usize,
 }
 impl Eq for Open {}
 impl Ord for Open {
     fn cmp(&self, o: &Self) -> Ordering {
         // Min-heap on f, then prefer larger g (deeper) on ties.
-        o.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal).then(self.g.partial_cmp(&o.g).unwrap_or(Ordering::Equal))
+        o.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal).then(self.g.partial_cmp(&o.g).unwrap_or(Ordering::Equal)).then(o.index.cmp(&self.index))
     }
 }
 impl PartialOrd for Open {
@@ -54,76 +57,98 @@ impl PartialOrd for Open {
     }
 }
 
+// Keep alternative arrivals when the cheaper route uses more resources.
+// Immutable parent indices avoid a later relaxation rewriting the history of
+// a descendant that was planned with a different scaffold or air budget.
 struct Node {
+    pos: BlockPos,
     g: f64,
-    parent: Option<(BlockPos, Move)>,
+    parent: Option<(usize, Move)>,
+    placed: u32,
+    breath: i32,
+    dominated: bool,
 }
 
 const COEFFICIENTS: [f64; 7] = [1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0];
-/// A partial path must make at least this much straight-line progress (Baritone's MIN_DIST_PATH).
-const MIN_DIST: f64 = 5.0;
+const MIN_DIST_SQR: i64 = 25;
 
 pub fn plan(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nodes: usize) -> PlanResult {
+    plan_with(ctx, start, goal, max_nodes, &Policy::default())
+}
+
+pub(super) fn plan_with(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nodes: usize, policy: &Policy) -> PlanResult {
+    let world = SearchWorld { source: ctx.world, cells: Default::default() };
+    let ctx = PathContext { world: &world, ..ctx.clone() };
     let mut open = BinaryHeap::new();
-    let mut nodes: HashMap<BlockPos, Node> = HashMap::new();
+    let mut labels: HashMap<BlockPos, Vec<usize>> = HashMap::new();
     let h0 = goal.heuristic(start);
-    nodes.insert(start, Node { g: 0.0, parent: None });
-    open.push(Open { f: h0, g: 0.0, pos: start });
-    let mut best: [(f64, Option<BlockPos>); 7] = [(f64::INFINITY, None); 7];
+    let mut nodes = vec![Node { pos: start, g: 0.0, parent: None, placed: 0, breath: policy.breath.map_or(0, |(b, _)| b), dominated: false }];
+    labels.insert(start, vec![0]);
+    open.push(Open { f: h0, g: 0.0, index: 0 });
+    let mut best = [(h0, None); COEFFICIENTS.len()];
+    let mut short = (h0, None);
     let mut expanded = 0usize;
     let mut buf = Vec::with_capacity(32);
-    while let Some(Open { g, pos, .. }) = open.pop() {
-        let known = nodes.get(&pos).map(|n| n.g).unwrap_or(f64::INFINITY);
-        if g > known + 1e-9 {
-            continue;
-        }
+    let mut reason = "no_path";
+    while let Some(Open { g, index, .. }) = open.pop() {
+        let node = &nodes[index];
+        if node.dominated { continue; }
+        let pos = node.pos;
         if goal.is_in_goal(pos) {
-            return finish(&nodes, start, pos, true, expanded, "complete");
-        }
-        expanded += 1;
-        if expanded > max_nodes {
-            break;
+            return finish(&nodes, index, true, expanded, "complete");
         }
         let h = goal.heuristic(pos);
-        let dist = ((pos.dist_sqr(start)) as f64).sqrt();
-        for (i, c) in COEFFICIENTS.iter().enumerate() {
-            let score = h + g / c;
-            if score < best[i].0 && (dist > MIN_DIST || best[i].1.is_none()) {
-                best[i] = (score, Some(pos));
+        if pos.dist_sqr(start) > MIN_DIST_SQR {
+            for (i, c) in COEFFICIENTS.iter().enumerate() {
+                let score = h + g / c;
+                if score < best[i].0 { best[i] = (score, Some(index)); }
             }
+        } else if h < short.0 {
+            short = (h, Some(index));
         }
-        let placed = nodes.get(&pos).and_then(|n| n.parent.as_ref()).and_then(|(_, m)| m.place);
-        ctx.neighbours_after(pos, placed, &mut buf);
-        for m in buf.drain(..) {
-            let ng = g + m.cost;
+        if expanded >= max_nodes { reason = "budget"; break; }
+        expanded += 1;
+        let support = node.parent.as_ref().and_then(|(_, m)| m.place);
+        let (placed, air) = (node.placed, node.breath);
+        ctx.neighbours_after(pos, support, &mut buf);
+        for mut m in buf.drain(..) {
+            let used = placed + u32::from(m.place.is_some());
+            if used > ctx.throwaway || policy.denied(&m) { continue; }
+            let Some(breath) = policy.remaining_air(&world, &m, air) else { continue };
             let to = m.to;
-            if nodes.get(&to).is_none_or(|n| ng + 1e-9 < n.g) {
-                nodes.insert(to, Node { g: ng, parent: Some((pos, m)) });
-                open.push(Open { f: ng + goal.heuristic(to), g: ng, pos: to });
-            }
+            m.cost += policy.risk(to);
+            let ng = g + m.cost;
+            let at = labels.entry(to).or_default();
+            if at.iter().any(|&i| {
+                let n = &nodes[i];
+                n.g <= ng + 1e-9 && n.placed <= used && n.breath >= breath
+            }) { continue; }
+            at.retain(|&i| {
+                let n = &mut nodes[i];
+                n.dominated = ng <= n.g && used <= n.placed && breath >= n.breath;
+                !n.dominated
+            });
+            let next = nodes.len();
+            at.push(next);
+            nodes.push(Node { pos: to, g: ng, parent: Some((index, m)), placed: used, breath, dominated: false });
+            open.push(Open { f: ng + goal.heuristic(to), g: ng, index: next });
         }
     }
-    let reason = if expanded > max_nodes { "budget" } else { "no_path" };
-    for (_, b) in best.iter() {
-        if let Some(p) = b {
-            if ((p.dist_sqr(start)) as f64).sqrt() > MIN_DIST {
-                return finish(&nodes, start, *p, false, expanded, reason);
-            }
-        }
-    }
-    // Nothing far enough: still return the best short partial so a stuck bot can move.
-    if let Some(p) = best[0].1.filter(|p| *p != start) {
-        return finish(&nodes, start, p, false, expanded, reason);
+    // A loaded corner can be farther from the start yet farther from the
+    // destination than a short straight route to the boundary.
+    if let Some(index) = best.iter().filter_map(|(_, index)| *index)
+        .find(|&i| goal.heuristic(nodes[i].pos) < short.0)
+        .or(short.1)
+    {
+        return finish(&nodes, index, false, expanded, reason);
     }
     PlanResult { moves: Vec::new(), complete: false, cost: 0.0, expanded, reason }
 }
 
-fn finish(nodes: &HashMap<BlockPos, Node>, start: BlockPos, end: BlockPos, complete: bool, expanded: usize, reason: &'static str) -> PlanResult {
+fn finish(nodes: &[Node], mut at: usize, complete: bool, expanded: usize, reason: &'static str) -> PlanResult {
     let mut moves = Vec::new();
-    let mut at = end;
-    let cost = nodes.get(&end).map(|n| n.g).unwrap_or(0.0);
-    while at != start {
-        let Some(Node { parent: Some((prev, m)), .. }) = nodes.get(&at) else { break };
+    let cost = nodes[at].g;
+    while let Some((prev, m)) = &nodes[at].parent {
         moves.push(m.clone());
         at = *prev;
     }
