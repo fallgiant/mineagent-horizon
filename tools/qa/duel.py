@@ -692,6 +692,57 @@ def check_coverage(rows):
                 f'No server-recorded {score} in {scenario}')
 
 
+def arena(trial):
+    if trial.scenario == 'crystal-ledge':
+        return 'obsidian-ledge'
+    return 'stone-drop' if 'elytra' in trial.kits else 'stone-flat'
+
+
+def benchmark_plan(cfg, schedule_rows):
+    """Commit both mode assignments before the first bout, in canonical order."""
+    modes = sorted({tuple(cfg.modes), tuple(reversed(cfg.modes))})
+    fixtures = []
+    for pair, trial, sides in schedule_rows:
+        fixtures.append(dict(pair=pair, scenario=trial.scenario, arena=arena(trial), gap=trial.gap,
+            players={name: dict(kit=kit, spawn=[sides[i], spawn_height(kit), .5],
+                                yaw=trial.yaws(sides)[i], yaw_offset=trial.offsets[i])
+                     for i, (name, kit) in enumerate(zip(NAMES, trial.kits))}))
+    data = dict(schema=1, builds=dict(zip(NAMES, (cfg.a, cfg.b))), seconds=cfg.seconds,
+                mode_assignments=[dict(zip(NAMES, m)) for m in modes], fixtures=fixtures,
+                server_properties_sha256=hashlib.sha256(PROPERTIES.encode()).hexdigest(),
+                loadouts={k: {slot: [item, STACKS.get(item, 1)] for slot, item in KITS[k].items()}
+                          for k in sorted({k for _, trial, _ in schedule_rows for k in trial.kits})})
+    payload = (json.dumps(data, sort_keys=True, allow_nan=False, indent=2) + '\n').encode()
+    return payload, hashlib.sha256(payload).hexdigest()
+
+
+def lock_plan(path, cfg, schedule_rows):
+    payload, digest = benchmark_plan(cfg, schedule_rows)
+    require(getattr(cfg, 'expect_plan', None) in (None, digest), 'Unexpected benchmark plan digest')
+    for name, contents in [('plan.json', payload), ('config.json', json.dumps(
+            dict(vars(cfg), plan_sha256=digest), indent=2).encode())]:
+        with (path / name).open('xb') as f:
+            f.write(contents)
+            f.flush()
+            os.fchmod(f.fileno(), 0o400)
+            os.fsync(f.fileno())
+    print(json.dumps(dict(plan_sha256=digest, modes=cfg.modes)), flush=True)
+    return digest
+
+
+def verify_plan(folder, cfg, rows, expected):
+    path = folder / 'plan.json'
+    if not (path.exists() or hasattr(cfg, 'plan_sha256') or any('plan_sha256' in r for r in rows)):
+        return None  # Legacy run. Its schedule can be checked but has no pre-run evidence.
+    payload, digest = benchmark_plan(cfg, expected)
+    require(path.is_file() and not path.is_symlink() and path.read_bytes() == payload
+            and getattr(cfg, 'plan_sha256', None) == digest
+            and getattr(cfg, 'expect_plan', None) in (None, digest)
+            and all(row.get('plan_sha256') == digest and row.get('arena') == arena(trial)
+                    for row, (_, trial, _) in zip(rows, expected)), 'Benchmark plan mismatch')
+    return digest
+
+
 def read_run(path):
     """Validate every fixture of a finished local results file without launching a game."""
     folder = Path(path)
@@ -703,6 +754,7 @@ def read_run(path):
     rows = [json.loads(l) for l in (folder / 'results.jsonl').read_text().splitlines()]
     expected = list(schedule(cfg))
     require(len(rows) == len(expected) and rows, 'Incomplete or extra bouts')
+    verify_plan(folder, cfg, rows, expected)
     for index, ((pair, trial, sides), row) in enumerate(zip(expected, rows)):
         players = row['players']
         check_metrics(trial, players)
@@ -732,7 +784,18 @@ def compare(first, second):
             and b.modes == a.modes[::-1], 'Swap the two distinct mode assignments')
     require((a.a, a.b, a.seconds) == (b.a, b.b, b.seconds)
             and list(schedule(a)) == list(schedule(b)), 'Builds, time limit or schedule differ')
+    digest = getattr(a, 'plan_sha256', None)
+    require(digest == getattr(b, 'plan_sha256', None), 'Cannot mix different or missing plans')
     all_rows = left + right
+    def mode_stats(rows):
+        # For each client the opposing mode is reversed, one bout per pair.
+        def client_stats(name, mode):
+            selected = [r for r in rows if r['players'][name]['mode'] == mode]
+            stats = summarize(selected, len(rows)//2)['overall']
+            return dict(stats['clients'][name], bouts=stats['bouts'], timeouts=stats['timeouts'],
+                        double_ko=stats['double_ko'], unattributed_deaths=stats['unattributed_deaths'])
+        return {mode: {n: client_stats(n, mode) for n in NAMES} for mode in a.modes}
+
     def results(rows):
         # A build must win both assignments to sweep a matched pair.
         return dict(summary=summarize([r for pair in rows for r in pair], 2*len(rows))['overall'],
@@ -745,9 +808,12 @@ def compare(first, second):
                 overall=results(pairs),
                 by_scenario={label: results([p for p in pairs if p[0]['scenario'] == label])
                              for label in sorted({r['scenario'] for r in left})},
-                by_mode={mode: {n: summarize([r for r in all_rows if r['players'][n]['mode'] == mode],
-                                             len(pairs))['overall']['clients'][n] for n in NAMES}
-                         for mode in a.modes},
+                by_mode=mode_stats(all_rows),
+                by_scenario_mode={label: mode_stats([r for r in all_rows if r['scenario'] == label])
+                                  for label in sorted({r['scenario'] for r in left})},
+                plan_sha256=digest,
+                scenario_arenas={r['scenario']: r['arena'] for r in left} if digest else None,
+                verified_holdout=False,
                 caveat='Builds stay on fixed clients. Position and HP samples cannot attribute hits or input.')
 
 
@@ -756,10 +822,13 @@ def run(args):
     eula = ROOT / 'eula.txt'
     require(eula.is_file() and not eula.is_symlink() and eula.read_text().strip() == 'eula=true',
             f'Manual EULA decision required, see docs/duel.md and {eula}')
+    plan = list(schedule(args))
+    if args.expect_plan is not None:
+        require(benchmark_plan(args, plan)[1] == args.expect_plan, 'Unexpected benchmark plan digest')
     path = Path(tempfile.mkdtemp(dir=ROOT, prefix='run-'))
     print(path, flush=True)
     (path / 'eula.txt').symlink_to(eula)
-    (path / 'config.json').write_text(json.dumps(vars(args), indent=2))
+    digest = lock_plan(path, args, plan)
     with tempfile.TemporaryDirectory(prefix='duel-', dir='/tmp') as runtime:
         mq.RUN = Path(runtime) / 'horizon-mineagent'
         mq.RUN.mkdir()
@@ -770,16 +839,16 @@ def run(args):
             for name, folder in zip(NAMES, folders):
                 clients.append(launch(path, name, folder))
             joined(clients)
-            plan = list(schedule(args))
             rows = []
             with (path / 'results.jsonl').open('x', buffering=1) as out:
                 for pair, trial, sides in plan:
-                    row = dict(pair=pair, **bout(server, trial, sides, args.seconds, args.modes))
+                    row = dict(pair=pair, plan_sha256=digest, arena=arena(trial),
+                               **bout(server, trial, sides, args.seconds, args.modes))
                     line = json.dumps(row)
                     print(line, file=out)
                     print(line, flush=True)
                     rows.append(row)
-                    report = summarize(rows, len(plan))
+                    report = dict(plan_sha256=digest, **summarize(rows, len(plan)))
                     tmp = path / 'summary.tmp'
                     tmp.write_text(json.dumps(report, indent=2))
                     tmp.replace(path / 'summary.json')
@@ -810,6 +879,8 @@ if __name__ == '__main__':
     suite.add_argument('--kits', nargs='+', choices=MIRRORS, help='Mirrors, default sword auto')
     suite.add_argument('--scenarios', nargs='+', choices=list(SCENARIOS),
                        help='Counterbalanced role and side swaps, four bouts per scenario')
+    play.add_argument('--expect-plan', help='Require the SHA-256 printed before the first run, '
+                      'including for the reversed mode assignment')
     play.add_argument('--pairs', type=int, default=1)
     play.add_argument('--seconds', type=int, default=45)
     args = parser.parse_args()

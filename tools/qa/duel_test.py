@@ -1,4 +1,5 @@
 """Offline checks, no game or server needed."""
+import argparse
 import json
 import tempfile
 import unittest
@@ -89,10 +90,13 @@ class DuelTest(unittest.TestCase):
 
     def test_offline_comparison_crosses_modes_and_rejects_mismatches(self):
         a, b = duel.NAMES
-        def write(path, modes):
+        def write(path, modes, locked=False):
             cfg = dict(command='run', a='old', b='new', modes=modes,
                        pairs=1, seconds=15, scenarios=['web-rush'], kits=None)
-            (path / 'config.json').write_text(json.dumps(cfg))
+            if locked:
+                digest = duel.lock_plan(path, argparse.Namespace(**cfg), list(duel.schedule(Mock(**cfg))))
+            else:
+                (path / 'config.json').write_text(json.dumps(cfg))
             rows = []
             for pair, trial, sides in duel.schedule(Mock(**cfg)):
                 winner = b if modes[0] == 'legit' else a
@@ -102,6 +106,8 @@ class DuelTest(unittest.TestCase):
                                    damage_hp=20, attacks=5) for i, n in enumerate(duel.NAMES)}
                 rows.append(dict(outcome=winner, scenario=trial.scenario, gap=trial.gap,
                                  players=players, pair=pair, seconds=6, start_skew_ms=.1))
+                if locked:
+                    rows[-1].update(plan_sha256=digest, arena=duel.arena(trial))
             (path / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
             return rows
 
@@ -112,6 +118,9 @@ class DuelTest(unittest.TestCase):
             rows = write(right, ['insane', 'legit'])
             report = duel.compare(left, right)
             self.assertEqual(report['paired_bouts'], 4)
+            self.assertIsNone(report['plan_sha256'])
+            self.assertIsNone(report['scenario_arenas'])
+            self.assertFalse(report['verified_holdout'])
             self.assertEqual(report['overall']['split'], 4)
             self.assertEqual(report['by_mode']['legit'][a]['wins'], 0)
             self.assertEqual(report['by_mode']['insane'][b]['wins'], 4)
@@ -122,6 +131,76 @@ class DuelTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     duel.compare(left, right)
             spawn.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            left, right = Path(first), Path(second)
+            write(left, ['legit', 'insane'], locked=True)
+            rows = write(right, ['insane', 'legit'], locked=True)
+            report = duel.compare(left, right)
+            self.assertEqual(report['plan_sha256'], rows[0]['plan_sha256'])
+            self.assertFalse(report['verified_holdout'])
+            self.assertEqual(report['scenario_arenas'], {'web-rush': 'stone-flat'})
+            modes = report['by_scenario_mode']['web-rush']
+            self.assertEqual(modes['insane'][b]['wins'], 4)
+            self.assertEqual(modes['legit'][b]['bouts'], 4)
+            self.assertEqual(modes['legit'][b]['wins'], 0)
+            self.assertEqual(modes['legit'][a]['timeouts'], 0)
+            for key, value in [('plan_sha256', '0'*64), ('arena', 'obsidian-ledge')]:
+                invalid = [dict(rows[0], **{key: value}), *rows[1:]]
+                (right / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in invalid))
+                with self.assertRaisesRegex(RuntimeError, 'plan mismatch'):
+                    duel.compare(left, right)
+            (right / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            (right / 'plan.json').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'plan mismatch'):
+                duel.compare(left, right)
+
+    def test_preflight_plan_is_exclusive_and_binds_roles(self):
+        cfg = argparse.Namespace(command='run', a='old', b='new', pairs=1, seconds=30,
+                                 modes=['insane', 'legit'], scenarios=['crystal-ledge', 'elytra-dive'],
+                                 kits=None)
+        plan = list(duel.schedule(cfg))
+        payload, digest = duel.benchmark_plan(cfg, plan)
+        data = json.loads(payload)
+        self.assertEqual(data['builds'], dict(zip(duel.NAMES, ('old', 'new'))))
+        self.assertEqual(len(data['mode_assignments']), 2)
+        self.assertEqual({f['arena'] for f in data['fixtures']}, {'obsidian-ledge', 'stone-drop'})
+        self.assertEqual(data['fixtures'][0]['players'][duel.NAMES[1]]['spawn'][1], 101)
+        self.assertNotEqual(digest, duel.benchmark_plan(cfg, plan[::-1])[1])
+        cfg.modes.reverse()
+        self.assertEqual(digest, duel.benchmark_plan(cfg, plan)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            cfg.expect_plan = digest
+            cfg.b = 'different'
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected benchmark plan'):
+                duel.lock_plan(path, cfg, plan)
+            self.assertFalse(list(path.iterdir()))
+            cfg.b = 'new'
+            self.assertEqual(duel.lock_plan(path, cfg, plan), digest)
+            self.assertEqual((path / 'plan.json').stat().st_mode & 0o777, 0o400)
+            with self.assertRaises(FileExistsError):
+                duel.lock_plan(path, cfg, plan)
+
+    def test_plan_exists_before_server_startup(self):
+        cfg = argparse.Namespace(command='run', a='old', b='new', pairs=1, seconds=30,
+                                 modes=['insane', 'legit'], scenarios=['web-rush'], kits=None,
+                                 expect_plan='wrong')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(duel, 'ROOT', Path(tmp)), \
+                patch('duel.build'), patch('duel.Server') as server, patch.object(duel.mq, 'RUN'):
+            (Path(tmp) / 'eula.txt').write_text('eula=true')
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected benchmark plan'):
+                duel.run(cfg)
+            server.assert_not_called()
+            self.assertFalse(list(Path(tmp).glob('run-*')))
+            cfg.expect_plan = None
+            def inspect(path):
+                self.assertTrue((path / 'plan.json').is_file())
+                self.assertFalse((path / 'results.jsonl').exists())
+                raise RuntimeError('stop before launch')
+            server.side_effect = inspect
+            with self.assertRaisesRegex(RuntimeError, 'stop before launch'):
+                duel.run(cfg)
 
     def test_scores(self):
         a, b = duel.NAMES
