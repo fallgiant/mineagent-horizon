@@ -76,12 +76,24 @@ fn seams(ctx: &PathContext<'_>, origin: BlockPos, ids: &[&str]) -> Vec<(BlockPos
     targets
 }
 
-pub(super) fn route(
+#[cfg(test)]
+fn route(
     s: &Snapshot,
     w: &dyn BlockView,
     ids: &[&str],
     dig: bool,
     heading: u32,
+) -> Option<(Goal, &'static str)> {
+    unvisited_route(s, w, ids, dig, heading, &[])
+}
+
+pub(super) fn unvisited_route(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ids: &[&str],
+    dig: bool,
+    heading: u32,
+    recent: &[BlockPos],
 ) -> Option<(Goal, &'static str)> {
     let (tier, level) = if ids.contains(&"iron_ore") {
         (2, 16)
@@ -136,7 +148,10 @@ pub(super) fn route(
     {
         return None;
     }
-    let targets = seams(&ctx, origin, ids);
+    // Mining has already tested the inner survey at each of these
+    // stances. Do not alternate between two rejected seams forever.
+    let mut targets = seams(&ctx, origin, ids);
+    targets.retain(|(p, _)| recent.iter().all(|q| q.dist_sqr(*p) > 36));
     let default_descent = origin.y > level + 2 && (tier == 3 || origin.y < 120);
     let mut best = None;
     let mut fallback = None;
@@ -195,7 +210,7 @@ pub(super) fn route(
                 if descend == default_descent && (!descend || i <= origin.y - level) {
                     // Prefer a fresh face over reversing along the last empty
                     // tunnel when both offer a full blind prospecting leg.
-                    let rank = (i, cuts > 0);
+                    let rank = (recent.iter().all(|p| p.dist_sqr(to) > 4), i, cuts > 0);
                     if fallback.is_none_or(|(v, _, _)| rank > v) {
                         fallback = Some((rank, to, descend));
                     }
@@ -269,6 +284,15 @@ mod tests {
             );
         }
         sim
+    }
+
+    #[test]
+    fn a_previously_rejected_vein_does_not_pull_us_back() {
+        let sim = ore_routes();
+        let recent = [BlockPos::new(-5, 64, 0)];
+        let (goal, _) =
+            unvisited_route(&sim.snapshot(), &sim.world, IRON, true, 1, &recent).unwrap();
+        assert!(goal.is_in_goal(BlockPos::new(5, 64, 0)));
     }
 
     #[test]

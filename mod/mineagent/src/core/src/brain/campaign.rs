@@ -44,6 +44,7 @@ pub(super) struct Campaign {
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
     lake_legs: u32,
+    ore_surveys: Vec<BlockPos>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
     dimension: String,
@@ -225,6 +226,7 @@ impl Brain {
             speedcast: Default::default(),
             cast_after: 0,
             lake_legs: 0,
+            ore_surveys: Vec::new(),
             last_survey: None,
             stationary_surveys: 0,
             dimension: s.dimension.clone(),
@@ -282,6 +284,7 @@ impl Brain {
             }
             c.last = Json::obj().with("phase","dimension_changed").with("from",c.dimension.as_str());
             c.dimension.clone_from(&s.dimension);
+            c.ore_surveys.clear();
             c.last_survey = None;
             c.search_origin = None;
             c.reset_trade();
@@ -939,6 +942,12 @@ impl Brain {
         // bounded polygon. Hold a heading while making progress and choose
         // another only after a blocked leg or an unrelated task.
         let origin = s.feet();
+        if !ids.iter().any(|id| id.ends_with("_ore")) {
+            c.ore_surveys.clear();
+        } else if c.ore_surveys.last() != Some(&origin) {
+            if c.ore_surveys.len() >= 12 { c.ore_surveys.remove(0); }
+            c.ore_surveys.push(origin);
+        }
         c.stationary_surveys = if c.last_survey.replace(origin) == Some(origin) {
             c.stationary_surveys.saturating_add(1)
         } else { 0 };
@@ -1071,7 +1080,7 @@ impl Brain {
         {
             goal = Goal::Xz { x: p.x, z: p.z };
             strategy = "approach_trunk";
-        } else if let Some((target, action)) = resource_direction(s, w, &ids, allow_break, c.heading) {
+        } else if let Some((target, action)) = survey_direction(s, w, &ids, allow_break, c.heading, &c.ore_surveys) {
             goal = target;
             strategy = action;
         }
@@ -1548,14 +1557,20 @@ fn stone_stair(s: &Snapshot, w: &dyn BlockView, ids: &[&str], heading: u32) -> O
     best
 }
 
-fn resource_direction(
+#[cfg(test)]
+fn resource_direction(s: &Snapshot, w: &dyn BlockView, ids: &[&str], dig: bool, heading: u32) -> Option<(Goal, &'static str)> {
+    survey_direction(s,w,ids,dig,heading,&[])
+}
+
+fn survey_direction(
     s: &Snapshot,
     w: &dyn BlockView,
     ids: &[&str],
     dig: bool,
     heading: u32,
+    recent: &[BlockPos],
 ) -> Option<(Goal, &'static str)> {
-    if let Some(route) = super::prospect::route(s, w, ids, dig, heading) {
+    if let Some(route) = super::prospect::unvisited_route(s, w, ids, dig, heading, recent) {
         return Some(route);
     }
     let diamond = ids
