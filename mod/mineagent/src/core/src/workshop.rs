@@ -299,8 +299,27 @@ fn furnace_lit(world: &dyn BlockView, p: BlockPos) -> bool {
 const TABLE: &str = "minecraft:crafting_table";
 const MAX_SITES: usize = 3;
 
+// Sand and gravel can support a station and the walk back to its drop.
+// Check the whole column on each use. Fail closed for unknown or deep beds.
+fn stable_floor(world: &dyn BlockView, mut floor: BlockPos) -> bool {
+    for _ in 0..=8 {
+        let Some(b) = world.block(floor) else { return false };
+        if !b.full() || !b.standable() || b.fluid != crate::blocks::Fluid::None {
+            return false;
+        }
+        if !b.falls {
+            return true;
+        }
+        if !matches!(b.id.as_str(), "sand" | "red_sand" | "gravel") {
+            return false;
+        }
+        floor = floor.down();
+    }
+    false
+}
+
 fn dry_stance(world: &dyn BlockView, p: BlockPos) -> bool {
-    world.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.falls && !b.is_water())
+    stable_floor(world, p.down())
         && [p, p.up()].into_iter().all(|q| world.block(q).is_some_and(|b| b.passable() && !b.is_water()))
 }
 
@@ -311,7 +330,7 @@ fn pickup_path(world: &dyn BlockView, from: BlockPos, to: BlockPos, occupied: bo
     let dz = to.z - from.z;
     let dy = to.y - from.y;
     if dx.abs() + dz.abs() > 2 || dy.abs() > 1 || !dry_stance(world, from)
-        || !world.block(to.down()).is_some_and(|b| b.full() && b.standable() && !b.falls && !b.is_water())
+        || !stable_floor(world, to.down())
         || !world.block(to.up()).is_some_and(|b| b.passable() && !b.is_water())
         || !occupied && !world.block(to).is_some_and(|b| b.passable() && !b.is_water())
     {
@@ -1989,6 +2008,48 @@ mod tests {
         assert_eq!(r.b("cleanupComplete"), Some(true));
         assert!(ws.ledger.owned.is_empty());
         assert!(b.stations.is_empty());
+    }
+
+    #[test]
+    fn supported_beach_allows_placement_and_recovery_until_support_changes() {
+        let mut b = Bench::new();
+        let s = b.snapshot();
+        let feet = s.feet();
+        let site = feet.offset(1, 0, 0);
+        b.sim.world.ground = 70;
+        for p in [feet, site] {
+            b.sim.world.set(p, "air");
+            b.sim.world.set(p.up(), "air");
+            b.sim.world.set(p.down(), "sand");
+            b.sim.world.set(p.down().down(), "gravel");
+        }
+        assert_eq!(station_site(&s, &b.sim.world, &[]), Some(site));
+        b.sim.world.set(site, "furnace");
+        assert!(pickup_path(&b.sim.world, feet, site, true));
+        b.sim.world.set(site.down().down().down(), "air");
+        assert!(!pickup_path(&b.sim.world, feet, site, true));
+        b.sim.world.set(site, "air");
+        assert_eq!(station_site(&s, &b.sim.world, &[]), None);
+        b.sim.world.set(site.down().down().down(), "stone");
+        b.sim.world.set(feet.down().down().down(), "water");
+        assert_eq!(station_site(&s, &b.sim.world, &[]), None);
+    }
+
+    #[test]
+    fn natural_floor_requires_a_known_dry_safe_base_within_eight_layers() {
+        let mut b = Bench::new();
+        let floor = b.snapshot().feet().down();
+        b.sim.world.set(floor, "red_sand");
+        for base in ["air", "water", "lava", "magma_block", "stone_slab[type=bottom]", "white_concrete_powder", "suspicious_gravel"] {
+            b.sim.world.set(floor.down(), base);
+            assert!(!stable_floor(&b.sim.world, floor), "{base}");
+        }
+        for depth in 1..8 {
+            b.sim.world.set(floor.offset(0, -depth, 0), "gravel");
+        }
+        assert!(stable_floor(&b.sim.world, floor));
+        b.sim.world.set(floor.offset(0, -8, 0), "sand");
+        assert!(!stable_floor(&b.sim.world, floor));
     }
 
     #[test]
