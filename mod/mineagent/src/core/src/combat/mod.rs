@@ -274,7 +274,31 @@ impl Combat {
 
     /// One combat tick. Returns None when there is nothing to fight (other controllers run).
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
+        let previous = self.tactics.action;
         let mut c = self.decide(s, world, trust)?;
+        // Log input and observed flight separately from damage and victory.
+        // A short technique can begin and end between two status requests.
+        if c.attack_click
+            || c.use_click
+            || (self.tactics.action != previous
+                && matches!(
+                    self.tactics.action,
+                    "glide_intercept" | "open_wings" | "release" | "projectile_dodge" | "recover"
+                ))
+        {
+            self.events.push((
+                "combat_technique".into(),
+                Json::obj()
+                    .with("targetId", self.target_id)
+                    .with("style", self.tactics.active.name())
+                    .with("action", self.tactics.action)
+                    .with("held", s.held().map(|i| i.id.clone()))
+                    .with("gliding", s.gliding)
+                    .with("fallDistance", s.fall_distance)
+                    .with("attack", c.attack_click)
+                    .with("use", c.use_click),
+            ));
+        }
         if c.attack_click {
             self.last_swing_tick = Some(s.tick);
         }
