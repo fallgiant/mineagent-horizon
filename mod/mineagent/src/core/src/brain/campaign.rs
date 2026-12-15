@@ -124,6 +124,7 @@ pub(super) struct Campaign {
     shelter: bool,
     rest: rest::Rest,
     bed_supply: bed_supply::BedSupply,
+    fleece: crate::progression::fleece::Fleece,
     shelter_after: u64,
     evade: Navigator,
     retry_evade: u64,
@@ -266,6 +267,7 @@ impl Campaign {
         self.revisit = Default::default();
         self.rest = Default::default();
         self.bed_supply = Default::default();
+        self.fleece = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.timber_probe = 0;
@@ -353,6 +355,8 @@ impl Campaign {
             .with("reclaim", self.reclaim.report())
             .with("rest", self.rest.report())
             .with("bedSupply", self.bed_supply.report())
+            .with("fleece", self.fleece.report())
+            .with("dragonPhase", s.dragon_phase.map(u32::from))
             .with("dayTime", s.day_time)
             .with("canSleepNow", s.can_sleep_now)
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
@@ -497,6 +501,7 @@ impl Brain {
             shelter: a.b("autoShelter") == Some(true),
             rest: Default::default(),
             bed_supply: Default::default(),
+            fleece: Default::default(),
             shelter_after: 0,
             evade: Navigator::default(),
             retry_evade: 0,
@@ -890,6 +895,13 @@ impl Brain {
                         c.next = s.millis + 300;
                     }
                 }
+                None
+            } else if !c.reclaim.active() && c.entry.is_none()
+                && self.combat.guard.is_none()
+                && let Some(input) = c.fleece.tick(s, w, &c.stages[c.index])
+            {
+                c.campaign_input = Some(input);
+                c.phase = "shearing";
                 None
             } else {
                 self.campaign_plan(&mut c, s, w)

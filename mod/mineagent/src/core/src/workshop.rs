@@ -261,6 +261,8 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
             (0..n).map(|i| 1 + i / w * stride + i % w).collect(),
         (3, 3, 8) if stride == 3 && matches!(recipe.id.as_str(), "minecraft:chest" | "minecraft:furnace") =>
             vec![1, 2, 3, 4, 6, 7, 8, 9],
+        (2, 2, 2) if recipe.id == "minecraft:shears" && recipe.result == recipe.id
+            && recipe.ingredients.iter().all(|v| v == &["minecraft:iron_ingot"]) => vec![2, stride + 1],
         // Vanilla shaped recipes, with empty cells omitted in row-major order.
         (3, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
             "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe" |
@@ -2334,6 +2336,24 @@ mod tests {
         }
         let bad = recipe("minecraft:bow", "minecraft:bow", 1, &[stick, stick, stick, string, string, string], 3, 3);
         assert!(manual_recipe(&menu, &bad).is_none());
+    }
+
+    #[test]
+    fn shears_use_a_diagonal_in_both_crafting_grids() {
+        let iron = "minecraft:iron_ingot";
+        let shears = "minecraft:shears";
+        for (kind, container, diagonal) in [("inventory", 9, 3), ("minecraft:crafting", 10, 4)] {
+            let mut menu = MenuView { kind: kind.into(), container, slots: vec![None; 46], ..Default::default() };
+            menu.slots[container] = Some(Item::new(iron, 2));
+            let mut r = recipe(shears, shears, 1, &[iron, iron], 2, 2);
+            let placed = manual_recipe(&menu, &r).unwrap().into_iter().filter_map(|op| match op {
+                InvOp::ClickMenu { slot, right: true } => Some(slot),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(placed, [2, diagonal]);
+            r.result = "custom:other".into();
+            assert!(manual_recipe(&menu, &r).is_none());
+        }
     }
 
     #[test]
