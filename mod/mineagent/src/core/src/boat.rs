@@ -46,6 +46,9 @@ pub struct Boat {
     retry_after: u64,
     old: Vec<i32>,
     preparation: u8,
+    supply_base: Option<BlockPos>,
+    shore_walks: u8,
+    refusals: u8,
     gathered: u8,
     last_request: Option<(String, u64)>,
     started: u64,
@@ -169,6 +172,12 @@ fn high_coast(s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
         }
     }
     false
+}
+
+fn unoccupied(s: &Snapshot, hit: Vec3) -> bool {
+    !s.entities
+        .iter()
+        .any(|e| e.alive && e.pos.distance_sqr(hit) < 4. && e.short_kind() != "item")
 }
 
 fn bank_launch(w: &dyn BlockView, bank: Vec3, target: Vec3) -> Option<Vec3> {
@@ -364,9 +373,41 @@ impl Boat {
             .with("returning", self.returning)
             .with("outcome", self.outcome)
             .with("preparation", self.preparation)
+            .with("shoreWalks", self.shore_walks)
+            .with("supplyRefusals", self.refusals)
             .with("coast", self.coast.map(|(p, _, _)| p.arr()))
             .with("timberLegs", self.detours)
             .with("gatheredRequests", self.gathered)
+    }
+
+    // Do not replenish exhausted requests on every replan. A different
+    // shore is beyond both the timber detour and the remembered bank.
+    fn new_area(&self, s: &Snapshot) -> bool {
+        self.supply_base
+            .is_some_and(|p| p.dist_sqr(s.feet()) > 32 * 32)
+    }
+
+    fn clear_supply(&mut self) {
+        self.supply_base = None;
+        self.preparation = 0;
+        self.shore_walks = 0;
+        self.gathered = 0;
+        self.detours = 0;
+        self.refusals = 0;
+        self.coast = None;
+        self.lookout = None;
+        self.last_request = None;
+    }
+
+    fn refuse(&mut self, s: &Snapshot, delay: u64) -> Option<Step> {
+        self.refusals = self.refusals.saturating_add(1);
+        self.retry_after = s.tick + delay;
+        if self.refusals >= 3 {
+            self.outcome = "supply_unavailable";
+            self.coast = None;
+            self.lookout = None;
+        }
+        None
     }
 
     /// Cheap mid-leg probe, prior to stopping an existing land controller.
@@ -388,7 +429,9 @@ impl Boat {
             || !s.pos.is_finite()
             || !target.is_finite()
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
-            || s.tick < self.retry_after
+            || (s.tick < self.retry_after
+                && !self.new_area(s)
+                && !(s.in_water && self.refusals > 0))
             || hazard(s, s.pos)
         {
             return false;
@@ -405,14 +448,31 @@ impl Boat {
                     .flatten()
                     .any(|i| i.count > 0 && hull(i.short()))
                 && surface(s, w)
-                    .and_then(|p| bank_launch(w, p, target))
-                    .is_some();
+                    .and_then(|p| {
+                        bank_launch(w, p, target).filter(|q| q.block().y == p.block().y - 1)
+                    })
+                    .is_some_and(|hit| unoccupied(s, hit));
         }
         if !dry(w, s.feet()) {
             return false;
         }
-        if self.remembered(s, target).is_some() {
-            return true;
+        if !self.new_area(s) {
+            let supplied = s
+                .inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .any(|i| i.count > 0 && hull(i.short()));
+            if self.refusals >= 3 || (supplied && self.shore_walks >= 2) {
+                return supplied
+                    && bank_launch(w, s.pos, target).is_some_and(|hit| unoccupied(s, hit));
+            }
+            if !supplied && self.preparation >= 10 {
+                return false;
+            }
+            if self.remembered(s, target).is_some() {
+                return true;
+            }
         }
         let dir = delta.normalize();
         [1, 2, 3, 4].into_iter().any(|depth| {
@@ -439,7 +499,7 @@ impl Boat {
 
     fn can_prepare_above(&self, s: &Snapshot, w: &dyn BlockView, target: Vec3) -> bool {
         !s.in_water
-            && self.preparation < 10
+            && (self.preparation < 10 || self.new_area(s))
             && !s
                 .inventory
                 .iter()
@@ -494,6 +554,11 @@ impl Boat {
         if !allow_place || !self.wants(s, w, target) {
             return None;
         }
+        if self.new_area(s) {
+            self.clear_supply();
+            self.retry_after = 0;
+        }
+        self.supply_base.get_or_insert(s.feet());
         if self.remembered(s, target).is_none() && self.can_prepare_above(s, w, target) {
             // Keep the observation briefly across a small pickup or table
             // adjustment. Do not chase trees or walk back up to this point.
@@ -505,16 +570,14 @@ impl Boat {
                 self.outcome = "coastal_preparation";
                 return self.request(s, step);
             }
-            self.retry_after = s.tick + 16;
-            return None;
+            return self.refuse(s, 16);
         }
-        let Some(coast) = (if s.in_water {
+        let Some(coast) = (if s.in_water || self.shore_walks >= 2 || self.refusals >= 3 {
             Some(s.feet())
         } else {
             self.coast(s, w, target)
         }) else {
-            self.retry_after = s.tick + 30;
-            return None;
+            return self.refuse(s, 30);
         };
         if self.remembered(s, target) != Some(coast) {
             self.coast = Some((coast, target, s.tick + 1200));
@@ -546,30 +609,28 @@ impl Boat {
                 }
             }
             self.coast = None;
-            self.retry_after = s.tick + 100;
-            return None;
+            return self.refuse(s, 100);
         };
         if s.feet() != coast {
             if let Some(step) = walk(s, w, coast) {
-                return self.request(s, step);
+                // This walk spends a separate allowance only after the
+                // inventory confirms a hull. The full crafting sequence can
+                // legitimately use all ten preparation actions.
+                self.shore_walks += 1;
+                self.outcome = "approaching_bank";
+                return Some(step);
             }
             self.coast = None;
-            self.retry_after = s.tick + 80;
-            return None;
+            return self.refuse(s, 80);
         }
         let origin = if s.in_water { surface(s, w)? } else { s.pos };
         let Some(hit) = bank_launch(w, origin, target)
             .filter(|hit| !s.in_water || hit.block().y == origin.block().y - 1)
         else {
-            self.retry_after = s.tick + 30;
-            return None;
+            return self.refuse(s, 30);
         };
-        if s.entities
-            .iter()
-            .any(|e| e.alive && e.pos.distance_sqr(hit) < 4. && e.short_kind() != "item")
-        {
-            self.retry_after = s.tick + 30;
-            return None;
+        if !unoccupied(s, hit) {
+            return self.refuse(s, 30);
         }
         self.coast = None;
         self.lookout = None;
@@ -602,9 +663,9 @@ impl Boat {
                 .as_ref()
                 .is_some_and(|(prev, t)| *prev == key && s.tick < *t + 12)
         {
-            self.retry_after = s.tick + 80;
-            return None;
+            return self.refuse(s, 80);
         }
+        self.refusals = 0;
         self.last_request = Some((key, s.tick));
         self.preparation += 1;
         if step.0 == "baritone.mine" {
@@ -625,11 +686,7 @@ impl Boat {
         self.phase = Phase::Idle;
         self.outcome = outcome;
         self.retry_after = s.tick + 120;
-        self.preparation = 0;
-        self.gathered = 0;
-        self.detours = 0;
-        self.coast = None;
-        self.last_request = None;
+        self.clear_supply();
         Controls {
             active: true,
             ..Controls::idle()
@@ -1252,6 +1309,131 @@ mod tests {
         }
         assert!(b.start(&s, &w, target, true, true).is_none());
         assert_eq!((b.detours, b.gathered), (0, 3));
+    }
+
+    #[test]
+    fn full_supply_sequence_keeps_an_independent_return_walk() {
+        let (mut s, mut w, target) = shore(100);
+        s.pos.z = -5.5;
+        s.inventory.clear();
+        let trunk = s.feet().offset(2, 0, 0);
+        for dy in 0..4 {
+            w.set(trunk.offset(0, dy, 0), "oak_log");
+        }
+        w.set(trunk.offset(0, 4, 0), "oak_leaves");
+        let mut planks = craft("oak_planks", "oak_log", 1);
+        planks.result_count = 4;
+        s.recipes = vec![
+            planks,
+            craft("crafting_table", "oak_planks", 4),
+            craft("oak_boat", "oak_planks", 5),
+        ]
+        .into();
+        let mut b = Boat::default();
+        for dy in 1..=3 {
+            if dy == 3 {
+                // Two short, independently planned supply legs, as in the
+                // live three-log trial. The terrain planner is tested separately.
+                for q in [BlockPos::new(0, 64, -5), BlockPos::new(0, 64, -6)] {
+                    let step = walk(&s, &w, q).unwrap();
+                    b.request(&s, step).unwrap();
+                    b.detours += 1;
+                    s.pos = q.bottom_center();
+                    s.tick += 20;
+                }
+            }
+            assert_eq!(
+                b.start(&s, &w, target, true, true).unwrap().0,
+                "baritone.mine"
+            );
+            w.set(trunk.offset(0, dy, 0), "air");
+            s.inventory.push(Some(Item::new("oak_log", 1)));
+            s.tick += 80;
+            if dy == 3 {
+                let (_, args) = b.start(&s, &w, target, true, true).unwrap();
+                assert_eq!(args.s("item"), Some("minecraft:crafting_table"));
+                s.inventory = vec![
+                    Some(Item::new("oak_log", 1)),
+                    Some(Item::new("oak_planks", 4)),
+                    Some(Item::new("crafting_table", 1)),
+                ];
+                s.tick += 15;
+            }
+            let (_, args) = b.start(&s, &w, target, true, true).unwrap();
+            assert_eq!(args.s("item"), Some("minecraft:oak_planks"));
+            s.inventory = vec![Some(Item::new("oak_planks", if dy == 1 { 4 } else { 8 }))];
+            if dy == 3 {
+                s.inventory.push(Some(Item::new("crafting_table", 1)));
+            }
+            s.tick += 15;
+        }
+        let (_, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(args.s("item"), Some("minecraft:oak_boat"));
+        assert_eq!(args.b("autoCraftingTable"), Some(true));
+        assert_eq!(args.b("cleanupPlacedTable"), Some(true));
+        assert_eq!((b.preparation, b.gathered, b.detours), (10, 3, 2));
+        let coast = b.coast.unwrap().0;
+        let table = s.feet().offset(-1, 0, 0);
+        w.set(table, "crafting_table");
+        s.inventory = vec![Some(Item::new("oak_planks", 3))];
+        assert!(!b.wants(&s, &w, target));
+        w.set(table, "air");
+        s.inventory.extend([
+            Some(Item::new("crafting_table", 1)),
+            Some(Item::new("oak_boat", 1)),
+        ]);
+        s.tick += 110;
+        let (tool, args) = b.start(&s, &w, target, true, true).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("z"), Some(coast.z as i64));
+        assert_eq!(args.b("allowWater"), Some(false));
+        assert_eq!((b.preparation, b.shore_walks), (10, 1));
+        s.pos = coast.bottom_center();
+        s.tick += 60;
+        assert_eq!(
+            b.start(&s, &w, target, true, true).unwrap().0,
+            "game.get_state"
+        );
+        assert_eq!(b.phase, Phase::Launch);
+    }
+
+    #[test]
+    fn failed_return_walks_yield_to_travel_and_refresh_on_a_new_coast() {
+        let (mut s, mut w, target) = shore(100);
+        s.pos.z = -5.5;
+        let mut b = Boat::default();
+        for _ in 0..2 {
+            assert_eq!(
+                b.start(&s, &w, target, false, true).unwrap().0,
+                "baritone.goto"
+            );
+            s.tick += 50;
+        }
+        assert!(!b.wants(&s, &w, target));
+        s.pos.z = 0.5;
+        assert!(b.wants(&s, &w, target)); // direct launch remains possible
+        s.pos.z = -5.5;
+        s.inventory.clear();
+        let mut b = Boat::default();
+        for _ in 0..3 {
+            assert!(b.start(&s, &w, target, false, true).is_none());
+            s.tick += 110;
+        }
+        assert_eq!(b.refusals, 3);
+        assert!(!b.wants(&s, &w, target));
+        for x in 35..=45 {
+            for z in 1..100 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        s.pos.x += 40.;
+        s.inventory = vec![Some(Item::new("oak_boat", 1))];
+        let next = target.add(Vec3::new(40., 0., 0.));
+        assert_eq!(
+            b.start(&s, &w, next, false, true).unwrap().0,
+            "baritone.goto"
+        );
+        assert_eq!((b.refusals, b.shore_walks), (0, 1));
     }
 
     #[test]
