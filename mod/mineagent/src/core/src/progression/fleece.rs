@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     blocks::Fluid,
-    geom::{Vec3, look_angles, wrap_degrees, yaw_of},
+    geom::{Vec3, look_angles, view_vector, wrap_degrees, yaw_of},
     snapshot::{Controls, Crosshair, EntityInfo, InvOp},
 };
 
@@ -637,7 +637,7 @@ impl Fleece {
                 || s.tick.saturating_sub(a.start) >= 22
                 || s.pos.distance(a.origin) > 2.85
             {
-                return self.finish(s, "expired");
+                return self.finish(s, "approach_expired");
             }
             let delta = e.pos.sub(s.pos).horizontal();
             // Closing the extra block before shearing keeps the ejected
@@ -659,8 +659,18 @@ impl Fleece {
             a.start = s.tick;
             a.origin = s.pos;
         }
-        if s.tick.saturating_sub(a.start) > 14 || s.pos.distance(a.origin) > 0.35 {
-            return self.finish(s, "expired");
+        if s.pos.distance(a.origin) > 0.35 {
+            return self.finish(s, "displaced_while_aiming");
+        }
+        if s.tick.saturating_sub(a.start) > 14 {
+            let reason = if !matches!(s.crosshair, Some(Crosshair::Entity { id }) if id == a.id) {
+                "crosshair_expired"
+            } else if shears_slot(s) != Some(s.selected as usize) {
+                "equip_expired"
+            } else {
+                "aim_expired"
+            };
+            return self.finish(s, reason);
         }
         let Some(e) = s
             .entity(a.id)
@@ -695,10 +705,18 @@ impl Fleece {
         if s.selected != slot as u8 {
             c.select = Some(slot as u8);
         } else if s.tick > a.start
-            && wrap_degrees(yaw - s.yaw).abs() < 2.
-            && (pitch - s.pitch).abs() < 2.
             && matches!(s.crosshair,Some(Crosshair::Entity{id}) if id==a.id)
+            && s.yaw.is_finite()
+            && s.pitch.is_finite()
+            && e.aabb()
+                .ray_hit(s.eye(), view_vector(s.yaw, s.pitch))
+                .is_some_and(|distance| distance <= s.entity_reach)
         {
+            // A close sheep can move several degrees per tick while
+            // remaining under the cursor. Keep the verified ray through
+            // the click instead of rotating onto an unverified one.
+            c.yaw = Some(s.yaw);
+            c.pitch = Some(s.pitch);
             c.use_click = true;
             a.clicked = Some((s.tick, e.pos, wool(s)));
             self.clicks += 1;
@@ -791,6 +809,31 @@ mod tests {
         assert!(f.tick(&s, &w, &a).is_none());
         assert_eq!(f.clicks, 1);
     }
+    #[test]
+    fn close_moving_sheep_needs_a_current_hit_not_a_stationary_center() {
+        let (mut s, w, a) = field();
+        let mut f = Fleece::default();
+        s.entities[0].pos.x = s.pos.x + 1.1;
+        let aim = f.tick(&s, &w, &a).unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 12 });
+        // A stale ID alone cannot justify clicking if the animal moved
+        // outside the actual ray between feed and inventory snapshots.
+        s.tick += 1;
+        s.entities[0].pos.z += 0.6;
+        assert!(!f.tick(&s, &w, &a).unwrap().use_click);
+        s.tick += 1;
+        s.entities[0].pos.z = s.pos.z + 0.13;
+        let center = yaw_of(s.entities[0].pos.sub(s.pos));
+        assert!(wrap_degrees(center - s.yaw).abs() > 2.);
+        let click = f.tick(&s, &w, &a).unwrap();
+        assert!(click.use_click && !click.attack_click && !click.moving());
+        assert_eq!((click.yaw, click.pitch), (Some(s.yaw), Some(s.pitch)));
+        assert_eq!(f.clicks, 1);
+        assert!(f.receipts.is_empty());
+    }
+
     #[test]
     fn no_fleece_means_one_attempt_and_no_chase() {
         let (mut s, w, a) = field();
