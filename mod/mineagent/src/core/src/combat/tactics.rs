@@ -757,6 +757,29 @@ mod tests {
     }
 
     #[test]
+    fn shield_release_precedes_click_and_reblock_waits() {
+        let (mut sim, mut b) = setup(2.);
+        sim.give(0, "diamond_sword", 1);
+        sim.give(40, "shield", 1);
+        b.configure(None, Some("shield")).unwrap();
+        let first = step(&mut b, &sim);
+        assert!(first.use_hold);
+        sim.apply(&first);
+        for _ in 0..2 {
+            let release = step(&mut b, &sim);
+            assert!(!release.use_hold && !release.attack_click);
+            sim.apply(&release);
+        }
+        let hit = step(&mut b, &sim);
+        assert!(hit.attack_click && !hit.use_hold);
+        sim.apply(&hit);
+        let rest = step(&mut b, &sim);
+        assert!(!rest.use_hold && !rest.attack_click);
+        sim.apply(&rest);
+        assert!(step(&mut b, &sim).use_hold);
+    }
+
+    #[test]
     fn melee_and_draw_reject_an_intervening_player() {
         for d in [2.5, 12.] {
             let (mut sim, mut b) = setup(d);

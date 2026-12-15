@@ -89,6 +89,8 @@ pub struct Combat {
     strafe_until: u64,
     w_tap: u8,
     tactics: Tactics,
+    last_block_tick: Option<u64>,
+    last_swing_tick: Option<u64>,
 }
 
 impl Default for Combat {
@@ -120,6 +122,8 @@ impl Default for Combat {
             strafe_until: 0,
             w_tap: 0,
             tactics: Tactics::default(),
+            last_block_tick: None,
+            last_swing_tick: None,
         }
     }
 }
@@ -270,6 +274,21 @@ impl Combat {
 
     /// One combat tick. Returns None when there is nothing to fight (other controllers run).
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
+        let mut c = self.decide(s, world, trust)?;
+        if c.attack_click {
+            self.last_swing_tick = Some(s.tick);
+        }
+        if c.use_hold && s.offhand().is_some_and(|i| i.short() == "shield") && self.tactics.active == Style::Shield {
+            if self.last_swing_tick.is_some_and(|at| s.tick.saturating_sub(at) < 2) {
+                c.use_hold = false;
+            } else {
+                self.last_block_tick = Some(s.tick);
+            }
+        }
+        Some(c)
+    }
+
+    fn decide(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
         if self.order.as_ref().and_then(|o| o.deadline_ms).is_some_and(|d| s.millis >= d) {
             self.stop(true, "deadline");
             return None;
@@ -372,6 +391,16 @@ impl Combat {
         let ready = cadence_ok && in_reach && !(s.using_item && !s.blocking);
         let shield_available = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
 
+        // The integrated client consumes release-use before processing a click,
+        // swallowing attacks when both arrive together. Leave an entire input
+        // tick between lowering the shield and spending the charged swing.
+        if cadence_ok && in_reach && shield_available && self.last_block_tick.is_some_and(|at| s.tick.saturating_sub(at) < 3) {
+            self.tactics.action = "lower_shield";
+            self.state = "lowering_shield";
+            self.movement = "hold_range";
+            return Some(c);
+        }
+
         // Track the target lowering its shield (an opening).
         if self.was_blocking && !target.blocking {
             self.lowered_at = s.millis;
@@ -390,10 +419,20 @@ impl Combat {
             && target.short_kind() != "creeper"
             && s.health > 6.0
             && !(self.tactics.mode == Mode::Insane
-                && (target.hurt_time == 0 || target.health.is_some_and(|h| h <= inventory::attack_damage(&held) as f32)));
+                && (distance > reach - 0.35
+                    || s.health < 10.
+                    || target.health.is_some_and(|h| h <= inventory::attack_damage(&held) as f32)));
         match self.crit {
             Crit::None => {
-                if ready && crit_ok && s.on_ground && distance <= reach - 0.2 && !want_axe {
+                let pre_jump = self.tactics.mode == Mode::Insane
+                    && in_reach
+                    && !shield_available
+                    && self.last_swing_tick.is_some_and(|last| {
+                        let cooldown = (20. / inventory::attack_speed(&held)).ceil() as u64;
+                        let elapsed = s.tick.saturating_sub(last);
+                        elapsed < cooldown && elapsed + 6 >= cooldown
+                    });
+                if (ready || pre_jump) && crit_ok && s.on_ground && distance <= reach - 0.2 && !want_axe {
                     self.crit = Crit::Rising { since: s.tick };
                     c.jump = true;
                     c.sprint = false;
