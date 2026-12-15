@@ -4,6 +4,8 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/dimension_lab.py VERSION --suite blaze
 
 Watch only. Barter and bastion score verified trades, including non-pearl rolls.
+Nether cases allow 15..180 seconds. End allows 15..1200 seconds for a full
+encounter. Set the outer deadline at least 300 seconds beyond the case limit.
 End requires the supplied encounter's audited win. Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
 """
@@ -191,8 +193,12 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch):
     return verify(rows, suite, epoch)
 
 
+def valid_duration(suite, seconds):
+    return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite == "end" else 180)
+
+
 def run(version, cancelled, suite, seconds=90):
-    check(suite in SUITES and type(seconds) is int and 15 <= seconds <= 180, "Invalid trial")
+    check(valid_duration(suite, seconds), "Invalid trial")
     name = SUITES[suite][0]
     course.private_display()
     folder = course.build(version)
@@ -230,7 +236,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--suite", choices=SUITES, required=True)
-    parser.add_argument("--seconds", type=int, default=90, choices=range(15, 181), metavar="15..180")
+    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for end")
     args = parser.parse_args()
     interrupted = False
 

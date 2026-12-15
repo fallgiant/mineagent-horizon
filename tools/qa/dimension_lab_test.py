@@ -193,7 +193,10 @@ class DimensionTests(unittest.TestCase):
                 self.simulate("end", **kwargs)
 
     def test_reject_unknown_suite_or_timeout(self):
-        for suite, seconds in (("../invalid", 90), ("end", 181), ("blaze", 14)):
+        self.assertTrue(lab.valid_duration("end", 1200))
+        self.assertTrue(lab.valid_duration("end", 181))
+        for suite, seconds in (("../invalid", 90), ("end", 1201), ("blaze", 14),
+                               ("barter", 181), ("bastion", 181), ("end", 90.0)):
             with self.assertRaisesRegex(RuntimeError, "Invalid trial"):
                 lab.run("version", lambda: False, suite, seconds)
 
