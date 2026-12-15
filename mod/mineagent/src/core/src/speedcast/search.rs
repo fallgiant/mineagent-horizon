@@ -166,6 +166,28 @@ pub(super) struct Memory {
     failed: VecDeque<(BlockPos, u64, bool)>,
     mining_frontier: crate::forage::Forage,
 }
+
+// Adjacent legs overlap by design. Penalize crossing an older survey or
+// following it in parallel inside the local scan radius. Only consider the
+// closest overlap, so a long stay in a confined area cannot dominate the
+// route cost forever. A necessary retreat remains a valid candidate.
+fn overlap(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64 {
+    let mut nearest = f64::from(RADIUS * RADIUS);
+    for &q in surveys {
+        if (q.y - end.y).abs() > 8 {
+            continue;
+        }
+        let previous = q.bottom_center();
+        let from = previous.sub(origin.bottom_center()).horizontal();
+        if from.dot(from) < 18. * 18. {
+            continue;
+        }
+        let to = previous.sub(end.bottom_center()).horizontal();
+        nearest = nearest.min(to.dot(to));
+    }
+    (6. * (f64::from(RADIUS) - nearest.sqrt())).min(120.)
+}
+
 impl Speedcast {
     // A visible stream or a deep source is not a cooling opportunity.
     // Keep the current route until a potentially useful edge comes into view.
@@ -188,9 +210,12 @@ impl Speedcast {
         terrain
             .entities
             .retain(|e| e.hostile || e.targeting_me || e.fuse_lit || e.is_player);
-        self.survey
-            .mining_frontier
-            .frontier(&terrain, w, heading, span, exit)
+        let planner = &mut self.survey.mining_frontier;
+        if s.count("water_bucket") > 0 {
+            planner.scored_frontier(&terrain, w, heading, span, exit, Some(overlap))
+        } else {
+            planner.frontier(&terrain, w, heading, span, exit)
+        }
     }
 
     // A diamond pick can harvest a shallow cooled edge even when a
@@ -321,13 +346,13 @@ fn survey(
 // visible, so include its far edge among the candidate sight lines.
 fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
     let water = purpose == Purpose::FillBucket;
-    // Narrow pools between four-block grid lines can yield usable shallow
-    // edges even when they do not have enough sources for a whole frame.
-    let stride = if purpose == Purpose::CoolEdge { 3 } else { 4 };
+    // A three-wide pool between four-block grid lines can supply a whole
+    // frame from its long bank. Keep the same read cap for both lava routes.
+    let stride = if water { 4 } else { 3 };
     let f = s.feet();
     let mut leads = Vec::new();
     let mut seen = HashSet::new();
-    for radius in (24..=80).step_by(stride) {
+    for radius in (24..=80).step_by(stride).chain((!water).then_some(80)) {
         for side in (-radius..radius).step_by(stride) {
             for (a, b) in DIR {
                 if w.seen.borrow().len() >= LIMIT - 3000 {
@@ -549,6 +574,60 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn lava_survey_spreads_out_after_returning_alongside_an_old_track() {
+        for sign in [-1, 1] {
+            let mut sim = prep();
+            let mut policy = Speedcast::default();
+            for x in [0, 16, 32, 48] {
+                sim.pos = BlockPos::new(x, 64, 0).bottom_center();
+                sim.tick += 100;
+                let p = policy
+                    .mining_frontier(&sim.snapshot(), &sim.world, 0, 16., None)
+                    .unwrap();
+                assert!(p.x > x, "{p:?}");
+            }
+            // A supply detour returned us just outside forage's 24-block
+            // overlap penalty. The whole parallel lane was already in view.
+            sim.pos = BlockPos::new(0, 64, sign * 24).bottom_center();
+            sim.tick += 300;
+            let p = policy
+                .mining_frontier(&sim.snapshot(), &sim.world, 0, 16., None)
+                .unwrap();
+            assert!(
+                [0, 16, 32, 48]
+                    .into_iter()
+                    .all(|x| p.dist_sqr(BlockPos::new(x, 64, 0)) >= 32 * 32),
+                "{p:?}"
+            );
+            assert_eq!(
+                policy.mining_frontier(&sim.snapshot(), &sim.world, 0, 16., Some(p.up())),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_distant_lake_leads_to_a_verified_long_bank_cast() {
+        let mut sim = prep();
+        for x in 48..=56 {
+            for z in 1..=3 {
+                sim.world.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let mut policy = Speedcast::default();
+        let leg = policy.approach_bank(&sim.snapshot(), &sim.world).unwrap();
+        assert!(leg.x >= 30 && leg.x <= 32);
+        sim.pos = leg.bottom_center();
+        sim.tick += 150;
+        let bank = policy.approach_bank(&sim.snapshot(), &sim.world).unwrap();
+        sim.pos = bank.bottom_center();
+        assert_eq!(
+            hint(&sim.snapshot(), &sim.world).unwrap().s("kind"),
+            Some("speedcast")
+        );
     }
 
     #[test]

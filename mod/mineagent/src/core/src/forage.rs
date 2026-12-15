@@ -18,6 +18,7 @@ mod herds;
 mod trees;
 
 type Action = (String, Json);
+type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;
 
 #[derive(Default)]
 pub struct Forage {
@@ -531,6 +532,20 @@ impl Forage {
         span: f64,
         exit: Option<BlockPos>,
     ) -> Option<BlockPos> {
+        self.scored_frontier(s, w, heading, span, exit, None)
+    }
+
+    // A terrain survey can rank the same verified legs by coverage instead
+    // of seeking greenery or leaving a desert in search of food and timber.
+    pub(crate) fn scored_frontier(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        heading: u32,
+        span: f64,
+        exit: Option<BlockPos>,
+        coverage: Option<CoveragePenalty>,
+    ) -> Option<BlockPos> {
         let origin = s.feet();
         if !can_survey(s, w, exit) {
             return None;
@@ -547,7 +562,7 @@ impl Forage {
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
-        if desert
+        if desert && coverage.is_none()
             && let Some(q) = self.desert.leg(s, w, span, &self.surveys)
             && !self.avoided(q)
         {
@@ -589,7 +604,7 @@ impl Forage {
             let angle = heading_angle + i as f64 * std::f64::consts::TAU / 16.;
             // Trees and grass beyond the next leg give a direction out of
             // desert. The actual waypoint must still pass the path checks.
-            let green_ahead = desert
+            let green_ahead = desert && coverage.is_none()
                 && [22., 30.].into_iter().any(|r| {
                     let q = origin.offset((angle.cos() * r).round() as i32, 0, (angle.sin() * r).round() as i32);
                     (-4..=5).any(|dy| {
@@ -639,7 +654,9 @@ impl Forage {
                     if let Some(dir) = direction {
                         cost -= 3. * dir.dot(d.sub(origin.bottom_center()));
                     }
-                    if matches!(floor.id.as_str(), "grass_block" | "podzol") {
+                    if let Some(penalty) = coverage {
+                        cost += penalty(origin, p, &self.surveys);
+                    } else if matches!(floor.id.as_str(), "grass_block" | "podzol") {
                         cost -= if desert { 155. } else { 28. };
                     } else if green_ahead {
                         cost -= 115.;
