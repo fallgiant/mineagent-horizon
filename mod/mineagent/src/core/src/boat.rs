@@ -98,6 +98,7 @@ struct Recovery {
     drop_rejected: bool,
     fetch: Option<Fetch>,
     shallow_ticks: u8,
+    turn: Option<Json>,
     nearby_item: Option<(i32, Vec3)>,
     item_tick: Option<u64>,
     settling: bool,
@@ -620,6 +621,7 @@ impl Boat {
                         .with("pickupPulses", self.recovery.pickup_pulses)
                         .with("surfaceFetchTick", self.recovery.fetch.map(|f| f.started))
                         .with("shallowInterceptTicks", self.recovery.shallow_ticks)
+                        .with("fetchTurn", self.recovery.turn.clone())
                         .with("surfaceOffset", self.recovery.fetch.map(|f| f.shift.arr()))
                         .with("dropId", self.recovery.drop_id)
                         .with("dropRejected", self.recovery.drop_rejected)
@@ -1405,8 +1407,14 @@ impl Boat {
                 let lateral = e.pos.sub(r.anchor).dot(side);
                 let velocity = e.pos.sub(pos).dot(side) / dt as f64;
                 let drift = e.pos.sub(pos).dot(axis) / dt as f64;
-                (lateral.abs() >= 0.30 && velocity * lateral.signum() >= 0.045
-                    && drift >= 0. && e.pos.distance(pos) <= 0.45 * dt as f64)
+                // A mainly offshore throw can clear the player's reach
+                // before the pickup delay even at modest sideways speed.
+                // Require measured travel on both axes for that case and
+                // overlap with both strips before committing to a shift.
+                let outward = velocity * lateral.signum();
+                let crossing = lateral.abs() >= 0.30 && outward >= 0.045 && drift >= 0.;
+                let receding = lateral.abs() >= 0.25 && outward >= 0.025 && drift >= 0.04;
+                ((crossing || receding) && e.pos.distance(pos) <= 0.45 * dt as f64)
                     .then(|| side.scale(lateral.signum() * 0.95))
             });
             if offshore(e.pos, r.anchor, axis)
@@ -1533,19 +1541,32 @@ impl Boat {
         // A falling item can reach a shallow bottom before the player
         // has cleared the bank. Keep the same fixed target and deadlines,
         // but distinguish a known two-deep pool from a drop into the sea.
-        let shallow = !f.returning && s.in_water && !s.eye_in_water && s.air >= 270
-            && s.health >= 16. && s.food >= 10 && !s.sprinting
-            && item.is_some_and(|e| shallow_intercept(w, home, f, e.pos, s.pos));
-        let valid = shallow || item.is_some_and(|e| offshore(e.pos, home.add(f.shift), f.axis));
-        f.returning |= found
-            || !valid
-            || elapsed >= 30
-            || s.eye_in_water
-            || s.air < 240
-            || hazard(s, s.pos)
-            || hazard(s, home.add(f.axis.scale(2.5)))
-            || wide && hazard(s, home.add(f.shift).add(f.axis.scale(2.5)))
-            || count + 1 != self.count;
+        let mut shallow = false;
+        if !f.returning {
+            let turn = if found { Some("receipt") }
+                else if elapsed >= 30 { Some("deadline") }
+                else if s.eye_in_water { Some("submerged") }
+                else if s.air < 240 { Some("air") }
+                else if hazard(s, s.pos) { Some("player_hazard") }
+                else if hazard(s, home.add(f.axis.scale(2.5))) { Some("lane_hazard") }
+                else if wide && hazard(s, home.add(f.shift).add(f.axis.scale(2.5))) { Some("side_hazard") }
+                else if count + 1 != self.count { Some("stock_changed") }
+                else if let Some(e) = item {
+                    let surface = offshore(e.pos, home.add(f.shift), f.axis);
+                    let refusal = if !s.in_water { Some("not_in_water") }
+                        else if s.air < 270 { Some("shallow_air") }
+                        else if s.health < 16. || s.food < 10 || s.sprinting { Some("shallow_readiness") }
+                        else { shallow_refusal(w, home, f, e.pos, s.pos) };
+                    shallow = refusal.is_none();
+                    if surface { None } else { refusal }
+                } else { Some("missing_or_ambiguous_drop") };
+            if let Some(reason) = turn {
+                f.returning = true;
+                self.recovery.turn = Some(Json::obj().with("reason", reason)
+                    .with("tick", s.tick).with("player", s.pos.arr())
+                    .with("item", item.map(|e| e.pos.arr())).with("air", s.air));
+            }
+        }
         if f.returning && land && delta.horizontal_length() <= 0.65 {
             return if found {
                 self.collected(s, id)
@@ -2207,26 +2228,25 @@ fn offshore(pos: Vec3, home: Vec3, axis: Vec3) -> bool {
 // check for the same single item after launch, never permission to enter
 // deeper water or follow it sideways. Require both the item and every wet
 // column under the player and fixed intercept to have a level solid floor.
-fn shallow_intercept(w: &dyn BlockView, home: Vec3, f: Fetch, item: Vec3, pos: Vec3) -> bool {
+fn shallow_refusal(w: &dyn BlockView, home: Vec3, f: Fetch, item: Vec3, pos: Vec3) -> Option<&'static str> {
     let axis = f.axis;
     let delta = item.sub(home.add(f.shift));
     let along = delta.dot(axis);
-    if !(1.4..=3.1).contains(&along)
-        || !(-2.0..=-1.35).contains(&delta.y)
-        || delta.horizontal().sub(axis.scale(along)).length() > 1.1
-    {
-        return false;
-    }
+    if !(1.4..=3.1).contains(&along) { return Some("drop_range"); }
+    if !(-2.0..=-1.35).contains(&delta.y) { return Some("drop_height"); }
+    if delta.horizontal().sub(axis.scale(along)).length() > 1.1 { return Some("drop_lateral"); }
     let two_deep = |v: Vec3| {
         let p = BlockPos::new(v.block().x, home.block().y - 1, v.block().z);
         swim_surface(w, p) && swimmable(w, p.down()) && supported(w, p.down().down())
     };
     let intercept = home.add(f.shift).add(axis.scale(1.95));
-    two_deep(item) && [pos, intercept].into_iter().all(|center| {
-        [-0.31, 0.31].into_iter().all(|x| {
+    if !two_deep(item) { return Some("drop_floor"); }
+    for (center, reason) in [(pos, "player_floor"), (intercept, "intercept_floor")] {
+        if ![-0.31, 0.31].into_iter().all(|x| {
             [-0.31, 0.31].into_iter().all(|z| two_deep(center.add(Vec3::new(x, 0., z))))
-        })
-    })
+        }) { return Some(reason); }
+    }
+    None
 }
 
 // Check the full width between the cardinal entry and the fixed intercept.
@@ -3312,6 +3332,36 @@ mod tests {
     }
 
     #[test]
+    fn receding_drop_commits_before_the_delay_only_on_a_verified_wide_bank() {
+        for sign in [-1, 1] {
+            for obstructed in [false, true] {
+                let (mut b, mut s, mut w) = offshore_fixture();
+                let home = s.pos;
+                if obstructed {
+                    w.set(BlockPos::new(sign, 64, 39), "stone");
+                }
+                // Moderate lateral drift, but the item also travels away
+                // from the bank by ~0.06 blocks/tick. Mirror both banks.
+                s.tick -= 7;
+                s.entities[0].pos = home.add(Vec3::new(sign as f64 * 0.22, 0.25, -1.62));
+                b.tick(&s, &w).unwrap();
+                assert!(b.recovery.fetch.is_none());
+                s.tick += 2;
+                s.entities[0].pos = home.add(Vec3::new(sign as f64 * 0.29, 0.24, -1.74));
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!c.attack_click && !c.use_click && b.last_recovery.is_none());
+                if obstructed {
+                    assert!(b.recovery.fetch.is_none());
+                } else {
+                    let f = b.recovery.fetch.unwrap();
+                    assert!(f.shift.x * sign as f64 > 0.9 && !f.returning);
+                    assert_eq!(f.started, s.tick);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn early_fetch_needs_fresh_outward_motion_and_a_clear_side_strip() {
         for why in ["stale", "toward_bank", "still", "changed_id", "obstructed", "current"] {
             let (mut b, mut s, mut w) = offshore_fixture();
@@ -3425,6 +3475,17 @@ mod tests {
                 _ => s.eye_in_water = true,
             }
             let c = b.tick(&s, &w).unwrap();
+            let expected = match reason {
+                "deep" | "floor" => "drop_floor",
+                "air" => "shallow_air",
+                "lateral" => "drop_lateral",
+                "changed" => "missing_or_ambiguous_drop",
+                "timeout" => "deadline",
+                _ => "submerged",
+            };
+            let report = b.report();
+            let turn = report.get("recoveryTrace").unwrap().get("fetchTurn").unwrap();
+            assert_eq!(turn.s("reason"), Some(expected), "{reason}: {turn}");
             assert!(c.jump && b.recovery.fetch.unwrap().returning, "{reason}");
             assert!(!c.sneak && !c.attack_click && !c.use_click && b.last_recovery.is_none());
         }
