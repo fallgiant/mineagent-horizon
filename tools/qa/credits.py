@@ -60,6 +60,95 @@ def forage_telemetry(observed):
     return dict(freeSlots=free, entitySampleSize=len(entities), foodAnimals=animals)
 
 
+# Mirror progression::pick_tier and Survey::new. A spare can be intentional.
+PICK_TIERS = {name + "_pickaxe": level for level, names in enumerate(
+    (("wooden", "golden"), ("stone", "copper"), ("iron",), ("diamond", "netherite")), 1)
+    for name in names}
+
+
+def pick_read(tool, **args):
+    """An unavailable optional observation must not stop or validate a run."""
+    try:
+        reply = call(tool, instance=INSTANCE, timeout=1, **args)
+        if isinstance(reply, dict) and not reply.get("error"):
+            return reply
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+class PickTelemetry:
+    """Sample held tools on count changes and every minute. Never infer crafts from gains."""
+    def __init__(self):
+        self.counts = None
+        self.next_read = 0
+        self.pending = None
+        self.confirmed = set()
+        self.by_reason = {}
+
+    def sample(self, observed, now, mission=None):
+        if "inventory" not in observed:
+            return {}
+        job = observed.get("job") or {}
+        # The mission can still name a job that finished between status and state reads.
+        mission = mission or {}
+        step = mission.get("next") or {}
+        jid = mission.get("job") if step.get("tool") == "crafting.craft" else None
+        if not jid and job.get("tool") == "crafting.craft":
+            jid = job.get("id")
+        if jid and jid not in self.confirmed:
+            self.pending = (jid, now)
+        current = {}
+        slots = {}
+        for stack in observed["inventory"]:
+            item = stack["item"].removeprefix("minecraft:")
+            if item in PICK_TIERS:
+                current[item] = current.get(item, 0) + stack["count"]
+                slots[stack["slot"]] = item
+        old, self.counts = self.counts, current
+        if current == old and (not current or now < self.next_read):
+            return {}
+        if not current and old is None:
+            return {}
+        self.next_read = now + 60
+        gains = {k: n - old.get(k, 0) for k, n in current.items()
+                 if old is not None and n > old.get(k, 0)}
+        menu = pick_read("inventory.get") if current else {}
+        detail = {r["inventorySlot"]: r for r in menu.get("slots", [])
+                  if r.get("inventorySlot") in slots and r.get("known") is True}
+        tools = []
+        for slot, item in sorted(slots.items()):
+            row = detail.get(slot, {})
+            left = row.get("durabilityLeft") if row.get("item", "").removeprefix("minecraft:") == item else None
+            status = ("equipment" if slot >= 36 else "unknown" if left is None else
+                      "reserved" if left <= 3 else "usable")
+            tools.append(dict(item=item, slot=slot, selected=slot == observed.get("selected"),
+                              durabilityLeft=left, status=status))
+
+        report = dict(tools=tools, gains=gains)
+        # Only associate a recent, uniquely identified completed job with a
+        # matching gain. Short jobs can fall between samples. Totals are lower bounds.
+        if gains and self.pending:
+            jid, seen = self.pending
+            self.pending = None
+            result = pick_read("agent.job_get", id=jid) if now - seen <= 60 else {}
+            item = (result.get("arguments") or {}).get("item", "").removeprefix("minecraft:")
+            if (result.get("tool") == "crafting.craft" and result.get("id") == jid
+                    and result.get("state") == "completed" and item in gains):
+                self.confirmed.add(jid)
+                peers = [t for t in tools if PICK_TIERS[t["item"]] >= PICK_TIERS[item]]
+                usable = [t for t in peers if t["status"] == "usable"]
+                reason = ("usable_overlap" if len(usable) >= 2 else
+                          "uncertain" if not any(t["item"] == item for t in usable)
+                          or any(t["status"] == "unknown" for t in peers) else
+                          "worn_replacement" if any(t["status"] == "reserved" for t in peers)
+                          else "no_usable_spare")
+                self.by_reason[reason] = self.by_reason.get(reason, 0) + 1
+                report["completedCraft"] = dict(id=jid, item=item, category=reason)
+        report["confirmedCrafts"] = dict(self.by_reason)
+        return dict(pickaxes=report)
+
+
 def read_dat(path):
     """Read a bounded Java-edition NBT save without an external package."""
     with gzip.open(path, "rb") as stream:
@@ -297,6 +386,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     guard(name, epoch)
     previous = None
     heartbeat = 0.0
+    picks = PickTelemetry()
     deadline = time.monotonic()+seconds
     started = False
     try:
@@ -326,6 +416,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      complete=campaign["complete"], screen=state["screen"],
                      respawns=campaign.get("respawns", 0), health=state["player"]["health"], food=state["player"]["food"],
                      inventory=control("inventory")["counts"], **forage_telemetry(observed),
+                     **picks.sample(observed, time.monotonic(), campaign.get("mission")),
                      position=state["player"].get("block_pos"),
                      next=(campaign.get("mission") or {}).get("next"),
                      strategy=(campaign.get("lastResult") or {}).get("strategy"),

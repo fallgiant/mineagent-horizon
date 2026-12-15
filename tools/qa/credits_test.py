@@ -30,6 +30,84 @@ class ForageTelemetryTests(unittest.TestCase):
         })
 
 
+class PickTelemetryTests(unittest.TestCase):
+    pick = "minecraft:stone_pickaxe"
+    job = dict(tool="crafting.craft", id="job-12")
+    result = dict(job, arguments=dict(item=pick), state="completed")
+
+    def state(self, *slots, crafting=False):
+        return dict(selected=0, inventory=[dict(item=self.pick, slot=i, count=1) for i in slots],
+                    job=self.job if crafting else None)
+
+    def menu(self, *uses):
+        return dict(slots=[dict(known=True, inventorySlot=i, item=self.pick, durabilityLeft=n)
+                           for i, n in enumerate(uses)])
+
+    def test_sparse_reads_and_no_credit_for_recovered_tools(self):
+        picks = credits.PickTelemetry()
+        with patch.object(credits, "call", return_value=self.menu(131)) as read:
+            self.assertEqual(picks.sample(self.state(), 0), {})
+            self.assertEqual(picks.sample({}, 1), {})
+            read.assert_not_called()
+            result = picks.sample(self.state(0), 2)["pickaxes"]
+            self.assertEqual(result["gains"], {"stone_pickaxe": 1})
+            self.assertEqual(result["confirmedCrafts"], {})
+            self.assertTrue(result["tools"][0]["selected"])
+            self.assertEqual(picks.sample(self.state(0), 61), {})
+            read.assert_called_once_with("inventory.get", instance=credits.INSTANCE, timeout=1)
+            self.assertIn("pickaxes", picks.sample(self.state(0), 62))
+            self.assertEqual(picks.sample(self.state(), 63)["pickaxes"]["tools"], [])
+            self.assertEqual(read.call_count, 2)
+
+    def test_classify_only_confirmed_matching_gains(self):
+        for uses, reason in [(3, "worn_replacement"), (4, "usable_overlap"), (None, "uncertain")]:
+            with self.subTest(uses=uses), patch.object(
+                    credits, "call", side_effect=[self.menu(uses), self.menu(uses, 131), self.result,
+                                                  self.menu(uses, 131, 131)]) as read:
+                picks = credits.PickTelemetry()
+                baseline = picks.sample(self.state(0, crafting=True), 0)["pickaxes"]
+                self.assertEqual(baseline["gains"], {})
+                result = picks.sample(self.state(0, 1), 1)["pickaxes"]
+                self.assertEqual(result["completedCraft"]["category"], reason)
+                self.assertEqual(result["confirmedCrafts"], {reason: 1})
+                self.assertEqual(read.call_args.args, ("agent.job_get",))
+                self.assertEqual(read.call_args.kwargs["id"], "job-12")
+                again = picks.sample(self.state(0, 1, 2, crafting=True), 3)["pickaxes"]
+                self.assertNotIn("completedCraft", again)
+                self.assertEqual(again["confirmedCrafts"], {reason: 1})
+
+    def test_mission_job_finishes_between_reads(self):
+        picks = credits.PickTelemetry()
+        picks.sample(self.state(), 0)
+        mission = dict(job=self.job["id"], next=dict(tool="crafting.craft"))
+        with patch.object(credits, "call", side_effect=[self.menu(131), self.result]):
+            result = picks.sample(self.state(0), 1, mission)["pickaxes"]
+        self.assertEqual(result["confirmedCrafts"], {"no_usable_spare": 1})
+
+    def test_stale_failed_unrelated_or_incomplete_jobs(self):
+        for reply in [dict(self.result, state="failed"), dict(self.result, id="other"),
+                      dict(self.result, arguments={"item": "iron_pickaxe"}), {}, TimeoutError()]:
+            picks = credits.PickTelemetry()
+            with patch.object(credits, "call", side_effect=[self.menu(131), reply]):
+                picks.sample(self.state(crafting=True), 0)
+                result = picks.sample(self.state(0), 1)["pickaxes"]
+                self.assertEqual(result["confirmedCrafts"], {})
+        with patch.object(credits, "call", return_value=self.menu(131)) as read:
+            picks = credits.PickTelemetry()
+            picks.sample(self.state(crafting=True), 0)
+            picks.sample(self.state(0), 61)
+            self.assertEqual(read.call_count, 1)
+
+    def test_unknown_wear_and_offhand_are_visible(self):
+        wrong = self.menu(131)
+        wrong["slots"][0]["item"] = "minecraft:iron_pickaxe"
+        for reply in [wrong, {"error": "offline"}, TimeoutError()]:
+            with patch.object(credits, "call", side_effect=[reply]):
+                result = credits.PickTelemetry().sample(self.state(0, 40), 0)["pickaxes"]
+                self.assertEqual([t["status"] for t in result["tools"]], ["unknown", "equipment"])
+                self.assertIsNone(result["tools"][0]["durabilityLeft"])
+
+
 class TransitionTests(unittest.TestCase):
     state = dict(world="fresh", gamemode="survival", player={"health":20})
     status = dict(creative=False, server=dict(address="local", players=["bot"], name="bot"))
