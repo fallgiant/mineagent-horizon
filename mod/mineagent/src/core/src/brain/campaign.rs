@@ -880,7 +880,7 @@ impl Brain {
             strategy = "find_fountain";
         } else if (food_search || barren || seek_lake
             || (ids.iter().any(|v| v.ends_with("_log"))
-                && (buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
+                && (origin.y < 48 || buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))
             || (ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"))))
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
         {
@@ -896,12 +896,17 @@ impl Brain {
                 goal = Goal::Block(p);
                 strategy = "leave_stone_stair";
             } else if allow_break
-                && (exit.is_some() || buried(w, origin))
+                && (exit.is_some() || origin.y < 48 || buried(w, origin))
                 && let Some(m) = upwards_step(s, w, c.heading, exit)
             {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
+            } else if allow_break && (origin.y < 48 || exit.is_some() || buried(w,origin))
+                && let Some(p) = approach_ascent(s,w,c.heading)
+            {
+                goal = Goal::Block(p);
+                strategy = "reach_return_step";
             } else if let Some(p) = (food_search || barren || seek_lake)
                 .then(|| c.forage.frontier(s, w, c.heading, span, exit))
                 .flatten()
@@ -964,7 +969,7 @@ impl Brain {
             || (strategy == "change_bearing" && next.s("kind") == Some("craft"))
             || matches!(
                 strategy,
-                "recover_footing" | "relocate_portal"
+                "recover_footing" | "reach_return_step" | "relocate_portal"
                     | "change_mining_face"
                     | "approach_resource"
                     | "find_fountain"
@@ -1182,6 +1187,38 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
 // Check actual elevations along several bearings. Do not target a basement
 // when a hilltop sits directly above it, and keep each leg short enough
 // to spot animals before they leave the loaded neighbourhood.
+// An open cavern may have no immediately adjacent step. Approach the
+// closest reachable wall with a real ascent, then verify it again on arrival.
+fn approach_ascent(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
+    if !s.on_ground || s.health < 6. || !footing(w,s.feet()) {
+        return None;
+    }
+    let origin = s.feet();
+    let mut preview = s.clone();
+    let mut checked = 0;
+    for radius in 1..=10 {
+        for i in -radius..radius {
+            for (dx,dz) in [(radius,i),(-i,radius),(-radius,-i),(i,-radius)] {
+                for dy in [1,0,2] {
+                    let p = origin.offset(dx,dy,dz);
+                    if !footing(w,p) || s.entities.iter().any(|e| e.hostile && e.alive
+                        && e.pos.distance_sqr(p.center()) < 36.) {continue;}
+                    if ![(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)|
+                        w.block(p.offset(x,0,z)).is_some_and(|b| b.full() && soil_or_rock(&b.id)))
+                    {continue;}
+                    checked += 1;
+                    if checked > 20 {return None;}
+                    preview.pos = p.bottom_center();
+                    if upwards_step(&preview,w,heading,None).is_some() && dry_route(w,origin,p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn forage_stance(s: &Snapshot, w: &dyn BlockView, heading: u32, span: f64, exit: Option<BlockPos>) -> Option<BlockPos> {
     let origin = s.feet();
     let underground = exit.is_some() || buried(w, origin);
@@ -1811,6 +1848,31 @@ mod tests {
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
         sim.world.set(roof.up(),"lava");
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_none());
+    }
+
+    #[test]
+    fn a_high_cavern_roof_does_not_start_a_horizontal_food_search() {
+        let mut sim = soil_lane(5);
+        let at = BlockPos::new(0,15,0);
+        sim.pos = at.bottom_center();
+        for x in -4..=4 { for z in -4..=4 { for y in 0..=12 {
+            sim.world.set(at.offset(x,y,z),"air");
+        }}}
+        let s = sim.snapshot();
+        assert!(!buried(&sim.world,at));
+        assert!(upwards_step(&s,&sim.world,1,None).is_none());
+        let mut b = Brain::new("qa","session".into());
+        let stage = goal("credits");
+        start(&mut b,&s,&sim.world,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        b.scout(&mut c,&s,&sim.world,&stage,&Json::obj().with("kind","forage"));
+        assert_eq!(c.last.s("strategy"),Some("reach_return_step"));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        let p = approach_ascent(&s,&sim.world,1).unwrap();
+        assert_eq!(p.x.abs().max(p.z.abs()),4);
+        sim.pos = p.bottom_center();
+        assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
     }
 
     #[test]
