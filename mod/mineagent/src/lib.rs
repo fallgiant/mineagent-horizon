@@ -694,7 +694,8 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
             }
             info.name = e.name(host);
             info.is_player = kind == "minecraft:player";
-            info.hostile = host.entity_type_is_enemy(&kind);
+            info.hostile = host.entity_type_is_enemy(&kind)
+                && !(kind == "minecraft:enderman" && matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end"));
             // Entity UUIDs are a server read in this SDK; the client names entities by network id.
             info.uuid = format!("{}", e.id());
             if let Some(living) = host.living(e) {
@@ -808,30 +809,33 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     } else {
         st.frame_serial = feed::serial();
     }
-    // `last_attacker` is a server read; a client only sees its health drop. A hit taken while not
-    // burning, drowning or landing is put on the nearest hostile in melee reach, else the
-    // nearest ranged one, which is what self-defense needs to answer it.
-    if s.attacker.is_none() && !s.dead && !s.in_lava && !s.on_fire && s.air > 0 {
-        let hurt = st.last.as_ref().is_some_and(|l| l.in_world && s.health < l.health - 0.01 && l.fall_distance < 3.0);
-        if hurt {
-            let near = |max: f64, ranged: bool| {
-                s.entities
-                    .iter()
-                    // A dragon's lingering breath cloud can hurt several
-                    // seconds after the hit. Speculative self-defense here
-                    // overrides the campaign's escape order for ten seconds.
-                    .filter(|e| e.short_kind() != "ender_dragon")
-                    .filter(|e| e.hostile && e.alive && !e.is_player && (!ranged || matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "blaze" | "ghast" | "witch" | "drowned")))
-                    .map(|e| (e.pos.distance(s.pos), e.id))
-                    .filter(|(d, _)| *d <= max)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, id)| id)
-            };
-            s.attacker = near(4.5, false).or_else(|| near(16.0, true));
-        }
+    if s.attacker.is_none() {
+        s.attacker = inferred_attacker(&s, st.last.as_ref());
     }
     s.chat = std::mem::take(&mut st.chat_in);
     s
+}
+
+// The server may withhold last_attacker. Never let unrelated damage turn
+// a neutral bystander into ten seconds of automatic retaliation.
+fn inferred_attacker(s: &Snapshot, previous: Option<&Snapshot>) -> Option<i32> {
+    let last = previous?;
+    if !s.in_world || !last.in_world || last.dimension != s.dimension || last.dead || s.dead
+        || s.in_lava || s.on_fire || s.air <= 0 || !(last.fall_distance < 3.0 && s.health < last.health - 0.01)
+    {
+        return None;
+    }
+    let near = |max: f64, ranged: bool| {
+        s.entities.iter()
+            .filter(|e| s.automatic_threat(e) && e.short_kind() != "ender_dragon")
+            .filter(|e| !ranged || matches!(e.short_kind(),
+                "skeleton" | "stray" | "bogged" | "pillager" | "blaze" | "ghast" | "witch" | "drowned"))
+            .map(|e| (e.pos.distance(s.pos), e.id))
+            .filter(|(d, _)| *d <= max)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
+    };
+    near(4.5, false).or_else(|| near(16.0, true))
 }
 
 // Only the eight actual dragon parts are pickable. The much larger root
@@ -1215,6 +1219,27 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_damage_never_provokes_a_neutral_piglin() {
+        let last = Snapshot { in_world: true, dimension: "minecraft:the_nether".into(), health: 20., air: 300, ..Default::default() };
+        let mut s = last.clone();
+        s.health = 18.;
+        let mob = |id, kind: &str, d| EntityInfo { id, kind: kind.into(), hostile: true, alive: true,
+            pos: Vec3::new(d, 0., 0.), ..Default::default() };
+        s.entities = vec![mob(1, "minecraft:zombified_piglin", 4.), mob(2, "minecraft:piglin", 12.)];
+        assert_eq!(inferred_attacker(&s, Some(&last)), None);
+        s.entities.push(mob(3, "minecraft:blaze", 11.));
+        assert_eq!(inferred_attacker(&s, Some(&last)), Some(3));
+        s.entities[1].pos.x = 3.;
+        s.inventory = vec![None; 41];
+        s.inventory[36] = Some(feed_item("minecraft:golden_boots", 1, 0, false));
+        assert_eq!(inferred_attacker(&s, Some(&last)), Some(3));
+        s.entities[0].targeting_me = true;
+        assert_eq!(inferred_attacker(&s, Some(&last)), Some(1));
+        s.dimension = "minecraft:overworld".into();
+        assert_eq!(inferred_attacker(&s, Some(&last)), None);
+    }
 
     #[test]
     fn worn_picks_accept_only_default_components_and_exact_wire_damage() {

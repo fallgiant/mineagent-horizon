@@ -316,7 +316,7 @@ impl Tactics {
 
     // Consider incoming projectiles, not just their shooter. A projectile that is
     // stationary or moving away must not freeze combat when it sticks in a wall.
-    fn projectile(&mut self, s: &Snapshot, w: &dyn BlockView, shield: bool) -> Option<Controls> {
+    fn projectile(&mut self, s: &Snapshot, w: &dyn BlockView, shield: bool, contact: Option<&EntityInfo>) -> Option<Controls> {
         let body = Aabb::entity(s.pos, 0.92, 1.95);
         let (threat, eta) = s
             .entities
@@ -345,9 +345,28 @@ impl Tactics {
             active: true,
             ..Default::default()
         };
-        self.aim(s, &mut c, threat.pos);
-        let yaw = c.yaw.unwrap_or(s.yaw);
         c.use_hold = shield && !s.offhand_cooldown && s.offhand().is_some_and(|v| v.short() == "shield");
+        // Shield checks use horizontal facing. Cover both incoming directions
+        // when turning all the way toward the arrow would expose our flank.
+        // If the threats oppose each other or our turn cannot cover both
+        // this tick, retain the ordinary projectile response.
+        let mut shared = false;
+        if c.use_hold && let Some(mob) = contact
+            && s.automatic_threat(mob) && !archer(mob)
+            && mob.pos.distance_sqr(s.pos) <= 2.8 * 2.8 && line_of_sight(w, s.eye(), mob.eye())
+        {
+            let melee = mob.pos.sub(s.pos).horizontal().normalize();
+            let incoming = threat.pos.sub(s.pos).horizontal().normalize();
+            if (-0.75..0.35).contains(&melee.dot(incoming)) {
+                self.aim(s, &mut c, s.eye().add(melee.add(incoming)));
+                let facing = crate::geom::view_vector(c.yaw.unwrap_or(s.yaw), 0.);
+                shared = facing.dot(melee) > 0.20 && facing.dot(incoming) > 0.20;
+            }
+        }
+        if !shared {
+            self.aim(s, &mut c, threat.pos);
+        }
+        let yaw = c.yaw.unwrap_or(s.yaw);
         (c.forward, c.strafe) = footwork::dodge(s, w, yaw, threat, eta);
         if !c.use_hold && c.strafe == 0. && c.forward == 0. {
             return None;
@@ -600,7 +619,7 @@ impl Tactics {
             });
         }
         if self.draw.is_none() && !s.gliding && gap.is_finite() {
-            if let Some(c) = self.projectile(s, w, shield) {
+            if let Some(c) = self.projectile(s, w, shield, (!explicit).then_some(t)) {
                 self.meal = None;
                 return Some(c);
             }
@@ -2236,6 +2255,35 @@ mod tests {
         sim.entities[0].pos.z = 2.5;
         assert!(!step(&mut b, &sim).use_hold);
         assert_eq!(b.tactics.meals, 1);
+    }
+
+    #[test]
+    fn shielding_an_arrow_keeps_close_melee_in_the_guard_arc() {
+        let (mut sim, mut b) = setup(2.);
+        sim.give(40, "shield", 1);
+        sim.entities[0].hostile = true;
+        sim.entities[0].pos = Vec3::new(2.5, 64., -0.5);
+        sim.entities.push(EntityInfo {
+            id: 7, kind: "minecraft:arrow".into(), alive: true,
+            pos: Vec3::new(0.5, 65.5, 6.), vel: Vec3::new(0., 0., -1.3),
+            ..Default::default()
+        });
+        let mut s = sim.snapshot();
+        s.yaw = -30.;
+        s.attacker = Some(1);
+        let c = b.tactics.special(&s, &s.entities[0], &sim.world, false, true, false).unwrap();
+        let facing = crate::geom::view_vector(c.yaw.unwrap(), 0.);
+        assert!(c.use_hold && !c.attack_click);
+        for e in &s.entities {
+            assert!(facing.dot(e.pos.sub(s.pos).horizontal().normalize()) > 0.2);
+        }
+        for explicit in [true, false] {
+            if !explicit {
+                s.entities[0].pos = Vec3::new(0.5, 64., -1.5);
+            }
+            let c = b.tactics.special(&s, &s.entities[0], &sim.world, false, true, explicit).unwrap();
+            assert!(c.use_hold && c.yaw.unwrap().abs() < 0.01);
+        }
     }
 
     #[test]

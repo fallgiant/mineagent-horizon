@@ -316,7 +316,7 @@ impl Combat {
                 let best = s
                     .entities
                     .iter()
-                    .filter(|e| e.hostile && e.alive && !e.custom_named && !e.tamed && !e.is_player)
+                    .filter(|e| s.automatic_threat(e))
                     .map(|e| {
                         (
                             guard_score(e.pos.distance(ward.pos), e.pos.distance(me), e.fuse_lit, e.targeting_me),
@@ -1670,6 +1670,10 @@ mod tests {
         z.targeting_me = true;
         s.entities.push(z);
         s.entities.push(zombie(3, Vec3::new(30.0, 64.0, 0.0)));
+        let mut neutral = zombie(4, s.entities[0].pos);
+        neutral.kind = "minecraft:zombified_piglin".into();
+        neutral.targeting_me = false;
+        s.entities.push(neutral);
         let mut combat = Combat::default();
         combat.self_defense = false;
         combat.guard = Some(GuardOrder { ward: "Buddy".into() });

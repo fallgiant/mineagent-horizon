@@ -296,6 +296,26 @@ impl Snapshot {
     pub fn offhand(&self) -> Option<&Item> {
         self.item(OFFHAND)
     }
+    /// Enemy type is static in the client. Only infer aggression for a
+    /// potentially neutral mob when its own behavior or a known hit supports it.
+    /// This does not limit explicit orders or precautionary route avoidance.
+    pub fn automatic_threat(&self, e: &EntityInfo) -> bool {
+        if !e.alive || !e.hostile || e.is_player || e.custom_named || e.tamed {
+            return false;
+        }
+        if e.targeting_me || self.attacker == Some(e.id) {
+            return true;
+        }
+        match e.short_kind() {
+            "zombified_piglin" => false,
+            "piglin" => !(36..40).any(|slot| self.item(slot).is_some_and(|i| {
+                i.count > 0 && i.short() == ["golden_boots", "golden_leggings", "golden_chestplate", "golden_helmet"][slot - 36]
+            })),
+            // Only in the End is hostility populated from the synced anger flag.
+            "enderman" => matches!(self.dimension.as_str(), "the_end" | "minecraft:the_end"),
+            _ => true,
+        }
+    }
     pub fn entity(&self, id: i32) -> Option<&EntityInfo> {
         self.entities.iter().find(|e| e.id == id)
     }
