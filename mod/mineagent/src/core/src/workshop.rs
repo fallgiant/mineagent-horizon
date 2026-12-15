@@ -102,7 +102,24 @@ pub fn choose_fuel(s: &Snapshot, input: &str, smelts: u32) -> Option<String> {
             best = Some((score, id));
         }
     }
-    best.map(|(_, id)| id)
+    let (_, fuel) = best?;
+    if fuel == "minecraft:stick" && smelts > 0 {
+        // Two sticks cost a plank to replace and smelt just one item. A
+        // plank smelts 1.5. Preserve the last two handles, or save at least
+        // one whole board on longer jobs. Use a single covering stack so
+        // this never trades a complete batch for a refill or supply trip.
+        let needed = (smelts * 200).div_ceil(300);
+        let stock = || s.inventory.iter().take(36).flatten();
+        let sticks = stock().filter(|i| i.short() == "stick").map(|i| i.count).sum::<u32>();
+        if (sticks < smelts * 2 + 2 || needed < smelts)
+            && let Some(board) = stock()
+                .filter(|i| i.count >= needed && i.id.ends_with("_planks") && automatic_fuel(&i.id, input))
+                .min_by_key(|i| i.count)
+        {
+            return Some(board.id.clone());
+        }
+    }
+    Some(fuel)
 }
 
 // A short private iron batch may combine burnable plank species. Never
@@ -2160,6 +2177,48 @@ mod tests {
         assert_eq!(choose_fuel(&s, "minecraft:raw_iron", 8).as_deref(), Some("minecraft:coal"));
         assert!(!automatic_fuel("minecraft:oak_planks", "minecraft:oak_planks"));
         assert!(!automatic_fuel("minecraft:lava_bucket", "minecraft:raw_iron"));
+    }
+
+    #[test]
+    fn automatic_fuel_keeps_handles_without_losing_batch_capacity() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:stick", 2);
+        b.sim.give(1, "minecraft:oak_planks", 2);
+        b.sim.give(2, "minecraft:warped_planks", 1);
+        b.sim.give(3, "minecraft:poplar_planks", 1);
+        let fuel = |b: &Bench, count| choose_fuel(&b.snapshot(), "minecraft:beef", count).unwrap();
+        assert_eq!(fuel(&b, 1), "minecraft:poplar_planks");
+        b.sim.give(0, "minecraft:stick", 4);
+        assert_eq!(fuel(&b, 1), "minecraft:stick"); // two spare handles remain
+        assert_eq!(fuel(&b, 2), "minecraft:oak_planks");
+        b.sim.give(0, "minecraft:stick", 10);
+        assert_eq!(fuel(&b, 3), "minecraft:oak_planks"); // two boards instead of six sticks
+        assert_eq!(fuel(&b, 4), "minecraft:stick"); // neither stack covers four
+        b.sim.inventory[3] = None;
+        assert_eq!(choose_fuel(&b.snapshot(), "minecraft:oak_planks", 3).as_deref(), Some("minecraft:stick"));
+    }
+
+    #[test]
+    fn private_smelt_keeps_tool_handles_but_honors_explicit_sticks() {
+        for explicit in [false, true] {
+            let mut b = Bench::new();
+            for (i, (id, n)) in [("furnace", 1), ("raw_iron", 1), ("stick", 2),
+                ("oak_planks", 2), ("stone_pickaxe", 1)].into_iter().enumerate() {
+                b.sim.give(i, &normalize(id), n);
+            }
+            let mut args = Json::obj().with("input", "raw_iron").with("output", "iron_ingot")
+                .with("count", 1).with("privateFurnace", true).with("cleanupAfter", true);
+            if explicit { args.set("fuel", "stick"); }
+            let mut ws = Workshop::default();
+            start(&mut b, &mut ws, "furnace.smelt", args).unwrap();
+            let (ok, r) = b.run(&mut ws, 1200);
+            assert!(ok, "{r}");
+            let s = b.snapshot();
+            assert_eq!(s.count("stick"), if explicit { 0 } else { 2 });
+            assert_eq!(s.count("oak_planks"), if explicit { 2 } else { 1 });
+            assert_eq!(s.count("iron_ingot"), 1);
+            assert_eq!(s.count("furnace"), 1);
+        }
     }
 
     #[test]
