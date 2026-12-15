@@ -390,10 +390,38 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.simulate("end", **kwargs)
 
+    def test_extended_ordinary_end_passes_duration_and_waits_for_receipts(self):
+        # The first event arrives beyond the old 1200 + 240 runner deadline.
+        # No client, world, display or builds are needed for this replay.
+        proc = Mock()
+        proc.poll.return_value = None
+        runner = Mock(returncode=0)
+        runner.poll.return_value = 0
+
+        def spawn(args, stdout, **kwargs):
+            self.assertEqual(args[4:], ["--epoch", "session", "--seconds", "1800"])
+            stdout.write(b"".join(json.dumps(row).encode() + b"\n" for row in evidence("end")))
+            stdout.flush()
+            return runner
+
+        for elapsed in (1799, 2040):
+            with patch.object(lab.course, "CACHE", Path.cwd()), patch.object(lab, "guard"), \
+                    patch.object(lab, "emit"), patch.object(lab, "stop") as stop, \
+                    patch.object(lab.subprocess, "Popen", side_effect=spawn), \
+                    patch.object(lab.time, "monotonic", side_effect=[0, elapsed, elapsed]):
+                if elapsed == 2040:
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        lab.run_suite(proc, Path.cwd(), lambda: False, "end", 1800, "session")
+                else:
+                    lab.run_suite(proc, Path.cwd(), lambda: False, "end", 1800, "session")
+                stop.assert_called_once_with(runner)
+
     def test_reject_unknown_suite_or_timeout(self):
         self.assertTrue(lab.valid_duration("end", 1200))
         self.assertTrue(lab.valid_duration("end", 181))
-        for suite, seconds in (("../invalid", 90), ("end", 1201), ("blaze", 14),
+        self.assertTrue(lab.valid_duration("end", 1800))
+        self.assertTrue(lab.valid_duration("cycle", 1200))
+        for suite, seconds in (("../invalid", 90), ("end", 1801), ("cycle", 1201), ("blaze", 14),
                                ("barter", 181), ("bastion", 181), ("end", 90.0)):
             with self.assertRaisesRegex(RuntimeError, "Invalid trial"):
                 lab.run("version", lambda: False, suite, seconds)

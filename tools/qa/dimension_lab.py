@@ -4,8 +4,12 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/dimension_lab.py VERSION --suite blaze
 
 Watch only. Barter and bastion score verified trades, including non-pearl rolls.
-Nether cases allow 15..180 seconds. End allows 15..1200 seconds for a full
-encounter. Set the outer deadline at least 300 seconds beyond the case limit.
+Nether cases allow 15..180 seconds, cycle 15..1200 and ordinary End 15..1800.
+The default remains 90 seconds. To compare longer supplied no-bed runs, use
+--suite end --seconds 1800 and pass --seconds 2400 to the outer bounded.py.
+This leaves room for world startup, the 240-second runner allowance and cleanup.
+Save each JSONL stream separately, then run dragon_compare.py BASELINE CANDIDATE.
+Compare the same duration when measuring totals. A timeout is still a failure.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
 Add --stop-failed-cycle to end failed attempts after collecting window evidence.
 Cycle requires all ten crystals after the win plus persisted fight evidence.
@@ -199,6 +203,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
     check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
     check(not stop_failed_cycle or suite == "cycle", "--stop-failed-cycle requires --suite cycle")
+    check(valid_duration(suite, seconds), "Invalid trial")
     name, script, options = SUITES[suite]
     env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=name,
                PATH="/usr/bin", LANG="C.UTF-8")
@@ -249,7 +254,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
 
 
 def valid_duration(suite, seconds):
-    return suite in SUITES and type(seconds) is int and 15 <= seconds <= (1200 if suite in ("end", "cycle") else 180)
+    maximum = {"end": 1800, "cycle": 1200}.get(suite, 180)
+    return suite in SUITES and type(seconds) is int and 15 <= seconds <= maximum
 
 
 def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False):
@@ -306,7 +312,7 @@ if __name__ == "__main__":
     parser.add_argument("--stop-failed-cycle", action="store_true",
                         help="Only for --suite cycle. Stop after irreversible failure and telemetry.")
     parser.add_argument("--suite", choices=SUITES, required=True)
-    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for end or cycle")
+    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for cycle or 1800 for ordinary end (default 90)")
     args = parser.parse_args()
     interrupted = False
 
