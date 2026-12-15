@@ -10,6 +10,7 @@ use crate::{
     workshop,
 };
 
+mod banks;
 mod desert;
 mod fields;
 mod frontier;
@@ -21,6 +22,7 @@ type Action = (String, Json);
 #[derive(Default)]
 pub struct Forage {
     source: Option<Source>,
+    banks: banks::Memory,
     desert: desert::Survey,
     herd: herds::Detour,
     pub(crate) allow_kitchen: bool,
@@ -683,6 +685,7 @@ impl Forage {
     /// Track only the selected animal while combat owns the controls. The
     /// death animation may end before the mission polls for another action.
     pub fn observe(&mut self, s: &Snapshot) {
+        self.banks.refresh(s);
         let Some(source) = self.source.as_mut() else {
             return;
         };
