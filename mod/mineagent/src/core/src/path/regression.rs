@@ -504,3 +504,30 @@ fn bridge_holds_position_on_stale_crosshair() {
     let c = nav.tick(&s, &sim.world);
     assert!(c.sneak && !c.use_click && c.forward == 0.);
 }
+
+#[test]
+fn revalidates_landing_clearance_and_sprint_before_launch() {
+    for hazard in ["ceiling", "takeoff", "landing", "hunger", "lava"] {
+        let mut world = GridWorld::flat();
+        trench(&mut world, 1..=3, -10..=10);
+        let mut sim = Sim::new(world, p(0, 0).bottom_center());
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(p(4, 0)), NavSettings { max_fall: 0, allow_parkour: true, ..walk_only() });
+        nav.tick(&sim.snapshot(), &sim.world);
+        assert_eq!(nav.moves[0].kind, MoveKind::Parkour);
+        let mut s = sim.snapshot();
+        s.yaw = -90.0;
+        s.pos.x = 0.89;
+        match hazard {
+            "ceiling" => sim.world.set(P::new(2, 67, 0), "stone"),
+            "takeoff" => sim.world.set(p(0, 0).down(), "air"),
+            "landing" => sim.world.set(p(4, 0).down(), "air"),
+            "hunger" => s.food = 6,
+            "lava" => sim.world.set(p(2, 0).down(), "lava"),
+            _ => unreachable!(),
+        }
+        let c = nav.tick(&s, &sim.world);
+        assert!(c.sneak && !c.jump && !c.sprint && c.forward == 0.0, "{hazard}");
+        assert_eq!(nav.last_reason.as_deref(), Some("terrain_changed"));
+    }
+}

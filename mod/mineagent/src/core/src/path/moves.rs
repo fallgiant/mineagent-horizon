@@ -472,7 +472,7 @@ impl<'a> PathContext<'a> {
                     .all(|y| clear(BlockPos::new(m.to.x, y, m.to.z)))
             }
             MoveKind::Parkour => {
-                if !self.standable(floor) || (m.sprint && !self.allow_sprint) { return false; }
+                if !self.standable(m.from.down()) || !self.standable(floor) || (m.sprint && !self.allow_sprint) { return false; }
                 (0..=dx.abs().max(dz.abs())).all(|k| {
                     let c = m.from.offset(k * dx.signum(), 0, k * dz.signum());
                     let start = if c == floor {1} else {0};
