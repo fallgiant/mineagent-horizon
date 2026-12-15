@@ -54,12 +54,47 @@ fn near_threat(s: &Snapshot, at: Vec3) -> bool {
         .any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(at) < 64.)
 }
 
+fn sand(id: &str) -> bool {
+    matches!(id, "sand" | "red_sand")
+}
+
+// A dune may be several layers thick. Follow the whole vertical load path
+// to a known solid base. Never assume a suspended sheet is safe merely
+// because the game has not yet processed a neighboring block update.
+fn supported(w: &dyn BlockView, floor: BlockPos) -> bool {
+    const MAX_SAND: i32 = 12;
+    for depth in 0..=MAX_SAND {
+        let q = floor.offset(0, -depth, 0);
+        if q.y < w.min_y() {
+            return false;
+        }
+        let Some(b) = w.block(q) else { return false };
+        if !b.standable() || b.fluid != Fluid::None {
+            return false;
+        }
+        if !b.falls {
+            return depth == 0 || b.full() && !b.id.ends_with("_leaves");
+        }
+        if !sand(&b.id) {
+            return false;
+        }
+    }
+    false
+}
+
 fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
-    w.block(p.down())
-        .is_some_and(|b| b.standable() && b.fluid == Fluid::None)
-        && [p, p.up()]
+    [p, p.up()]
+        .into_iter()
+        .all(|q| w.block(q).is_some_and(|b| b.passable() && b.fluid == Fluid::None))
+        && supported(w, p.down())
+}
+
+fn safe_route(s: &Snapshot, w: &dyn BlockView, route: &crate::path::PlanResult) -> bool {
+    route.complete
+        && route
+            .moves
             .iter()
-            .all(|&q| w.block(q).is_some_and(|b| b.passable() && b.fluid == Fluid::None))
+            .all(|m| safe(w, m.to) && !near_threat(s, m.to.center()))
 }
 
 // Combat moves independently of navigation. Only initiate it on a short,
@@ -199,8 +234,7 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
                 || [(0, 1), (0, -1), (1, 0), (-1, 0)].iter().any(|&(x, z)| {
                     let q = e.pos.block().offset(x, 0, z);
                     // A raised grass step is safe. A hole or a lava lip is not.
-                    !safe(w, q)
-                        && !(w.block(q).is_some_and(|b| b.full() && b.standable() && !b.falls) && safe(w, q.up()))
+                    !safe(w, q) && !(w.block(q).is_some_and(|b| b.full() && b.standable()) && safe(w, q.up()))
                 })
             {
                 return None;
@@ -230,7 +264,7 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
         .take(3)
     {
         let plan = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(e.pos.block()), 420);
-        if plan.complete && plan.moves.iter().all(|m| !near_threat(s, m.to.center())) {
+        if safe_route(s, w, &plan) {
             return Some(e);
         }
     }
@@ -328,11 +362,48 @@ impl Forage {
             })
             .min_by_key(|e| e.pos.block().dist_sqr(origin))
             .map(|e| e.pos);
-        let heading_angle = heading as f64 * 0.095;
+        let desert = w
+            .block(origin.down())
+            .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
+        // Preserve the actual direction of travel across featureless dunes.
+        // A rejected destination or partial move is not a successful leg.
+        let direction = self
+            .surveys
+            .iter()
+            .rev()
+            .nth(1)
+            .filter(|_| self.last_choice.is_some_and(|p| p.dist_sqr(origin) <= 4))
+            .map(|p| origin.bottom_center().sub(p.bottom_center()).horizontal().normalize());
+        let heading_angle = if let Some(d) = direction {
+            d.z.atan2(d.x)
+        } else if self.last_choice.is_some() {
+            heading as f64 * 2.3999632297
+        } else {
+            heading as f64 * 0.095
+        };
         let mut candidates = Vec::new();
         for i in 0..16 {
             let angle = heading_angle + i as f64 * std::f64::consts::TAU / 16.;
-            for r in [span.min(16.), span.min(9.)] {
+            // Trees and grass beyond the next leg give a direction out of
+            // desert. The actual waypoint must still pass the path checks.
+            let green_ahead = desert
+                && [22., 30.].into_iter().any(|r| {
+                    let q = origin.offset((angle.cos() * r).round() as i32, 0, (angle.sin() * r).round() as i32);
+                    (-4..=5).any(|dy| {
+                        let p = q.offset(0, dy, 0);
+                        w.block(p).is_some_and(|b| {
+                            if matches!(b.id.as_str(), "grass_block" | "podzol") {
+                                // Sight to the center of a distant floor block
+                                // intersects its neighbors before the target.
+                                safe(w, p.up()) && line_of_sight(w, s.eye(), p.up().center())
+                            } else {
+                                (b.id == "melon" || b.id.ends_with("_log") || b.id.ends_with("_leaves"))
+                                    && crate::clear_area::visible_target(w, s.eye(), p)
+                            }
+                        })
+                    })
+                });
+            for r in [span.min(16.), span.min(9.), span.min(5.)] {
                 let dx = (angle.cos() * r).round() as i32;
                 let dz = (angle.sin() * r).round() as i32;
                 for dy in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7] {
@@ -345,13 +416,16 @@ impl Forage {
                     };
                     // Stay on natural land. A roof of solid rock distinguishes
                     // a cave from spruce branches in the observed taiga.
-                    if floor.falls
-                        || floor.id.ends_with("_leaves")
+                    if floor.id.ends_with("_leaves")
                         || (2..=7).any(|y| {
                             w.block(p.offset(0, y, 0)).is_none_or(|b| {
                                 matches!(
                                     b.id.as_str(),
                                     "stone"
+                                        | "sandstone"
+                                        | "red_sandstone"
+                                        | "sand"
+                                        | "red_sand"
                                         | "granite"
                                         | "diorite"
                                         | "andesite"
@@ -375,8 +449,13 @@ impl Forage {
                     if let Some(animal) = herd {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
                     }
-                    if floor.id == "grass_block" {
-                        cost -= 28.;
+                    if let Some(dir) = direction {
+                        cost -= 3. * dir.dot(d.sub(origin.bottom_center()));
+                    }
+                    if matches!(floor.id.as_str(), "grass_block" | "podzol") {
+                        cost -= if desert { 155. } else { 28. };
+                    } else if green_ahead {
+                        cost -= 115.;
                     }
                     candidates.push((cost, p));
                     break;
@@ -391,9 +470,24 @@ impl Forage {
         ctx.allow_water = false;
         ctx.allow_parkour = false;
         ctx.max_fall = 1;
-        for (_, p) in candidates.into_iter().take(5) {
+        // Reserve checks for shorter legs. A narrow dune or loaded edge
+        // may have no path to any of the highly scored distant waypoints.
+        let mut checked = [0u8; 3];
+        for (_, p) in candidates {
+            let radius = p.bottom_center().sub(origin.bottom_center()).horizontal_length();
+            let tier = if radius > 12. {
+                0
+            } else if radius > 7. {
+                1
+            } else {
+                2
+            };
+            if checked[tier] >= [5, 3, 3][tier] {
+                continue;
+            }
+            checked[tier] += 1;
             let path = crate::path::plan(&ctx, origin, &crate::path::Goal::Block(p), 360);
-            if path.complete && path.moves.iter().all(|m| !near_threat(s, m.to.center())) {
+            if safe_route(s, w, &path) {
                 self.last_choice = Some(p);
                 return Some(p);
             }
@@ -421,7 +515,9 @@ impl Forage {
     /// Track only the selected animal while combat owns the controls. The
     /// death animation may end before the mission polls for another action.
     pub fn observe(&mut self, s: &Snapshot) {
-        let Some(source) = self.source.as_mut() else { return };
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
         if !s.in_world
             || s.dead
             || s.dimension != source.dimension
@@ -497,7 +593,7 @@ impl Forage {
             ctx.allow_parkour = false;
             ctx.max_fall = 1;
             let path = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(p), 240);
-            if !path.complete || path.moves.iter().any(|m| near_threat(s, m.to.center())) {
+            if !safe_route(s, w, &path) {
                 return None;
             }
             p
@@ -898,6 +994,131 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "furnace.smelt");
         s.inventory[0] = None;
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+    }
+
+    struct Dunes {
+        grass_x: i32,
+        depth: i32,
+        base: Option<&'static str>,
+        collapse: Option<i32>,
+    }
+    impl Default for Dunes {
+        fn default() -> Self {
+            Self {
+                grass_x: i32::MAX,
+                depth: 4,
+                base: Some("sandstone"),
+                collapse: None,
+            }
+        }
+    }
+    impl BlockView for Dunes {
+        fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+            let id = if p.y >= 64 {
+                "air"
+            } else if p.x >= self.grass_x {
+                "grass_block"
+            } else if p.y >= 64 - self.depth {
+                if p.z % 2 == 0 { "sand" } else { "red_sand" }
+            } else if self.collapse.is_some_and(|r| p.x.abs().max(p.z.abs()) == r) {
+                "air"
+            } else {
+                self.base?
+            };
+            Some(crate::blocks::classify(id))
+        }
+    }
+
+    #[test]
+    fn supported_dunes_hold_an_outbound_bearing_for_multiple_legs() {
+        let (mut s, _) = fixture();
+        let w = Dunes::default();
+        let mut f = Forage::default();
+        let start = s.pos;
+        let mut bearing = Vec3::ZERO;
+        for heading in 89..=100 {
+            let p = f.frontier(&s, &w, heading, 16., None).unwrap();
+            let d = p.bottom_center().sub(s.pos);
+            if heading == 89 {
+                bearing = d.normalize()
+            }
+            assert!(d.dot(bearing) > 13., "{p:?} {bearing:?}");
+            s.pos = p.bottom_center();
+        }
+        assert!(start.distance(s.pos) > 170.);
+    }
+
+    #[test]
+    fn surface_survey_turns_toward_visible_green_land_and_leaves_sand() {
+        let (mut s, _) = fixture();
+        let w = Dunes {
+            grass_x: 23,
+            ..Default::default()
+        };
+        let mut f = Forage::default();
+        for heading in [89, 90] {
+            let p = f.frontier(&s, &w, heading, 16., None).unwrap();
+            assert!(p.x > s.feet().x + 10, "{p:?}");
+            s.pos = p.bottom_center();
+        }
+        assert!(s.feet().x >= w.grass_x);
+    }
+
+    #[test]
+    fn suspended_wet_unloaded_and_deep_sand_never_authorize_a_route() {
+        let (mut s, _) = fixture();
+        s.entities.push(entity("cow", 42, 3));
+        for base in [
+            None,
+            Some("air"),
+            Some("water"),
+            Some("lava"),
+            Some("gravel"),
+            Some("magma_block"),
+            Some("oak_leaves"),
+        ] {
+            let w = Dunes {
+                base,
+                ..Default::default()
+            };
+            assert!(!safe(&w, s.feet()), "{base:?}");
+            assert!(Forage::default().frontier(&s, &w, 89, 16., None).is_none());
+            assert!(hunt(&s, &w).is_none());
+        }
+        assert!(!safe(
+            &Dunes {
+                depth: 13,
+                ..Default::default()
+            },
+            s.feet()
+        ));
+        assert!(safe(
+            &Dunes {
+                depth: 12,
+                ..Default::default()
+            },
+            s.feet()
+        ));
+        let w = Dunes {
+            collapse: Some(2),
+            ..Default::default()
+        };
+        assert!(safe(&w, s.feet()));
+        assert!(safe(&w, s.feet().offset(16, 0, 0)));
+        assert!(Forage::default().frontier(&s, &w, 89, 16., None).is_none());
+        assert!(!approach(&s, &w, s.entities[0].pos));
+    }
+
+    #[test]
+    fn narrow_supported_dune_uses_a_shorter_leg_without_crossing_a_void() {
+        let (s, _) = fixture();
+        let w = Dunes {
+            collapse: Some(6),
+            ..Default::default()
+        };
+        let p = Forage::default().frontier(&s, &w, 89, 16., None).unwrap();
+        assert!(p.x.abs().max(p.z.abs()) < 6);
+        assert_ne!(p, s.feet());
     }
 
     #[test]
