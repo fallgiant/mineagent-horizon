@@ -13,6 +13,7 @@ use crate::{
 mod desert;
 mod fields;
 mod frontier;
+mod herds;
 mod trees;
 
 type Action = (String, Json);
@@ -21,6 +22,8 @@ type Action = (String, Json);
 pub struct Forage {
     source: Option<Source>,
     desert: desert::Survey,
+    herd: herds::Detour,
+    pub(crate) allow_kitchen: bool,
     pending_leg: Option<(BlockPos, BlockPos)>,
     stalled: std::collections::VecDeque<(BlockPos, u64)>,
     surveys: std::collections::VecDeque<BlockPos>,
@@ -259,15 +262,19 @@ fn same_id(a: &str, b: &str) -> bool {
         .eq(b.bytes().filter(|c| *c != b'-').map(normalize))
 }
 
-fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<(&'a EntityInfo, &'static str)> {
-    let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
+fn hunt_candidates<'a>(
+    s: &'a Snapshot,
+    w: &dyn BlockView,
+    range: std::ops::RangeInclusive<f64>,
+    can_cook: bool,
+) -> Vec<(&'a EntityInfo, f64, &'static str)> {
     let mut candidates: Vec<_> = s
         .entities
         .iter()
         .filter_map(|e| {
             let (drop, value) = prey(s, e, can_cook)?;
             let d = e.pos.distance(s.pos);
-            if d > 32.
+            if !range.contains(&d)
                 || near_threat(s, e.pos)
                 || !safe(w, e.pos.block())
                 || same_id(&e.uuid, &s.player_uuid)
@@ -297,6 +304,11 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<(&'a EntityInfo, &'sta
         })
         .collect();
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    candidates
+}
+
+fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool) -> Option<(&'a EntityInfo, &'static str)> {
+    let candidates = hunt_candidates(s, w, 0.0..=32.0, can_cook);
     // Keep a walk to a feeding ground separate from permission to swing.
     // Long approaches can go around trees or hills. At close range require
     // a fresh direct sightline and a safe pursuit on observed terrain.
@@ -319,8 +331,33 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<(&'a EntityInfo, &'sta
     None
 }
 
+impl Forage {
+    // Dragon provisioning already obtains the furnace ingredients when it
+    // sees raw chicken. Only rely on that follow-up in an opted-in campaign
+    // with the time, fuel, tool life and room to make the missing station.
+    fn can_cook_chicken(&self, s: &Snapshot) -> bool {
+        if workshop::choose_fuel(s, "minecraft:chicken", 1).is_none() {
+            return false;
+        }
+        s.count("furnace") > 0 || (self.allow_kitchen
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && s.food >= 15 && s.health >= 14.
+            && s.count("chicken") == 0 && s.count("crafting_table") > 0
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 4
+            && s.inventory.iter().take(36).flatten().any(|i| {
+                matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+                    && i.count > 0 && i.durability_left().is_some_and(|n| n >= 16)
+            }))
+    }
+
+    pub(crate) fn hunt_available(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        s.health >= 6. && !near_threat(s, s.pos) && hunt(s, w, self.can_cook_chicken(s)).is_some()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn hunt_available(s: &Snapshot, w: &dyn BlockView) -> bool {
-    s.health >= 6. && !near_threat(s, s.pos) && hunt(s, w).is_some()
+    Forage::default().hunt_available(s, w)
 }
 
 fn berries(
@@ -517,7 +554,7 @@ impl Forage {
         }
         // A remote herd gives a useful bearing. This only selects a survey
         // position. A fresh hunt decision still checks every target and route.
-        let can_cook = s.count("furnace") > 0 && workshop::choose_fuel(s, "minecraft:chicken", 1).is_some();
+        let can_cook = self.can_cook_chicken(s);
         let mut herd = s
             .entities
             .iter()
@@ -808,7 +845,10 @@ impl Forage {
         if s.health < 6. {
             return None;
         }
-        let (animal, drop) = hunt(s, w)?;
+        let can_cook = self.can_cook_chicken(s);
+        let Some((animal, drop)) = hunt(s, w, can_cook) else {
+            return self.herd.approach(s, w, can_cook);
+        };
         if animal.pos.distance(s.pos) > 5. {
             return Some(walk(animal.pos.block(), 3.));
         }
@@ -1158,6 +1198,96 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
     }
 
+    #[test]
+    fn fresh_kitchen_can_stop_for_chickens_before_the_first_furnace() {
+        let (mut s, w) = fixture();
+        s.food = 20;
+        for (i, (id, n)) in [
+            ("stone_pickaxe", 1), ("crafting_table", 1), ("birch_log", 8),
+            ("oak_planks", 2), ("stick", 4), ("stone_axe", 1), ("wooden_pickaxe", 1),
+        ].into_iter().enumerate() {
+            s.inventory[i] = Some(Item::new(id, n));
+        }
+        s.entities = (21..25).map(|x| EntityInfo {
+            height: 0.7,
+            width: 0.4,
+            ..entity("chicken", x, x)
+        }).collect();
+        let mut f = Forage::default();
+        assert!(!f.hunt_available(&s, &w));
+        assert!(f.next(&s, &w).is_none());
+        f.allow_kitchen = true;
+        assert!(f.hunt_available(&s, &w));
+        assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+        for i in [0, 1] {
+            let old = s.inventory[i].take();
+            assert!(!f.hunt_available(&s, &w));
+            s.inventory[i] = old;
+        }
+        s.inventory[0].as_mut().unwrap().damage = 126;
+        assert!(!f.hunt_available(&s, &w));
+        s.inventory[0].as_mut().unwrap().damage = 0;
+        s.inventory[3] = None;
+        s.inventory[4] = None;
+        assert!(!f.hunt_available(&s, &w));
+        s.inventory[3] = Some(Item::new("oak_planks", 2));
+        s.inventory[7] = Some(Item::new("chicken", 1));
+        s.food = 12;
+        assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn feeding_ground_behind_trees_requires_fresh_checks_and_progress() {
+        let (mut s, mut w) = fixture();
+        s.food = 20;
+        s.entities = vec![entity("sheep", 2, 33), entity("sheep", 3, 36)];
+        for y in 64..=66 {
+            w.set(BlockPos::new(6, y, 0), "oak_log");
+        }
+        let mut f = Forage::default();
+        assert!(!f.hunt_available(&s, &w));
+        let (tool, args) = f.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!((7..=14).contains(&args.i("x").unwrap()));
+        for flag in ["allowWater", "allowParkour", "allowBreak", "allowPlace", "allowSprint"] {
+            assert_eq!(args.b(flag), Some(false));
+        }
+        assert!(f.next(&s, &w).is_none());
+        s.pos.x += 14.;
+        assert!(f.hunt_available(&s, &w));
+        s.entities.clear();
+        assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn remote_herds_need_safe_footing_low_supplies_and_limited_legs() {
+        let (mut s, mut w) = fixture();
+        s.food = 20;
+        s.entities = vec![entity("pig", 2, 59), entity("pig", 3, 61)];
+        let mut f = Forage::default();
+        s.inventory[0] = Some(Item::new("cooked_beef", 1));
+        assert!(f.next(&s, &w).is_none());
+        s.inventory[0] = None;
+        s.entities[1].custom_named = true;
+        assert!(f.next(&s, &w).is_none());
+        s.entities[1].custom_named = false;
+        for z in -32..=32 {
+            w.set(BlockPos::new(11, 63, z), "lava");
+        }
+        assert!(f.next(&s, &w).is_none());
+        w.blocks.clear();
+        for _ in 0..3 {
+            assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+            s.pos.x += 12.;
+            for e in &mut s.entities {
+                e.pos.x += 12.;
+            }
+        }
+        assert!(f.next(&s, &w).is_none());
+        s.tick += 900;
+        assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+    }
+
     struct Dunes {
         grass_x: i32,
         depth: i32,
@@ -1245,7 +1375,7 @@ mod tests {
             };
             assert!(!safe(&w, s.feet()), "{base:?}");
             assert!(Forage::default().frontier(&s, &w, 89, 16., None).is_none());
-            assert!(hunt(&s, &w).is_none());
+            assert!(hunt(&s, &w, false).is_none());
         }
         assert!(!safe(
             &Dunes {
