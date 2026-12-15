@@ -308,7 +308,6 @@ impl Endgame {
     pub(crate) fn surface_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
         let dest = self.approach_target()?;
         if !on_surface(s)
-            || self.ocean.is_some()
             || s.eye_in_water
             || (!s.in_water && (self.landing.is_none() || s.on_ground))
         {
@@ -438,8 +437,7 @@ impl Endgame {
         let dest = self.approach_target()?;
         let delta = dest.sub(s.pos).horizontal();
         let remaining = delta.length();
-        if self.ocean.is_some()
-            || remaining <= 10.
+        if remaining <= 10.
             || !s.vehicle_observed
             || s.on_fire
             || s.health < 12.
@@ -502,7 +500,6 @@ impl Endgame {
                 return None;
             }
             if (!s.in_water && !s.eye_in_water && self.landing.is_none())
-                || self.ocean.is_some()
                 || self.approach_target()?.sub(s.pos).horizontal_length() <= 10.
             {
                 return None;
@@ -552,7 +549,7 @@ impl Endgame {
     }
 
     pub(crate) fn shore_approach(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
-        self.approach_target().is_some_and(|dest| {
+        self.solved_approach().is_some_and(|dest| {
             self.ocean.is_some()
                 || self.landed_surface(s, w, dest).is_some()
                 || sea(s, w, dest).is_some()
@@ -1252,6 +1249,43 @@ mod tests {
         s.tick += 25;
         let (_, further) = policy.locate(&s, &w, &plan).unwrap();
         assert_eq!(destination(&further).y, next.y - 1);
+    }
+
+    #[test]
+    fn open_sea_beyond_a_loaded_stair_does_not_rearm_the_boat() {
+        let (mut s, mut w, mut policy, plan) = beach();
+        // A dry bank still faces enough water for a second crossing,
+        // even without a hull or timber. The descent must own this leg.
+        s.vehicle_observed = true;
+        s.pos.x = -1.38;
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[1] = Some(Item::new("acacia_planks", 3));
+        let dest = Vec3::new(46.5, 64., 0.5);
+        policy.destination = Some(dest);
+        for x in -3..=0 {
+            w.set(BlockPos::new(x, 63, 0), "grass_block");
+        }
+        let boat = crate::boat::Boat::default();
+        assert!(boat.wants(&s, &w, policy.approach_target().unwrap()));
+        let plan = plan.with("freshWorld", true);
+        let (tool, down) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let tread = destination(&down);
+        assert_eq!(tread.y, s.feet().y - 1);
+        assert_eq!(down.b("allowBreak"), Some(true));
+        assert!(boat.wants(&s, &w, dest));
+        assert!(policy.approach_target().is_none());
+        assert!(policy.shore_approach(&s, &w));
+        assert_eq!(policy.destination, Some(dest));
+        s.tick += 3;
+        assert_eq!(policy.locate(&s, &w, &plan).unwrap().0, "game.get_state");
+        w.set(tread, "air");
+        s.pos = tread.bottom_center();
+        s.tick += 30;
+        let (_, second) = policy.locate(&s, &w, &plan).unwrap();
+        assert_eq!(destination(&second).y, tread.y - 1);
+        assert_eq!(policy.ocean_report().i("interruptions"), Some(0));
+        assert!(policy.approach_target().is_none());
     }
 
     #[test]

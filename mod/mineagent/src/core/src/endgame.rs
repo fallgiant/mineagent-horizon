@@ -1285,9 +1285,15 @@ impl Endgame {
         Self { destination: Some(destination), triangulated: true, ..Self::default() }
     }
 
-    // Do not divert dungeon exploration back to the original ocean crossing.
-    pub(crate) fn approach_target(&self) -> Option<Vec3> {
+    fn solved_approach(&self) -> Option<Vec3> {
         self.destination.filter(|p| self.triangulated && self.room_search == 0 && p.is_finite())
+    }
+
+    // From the entrance bank the very same ocean can look like a new
+    // crossing. Keep the solution for tunnel guidance, but retire it as
+    // a surface destination before the first setback or stair is issued.
+    pub(crate) fn approach_target(&self) -> Option<Vec3> {
+        self.solved_approach().filter(|_| self.ocean.is_none())
     }
 
     pub(crate) fn stronghold_report(&self) -> Json {
