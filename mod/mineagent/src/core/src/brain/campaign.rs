@@ -79,6 +79,8 @@ pub(super) struct Campaign {
     travel: stronghold::Travel,
     boat: crate::boat::Boat,
     boat_probe: u64,
+    timber_probe: u64,
+    timber_attempts: u8,
     detour: detour::Memory,
     trail: return_path::ReturnPath,
     entry: Option<(BlockPos, u64)>,
@@ -108,6 +110,8 @@ impl Campaign {
         self.trail = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
+        self.timber_probe = 0;
+        self.timber_attempts = 0;
         self.barter = Default::default();
         self.bastion = Default::default();
         self.gold = Default::default();
@@ -150,6 +154,20 @@ impl Campaign {
             && stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && matches!(s.dimension.as_str(),"minecraft:overworld" | "overworld")
             && self.endgame.shore_approach(s,w)
+    }
+
+    // After leaving a treeless bank, take only directly reachable wood on the
+    // remaining journey. A failed cut cannot trigger indefinite replanning.
+    fn timber_window(&self, s: &Snapshot, target: Vec3) -> bool {
+        let stage = &self.stages[self.index];
+        self.timber_attempts < 4 && s.tick >= self.timber_probe
+            && stage.b("freshWorld") == Some(true)
+            && stage.b("allowBreak").unwrap_or(stage.s("goal") == Some("credits"))
+            && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
+            && target.sub(s.pos).horizontal().length() >= 256.
+            && s.on_ground && !s.in_water && !s.on_fire && !s.in_lava
+            && s.health >= 16. && s.food >= 14 && !s.dead && s.menu.is_none()
+            && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 3
     }
 
     fn ocean_target(&self, s: &Snapshot) -> Option<Vec3> {
@@ -336,6 +354,8 @@ impl Brain {
             travel: Default::default(),
             boat: Default::default(),
             boat_probe: 0,
+            timber_probe: 0,
+            timber_attempts: 0,
             detour: Default::default(),
             trail: Default::default(),
             entry: None,
@@ -518,7 +538,14 @@ impl Brain {
         {
             c.boat_probe = s.tick.saturating_add(3);
             if (matches!(self.nav.goal, Some(Goal::Xz { .. })) && c.shore_entry(s,w))
-                || c.ocean_target(s).is_some_and(|target| c.boat.wants(s,w,target))
+                || c.ocean_target(s).is_some_and(|target| {
+                    if c.boat.wants(s,w,target) { return true; }
+                    if c.boat.needs_reserve() && c.timber_window(s,target) {
+                        if crate::boat::reserve_log(s,w).is_some() { return true; }
+                        c.timber_probe = s.tick.saturating_add(15);
+                    }
+                    false
+                })
             {
                 self.nav.stop();
                 self.nav_task = None;
@@ -689,7 +716,16 @@ impl Brain {
         if !c.awaiting && let Some(target) = c.ocean_target(s) && !c.shore_entry(s,w) {
             let gather = stage.b("freshWorld") == Some(true)
                 && stage.b("allowBreak").unwrap_or(credits);
-            if let Some((tool, mut args)) = c.boat.start(s, w, target, gather, true) {
+            let mut reserve = false;
+            let step = c.boat.start(s, w, target, gather, true).or_else(|| {
+                if !c.boat.needs_reserve() || !c.timber_window(s,target) { return None; }
+                c.timber_probe = s.tick.saturating_add(15);
+                let cut = crate::boat::reserve_log(s,w)?;
+                c.timber_attempts += 1;
+                reserve = true;
+                Some(cut)
+            });
+            if let Some((tool, mut args)) = step {
                 c.phase = "boat_supply";
                 c.next = s.millis + 100;
                 c.last.set("action", tool.as_str());
@@ -707,6 +743,7 @@ impl Brain {
                     let reply = self.call_inner(&tool,&args,s,w);
                     if let Some(NavTask::Mine { target, .. }) = &mut self.nav_task {
                         *target = Some(p);
+                        if reserve { c.boat.note_reserve(); }
                     }
                     c.last.set("reply",reply);
                 } else if tool == "game.get_state" {
@@ -2363,6 +2400,25 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn reserve_is_bounded_to_long_permitted_trips_with_space() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b,&s,&w,goal("dragon").with("freshWorld",true)
+            .with("allowBreak",true).with("allowPlace",true));
+        let c = b.campaign.as_mut().unwrap();
+        let far = Vec3::new(500.,64.,0.);
+        assert!(c.timber_window(&s,far));
+        assert!(!c.timber_window(&s,s.pos));
+        c.timber_attempts = 4;
+        assert!(!c.timber_window(&s,far));
+        c.timber_attempts = 0;
+        c.stages[0].set("allowBreak", false);
+        assert!(!c.timber_window(&s,far));
+        c.stages[0].set("allowBreak", true);
+        s.inventory.iter_mut().take(35).for_each(|i| *i = Some(Item::new("stone",1)));
+        assert!(!c.timber_window(&s,far));
+    }
+
     #[test]
     fn solved_crossing_takes_over_only_an_authorized_leg_and_resets_on_dimension_change() {
         for allowed in [false, true] {
