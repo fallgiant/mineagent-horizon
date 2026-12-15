@@ -1,0 +1,577 @@
+//! Re-roll carried gravel for flint on one dry, visible, adjacent floor.
+//! Own a block only after its placement update AND inventory debit. Stop on
+//! uncertain observations rather than spending another block or guessing loot.
+use crate::{
+    Json,
+    blocks::{BlockView, Fluid},
+    geom::{Aabb, BlockPos, look_angles},
+    interact::{self, Receipt},
+    inventory,
+    snapshot::{Controls, Crosshair, Snapshot},
+};
+
+const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+const MAX_ROLLS: u8 = 32;
+
+#[derive(Default)]
+pub(crate) struct Gravel {
+    run: Option<Run>,
+    retry_after: u64,
+}
+
+struct Run {
+    phase: Phase,
+    at: BlockPos,
+    started: u64,
+    since: u64,
+    gravel: u32,
+    flint: u32,
+    rolls: u8,
+}
+
+enum Phase {
+    Equip,
+    Staging,
+    Placing(Receipt),
+    Digging,
+    Pickup,
+}
+
+fn flint_requested(next: &Json, stage: &Json) -> bool {
+    let credits = stage.s("goal") == Some("credits");
+    if !stage.b("allowBreak").unwrap_or(credits) || !stage.b("allowPlace").unwrap_or(credits) {
+        return false;
+    }
+    let explicit = stage.s("goal") == Some("resource")
+        && matches!(stage.s("item"), Some("flint" | "minecraft:flint"));
+    match next.s("kind") {
+        Some("scout") => {
+            (explicit || next.b("forFlint") == Some(true))
+                && next
+                    .get("lookFor")
+                    .and_then(Json::as_array)
+                    .is_some_and(|ids| {
+                        ids.iter()
+                            .any(|j| matches!(j.as_str(), Some("gravel" | "minecraft:gravel")))
+                    })
+        }
+        Some("gather") => {
+            next.s("tool") == Some("baritone.mine")
+                && next
+                    .get("verify")
+                    .and_then(Json::as_array)
+                    .is_some_and(|checks| {
+                        checks.iter().any(|c| {
+                            c.s("kind") == Some("inventory")
+                                && matches!(c.s("item"), Some("flint" | "minecraft:flint"))
+                        })
+                    })
+        }
+        _ => false,
+    }
+}
+
+fn ready(s: &Snapshot) -> bool {
+    s.in_world
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        && !s.dead
+        && !s.creative
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.using_item
+        && s.on_ground
+        && !s.gliding
+        && s.vehicle.is_none()
+        && !s.in_lava
+        && !s.in_water
+        && !s.on_fire
+        && s.health > 10.
+        && s.food > 6
+        && s.pos.is_finite()
+        && s.vel.is_finite()
+        && s.damage_taken <= 0.
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && (e.hostile || e.targeting_me || e.is_player)
+                && s.pos.distance_sqr(e.pos) <= 36.
+        })
+}
+
+fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down()).is_some_and(|b| {
+        b.standable()
+            && b.full()
+            && !b.falls
+            && !b.dangerous
+            && !b.unsafe_floor
+            && b.fluid == Fluid::None
+            && matches!(
+                b.id.as_str(),
+                "stone"
+                    | "dirt"
+                    | "grass_block"
+                    | "coarse_dirt"
+                    | "podzol"
+                    | "rooted_dirt"
+                    | "tuff"
+                    | "andesite"
+                    | "granite"
+                    | "diorite"
+                    | "deepslate"
+                    | "cobblestone"
+                    | "cobbled_deepslate"
+                    | "smooth_stone"
+                    | "netherrack"
+                    | "blackstone"
+                    | "sandstone"
+                    | "moss_block"
+            )
+    })
+}
+
+fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let feet = s.feet();
+    p.y == feet.y
+        && feet.dist_sqr(p) <= 1
+        && footing(w, feet)
+        && footing(w, p)
+        && w.block(p.up()).is_some_and(|b| b.is_air())
+        && SIDES.iter().all(|&(x, z)| {
+            let q = p.offset(x, 0, z);
+            w.block(q).is_some_and(|b| {
+                b.fluid == Fluid::None
+                    && !b.dangerous
+                    && !b.falls
+                    && (b.full()
+                        || w.block(q.down())
+                            .is_some_and(|f| f.full() && f.standable() && !f.falls))
+            })
+        })
+        && interact::reachable(s, p.down())
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.alive && e.short_kind() != "item" && e.aabb().intersects(&Aabb::block(p)))
+}
+
+fn site(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    SIDES
+        .into_iter()
+        .map(|(x, z)| s.feet().offset(x, 0, z))
+        .filter(|&p| safe(s, w, p) && interact::usable_site(s, w, p, &[]))
+        .min_by(|a, b| {
+            a.center()
+                .distance_sqr(s.pos)
+                .total_cmp(&b.center().distance_sqr(s.pos))
+        })
+}
+
+impl Gravel {
+    pub(crate) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        next: &Json,
+        stage: &Json,
+    ) -> bool {
+        if self.active()
+            || s.tick < self.retry_after
+            || !flint_requested(next, stage)
+            || !ready(s)
+            || s.vel.horizontal_length() > 0.14
+            || !(0..36).any(|i| {
+                s.item(i)
+                    .is_some_and(|it| it.short() == "gravel" && it.count > 0)
+            })
+            || !(0..36).any(|i| {
+                s.item(i).is_none_or(|it| {
+                    it.short() == "flint" && it.count < 64
+                        || it.short() == "gravel" && it.count == 1
+                })
+            })
+        {
+            return false;
+        }
+        let Some(at) = site(s, w) else { return false };
+        self.run = Some(Run {
+            phase: Phase::Equip,
+            at,
+            started: s.tick,
+            since: s.tick,
+            gravel: s.count("gravel"),
+            flint: s.count("flint"),
+            rolls: 0,
+        });
+        true
+    }
+
+    pub(crate) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let run = self.run.as_mut()?;
+        if let Some(c) = run.step(s, w) {
+            return Some(c);
+        }
+        // Leave all completion accounting to the planner's next inventory read.
+        self.retry_after = s.tick + if s.count("flint") > run.flint { 0 } else { 100 };
+        self.run = None;
+        Some(Controls::idle())
+    }
+}
+
+impl Run {
+    fn step(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let p = self.at;
+        let elapsed = s.tick.checked_sub(self.since)?;
+        if !ready(s)
+            || !safe(s, w, p)
+            || s.tick.checked_sub(self.started)? >= 1200
+            || s.count("flint") != self.flint
+            || !s.action_errors.is_empty()
+        {
+            return None;
+        }
+        let block = w.block(p)?;
+        let stock = s.count("gravel");
+        let clear = block.is_air();
+        let idle = Controls::idle;
+        match &mut self.phase {
+            Phase::Equip | Phase::Staging => {
+                if elapsed > 32
+                    || !clear
+                    || stock != self.gravel
+                    || !interact::usable_site(s, w, p, &[])
+                {
+                    return None;
+                }
+                if !s.held().is_some_and(|i| i.short() == "gravel") {
+                    if matches!(self.phase, Phase::Staging) {
+                        return Some(idle());
+                    }
+                    let index =
+                        (0..36).find(|&i| s.item(i).is_some_and(|it| it.short() == "gravel"))?;
+                    let (select, inventory) = inventory::hold(s, index, inventory::staging_slot(s));
+                    self.phase = Phase::Staging;
+                    return Some(Controls {
+                        active: true,
+                        select,
+                        inventory,
+                        ..idle()
+                    });
+                }
+                let c = interact::place_on_floor(s, p);
+                if c.use_click {
+                    self.rolls += 1;
+                    self.phase = Phase::Placing(Receipt::begin(s, p, "gravel"));
+                    self.since = s.tick;
+                }
+                Some(c)
+            }
+            Phase::Placing(receipt) => {
+                if elapsed > 36 || (!clear && block.id != "gravel") {
+                    return None;
+                }
+                receipt.observe(s);
+                if block.id == "gravel" && receipt.confirmed(s) {
+                    self.phase = Phase::Digging;
+                    self.since = s.tick;
+                }
+                Some(idle())
+            }
+            Phase::Digging => {
+                if elapsed > 65 {
+                    return None;
+                }
+                if clear {
+                    if s.block_updates
+                        .iter()
+                        .rev()
+                        .find(|(q, _)| *q == p)
+                        .is_some_and(|(_, id)| {
+                            matches!(id.trim_start_matches("minecraft:"), "air" | "cave_air")
+                        })
+                    {
+                        self.phase = Phase::Pickup;
+                        self.since = s.tick;
+                    }
+                    return Some(idle());
+                }
+                if block.id != "gravel"
+                    || stock + 1 != self.gravel
+                    || p == s.feet()
+                    || s.held()
+                        .is_some_and(|it| it.short() != "gravel" || it.enchant("silk_touch") != 0)
+                {
+                    return None;
+                }
+                // Mine with the empty hand or the remaining gravel stack.
+                // Tool selection must not silently choose a Silk Touch shovel.
+                let (yaw, pitch) = look_angles(s.eye(), p.center());
+                Some(Controls {
+                    active: true,
+                    yaw: Some(yaw),
+                    pitch: Some(pitch),
+                    attack_hold: matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==p),
+                    ..idle()
+                })
+            }
+            Phase::Pickup => {
+                if !clear || elapsed > 45 || stock > self.gravel {
+                    return None;
+                }
+                if stock == self.gravel {
+                    if self.rolls >= MAX_ROLLS {
+                        return None;
+                    }
+                    if s.vel.horizontal_length() > 0.05 {
+                        return Some(idle());
+                    }
+                    self.at = site(s, w)?;
+                    self.phase = Phase::Equip;
+                    self.since = s.tick;
+                    return Some(idle());
+                }
+                if elapsed > 12 && stock + 1 == self.gravel && s.feet() != p {
+                    return Some(interact::walk_to(s, p.bottom_center()));
+                }
+                Some(idle())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geom::Vec3,
+        sim::{GridWorld, Sim},
+        snapshot::{EntityInfo, Item},
+    };
+
+    fn fixture() -> (Sim, Json, Json) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.inventory[14] = Some(Item::new("gravel", 2));
+        let plan = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["gravel"])
+            .with("forFlint", true);
+        let stage = Json::obj()
+            .with("goal", "portal")
+            .with("allowPlace", true)
+            .with("allowBreak", true);
+        (sim, plan, stage)
+    }
+
+    fn begin(sim: &Sim) -> Gravel {
+        let (_, next, stage) = fixture();
+        let mut g = Gravel::default();
+        assert!(g.start(&sim.snapshot(), &sim.world, &next, &stage));
+        g
+    }
+
+    #[test]
+    fn permission_and_reason_gate_preserve_explicit_denials() {
+        let (sim, next, stage) = fixture();
+        for key in ["allowPlace", "allowBreak"] {
+            for mode in ["credits", "portal", "resource"] {
+                let denied = stage.clone().with("goal", mode).with(key, false);
+                assert!(!Gravel::default().start(&sim.snapshot(), &sim.world, &next, &denied));
+            }
+        }
+        let unmarked = next.clone().with("forFlint", false);
+        assert!(!flint_requested(&unmarked, &stage));
+        assert!(flint_requested(
+            &unmarked,
+            &stage
+                .clone()
+                .with("goal", "resource")
+                .with("item", "minecraft:flint")
+        ));
+        assert!(flint_requested(&next, &Json::obj().with("goal", "credits")));
+        assert!(!flint_requested(&next, &Json::obj().with("goal", "dragon")));
+        assert!(!flint_requested(
+            &next.with("lookFor", vec!["iron_ore"]),
+            &stage
+        ));
+        let gather = Json::obj()
+            .with("kind", "gather")
+            .with("tool", "baritone.mine");
+        let verify = Json::obj()
+            .with("kind", "inventory")
+            .with("item", "minecraft:flint");
+        assert!(flint_requested(
+            &gather.clone().with("verify", vec![verify.clone()]),
+            &stage
+        ));
+        assert!(!flint_requested(
+            &gather.with("verify", vec![verify.with("item", "gravel")]),
+            &stage
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_hazardous_occupied_or_unloaded_floor() {
+        let (sim, next, stage) = fixture();
+        for id in [
+            "sand",
+            "gravel",
+            "barrel",
+            "lava",
+            "magma_block",
+            "water",
+            "air",
+        ] {
+            let mut w = sim.world.clone();
+            for (x, z) in SIDES {
+                w.set(sim.pos.block().offset(x, -1, z), id);
+            }
+            assert!(
+                !Gravel::default().start(&sim.snapshot(), &w, &next, &stage),
+                "{id}"
+            );
+        }
+        let mut w = sim.world.clone();
+        w.limit = 0;
+        assert!(site(&sim.snapshot(), &w).is_none());
+        for i in 0..6 {
+            let mut s = sim.snapshot();
+            match i {
+                0 => s.on_ground = false,
+                1 => s.creative = true,
+                2 => s.dimension = "minecraft:the_nether".into(),
+                3 => s.entities.push(EntityInfo {
+                    hostile: true,
+                    alive: true,
+                    pos: s.pos,
+                    ..Default::default()
+                }),
+                4 => s.screen_open = true,
+                _ => s.in_water = true,
+            }
+            assert!(!Gravel::default().start(&s, &sim.world, &next, &stage));
+        }
+    }
+
+    // Sim's scaffold allowlist correctly excludes falling blocks. Inject
+    // vanilla placement updates and drops explicitly, retaining its normal
+    // crosshair ray, inventory swap, motion and block breaking simulation.
+    fn place(g: &mut Gravel, sim: &mut Sim) -> BlockPos {
+        let p = g.run.as_ref().unwrap().at;
+        for _ in 0..12 {
+            let s = sim.snapshot();
+            let mut c = g.tick(&s, &sim.world).unwrap();
+            let clicked = c.use_click;
+            c.use_click = false;
+            sim.apply(&c);
+            if clicked {
+                assert_eq!(
+                    s.crosshair,
+                    Some(Crosshair::Block {
+                        pos: p.down(),
+                        face: interact::UP
+                    })
+                );
+                assert_eq!(s.held().unwrap().short(), "gravel");
+                return p;
+            }
+        }
+        panic!("no placement")
+    }
+
+    fn confirm(sim: &mut Sim, g: &mut Gravel, p: BlockPos) {
+        sim.world.set(p, "gravel");
+        let mut s = sim.snapshot();
+        s.block_updates = vec![(p, "minecraft:gravel".into())];
+        let c = g.tick(&s, &sim.world).unwrap();
+        assert!(!c.attack_hold && !c.use_click);
+        sim.apply(&c);
+        let slot = &mut sim.inventory[sim.selected as usize];
+        slot.as_mut().unwrap().count -= 1;
+        if slot.as_ref().unwrap().count == 0 {
+            *slot = None;
+        }
+    }
+
+    #[test]
+    fn only_breaks_after_both_receipts_recycles_returned_gravel_and_stops_at_real_flint() {
+        let (mut sim, _, _) = fixture();
+        let mut g = begin(&sim);
+        let mut shovel = Item::new("diamond_shovel", 1);
+        shovel.enchantments.push(("minecraft:silk_touch".into(), 1));
+        sim.inventory[0] = Some(shovel);
+        for i in 0..3 {
+            let p = place(&mut g, &mut sim);
+            confirm(&mut sim, &mut g, p);
+            for _ in 0..48 {
+                let s = sim.snapshot();
+                let c = g.tick(&s, &sim.world).unwrap();
+                assert!(!c.use_click);
+                if c.attack_hold {
+                    assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==p));
+                    assert_eq!(s.held().unwrap().short(), "gravel");
+                }
+                sim.apply(&c);
+                if sim.broken > i {
+                    break;
+                }
+            }
+            assert_eq!(sim.broken, i + 1);
+            let mut update = sim.snapshot();
+            update.block_updates = vec![(p, "minecraft:air".into())];
+            sim.apply(&g.tick(&update, &sim.world).unwrap());
+            for _ in 0..5 {
+                let c = g.tick(&sim.snapshot(), &sim.world).unwrap();
+                assert!(!c.attack_hold && !c.use_click);
+                sim.apply(&c);
+            }
+            if i < 2 {
+                sim.inventory[sim.selected as usize] = Some(Item::new("gravel", 2));
+            } else {
+                sim.inventory[1] = Some(Item::new("flint", 1));
+            }
+            sim.apply(&g.tick(&sim.snapshot(), &sim.world).unwrap());
+            assert_eq!(g.active(), i < 2);
+        }
+        assert_eq!(sim.snapshot().count("flint"), 1);
+    }
+
+    #[test]
+    fn one_unconfirmed_click_expires_without_digging_or_spending_again() {
+        let (mut sim, n, a) = fixture();
+        let mut g = begin(&sim);
+        let p = place(&mut g, &mut sim);
+        sim.world.set(p, "gravel");
+        sim.inventory[sim.selected as usize] = Some(Item::new("gravel", 1));
+        for _ in 0..40 {
+            let Some(c) = g.tick(&sim.snapshot(), &sim.world) else {
+                break;
+            };
+            assert!(!c.attack_hold && !c.use_click);
+            sim.apply(&c);
+        }
+        assert!(!g.active());
+        assert!(!g.start(&sim.snapshot(), &sim.world, &n, &a));
+        assert_eq!(sim.broken, 0);
+    }
+
+    #[test]
+    fn changed_support_or_replaced_gravel_releases_attack() {
+        for changed in [true, false] {
+            let (mut sim, _, _) = fixture();
+            let mut g = begin(&sim);
+            let p = place(&mut g, &mut sim);
+            confirm(&mut sim, &mut g, p);
+            sim.apply(&g.tick(&sim.snapshot(), &sim.world).unwrap());
+            if changed {
+                sim.world.set(p.down(), "air")
+            } else {
+                sim.world.set(p, "stone")
+            }
+            assert!(!g.tick(&sim.snapshot(), &sim.world).unwrap().attack_hold);
+            assert!(!g.active());
+        }
+    }
+}
