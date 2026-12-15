@@ -360,6 +360,16 @@ def outcome(scores):
     return NAMES[int(b['kills'] > 0)]
 
 
+def opening_sample(elapsed, states):
+    a, b = states
+    x, _, z = a['position']
+    u, _, v = b['position']
+    return dict(seconds=round(elapsed, 3), horizontal_gap=round(math.hypot(x-u, z-v), 3),
+                players={name: dict(height=round(s['position'][1]-100, 3),
+                                    grounded=s['onGround'], hp=round(s['health'], 2))
+                         for name, s in zip(NAMES, states)})
+
+
 def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
     trial = mirror(kit) if isinstance(kit, str) else kit
     fixture(server, trial, sides)
@@ -376,6 +386,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
 
     low = [20, 20]
     transitions = [[], []]
+    opening = []
     distance = [0., 0.]
     previous = [None, None]
     travel = [0., 0.]
@@ -385,6 +396,10 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
             start = min(t for t, _ in starts)
             while time.monotonic() - start < seconds:
                 states = list(pool.map(state, NAMES))
+                elapsed = time.monotonic() - start
+                if elapsed <= 3 and 'mace' in trial.kits:
+                    # Diagnostic samples only. Keep hit attribution on the server.
+                    opening.append(opening_sample(elapsed, states))
                 for i, s in enumerate(states):
                     if previous[i] is not None:
                         distance[i] += math.dist(previous[i], s['position'])
@@ -422,7 +437,7 @@ def bout(server, kit, sides, seconds, modes=('legit', 'legit')):
                    max_displacement=round(travel[i], 3), spawn_x=sides[i],
                    attacks=final['attacks'] - initial['attacks'], technique_counts=attempts)
     return dict(kit=trial.scenario, scenario=trial.scenario, gap=trial.gap,
-                outcome=result, seconds=round(duration, 3), players=scores,
+                outcome=result, seconds=round(duration, 3), players=scores, opening=opening,
                 start_skew_ms=round(abs(starts[0][0] - starts[1][0]) * 1000, 2))
 
 

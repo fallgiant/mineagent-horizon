@@ -31,6 +31,15 @@ class DuelTest(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
             spawn.assert_not_called()
 
+    def test_opening_keeps_vertical_and_horizontal_distance_separate(self):
+        a, b = duel.NAMES
+        row = duel.opening_sample(.1264, [
+            dict(position=[0, 105, 1], onGround=False, health=19),
+            dict(position=[3, 100, -3], onGround=True, health=20)])
+        self.assertEqual(row['horizontal_gap'], 5)
+        self.assertEqual(row['players'][a], dict(height=5, grounded=False, hp=19))
+        self.assertEqual(row['players'][b], dict(height=0, grounded=True, hp=20))
+
     def test_scores(self):
         a, b = duel.NAMES
         lines = '\n'.join(f'[Server thread/INFO]: {n} has 0 [{k}]'
