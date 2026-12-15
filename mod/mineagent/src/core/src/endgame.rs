@@ -612,6 +612,8 @@ pub struct Endgame {
     recovery_until: Option<u64>,
     last_arena_health: f32,
     arena_hurt: Option<(u64, BlockPos)>,
+    live_dragon: Option<String>,
+    witnessed_death: bool,
     cage_visits: Vec<(i32, BlockPos)>,
 }
 
@@ -946,11 +948,33 @@ impl Endgame {
         // The native adapter has no hurt_time on some clients. Catch
         // health loss even if it happens between mission handoffs.
         if s.dimension.trim_start_matches("minecraft:") == "the_end" {
+            // The death flight can outlast a combat order. Track the
+            // transition independently for navigation only. Disappearance,
+            // a different UUID or an unavailable health value are insufficient.
+            if let Some(dragon) = s.entities.iter().find(|e| {
+                e.short_kind() == "ender_dragon"
+                    && !e.is_player
+                    && !e.uuid.is_empty()
+                    && e.alive
+                    && e.health.is_some_and(|h| h.is_finite() && h > 0.)
+            }) {
+                self.live_dragon = Some(dragon.uuid.clone());
+                self.witnessed_death = false;
+            } else if let Some(id) = self.live_dragon.take() {
+                self.witnessed_death = s.entity_by_uuid(&id).is_some_and(|e| {
+                    e.short_kind() == "ender_dragon"
+                        && !e.is_player
+                        && !e.alive
+                        && e.health == Some(0.)
+                });
+            }
             if s.health + 0.5 < self.last_arena_health {
                 self.arena_hurt = Some((s.tick, s.feet()));
             }
             self.last_arena_health = s.health;
         } else {
+            self.live_dragon = None;
+            self.witnessed_death = false;
             self.last_arena_health = 0.;
             self.arena_hurt = None;
             self.recovery_until = None;
@@ -1577,6 +1601,15 @@ impl Endgame {
             {
                 enter(s, w, portal_near(s, w, "end_portal", 12)?, "end_portal")
             }
+            ("the_end", "observe") if self.witnessed_death => {
+                // Do not manufacture a combat receipt or victory here. We can
+                // follow an actual open exit and let the screen prove credits.
+                if let Some(exit) = portal_near(s, w, "end_portal", 16) {
+                    enter(s, w, exit, "end_portal")
+                } else {
+                    self.arena(s, w, plan)
+                }
+            }
             ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
             ("the_nether", "return") => Some(self.return_home(s, w).unwrap_or_else(observe)),
@@ -1917,6 +1950,37 @@ mod tests {
             Endgame::dragon_attack(&s, "288").unwrap().1.s("uuid"),
             Some("288")
         );
+    }
+
+    #[test]
+    fn portal_after_a_verified_death_flight_requires_matching_health_history() {
+        let mut w = GridWorld::flat();
+        for case in 0..4 {
+            let mut s = player("the_end");
+            let mut policy = Endgame::default();
+            let mut e = mob("ender_dragon", 225);
+            e.health = Some(1.);
+            s.entities.push(e.clone());
+            policy.observe(&s, &w);
+            w.set(s.feet().offset(1, 0, 0), "end_portal");
+            if case == 1 {
+                s.entities.clear();
+                policy.observe(&s, &w);
+            }
+            e.alive = false;
+            e.health = if case == 2 { None } else { Some(0.) };
+            if case == 3 {
+                e.uuid = "new".into();
+            }
+            s.entities = vec![e];
+            policy.observe(&s, &w);
+            s.entities.clear();
+            let action = policy.next(&s, &w, &hint("observe"));
+            assert_eq!(
+                action.map(|(tool, _)| tool).as_deref(),
+                (case == 0).then_some("walk")
+            );
+        }
     }
 
     #[test]
