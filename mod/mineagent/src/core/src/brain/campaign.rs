@@ -34,6 +34,10 @@ pub(super) struct Campaign {
     heading: u32,
     resurvey: u64,
     stair_exit: Option<(String, BlockPos)>,
+    barter: crate::barter::Barter,
+    bastion: crate::bastion::Bastion,
+    gold: crate::gold::Gold,
+    gold_pin: Option<(BlockPos, u64)>,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     casting: crate::portal::Casting,
@@ -45,6 +49,26 @@ pub(super) struct Campaign {
     dimension: String,
 }
 impl Campaign {
+    fn reset_trade(&mut self) {
+        self.barter = Default::default();
+        self.bastion = Default::default();
+        self.gold = Default::default();
+        self.gold_pin = None;
+    }
+    // A gold offer never authorizes a search for a second vein or movement
+    // to a different mining stance. Revalidate immediately before every hit.
+    pub(super) fn gold_controls(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let (p, until) = self.gold_pin?;
+        if s.tick < until && crate::gold::safe_ore(s, w, p)
+            && let Some(hit) = crate::interact::exposed_hit(w, s.eye(), p)
+        {
+            return Some(mining::aim(s, w, p, hit));
+        }
+        self.gold_pin = None;
+        self.next = s.millis + 300;
+        Some(Controls::idle())
+    }
+
     fn report(&self, s: &Snapshot) -> Json {
         Json::obj()
             .with("active", true)
@@ -192,6 +216,10 @@ impl Brain {
             resurvey: 0,
             stair_exit: None,
             forage: Default::default(),
+            barter: Default::default(),
+            bastion: Default::default(),
+            gold: Default::default(),
+            gold_pin: None,
             endgame: Default::default(),
             casting: Default::default(),
             speedcast: Default::default(),
@@ -256,6 +284,7 @@ impl Brain {
             c.dimension.clone_from(&s.dimension);
             c.last_survey = None;
             c.search_origin = None;
+            c.reset_trade();
             c.casting = Default::default();
             c.speedcast = Default::default();
             c.next = s.millis + 250;
@@ -400,6 +429,7 @@ impl Brain {
         } else if s.screen_open
             || s.menu.is_some()
             || !s.pos.is_finite()
+            || c.gold_pin.is_some()
             || s.millis < c.next
             || self.extra.paused
             || self.extra.busy()
@@ -458,6 +488,19 @@ impl Brain {
                 }
             }
             c.entered = true;
+        }
+        if c.barter.active() {
+            if let Some((tool, args)) = c.barter.next(s, w, &Json::Null) {
+                let reply = self.call_inner(&tool, &args, s, w);
+                c.last.set("action", tool);
+                c.last.set("reply", reply);
+                c.phase = "bartering";
+                c.next = s.millis + 100;
+                return None;
+            }
+            // Replan from inventory, including after an interrupted offer.
+            c.phase = "replanning";
+            return None;
         }
         if c.speedcast.active() {
             if let Some((tool, args)) = c.speedcast.resume(s, w) {
@@ -554,7 +597,29 @@ impl Brain {
                     } else {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
-                        c.endgame.next(s, w, &next)
+                        next.set("freshWorld", stage.b("freshWorld").unwrap_or(false));
+                        let trading = next.s("kind") == Some("pearls")
+                            && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether");
+                        let route = if trading {
+                            c.gold.next(s, w, &next)
+                                .or_else(|| c.barter.next(s, w, &next))
+                                .or_else(|| c.bastion.next(s, w, &next))
+                        } else {
+                            None
+                        };
+                        if let Some(("baritone.mine", args)) = route.as_ref().map(|(t,a)| (t.as_str(),a)) {
+                            if let Some([x,y,z]) = args.get("observedAt").and_then(Json::as_array).map(|a| a.as_slice())
+                                && let (Some(x), Some(y), Some(z)) = (x.as_i64(),y.as_i64(),z.as_i64())
+                                && next.b("freshWorld") == Some(true) && next.b("allowBreak") == Some(true)
+                                && crate::gold::safe_ore(s,w,BlockPos::new(x as i32,y as i32,z as i32))
+                            {
+                                c.gold_pin = Some((BlockPos::new(x as i32,y as i32,z as i32), s.tick + 40));
+                                c.phase = "mining_gold";
+                                c.last.set("action", "baritone.mine");
+                            }
+                            return None;
+                        }
+                        route.or_else(|| c.endgame.next(s, w, &next))
                     };
                     if let Some((tool, args)) = action {
                         let t = if tool == "walk" { "baritone.goto" } else { &tool };
@@ -718,6 +783,7 @@ impl Brain {
             .with("position", s.feet().arr())
             .with("evidence", evidence);
         self.event("campaign_checkpoint", record.clone());
+        c.reset_trade();
         c.checkpoints.push(record);
         c.index += 1;
         c.retries = 0;
@@ -776,6 +842,7 @@ impl Brain {
             self.stop_all("death");
             c.forage = Default::default();
             c.endgame = Default::default();
+            c.reset_trade();
             c.casting = Default::default();
             c.speedcast = Default::default();
             self.campaign_failure(c, s, "death", &Json::Null);
@@ -1484,6 +1551,48 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn gold_mining_loses_its_pin_when_a_piglin_arrives() {
+        let (mut b, mut s, mut w) = fixture();
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "nether_gold_ore");
+        w.set(s.feet().offset(-1, 0, 0), "nether_gold_ore");
+        start(&mut b, &s, &w, goal("eyes"));
+        let c = b.campaign.as_mut().unwrap();
+        c.gold_pin = Some((p, s.tick + 40));
+        assert!(c.gold_controls(&s, &w).unwrap().yaw.is_some());
+        s.entities.push(EntityInfo { id: 8, kind: "minecraft:piglin".into(),
+            alive: true, pos: s.pos, ..Default::default() });
+        assert_eq!(c.gold_controls(&s, &w).unwrap(), Controls::idle());
+        assert!(c.gold_pin.is_none());
+        s.entities.clear();
+        assert!(c.gold_controls(&s, &w).is_none());
+        assert!(b.nav_task.is_none());
+    }
+
+    #[test]
+    fn protective_boots_do_not_mask_aggression_or_brutes() {
+        let (_, mut s, _) = fixture();
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        s.inventory[0] = Some(Item::new("iron_boots", 1));
+        let mut e = EntityInfo { id: 71, kind: "minecraft:piglin".into(),
+            hostile: true, alive: true, ..Default::default() };
+        assert!(crate::progression::neutral_piglin(&s, &e));
+        assert!(!inventory::organize_plan(&s).iter().any(|op|
+            matches!(op, crate::snapshot::InvOp::QuickMove { index: 36 })));
+        s.attacker = Some(71);
+        assert!(!crate::progression::neutral_piglin(&s, &e));
+        s.attacker = None;
+        e.targeting_me = true;
+        assert!(!crate::progression::neutral_piglin(&s, &e));
+        e.targeting_me = false;
+        e.kind = "minecraft:piglin_brute".into();
+        assert!(!crate::progression::neutral_piglin(&s, &e));
+    }
+
     fn win(s: &mut Snapshot) {
         s.screen_open = true;
         s.screen = Some("win".into());

@@ -222,8 +222,9 @@ class Barter(Trial):
             if spent == self.gold and pending is None and not totals["ender_pearl"]:
                 break
             time.sleep(.1)
-        self.stop()
+        # stop() issues a control-socket wait during teardown. Audit through the final observation.
         audit(cursors)
+        self.stop()
         complete = campaign["complete"] and not campaign["active"] and inv["ender_eye"] == 1
         if not game["dead"]:
             for item, name in self.objectives.items():

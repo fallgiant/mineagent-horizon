@@ -1055,6 +1055,9 @@ impl Brain {
         if self.campaign.is_none() && self.mission.is_none() && self.nav_task.is_none() && self.combat.order.is_none() {
             if let Some(c)=self.module_tick(s,world){return c;}
         }
+        if let Some(c) = self.campaign.as_mut().and_then(|c| c.gold_controls(s,world)) {
+            return c;
+        }
         // 5. Navigation tasks.
         self.navigate(s, world)
     }

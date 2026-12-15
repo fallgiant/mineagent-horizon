@@ -163,6 +163,7 @@ impl Brain {
         let mut fuse = false;
         for e in &s.entities {
             if !e.hostile
+                || crate::progression::neutral_piglin(s, e)
                 || !e.alive
                 || e.is_player
                 || e.short_kind() == "player"

@@ -406,6 +406,11 @@ pub fn organize_plan(s: &Snapshot) -> Vec<InvOp> {
     inv.resize(41, None);
     // Armor: best piece per slot.
     for slot in 36..=39 {
+        if matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            && inv[slot].as_ref().is_some_and(|i| i.short().starts_with("golden_") && i.durability_left().is_none_or(|n| n > 3))
+        {
+            continue;
+        }
         let current = inv[slot].as_ref().map(|i| armor_points(&i.id)).unwrap_or(0);
         let best = (0..36)
             .filter(|i| inv[*i].as_ref().is_some_and(|it| armor_slot(&it.id) == Some(slot)))

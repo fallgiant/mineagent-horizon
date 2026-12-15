@@ -1117,6 +1117,12 @@ fn invalid(reason: &str) -> Json {
     Json::obj().with("error", "invalid_arguments").with("message", reason)
 }
 
+pub(crate) fn neutral_piglin(s: &Snapshot, e: &crate::snapshot::EntityInfo) -> bool {
+    e.short_kind() == "piglin" && !e.targeting_me && s.attacker != Some(e.id)
+        && s.damage_taken <= 0. && s.hurt_time == 0 && crate::barter::protected(s)
+        && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+}
+
 /// Plan a step from real game observations. `count` means a carried total,
 /// unlike the relative output count of a crafting job. `eyeReserve` is the
 /// additional allowance for travel beyond the twelve empty frames.
@@ -1188,7 +1194,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else {
         None
     };
-    let mut nearby = s.entities.iter().filter(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 25.0);
+    let mut nearby = s.entities.iter().filter(|e| e.alive && e.hostile && !neutral_piglin(s, e) && e.pos.distance_sqr(s.pos) < 25.0);
     let contact = nearby.next();
     let danger = s.in_lava
         || s.on_fire
