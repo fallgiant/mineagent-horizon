@@ -1,6 +1,7 @@
 """Short supplied shoreline fixture. Never an arrival at a stronghold or a credits run.
 
 python3 -B -u tools/qa/boat_course.py VERSION --agent-display --seconds 150
+Add --gather to require native oak harvest and boat crafting with no supplied boat.
 The archived 990671 survey in docs/results/stronghold points north with a
 westward component. Leave both sides open for autonomous eye triangulation.
 """
@@ -34,8 +35,8 @@ def far_bank(pos):
 
 
 class Crossing:
-    def __init__(self):
-        self.ride = boat_lab.Evidence("supplied")
+    def __init__(self, case="supplied"):
+        self.ride = boat_lab.Evidence(case)
         self.crossed = None
         self.dry_since = None
 
@@ -76,6 +77,9 @@ class Landed(Exception):
 class Course(boat_lab.trial_type("supplied")):
     header = dict(boat_lab.trial_type("supplied").header, fixture="shoreline", laneBlocks=72)
 
+    fills = FILLS
+    checks = CHECKS
+
     def setup(self):
         check(self.seed == SEED, "Wrong course seed")
         super().setup()
@@ -85,11 +89,11 @@ class Course(boat_lab.trial_type("supplied")):
             self.guard()
             self.control("command", text)
         self.control("wait", 40)
-        for text in FILLS:
+        for text in self.fills:
             check(self.guard()["gamemode"] == "spectator", "Lost setup mode")
             chat = self.control("command", text, timeout=60)["chat"]
             check(chat and "Successfully filled" in chat[-1], (text, chat))
-        for text in CHECKS:
+        for text in self.checks:
             self.guard()
             check(self.control("command", text)["chat"][-1:] == ["Test passed"], text)
         for text in ("tp @s 7.5 170 1.5 180 0", "gamemode survival @s"):
@@ -102,11 +106,11 @@ class Course(boat_lab.trial_type("supplied")):
         check(inventory["carried"] is None and
               {k.removeprefix("minecraft:"): v for k, v in inventory["counts"].items()} == self.kit,
               "Starting kit changed")
-        eye.emit("basin", origin=self.origin, fills=FILLS, checked=CHECKS, epoch=self.epoch)
+        eye.emit("basin", origin=self.origin, fills=self.fills, checked=self.checks, epoch=self.epoch)
 
     def reach(self, target, start, seconds, cursors):
         check(all(v % 16 == 0 for v in target), "Expected a predicted chunk corner")
-        crossing = Crossing()
+        crossing = Crossing(self.header["case"])
         audit_at = start
         while time.monotonic()-start < seconds:
             now = time.monotonic()
@@ -128,6 +132,13 @@ class Course(boat_lab.trial_type("supplied")):
                        onGround=state["onGround"], inWater="water=false" not in a["motion"].split(),
                        boat=status["boat"], phase=status.get("phase"), navigation=state["navigation"],
                        **{k: a[k] for k in ("vehicleObserved", "vehicle", "vehicleId", "vehicleYaw")})
+            if self.header["case"] == "gather":
+                row["supplies"] = {item: sum(stack["count"] for stack in state["inventory"]
+                    if stack["item"].removeprefix("minecraft:") == item)
+                    for item in ("oak_log", "oak_planks", "crafting_table", "oak_boat")}
+                row["cursor"] = state["cursor"]
+                if self.mount_cursor is None and a["vehicleId"] is not None:
+                    self.mount_cursor = state["cursor"]
             eye.emit("lane", **row)
             if crossing.observe(row):
                 observed = eye.verified_player(self.guard())
@@ -161,6 +172,8 @@ class Course(boat_lab.trial_type("supplied")):
             reply = self.control("command", text)
             eye.emit("bank_check", command=text, chat=reply["chat"])
             check(reply["chat"][-1:] == [expected], "Server rejected far bank")
+        if self.header["case"] == "gather":
+            self.verify_harvest()
         text = eye.locate_command(self.origin)
         chat = self.control("command", text, timeout=120)["chat"]
         actual = eye.reference(chat, self.origin)
@@ -170,17 +183,77 @@ class Course(boat_lab.trial_type("supplied")):
         return error
 
 
+# The first supplied run reached the shore around x=53. Leave the launch
+# approach and eye trajectory clear. Mirror the grove for westward baselines.
+TREES = [(59, -17), (48, -19), (-44, -17), (-33, -19)]
+
+
+def oak(x, z):
+    # A five-block trunk rooted in grass with a broad lower crown and tapered top.
+    return [f"fill {x-1} 169 {z-1} {x+1} 169 {z+1} grass_block",
+            f"fill {x-2} 173 {z-2} {x+2} 174 {z+2} oak_leaves[persistent=true]",
+            f"fill {x-1} 175 {z-1} {x+1} 175 {z+1} oak_leaves[persistent=true]",
+            f"fill {x} 170 {z} {x} 174 {z} oak_log"]
+
+
+class GatherCourse(Course):
+    kit = dict(eye.KIT)
+    policy = dict(eye.Trial.policy, freshWorld=True, allowPlace=True, allowBreak=True)
+    header = dict(Course.header, case="gather", campaign=policy)
+    fills = FILLS + [text for x, z in TREES for text in oak(x, z)]
+    checks = CHECKS + [f"execute if block {x} {y} {z} {block}" for x, z in TREES
+                       for y, block in ((170, "oak_log"), (174, "oak_log"), (175, "oak_leaves"))]
+
+    def setup(self):
+        super().setup()
+        self.guard()
+        reply = self.control("command", "scoreboard objectives add bclogs minecraft.picked_up:minecraft.oak_log")
+        check(reply["chat"] and "Created" in reply["chat"][-1], "Cannot observe log pickups")
+        self.guard()
+        self.control("command", "scoreboard players set @s bclogs 0")
+        self.begin_cursor = self.native("mineagent.bridge_status")["cursor"]
+        self.mount_cursor = None
+
+    def verify_harvest(self):
+        # Read the authoritative counter after the final command and input
+        # audit. The workshop receipt survives even a very short crafting job.
+        text = "execute if score @s bclogs matches 3.."
+        reply = self.control("command", text)
+        eye.emit("harvest", command=text, chat=reply["chat"])
+        check(reply["chat"][-1:] == ["Test passed"], "Missing three collected oak logs")
+        check(type(self.mount_cursor) is int and self.mount_cursor > self.begin_cursor,
+              "No pre-mount event interval")
+        cursor = self.begin_cursor
+        while cursor < self.mount_cursor:
+            reply = self.native("agent.wait", after=cursor, all=True, limit=min(128, self.mount_cursor-cursor))
+            check(reply["epoch"] == self.epoch and reply["truncated"] is False
+                  and reply["events"], "Missing workshop history")
+            for event in reply["events"]:
+                cursor += 1
+                check(event["id"] == cursor <= self.mount_cursor, "Discontinuous workshop history")
+                if event["type"] != "crafting_completed":
+                    continue
+                for item in event["data"]["completed"]:
+                    if (item["item"].removeprefix("minecraft:") == "oak_boat"
+                            and type(item["verifiedGain"]) is int and item["verifiedGain"] == 1):
+                        eye.emit("boat_crafted", receipt=event, beforeMount=self.mount_cursor)
+                        return
+        raise RuntimeError("No verified oak boat craft before boarding")
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--seconds", default=150, type=int)
     parser.add_argument("--agent-display", action="store_true")
+    parser.add_argument("--gather", action="store_true")
     parser.set_defaults(seed=SEED, reach=True, max_error=32)
     signal.signal(signal.SIGTERM, eye.interrupt)
-    error = eye.run(parser.parse_args(), trial_type=Course)
-    eye.emit("verdict", passed=True, outcome="far_bank_landed", supplied=True,
-             creditsEligible=False, errorBlocks=error)
+    args = parser.parse_args()
+    error = eye.run(args, trial_type=GatherCourse if args.gather else Course)
+    outcome = "gathered_far_bank_landed" if args.gather else "far_bank_landed"
+    eye.emit("verdict", passed=True, outcome=outcome, supplied=True, creditsEligible=False, errorBlocks=error)
 
 
 if __name__ == "__main__":

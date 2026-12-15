@@ -56,8 +56,11 @@ class CourseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "seed"):
             trial.setup()
 
-    def simulate(self, tamper=False, deny=False):
-        trial = lab.Course(None, None, lab.SEED)
+    def simulate(self, tamper=False, deny=False, gather=False):
+        trial = (lab.GatherCourse if gather else lab.Course)(None, None, lab.SEED)
+        if gather:
+            trial.begin_cursor = 4
+            trial.mount_cursor = None
         trial.epoch = "session"
         trial.origin = lab.START
         self.active = False
@@ -70,7 +73,8 @@ class CourseTests(unittest.TestCase):
         def native(tool, **args):
             if tool == "agent.campaign_start":
                 self.assertEqual(args, dict(goal="dragon", sightLimitedStronghold=True,
-                                            allowBreak=False, allowPlace=True))
+                                            allowBreak=gather, allowPlace=True,
+                                            **({"freshWorld": True} if gather else {})))
                 self.active = True
             elif tool == "agent.campaign_cancel":
                 self.active = False
@@ -86,9 +90,10 @@ class CourseTests(unittest.TestCase):
                         id=1+self.frame//2, type="eye_of_ender", pos=[7, 175, -3*self.frame])])
                 self.lane += 1
                 row = sample(self.lane)
-                return dict(state, position=row["player"], onGround=row["onGround"])
+                return dict(state, position=row["player"], onGround=row["onGround"],
+                            inventory=[], cursor=6)
             elif tool == "agent.campaign_status":
-                return dict(active=self.active, boat=sample(self.lane)["boat"],
+                return dict(active=self.active, boat=dict(sample(self.lane)["boat"], gatheredRequests=3),
                             stronghold=dict(readings=2, uncertainty=1.,
                                             target=[-336, -1376] if self.frame >= 3 else None))
             elif tool == "mineagent.bridge_status":
@@ -96,6 +101,12 @@ class CourseTests(unittest.TestCase):
                 return dict(epoch="session", instance=eye.NAME, inWorld=True,
                             adapter=dict(motion="ground=true water=false", **{
                                 k: row[k] for k in ("vehicle", "vehicleObserved", "vehicleId", "vehicleYaw")}))
+            elif tool == "agent.wait":
+                self.assertFalse(self.active)
+                self.assertEqual(args, dict(after=4, all=True, limit=2))
+                return dict(epoch="session", truncated=False, events=[dict(id=5, type="job_started"),
+                            dict(id=6, type="crafting_completed", data=dict(completed=[
+                                dict(item="minecraft:oak_boat", verifiedGain=1)]))])
             elif tool != "baritone.get_status":
                 self.fail(tool)
             return {}
@@ -109,6 +120,9 @@ class CourseTests(unittest.TestCase):
             self.assertEqual(op, "command")
             text = args[0]
             self.queries.append(text)
+            if text == "execute if score @s bclogs matches 3..":
+                self.assertTrue(gather)
+                return dict(chat=["Test passed"])
             if text.startswith("execute if block"):
                 return dict(chat=["Test failed" if deny else "Test passed"])
             if text.startswith("execute if entity"):
@@ -124,6 +138,48 @@ class CourseTests(unittest.TestCase):
                 patch.object(eye.time, "monotonic", side_effect=lambda: self.clock), \
                 patch.object(eye, "emit", side_effect=lambda event, **kw: self.events.append(event)):
             return trial.measure(150, reach=True)
+
+    def test_gather_kit_trees_and_post_cancel_craft_receipt(self):
+        self.assertEqual(lab.GatherCourse.kit, dict(ender_eye=20, cooked_beef=32))
+        self.assertTrue(lab.GatherCourse.header["campaign"]["freshWorld"])
+        self.assertFalse(lab.GatherCourse.header["creditsEligible"])
+        for x, z in lab.TREES:
+            self.assertGreater(z-2, -25)
+            self.assertIn(f"fill {x} 170 {z} {x} 174 {z} oak_log", lab.GatherCourse.fills)
+            self.assertIn(f"execute if block {x} 175 {z} oak_leaves", lab.GatherCourse.checks)
+        self.assertEqual(self.simulate(gather=True), 0.)
+        self.assertEqual(self.events[-7:], ["cancel", "stopped", "bank_check", "bank_check",
+                                           "harvest", "boat_crafted", "score"])
+
+    def test_incomplete_or_unrelated_harvest_fails(self):
+        trial = lab.GatherCourse(None, None, lab.SEED)
+        trial.epoch = "session"
+        trial.begin_cursor, trial.mount_cursor = 1, 2
+        trial.control = Mock(return_value=dict(chat=["Test failed"]))
+        trial.native = Mock()
+        with patch.object(eye, "emit"):
+            with self.assertRaisesRegex(RuntimeError, "collected oak"):
+                trial.verify_harvest()
+            trial.native.assert_not_called()
+            trial.control.return_value = dict(chat=["Test passed"])
+            for ident, epoch, truncated, item, gain in [
+                    (2, "session", False, "oak_boat", 0),
+                    (2, "session", False, "oak_planks", 1),
+                    (2, "stale", False, "oak_boat", 1),
+                    (2, "session", True, "oak_boat", 1),
+                    (3, "session", False, "oak_boat", 1)]:
+                trial.native.return_value = dict(epoch=epoch, truncated=truncated, events=[
+                    dict(id=ident, type="crafting_completed", data=dict(completed=[
+                        dict(item=item, verifiedGain=gain)]))])
+                with self.assertRaises(RuntimeError):
+                    trial.verify_harvest()
+
+    def test_untouched_boat_does_not_pass_gather_case(self):
+        crossing = lab.Crossing("gather")
+        for i in range(19):
+            row = sample(i)
+            row["boat"]["gatheredRequests"] = 0
+            self.assertFalse(crossing.observe(row))
 
     def test_native_solver_cancels_before_reference(self):
         self.assertEqual(self.simulate(), 0.)
