@@ -14,6 +14,7 @@ pub(super) struct Lift {
     apex: u32,
     picked: u32,
     collisions: u32,
+    fire_replacements: u32,
     last_rejection: Option<&'static str>,
     failure: Option<&'static str>,
 }
@@ -31,6 +32,7 @@ impl Lift {
             .with("apexFrames", self.apex)
             .with("topPicks", self.picked)
             .with("entityConflicts", self.collisions)
+            .with("fireReplacementAttempts", self.fire_replacements)
             .with("lastRejection", self.last_rejection)
             .with("failure", self.failure)
     }
@@ -80,6 +82,19 @@ fn moving_parts(s: &Snapshot, site: Site, reach: f64, lead: f64) -> bool {
         let next = p.pos.add(p.vel.scale(lead)).distance(center);
         d <= reach + lead && next <= reach && (s.dragon_phase != Some(3) || next <= d + 0.1)
     })
+}
+
+// During a fast turn the neck can be in range several ticks before the
+// head. Wait for a close head pass, allowing a slight turning error at
+// closest approach but refusing a rapidly receding pass.
+fn close_pass(s: &Snapshot, site: Site) -> bool {
+    let Some((head, _)) = parts(s) else {
+        return false;
+    };
+    let center = site.head.center();
+    let now = head.pos.distance(center);
+    let next = head.pos.add(head.vel).distance(center);
+    now <= 4.4 && next <= 3.55 && (s.dragon_phase != Some(3) || next <= now + 0.25)
 }
 
 impl Cycle {
@@ -260,7 +275,7 @@ impl Cycle {
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
                 && matches!(s.dragon_phase, Some(3 | 5..=7))
-                && moving_parts(s, site, 5.6, 1.)
+                && close_pass(s, site)
                 && let Some((h, _)) = parts(s)
             {
                 self.uses += 1;
@@ -276,7 +291,29 @@ impl Cycle {
             }
             return Some(c);
         }
-        if !site.clear(w) || self.lift.missed >= 3 || self.perched {
+        // A verified explosion may leave fire on the permanent pillar.
+        // A normal bed placement can replace it. Only reuse this exact
+        // spent pair, with the support's real top pick below. Never punch
+        // out an obstruction, or accept a pre-existing fire on setup.
+        let replace_fire = !site.clear(w);
+        if self.lift.missed >= 3 || self.perched {
+            self.leave_lift(if self.perched {
+                "perched"
+            } else {
+                "miss_limit"
+            });
+            return None;
+        }
+        if replace_fire
+            && !(self.confirmed > 0
+                && self.confirmed == self.uses
+                && self
+                    .spent
+                    .is_some_and(|old| old.foot == site.foot && old.head == site.head)
+                && [site.foot, site.head]
+                    .into_iter()
+                    .all(|p| w.block(p).is_some_and(|b| b.is_air() || b.id == "fire")))
+        {
             self.leave_lift("cap_unavailable");
             return None;
         }
@@ -375,9 +412,66 @@ impl Cycle {
                 tick: s.tick,
                 confirmed: None,
             });
+            if replace_fire {
+                self.lift.fire_replacements += 1;
+            }
             self.status = Some("placing_cap");
             c.use_click = true;
         }
         Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_waits_for_a_close_head_pass_instead_of_a_distant_neck() {
+        let site = Site {
+            stand: BlockPos::new(0, 64, -1),
+            foot: BlockPos::new(0, 66, 0),
+            head: BlockPos::new(0, 66, 1),
+            facing: "south",
+        };
+        let mut s = Snapshot {
+            dragon_phase: Some(3),
+            ..Default::default()
+        };
+        for i in 0..2 {
+            s.entities.push(EntityInfo {
+                id: 224 + i,
+                kind: "minecraft:ender_dragon".into(),
+                width: 1.,
+                alive: true,
+                hostile: i == 0,
+                health: Some(200.),
+                ..Default::default()
+            });
+        }
+        // Relative positions and velocities around the first elevated pass.
+        for (offset, v, should_use) in [
+            (
+                Vec3::new(3.94, 3.16, 0.15),
+                Vec3::new(-1.57, -0.16, 0.93),
+                false,
+            ),
+            (
+                Vec3::new(0.55, 2.84, -0.21),
+                Vec3::new(-1.60, -0.16, -0.27),
+                true,
+            ),
+            (Vec3::new(1.1, 2.84, 0.), Vec3::new(1., 0., 0.), false),
+        ] {
+            for (i, e) in s.entities.iter_mut().enumerate() {
+                e.pos = site
+                    .head
+                    .center()
+                    .add(offset)
+                    .sub(Vec3::new(i as f64, 0., 0.));
+                e.vel = v;
+            }
+            assert_eq!(close_pass(&s, site), should_use);
+        }
     }
 }

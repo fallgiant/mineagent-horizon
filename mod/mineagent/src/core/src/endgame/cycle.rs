@@ -2087,8 +2087,7 @@ mod tests {
         assert_eq!(c.uses, 0);
     }
 
-    #[test]
-    fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
+    fn raised_first_use() -> (Cycle, Snapshot, GridWorld, Json) {
         let (mut c, mut s, mut w, stage) = raised_ready();
         let site = c.site.unwrap();
         let launch = c.tick(&s, &w, &stage).unwrap();
@@ -2119,6 +2118,86 @@ mod tests {
         assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!((c.placed, c.uses), (1, 1));
+        (c, s, w, stage)
+    }
+
+    #[test]
+    fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
+        let (c, ..) = raised_first_use();
+        assert!(c.waiting && c.lift.active());
+    }
+
+    #[test]
+    fn a_verified_cap_hit_can_replace_its_own_fire_through_a_fresh_top_pick() {
+        let (mut c, mut s, mut w, stage) = raised_first_use();
+        let site = c.site.unwrap();
+        w.set(site.foot, "fire");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(190.39);
+        s.health = 19.58;
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!(c.confirmed, 1);
+        s.selected = 1;
+        let jump = c.tick(&s, &w, &stage).unwrap();
+        assert!(jump.jump && !jump.use_click);
+        s.on_ground = false;
+        s.pos.y += 1.17;
+        s.tick += 5;
+        s.yaw = jump.yaw.unwrap();
+        s.pitch = jump.pitch.unwrap();
+        s.crosshair = None;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot.down(),
+            face: interact::UP,
+        });
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.lift.report().i("fireReplacementAttempts"), Some(1));
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        s.inventory[1] = None;
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!(c.placed, 2);
+        s.on_ground = true;
+        s.pos.y = 64.;
+        s.tick += 3;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot,
+            face: interact::UP,
+        });
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 2;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.entities[0].health = Some(160.);
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!((c.pre, c.confirmed, c.uses), (2, 2, 2));
+    }
+
+    #[test]
+    fn cap_reuse_requires_a_verified_hit_and_never_replaces_a_solid() {
+        for verified in [false, true] {
+            let (mut c, mut s, mut w, stage) = if verified {
+                raised_first_use()
+            } else {
+                raised_ready()
+            };
+            let site = c.site.unwrap();
+            w.set(site.foot, "fire");
+            w.set(site.head, "air");
+            if verified {
+                s.entities[0].health = Some(190.);
+                s.tick += 1;
+                c.observe(&s, &w);
+                w.set(site.head, "end_stone");
+            }
+            assert!(c.tick(&s, &w, &stage).is_none());
+            assert_eq!(c.lift.report().s("failure"), Some("cap_unavailable"));
+        }
     }
 
     #[test]
