@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import dimension_lab as lab
+import nether_field as nether
 
 
 def evidence(suite):
@@ -16,7 +17,8 @@ def evidence(suite):
         return [dict(event="start", epoch="session", blazeOnly=True, kit={}),
                 dict(event="tick"), dict(event="exposure", minimumHealth=10, loot={"blaze_rod": 1}),
                 dict(event="kill_check", mob="blaze", chat=["Test passed"]),
-                dict(event="verified", item="blaze_rod", inventory={"blaze_rod": 1}), restored]
+                dict(event="verified", item="blaze_rod", inventory={"blaze_rod": 1},
+                     inventoryChat=["Test passed. Count: 1"]), restored]
     if suite == "end":
         return [dict(event="platform", epoch="session", supplied=True, inventory={"arrow": 192}, difficulty="normal"),
                 dict(event="sample", dimension="minecraft:the_end", screen="win"),
@@ -61,6 +63,7 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify(rows, suite, "old")
         for suite, index, change in [
+                ("blaze", -2, dict(inventoryChat=["Test failed"])),
                 ("blaze", -3, dict(chat=[])), ("blaze", -2, dict(inventory={"blaze_rod": 0})),
                 ("barter", 4, dict(delayTicks=1)), ("barter", -3, dict(completed=True)),
                 ("bastion", -3, dict(routed=False)), ("bastion", 0, dict(case="trade")),
@@ -73,7 +76,53 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.emit(bad, "end", "session")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0):
+    def test_failed_rod_audits(self):
+        zero = ["Test failed"]
+        one = ["Test passed. Count: 1"]
+        error = ["Unknown argument"]
+        for seen, ground, rods, expected in [
+                (set(), zero, [], "no_drop_observed"),
+                ({41}, one, one, "missed_pickup"),
+                (set(), one, one, "missed_pickup"),
+                ({42}, zero, [], "unidentified_item_observed"),
+                ({43}, one, zero, "unidentified_item_observed"),
+                (set(), error, [], "ground_unverified")]:
+            with self.subTest(expected=expected), patch.object(nether, "INSTANCE", lab.NETHER), \
+                    patch.object(nether, "counts", return_value={}), redirect_stdout(io.StringIO()) as out:
+                trial = nether.Trial("session", True)
+                trial.command = Mock(side_effect=[ground, rods])
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    trial.audit_missing_rod(zero, seen)
+                self.assertEqual(trial.command.call_count, 2 if ground == one else 1)
+                for call in trial.command.call_args_list:
+                    self.assertIn("x=-12,y=111,z=-8,dx=24,dy=6,dz=16", call.args[0])
+                    self.assertEqual(call.args[1], nether.NETHER)
+                rows = evidence("blaze")
+                rows[-4]["loot"] = {}
+                rows[-2] = json.loads(out.getvalue())
+                self.assertEqual(lab.blaze_diagnostic(rows, "session"), expected)
+                with self.assertRaises(RuntimeError):
+                    lab.verify(rows, "blaze", "session")
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    self.simulate("blaze", code=1, events=rows)
+                rows[-2]["reason"] = "forged"
+                self.assertEqual(lab.blaze_diagnostic(rows, "session"), "conflicting_evidence")
+        rows = evidence("blaze")
+        del rows[-2]
+        rows[-2]["chat"] = zero
+        self.assertEqual(lab.blaze_diagnostic(rows, "session"), "kill_unconfirmed")
+        self.assertEqual(lab.blaze_diagnostic(rows[:-1], "session"), "incomplete_trial")
+
+    def test_no_audit_during_play_or_credit_for_bad_chat(self):
+        with patch.object(nether, "INSTANCE", lab.NETHER):
+            trial = nether.Trial("session", True)
+            trial.playing = True
+            with self.assertRaisesRegex(RuntimeError, "no server commands"):
+                trial.audit_missing_rod([], set())
+        for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
+            self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
+
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -95,7 +144,7 @@ class DimensionTests(unittest.TestCase):
                                                bastion="barter_lab.py", end="end_arena.py")[suite])
             self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[])[suite])
-            stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in evidence(suite))+tail)
+            stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
             stdout.flush()
             return runner
 

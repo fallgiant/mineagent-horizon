@@ -25,6 +25,7 @@ from credits_lab import owns_control, shutdown
 from duel import stop
 from field import check
 import mq
+from nether_field import rod_failure
 
 NETHER = "mineagent-lab-4"
 END = "mineagent-lab-3"
@@ -93,6 +94,25 @@ def verify_trade(rows, suite):
     return outcome
 
 
+def blaze_diagnostic(rows, epoch):
+    """Never a verdict. Attribute a failed pickup only with a confirmed kill."""
+    events = [r["event"] for r in rows]
+    if (events[:1] != ["start"] or rows[0].get("epoch") != epoch
+            or rows[0].get("blazeOnly") is not True or rows[0].get("kit", {}).get("blaze_rod")
+            or events[-1:] != ["restored"] or rows[-1].get("dimension") != OVERWORLD):
+        return "incomplete_trial"
+    if events[-2:] == ["kill_check", "restored"] and rows[-2].get("chat", [])[-1:] == ["Test failed"]:
+        return "kill_unconfirmed"
+    if (events[-4:] != ["exposure", "kill_check", "rod_failure", "restored"]
+            or rows[-4].get("minimumHealth", 0) <= 0 or rows[-4].get("loot", {}).get("blaze_rod")
+            or rows[-3].get("mob") != "blaze" or rows[-3].get("chat", [])[-1:] != ["Test passed"]):
+        return "trial_failed"
+    r = rows[-2]
+    reason = rod_failure(r["inventoryChat"], r["inventory"], r["observedItemIds"],
+                         r["groundChat"], r["groundRodChat"])
+    return reason if r.get("reason") == reason else "conflicting_evidence"
+
+
 def verify(rows, suite, epoch):
     events = [r["event"] for r in rows]
     opening = "platform" if suite == "end" else "start"
@@ -109,6 +129,7 @@ def verify(rows, suite, epoch):
               and events[-4:] == ["exposure", "kill_check", "verified", "restored"]
               and rows[-4]["minimumHealth"] > 0 and rows[-4]["loot"]["blaze_rod"] == 1
               and rows[-3]["mob"] == "blaze" and rows[-3]["chat"][-1:] == ["Test passed"]
+              and rows[-2].get("inventoryChat", [])[-1:] == ["Test passed. Count: 1"]
               and rows[-2]["item"] == "blaze_rod" and rows[-2]["inventory"]["blaze_rod"] == 1,
               "Missing blaze kill or rod evidence")
         return "blaze_rod"
@@ -159,6 +180,10 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch):
                     if done:
                         break
                     time.sleep(.25)
+            if suite == "blaze" and not pending and runner.returncode:
+                reason = blaze_diagnostic(rows, epoch)
+                emit(dict(event="diagnostic", passed=False, outcome=reason), suite, epoch)
+                raise RuntimeError(f"Unsuccessful blaze trial: {reason}")
             check(not pending and runner.returncode == 0, "Incomplete or unsuccessful trial")
         finally:
             stop(runner)

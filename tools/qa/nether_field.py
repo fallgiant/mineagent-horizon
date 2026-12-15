@@ -8,6 +8,7 @@ during a fight. Teardown restores the peaceful Overworld lab.
 """
 import argparse
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -21,6 +22,27 @@ DROPS = ("blaze_rod", "ender_pearl", "blaze_powder", "ender_eye")
 
 def emit(event, **data):
     print(json.dumps(dict(event=event, **data)), flush=True)
+
+
+def count_result(chat):
+    """A failed condition means zero. A command error is unknown."""
+    if chat[-1:] == ["Test failed"]:
+        return 0
+    match = chat and re.fullmatch(r"Test passed\. Count: ([1-9][0-9]*)", chat[-1])
+    return int(match[1]) if match else None
+
+
+def rod_failure(inventory_chat, inventory, item_ids, ground_chat, rod_chat):
+    if count_result(inventory_chat) != 0 or inventory.get("blaze_rod", 0):
+        return "inventory_unverified"
+    ground = count_result(ground_chat)
+    if ground and count_result(rod_chat):
+        return "missed_pickup"
+    if ground is None:
+        return "ground_unverified"
+    if ground or item_ids:
+        return "unidentified_item_observed"
+    return "no_drop_observed"
 
 
 class Trial:
@@ -135,6 +157,20 @@ class Trial:
         chat = self.command(f'summon {mob} {x}.5 112 {z}.5 {{Tags:["{self.tag}"]}}', NETHER)
         check(chat and "Summoned" in chat[-1], chat)
 
+    def audit_missing_rod(self, chat, item_ids):
+        # Inspect the same volume cleared at setup, only after cancellation.
+        # Client item entities do not identify their stacks.
+        x, z = (23, 23) if self.open_field else (12, 8)
+        items = f"@e[type=minecraft:item,x={-x},y=111,z={-z},dx={2*x},dy=6,dz={2*z}]"
+        ground = self.command(f"execute if entity {items}", NETHER)
+        rods = (self.command(f"execute if items entity {items} contents minecraft:blaze_rod", NETHER)
+                if count_result(ground) else [])
+        inventory = counts()
+        reason = rod_failure(chat, inventory, item_ids, ground, rods)
+        emit("rod_failure", reason=reason, inventoryChat=chat, inventory=inventory,
+             observedItemIds=sorted(item_ids), groundChat=ground, groundRodChat=rods)
+        raise RuntimeError(f"blaze rod not verified: {reason}")
+
     def fight(self, seconds):
         self.playing = True
         before = call("combat.get_entity_status").get("blazeDefense", {})
@@ -147,6 +183,7 @@ class Trial:
         previous = None
         last_log = -3
         missing_since = None
+        item_ids = set()
         while time.monotonic() - start <= seconds + 2:
             self.guard(NETHER)
             s = call("game.get_state")
@@ -163,6 +200,7 @@ class Trial:
             loot = {i["item"].split(":")[-1]: i["count"] for i in s["inventory"]
                     if i["item"].split(":")[-1] in DROPS}
             mobs = [e for e in s["entities"] if e["type"] in ("minecraft:blaze", "minecraft:enderman", "minecraft:item")]
+            item_ids.update(e["id"] for e in mobs if e["type"] == "minecraft:item")
             mark = [state["phase"], s["health"], s["combat"], loot, len(mobs)]
             elapsed = round(time.monotonic() - start, 2)
             if previous != mark or elapsed >= last_log + 3:
@@ -210,9 +248,12 @@ class Trial:
             check(chat[-1:] == ["Test passed"], ("kill not confirmed", mob, chat))
         check(self.blaze_only or (state["complete"] and not state["active"]), state["phase"])
         expected = "blaze_rod" if self.blaze_only else "ender_eye"
-        self.command(f"execute if items entity @s container.* {expected}", NETHER, "Test passed. Count: 1")
+        chat = self.command(f"execute if items entity @s container.* {expected}", NETHER)
+        if self.blaze_only and count_result(chat) != 1:
+            self.audit_missing_rod(chat, item_ids)
+        check(count_result(chat) == 1, ("server inventory", expected, chat))
         check(not self.cover or under_cover, "no confirmed sheltered combat")
-        emit("verified", item=expected, inventory=counts(), seconds=elapsed)
+        emit("verified", item=expected, inventory=counts(), seconds=elapsed, inventoryChat=chat)
 
     def stop(self):
         self.guard()
