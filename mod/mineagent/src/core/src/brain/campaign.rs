@@ -568,12 +568,14 @@ impl Brain {
             self.nav_task = None;
         }
         // A long solved leg can hit shore between mission handoffs. Only
-        // interrupt this walk if the controller can prepare a crossing.
+        // interrupt XZ travel. An exact tread can be the first excavation
+        // at the bank, even while the water ahead still looks navigable.
         if c.phase == "endgame" && matches!(self.nav_task, Some(NavTask::Goto))
+            && matches!(self.nav.goal, Some(Goal::Xz { .. }))
             && s.tick >= c.boat_probe && !self.extra.paused
         {
             c.boat_probe = s.tick.saturating_add(3);
-            if (matches!(self.nav.goal, Some(Goal::Xz { .. })) && c.shore_entry(s,w))
+            if c.shore_entry(s,w)
                 || c.ocean_target(s).is_some_and(|target| {
                     if c.boat.wants(s,w,target) { return true; }
                     if c.boat.needs_reserve() && c.timber_window(s,target) {
@@ -3981,6 +3983,26 @@ mod tests {
         assert_eq!(c.last.s("strategy"), Some("change_stair_origin"));
         assert!(matches!(b.nav.goal,Some(Goal::Block(q)) if q.dist_sqr(s.feet())>=9));
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+    }
+
+    #[test]
+    fn exact_shore_stairs_are_never_probed_for_another_crossing() {
+        for exact in [true, false] {
+            let (mut b, mut s, w) = fixture();
+            s.tick = 50;
+            start(&mut b, &s, &w, goal("dragon").with("freshWorld", true));
+            let c = b.campaign.as_mut().unwrap();
+            c.phase = "endgame";
+            c.next = s.millis + 500;
+            c.boat_probe = 0;
+            let dest = if exact { Goal::Block(s.feet().offset(0,-1,-1)) }
+                else { Goal::Xz { x: 0, z: -100 } };
+            b.nav.start(dest, NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
+            assert!(b.nav_task.is_some());
+        }
     }
 
     #[test]
