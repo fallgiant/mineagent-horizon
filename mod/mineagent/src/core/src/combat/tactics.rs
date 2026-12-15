@@ -169,6 +169,42 @@ pub(super) fn safe_step(world: &dyn BlockView, s: &Snapshot, yaw: f32, forward: 
     })
 }
 
+// Leave time to equip and look down before first melee contact. At the
+// outer edge only commit against an approaching opponent.
+fn wind_site(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> bool {
+    let away = t.pos.sub(s.pos).horizontal().normalize();
+    let retreat = t.vel.dot(away);
+    if !(1.3..=4.75).contains(&gap)
+        || retreat > 0.09
+        || (gap > 4. && retreat >= -0.08)
+        || (t.pos.y - s.pos.y).abs() > 1.
+        || t.blocking
+        || t.short_kind() == "creeper"
+        || t.health.is_some_and(|hp| hp <= 4.)
+        || !s.on_ground
+        || s.in_water
+        || s.in_lava
+        || s.gliding
+        || s.vehicle.is_some()
+        || s.using_item
+        || s.hurt_time > 0
+        || s.vel.horizontal().length() > 0.35
+        || !line_of_sight(w, s.eye(), t.eye())
+        || !clear_entity_ray(s, t.id, t.eye())
+    {
+        return false;
+    }
+    // Allow for momentum and a player straddling a block boundary. Reject
+    // unknown cells, ledges, fluids and partial ceilings around takeoff.
+    (-1..=1).all(|x| {
+        (-1..=1).all(|z| {
+            let p = s.feet().offset(x, 0, z);
+            w.block(p.down()).is_some_and(|b| b.full() && b.standable())
+                && (0..=7).all(|y| w.block(p.offset(0, y, 0)).is_some_and(|b| b.is_air()))
+        })
+    })
+}
+
 impl Tactics {
     pub fn reset(&mut self) {
         self.draw = None;
@@ -414,29 +450,28 @@ impl Tactics {
         }
         if self.style == Mace
             && s.health + s.absorption >= 14.
-            && s.on_ground
-            && !s.in_water
-            && (1.3..=2.8).contains(&gap)
-            && usable(s, "mace").is_some()
             && s.tick >= self.wind_at
-            && !t.blocking
-            && (0..=7).all(|y| w.block(s.feet().offset(0, y, 0)).is_some_and(|b| b.passable()))
-            && w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable())
+            && usable(s, "mace").is_some()
+            && let Some(i) = usable(s, "wind_charge")
+            && wind_site(s, t, w, gap)
         {
-            if let Some(i) = usable(s, "wind_charge") {
-                let mut c = Controls {
-                    active: true,
-                    ..Default::default()
-                };
-                self.active = Mace;
-                self.action = "wind_launch";
-                if self.aim(s, &mut c, s.pos) && select(s, &mut c, i) {
-                    c.use_click = true;
-                    self.uses += 1;
-                    self.wind_at = s.tick + 80;
-                }
-                return Some(c);
+            let mut c = Controls {
+                active: true,
+                ..Default::default()
+            };
+            self.active = Mace;
+            self.action = "wind_launch";
+            // Straight down has no unique yaw. Preserve facing for the
+            // follow-up and equip during the bounded pitch turn.
+            let pitch = if self.mode == Mode::Legit { (s.pitch + 24.).min(90.) } else { 90. };
+            c.yaw = Some(s.yaw);
+            c.pitch = Some(pitch);
+            if select(s, &mut c, i) && pitch == 90. {
+                c.use_click = true;
+                self.uses += 1;
+                self.wind_at = s.tick + 80;
             }
+            return Some(c);
         }
 
         // Area-changing actions require a specific style. Auto never lights
@@ -942,6 +977,70 @@ mod tests {
         protect(&mut sim);
         sim.inventory[40] = None;
         assert!(!step(&mut b, &sim).use_click);
+    }
+
+    #[test]
+    fn wind_opening_equips_while_aiming_then_returns_to_mace() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(4.);
+            sim.give(0, "mace", 1);
+            sim.give(1, "wind_charge", 3);
+            sim.yaw = -90.;
+            sim.entities[0].pos = Vec3::new(4.5, 64., 0.5);
+            b.configure(Some(mode), Some("mace")).unwrap();
+            for tick in 0..if mode == "legit" { 4 } else { 2 } {
+                sim.tick = tick;
+                let c = step(&mut b, &sim);
+                assert_eq!(c.yaw, Some(-90.));
+                assert_eq!(c.use_click, tick == if mode == "legit" { 3 } else { 1 });
+                assert!(!c.jump && !c.attack_click);
+                if tick == 0 {
+                    assert_eq!(c.select, Some(1));
+                    sim.selected = 1;
+                }
+                sim.pitch = c.pitch.unwrap();
+            }
+            assert_eq!(sim.pitch, 90.);
+            let mut equipped = false;
+            for _ in 0..4 {
+                sim.tick += 1;
+                let c = step(&mut b, &sim);
+                assert!(!c.use_click);
+                if c.select == Some(0) {
+                    equipped = true;
+                    break;
+                }
+                sim.pitch = c.pitch.unwrap();
+            }
+            assert!(equipped);
+            assert_eq!(b.tactics.uses, 1);
+        }
+    }
+
+    #[test]
+    fn wind_rechecks_opportunity_before_consuming() {
+        let (mut sim, mut b) = setup(4.5);
+        sim.give(0, "mace", 1);
+        sim.give(1, "wind_charge", 3);
+        b.configure(Some("insane"), Some("mace")).unwrap();
+        assert_ne!(step(&mut b, &sim).select, Some(1));
+        sim.entities[0].vel.z = -0.2;
+        assert_eq!(step(&mut b, &sim).select, Some(1));
+        sim.selected = 1;
+        sim.pitch = 90.;
+        sim.entities[0].blocking = true;
+        assert!(!step(&mut b, &sim).use_click);
+        sim.entities[0].blocking = false;
+        sim.entities[0].vel.z = 0.2;
+        assert!(!step(&mut b, &sim).use_click);
+        sim.entities[0].vel.z = -0.2;
+        sim.world.set(BlockPos::new(1, 63, 0), "air");
+        assert!(!step(&mut b, &sim).use_click);
+        sim.world.set(BlockPos::new(1, 63, 0), "stone");
+        sim.world.set(BlockPos::new(0, 65, 2), "stone");
+        assert!(!step(&mut b, &sim).use_click);
+        sim.world.set(BlockPos::new(0, 65, 2), "air");
+        assert!(step(&mut b, &sim).use_click);
     }
 
     #[test]

@@ -88,6 +88,8 @@ SCENARIOS = {t.scenario: t for t in (
     Trial('bow-rush', ('bow', 'auto'), (0, 30), 18),
     Trial('crossbow-flank', ('crossbow', 'sword'), (85, -35), 14),
     Trial('web-control', ('cobweb', 'axe'), (0, 0), 6),
+    # Unshielded opening inside launch range, alongside the shield counter.
+    Trial('wind-open', ('mace', 'sword'), (0, 0), 4),
     Trial('wind-mace', ('mace', 'auto'), (0, 0), 5),
     Trial('adaptive', ('auto', 'sword'), (45, -45), 10),
 )}
@@ -113,7 +115,8 @@ def schedule(args):
 
 
 STATS = {'deaths': 'deathCount', 'kills': 'playerKillCount',
-         'dealt': 'minecraft.custom:minecraft.damage_dealt'}
+         'dealt': 'minecraft.custom:minecraft.damage_dealt',
+         'wind_uses': 'minecraft.used:minecraft.wind_charge'}
 
 
 def require(ok, message):
@@ -429,6 +432,11 @@ def summarize(rows, planned):
         count = len(group)
         return dict(
             bouts=count,
+            wind_open_bouts=sum(r['scenario'] == 'wind-open' for r in group),
+            wind_open_with_use=sum(
+                r['scenario'] == 'wind-open' and any(
+                    p['kit'] == 'mace' and p['wind_uses'] > 0 for p in r['players'].values())
+                for r in group),
             timeouts=sum(r['outcome'] == 'timeout' for r in group),
             double_ko=sum(r['outcome'] == 'double_ko' for r in group),
             median_seconds=round(median(r['seconds'] for r in group), 3),
@@ -482,7 +490,10 @@ def run(args):
                     tmp = path / 'summary.tmp'
                     tmp.write_text(json.dumps(report, indent=2))
                     tmp.replace(path / 'summary.json')
-            print(json.dumps({'summary': report['overall']}), flush=True)
+            stats = report['overall']
+            print(json.dumps({'summary': stats}), flush=True)
+            require(not stats['wind_open_bouts'] or stats['wind_open_with_use'],
+                    'No server-recorded wind charge use in wind-open bouts')
         finally:
             for p in clients:
                 stop(p)
