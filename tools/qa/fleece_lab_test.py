@@ -88,5 +88,97 @@ class Evidence(TestCase):
                 require.assert_any_call(f"if score @s {key} matches 0")
 
 
+def flock_sample(first_gain=1, second_gain=3):
+    rows, page = sample()
+    start = rows[0]
+    left = dict(start["sheep"], distance=3.3)
+    right = dict(left, id=18, uuid="other")
+    start.update(inventory=lab.FLOCK_KIT.copy(), sheep=[left, right])
+    first = dict(start, tick=19, cursor=6, pos=[lab.X+2, lab.Y, lab.Z], sheep=[right, left],
+                 inventory=dict(lab.FLOCK_KIT, white_wool=4+first_gain),
+                 fleece=dict(clicks=1, attempts=1, woolGained=first_gain))
+    total = first_gain+second_gain
+    second = dict(first, tick=33, inventory=dict(lab.FLOCK_KIT, white_wool=4+total),
+                  fleece=dict(clicks=2, attempts=2, woolGained=total))
+    finish = dict(second, tick=55, cursor=8, inventory=lab.remainder(total, True))
+    page.update(cursor=8, events=page["events"][:3])
+    page["events"][1]["data"]["arguments"].update(count=2, recipeId="white_bed")
+    page["events"][2]["data"]["completed"][0].update(requestedGain=2, verifiedGain=2)
+    return [start, first, second, finish], page
+
+
+class Flock(TestCase):
+    def test_all_nine_wool_rolls_and_split_pickups(self):
+        for a in range(1,4):
+            for b in range(1,4):
+                rows, page = flock_sample(a,b)
+                if a > 1:
+                    rows.insert(1, dict(rows[1], tick=18, inventory=dict(lab.FLOCK_KIT,white_wool=5),
+                                        fleece=dict(clicks=1,attempts=1,woolGained=0)))
+                if b > 1:
+                    rows.insert(-2,dict(rows[-2],tick=32,inventory=dict(lab.FLOCK_KIT,white_wool=5+a),
+                                        fleece=dict(clicks=2,attempts=2,woolGained=a)))
+                proof = lab.verify(rows,page,"local",True)
+                self.assertEqual(proof["inventory"].get("white_wool",0), a+b-2)
+                self.assertEqual(proof["woolGained"], a+b)
+                self.assertEqual(proof["secondPickupTick"],33)
+                self.assertEqual(proof["batchSize"],2)
+                self.assertEqual(proof["crafts"],{"white_bed":8})
+
+    def test_two_distinct_healthy_sheep_and_pickups(self):
+        for case in ("same", "replacement", "damage", "reach", "stationary", "single", "late",
+                     "missing_first", "missing_second", "uneven", "unverified", "recipe", "two_jobs"):
+            rows, page = flock_sample(2,1)
+            start,first,second,finish = rows
+            if case == "same":
+                start["sheep"][1]["uuid"] = start["sheep"][0]["uuid"]
+            elif case == "replacement":
+                second["sheep"] = [dict(second["sheep"][0],id=200),second["sheep"][1]]
+            elif case == "damage":
+                second["sheep"] = [dict(second["sheep"][0],health=7),second["sheep"][1]]
+            elif case == "reach":
+                start["sheep"][1]["distance"] = 2.5
+            elif case == "stationary":
+                first["pos"] = start["pos"]
+            elif case == "single":
+                first["inventory"] = second["inventory"]
+            elif case == "late":
+                second["inventory"]["white_bed"] = 1
+            elif case == "missing_first":
+                rows.pop(1)
+            elif case == "missing_second":
+                rows.pop(2)
+            elif case == "uneven":
+                finish["inventory"]["oak_planks"] += 1
+            elif case == "unverified":
+                page["events"][2]["data"]["completed"][0]["verifiedGain"] = 1
+            elif case == "recipe":
+                del page["events"][1]["data"]["arguments"]["recipeId"]
+            else:
+                page["events"][1]["data"]["arguments"]["count"] = 1
+            with self.assertRaises(RuntimeError,msg=case):
+                lab.verify(rows,page,"local",True)
+
+    def test_server_wear_crafts_and_living_flock(self):
+        with patch.object(lab,"field") as field, patch.object(lab,"server_check") as server, \
+                patch.object(lab,"require_test") as require:
+            lab.server_proof(lab.remainder(6,True),True)
+            field.expect.assert_called_once_with(lab.FLOCK_TABLE,"crafting_table")
+            self.assertEqual(server.call_args.args[1],"Test passed. Count: 2")
+            for key,n in (("qa_white",2),("qa_red",0),("qa_hit",0),("qa_hurt",0),("qa_kill",0)):
+                require.assert_any_call(f"if score @s {key} matches {n}")
+            for pair in (("shears[minecraft:damage=2]",1),("white_bed",2),("white_wool",4),
+                         ("red_wool",0),("red_bed",0),("mutton",0),("oak_planks",14)):
+                field.server_items.assert_any_call(*pair)
+
+    def test_setup_has_no_ai_freeze_or_additional_supplies(self):
+        with patch.object(lab,"field") as field, patch.object(lab,"require_test"):
+            lab.prepare(True)
+            field.supply.assert_called_once_with(**lab.FLOCK_KIT)
+            animals = [r.args[0] for r in field.cmd.call_args_list if r.args[0].startswith("summon")]
+            self.assertEqual(len(set(animals)),2)
+            self.assertTrue(all("minecraft:sheep" in cmd and "NoAI" not in cmd for cmd in animals))
+
+
 if __name__ == "__main__":
     main()
