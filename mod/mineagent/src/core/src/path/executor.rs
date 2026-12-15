@@ -463,11 +463,7 @@ impl Navigator {
                 let straight = (self.moves.get(self.index+1).is_some_and(parallel)
                     || self.index > 0 && parallel(&self.moves[self.index-1]))
                     && s.tick.saturating_sub(self.progress_tick) < 12;
-                let corner = self.moves.get(self.index + 1)
-                    .filter(|n| n.kind == MoveKind::Bridge && !parallel(n) && n.breaks.is_empty() && !straight)
-                    .filter(|_| s.tick.saturating_sub(self.progress_tick) < 10)
-                    .map(|n| n.to.bottom_center().sub(n.from.bottom_center()));
-                let ready = super::precision::bridge(s, m, c, straight, corner);
+                let ready = super::precision::bridge(s, m, c, straight);
                 if c.strafe > 0.0 { self.bridge_left_ticks += 1; }
                 if c.strafe < 0.0 { self.bridge_right_ticks += 1; }
                 if ready && s.tick > self.place_attempt_tick + 3 {

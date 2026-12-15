@@ -556,11 +556,11 @@ fn straight_back_strafe_has_no_sideways_component_and_falls_back_on_drift() {
         assert!(dir.normalize().dot(axis) > 0.999);
         s.pos = s.pos.add(axis.scale(0.43));
         let mut edge = Controls::idle();
-        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut edge, true, None));
+        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut edge, true));
         assert!(edge.sneak && edge.strafe != 0.);
         s.pos = s.pos.add(Vec3::new(-axis.z, 0., axis.x).scale(0.25));
         let mut drift = Controls::idle();
-        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut drift, true, None));
+        assert!(!super::precision::bridge(&s, &nav.moves[0], &mut drift, true));
         assert!(drift.sneak && drift.strafe == 0.);
     }
 }
@@ -589,27 +589,5 @@ fn rejected_bridge_clicks_keep_the_player_on_the_original_ledge() {
         assert!(clicks > 1);
         assert_eq!(nav.blocks_placed, 0);
         assert_eq!(nav.index, 0);
-    }
-}
-
-#[test]
-fn diagonal_lead_stays_inside_current_face_and_points_through_turn() {
-    use crate::geom::view_vector;
-    for z in [-1, 1] {
-        let mut w = GridWorld::flat();
-        w.ground = 62;
-        w.set(p(0, 0).down(), "stone");
-        let mut sim = Sim::new(w, p(0, 0).bottom_center());
-        sim.give(0, "cobblestone", 8);
-        let mut nav = Navigator::default();
-        nav.start(Goal::Block(p(4, 4 * z)), NavSettings { max_fall: 0, ..walk_only_with_place() });
-        let c = nav.tick(&sim.snapshot(), &sim.world);
-        let aim = view_vector(c.yaw.unwrap(), 0.).scale(-1.);
-        let [first, second] = [&nav.moves[0], &nav.moves[1]];
-        let along = first.to.bottom_center().sub(first.from.bottom_center());
-        let next = second.to.bottom_center().sub(second.from.bottom_center());
-        assert_eq!(along.dot(next), 0.);
-        let side = aim.dot(next) * 0.72 / aim.dot(along);
-        assert!(side > 0.0 && side < 0.25);
     }
 }
