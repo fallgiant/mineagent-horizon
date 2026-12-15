@@ -105,6 +105,70 @@ pub fn choose_fuel(s: &Snapshot, input: &str, smelts: u32) -> Option<String> {
     best.map(|(_, id)| id)
 }
 
+// A short private iron batch may combine burnable plank species. Never
+// consume sticks; preserve two boards for handles when sticks are scarce.
+fn plank_supply(s: &Snapshot) -> Vec<(String, u32)> {
+    let mut boards = BTreeMap::<String, u32>::new();
+    let mut sticks = 0;
+    for item in s.inventory.iter().take(36).flatten() {
+        if item.short() == "stick" {
+            sticks += item.count;
+        } else if item.id.ends_with("_planks") && automatic_fuel(&item.id, "minecraft:raw_iron") {
+            *boards.entry(item.id.clone()).or_default() += item.count;
+        }
+    }
+    let mut boards: Vec<_> = boards.into_iter().collect();
+    boards.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    if sticks < 2 {
+        let mut reserve = 2;
+        for (_, n) in &mut boards {
+            let held = reserve.min(*n);
+            *n -= held;
+            reserve -= held;
+        }
+    }
+    boards.retain(|(_, n)| *n > 0);
+    boards
+}
+
+pub(crate) fn mixed_fuel_capacity(s: &Snapshot, input: &str) -> u32 {
+    if normalize(input) != "minecraft:raw_iron" { return 0; }
+    let ore = s.inventory.iter().take(36).flatten().filter(|i| i.short() == "raw_iron")
+        .map(|i| i.count).max().unwrap_or(0).min(8);
+    let supply = plank_supply(s);
+    let n = ore.min(supply.iter().map(|(_, n)| *n).sum::<u32>() * 3 / 2);
+    if supply.len() < 2 || n == 0 { return 0; }
+    let Some(best) = choose_fuel(s, "minecraft:raw_iron", n) else { return 0 };
+    if s.count(&best) * burn_ticks(&best).unwrap_or(0) >= n * 200 { return 0; }
+    n
+}
+
+struct MixedBatch {
+    boards: Vec<(String, u32)>,
+    remaining: u32,
+    pending: Option<(String, u32, u64)>,
+    fuel_sent: u32,
+    input_sent: bool,
+    output_sent: bool,
+}
+
+// Transfer only the planned quantity, even when a larger ore stack would
+// otherwise keep smelting during cleanup. At most eight right clicks.
+fn transfer(menu: &MenuView, id: &str, n: u32, target: usize) -> Option<Controls> {
+    let slot = (menu.container..menu.slots.len())
+        .find(|&i| menu.slot(i).is_some_and(|v| v.id == id && v.count >= n))?;
+    if menu.carried.is_some() || menu.slot(target).is_some() || !(1..=8).contains(&n) { return None; }
+    let inventory = if menu.slot(slot)?.count == n {
+        vec![InvOp::QuickMoveMenu { slot }]
+    } else {
+        let mut clicks = vec![InvOp::ClickMenu { slot, right: false }];
+        clicks.extend((0..n).map(|_| InvOp::ClickMenu { slot: target, right: true }));
+        clicks.push(InvOp::ClickMenu { slot, right: false });
+        clicks
+    };
+    Some(Controls { inventory, active: true, ..Controls::idle() })
+}
+
 /// Room for a stack: an empty main-inventory slot or a partial stack of the same item.
 pub fn can_accept(s: &Snapshot, item: &Item) -> bool {
     let id = normalize(&item.id);
@@ -459,6 +523,7 @@ pub struct StationJob {
     output: Option<String>,
     fuel: Option<String>,
     explicit_fuel: bool,
+    mixed: Option<MixedBatch>,
     count: u32,
     starting_output: u32,
     loaded: bool,
@@ -498,6 +563,7 @@ impl StationJob {
             output: None,
             fuel: None,
             explicit_fuel: false,
+            mixed: None,
             count: 0,
             starting_output: 0,
             loaded: false,
@@ -543,6 +609,18 @@ impl StationJob {
         j.extract = a.b("cleanupAfter").unwrap_or(true);
         j.break_owned = j.extract;
         j.starting_output = s.count(&output);
+        let fuel = if !j.explicit_fuel && j.private_furnace && j.extract && output == "minecraft:iron_ingot"
+            && count <= mixed_fuel_capacity(s, &input)
+            && s.count(&fuel) * burn_ticks(&fuel).unwrap_or(0) < count * 200
+        {
+            let boards = plank_supply(s);
+            let first = boards[0].0.clone();
+            j.mixed = Some(MixedBatch {
+                boards, remaining: (count * 200).div_ceil(300),
+                pending: None, fuel_sent: 0, input_sent: false, output_sent: false,
+            });
+            first
+        } else { fuel };
         j.events.push(("furnace_started".into(), Json::obj().with("input", input.as_str()).with("output", output.as_str()).with("count", count).with("fuel", fuel.as_str())));
         j.input = Some(input);
         j.output = Some(output);
@@ -673,6 +751,9 @@ impl StationJob {
         }
         self.ticks += 1;
         let limit = if self.op == Operation::Smelt { self.count as u64 * 500 + 1200 } else { 1200 };
+        if self.mixed.is_some() && self.phase == "smelting" && self.ticks >= limit - 3 {
+            return self.abandon_mixed("mixed_smelt_timeout");
+        }
         if self.ticks > limit {
             return self.fail(s, world, ledger, "station_operation_timeout");
         }
@@ -982,6 +1063,10 @@ impl StationJob {
             }
             self.loaded = true;
         }
+        if self.mixed.is_some() {
+            self.enter("smelting");
+            return Step::Wait;
+        }
         let lit = self.pos.is_some_and(|p| furnace_lit(world, p));
         let input = self.input.clone().unwrap();
         let fuel = self.fuel.clone().unwrap();
@@ -1006,11 +1091,88 @@ impl StationJob {
         }
     }
 
+    fn abandon_mixed(&mut self, reason: &str) -> Step {
+        self.failure = Some(reason.into());
+        self.break_owned = false;
+        self.enter("closing");
+        Step::Wait
+    }
+
+    // The private menu was confirmed empty by load(). Acknowledge each
+    // transfer before another click, and queue the next species as soon as
+    // the last plank ignites, before a gap can erase partial cook progress.
+    fn mixed_tick(&mut self, s: &Snapshot, menu: &MenuView) -> Step {
+        let batch = self.mixed.as_mut().unwrap();
+        let input = self.input.as_deref().unwrap();
+        let output = self.output.as_deref().unwrap();
+        let unexpected = menu.kind != "minecraft:furnace" || menu.container != 3 || menu.slots.len() != 39
+            || menu.slot(0).is_some_and(|i| i.id != input || i.count > self.count)
+            || menu.slot(1).is_some_and(|i| Some(&i.id) != self.fuel.as_ref() || i.count > batch.fuel_sent)
+            || menu.slot(2).is_some_and(|i| i.id != output || i.count > self.count);
+        if unexpected {
+            return self.abandon_mixed("mixed_furnace_contents_changed");
+        }
+        if let Some((id, expected, tick)) = &batch.pending {
+            if menu.carried.is_some() || s.count(id) != *expected {
+                if self.ticks.saturating_sub(*tick) > 80 {
+                    return self.abandon_mixed("mixed_transfer_unconfirmed");
+                }
+                return Step::Wait;
+            }
+            // The native adapter serializes menu clicks and waits for two
+            // feed updates after the cursor is returned to its source.
+            batch.pending = None;
+            self.last_load = self.ticks;
+        }
+        if self.ticks.saturating_sub(self.last_load) < 3 { return Step::Wait; }
+        if menu.carried.is_some() { return Step::Wait; }
+        if !batch.input_sent {
+            if menu.slot(0).is_some() || menu.slot(1).is_some() || menu.slot(2).is_some()
+                || s.count(output) != self.starting_output || s.count(input) < self.count
+            { return self.abandon_mixed("mixed_furnace_contents_changed"); }
+            let Some(c) = transfer(menu, input, self.count, 0) else { return self.abandon_mixed("mixed_input_unavailable") };
+            batch.pending = Some((input.into(), s.count(input).saturating_sub(self.count), self.ticks));
+            batch.input_sent = true;
+            return Step::Run(c);
+        }
+        let cooked = menu.slot(2).map_or(0, |i| i.count);
+        if batch.output_sent {
+            if cooked == 0 && menu.slot(0).is_none() && menu.slot(1).is_none()
+                && s.count(output) == self.starting_output + self.count {
+                self.cleaning = true;
+                self.enter("closing");
+            }
+            return Step::Wait;
+        }
+        if menu.slot(0).map_or(0, |i| i.count) + cooked != self.count
+            || s.count(output) != self.starting_output || menu.slot(1).is_some()
+        { return Step::Wait; }
+        if cooked == self.count {
+            if !can_accept(s, menu.slot(2).unwrap()) { return Step::Wait; }
+            batch.output_sent = true;
+            batch.pending = Some((output.into(), self.starting_output + self.count, self.ticks));
+            return Step::Run(Controls { inventory: vec![InvOp::QuickMoveMenu { slot: 2 }], active: true, ..Controls::idle() });
+        }
+        if batch.remaining == 0 { return Step::Wait; }
+        let Some((id, available)) = batch.boards.iter_mut().find(|(_, n)| *n > 0) else { return Step::Wait };
+        let Some(slot) = menu.player_slot_with(id) else { return self.abandon_mixed("mixed_fuel_unavailable") };
+        let n = batch.remaining.min(*available).min(menu.slot(slot).unwrap().count);
+        if s.count(id) < n { return self.abandon_mixed("mixed_fuel_unavailable"); }
+        let Some(c) = transfer(menu, id, n, 1) else { return Step::Wait };
+        batch.pending = Some((id.clone(), s.count(id).saturating_sub(n), self.ticks));
+        batch.fuel_sent = n;
+        batch.remaining -= n;
+        *available -= n;
+        self.fuel = Some(id.clone());
+        Step::Run(c)
+    }
+
     fn smelt_tick(&mut self, s: &Snapshot, world: &dyn BlockView, ledger: &mut Ledger) -> Step {
         let Some(menu) = s.menu.as_ref().filter(|m| m.is_furnace()) else {
             self.enter("opening");
             return Step::Wait;
         };
+        if self.mixed.is_some() { return self.mixed_tick(s, menu); }
         let output = self.output.clone().unwrap();
         let input = self.input.clone().unwrap();
         if let Some(out) = menu.slot(2) {
@@ -1820,11 +1982,29 @@ mod tests {
                     Action::PlaceRecipe { recipe, .. } => self.place_recipe(recipe),
                 }
             }
+            let mut cursor: Option<Item> = None;
             for op in &c.inventory {
-                if let InvOp::QuickMoveMenu { slot } = op {
-                    self.quick_move(*slot);
+                match *op {
+                    InvOp::QuickMoveMenu { slot } => self.quick_move(slot),
+                    InvOp::ClickMenu { slot, right } if matches!(self.screen, Some(Screen::Furnace(_))) => {
+                        if !right && slot >= 3 {
+                            std::mem::swap(&mut cursor, &mut self.sim.inventory[inv_index(3, slot)]);
+                        } else {
+                            assert!(right && slot < 2);
+                            let Some(Screen::Furnace(p)) = self.screen else { unreachable!() };
+                            let item = cursor.as_mut().unwrap();
+                            let dst = self.furnaces.get_mut(&p).unwrap().0[slot]
+                                .get_or_insert_with(|| Item::new(&item.id, 0));
+                            assert_eq!(dst.id, item.id);
+                            dst.count += 1;
+                            item.count -= 1;
+                            if item.count == 0 { cursor = None; }
+                        }
+                    }
+                    _ => {}
                 }
             }
+            assert!(cursor.is_none());
             let mut c = c.clone();
             c.inventory.retain(|op| !matches!(op, InvOp::QuickMoveMenu { .. }));
             if self.screen.is_some() {
@@ -2544,6 +2724,69 @@ mod tests {
         assert_eq!(r.s("phase"), Some("cleaned"));
         assert!(b.stations.is_empty());
         assert!(!b.furnaces.contains_key(&BlockPos::new(-2, 64, 0)), "the borrowed furnace was never opened");
+    }
+
+    fn mixed_iron_bench() -> (Bench, Json) {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:furnace", 1);
+        b.sim.give(1, "minecraft:raw_iron", 8);
+        b.sim.give(2, "minecraft:poplar_planks", 2);
+        b.sim.give(3, "minecraft:spruce_planks", 1);
+        b.sim.give(4, "minecraft:stick", 2);
+        b.sim.give(5, "minecraft:stone_pickaxe", 1);
+        let args = Json::obj().with("input", "raw_iron").with("output", "iron_ingot")
+            .with("count", 4).with("privateFurnace", true).with("cleanupAfter", true);
+        (b, args)
+    }
+
+    #[test]
+    fn mixed_iron_partial_stack_recovers_furnace_and_preserves_handles() {
+        let (mut b, args) = mixed_iron_bench();
+        assert_eq!(mixed_fuel_capacity(&b.snapshot(), "minecraft:raw_iron"), 4);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", args).unwrap();
+        let (ok, r) = b.run(&mut ws, 2500);
+        assert!(ok, "{r}");
+        let s = b.snapshot();
+        assert_eq!(s.count("iron_ingot"), 4);
+        assert_eq!(s.count("raw_iron"), 4);
+        assert_eq!(s.count("stick"), 2);
+        assert_eq!(s.count("poplar_planks") + s.count("spruce_planks"), 0);
+        assert_eq!(s.count("furnace"), 1);
+        assert!(b.stations.is_empty());
+        assert_eq!(b.opened, 1);
+    }
+
+    #[test]
+    fn mixed_iron_only_when_private_automatic_and_useful() {
+        let (mut b, args) = mixed_iron_bench();
+        let s = b.snapshot();
+        assert_eq!(mixed_fuel_capacity(&s, "raw_gold"), 0);
+        for a in [args.clone().with("fuel", "spruce_planks"),
+                  args.clone().with("cleanupAfter", false), args.clone().with("privateFurnace", false),
+                  args.clone().with("count", 3)] {
+            assert!(StationJob::smelt(&s, &a).unwrap().mixed.is_none());
+        }
+        b.sim.inventory[4] = None;
+        assert_eq!(mixed_fuel_capacity(&b.snapshot(), "raw_iron"), 0);
+        b.sim.give(4, "minecraft:coal", 1);
+        assert_eq!(mixed_fuel_capacity(&b.snapshot(), "raw_iron"), 0);
+    }
+
+    #[test]
+    fn mixed_iron_rejects_foreign_contents_without_extraction() {
+        let (mut b, args) = mixed_iron_bench();
+        let s = b.snapshot();
+        for (slot, id) in [(0, "raw_gold"), (1, "coal"), (2, "gold_ingot")] {
+            let mut j = StationJob::smelt(&s, &args).unwrap();
+            let mut m = MenuView { kind: "minecraft:furnace".into(), container: 3,
+                slots: vec![None; 39], carried: None };
+            m.slots[slot] = Some(Item::new(&normalize(id), 1));
+            assert!(matches!(j.mixed_tick(&s, &m), Step::Wait));
+            assert_eq!(j.phase, "closing");
+            assert!(!j.break_owned);
+            assert_eq!(j.failure.as_deref(), Some("mixed_furnace_contents_changed"));
+        }
     }
 
     #[test]
