@@ -639,7 +639,12 @@ impl<'a> Survey<'a> {
             // Before stone, budget six boards for a shield, twelve for
             // smelting up to eighteen items and two for replacement handles.
             // A later ore survey can top up after checking actual supplies.
-            20 + 4 * u32::from(s.count("crafting_table") == 0) + 2 * u32::from(s.count("stick") < 2)
+            // A first lake run also needs a food batch before descent
+            // and handles for the axe. Credit one full coal load at a time.
+            let base = if self.fast_start && self.survey_lakes && s.integrated {
+                24 - 6 * (s.count("coal") + s.count("charcoal")).min(1)
+            } else { 20 };
+            base + 4 * u32::from(s.count("crafting_table") == 0) + 2 * u32::from(s.count("stick") < 2)
         } else {
             32
         };
@@ -697,11 +702,11 @@ impl<'a> Survey<'a> {
     // The first mine can be dozens of levels below its supply trees.
     // Check a small surface ring outside arm's reach before committing.
     // Aim at an exact trunk base, prove both dry walks and forbid route edits.
-    fn departure_trunk(&self) -> Option<Json> {
+    fn departure_trunk(&self, before_stone: bool) -> Option<Json> {
         let s = self.s;
         let f = s.feet();
         let w = self.world;
-        if f.y < 48 || s.health < 18. || s.food < 18 || !self.timber_meal_ready()
+        if f.y < 48 || s.health < 18. || s.food < 18 || (!before_stone && !self.timber_meal_ready())
             || s.creative || s.gliding || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
             || (2..=6).any(|y| w.block(f.offset(0,y,0)).is_none_or(|b| !b.passable() && !b.id.ends_with("_leaves")))
         { return None; }
@@ -838,7 +843,7 @@ impl<'a> Survey<'a> {
             }
         }
         if lake && shield > 0 && boards < shield + furnace + handles + table {
-            return self.departure_trunk();
+            return self.departure_trunk(false);
         }
         None
     }
@@ -1982,6 +1987,54 @@ impl<'a> Survey<'a> {
         }
     }
 
+    // A first chestplate can consume nearly all boards. Avoid climbing
+    // twice for shield wood and the next iron load. Do not spend the
+    // remaining sticks as fuel or start another blind leg on a worn pick.
+    fn first_iron_load(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let timber = next.s("kind")==Some("scout")
+            && next.get("lookFor")?.as_array()?.iter().any(|id| id.as_str()==Some("oak_log"));
+        if !(timber || next.s("tool")==Some("furnace.smelt")
+            && next.get("arguments")?.s("input")==Some("minecraft:raw_iron"))
+            || !self.fast_start || !self.survey_lakes || self.tier!=2 || !s.integrated
+            || s.feet().y>=48 || s.feet().y<12 || !s.on_ground || s.in_water || s.in_lava
+            || s.on_fire || s.screen_open || s.menu.is_some() || s.vehicle.is_some() || s.using_item
+            || s.health<18. || s.food<18 || self.prepared_food()<TRAVEL_MINIMUM
+            || s.count("iron_chestplate")==0 || s.count("shield")>0 || s.count("stone_axe")==0
+            || self.count("log")>0 || self.count("planks")>=6 || s.count("crafting_table")==0
+            || s.inventory.iter().take(36).filter(|i| i.is_none()).count()<3
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos)<144.)
+            || !self.lake_route()
+        { return None; }
+        let due = (self.lake_iron()+1).saturating_sub(s.count("iron_ingot"));
+        if s.count("raw_iron")>=due {
+            // The carried ore already funds the kit. Avoid an unfuelled
+            // furnace job that would burn the last replacement handles.
+            return (!timber && s.count("coal")+s.count("charcoal")==0)
+                .then(|| self.gather(LOGS,"log"));
+        }
+        let uses: u32 = s.inventory.iter().take(36).flatten()
+            .filter(|it| it.count>0 && pick_tier(it.short())>=2)
+            .map(|it| it.durability_left().unwrap_or(0).saturating_sub(3)).sum();
+        if uses <= 12 {
+            // Craft only from the current inventory, once per successful
+            // replacement. A refused station yields to the ordinary return.
+            if s.count("stick")<2 || self.count("stone_material")<3
+                || events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms)<90_000
+                    && !matches!(e.kind.as_str(),"world_joined"|"world_left"))
+                    .any(|e| e.kind=="mission_step_started" && e.data.b("tripPick")==Some(true))
+                || workshop::station_site(s,self.world,&[]).is_none()
+            { return None; }
+            let step = self.craft("stone_pickaxe",true);
+            return (step.s("kind")==Some("craft")).then(||step.with("tripPick",true));
+        }
+        let climb=3 * 64i32.abs_diff(s.feet().y) + 36;
+        if uses<=climb && s.count("stick")<2 && self.count("planks")<2 { return None; }
+        Some(self.need("raw_iron",due).with("reason",
+            "Carry iron for the shield, buckets and ignition before climbing for boards."))
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
@@ -2599,11 +2652,29 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
             ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
         && survey.needs_optional_timber(args.b("freshWorld") == Some(true), events)
-        && let extra = survey.gather(LOGS,"log")
-        && survey.optional_timber(&extra)
     {
-        next = extra.with("optionalTimber", true)
-            .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
+        let extra = survey.gather(LOGS,"log");
+        if survey.optional_timber(&extra) {
+            next = extra.with("optionalTimber", true)
+                .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
+        } else if survey.fast_start && survey.survey_lakes && survey.tier==1
+            && s.integrated && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire
+            && !s.screen_open && s.menu.is_none() && s.vehicle.is_none() && !s.using_item
+            && s.health>=20. && s.food==20 && s.count("crafting_table")>0
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos)<144.)
+            && let Some(trunk)=survey.departure_trunk(true)
+        {
+            next=trunk.with("optionalTimber",true);
+        }
+    }
+    if fresh_miner && stage=="combat" && args.b("creditsRun")==Some(true)
+        && args.b("returnForHandles")!=Some(true)
+        && let Some(step)=survey.first_iron_load(&next,events)
+    {
+        stage=if step.b("tripPick")==Some(true) {"tools"} else {"iron"};
+        next=step;
     }
     if goal == "dragon"
         && dim == "overworld"
@@ -5101,6 +5172,73 @@ mod tests {
         assert_eq!(next(&result).get("observedAt"), Some(&Json::from(root.arr())), "{result}");
         w.set(s.feet().up().up(), "dirt");
         assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn initial_stone_search_can_reach_a_second_visible_tree_without_cooked_food() {
+        let mut s=snapshot(&[("wooden_pickaxe",1), ("crafting_table",1), ("stick",2),
+            ("oak_log",2), ("oak_planks",3)]);
+        s.integrated=true;
+        s.block_reach=4.5;
+        s.recipes=vec![recipe("oak_planks",4,&["oak_log"],1,1)].into();
+        let mut w=GridWorld::flat();
+        w.ground=52;
+        for x in -10..=10 {
+            for z in -10..=10 { w.set(BlockPos::new(x,63,z),"grass_block"); }
+        }
+        let root=s.feet().offset(7,0,1);
+        w.set(root,"oak_log");
+        w.set(root.up(),"oak_log");
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
+        let result=go(&s,&w,a.clone());
+        let step=next(&result);
+        assert_eq!(step.b("optionalTimber"),Some(true),"{result}");
+        assert_eq!(step.b("noTerrainEdits"),Some(true));
+        assert_eq!(step.get("observedAt"),Some(&Json::from(root.arr())));
+        let mut events=EventStore::new("trunk".into());
+        for _ in 0..2 { events.push("mission_step_started",0,step.clone()); }
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("scout"));
+        s.food=18;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("scout"));
+        s.food=20;
+        s.inventory[3]=Some(Item::new("oak_log",6));
+        assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("scout"));
+    }
+
+    #[test]
+    fn chestplate_miner_finishes_first_iron_bill_before_climbing_for_shield_wood() {
+        let mut s=snapshot(&[("stone_pickaxe",1),("stone_axe",1),("cooked_beef",2),("stick",2),
+            ("crafting_table",1),("furnace",1),("iron_chestplate",1),("oak_planks",1),
+            ("cobblestone",83),("wooden_pickaxe",1)]);
+        s.integrated=true;
+        s.block_reach=4.5;
+        s.pos.y=39.;
+        s.recipes=vec![recipe("stone_pickaxe",1,&["cobblestone","cobblestone","cobblestone","stick","stick"],3,3)].into();
+        let mut w=GridWorld::flat();
+        w.ground=39;
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let pick=s.inventory[0].as_mut().unwrap();
+        pick.damage=pick.max_damage-4;
+        let planned=go(&s,&w,a.clone());
+        assert_eq!(next(&planned).b("tripPick"),Some(true),"{planned}");
+        let mut events=EventStore::new("trip".into());
+        events.push("mission_step_started",0,next(&planned).clone());
+        assert_eq!(next(&plan(&s,&w,&events,&a)).b("tripPick"),None);
+        s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+        s.inventory[3]=None;
+        for amount in [0,1,7,8] {
+            s.inventory[10]=(amount>0).then(||Item::new("raw_iron",amount));
+            let result=go(&s,&w,a.clone());
+            let ids=next(&result).get("lookFor").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+            assert_eq!(ids.first().and_then(Json::as_str),Some(if amount<8 {"iron_ore"} else {"oak_log"}),"{result}");
+        }
+        s.inventory[10]=None;
+        let returned=go(&s,&w,a.clone().with("returnForHandles",true));
+        assert_eq!(next(&returned).get("lookFor"),Some(&Json::from(LOGS.to_vec())),"{returned}");
+        s.inventory[0].as_mut().unwrap().damage=100;
+        let short=go(&s,&w,a);
+        assert_eq!(next(&short).get("lookFor"),Some(&Json::from(LOGS.to_vec())),"{short}");
     }
 
     #[test]
