@@ -4,6 +4,7 @@
 //! hysteresis and in-fight recovery. Trust and consent are checked before any order starts.
 
 mod blaze;
+mod enderman;
 mod footwork;
 pub mod policy;
 mod tactics;
@@ -118,6 +119,7 @@ pub struct Combat {
     nav: Navigator,
     nav_goal_at: Option<(u64, BlockPos)>,
     volley: blaze::Volley,
+    cover: enderman::Cover,
     motion: footwork::Motion,
     w_tap: u8,
     tactics: Tactics,
@@ -152,6 +154,7 @@ impl Default for Combat {
             nav: Navigator::default(),
             nav_goal_at: None,
             volley: Default::default(),
+            cover: Default::default(),
             motion: Default::default(),
             w_tap: 0,
             tactics: Tactics::default(),
@@ -209,6 +212,7 @@ impl Combat {
 
     fn reset_round(&mut self) {
         self.volley.reset();
+        self.cover = Default::default();
         self.cadence.reset();
         self.weapons.reset();
         self.tactics.reset();
@@ -456,7 +460,7 @@ impl Combat {
         } else {
             contact.unwrap_or(center)
         };
-        let aligned = self.tactics.aim(s, &mut c, aim);
+        let aligned = enderman::aim(&self.tactics, s, world, &target, &mut c, aim, reach);
         if !aligned {
             self.state = "tracking";
             self.movement = "turning";
@@ -555,7 +559,8 @@ impl Combat {
 
         // Critical hits: jump when charged and close, strike on the way down.
         let mut attack_now = false;
-        let crit_ok = self.tactics.style != Style::Shield
+        let covered = self.cover.update(s, world, &target);
+        let crit_ok = !covered && self.tactics.style != Style::Shield
             && !self.tactics.webbed()
             && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
@@ -662,6 +667,12 @@ impl Combat {
         if c.use_hold {
             self.tactics.active = Style::Shield;
             self.tactics.action = "block";
+        }
+        if covered {
+            self.nav.stop();
+            self.cover.steer(s, &mut c);
+            self.movement = "low_cover";
+            return Some(c);
         }
         // Movement: retreat from lit creepers and at low health; direct footwork when close
         // and visible; the navigator for distance, height and caves.

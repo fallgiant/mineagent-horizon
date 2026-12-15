@@ -26,12 +26,14 @@ def emit(event, **data):
 class Trial:
     allowed_instances = ("mineagent-lab-4",)
 
-    def __init__(self, epoch, blaze_only, extra_blaze=False, open_field=False):
+    def __init__(self, epoch, blaze_only, extra_blaze=False, open_field=False, cover=False):
         check(INSTANCE in self.allowed_instances, f"refusing {INSTANCE}")
         self.epoch = epoch
         self.blaze_only = blaze_only
         self.extra_blaze = extra_blaze
         self.open_field = open_field
+        self.cover = cover
+        check(not cover or not blaze_only, "cover requires an Enderman trial")
         self.objectives = {}
         self.stats = {}
         self.tag = "nqa" + uuid4().hex[:8]
@@ -85,6 +87,14 @@ class Trial:
             "item replace entity @s hotbar.2 with cooked_beef 12",
         ):
             self.command(text, NETHER)
+        if self.cover:
+            # Existing low overhangs, with a clear attack lane below each.
+            roofs = [(-5, -7, -2, 7)]
+            if self.open_field:
+                roofs += [(-1, -12, 10, -9), (-1, 9, 10, 12)]
+            for a, b, c, d in roofs:
+                self.command(f"fill {a} 114 {b} {c} 114 {d} stone", NETHER)
+                self.command(f"execute if block {a} 114 {b} stone", NETHER, "Test passed")
         ticks(22)
         s = self.guard(NETHER)
         check(s["gamemode"] == "survival" and s["player"]["block_pos"] == [0, 112, 0]
@@ -107,7 +117,7 @@ class Trial:
         self.command("difficulty normal", NETHER)
         self.command("difficulty", NETHER, "The difficulty is Normal")
         emit("start", epoch=self.epoch, kit=counts(), blazeOnly=self.blaze_only, extraBlaze=self.extra_blaze,
-             openField=self.open_field)
+             openField=self.open_field, cover=self.cover)
         if not self.blaze_only:
             self.summon("enderman", -8, -5)
             self.summon("enderman", -8, 5)
@@ -126,6 +136,7 @@ class Trial:
         self.playing = True
         before = call("combat.get_entity_status").get("blazeDefense", {})
         low = 20
+        under_cover = False
         start = time.monotonic()
         self.guard(NETHER)
         result = call("agent.campaign_start", stages=[dict(goal="eyes", count=1)], seconds=seconds)
@@ -137,6 +148,14 @@ class Trial:
             self.guard(NETHER)
             s = call("game.get_state")
             low = min(low, s["health"])
+            if self.cover and not under_cover:
+                combat = call("combat.get_entity_status")
+                if combat.get("movementState") == "low_cover":
+                    x, y, z = s["position"]
+                    under_cover = (112 <= y < 112.1 and (
+                        (-5 <= x < -1 and -7 <= z < 8) or
+                        (self.open_field and -1 <= x < 11 and (-12 <= z < -8 or 9 <= z < 13))))
+                    emit("low_cover", pos=s["position"], inside=under_cover, target=combat["targetId"])
             state = call("agent.campaign_status")
             loot = {i["item"].split(":")[-1]: i["count"] for i in s["inventory"]
                     if i["item"].split(":")[-1] in DROPS}
@@ -189,6 +208,7 @@ class Trial:
         check(self.blaze_only or (state["complete"] and not state["active"]), state["phase"])
         expected = "blaze_rod" if self.blaze_only else "ender_eye"
         self.command(f"execute if items entity @s container.* {expected}", NETHER, "Test passed. Count: 1")
+        check(not self.cover or under_cover, "no confirmed sheltered combat")
         emit("verified", item=expected, inventory=counts(), seconds=elapsed)
 
     def stop(self):
@@ -246,6 +266,7 @@ if __name__ == "__main__":
     parser.add_argument("--blaze-only", action="store_true")
     parser.add_argument("--extra-blaze", action="store_true", help="start under pressure from a second blaze")
     parser.add_argument("--open-field", action="store_true", help="47×47 room with two additional Endermen")
+    parser.add_argument("--cover", action="store_true", help="also require fighting under a two-block overhang")
     parser.add_argument("--seconds", type=int, default=50, choices=range(10, 181), metavar="10..180")
     args = parser.parse_args()
-    Trial(args.epoch, args.blaze_only, args.extra_blaze, args.open_field).run(args.seconds)
+    Trial(args.epoch, args.blaze_only, args.extra_blaze, args.open_field, args.cover).run(args.seconds)
