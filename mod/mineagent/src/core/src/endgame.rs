@@ -209,6 +209,109 @@ fn travel(p: BlockPos) -> Step {
     )
 }
 
+fn portal_floor(w: &dyn BlockView, mut p: BlockPos) -> BlockPos {
+    for _ in 0..21 {
+        if w.block(p.down()).is_none_or(|b| b.id != "nether_portal") {
+            break;
+        }
+        p = p.down();
+    }
+    p
+}
+
+// The same restrictive options must reach the executor. A successful A*
+// estimate alone does not authorize terrain editing or an incomplete path.
+fn nether_leg(s: &Snapshot, w: &dyn BlockView, to: BlockPos, portal: bool) -> Option<Step> {
+    use crate::path::{self, Goal, PathContext};
+    if to == s.feet() || to.dist_sqr(s.feet()) > 64 * 64 || (!portal && !dry(w, to)) {
+        return None;
+    }
+    let mut ctx = PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    ctx.max_fall = 1;
+    let route = path::plan(&ctx, s.feet(), &Goal::Block(to), 900);
+    if !route.complete || route.moves.is_empty() {
+        return None;
+    }
+    for m in &route.moves {
+        let p = m.to;
+        let landing = portal
+            && p.y == to.y
+            && p.dist_sqr(to) <= 1
+            && w.block(p).is_some_and(|b| b.id == "nether_portal")
+            && w.block(p.down())
+                .is_some_and(|b| b.standable() && !b.falls && b.fluid == Fluid::None)
+            && w.block(p.up())
+                .is_some_and(|b| b.passable() && b.fluid == Fluid::None);
+        if !m.breaks.is_empty()
+            || m.place.is_some()
+            || (!landing && !dry(w, p))
+            || (m.to.y - m.from.y).abs() > 1
+            || [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(dx, dz)| {
+                    (-1..=1).any(|dy| {
+                        w.block(p.offset(dx, dy, dz))
+                            .is_none_or(|b| b.is_lava() || b.id == "fire" || b.id == "soul_fire")
+                    })
+                })
+        {
+            return None;
+        }
+    }
+    let dest = route.moves[route.moves.len().min(18) - 1].to;
+    let (tool, args) = travel(dest);
+    Some((
+        if portal && dest == to && route.moves.len() == 1 {
+            "walk".into()
+        } else {
+            tool
+        },
+        args.with("allowSprint", false),
+    ))
+}
+
+fn safe_chase(s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
+    let delta = e.pos.sub(s.pos);
+    if !e.pos.is_finite()
+        || delta.length() > 12.
+        || delta.y.abs() > 2.
+        || !crate::combat::line_of_sight(w, s.eye(), e.eye())
+    {
+        return false;
+    }
+    let n = (delta.length() * 3.).ceil().max(1.) as i32;
+    let mut prev = s.feet();
+    for i in 1..=n {
+        let cell = s.pos.add(delta.scale(i as f64 / n as f64)).block();
+        let Some(p) = [0, 1, -1]
+            .into_iter()
+            .map(|y| BlockPos::new(cell.x, prev.y + y, cell.z))
+            .find(|q| dry(w, *q))
+        else {
+            return false;
+        };
+        if [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .any(|(x, z)| {
+                let q = p.offset(x, 0, z);
+                !(dry(w, q)
+                    || dry(w, q.down())
+                    || dry(w, q.up())
+                    || w.block(q).is_some_and(|b| b.full() && b.standable()))
+            })
+        {
+            return false;
+        }
+        prev = p;
+    }
+    (prev.y - e.pos.block().y).abs() <= 1
+}
+
 /// Resolve a fully drawn bow's low arc using discrete drag and gravity. Trace
 /// the actual curve, since a straight ray can clip a spike or miss a cage.
 fn bow_arc(w: &dyn BlockView, eye: Vec3, crystal: Vec3) -> Option<(f32, f32, u64)> {
@@ -406,7 +509,11 @@ impl Hunt {
             return Some(if s.feet() == item.pos.block() {
                 observe()
             } else {
-                travel(item.pos.block())
+                if matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether") {
+                    nether_leg(s, w, item.pos.block(), false)?
+                } else {
+                    travel(item.pos.block())
+                }
             });
         }
         (age < 15).then(observe)
@@ -416,6 +523,10 @@ impl Hunt {
 #[derive(Default)]
 pub struct Endgame {
     return_portal: Option<BlockPos>,
+    trail: std::collections::VecDeque<BlockPos>,
+    returning: bool,
+    nether_bearing: u32,
+    last_survey: Option<BlockPos>,
     last_portal_scan: Option<u64>,
     hunt: Option<Hunt>,
     ranged_targets: Vec<(&'static str, String)>,
@@ -595,7 +706,23 @@ impl Endgame {
                 .is_none_or(|tick| tick > s.tick || s.tick - tick >= 20)
         {
             self.last_portal_scan = Some(s.tick);
-            self.return_portal = portal_near(s, w, "nether_portal", 4);
+            self.return_portal = portal_near(s, w, "nether_portal", 4).map(|p| portal_floor(w, p));
+        }
+        if matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            && self.return_portal.is_some()
+            && s.on_ground
+            && !self.returning
+            && self.trail.back().is_none_or(|q| q.dist_sqr(s.feet()) >= 16)
+            && dry(w, s.feet())
+        {
+            if let Some(i) = self.trail.iter().rposition(|q| q.dist_sqr(s.feet()) <= 4) {
+                self.trail.truncate(i + 1);
+            } else {
+                if self.trail.len() >= 512 {
+                    self.trail.pop_front();
+                }
+                self.trail.push_back(s.feet());
+            }
         }
     }
 
@@ -737,51 +864,237 @@ impl Endgame {
             .as_ref()
             .filter(|(_, t)| s.tick < *t)
             .map(|(id, _)| id.as_str());
-        if let Some(step) = fight(s, kind, None, skip) {
+        let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether");
+        let target = if nether {
+            s.entities
+                .iter()
+                .filter(|e| {
+                    e.short_kind() == kind
+                        && e.alive
+                        && !e.is_player
+                        && !e.tamed
+                        && !e.custom_named
+                        && !e.uuid.trim().is_empty()
+                        && Some(e.uuid.as_str()) != skip
+                        && e.health.is_none_or(|hp| hp > 0.)
+                        && safe_chase(s, w, e)
+                })
+                .min_by_key(|e| e.pos.block().dist_sqr(s.feet()))
+                .map(|e| e.uuid.as_str())
+        } else {
+            None
+        };
+        if (!nether || target.is_some())
+            && let Some(step) = fight(s, kind, target, skip)
+        {
             self.record_hunt(s, kind, &step)?;
             return Some(step);
         }
-        if s.dimension.trim_start_matches("minecraft:") != "the_nether" {
+        if !nether {
             return None;
         }
-        // Sample walking surfaces around the current position. A fortress
-        // bridge or a warped forest is a search cue, never proof of a spawn.
-        let mut best = None;
+        self.returning = false;
+        // Approach a distant visible mob on foot, reacquiring its UUID
+        // only after a fresh snapshot confirms safe pursuit distance.
+        let mut sightings: Vec<_> = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.short_kind() == kind
+                    && e.alive
+                    && !e.is_player
+                    && !e.tamed
+                    && !e.custom_named
+                    && !e.uuid.trim().is_empty()
+                    && e.pos.is_finite()
+                    && e.health.is_none_or(|hp| hp > 0.)
+                    && Some(e.uuid.as_str()) != skip
+                    && (12.0..=32.0).contains(&e.pos.distance(s.pos))
+                    && crate::combat::line_of_sight(w, s.eye(), e.eye())
+            })
+            .map(|e| (e.pos.block().dist_sqr(s.feet()), e.pos.block()))
+            .collect();
+        sightings.sort_unstable();
+        for (_, mob) in sightings.into_iter().take(2) {
+            let towards = s
+                .feet()
+                .bottom_center()
+                .sub(mob.bottom_center())
+                .horizontal()
+                .normalize();
+            let stand = mob.bottom_center().add(towards.scale(5.)).block();
+            if !self.visited.iter().any(|p| p.dist_sqr(stand) < 9)
+                && let Some(step) = nether_leg(s, w, stand, false)
+            {
+                self.visit(stand);
+                return Some(step);
+            }
+        }
+        // Offset each scan after a missed cue to cover thin stairs and bridges
+        // between grid samples, and look several storeys above/below our level.
         let feet = s.feet();
+        let mut candidates = Vec::new();
+        let offset = self.nether_bearing % 9;
         for x in -8..=8 {
             for z in -8..=8 {
                 if x * x + z * z < 4 {
                     continue;
                 }
-                for dy in -5..=5 {
-                    let p = feet.offset(x * 3, dy, z * 3);
+                for dy in -15..=15 {
+                    let p =
+                        feet.offset(x * 3 + (offset % 3) as i32, dy, z * 3 + (offset / 3) as i32);
                     let Some(floor) = w.block(p.down()) else {
                         continue;
                     };
-                    let cue = match kind {
-                        "blaze" => matches!(
+                    let cue = if kind == "blaze" {
+                        matches!(
                             floor.id.as_str(),
                             "nether_bricks" | "nether_brick_stairs" | "nether_brick_slab"
-                        ),
-                        _ => floor.id == "warped_nylium",
+                        )
+                    } else {
+                        floor.id == "warped_nylium"
                     };
-                    let cost = feet.dist_sqr(p);
-                    if cue
-                        && best.is_none_or(|(d, _)| cost < d)
-                        && !self.visited.iter().any(|v| p.dist_sqr(*v) <= 25)
-                        && dry(w, p)
-                    {
-                        best = Some((cost, p));
+                    if cue && !self.visited.iter().any(|q| q.dist_sqr(p) <= 25) && dry(w, p) {
+                        candidates.push((feet.dist_sqr(p), p));
                     }
                 }
             }
         }
-        let (_, p) = best?;
+        candidates.sort_unstable();
+        let mut checked = Vec::new();
+        for (_, p) in candidates {
+            if checked.iter().any(|q| p.dist_sqr(*q) < 9) {
+                continue;
+            }
+            checked.push(p);
+            if let Some(step) = nether_leg(s, w, p, false) {
+                self.visit(p);
+                return Some(step);
+            }
+            if checked.len() >= 5 {
+                break;
+            }
+        }
+        self.nether_bearing = self.nether_bearing.wrapping_add(1);
+        let leg = self.surface_leg(s, w, None);
+        if let Some((p, step)) = leg {
+            self.visit(p);
+            self.last_survey = Some(p);
+            return Some(step);
+        }
+        // No validated way out. Do not fall through to unrestricted XZ
+        // exploration, which is unsafe at the edge of a lava ocean.
+        Some(observe())
+    }
+
+    fn visit(&mut self, p: BlockPos) {
         if self.visited.len() >= 24 {
             self.visited.pop_front();
         }
         self.visited.push_back(p);
-        Some(travel(p))
+    }
+
+    fn surface_leg(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        home: Option<BlockPos>,
+    ) -> Option<(BlockPos, Step)> {
+        let feet = s.feet();
+        let mut choices = Vec::new();
+        let base = if let Some(to) = home {
+            let d = to.center().sub(s.pos);
+            d.z.atan2(d.x)
+        } else if let Some(last) = self.last_survey.filter(|q| q.dist_sqr(feet) <= 4)
+            && let Some(prev) = self.trail.iter().rev().find(|q| q.dist_sqr(last) >= 64)
+        {
+            let d = last.center().sub(prev.center());
+            d.z.atan2(d.x)
+        } else {
+            self.nether_bearing as f64 * 2.3999632297
+        };
+        for i in 0..12 {
+            let a = base + i as f64 * std::f64::consts::TAU / 12.;
+            for r in [14., 8., 4.] {
+                let x = (r * a.cos()).round() as i32;
+                let z = (r * a.sin()).round() as i32;
+                for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] {
+                    let p = feet.offset(x, y, z);
+                    if !dry(w, p) {
+                        continue;
+                    }
+                    let score = if let Some(to) = home {
+                        if p.dist_sqr(to) >= feet.dist_sqr(to) {
+                            continue;
+                        }
+                        p.dist_sqr(to)
+                    } else {
+                        if self.visited.iter().any(|q| q.dist_sqr(p) < 25) {
+                            continue;
+                        }
+                        -(x * x + z * z) as i64 + 3 * (y.abs() as i64) + i.min(12 - i) * 8
+                    };
+                    choices.push((score, p));
+                    break;
+                }
+            }
+        }
+        choices.sort_unstable();
+        let mut attempts = [0; 3];
+        for (_, p) in choices {
+            let d = feet.dist_sqr(p);
+            let tier = if d >= 144 {
+                0
+            } else if d >= 49 {
+                1
+            } else {
+                2
+            };
+            if attempts[tier] >= 3 {
+                continue;
+            }
+            attempts[tier] += 1;
+            if let Some(step) = nether_leg(s, w, p, false) {
+                return Some((p, step));
+            }
+        }
+        None
+    }
+
+    fn return_home(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.returning = true;
+        let p = self
+            .return_portal
+            .or_else(|| portal_near(s, w, "nether_portal", 12).map(|p| portal_floor(w, p)))?;
+        self.return_portal = Some(p);
+        match w.block(p) {
+            Some(b) if b.id == "nether_portal" => {
+                if s.feet().dist_sqr(p) <= 1
+                    && w.block(s.feet()).is_some_and(|b| b.id == "nether_portal")
+                {
+                    return Some(observe());
+                }
+                if let Some(step) = nether_leg(s, w, p, true) {
+                    return Some(step);
+                }
+            }
+            Some(_) => {
+                self.return_portal = None;
+                return None;
+            }
+            None => {}
+        }
+        // Retrace observed stands even if the way around a lava chasm
+        // initially increases Euclidean distance to the portal.
+        if let Some(i) = self.trail.iter().rposition(|q| q.dist_sqr(s.feet()) <= 4) {
+            self.trail.truncate(i)
+        }
+        for q in self.trail.iter().rev().take(5).rev() {
+            if let Some(step) = nether_leg(s, w, *q, false) {
+                return Some(step);
+            }
+        }
+        self.surface_leg(s, w, Some(p)).map(|(_, step)| step)
     }
 
     fn track(&mut self, s: &Snapshot) -> Option<Step> {
@@ -973,6 +1286,12 @@ impl Endgame {
             return None;
         }
         self.observe(s, w);
+        if dim == "the_nether"
+            && matches!(kind, "return" | "fortress" | "pearls")
+            && (!s.on_ground || s.in_lava || s.on_fire || s.in_water || !s.pos.is_finite())
+        {
+            return Some(observe());
+        }
         if dim == "overworld"
             && plan.b("rangedSupply") == Some(true)
             && matches!(kind, "scout" | "enter_portal" | "locate")
@@ -990,19 +1309,7 @@ impl Endgame {
             }
             ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
-            ("the_nether", "return") => {
-                let p = self
-                    .return_portal
-                    .or_else(|| portal_near(s, w, "nether_portal", 12))?;
-                match w.block(p) {
-                    None if p.dist_sqr(s.feet()) > 36 => Some(approach(p, 2.)),
-                    Some(b) if b.id == "nether_portal" => enter(s, w, p, "nether_portal"),
-                    _ => {
-                        self.return_portal = None;
-                        None
-                    }
-                }
-            }
+            ("the_nether", "return") => Some(self.return_home(s, w).unwrap_or_else(observe)),
             ("overworld", "enter_end") => {
                 enter(s, w, position(plan.get("observedAt")?)?, "end_portal")
             }
@@ -1023,6 +1330,10 @@ impl Endgame {
             ("overworld", "enter_portal") => {
                 self.return_portal = None;
                 self.last_portal_scan = None;
+                self.trail.clear();
+                self.visited.clear();
+                self.returning = false;
+                self.last_survey = None;
                 enter(s, w, position(plan.get("observedAt")?)?, "nether_portal")
             }
             ("overworld" | "the_nether", "pearls") => self.acquire(s, w, "enderman"),
@@ -1319,6 +1630,8 @@ mod tests {
         let mut policy = Endgame::default();
         s.entities = vec![mob("player", 1), mob("blaze", 2), mob("enderman", 3)];
         s.entities[0].is_player = true;
+        s.entities[1].pos = Vec3::new(4.5, 64., 0.5);
+        s.entities[2].pos = Vec3::new(0.5, 64., 4.5);
         for (kind, id) in [("fortress", "2"), ("pearls", "3")] {
             let (tool, args) = policy.next(&s, &w, &hint(kind)).unwrap();
             assert_eq!(tool, "combat.start_entity");
@@ -1357,6 +1670,158 @@ mod tests {
         assert_eq!(policy.next(&s, &w, &next(&s, &events)).unwrap().0, "walk");
     }
 
+    fn checked_destination(a: &Json) -> BlockPos {
+        for k in [
+            "allowPlace",
+            "allowBreak",
+            "allowWater",
+            "allowParkour",
+            "allowSprint",
+        ] {
+            assert_eq!(a.b(k), Some(false), "{a}");
+        }
+        assert_eq!(a.i("maxFall"), Some(1));
+        assert_eq!(a.b("avoidHostiles"), Some(true));
+        BlockPos::new(
+            a.i("x").unwrap() as i32,
+            a.i("y").unwrap() as i32,
+            a.i("z").unwrap() as i32,
+        )
+    }
+
+    #[test]
+    fn high_fortress_requires_real_stairs_not_just_a_nearby_floor() {
+        let mut w = GridWorld::flat();
+        let s = player("the_nether");
+        let bridge = BlockPos::new(12, 73, 0);
+        w.set(bridge.down(), "nether_bricks");
+        assert!(nether_leg(&s, &w, bridge, false).is_none());
+        for x in 1..=12 {
+            for z in -1..=1 {
+                for h in 0..x.min(9) {
+                    let p = BlockPos::new(x, 64 + h, z);
+                    if p != bridge.down() {
+                        w.set(p, "netherrack")
+                    }
+                }
+            }
+        }
+        let step = Endgame::default().next(&s, &w, &hint("fortress")).unwrap();
+        assert_eq!(checked_destination(&step.1), bridge);
+        let mut high = s.clone();
+        high.pos = bridge.bottom_center();
+        assert!(nether_leg(&high, &w, s.feet(), false).is_some());
+    }
+
+    #[test]
+    fn lava_shelf_rejects_pursuit_drops_and_random_scouting() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        for x in -1i32..=1 {
+            for z in -1i32..=1 {
+                if x != 0 || z != 0 {
+                    w.set(BlockPos::new(x, 63, z), "lava")
+                }
+            }
+        }
+        s.pos = Vec3::new(0.5, 64., 0.5);
+        let mut blaze = mob("blaze", 7);
+        blaze.pos = Vec3::new(6.5, 64., 0.5);
+        s.entities.push(blaze);
+        w.set(BlockPos::new(6, 63, 0), "nether_bricks");
+        let mut policy = Endgame::default();
+        assert_eq!(
+            policy.next(&s, &w, &hint("fortress")).unwrap().0,
+            "game.get_state"
+        );
+        assert!(policy.hunt.is_none());
+        assert!(nether_leg(&s, &w, s.entities[0].pos.block(), false).is_none());
+        s.in_lava = true;
+        assert_eq!(
+            policy.next(&s, &w, &hint("pearls")).unwrap().0,
+            "game.get_state"
+        );
+    }
+
+    #[test]
+    fn returning_with_materials_retraces_a_detour_while_the_portal_is_unloaded() {
+        let mut s = player("the_nether");
+        s.inventory[0] = Some(Item::new("ender_pearl", 14));
+        s.inventory.push(Some(Item::new("blaze_rod", 7)));
+        let mut w = GridWorld::flat();
+        let mut policy = Endgame::default();
+        let portal = BlockPos::new(25, 64, 0);
+        for y in 0..3 {
+            w.set(portal.offset(0, y, 0), "nether_portal")
+        }
+        s.pos = portal.up().bottom_center();
+        policy.observe(&s, &w);
+        assert_eq!(policy.return_portal, Some(portal));
+        // Trace an L around the chasm. The first return leg must head
+        // north along the safe side even though this moves away from home.
+        for (x, z) in [
+            (22, 0),
+            (22, -4),
+            (22, -8),
+            (22, -12),
+            (17, -12),
+            (12, -12),
+            (7, -12),
+            (2, -12),
+            (2, -8),
+            (2, -4),
+            (2, 0),
+        ] {
+            s.pos = BlockPos::new(x, 64, z).bottom_center();
+            s.tick += 15;
+            policy.observe(&s, &w);
+        }
+        for z in -9..=25 {
+            w.set(BlockPos::new(5, 63, z), "lava")
+        }
+        w.limit = 15;
+        let events = crate::agent::EventStore::new("nether".into());
+        let plan = crate::progression::plan(&s, &w, &events, &Json::obj().with("goal", "dragon"));
+        let next = plan.get("next").unwrap();
+        assert_eq!(next.s("kind"), Some("return"));
+        let first = checked_destination(&policy.next(&s, &w, next).unwrap().1);
+        assert!(first.z < -9 && first.x < 5, "{first:?}");
+        s.pos = first.bottom_center();
+        w.limit = 40;
+        for _ in 0..5 {
+            let step = policy.next(&s, &w, next).unwrap();
+            if step.0 == "game.get_state" {
+                break;
+            }
+            s.pos = checked_destination(&step.1).bottom_center();
+        }
+        assert_eq!(s.feet(), portal);
+        assert_eq!(policy.next(&s, &w, next).unwrap().0, "game.get_state");
+    }
+
+    #[test]
+    fn distant_visible_mob_is_approached_then_rechecked_before_attacking() {
+        let mut s = player("the_nether");
+        let mut w = GridWorld::flat();
+        let mut e = mob("enderman", 25);
+        e.pos = Vec3::new(17.5, 64., 0.5);
+        e.height = 2.9;
+        s.entities.push(e);
+        let mut p = Endgame::default();
+        let step = p.next(&s, &w, &hint("pearls")).unwrap();
+        s.pos = checked_destination(&step.1).bottom_center();
+        w.set(BlockPos::new(15, 64, 0), "lava");
+        assert_ne!(
+            p.next(&s, &w, &hint("pearls")).unwrap().0,
+            "combat.start_entity"
+        );
+        w.set(BlockPos::new(15, 64, 0), "air");
+        assert_eq!(
+            p.next(&s, &w, &hint("pearls")).unwrap().1.s("uuid"),
+            Some("25")
+        );
+    }
+
     #[test]
     fn portal_must_still_exist() {
         let mut s = player("overworld");
@@ -1370,12 +1835,24 @@ mod tests {
         s.dimension = "the_nether".into();
         policy.next(&s, &w, &hint("fortress"));
         s.pos.x = 50.;
+        for _ in 0..3 {
+            let (tool, a) = policy.next(&s, &w, &hint("return")).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let to = checked_destination(&a);
+            assert!(to.x < s.feet().x && s.feet().x - to.x <= 18);
+            s.pos = to.bottom_center();
+        }
+        assert_eq!(s.feet(), p);
         assert_eq!(
-            policy.next(&s, &w, &hint("return")).unwrap().1.i("x"),
-            Some(1)
+            policy.next(&s, &w, &hint("return")).unwrap().0,
+            "game.get_state"
         );
         w.set(p, "air");
-        assert!(policy.next(&s, &w, &hint("return")).is_none());
+        assert_eq!(
+            policy.next(&s, &w, &hint("return")).unwrap().0,
+            "game.get_state"
+        );
+        assert!(policy.return_portal.is_none());
     }
 
     #[test]
@@ -1441,10 +1918,21 @@ mod tests {
         w.limit = 18;
         let (tool, args) = policy.next(&s, &w, &hint("return")).unwrap();
         assert_eq!(tool, "baritone.goto");
-        assert_eq!(args.i("x"), Some(29));
+        let leg = checked_destination(&args);
+        assert!((1..w.limit).contains(&leg.x));
+        assert_eq!(policy.return_portal, Some(portal));
+        s.pos = leg.bottom_center();
         w.limit = 40;
+        assert_eq!(
+            checked_destination(&policy.next(&s, &w, &hint("return")).unwrap().1),
+            portal
+        );
         w.set(portal, "air");
-        assert!(policy.next(&s, &w, &hint("return")).is_none());
+        assert_eq!(
+            policy.next(&s, &w, &hint("return")).unwrap().0,
+            "game.get_state"
+        );
+        assert!(policy.return_portal.is_none());
     }
 
     #[test]
@@ -1478,7 +1966,10 @@ mod tests {
             assert_eq!(args.i("x"), Some(13));
             assert_eq!(args.b("allowBreak"), Some(false));
             s.inventory.push(Some(Item::new(ingredient(kind), 1)));
-            assert!(policy.next(&s, &w, &next).is_none());
+            let resumed = policy.next(&s, &w, &next).unwrap();
+            assert_eq!(resumed.0, "baritone.goto");
+            assert_ne!(checked_destination(&resumed.1), s.entities[1].pos.block());
+            assert!(policy.hunt.is_none());
         }
     }
 
@@ -1519,7 +2010,14 @@ mod tests {
             assert_eq!(route.1.i("x"), Some(x));
             assert_eq!(route.1.b("allowPlace"), Some(false));
         }
-        assert!(policy.next(&s, &w, &hint("fortress")).is_none());
+        let (tool, a) = policy.next(&s, &w, &hint("fortress")).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let p = checked_destination(&a);
+        assert!(
+            [6, 12, 18, -6]
+                .into_iter()
+                .all(|x| p.dist_sqr(BlockPos::new(x, 64, 0)) > 4)
+        );
     }
 
     #[test]
