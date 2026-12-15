@@ -481,7 +481,8 @@ impl Campaign {
         }
         // A gold offer authorizes only this vein and this mining stance.
         let (p, until) = self.gold_pin?;
-        if s.tick < until && crate::gold::safe_ore(s, w, p)
+        let protection = self.last.s("strategy")==Some("protective_gold");
+        if s.tick < until && (if protection { crate::gold::safe_pin(s,w,p) } else { crate::gold::safe_ore(s,w,p) })
             && let Some(hit) = crate::interact::exposed_hit(w, s.eye(), p)
         {
             return Some(mining::aim(s, w, p, hit));
@@ -1549,7 +1550,14 @@ impl Brain {
                         next.set("freshWorld", stage.b("freshWorld").unwrap_or(false));
                         let trading = next.s("kind") == Some("pearls")
                             && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether");
-                        let route = if trading {
+                        let protect = credits && next.s("kind")==Some("fortress")
+                            && next.b("freshWorld")==Some(true)
+                            && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether");
+                        let route = if protect {
+                            let step = c.gold.next(s,w,&next);
+                            if step.is_some() { c.last.set("strategy","protective_gold"); }
+                            step
+                        } else if trading {
                             c.gold.next(s, w, &next)
                                 .or_else(|| c.barter.next(s, w, &next))
                                 .or_else(|| c.bastion.next(s, w, &next))
@@ -1560,9 +1568,10 @@ impl Brain {
                             if let Some([x,y,z]) = args.get("observedAt").and_then(Json::as_array).map(|a| a.as_slice())
                                 && let (Some(x), Some(y), Some(z)) = (x.as_i64(),y.as_i64(),z.as_i64())
                                 && next.b("freshWorld") == Some(true) && next.b("allowBreak") == Some(true)
-                                && crate::gold::safe_ore(s,w,BlockPos::new(x as i32,y as i32,z as i32))
+                                && let pin = BlockPos::new(x as i32,y as i32,z as i32)
+                                && (if protect {crate::gold::safe_pin(s,w,pin)} else {crate::gold::safe_ore(s,w,pin)})
                             {
-                                c.gold_pin = Some((BlockPos::new(x as i32,y as i32,z as i32), s.tick + 40));
+                                c.gold_pin = Some((pin, s.tick + 40));
                                 c.phase = "mining_gold";
                                 c.last.set("action", "baritone.mine");
                             }
@@ -1927,13 +1936,61 @@ impl Brain {
         let c = self.campaign.as_mut()?;
         let stage = c.stages.get(c.index)?;
         if !(stage.s("goal") == Some("credits") || stage.b("freshWorld") == Some(true))
-            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             || !s.in_world || s.dead || s.creative || s.screen_open || s.menu.is_some()
             || s.in_water || s.in_lava || s.gliding || s.vehicle.is_some()
             || self.combat.order.is_some() || self.combat.guard.is_some()
             || self.workshop.busy() || self.extra.paused || self.extra.busy()
         {
             c.evade.stop();
+            return None;
+        }
+        if !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+            // A fortress leg outlives its planning mission. Interrupt the
+            // old destination before normal defense can resume that walk.
+            if !matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether")
+                || stage.s("goal")!=Some("credits") || stage.b("freshWorld")!=Some(true)
+                || !s.integrated || self.mission.is_some() || self.eating.is_some()
+                || !matches!(c.phase,"endgame"|"avoiding_piglins")
+                || c.last.get("next").and_then(|n|n.s("kind"))!=Some("fortress")
+            {
+                c.evade.stop();
+                return None;
+            }
+            if c.phase=="avoiding_piglins" && c.evade.active() {
+                if c.evade.replans==0 && c.evade.index<c.evade.moves.len()
+                    && c.evade.moves[c.evade.index..].iter().take(3).all(|m| crate::gold::retreat_safe(s,w,m))
+                {
+                    let ctrl=c.evade.tick(s,w);
+                    if c.evade.active() && c.evade.replans==0 {return Some(ctrl);}
+                }
+                c.evade.stop();
+            }
+            if !crate::gold::danger(s,w) || !s.on_ground {return None;}
+            if matches!(self.nav_task,Some(NavTask::Goto)) {
+                self.nav.stop();
+                self.nav_task=None;
+            }
+            c.last.set("interrupted","piglin_pressure");
+            c.next=s.millis+250;
+            c.phase="replanning";
+            if s.millis>=c.retry_evade {
+                c.retry_evade=s.millis+500;
+                if let Some(moves)=crate::gold::retreat(s,w)
+                    && let Some(end)=moves.last().map(|m|m.to)
+                {
+                    c.evade.start(Goal::Block(end), NavSettings {
+                        allow_break:false, allow_place:false, allow_water:false,
+                        allow_parkour:false, allow_sprint:s.food>6, max_fall:1,
+                        avoid_hostiles:true, max_fruitless_replans:1,
+                        ..Default::default()
+                    });
+                    c.evade.moves=moves;
+                    c.evade.segment_complete=true;
+                    c.phase="avoiding_piglins";
+                    c.last.set("retreatLanding",end.arr());
+                }
+            }
+            // Leave normal defense in charge if there is no dry exit.
             return None;
         }
         // A radius-only escape can meet its target by running farther
@@ -4833,6 +4890,35 @@ mod tests {
         let Some(Goal::Block(p)) = b.nav.goal else { panic!("missing stance") };
         assert_ne!(p, s.feet());
         assert!(dry_route(&w, s.feet(), p));
+    }
+
+    #[test]
+    fn fortress_dispatch_yields_to_piglin_pressure_without_pursuing_a_neutral() {
+        for (equipped,threat) in [(false,true),(true,false)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.dimension="minecraft:the_nether".into();
+            if equipped {s.inventory[36]=Some(Item::new("golden_boots",1));}
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            let c=b.campaign.as_mut().unwrap();
+            c.phase="endgame";
+            c.last=Json::obj().with("next",Json::obj().with("kind","fortress"));
+            b.nav_task=Some(NavTask::Goto);
+            s.entities.push(pressure_mob(24,"piglin",8.5,0.5));
+            b.campaign_escape(&s,&w);
+            assert_eq!(b.nav_task.is_none(),threat);
+            let c=b.campaign.as_ref().unwrap();
+            assert_eq!(c.evade.active(),threat);
+            if threat {
+                assert_eq!(c.phase,"avoiding_piglins");
+                let m=&c.evade.moves[0];
+                assert!(m.to.x<m.from.x && crate::gold::retreat_safe(&s,&w,m));
+                w.set(m.to.down(),"lava");
+                assert!(!crate::gold::retreat_safe(&s,&w,m));
+                b.campaign_escape(&s,&w);
+                assert!(b.nav_task.is_none());
+            }
+        }
     }
 
     #[test]
