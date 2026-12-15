@@ -106,8 +106,8 @@ class Provision:
         self.mined = set()
         self.logs = set()
         self.planks = {}
-        self.tables = 0
-        self.spent = {}
+        self.boards = {}
+        self.table_events = []
         self.pending = []
         self.mounted = {}
         self.request_count = None
@@ -171,16 +171,21 @@ class Provision:
                     check(gain == 4 and sum(self.planks.values()) < 4 * len(self.mined),
                           "Missing independent harvest evidence")
                     self.planks[wood] = self.planks.get(wood, 0) + gain
+                    self.boards.setdefault(wood, []).extend([self.cursor] * gain)
                 elif name == "minecraft:crafting_table":
-                    self.tables += 1
-                    check(gain == 1 and self.available() >= 0, "Unverified table supplies")
+                    self.table_events.append(self.cursor)
+                    check(gain == 1 and self.tables_possible(), "Unverified table supplies")
                 elif name.endswith("_boat"):
                     species = name.removeprefix("minecraft:").removesuffix("_boat")
-                    self.spent[species] = self.spent.get(species, 0) + 5
-                    check(gain == 1 and self.tables and self.available() >= 0
-                          and f"minecraft:{species}_log" in self.logs
-                          and self.planks.get(species, 0) >= self.spent[species],
+                    boards = self.boards.get(species, [])
+                    check(gain == 1 and self.table_events and len(boards) >= 5
+                          and f"minecraft:{species}_log" in self.logs,
                           "Unverified timber or boat supplies")
+                    # Reserve the latest matching boards for each hull. Older
+                    # boards can then satisfy every earlier mixed table that
+                    # these newer boards could possibly have supplied.
+                    del boards[-5:]
+                    check(self.tables_possible(), "Boat reuses earlier table supplies")
                     self.pending.append(dict(item=name, craftEvent=self.cursor))
             else:
                 check(event["type"] == "other", "Unexpected provisioning event")
@@ -188,16 +193,18 @@ class Provision:
         if self.mined:
             self.logs.update(sample["logs"])
 
-    def available(self):
-        # Tables accept mixed planks. Reserve each boat's five matching planks
-        # separately so the same nine planks can never pay for two hulls.
-        return sum(self.planks.values()) - 4 * self.tables - sum(self.spent.values())
+    def tables_possible(self):
+        # Any species can fill a table, but all four planks must already have
+        # existed when it was built. Match oldest unreserved boards first.
+        remaining = sorted(t for boards in self.boards.values() for t in boards)
+        return all(len(remaining) >= 4*n and remaining[4*n-1] < event
+                   for n, event in enumerate(self.table_events, 1))
 
     def verify(self, crossing):
         receipt = self.mounted.get(crossing["vehicleId"])
         check(receipt and receipt["item"] == crossing["vehicle"], "Crossing used an unverified boat")
         return dict(distinctMinedBlocks=len(self.mined), observedLogs=sorted(self.logs),
-                    plankGains=self.planks, craftedTable=bool(self.tables), craftedBoat=receipt["item"],
+                    plankGains=self.planks, craftedTable=bool(self.table_events), craftedBoat=receipt["item"],
                     boats=list(self.mounted.values()), crossingCraftEvent=receipt["craftEvent"])
 
 

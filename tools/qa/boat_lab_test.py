@@ -191,6 +191,23 @@ class BoatTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.audit_result(rows)
 
+    def test_mixed_harvest_cannot_spend_future_planks_on_a_table(self):
+        for early_table in (True, False):
+            rows = records("gather")
+            events = rows[10]["provision"]["events"]
+            # Two oak logs at one site, one birch log at a second. A table
+            # made from eight oak boards leaves only four matching boards.
+            events[3]["data"]["pos"] = [-178,64,-684]
+            events[5]["data"]["completed"][0]["item"] = "minecraft:birch_planks"
+            if early_table:
+                with self.assertRaisesRegex(RuntimeError, "earlier table supplies"):
+                    lab.audit_result(rows)
+            else:
+                events[4],events[5] = events[5],events[4]
+                events[4]["id"],events[5]["id"] = 16,17
+                score = lab.audit_result(rows)
+                self.assertEqual(score["provision"]["plankGains"], {"oak":8, "birch":4})
+
     def test_two_boats_require_two_receipts_and_separate_planks(self):
         rows = records("gather")
         for row in rows[11:15]:
