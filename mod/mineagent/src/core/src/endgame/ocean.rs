@@ -1289,6 +1289,117 @@ mod tests {
     }
 
     #[test]
+    fn natural_bank_first_cut_avoids_submerged_grass_and_executes_the_dry_step() {
+        // Translated central 9x9 of eye-cut4, feet through four blocks below.
+        // Rows advance south, columns east. The water outside this patch is
+        // synthetic, to exercise the competing long-crossing probe.
+        let layers = [
+            [
+                ".........", ".........", ".........",
+                "......tt.", ".........", ".........",
+                ".........", ".........", ".........",
+            ],
+            [
+                "wwwggggga", "wwwgggggg", "wwwgggggg",
+                "wwwgggggg", "wwggggggg", "wwwuwwggg",
+                "wwwwwwwwg", "wwwwwwwwg", "wwwwwwwww",
+            ],
+            [
+                "wwdddddda", "wwddddddd", "wdddddddd",
+                "wdddddddd", "ddddddddd", "wwwlddddd",
+                "wwwwwdddd", "wwwwwwwdd", "wwwwwwwdd",
+            ],
+            [
+                "wddddddda", "wdddddddd", "ddddddddd",
+                "ddddddddd", "ddddddddd", "wwwdddddd",
+                "wwwwddddd", "wwwwwwddd", "wwwwwwsdd",
+            ],
+            [
+                "ddddddddd", "ddddddddd", "ddddddddd",
+                "ddddddddd", "ddddddddd", "wuddddddd",
+                "wwwwddddd", "wwwwwwddd", "wwwwwwddd",
+            ],
+        ];
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        for z in 5..=50 {
+            for x in -26..=0 {
+                for y in [-1, -2] {
+                    w.set(f.offset(x, y, z), "water[level=0]");
+                }
+            }
+        }
+        for (depth, rows) in layers.iter().enumerate() {
+            for (row, cells) in rows.iter().enumerate() {
+                for (column, code) in cells.bytes().enumerate() {
+                    let state = match code {
+                        b'.' => "air",
+                        b'g' => "grass_block[snowy=false]",
+                        b't' => "short_grass",
+                        b'w' => "water[level=0]",
+                        b's' => "seagrass",
+                        b'u' => "tall_seagrass[half=upper]",
+                        b'l' => "tall_seagrass[half=lower]",
+                        b'd' => "dirt",
+                        b'a' => "sand",
+                        _ => unreachable!(),
+                    };
+                    w.set(f.offset(column as i32 - 4, -(depth as i32), row as i32 - 4), state);
+                }
+            }
+        }
+        let mut sim = Sim::new(w, Vec3::new(0.624338, 64., 0.458394));
+        sim.yaw = 172.608;
+        sim.pitch = 65.494;
+        sim.selected = 7;
+        for (slot, id, n) in [
+            (0, "ender_eye", 18), (1, "cooked_beef", 31), (2, "crafting_table", 1),
+            (3, "diamond_pickaxe", 1), (4, "dirt", 1), (5, "leaf_litter", 1),
+            (8, "acacia_planks", 3),
+        ] {
+            sim.give(slot, id, n);
+        }
+        let mut s = sim.snapshot();
+        s.vehicle_observed = true;
+        let dest = f.offset(-20, 0, 44).bottom_center();
+        let mut policy = Endgame::solved_for_test(dest);
+        let plan = Json::obj().with("kind", "locate").with("freshWorld", true)
+            .with("allowBreak", true).with("allowPlace", true);
+        assert!(crate::boat::Boat::default().wants(&s, &sim.world, dest));
+        let (tool, args) = policy.locate(&s, &sim.world, &plan).unwrap();
+        let tread = f.offset(0, -1, -1);
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(destination(&args), tread);
+        assert_eq!(args.b("allowBreak"), Some(true));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert!(policy.approach_target().is_none());
+
+        // Feed the command through the ordinary executor. Replacing the cell
+        // with air or moving the player by hand would mask the stalled cut.
+        let mut brain = crate::brain::Brain::new("qa", "bank".into());
+        let reply = brain.call(&tool, &args, &s, &sim.world);
+        assert_eq!(reply.b("started"), Some(true), "{reply}");
+        for _ in 0..120 {
+            let controls = brain.tick(&sim.snapshot(), &sim.world);
+            sim.apply(&controls);
+            let now = sim.snapshot();
+            assert!(!now.in_water && !now.in_lava);
+            assert!(sim.world.block(f.down()).unwrap().standable());
+            if now.on_ground && now.feet() == tread {
+                break;
+            }
+        }
+        let landed = sim.snapshot();
+        assert!(landed.on_ground && landed.feet() == tread, "{}", brain.nav.status());
+        assert_eq!(sim.broken, 1);
+        assert_eq!(sim.placed, 0);
+        assert!(dry(&sim.world, tread) && can_return(&sim.world, tread, f));
+        let (_, next) = policy.locate(&landed, &sim.world, &plan).unwrap();
+        assert_eq!(destination(&next).y, tread.y - 1);
+        assert_eq!(policy.ocean_report().i("interruptions"), Some(0));
+    }
+
+    #[test]
     fn interrupted_cut_retries_are_delayed_and_charge_the_work_budget() {
         let (mut s, w, mut policy, plan) = beach();
         let (_, step) = policy.locate(&s, &w, &plan).unwrap();
