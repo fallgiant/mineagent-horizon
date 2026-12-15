@@ -1951,6 +1951,15 @@ impl Brain {
         } else if let Some((target, action)) = survey_direction(s, w, &ids, allow_break, c.heading, &c.ore_surveys) {
             goal = target;
             strategy = action;
+        } else if allow_break && stage.b("freshWorld") == Some(true)
+            && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
+            && let Some(m) = gravel_bypass(s, w, &c.ore_surveys)
+        {
+            // Use the pinned single-cut executor and its no-replan guard.
+            c.last.set("gravelBypass", true);
+            goal = Goal::Block(m.to);
+            strategy = "cut_return_step";
+            return_step = Some(m);
         }
         // A surface target's column can intersect a deep mine. Resolve a
         // real stance and pin the checked walk, including intermediate Y.
@@ -2636,6 +2645,67 @@ fn forage_stance(s: &Snapshot, w: &dyn BlockView, heading: u32, span: f64, exit:
         }
     }
     None
+}
+
+// A gravel lens one layer below a stone floor can veto every
+// descending tread even though a level shoulder leads past it. Only
+// cross solid rock toward a known lower landing, one pinned step at a
+// time. Never cut the open head of a return riser or its support.
+fn gravel_bypass(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option<crate::path::Move> {
+    let f = s.feet();
+    if !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
+        || s.creative || s.health < 12. || s.food < 12 || !(19..120).contains(&f.y)
+        || !footing(w, f) || !buried(w, f)
+    { return None; }
+    let uses = s.inventory.iter().take(36).flatten().filter(|it| it.count > 0
+        && matches!(it.short(), "stone_pickaxe" | "copper_pickaxe" | "iron_pickaxe"
+            | "diamond_pickaxe" | "netherite_pickaxe"))
+        .filter_map(|it| it.durability_left()).max()?;
+    let rock = |b: &crate::blocks::BlockInfo| matches!(b.id.as_str(),
+        "stone" | "andesite" | "granite" | "diorite" | "tuff" | "deepslate" | "calcite")
+        && b.full() && b.standable() && !b.falls && !b.unsafe_floor && !b.dangerous
+        && !b.avoid_break && b.fluid == crate::blocks::Fluid::None;
+    let solid = |q| w.block(q).is_some_and(|b| rock(&b));
+    if !solid(f.down()) { return None; }
+    let cost = |b: &crate::blocks::BlockInfo| rock(b).then(|| inventory::best_break_ticks(s,b)).flatten();
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    let clear = |q: BlockPos| solid(q) && ctx.clear_cost(q) < crate::path::cost::INF
+        && [(1,0),(-1,0),(0,1),(0,-1)].into_iter().all(|(x,z)|
+            w.block(q.offset(x,0,z)).is_some_and(|b| !b.dangerous && !b.climbable
+                && b.fluid == crate::blocks::Fluid::None));
+    let mut moves = Vec::new();
+    ctx.neighbours(f, &mut moves);
+    let mut best = None;
+    for m in moves {
+        if m.kind != crate::path::MoveKind::Traverse || m.to.dist_sqr(f) != 1 || m.place.is_some()
+            || m.breaks.len() != 2 || !w.block(m.to.down().down()).is_some_and(|b| b.id == "gravel")
+        { continue; }
+        let (dx,dz) = (m.to.x - f.x, m.to.z - f.z);
+        for i in 1..=5 {
+            let p = f.offset(dx*i, 0, dz*i);
+            if recent.contains(&p) || !clear(p) || !clear(p.up()) || !solid(p.down())
+                || s.entities.iter().any(|e| e.alive && (e.hostile || e.is_player || e.targeting_me)
+                    && e.pos.distance_sqr(p.center()) < 64.)
+            { break; }
+            // Budget both cells per level step, three for the descent
+            // and four uses for the ore and progression's tool reserve.
+            if w.block(p.down().down()).is_some_and(|b| b.id == "gravel") { continue; }
+            if !solid(p.down().down()) { break; }
+            if i > 1 && clear(p.down())
+                && uses >= (2 * (i-1) + 7) as u32
+                && recent.iter().all(|prev| prev.dist_sqr(p.down()) > 4)
+            {
+                if best.as_ref().is_none_or(|(n,_)| i < *n) { best = Some((i, m)); }
+                break;
+            }
+        }
+    }
+    best.map(|(_,m)| m)
 }
 
 fn change_stair_origin(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
@@ -4879,6 +4949,53 @@ mod tests {
                 assert!(!b.nav.moves[0].breaks.contains(&f));
             }
         }
+    }
+
+    #[test]
+    fn iron_scout_crosses_a_gravel_lens_without_cutting_the_return_riser() {
+        let (mut b, mut s, mut w) = fixture();
+        let f = s.feet();
+        let mut pick = Item::new("stone_pickaxe", 1);
+        pick.max_damage = 131;
+        s.inventory[0] = Some(pick);
+        for x in -5..=5 {
+            for z in -5..=5 {
+                for y in -2..=3 {
+                    let id = match y {
+                        -2 if x >= -1 => "gravel",
+                        -2..=0 => "stone",
+                        _ => "andesite",
+                    };
+                    w.set(f.offset(x, y, z), id);
+                }
+            }
+        }
+        for y in 0..=2 { w.set(f.offset(0,y,0), "air"); }
+        for y in 1..=3 { w.set(f.offset(0,y,-1), "air"); }
+        let stage = goal("credits").with("freshWorld", true);
+        let hint = Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj().with("next",hint.clone());
+        b.scout(&mut c, &s, &w, &stage.clone().with("allowBreak",false), &hint);
+        assert!(!b.nav.moves.iter().any(|m| !m.breaks.is_empty()));
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        assert_eq!(c.last.b("gravelBypass"), Some(true), "{}", c.last);
+        assert_eq!(b.nav.moves.len(), 1);
+        let step = &b.nav.moves[0];
+        assert_eq!(step.to, f.offset(-1,0,0));
+        assert_eq!(step.breaks, vec![step.to.up(),step.to]);
+        assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        for (p,id) in [(step.to.up().up(),"gravel"), (step.to.offset(0,1,1),"water"),
+            (step.to,"barrel"), (step.to.down(),"gravel"), (f.offset(-2,-2,0),"lava")] {
+            let mut bad = w.clone();
+            bad.set(p,id);
+            assert!(gravel_bypass(&s,&bad,&[f]).is_none(), "{p:?} {id}");
+        }
+        for &p in &step.breaks { w.set(p,"air"); }
+        s.pos = step.to.bottom_center();
+        assert!(matches!(survey_direction(&s,&w,&["iron_ore"],true,1,&[f,step.to]),
+            Some((Goal::Block(p),"stone_stair")) if p.y < f.y));
     }
 
     #[test]
