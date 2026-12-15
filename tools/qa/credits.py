@@ -176,7 +176,7 @@ def guard(name, epoch):
         time.sleep(.1)
 
 
-def run(seconds, seed=None, *, lab_game_dir=None):
+def run(seconds, seed=None, *, lab_game_dir=None, recovery=False):
     if lab_game_dir is None:
         check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
         game = Path.home()/".local/share/horizon/instances"/INSTANCE
@@ -194,7 +194,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
     check(not root.exists() and not root.is_symlink()
           and all(w["folder"] != name for w in control("worlds")["worlds"]), "Existing save")
     trace = Trace()
-    emit("creating", world=name, seed=str(seed))
+    emit("creating", world=name, seed=str(seed), recovery=recovery)
     control("open", name, seed, timeout=180)
     control("wait-ready", 180, timeout=200)
     trace.poll(name, f"open {name} {seed}")
@@ -215,7 +215,8 @@ def run(seconds, seed=None, *, lab_game_dir=None):
     deadline = time.monotonic()+seconds
     started = False
     try:
-        native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True)
+        native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
+               autoShelter=True, autoRespawn=recovery, maxRespawns=3)
         started = True
         while True:
             state = guard(name, epoch)
@@ -238,7 +239,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
                      jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],
-                     health=state["player"]["health"], food=state["player"]["food"],
+                     respawns=campaign.get("respawns", 0), health=state["player"]["health"], food=state["player"]["food"],
                      inventory=control("inventory")["counts"],
                      position=state["player"].get("block_pos"),
                      next=(campaign.get("mission") or {}).get("next"),
@@ -270,7 +271,7 @@ def run(seconds, seed=None, *, lab_game_dir=None):
             if native("agent.campaign_status")["active"]:
                 native("agent.campaign_cancel")
     trace.poll(name)
-    emit("credits", ok=True, world=name, seed=str(seed), screen="win",
+    emit("credits", ok=True, world=name, seed=str(seed), screen="win", recovery=recovery, respawns=campaign.get("respawns", 0),
          inputSeq=trace.inputs, eventSeq=trace.events, **final)
 
 

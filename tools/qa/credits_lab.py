@@ -135,7 +135,7 @@ def run(args):
             proc = launch(folder, game, args.instance, runtime)
             try:
                 wait_title(proc, args.instance)
-                credits.run(args.seconds, args.seed, lab_game_dir=game)
+                credits.run(args.seconds, args.seed, lab_game_dir=game, recovery=args.recovery)
             finally:
                 shutdown(proc, args.instance)
                 emit("shutdown", exitCode=proc.returncode)
@@ -158,6 +158,7 @@ if __name__ == "__main__":
     parser.add_argument("version", help="Installed native-7ec3f5b-... build with MineAgent only")
     parser.add_argument("--instance", choices=credits.ISOLATED, required=True)
     parser.add_argument("--seconds", type=int, default=14400)
+    parser.add_argument("--recovery", action="store_true", help="Permit up to three native survival respawns")
     parser.add_argument("--seed", type=int, help="Positive signed 64-bit seed, default random")
     signal.signal(signal.SIGTERM, interrupt)
     try:
