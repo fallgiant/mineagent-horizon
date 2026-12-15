@@ -16,6 +16,25 @@ def sample(t, x, swim=False):
                           id=None if swim else 8, outcome="" if swim else "crossing", gatheredRequests=2))
 
 
+def preboarding():
+    def craft(i, item, n):
+        return dict(id=i, type="crafting_completed",
+                    data=dict(phase="completed", active=False, failure=None,
+                              completed=[dict(item="minecraft:" + item, verifiedGain=n, requestedGain=n)]))
+
+    def mine(i):
+        return dict(id=i, type="block_mined", data=dict(pos=[3, 63+i, 4], mined=1))
+
+    def land(t, cursor, logs, events):
+        return dict(sample(t, 0, True), inWater=False,
+                    provision=dict(cursor=cursor, logs=logs, events=events))
+
+    return [land(1, 10, [], []), land(1.25, 11, ["minecraft:oak_log"], [mine(11)]),
+            land(1.75, 18, [], [craft(12, "oak_planks", 4), mine(13), craft(14, "oak_planks", 4),
+                               mine(15), craft(16, "crafting_table", 1), craft(17, "oak_planks", 4),
+                               craft(18, "oak_boat", 1)])]
+
+
 def records(case):
     cls = lab.trial_type(case)
     trial = dict(event="trial", seed="990671", version="test", kit=cls.kit, reach=True,
@@ -35,6 +54,8 @@ def records(case):
     for row in water:
         evidence.observe(row)
     final = [32, 64, 0]
+    if case == "gather":
+        rows += preboarding()
     rows += water + [
         dict(event="arrived", player=final, observed=final, elapsed=8, remaining=0),
         dict(event="stopped", player=final, remaining=0, trace={"input-log": 3, "events": 8}),
@@ -59,6 +80,12 @@ class BoatTests(unittest.TestCase):
             self.assertIs(policy.get("freshWorld", False), case == "gather")
             score = lab.audit_result(rows)
             self.assertEqual(score["travelSeconds"], 7)
+            if case == "gather":
+                self.assertEqual(score["provision"]["distinctMinedBlocks"], 3)
+                self.assertEqual(score["provision"]["plankGains"], {"oak": 12})
+                self.assertEqual(score["provision"]["craftedBoat"], "minecraft:oak_boat")
+            else:
+                self.assertNotIn("provision", score)
             self.assertEqual(score["crossing"]["blocks"], 12)
             with self.assertRaises(RuntimeError):
                 eye.audit_result(rows)
@@ -67,14 +94,15 @@ class BoatTests(unittest.TestCase):
 
     def test_reject_incomplete_or_altered_evidence(self):
         rows = records("gather")
+        i = next(i for i,r in enumerate(rows) if r.get("vehicleId"))
         for index, changes in [
                 (0, dict(kit=dict(eye.KIT, oak_boat=1))), (0, dict(campaign=eye.Trial.policy)),
-                (8, dict(vehicleObserved=False)), (9, dict(vehicleId=9)),
-                (9, dict(vehicle="minecart")), (9, dict(vehicleYaw=None)),
-                (9, dict(boat=dict(rows[9]["boat"], gatheredRequests=0))),
-                (9, dict(boat=dict(rows[9]["boat"], phase="Mount"))),
-                (9, dict(boat=dict(rows[9]["boat"], returning=True))),
-                (9, dict(elapsed=3.8)), (10, dict(player=rows[9]["player"])),
+                (i, dict(vehicleObserved=False)), (i+1, dict(vehicleId=9)),
+                (i+1, dict(vehicle="minecart")), (i+1, dict(vehicleYaw=None)),
+                (i+1, dict(boat=dict(rows[i+1]["boat"], gatheredRequests=0))),
+                (i+1, dict(boat=dict(rows[i+1]["boat"], phase="Mount"))),
+                (i+1, dict(boat=dict(rows[i+1]["boat"], returning=True))),
+                (i+1, dict(elapsed=3.8)), (i+2, dict(player=rows[i+1]["player"])),
                 (-5, dict(chat=["Test failed"])), (-5, dict(command="locate")),
                 (-5, dict(crossing={})), (-6, dict(player=[0, 64, 0])), (-2, dict(exitCode=1))]:
             altered = deepcopy(rows)
@@ -84,6 +112,74 @@ class BoatTests(unittest.TestCase):
         for index in (-5, -6, -7, 5, 8):
             with self.assertRaises(RuntimeError):
                 lab.audit_result(rows[:index] + rows[index+1:])
+
+    def test_requests_alone_and_tampered_workshop_history_do_not_count(self):
+        rows = records("gather")
+        self.assertRaises(RuntimeError, lab.audit_result, rows[:8] + rows[11:])
+        self.assertRaises(RuntimeError, lab.audit_result, rows[:10] + [rows[11], rows[10]] + rows[12:])
+        for kind in ("missing", "duplicate_block", "no_inventory_log", "wrong_species",
+                     "bad_gain", "failed", "other_vehicle", "wrong_table", "unobserved",
+                     "gap", "truncated", "no_planks", "replayed"):
+            adjusted = deepcopy(rows)
+            events = adjusted[10]["provision"]["events"]
+            boat = events[-1]["data"]
+            if kind == "missing":
+                events[-1]["type"] = "other"
+            elif kind == "duplicate_block":
+                events[3]["data"]["pos"] = events[1]["data"]["pos"]
+            elif kind == "no_inventory_log":
+                adjusted[9]["provision"]["logs"] = []
+            elif kind == "wrong_species":
+                boat["completed"][0]["item"] = "minecraft:birch_boat"
+            elif kind == "bad_gain":
+                boat["completed"][0]["verifiedGain"] = True
+            elif kind == "failed":
+                boat["failure"] = "craft_failed"
+            elif kind == "other_vehicle":
+                for row in adjusted[11:15]:
+                    row["vehicle"] = "minecraft:spruce_boat"
+                adjusted[-5]["crossing"]["vehicle"] = "minecraft:spruce_boat"
+            elif kind == "wrong_table":
+                events[4]["type"] = "other"
+            elif kind == "unobserved":
+                adjusted[9]["vehicleObserved"] = False
+            elif kind == "gap":
+                events.pop(2)
+            elif kind == "truncated":
+                adjusted[10]["provision"]["cursor"] += 1
+            elif kind == "no_planks":
+                events[0]["type"] = "other"
+            elif kind == "replayed":
+                events[-1]["id"] -= 1
+            with self.subTest(kind=kind), self.assertRaises(RuntimeError):
+                lab.audit_result(adjusted)
+
+    def test_live_receipts_are_read_only_and_replayed(self):
+        trial = lab.trial_type("gather")(Mock(), None, 990671)
+        trial.epoch = "local"
+        trial.control = Mock()
+        for row in preboarding() + [sample(2, 8)]:
+            adapter = dict(motion="water=false", **{
+                k: row[k] for k in ("vehicleObserved", "vehicle", "vehicleId", "vehicleYaw")})
+            data = row.get("provision", dict(cursor=19, logs=[], events=[]))
+            state = dict(position=row["player"], cursor=data["cursor"],
+                         inventory=[dict(item=name, count=1) for name in data["logs"]])
+            replies = [dict(instance=eye.NAME, epoch="local", inWorld=True, adapter=adapter)]
+            if data["events"]:
+                replies.append(dict(epoch="local", truncated=False, events=data["events"]))
+            trial.native = Mock(side_effect=replies)
+            with patch.object(eye, "emit") as emit:
+                trial.travel_sample(state, dict(boat=row["boat"]), row["elapsed"] * 3)
+                self.assertEqual(emit.call_args.kwargs.get("provision"), row.get("provision"))
+            self.assertTrue(all(c.args[0] in ("mineagent.bridge_status", "agent.wait")
+                                for c in trial.native.call_args_list))
+            trial.control.assert_not_called()
+        for bad in [dict(epoch="other"), dict(truncated=True), dict(events=[]),
+                    dict(events=[dict(id=12, type="other")])]:
+            trial.native = Mock(return_value={**dict(epoch="local", truncated=False,
+                                                     events=[dict(id=11, type="other")]), **bad})
+            with self.assertRaises(RuntimeError):
+                list(lab.history(trial, 10, 11))
 
     def test_only_compare_matching_swim_and_boat_routes(self):
         swim, boat = records("swim"), records("supplied")
