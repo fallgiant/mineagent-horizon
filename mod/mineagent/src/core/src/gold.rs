@@ -1,0 +1,550 @@
+//! Small, local opportunities during a Nether pearl hunt. No vein search,
+//! container access or smelting. Count only ordinary inventory and actual gains.
+use crate::{
+    Json,
+    blocks::{BlockView, Fluid},
+    geom::{Aabb, BlockPos},
+    interact, inventory,
+    snapshot::{Crosshair, Item, Snapshot},
+    workshop,
+};
+
+type Step = (String, Json);
+const ARMOR: [&str; 4] = [
+    "golden_boots",
+    "golden_leggings",
+    "golden_chestplate",
+    "golden_helmet",
+];
+const INGOT: &str = "gold_ingot";
+const NUGGET: &str = "gold_nugget";
+const BLOCK: &str = "gold_block";
+
+fn stock(s: &Snapshot, id: &str) -> u32 {
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|i| i.short() == id)
+        .map(|i| i.count)
+        .sum()
+}
+
+fn usable(i: &Item) -> bool {
+    i.count == 1 && i.durability_left().is_none_or(|d| d > 3)
+}
+
+fn wearing(s: &Snapshot) -> bool {
+    ARMOR.iter().enumerate().any(|(i, id)| {
+        s.item(36 + i)
+            .is_some_and(|it| it.short() == *id && usable(it))
+    })
+}
+
+fn calm(s: &Snapshot) -> bool {
+    s.in_world
+        && matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+        && !s.dead
+        && s.on_ground
+        && s.pos.is_finite()
+        && !s.in_lava
+        && !s.on_fire
+        && !s.in_water
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.using_item
+        && s.hurt_time == 0
+        && s.health >= 10.
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && (e.targeting_me
+                    || (e.hostile
+                        && e.short_kind() != "piglin"
+                        && e.pos.distance_sqr(s.pos) <= 100.))
+        })
+}
+
+/// Recheck this same pin while mining. Keep the player on the current floor,
+/// within pickup distance, and never open a cavity into unknown terrain.
+pub(crate) fn safe_ore(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    if !calm(s)
+        || s.entities.iter().any(|e| {
+            e.alive
+                && matches!(
+                    e.short_kind(),
+                    "piglin" | "piglin_brute" | "zombified_piglin"
+                )
+                && (e.pos.distance_sqr(s.pos) <= 24. * 24.
+                    || e.pos.distance_sqr(p.center()) <= 24. * 24.)
+        })
+    {
+        return false;
+    }
+    let f = s.feet();
+    if f.dist_sqr(p) > 2
+        || p.y < f.y
+        || p.y > f.y + 1
+        || p.x == f.x && p.z == f.z
+        || Aabb::entity(s.pos, 0.6, 1.8).intersects(&Aabb::block(p))
+        || !w.block(f.down()).is_some_and(|b| b.standable())
+        || !interact::reachable(s, p)
+        || interact::exposed_hit(w, s.eye(), p).is_none()
+    {
+        return false;
+    }
+    let Some(ore) = w
+        .block(p)
+        .filter(|b| b.id == "nether_gold_ore" && b.breakable())
+    else {
+        return false;
+    };
+    let Some(tool) = inventory::best_tool_for(s, &ore).and_then(|i| s.item(i)) else {
+        return false;
+    };
+    if !tool.short().ends_with("_pickaxe")
+        || tool.enchant("silk_touch") > 0
+        || !workshop::can_accept(
+            s,
+            &Item::new(NUGGET, 6 * (1 + tool.enchant("fortune").min(3))),
+        )
+    {
+        return false;
+    }
+    let mut exposed = false;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                let q = p.offset(dx, dy, dz);
+                let Some(b) = w.block(q) else { return false };
+                if b.dangerous
+                    || b.unsafe_floor
+                    || b.fluid != Fluid::None
+                    || b.avoid_break
+                    || b.falls
+                    || b.id.contains("blackstone")
+                    || matches!(
+                        b.id.as_str(),
+                        "gold_block" | "ancient_debris" | "nether_bricks"
+                    )
+                    || (q == p.down()
+                        && !b.standable()
+                        && !(b.is_air()
+                            && w.block(q.down()).is_some_and(|floor| floor.standable())))
+                {
+                    return false;
+                }
+                exposed |= q.dist_sqr(p) == 1 && b.is_air();
+            }
+        }
+    }
+    exposed
+}
+
+enum Expect {
+    Equipped,
+    Stock(&'static str, u32),
+}
+
+#[derive(Default)]
+pub(crate) struct Gold {
+    pending: Option<(Expect, u64)>,
+    equips: u8,
+    crafts: u8,
+    ores: u8,
+    failures: u8,
+    retry_after: u64,
+}
+
+fn table(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> bool {
+    if let Some(p) = interact::nearest_block(s, w, "crafting_table", 5) {
+        return interact::exposed_hit(w, s.eye(), p).is_some();
+    }
+    plan.b("allowPlace") == Some(true)
+        && plan.b("allowBreak") == Some(true)
+        && stock(s, "crafting_table") > 0
+        && workshop::station_site(s, w, &[]).is_some()
+}
+
+fn replaceable(s: &Snapshot, slot: usize) -> bool {
+    s.item(slot)
+        .is_none_or(|i| i.enchant("binding_curse") == 0 && i.short() != "elytra")
+}
+
+impl Gold {
+    fn craft(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        plan: &Json,
+        output: &'static str,
+    ) -> Option<Step> {
+        if self.crafts >= 12 {
+            return None;
+        }
+        // Match the recipe the workshop will actually choose. In particular,
+        // never recycle enchanted armor or tools to obtain nuggets.
+        let r = workshop::find_recipe(s, output)?;
+        let (source, n, gain) = match (output, r.result_count) {
+            (INGOT, 9) => (BLOCK, 1, 9),
+            (INGOT, 1) => (NUGGET, 9, 1),
+            ("golden_boots", 1) => (INGOT, 4, 1),
+            (BLOCK, 1) => (INGOT, 9, 1),
+            _ => return None,
+        };
+        if stock(s, source) < n
+            || r.ingredients.len() != n as usize
+            || !r.ingredients.iter().all(|cell| {
+                cell.len() == 1 && inventory::normalize(&cell[0]) == inventory::normalize(source)
+            })
+            || (!r.fits_2x2() && !table(s, w, plan))
+        {
+            return None;
+        }
+        let count = if source == NUGGET {
+            (stock(s, NUGGET) / 9).min(9)
+        } else {
+            gain
+        };
+        if !workshop::can_accept(s, &Item::new(output, count)) {
+            return None;
+        }
+        self.crafts += 1;
+        self.pending = Some((Expect::Stock(output, stock(s, output) + count), s.tick + 12));
+        Some((
+            "crafting.craft".into(),
+            Json::obj()
+                .with("item", inventory::normalize(output))
+                .with("count", count)
+                .with("autoCraftingTable", true)
+                .with("cleanupPlacedTable", true)
+                .with("closeAfter", true),
+        ))
+    }
+
+    pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if plan.s("kind") != Some("pearls") || !calm(s) {
+            return None;
+        }
+        let armored = wearing(s);
+        if let Some((expected, deadline)) = &self.pending {
+            let verified = match expected {
+                Expect::Equipped => armored,
+                Expect::Stock(id, count) => stock(s, id) >= *count,
+            };
+            if !verified {
+                if s.tick < *deadline {
+                    return Some(("game.get_state".into(), Json::obj()));
+                }
+                self.failures += 1;
+                self.retry_after = s.tick + 200;
+            }
+            self.pending = None;
+        }
+        if self.failures >= 3 || s.tick < self.retry_after {
+            return None;
+        }
+        let ingots = stock(s, INGOT);
+        if !armored {
+            let piece = ARMOR
+                .iter()
+                .enumerate()
+                .filter(|(i, id)| {
+                    replaceable(s, 36 + i)
+                        && stock(s, id) > 0
+                        && s.inventory
+                            .iter()
+                            .take(36)
+                            .flatten()
+                            .filter(|it| it.short() == **id)
+                            .all(|it| it.enchant("binding_curse") == 0 && usable(it))
+                })
+                .min_by_key(|(i, _)| {
+                    s.item(36 + i)
+                        .map_or(0, |it| inventory::armor_points(&it.id) + 1)
+                });
+            if let Some((_, &id)) = piece {
+                if self.equips >= 12 {
+                    return None;
+                }
+                self.equips += 1;
+                let args = Json::obj().with("item", id);
+                if !s.held().is_some_and(|i| i.short() == id) {
+                    return Some(("inventory.ensure_hotbar".into(), args));
+                }
+                // A use click on a container or mob can have side effects.
+                if s.crosshair.as_ref().is_some_and(|hit| match hit {
+                    Crosshair::Entity { .. } => true,
+                    Crosshair::Block { pos, .. } => !w.block(*pos).is_some_and(|b| {
+                        matches!(
+                            b.id.as_str(),
+                            "netherrack" | "basalt" | "blackstone" | "nether_gold_ore" | "stone"
+                        )
+                    }),
+                }) {
+                    return Some(("player.look".into(), Json::obj().with("pitch", -85.)));
+                }
+                self.pending = Some((Expect::Equipped, s.tick + 8));
+                return Some(("player.use_item".into(), args));
+            }
+            if ingots >= 4 && replaceable(s, 36) && stock(s, "golden_boots") == 0 {
+                return self.craft(s, w, plan, "golden_boots");
+            }
+        }
+        // Pack only genuine surplus when a partial block stack can absorb
+        // the result and a loose stack can be freed. Never cycle last ingots.
+        if armored
+            && ingots >= 25
+            && !s.inventory.iter().take(36).any(Option::is_none)
+            && s.inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .find(|i| i.short() == INGOT)
+                .is_some_and(|i| i.count <= 9)
+        {
+            return self.craft(s, w, plan, BLOCK);
+        }
+        if ingots >= if armored { 1 } else { 4 } {
+            return None;
+        }
+        if stock(s, BLOCK) > 0 || stock(s, NUGGET) >= 9 {
+            return self.craft(s, w, plan, INGOT);
+        }
+        if self.ores >= 24
+            || plan.b("freshWorld") != Some(true)
+            || plan.b("allowBreak") != Some(true)
+        {
+            return None;
+        }
+        let p = [(1, 0), (-1, 0), (0, -1), (0, 1)]
+            .into_iter()
+            .flat_map(|(x, z)| [s.feet().offset(x, 0, z), s.feet().offset(x, 1, z)])
+            .find(|&p| {
+                w.block(p).is_some_and(|b| b.id == "nether_gold_ore") && safe_ore(s, w, p)
+            })?;
+        if !table(s, w, plan)
+            || !s.recipes.iter().any(|r| {
+                inventory::normalize(&r.result) == "minecraft:gold_ingot"
+                    && r.result_count == 1
+                    && r.ingredients.len() == 9
+                    && r.ingredients.iter().all(|cell| {
+                        cell.len() == 1 && inventory::normalize(&cell[0]) == "minecraft:gold_nugget"
+                    })
+            })
+        {
+            return None;
+        }
+        self.ores += 1;
+        self.pending = Some((Expect::Stock(NUGGET, stock(s, NUGGET) + 1), s.tick + 40));
+        Some((
+            "baritone.mine".into(),
+            Json::obj()
+                .with("blocks", vec!["minecraft:nether_gold_ore"])
+                .with("quantity", 1)
+                .with("allowBreak", false)
+                .with("observedAt", p.arr()),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geom::Vec3,
+        sim::{GridWorld, Sim},
+        snapshot::{EntityInfo, RecipeInfo},
+    };
+
+    fn setup() -> (Snapshot, GridWorld, Json) {
+        let mut w = GridWorld::flat();
+        let mut s = Sim::new(w.clone(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        let recipe = |out: &str, count, source: &str, n, width, height| RecipeInfo {
+            id: format!("minecraft:{out}_from_{source}"),
+            result: inventory::normalize(out),
+            result_count: count,
+            ingredients: vec![vec![inventory::normalize(source)]; n],
+            width,
+            height,
+        };
+        s.recipes = std::sync::Arc::new(vec![
+            recipe(INGOT, 9, BLOCK, 1, 0, 0),
+            recipe(INGOT, 1, NUGGET, 9, 3, 3),
+            recipe("golden_boots", 1, INGOT, 4, 3, 2),
+            recipe(BLOCK, 1, INGOT, 9, 3, 3),
+        ]);
+        w.set(s.feet().offset(-2, 0, 0), "crafting_table");
+        let plan = Json::obj()
+            .with("kind", "pearls")
+            .with("freshWorld", true)
+            .with("allowBreak", true);
+        (s, w, plan)
+    }
+
+    #[test]
+    fn unpack_then_protect_then_yield_to_barter() {
+        let (mut s, w, plan) = setup();
+        s.inventory[1] = Some(Item::new(BLOCK, 1));
+        let mut g = Gold::default();
+        let (tool, args) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "crafting.craft");
+        assert_eq!(args.i("count"), Some(9));
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.inventory[1] = Some(Item::new(INGOT, 9));
+        assert_eq!(
+            g.next(&s, &w, &plan).unwrap().1.s("item"),
+            Some("minecraft:golden_boots")
+        );
+        s.inventory[1] = Some(Item::new(INGOT, 5));
+        s.inventory[18] = Some(Item::new("golden_boots", 1));
+        s.inventory[36] = Some(Item::new("diamond_boots", 1));
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "inventory.ensure_hotbar");
+        s.inventory.swap(18, 0);
+        s.crosshair = Some(Crosshair::Entity { id: 1 });
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.look");
+        s.crosshair = None;
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.use_item");
+        s.inventory.swap(0, 36);
+        assert!(g.next(&s, &w, &plan).is_none());
+        s.inventory.swap(0, 36);
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.use_item");
+    }
+
+    #[test]
+    fn exact_recipe_and_accessible_table_only() {
+        let (mut s, w, plan) = setup();
+        s.inventory[2] = Some(Item::new(NUGGET, 19));
+        assert!(
+            Gold::default()
+                .next(&s, &GridWorld::flat(), &plan)
+                .is_none()
+        );
+        assert_eq!(
+            Gold::default().next(&s, &w, &plan).unwrap().1.i("count"),
+            Some(2)
+        );
+        s.inventory[3] = Some(Item::new("enchanted_golden_apple", 1));
+        std::sync::Arc::make_mut(&mut s.recipes)[1].ingredients[0] =
+            vec!["minecraft:enchanted_golden_apple".into()];
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+        s.inventory.swap(2, 40);
+        assert!(Gold::default().next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn prefer_available_armor_but_never_bind_or_replace_elytra() {
+        let (mut s, w, plan) = setup();
+        s.inventory[1] = Some(Item::new(INGOT, 6));
+        s.inventory[2] = Some(Item::new("golden_helmet", 1));
+        s.inventory[3] = Some(Item::new("golden_chestplate", 1));
+        s.inventory[38] = Some(Item::new("elytra", 1));
+        assert_eq!(
+            Gold::default().next(&s, &w, &plan).unwrap().1.s("item"),
+            Some("golden_helmet")
+        );
+        s.inventory[2]
+            .as_mut()
+            .unwrap()
+            .enchantments
+            .push(("minecraft:binding_curse".into(), 1));
+        assert_eq!(
+            Gold::default().next(&s, &w, &plan).unwrap().1.s("item"),
+            Some("minecraft:golden_boots")
+        );
+    }
+
+    #[test]
+    fn mine_only_pinned_safe_ore_and_wait_for_drop() {
+        let (mut s, mut w, plan) = setup();
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "nether_gold_ore");
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        s.inventory[1] = Some(Item::new(NUGGET, 8));
+        for permission in ["freshWorld", "allowBreak"] {
+            assert!(
+                Gold::default()
+                    .next(&s, &w, &plan.clone().with(permission, false))
+                    .is_none()
+            );
+        }
+        let mut g = Gold::default();
+        let (tool, args) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.get("observedAt"), Some(&Json::from(vec![1, 64, 0])));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        w.set(p, "air");
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.inventory[1] = Some(Item::new(NUGGET, 12));
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "crafting.craft");
+        s.tick += 20;
+        assert!(g.next(&s, &w, &plan).is_none());
+        assert_eq!(g.failures, 1);
+    }
+
+    #[test]
+    fn veto_piglins_lava_gravity_unloaded_and_structure_blocks() {
+        let (mut s, mut w, _) = setup();
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "nether_gold_ore");
+        assert!(!safe_ore(&s, &w, p));
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        assert!(safe_ore(&s, &w, p));
+        for kind in ["piglin", "piglin_brute", "zombified_piglin"] {
+            s.entities = vec![EntityInfo {
+                kind: kind.into(),
+                alive: true,
+                pos: Vec3::new(17., 64., 0.),
+                ..Default::default()
+            }];
+            assert!(!safe_ore(&s, &w, p));
+        }
+        s.entities.clear();
+        for hazard in ["lava", "gravel", "chest", "gilded_blackstone"] {
+            w.set(p.up(), hazard);
+            assert!(!safe_ore(&s, &w, p), "{hazard}");
+        }
+        w.set(p.up(), "air");
+        w.limit = 1;
+        assert!(!safe_ore(&s, &w, p));
+        w.limit = 10;
+        w.set(p, "gold_block");
+        assert!(!safe_ore(&s, &w, p));
+    }
+
+    #[test]
+    fn surplus_packing_preserves_barter_stock_and_stops() {
+        let (mut s, w, plan) = setup();
+        s.inventory[..36].fill(Some(Item::new("stone", 64)));
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        s.inventory[0] = Some(Item::new(INGOT, 9));
+        s.inventory[1] = Some(Item::new(INGOT, 16));
+        s.inventory[2] = Some(Item::new(BLOCK, 1));
+        let mut g = Gold::default();
+        assert_eq!(
+            g.next(&s, &w, &plan).unwrap().1.s("item"),
+            Some("minecraft:gold_block")
+        );
+        s.inventory[0] = None;
+        s.inventory[2] = Some(Item::new(BLOCK, 2));
+        assert!(g.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn failed_equips_are_bounded_and_fragile_armor_is_skipped() {
+        let (mut s, w, plan) = setup();
+        let mut boots = Item::new("golden_boots", 1);
+        boots.damage = boots.max_damage - 2;
+        s.inventory[0] = Some(boots);
+        let mut g = Gold::default();
+        assert!(g.next(&s, &w, &plan).is_none());
+        s.inventory[0] = Some(Item::new("golden_boots", 1));
+        for _ in 0..3 {
+            assert_eq!(g.next(&s, &w, &plan).unwrap().0, "player.use_item");
+            s.tick += 10;
+            assert!(g.next(&s, &w, &plan).is_none());
+            s.tick += 201;
+        }
+        assert!(g.next(&s, &w, &plan).is_none());
+    }
+}
