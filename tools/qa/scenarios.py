@@ -20,6 +20,7 @@ def arena():
         S('respawn'); time.sleep(2)
     call('agent.stop', reason='qa reset'); call('combat.stop')
     cmd(f'fill {X-12} {Y-10} {Z-12} {X+12} {Y-10} {Z+12} minecraft:glass')
+    cmd(f'fill {X-12} {Y-9} {Z-12} {X+12} {Y-2} {Z+12} minecraft:air')
     cmd(f'fill {X-9} {Y} {Z-9} {X+9} {Y+6} {Z+9} minecraft:air')
     cmd(f'fill {X-9} {Y-1} {Z-9} {X+9} {Y+3} {Z+9} minecraft:glass hollow')
     cmd(f'fill {X-8} {Y-1} {Z-8} {X+8} {Y-1} {Z+8} minecraft:stone')

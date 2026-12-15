@@ -253,8 +253,10 @@ fn safe_cell(w: &dyn BlockView, p: BlockPos) -> bool {
         && w.block(p.down()).is_some_and(|b| b.standable())
 }
 
+/// Lava in the cell, beside it, under it, or over the head (where it would pour in): a pocket
+/// right under the pool being escaped is no refuge.
 fn near_lava(w: &dyn BlockView, p: BlockPos) -> bool {
-    [p, p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1), p.down()]
+    [p, p.offset(1, 0, 0), p.offset(-1, 0, 0), p.offset(0, 0, 1), p.offset(0, 0, -1), p.down(), p.up(), p.up().up()]
         .iter()
         .any(|q| w.block(*q).is_some_and(|b| b.is_lava()))
 }

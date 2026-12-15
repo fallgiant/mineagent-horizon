@@ -493,6 +493,24 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
         let tick = s.tick;
         st.pending.retain(|p, t| tick - *t < 200 && p.dist_sqr(f) <= (UPDATE_RADIUS as i64 + 2).pow(2) * 3);
     }
+    // `last_attacker` is a server read; a client only sees its health drop. A hit taken while not
+    // burning, drowning or landing is put on the nearest hostile in melee reach, else the
+    // nearest ranged one, which is what self-defense needs to answer it.
+    if s.attacker.is_none() && !s.dead && !s.in_lava && !s.on_fire && s.air > 0 {
+        let hurt = st.last.as_ref().is_some_and(|l| l.in_world && s.health < l.health - 0.01 && l.fall_distance < 3.0);
+        if hurt {
+            let near = |max: f64, ranged: bool| {
+                s.entities
+                    .iter()
+                    .filter(|e| e.hostile && e.alive && !e.is_player && (!ranged || matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "blaze" | "ghast" | "witch" | "drowned")))
+                    .map(|e| (e.pos.distance(s.pos), e.id))
+                    .filter(|(d, _)| *d <= max)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, id)| id)
+            };
+            s.attacker = near(4.5, false).or_else(|| near(16.0, true));
+        }
+    }
     s.chat = std::mem::take(&mut st.chat_in);
     s
 }
