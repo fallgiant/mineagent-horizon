@@ -3,6 +3,7 @@
 //! (direct footwork near the target, the navigator for distance, terrain and caves), totem
 //! hysteresis and in-fight recovery. Trust and consent are checked before any order starts.
 
+mod blaze;
 mod footwork;
 pub mod policy;
 mod tactics;
@@ -21,6 +22,19 @@ use policy::*;
 pub enum TargetSpec {
     Player(String),
     Entity(String),
+}
+
+fn pursuit_settings(s: &Snapshot, player: bool) -> NavSettings {
+    let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether");
+    NavSettings {
+        allow_break: false,
+        allow_place: false,
+        allow_parkour: !nether && player,
+        max_fall: if nether { 1 } else { 3 },
+        max_nodes: if player { 4000 } else { 900 },
+        max_fruitless_replans: 2,
+        ..Default::default()
+    }
 }
 
 impl TargetSpec {
@@ -103,6 +117,7 @@ pub struct Combat {
     pub events: Vec<(String, Json)>,
     nav: Navigator,
     nav_goal_at: Option<(u64, BlockPos)>,
+    volley: blaze::Volley,
     motion: footwork::Motion,
     w_tap: u8,
     tactics: Tactics,
@@ -136,6 +151,7 @@ impl Default for Combat {
             events: Vec::new(),
             nav: Navigator::default(),
             nav_goal_at: None,
+            volley: Default::default(),
             motion: Default::default(),
             w_tap: 0,
             tactics: Tactics::default(),
@@ -192,6 +208,7 @@ impl Combat {
     }
 
     fn reset_round(&mut self) {
+        self.volley.reset();
         self.cadence.reset();
         self.weapons.reset();
         self.tactics.reset();
@@ -228,6 +245,7 @@ impl Combat {
                 .with("targetId", self.target_id)
                 .with("attackState", self.state)
                 .with("movementState", self.movement)
+                .with("blazeDefense", self.volley.status())
                 .with("attacks", self.attacks)
                 .with("crits", self.crits)
                 .with("pursuit", self.nav.status()),
@@ -297,6 +315,7 @@ impl Combat {
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
         let previous = self.tactics.action;
         let mut c = self.decide(s, world, trust)?;
+        self.volley.apply(s, world, &mut c);
         // Log input and observed flight separately from damage and victory.
         // A short technique can begin and end between two status requests.
         if c.attack_click
@@ -360,6 +379,19 @@ impl Combat {
         };
         if target.health.is_some_and(|hp| !hp.is_finite() || hp <= 0.0) {
             return self.lost_target(s, world);
+        }
+        // A teleported Enderman may still be tracked through an entire
+        // fortress floor. Return a single hunt to the survival planner rather
+        // than digging toward the new ID position or ignoring nearby fire.
+        if target.short_kind() == "enderman" && !target.is_player
+            && self.order.as_ref().is_some_and(|o| !o.continuous && o.target.matches(&target))
+            && ((target.pos.y - s.pos.y).abs() > 6.
+                || target.pos.distance(s.pos) > 30.
+                || (target.pos.distance(s.pos) > 5. && s.entities.iter().any(|e| e.id != target.id
+                    && e.alive && !e.is_player && e.hostile && e.pos.distance_sqr(s.pos) < 36.)))
+        {
+            self.stop(true,"enderman_relocated");
+            return None;
         }
         if self.target_id != Some(target.id) {
             self.reset_round();
@@ -700,8 +732,7 @@ impl Combat {
             if replan {
                 let settings = NavSettings {
                     avoid_hostiles: false,
-                    max_nodes: 20_000,
-                    ..NavSettings::default()
+                    ..pursuit_settings(s, target.is_player)
                 };
                 self.nav.start(
                     Goal::Near {
@@ -857,7 +888,7 @@ impl Combat {
                         pos: pos.block(),
                         radius: 2.0,
                     },
-                    NavSettings::default(),
+                    pursuit_settings(s, matches!(order.target, TargetSpec::Player(_))),
                 );
             }
             self.state = "pursuing_last_known";
@@ -957,6 +988,28 @@ mod tests {
         let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
         s.entities.push(zombie(7, Vec3::new(2.5, 64., 0.5)));
         (combat, s)
+    }
+
+    #[test]
+    fn abandon_a_teleported_hunt_before_pathing_into_a_fortress_floor() {
+        let (mut combat, mut s) = receipt_fixture(false);
+        s.dimension = "minecraft:the_nether".into();
+        s.entities[0].kind = "minecraft:enderman".into();
+        let w = GridWorld::flat();
+        let _ = combat.tick(&s,&w,&NoTrust);
+        assert!(combat.order.is_some());
+        s.tick += 1;
+        s.entities[0].pos.y -= 34.;
+        let mut blaze = zombie(8, s.pos.add(Vec3::new(5.,0.,0.)));
+        blaze.kind = "minecraft:blaze".into();
+        s.entities.push(blaze);
+        let c = combat.tick(&s,&w,&NoTrust);
+        assert!(c.is_none_or(|c| !c.attack_hold && !c.use_click));
+        assert!(combat.order.is_none() && !combat.nav.active());
+        assert!(!combat.events.iter().any(|(name,_)| name=="target_defeated"));
+        let settings = pursuit_settings(&s,false);
+        assert!(!settings.allow_break && !settings.allow_place && !settings.allow_parkour);
+        assert!(settings.max_nodes <= 900);
     }
 
     #[test]
