@@ -60,6 +60,7 @@ pub(super) struct Tactics {
     next_place: u64,
     snare: Option<(BlockPos, u64)>,
     next_shot: u64,
+    close_until: u64,
     wind_at: u64,
     wind_flight: Option<(u64, i32)>,
     wind_retry_until: u64,
@@ -219,6 +220,7 @@ fn wind_site(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, gap: f64) -> bool 
 impl Tactics {
     pub fn reset(&mut self) {
         self.snare = None;
+        self.close_until = 0;
         self.draw = None;
         self.wind_flight = None;
         self.wind_retry_until = 0;
@@ -695,7 +697,15 @@ impl Tactics {
         // sitting dragon deflects arrows even with a clear line of sight.
         let perch = !t.is_player && t.short_kind() == "ender_dragon" && t.pos.horizontal_length() < 12.
             && t.pos.y < s.pos.y + 9.;
-        if !perch && matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
+        // Repeatedly drawing while backing up at six blocks gives a
+        // shield user unlimited time to block. Finish an existing shot,
+        // then commit to closing for a melee exchange if equipped.
+        let melee_backup = t.is_player && s.inventory.iter().take(36).flatten().any(|it|
+            it.count > 0 && (it.short().ends_with("_sword") || it.short().ends_with("_axe"))
+                && it.durability_left() != Some(0));
+        let close = melee_backup && self.draw.is_none() && matches!(style, Bow | Crossbow)
+            && (gap < 5.5 || (gap < 9. && (t.blocking || s.tick < self.close_until)));
+        if !perch && !close && matches!(style, Trident | Bow | Crossbow) && (4.0..=32.).contains(&gap) && s.tick >= self.next_shot && !s.in_lava {
             if let Some(c) = self.ranged(s, t, w, style, gap) {
                 return Some(c);
             }
@@ -765,6 +775,9 @@ impl Tactics {
             self.draw = None;
             self.releases += 1;
             self.next_shot = s.tick + 5;
+            if t.is_player && matches!(style, Bow | Crossbow) && (gap < 8. || t.blocking) {
+                self.close_until = s.tick + 50;
+            }
         }
         Some(c)
     }
@@ -780,7 +793,7 @@ impl Tactics {
         // Switching away from a charged sword throws away the first hit.
         // In player fights fit the swap into the start of melee recovery,
         // leaving time to draw the sword again before the next exchange.
-        if self.style == Cobweb && t.is_player && s.attack_strength > 0.42
+        if matches!(self.style, Cobweb | Fire) && t.is_player && s.attack_strength > 0.42
             && s.held().is_some_and(|it| inventory::is_weapon(&it.id)) {
             return None;
         }
@@ -1242,6 +1255,32 @@ mod tests {
                 }
                 assert_eq!(b.tactics.releases, 1);
             }
+        }
+    }
+
+    #[test]
+    fn close_after_a_volley_with_melee_backup_but_preserve_long_shots() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(6.);
+            sim.entities[0].is_player = true;
+            sim.give(0, "crossbow", 1);
+            sim.give(1, "arrow", 8);
+            sim.give(2, "iron_sword", 1);
+            b.configure(Some(mode), Some("crossbow")).unwrap();
+            for tick in 0..=28 {
+                sim.tick = tick;
+                step(&mut b, &sim);
+            }
+            assert_eq!(b.tactics.releases, 1);
+            sim.tick = 36;
+            let c = step(&mut b, &sim);
+            assert!(!c.use_hold && b.tactics.draw.is_none());
+            sim.tick = 100;
+            sim.entities[0].blocking = true;
+            step(&mut b, &sim);
+            assert!(b.tactics.draw.is_none());
+            sim.entities[0].pos.z += 8.;
+            assert!(step(&mut b, &sim).use_hold);
         }
     }
 
