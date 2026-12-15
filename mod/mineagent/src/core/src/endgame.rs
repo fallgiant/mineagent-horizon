@@ -787,6 +787,9 @@ pub struct Endgame {
     sight_survey: bool,
     sight_corridor: bool,
     room_steps: Vec<BlockPos>,
+    // Keep the return treads for loop checks without spending the room
+    // survey's excavation allowance on the separate ocean approach.
+    ocean_cuts: usize,
     resurveyed: bool,
     // Targets that survived an entire combat budget should not capture
     // successive mission handoffs forever (e.g. a blaze behind a wall).
@@ -1307,6 +1310,7 @@ impl Endgame {
             self.ocean = None;
             self.landing = None;
             self.room_steps.clear();
+            self.ocean_cuts = 0;
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
             return;
@@ -1883,7 +1887,11 @@ impl Endgame {
         use crate::path::{self, Goal, PathContext};
         let f = s.feet();
         let frame = Self::room_cue(w, p)? == 0;
-        if f == p || (frame && f.dist_sqr(p) <= 9) || self.room_steps.len() >= 192 || !dry(w, f) {
+        if f == p
+            || (frame && f.dist_sqr(p) <= 9)
+            || self.room_steps.len().saturating_sub(self.ocean_cuts) >= 192
+            || !dry(w, f)
+        {
             return None;
         }
         let cost = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s, b);
@@ -1930,7 +1938,7 @@ impl Endgame {
         ctx.allow_sprint = false;
         ctx.allow_water = false;
         ctx.max_fall = 1;
-        if self.room_steps.len() >= 192
+        if self.room_steps.len().saturating_sub(self.ocean_cuts) >= 192
             || p.y > f.y
             || s.health < 12.
             || s.food < 10
@@ -2071,7 +2079,7 @@ impl Endgame {
             || !dig
             || self.room_steps.last() == Some(&f)
             || f.y <= w.min_y() + 8
-            || self.room_steps.len() >= 128
+            || self.room_steps.len().saturating_sub(self.ocean_cuts) >= 128
             || (f.x - anchor.x).abs().max((f.z - anchor.z).abs()) > 10
         {
             return None;
@@ -2343,6 +2351,7 @@ impl Endgame {
             self.doors = Default::default();
             self.room_target = None;
             self.room_steps.clear();
+            self.ocean_cuts = 0;
             self.ocean = None;
             self.landing = None;
             self.room_search = 0;

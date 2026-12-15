@@ -3,6 +3,15 @@
 use super::*;
 use crate::path::{self, Goal, PathContext};
 
+// Each cut advances exactly one cardinal cell. A diagonal crossing can
+// need substantially more work than the straight-line bearing suggests.
+const BANK_RANGE: u32 = 160;
+const MAX_STEPS: usize = 184; // allow a short inland setback and detours
+
+fn horizontal_work(from: BlockPos, to: BlockPos) -> u32 {
+    from.x.abs_diff(to.x).saturating_add(from.z.abs_diff(to.z))
+}
+
 pub(super) struct Approach {
     pub(super) surface: i32,
     origin: BlockPos,
@@ -178,16 +187,29 @@ fn pick(s: &Snapshot, reserve: u32) -> bool {
         >= reserve.saturating_sub(6).max(1)
 }
 
+fn equipped(s: &Snapshot, dest: Vec3) -> bool {
+    let distance = horizontal_work(s.feet(), dest.block());
+    distance <= BANK_RANGE && pick(s, 3 * distance + 12)
+}
+
+// Verify the last actual tread without breaks or scaffolding. In particular,
+// a newly blocked jump above a descent must stop further excavation.
+fn can_return(w: &dyn BlockView, from: BlockPos, back: BlockPos) -> bool {
+    if !footing(w, back)
+        || horizontal_work(from, back) != 1
+        || !(0..=1).contains(&(back.y - from.y))
+    {
+        return false;
+    }
+    back.y == from.y || headroom(w, from.up())
+}
+
 // Check the surface around the solved XZ, never use an inferred dungeon Y.
 // Require a sizeable patch of open water and an actual shore on this side.
 fn sea(s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
     let delta = dest.sub(s.pos).horizontal();
     let d = delta.length();
-    if !(1.0..=72.).contains(&d)
-        || !healthy(s)
-        || !pick(s, (3. * d.ceil()) as u32 + 12)
-        || !footing(w, s.feet())
-    {
+    if !(1.0..=72.).contains(&d) || !healthy(s) || !equipped(s, dest) || !footing(w, s.feet()) {
         return None;
     }
     let p = BlockPos::new(dest.block().x, s.feet().y, dest.block().z);
@@ -324,7 +346,7 @@ impl Endgame {
         if l.dest.sub(dest).horizontal_length() > 1.
             || l.surface != surface.y
             || s.tick.saturating_sub(l.since) > 3000
-            || dest.sub(s.pos).horizontal_length() > 104.
+            || horizontal_work(surface, dest.block()) > BANK_RANGE
         {
             return None;
         }
@@ -363,8 +385,8 @@ impl Endgame {
             let Some(bank) = sightline(s, w, surface, dir, 80).0 else {
                 continue;
             };
-            let d = bank.bottom_center().sub(dest).horizontal_length();
-            if d > 104.
+            let distance = horizontal_work(bank, dest.block());
+            if distance > BANK_RANGE
                 || l.rejected
                     .is_some_and(|(p, until)| s.tick < until && p.dist_sqr(bank) <= 36)
             {
@@ -502,7 +524,7 @@ impl Endgame {
         let l = self.landing.as_ref()?;
         (!l.transit
             && l.dest.sub(dest).horizontal_length() <= 1.
-            && dest.sub(s.pos).horizontal_length() <= 108.
+            && equipped(s, dest)
             && s.feet().y.abs_diff(l.surface) <= 2
             && footing(w, s.feet())
             && !s.in_water
@@ -543,10 +565,25 @@ impl Endgame {
             }
         }
         let a = self.ocean.as_ref()?;
-        if a.steps >= 164 || a.origin.dist_sqr(f) > 144 * 144 || !dry(w, f) {
+        let depth = a.surface - f.y;
+        let remaining = horizontal_work(f, dest.block());
+        if a.steps >= MAX_STEPS
+            || self.ocean_cuts >= MAX_STEPS
+            || horizontal_work(a.origin, f) > MAX_STEPS as u32
+            || remaining > (MAX_STEPS - a.steps) as u32 + 6
+            || !dry(w, f)
+            || !pick(
+                s,
+                2 * remaining + remaining.min((44 - depth).max(0) as u32) + 12,
+            )
+            || (self.ocean_cuts > 0
+                && self
+                    .room_steps
+                    .last()
+                    .is_some_and(|&q| !can_return(w, f, q)))
+        {
             return None;
         }
-        let depth = a.surface - f.y;
         // Level out on long crossings. A submerged ravine is not reason to
         // remove the ceiling. room_cut verifies the whole opening and support.
         let anchor = dest.block();
@@ -567,6 +604,9 @@ impl Endgame {
             return inland(s, w, dest);
         }
         self.ocean.as_mut()?.steps += 1;
+        if step.is_some() {
+            self.ocean_cuts += 1;
+        }
         step
     }
 }
@@ -758,6 +798,77 @@ mod tests {
         assert!(policy.shore_approach(&s, &w));
         s.inventory[1].as_mut().unwrap().damage = 128;
         assert!(!policy.shore_approach(&s, &w));
+    }
+
+    #[test]
+    fn distant_verified_bank_preserves_dry_return_and_room_budget() {
+        let (mut s, mut w, _, plan) = beach();
+        let target = Vec3::new(150.5, 64., 0.5);
+        let mut policy = Endgame::solved_for_test(target);
+        policy.sight_survey = true;
+        policy.survey = Survey::with_test_ray(s.pos);
+        for x in 1..=232 {
+            for z in -81..=81 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        s.pos = Vec3::new(149.5, 63.6, 0.5);
+        s.on_ground = false;
+        s.in_water = true;
+        assert!(policy.surface_bank(&s, &w).is_none());
+        s.pos.x = 70.5;
+        s.tick += 800;
+        let bank = policy.surface_bank(&s, &w).unwrap();
+        assert_eq!(bank, BlockPos::new(0, 64, 0));
+        s.pos = bank.bottom_center();
+        s.in_water = false;
+        s.on_ground = true;
+        assert!(
+            !policy.shore_approach(&s, &w),
+            "one iron pick would run out"
+        );
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        assert!(policy.shore_approach(&s, &w));
+        assert!(
+            !equipped(&s, Vec3::new(120.5, 64., 80.5)),
+            "diagonal exceeds work bound"
+        );
+        for _ in 0..=MAX_STEPS {
+            let from = s.feet();
+            let (tool, args) = policy.locate(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowWater"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let q = destination(&args);
+            if policy.room_search > 0 {
+                assert!(policy.ocean.is_none());
+                assert!(policy.ocean_cuts > 128 && policy.ocean_cuts <= MAX_STEPS);
+                assert_eq!(q.y, from.y - 1, "sight survey still has a descent budget");
+                assert!(from.bottom_center().sub(target).horizontal_length() <= 6.);
+                return;
+            }
+            for y in q.y..=from.y + 1 {
+                let cut = BlockPos::new(q.x, y, q.z);
+                let block = w.block(cut).unwrap();
+                assert!(block.id == "stone" || block.is_air());
+                if !block.is_air() {
+                    s.inventory[0].as_mut().unwrap().damage += 1;
+                    w.set(cut, "air");
+                }
+            }
+            assert!(can_return(&w, q, from));
+            s.pos = q.bottom_center();
+            if policy.ocean_cuts == 1 {
+                let pick = s.inventory[0].take();
+                s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+                assert!(policy.sea_step(&s, &w, target).is_none());
+                s.inventory[0] = pick;
+                w.set(from, "water");
+                assert!(policy.sea_step(&s, &w, target).is_none());
+                w.set(from, "air");
+            }
+        }
+        panic!("no bounded handoff to the room search");
     }
 
     #[test]
