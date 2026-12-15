@@ -493,6 +493,23 @@ impl<'a> Survey<'a> {
         };
         let ticks =
             workshop::burn_ticks(&fuel).unwrap_or(0).saturating_mul(self.stock.get(&fuel).copied().unwrap_or(0));
+        // A private furnace loses its remaining burn time on cleanup.
+        // Convert a carried log first if that improves this iron batch.
+        if self.survey_lakes && output == "iron_ingot" && ticks / 200 < n
+            && s.inventory.iter().take(36).filter(|slot| slot.is_none()).count() >= 2
+        {
+            for &log in LOGS.iter().filter(|id| id.ends_with("_log")) {
+                let boards = planks(log);
+                if s.count(log) > 0 && let Some(r) = workshop::find_recipe(s, &boards)
+                    && r.ingredients.len() == 1 && r.ingredients[0].iter().any(|id| short(id) == log)
+                    && workshop::can_craft(r, &self.stock)
+                    && (self.stock.get(&normalize(&boards)).copied().unwrap_or(0) + r.result_count)
+                        .saturating_mul(workshop::burn_ticks(&boards).unwrap_or(0)) / 200 > ticks / 200
+                {
+                    return self.craft(&boards, false);
+                }
+            }
+        }
         n = n.min(ticks / 200);
         if n == 0 {
             return self.need("planks", 1);
@@ -866,40 +883,73 @@ impl<'a> Survey<'a> {
         Some(trial)
     }
 
+    // Stone can harvest iron and prepare a bank. Save the iron upgrade
+    // for the conventional route once the bounded surface survey expires.
+    fn lake_route(&mut self) -> bool {
+        let s = self.s;
+        self.survey_lakes && matches!(self.tier, 2 | 3)
+            && short(&s.dimension) == "overworld"
+            && s.count("diamond") < 3 && s.count("obsidian") == 0
+            && self.near("obsidian").is_none() && self.near("diamond_ore").is_none()
+            && self.near("deepslate_diamond_ore").is_none() && self.near("nether_portal").is_none()
+    }
+
+    fn lake_iron(&self) -> u32 {
+        let s = self.s;
+        let buckets = s.count("bucket") + s.count("water_bucket").min(1);
+        3 * 2u32.saturating_sub(buckets) + u32::from(s.count("flint_and_steel") == 0)
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
-        let missing_armor =
-            ["iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots"].into_iter().find(|piece| {
-                !s.inventory.iter().flatten().any(|it| {
-                    it.count > 0
-                        && armor_slot(&it.id) == armor_slot(piece)
-                        && armor_points(&it.id) >= armor_points(piece)
-                        && it.durability_left().is_none_or(|left| left >= 3)
-                })
-            });
-        Some(if self.tier < 2 {
-            ("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1))
-        } else if self.tier < 3 {
-            ("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1))
-        } else if let Some(piece) = missing_armor {
-            ("armor", self.need(piece, s.count(piece) + 1))
-        } else if !s.inventory.iter().take(36).flatten().any(|it| {
+        if self.tier < 2 {
+            return Some(("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1)));
+        }
+        let lake = self.lake_route();
+        if self.tier < 3 && !lake && !(self.survey_lakes && self.near("nether_portal").is_some()) {
+            return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));
+        }
+        let mut due = if lake { self.lake_iron() } else { 0 };
+        let mut first = None;
+        for (piece, cost) in [("iron_chestplate", 8), ("iron_leggings", 7), ("iron_helmet", 5), ("iron_boots", 4)] {
+            if !s.inventory.iter().flatten().any(|it| {
+                it.count > 0
+                    && armor_slot(&it.id) == armor_slot(piece)
+                    && armor_points(&it.id) >= armor_points(piece)
+                    && it.durability_left().is_none_or(|left| left >= 3)
+            }) {
+                due += cost;
+                first.get_or_insert(("armor", piece, cost));
+            }
+        }
+        if !s.inventory.iter().take(36).flatten().any(|it| {
             it.count > 0
                 && it.durability_left().is_none_or(|n| n > 10)
                 && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
                 && crate::inventory::attack_damage(it.short()) >= 6.
         }) {
-            ("combat", self.need("iron_sword", s.count("iron_sword") + 1))
-        } else if !s
-            .inventory
-            .iter()
-            .flatten()
-            .any(|it| it.short() == "shield" && it.count > 0 && it.durability_left().is_none_or(|n| n > 10))
+            due += 2;
+            first.get_or_insert(("combat", "iron_sword", 2));
+        }
+        if !s.inventory.iter().flatten().any(|it| {
+            it.short() == "shield" && it.count > 0 && it.durability_left().is_none_or(|n| n > 10)
+        }) {
+            due += 1;
+            first.get_or_insert(("combat", "shield", 1));
+        }
+        let Some((stage, item, cost)) = first else {
+            // Keep the final local pickup eligible for the full-stomach
+            // exception below. Food still wins over a long iron scout.
+            return (lake && s.count("iron_ingot") < due).then(|| ("iron", self.need("iron_ingot", due)));
+        };
+        // Fill one furnace load across recipe boundaries. Never delay a
+        // ready craft or demand a full vein before smelting a partial load.
+        if lake && s.count("iron_ingot") < cost && s.count("raw_iron") > 0
+            && !workshop::find_recipe(s, item).is_some_and(|r| workshop::can_craft(r, &self.stock))
         {
-            ("combat", self.need("shield", s.count("shield") + 1))
-        } else {
-            return None;
-        })
+            return Some((stage, self.need("iron_ingot", due)));
+        }
+        Some((stage, self.need(item, s.count(item) + 1)))
     }
 
     // A blocked aperture, a missing igniter or a player standing in the
@@ -928,6 +978,12 @@ impl<'a> Survey<'a> {
         }
         let water = s.count("water_bucket") > 0;
         let buckets = s.count("bucket");
+        let searching = self.lake_route();
+        if searching && s.count("iron_ingot") < self.lake_iron() {
+            // Stay on iron even one ingot short. A water detour or diamond
+            // survey would take us away from the mine before ignition is funded.
+            return Some(self.need("iron_ingot", self.lake_iron()));
+        }
         if !water && buckets > 0 && let Some(fill) = crate::portal::casting_hint(s, self.world) {
             return Some(fill);
         }
@@ -953,23 +1009,19 @@ impl<'a> Survey<'a> {
                 b.fluid == crate::blocks::Fluid::Lava { source: true })
         }).take(10).count();
         let needed = if water { 1 } else { 2 };
-        let searching = self.survey_lakes && self.tier == 3 && s.count("diamond") < 3
-            && s.count("obsidian") == 0 && self.near("obsidian").is_none()
-            && self.near("diamond_ore").is_none() && self.near("deepslate_diamond_ore").is_none();
         if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3
             && (searching || self.near("water").is_some())) {
             return Some(self.need("bucket", buckets + 1));
         }
         if searching {
-            // Use local ore before abandoning an established mine. Do not
-            // send a player on a second iron expedition for the shortcut.
-            if buckets < needed {
-                let iron = self.need("iron_ingot", 3);
-                return iron.s("tool").is_some().then_some(iron);
-            }
             if s.count("flint_and_steel") == 0 {
                 let ignition = self.need("flint_and_steel", 1);
-                return ignition.s("tool").is_some().then_some(ignition);
+                // Look for gravel on the bounded surface route if none is
+                // accessible here. Keep the reserved ingot until it drops.
+                if ignition.s("kind") != Some("scout") {
+                    return Some(ignition);
+                }
+                return Some(ignition.with("seekLake", true));
             }
             if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
                 return Some(advice("scout", "Survey safe surface banks before committing to a diamond mine.",
@@ -978,7 +1030,7 @@ impl<'a> Survey<'a> {
                     .with("seekLake", true));
             }
         }
-        if sources < 10 {
+        if sources < 10 && !searching {
             return None;
         }
         if s.count("flint_and_steel") == 0 {
@@ -1166,7 +1218,6 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
     survey.speedcast = survey.can_cast && args.b("speedcast") != Some(false);
-    survey.survey_lakes = survey.speedcast && args.b("surveyLakes") == Some(true);
     let count = count as u32;
     let dim = short(&s.dimension);
     // An explicit standalone eyes request is an inventory total. Never
@@ -1183,6 +1234,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     // encounter stall forever. Yield to combat only for that exact kind,
     // and only while healthy and without a second close threat.
     let missing = target.saturating_sub(eyes);
+    survey.survey_lakes = survey.speedcast && args.b("surveyLakes") == Some(true)
+        && (goal == "portal" || (matches!(goal, "dragon" | "eyes")
+            && s.count("blaze_powder") + 2 * s.count("blaze_rod") < missing));
     let hunt = if s.health <= 10. || s.food <= 14 || !matches!(goal, "dragon" | "eyes") {
         None
     } else if dim == "the_end" && goal == "dragon" {
@@ -1832,6 +1886,76 @@ mod tests {
         assert_eq!(kind(&s,mining("portal")), "speedcast");
         s.inventory[7] = Some(Item::new("obsidian",10));
         assert_eq!(kind(&s,mining("portal")), "build_portal");
+    }
+
+    fn lake_runner() -> Snapshot {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("iron_pickaxe", 1), ("bread", 4), ("iron_chestplate", 1),
+            ("iron_leggings", 1), ("iron_helmet", 1), ("iron_boots", 1), ("shield", 1),
+            ("iron_sword", 1), ("cobblestone", 40), ("crafting_table", 1), ("stick", 2),
+        ]);
+        let pick = s.inventory[1].as_mut().unwrap();
+        pick.damage = pick.max_damage - 3;
+        s
+    }
+
+    #[test]
+    fn lake_runner_keeps_the_last_ingot_for_ignition_and_rechecks_the_pick() {
+        let mut s = lake_runner();
+        let mut w = GridWorld::flat();
+        let a = mining("dragon").with("surveyLakes", true);
+        s.inventory[12] = Some(Item::new("bucket", 2));
+        w.set(BlockPos::new(-2, 63, 0), "water");
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])));
+        w.set(BlockPos::new(2, 64, 0), "iron_ore");
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("gather"));
+        s.inventory[2] = None;
+        assert_eq!(next(&go(&s, &w, a.clone())).s("kind"), Some("gather"));
+        s.food = 14;
+        assert_eq!(go(&s, &w, a.clone()).s("stage"), Some("food"));
+        s.food = 20;
+        s.inventory[2] = Some(Item::new("bread", 4));
+        s.inventory[13] = Some(Item::new("iron_ingot", 1));
+        assert_eq!(next(&go(&s, &w, a.clone())).s("operation"), Some("fill_bucket"));
+        s.inventory[12] = Some(Item::new("bucket", 1));
+        s.inventory[14] = Some(Item::new("water_bucket", 1));
+        s.inventory[15] = Some(Item::new("flint", 1));
+        s.recipes = vec![recipe("flint_and_steel", 1, &["iron_ingot", "flint"], 0, 0)].into();
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).get("arguments").unwrap().s("item"), Some("minecraft:flint_and_steel"));
+        s.inventory[13] = Some(Item::new("flint_and_steel", 1));
+        assert_eq!(next(&go(&s, &w, a.clone())).b("seekLake"), Some(true));
+        assert_eq!(go(&s, &w, mining("dragon")).s("stage"), Some("iron"));
+        s.inventory[0].as_mut().unwrap().damage = 130;
+        assert_eq!(go(&s, &w, a).s("stage"), Some("tools"));
+    }
+
+    #[test]
+    fn lake_budget_batches_across_gear_and_bucket_recipes_with_partial_fallback() {
+        let mut s = lake_runner();
+        s.inventory[6] = None; // Boots still required before travel.
+        s.inventory[12] = Some(Item::new("raw_iron", 8));
+        s.inventory[13] = Some(Item::new("furnace", 1));
+        s.inventory[14] = Some(Item::new("coal", 1));
+        let a = mining("dragon").with("surveyLakes", true);
+        let w = GridWorld::flat();
+        let count = |s: &Snapshot| {
+            let plan = go(s, &w, a.clone());
+            assert_eq!(next(&plan).s("tool"), Some("furnace.smelt"), "{plan}");
+            next(&plan).get("arguments").unwrap().i("count")
+        };
+        assert_eq!(count(&s), Some(8));
+        s.inventory[6] = Some(Item::new("iron_boots", 1));
+        assert_eq!(count(&s), Some(7));
+        s.inventory[15] = Some(Item::new("water_bucket", 1));
+        assert_eq!(count(&s), Some(4));
+        s.inventory[14] = Some(Item::new("oak_planks", 1));
+        assert_eq!(count(&s), Some(1));
+        s.inventory[16] = Some(Item::new("oak_log", 1));
+        s.recipes = vec![recipe("oak_planks", 4, &["oak_log"], 0, 0)].into();
+        let plan = go(&s, &w, a);
+        assert_eq!(next(&plan).get("arguments").unwrap().s("item"), Some("minecraft:oak_planks"));
     }
 
     #[test]
