@@ -914,6 +914,27 @@ impl Brain {
                 }
             }
         }
+        // The jaw can rotate through reach before the last flank step.
+        // Give breath escape priority and bind contact to the original leg.
+        if in_end && c.phase == "endgame" && c.last.s("strategy") == Some("perch_approach")
+            && !self.extra.paused && !s.screen_open && s.menu.is_none()
+            && self.mission.is_none() && self.combat.order.is_none()
+            && self.reflexes.active.is_none() && self.eating.is_none()
+            && matches!(self.nav_task, Some(NavTask::Goto))
+            && let Some(Goal::Block(to)) = self.nav.goal
+            && let Some((tool, args)) = c.endgame.perch_contact(s, w, to)
+            && tool == "combat.start_entity"
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            let reply = self.call_inner(&tool, &args, s, w);
+            if reply.get("error").is_some() {
+                c.phase = "replanning";
+                c.next = s.millis;
+            }
+            c.last = Json::obj().with("action", tool).with("reply", reply)
+                .with("strategy", "perch_contact");
+        }
         // Only interrupt an ordinary staging orbit. Never preempt a
         // breath escape, recovery destination, or an active approach.
         if in_end && c.phase == "endgame" && c.last.s("strategy") == Some("cycle_orbit")
@@ -1472,6 +1493,8 @@ impl Brain {
                         c.last.set("action", t);
                         if args.b("breathEscape") == Some(true) {
                             c.last.set("strategy", "breath_escape");
+                        } else if args.b("perchApproach") == Some(true) {
+                            c.last.set("strategy", "perch_approach");
                         } else if args.b("cycleOrbit") == Some(true) {
                             c.last.set("strategy", "cycle_orbit");
                         } else if args.b("cycleApproach") == Some(true) {
@@ -3392,6 +3415,37 @@ mod tests {
             if toward {
                 assert_eq!(b.campaign.as_ref().unwrap().last.s("strategy"), Some("breath_escape"));
             }
+        }
+    }
+
+    #[test]
+    fn only_a_matching_flank_can_handoff_a_sweeping_dragon_head() {
+        for strategy in ["perch_approach", "breath_escape", "cycle_approach", "other"] {
+            let (mut b, mut s, mut w) = fixture();
+            s.dimension = "minecraft:the_end".into();
+            s.pos = Vec3::new(8.5, 64., 0.5);
+            s.dragon_phase = Some(6);
+            s.inventory[0] = Some(Item::new("iron_sword", 1));
+            w.set(s.feet().down(), "end_stone");
+            s.entities.push(EntityInfo {
+                id: 227, uuid: "227".into(), kind: "minecraft:ender_dragon".into(),
+                pos: Vec3::new(6.5, 65., 0.5), width: 1., height: 1.,
+                hostile: true, alive: true, ..Default::default()
+            });
+            start(&mut b, &s, &w, goal("credits"));
+            let target = s.feet().offset(-1, 0, 1);
+            let c = b.campaign.as_mut().unwrap();
+            c.entered = true;
+            c.phase = "endgame";
+            c.next = s.millis + 2000;
+            c.last = Json::obj().with("strategy", strategy);
+            c.endgame.arm_perch_for_test("227", target, s.tick + 20);
+            b.nav.start(Goal::Block(target), NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.combat.order.is_some(), strategy == "perch_approach",
+                "{strategy}: {}", b.campaign.as_ref().unwrap().last);
+            assert_eq!(b.nav_task.is_none(), strategy == "perch_approach");
         }
     }
 
