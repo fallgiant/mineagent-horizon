@@ -12,6 +12,7 @@ pub(super) struct Approach {
 // Keep a fixed offshore bearing between surveys. Re-selecting the nearest
 // bank every tick can oscillate between two islands indefinitely.
 pub(super) struct Landing {
+    transit: bool,
     surface: i32,
     dest: Vec3,
     direction: Vec3,
@@ -272,6 +273,13 @@ impl Endgame {
         {
             return None;
         }
+        // A transit leg is not evidence of an ocean over the destination.
+        // Hand back to the ordinary column survey as soon as we get close.
+        if self.landing.as_ref().is_some_and(|l| l.transit)
+            && dest.sub(s.pos).horizontal_length() <= 10.
+        {
+            self.landing = None;
+        }
         let f = s.feet();
         let surface = [f, f.up(), f.up().up()]
             .into_iter()
@@ -292,6 +300,7 @@ impl Endgame {
             }
             let delta = dest.sub(s.pos).horizontal();
             self.landing = Some(Landing {
+                transit: false,
                 surface: surface.y,
                 dest,
                 direction: if delta.length() < 0.5 {
@@ -308,6 +317,9 @@ impl Endgame {
             });
         }
         let l = self.landing.as_mut()?;
+        if l.transit {
+            return None;
+        }
         l.leg = None;
         if l.dest.sub(dest).horizontal_length() > 1.
             || l.surface != surface.y
@@ -378,15 +390,82 @@ impl Endgame {
         None
     }
 
+    // An intermediate XZ can be hundreds of blocks offshore. Only steer
+    // after the normal shore search failed, and never use a transit point
+    // as a landing for the undersea staircase.
+    fn swim_leg(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
+        let dest = self.approach_target()?;
+        let delta = dest.sub(s.pos).horizontal();
+        let remaining = delta.length();
+        if self.ocean.is_some()
+            || remaining <= 10.
+            || !s.vehicle_observed
+            || s.on_fire
+            || s.health < 12.
+            || s.food < 10
+            || s.max_air <= 0
+            || s.air < s.max_air / 2
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 49.
+            })
+        {
+            return None;
+        }
+        let f = s.feet();
+        let surface = [f, f.up(), f.up().up()]
+            .into_iter()
+            .find(|&p| open_water(w, p))?;
+        let direction = delta.normalize();
+        // Recheck a short, loaded corridor on every control tick. A fixed
+        // forward heading cannot alternate between two lateral detours.
+        let (bank, leg) = sightline(s, w, surface, direction, 6);
+        if bank.is_some() || leg.is_none() {
+            return None;
+        }
+        let l = self.landing.get_or_insert(Landing {
+            transit: true,
+            surface: surface.y,
+            dest,
+            direction,
+            leg: None,
+            bank: None,
+            since: s.tick,
+            progress: s.tick,
+            previous: s.pos,
+            rejected: None,
+        });
+        // Bobbing, lateral currents and backtracking do not reset the
+        // watchdog. Actual progress (including a new overland leg) does.
+        if dest.sub(l.previous).horizontal_length() - remaining >= 1. {
+            l.progress = s.tick;
+            l.previous = s.pos;
+        }
+        (s.tick.saturating_sub(l.progress) <= 65).then_some(direction)
+    }
+
     pub(crate) fn surface_swim(
-        &self,
+        &mut self,
         s: &Snapshot,
         w: &dyn BlockView,
         bank: Option<BlockPos>,
     ) -> Option<crate::snapshot::Controls> {
-        let l = self.landing.as_ref()?;
         if !on_surface(s) || s.on_ground && !s.in_water && !s.eye_in_water {
             return None;
+        }
+        let transit = self.landing.as_ref().is_none_or(|l| l.transit);
+        if transit {
+            if bank.is_some() {
+                self.landing = None;
+                return None;
+            }
+            if (!s.in_water && !s.eye_in_water && self.landing.is_none())
+                || self.ocean.is_some()
+                || self.approach_target()?.sub(s.pos).horizontal_length() <= 10.
+            {
+                return None;
+            }
         }
         let mut c = crate::snapshot::Controls {
             active: true,
@@ -401,6 +480,14 @@ impl Endgame {
         if bank.is_some() {
             return None;
         }
+        if transit {
+            let dir = self.swim_leg(s, w)?;
+            c.yaw = Some(crate::geom::yaw_of(dir));
+            c.pitch = Some(0.);
+            c.forward = 1.;
+            return Some(c);
+        }
+        let l = self.landing.as_ref()?;
         let p = l.leg?;
         let delta = p.bottom_center().sub(s.pos).horizontal();
         if delta.length() > 0.6 && open_water(w, p) && s.tick.saturating_sub(l.since) <= 3000 {
@@ -413,7 +500,8 @@ impl Endgame {
 
     fn landed_surface(&self, s: &Snapshot, w: &dyn BlockView, dest: Vec3) -> Option<i32> {
         let l = self.landing.as_ref()?;
-        (l.dest.sub(dest).horizontal_length() <= 1.
+        (!l.transit
+            && l.dest.sub(dest).horizontal_length() <= 1.
             && dest.sub(s.pos).horizontal_length() <= 108.
             && s.feet().y.abs_diff(l.surface) <= 2
             && footing(w, s.feet())
@@ -590,6 +678,73 @@ mod tests {
         assert!(policy.surface_swim(&s, &w, None).is_none());
         s.dead = true;
         policy.observe(&s, &w);
+        assert!(policy.landing.is_none());
+    }
+
+    #[test]
+    fn long_swim_advances_on_a_frozen_bearing_then_releases_the_column() {
+        let (mut s, w, mut policy, _) = beach();
+        s.vehicle_observed = true;
+        s.on_ground = false;
+        s.in_water = true;
+        s.pos = Vec3::new(8.5, 63.5, 0.5);
+        assert!(policy.surface_bank(&s, &w).is_none());
+        let c = policy.surface_swim(&s, &w, None).unwrap();
+        assert!(c.jump && c.forward > 0. && c.pitch == Some(0.));
+        assert!(crate::geom::view_vector(c.yaw.unwrap(), 0.).x > 0.99);
+        s.in_water = false;
+        s.pos.y = 64.1;
+        s.tick += 8;
+        assert!(policy.surface_swim(&s, &w, None).unwrap().forward > 0.);
+        s.in_water = true;
+        s.pos.y = 63.5;
+        for x in 9..30 {
+            s.pos.x = x as f64 + 0.5;
+            s.tick += 12;
+            assert!(policy.surface_bank(&s, &w).is_none());
+            assert!(policy.surface_swim(&s, &w, None).unwrap().forward > 0.);
+        }
+        s.pos.x = 31.5;
+        let bank = policy.surface_bank(&s, &w).unwrap();
+        assert!(!policy.landing.as_ref().unwrap().transit);
+        assert!(policy.surface_swim(&s, &w, Some(bank)).is_none());
+    }
+
+    #[test]
+    fn transit_requires_sight_air_and_progress_and_yields_to_shore() {
+        let (mut s, mut w, _, _) = beach();
+        let mut policy = Endgame::solved_for_test(Vec3::new(308.5, 64., 0.5));
+        s.on_ground = false;
+        s.in_water = true;
+        s.pos = Vec3::new(8.5, 63.5, 0.5);
+        s.vehicle_observed = true;
+        let bank = BlockPos::new(0, 64, 0);
+        assert!(policy.surface_swim(&s, &w, Some(bank)).is_none());
+        assert!(Endgame::default().surface_swim(&s, &w, None).is_none());
+        s.vehicle_id = Some(9);
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        s.vehicle_id = None;
+        s.health = 8.;
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        s.health = 20.;
+        s.air = 50;
+        let c = policy.surface_swim(&s, &w, None).unwrap();
+        assert!(c.jump && c.forward == 0.);
+        s.air = s.max_air;
+        w.limit = 10;
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        w.limit = 100;
+        let obstacle = BlockPos::new(10, 64, 0);
+        w.set(obstacle, "stone");
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        w.set(obstacle, "air");
+        assert!(policy.surface_swim(&s, &w, None).unwrap().forward > 0.);
+        s.tick += 66;
+        s.pos.z += 2.;
+        assert!(policy.surface_swim(&s, &w, None).is_none());
+        s.pos.x += 2.;
+        assert!(policy.surface_swim(&s, &w, None).unwrap().forward > 0.);
+        assert!(policy.surface_swim(&s, &w, Some(bank)).is_none());
         assert!(policy.landing.is_none());
     }
 
