@@ -86,7 +86,10 @@ fn arena_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
     let p = exit.or_else(|| portal_near(s, w, "end_portal", 16))?;
     let (tool, args) = enter(s, w, p, "end_portal")?;
     if tool == "baritone.goto" {
-        return Some((tool, args.with("allowBreak", false).with("allowPlace", false)));
+        return Some((
+            tool,
+            args.with("allowBreak", false).with("allowPlace", false),
+        ));
     }
     Some((tool, args))
 }
@@ -628,6 +631,9 @@ pub struct Endgame {
     ranged_targets: Vec<(&'static str, String)>,
     visited: std::collections::VecDeque<BlockPos>,
     room_search: usize,
+    room_target: Option<BlockPos>,
+    room_steps: Vec<BlockPos>,
+    resurveyed: bool,
     // Targets that survived an entire combat budget should not capture
     // successive mission handoffs forever (e.g. a blaze behind a wall).
     cooldown: Option<(String, u64)>,
@@ -888,8 +894,7 @@ impl Endgame {
     }
 
     fn bow_reserve(s: &Snapshot, health: Option<f32>) -> bool {
-        health
-            .is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
+        health.is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
             && s.inventory.iter().flatten().any(|i| {
                 i.short() == "bow"
                     && i.count > 0
@@ -1449,7 +1454,11 @@ impl Endgame {
             }
         }
         self.nether_bearing = self.nether_bearing.wrapping_add(1);
-        if kind == "blaze" && let Some(step) = self.fortress_leg(s, w) { return Some(step); }
+        if kind == "blaze"
+            && let Some(step) = self.fortress_leg(s, w)
+        {
+            return Some(step);
+        }
         let leg = self.surface_leg(s, w, None);
         if let Some((p, step)) = leg {
             self.visit(p);
@@ -1633,66 +1642,210 @@ impl Endgame {
             .map(|e| approach(e.pos.block(), 1.0))
     }
 
-    // Bearings identify an entrance column, not the portal room. Search
-    // bounded slices of the loaded world for actual dry corridor floors.
-    // A survey hit is only a navigation suggestion; activation still
-    // requires the progression planner to verify all twelve frame states.
+    fn room_cue(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
+        match w.block(p.down())?.id.as_str() {
+            "end_portal_frame" | "end_portal" => Some(0),
+            "mossy_stone_bricks"
+            | "cracked_stone_bricks"
+            | "stone_bricks"
+            | "stone_brick_stairs"
+                if dry(w, p) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    // A distant floor is evidence for a search direction, not permission
+    // to tunnel straight down. Recheck each landing before another cut.
+    fn room_leg(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        p: BlockPos,
+        dig: bool,
+    ) -> Option<Step> {
+        use crate::path::{self, Goal, MoveKind, PathContext};
+        let f = s.feet();
+        let frame = Self::room_cue(w, p)? == 0;
+        if f == p || (frame && f.dist_sqr(p) <= 9) || self.room_steps.len() >= 192 || !dry(w, f) {
+            return None;
+        }
+        let cost = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s, b);
+        let mut ctx = PathContext::new(w, &cost);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_parkour = false;
+        ctx.allow_sprint = false;
+        ctx.allow_water = false;
+        ctx.max_fall = 1;
+        // Prefer existing stairs and corridors. Never break into a frame.
+        if (f.y - p.y).abs() <= 10 {
+            let goal = if frame {
+                Goal::Near { pos: p, radius: 3. }
+            } else {
+                Goal::Block(p)
+            };
+            let route = path::plan(&ctx, f, &goal, 640);
+            if route.complete && !route.moves.is_empty() && route.moves.iter().all(|m| dry(w, m.to))
+            {
+                let mut step = travel(p);
+                if frame {
+                    step.1.set("radius", 3.);
+                }
+                step.1.set("allowSprint", false);
+                return Some(step);
+            }
+        }
+        if !dig
+            || p.y > f.y
+            || s.health < 12.
+            || s.food < 10
+            || !s.inventory.iter().take(36).flatten().any(|it| {
+                it.count > 0
+                    && it.short().ends_with("_pickaxe")
+                    && it.durability_left().is_some_and(|n| n > 6)
+            })
+        {
+            return None;
+        }
+        ctx.allow_break = true;
+        let mut options = Vec::new();
+        ctx.neighbours(f, &mut options);
+        let mut candidates = options
+            .into_iter()
+            .filter(|m| {
+                let q = m.to;
+                let vertical = if f.y > p.y {
+                    MoveKind::Descend
+                } else {
+                    MoveKind::Traverse
+                };
+                m.kind == vertical
+                    && (q.x - f.x).abs() + (q.z - f.z).abs() == 1
+                    && q.y >= p.y
+                    && (q.y < f.y || q.dist_sqr(p) < f.dist_sqr(p))
+                    && !self
+                        .room_steps
+                        .iter()
+                        .any(|v| v.x == q.x && v.z == q.z && (v.y - q.y).abs() <= 4)
+                    && w.block(q.down()).is_some_and(|b| {
+                        b.full() && b.standable() && !b.falls && b.fluid == Fluid::None
+                    })
+                    && m.breaks.iter().all(|&cut| {
+                        w.block(cut).is_some_and(|b| {
+                            !b.falls
+                                && matches!(
+                                    b.id.as_str(),
+                                    "stone"
+                                        | "deepslate"
+                                        | "dirt"
+                                        | "grass_block"
+                                        | "granite"
+                                        | "diorite"
+                                        | "andesite"
+                                        | "tuff"
+                                        | "calcite"
+                                )
+                        })
+                    })
+                    && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(x, z)| {
+                        (-1..=2).all(|dy| {
+                            w.block(q.offset(x, dy, z)).is_some_and(|b| {
+                                !b.dangerous
+                                    && !b.climbable
+                                    && b.fluid == Fluid::None
+                                    && !matches!(b.id.as_str(), "end_portal" | "nether_portal")
+                            })
+                        })
+                    })
+                    && !s.entities.iter().any(|e| {
+                        e.alive
+                            && (e.hostile || e.targeting_me)
+                            && e.pos.distance_sqr(q.center()) < 25.
+                    })
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|m| (m.to.dist_sqr(p), m.breaks.len()));
+        for m in candidates {
+            // Goto replans. Refuse a goal whose cheapest route would
+            // instead cut the old footing or go around the checked step.
+            let route = path::plan(&ctx, f, &Goal::Block(m.to), 96);
+            if !route.complete || route.moves.len() != 1 || route.moves[0] != m {
+                continue;
+            }
+            self.room_steps.push(f);
+            self.room_target = Some(p);
+            let mut step = travel(m.to);
+            step.1.set("allowBreak", !m.breaks.is_empty());
+            step.1.set("allowSprint", false);
+            return Some(step);
+        }
+        None
+    }
+
+    // Bearings identify an entrance column, never a portal or depth. Shift
+    // the 3-block grid after every vertical sweep to cover every residue.
     fn room(&mut self, s: &Snapshot, w: &dyn BlockView, dig: bool) -> Option<Step> {
         let feet = s.feet();
         let anchor = self.destination?.block();
-        let mut best = None;
+        if !s.on_ground || s.in_lava || s.in_water || s.on_fire || s.vehicle.is_some() {
+            return None;
+        }
+        if let Some(target) = self.room_target.take() {
+            let stalled = self.room_steps.last() == Some(&feet);
+            if !stalled && let Some(step) = self.room_leg(s, w, target, dig) {
+                return Some(step);
+            }
+        }
         let center = if (feet.y - anchor.y).abs() > 6 {
             feet
         } else {
             anchor
         };
         let y_top = (center.y + 8).min(w.max_y() - 3);
-        let y_bottom = w.min_y().max(center.y - 112);
+        let y_bottom = w.min_y().max(center.y - 192);
         if y_bottom > y_top {
             return None;
         }
         let depth = (y_top - y_bottom + 1) as usize;
-        for i in 0..9 {
-            let y = y_top - ((self.room_search + i) % depth) as i32;
+        if self.room_search >= depth * 9 {
+            return None;
+        }
+        let mut best = None;
+        for row in self.room_search..(self.room_search + 9).min(depth * 9) {
+            let y = y_top - (row % depth) as i32;
+            let sweep = row / depth;
+            let dx = [0, 1, -1][sweep % 3];
+            let dz = [0, 1, -1][sweep / 3];
             for x in -7..=7 {
                 for z in -7..=7 {
-                    let floor = BlockPos::new(center.x + x * 3, y, center.z + z * 3);
-                    let Some(b) = w.block(floor) else { continue };
-                    let priority = match b.id.as_str() {
-                        "end_portal_frame" | "end_portal" => 0,
-                        "mossy_stone_bricks"
-                        | "cracked_stone_bricks"
-                        | "stone_bricks"
-                        | "stone_brick_stairs" => 1,
-                        _ => continue,
+                    let p = BlockPos::new(center.x + x * 3 + dx, y + 1, center.z + z * 3 + dz);
+                    let Some(priority) = Self::room_cue(w, p) else {
+                        continue;
                     };
-                    let p = floor.up();
-                    if p.dist_sqr(feet) < 9 || self.visited.iter().any(|q| q.dist_sqr(p) < 16) {
+                    if p == feet
+                        || (priority == 0 && p.dist_sqr(feet) <= 9)
+                        || self.visited.iter().any(|q| q.dist_sqr(p) < 16)
+                    {
                         continue;
                     }
                     let score = (priority, p.dist_sqr(feet));
-                    if best.is_none_or(|(old, _)| score < old) && (priority == 0 || dry(w, p)) {
+                    if best.is_none_or(|(old, _)| score < old) {
                         best = Some((score, p));
                     }
                 }
             }
         }
         self.room_search += 9;
-        if let Some(((priority, _), p)) = best {
-            if self.visited.len() >= 24 {
-                self.visited.pop_front();
+        if let Some((_, p)) = best {
+            self.visit(p);
+            if let Some(step) = self.room_leg(s, w, p, dig) {
+                return Some(step);
             }
-            self.visited.push_back(p);
-            let mut step = travel(p);
-            step.1.set("allowBreak", dig);
-            if priority == 0 {
-                step.1.set("radius", 3.);
-            }
-            return Some(step);
         }
-        // Stay put until the first vertical survey finishes. Then yield to
-        // campaign exploration between scans, including on inaccessible sites.
-        (self.room_search < depth).then(observe)
+        (self.room_search < depth * 9).then(observe)
     }
 
     fn locate(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -1702,13 +1855,43 @@ impl Endgame {
                 let p = s.pos.add(delta.normalize().scale(delta.length().min(128.)));
                 return Some((
                     "baritone.goto".into(),
-                    Json::obj().with("x", p.x).with("z", p.z),
+                    Json::obj()
+                        .with("x", p.x)
+                        .with("z", p.z)
+                        .with("allowBreak", plan.b("allowBreak").unwrap_or(false))
+                        .with("allowPlace", plan.b("allowPlace").unwrap_or(false))
+                        .with("avoidHostiles", true),
                 ));
             }
             // Bearings give a column, never a room or depth. Let exploration
             // survey the area for actual frames before using more eyes.
             if self.triangulated {
-                return self.room(s, w, plan.b("allowBreak").unwrap_or(false));
+                let step = self.room(s, w, plan.b("allowBreak").unwrap_or(false));
+                // A shallow intersection can miss the entrance. After an
+                // empty surface survey allow one correction, preserving
+                // the full frame reserve. Do not throw from a tunnel.
+                if step.is_some()
+                    || self.resurveyed
+                    || s.count("ender_eye") <= 12
+                    || self.room_search == 0
+                    || !self.room_steps.is_empty()
+                    || !s.on_ground
+                    || s.in_lava
+                    || s.in_water
+                    || s.on_fire
+                    || s.vehicle.is_some()
+                    || !dry(w, s.feet())
+                    || !(2..=8).all(|dy| {
+                        w.block(s.feet().offset(0, dy, 0))
+                            .is_some_and(|b| b.is_air())
+                    })
+                {
+                    return step;
+                }
+                self.resurveyed = true;
+                self.triangulated = false;
+                self.destination = None;
+                self.room_search = 0;
             }
         }
         if self.triangulated || s.count("ender_eye") <= 12 {
@@ -2863,11 +3046,13 @@ mod tests {
 
     #[test]
     fn triangulation_surveys_actual_corridor_floor_before_descending() {
-        let s = player("overworld");
+        let mut s = player("overworld");
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
         let mut w = GridWorld::flat();
-        w.set(BlockPos::new(3, 38, 0), "mossy_stone_bricks");
-        w.set(BlockPos::new(3, 39, 0), "air");
-        w.set(BlockPos::new(3, 40, 0), "air");
+        let target = BlockPos::new(3, 39, 0);
+        w.set(target.down(), "mossy_stone_bricks");
+        w.set(target, "air");
+        w.set(target.up(), "air");
         for dig in [true, false] {
             let mut policy = Endgame {
                 destination: Some(s.pos),
@@ -2882,12 +3067,116 @@ mod tests {
                     continue;
                 }
                 assert_eq!(tool, "baritone.goto");
-                assert_eq!(args.i("y"), Some(39));
-                assert_eq!(args.b("allowBreak"), Some(dig));
+                assert_eq!(args.i("y"), Some(63));
+                assert_eq!(args.i("x"), Some(1));
+                assert_eq!(args.b("allowBreak"), Some(true));
+                assert_eq!(args.b("allowPlace"), Some(false));
+                assert_eq!(policy.room_target, Some(target));
                 found = true;
                 break;
             }
-            assert!(found);
+            assert_eq!(found, dig);
+        }
+    }
+
+    #[test]
+    fn shifted_sweep_finds_a_narrow_open_corridor_without_edits() {
+        let s = player("overworld");
+        let mut w = GridWorld::flat();
+        w.set(BlockPos::new(7, 63, 0), "cracked_stone_bricks");
+        let mut policy = Endgame {
+            destination: Some(s.pos),
+            triangulated: true,
+            ..Default::default()
+        };
+        for _ in 0..24 {
+            let (tool, args) = policy.next(&s, &w, &hint("locate")).unwrap();
+            if tool == "baritone.goto" {
+                assert_eq!(args.i("x"), Some(7));
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert!(policy.room_search > 9);
+                return;
+            }
+            assert_eq!(tool, "game.get_state");
+        }
+        panic!("missed an off-grid floor");
+    }
+
+    #[test]
+    fn interrupted_stair_rechecks_hazards_and_abandons_vanished_cue() {
+        let mut s = player("overworld");
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(12, 39, 0);
+        w.set(p.down(), "stone_bricks");
+        w.set(p, "air");
+        w.set(p.up(), "air");
+        let mut policy = Endgame {
+            destination: Some(s.pos),
+            triangulated: true,
+            ..Default::default()
+        };
+        let (_, args) = policy.room_leg(&s, &w, p, true).unwrap();
+        assert_eq!(args.i("x"), Some(1));
+        s.pos = Vec3::new(1.5, 63., 0.5);
+        w.set(s.feet(), "air");
+        w.set(BlockPos::new(3, 62, 0), "lava");
+        let (_, args) = policy.room(&s, &w, true).unwrap();
+        assert_eq!(args.i("x"), Some(1));
+        assert_eq!(args.i("z").unwrap().abs(), 1);
+        assert_eq!(args.i("y"), Some(62));
+        w.set(p.down(), "stone");
+        assert!(policy.room_leg(&s, &w, p, true).is_none());
+    }
+
+    #[test]
+    fn nearby_hidden_corridor_still_requires_a_real_connection() {
+        let mut s = player("overworld");
+        s.inventory.push(Some(Item::new("iron_pickaxe", 1)));
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(2, 64, 0);
+        w.set(p.down(), "stone_bricks");
+        for x in 1..=3 {
+            for z in -1..=1 {
+                if (x, z) != (2, 0) {
+                    for y in 64..=66 {
+                        w.set(BlockPos::new(x, y, z), "stone");
+                    }
+                }
+            }
+        }
+        let mut policy = Endgame::default();
+        assert!(policy.room_leg(&s, &w, p, false).is_none());
+        let (_, args) = policy.room_leg(&s, &w, p, true).unwrap();
+        assert_eq!(args.i("x"), Some(1));
+        assert_eq!(args.i("y"), Some(64));
+        assert_eq!(args.b("allowBreak"), Some(true));
+    }
+
+    #[test]
+    fn exhausted_survey_allows_one_correction_but_preserves_twelve_eyes() {
+        let w = GridWorld::flat();
+        for n in [12, 13] {
+            let mut s = player("overworld");
+            s.inventory[0].as_mut().unwrap().count = n;
+            let mut policy = Endgame {
+                destination: Some(s.pos),
+                triangulated: true,
+                room_search: 2000,
+                ..Default::default()
+            };
+            let step = policy.next(&s, &w, &hint("locate"));
+            assert_eq!(
+                step.map(|v| v.0),
+                (n == 13).then(|| "player.use_item".to_owned())
+            );
+            if n == 13 {
+                policy.flight = None;
+                policy.triangulated = true;
+                policy.destination = Some(s.pos);
+                policy.room_search = 2000;
+                assert!(policy.next(&s, &w, &hint("locate")).is_none());
+            }
         }
     }
 }
