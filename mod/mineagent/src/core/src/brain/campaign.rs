@@ -5,6 +5,28 @@ use super::*;
 mod stronghold;
 #[path = "detour.rs"]
 mod detour;
+
+// A repeated planning handoff from one gravel pit is not a new lake
+// survey. Keep a separate bound for a genuinely immobile player.
+#[derive(Default)]
+struct LakeRecovery {
+    origin: Option<BlockPos>,
+    retries: u8,
+    charged: bool,
+}
+
+impl LakeRecovery {
+    const LIMIT: u8 = 8;
+
+    fn revisit(&mut self, p: BlockPos) {
+        if self.origin.is_some_and(|q| p.y == q.y && p.dist_sqr(q) < 4) {
+            self.retries = self.retries.saturating_add(1);
+        } else {
+            *self = Self { origin: Some(p), ..Default::default() };
+        }
+    }
+}
+
 pub(super) struct Campaign {
     stages: Vec<Json>,
     index: usize,
@@ -59,6 +81,7 @@ pub(super) struct Campaign {
     speedcast: crate::speedcast::Speedcast,
     cast_after: u64,
     lake_legs: u32,
+    lake_recovery: LakeRecovery,
     ore_surveys: Vec<BlockPos>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
@@ -68,9 +91,10 @@ impl Campaign {
     fn survey_lakes(&self, args: &Json) -> bool {
         let budget = args.i("lakeSearchLegs").unwrap_or(48) as u32;
         args.b("surveyLakes") != Some(false) && args.b("explore") != Some(false)
-            && self.lake_legs < budget
+            && self.lake_legs < budget && self.lake_recovery.retries < LakeRecovery::LIMIT
     }
     fn reset_stage_routes(&mut self) {
+        self.lake_recovery = Default::default();
         self.detour = Default::default();
         self.barter = Default::default();
         self.bastion = Default::default();
@@ -114,6 +138,7 @@ impl Campaign {
             .with("steps", self.steps)
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
+            .with("lakeStalls", self.lake_recovery.retries)
             .with("reclaim", self.reclaim.report())
             .with("stronghold", self.endgame.stronghold_report())
             .with("stage", self.index)
@@ -281,6 +306,7 @@ impl Brain {
             speedcast: Default::default(),
             cast_after: 0,
             lake_legs: 0,
+            lake_recovery: Default::default(),
             ore_surveys: Vec::new(),
             last_survey: None,
             stationary_surveys: 0,
@@ -1181,7 +1207,21 @@ impl Brain {
         };
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
-        let seek_lake = next.b("seekLake") == Some(true);
+        let seek_lake = next.b("seekLake") == Some(true) && next.s("kind") == Some("scout")
+            && matches!(stage.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
+            && matches!(ids.as_slice(), ["gravel" | "water" | "lava"])
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+        if seek_lake {
+            c.lake_recovery.revisit(origin);
+            if !c.survey_lakes(stage) {
+                c.last.set("strategy", "lake_search_exhausted");
+                c.phase = "retrying";
+                return;
+            }
+        }
+        let recover_lake = seek_lake && c.lake_recovery.retries >= 2
+            && allow_break && stage.b("freshWorld") == Some(true)
+            && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire;
         let seek_bank = ids.contains(&"obsidian") && (ids.contains(&"water") || ids.contains(&"lava"));
         // In deserts seek unexplored surface routes until an actual trunk
         // enters survey range. Never mine blindly into the side of a dune.
@@ -1251,6 +1291,13 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
+            } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
+                && let Some(p) = approach_ascent(s, w, c.heading)
+            {
+                // A gravel pocket may be open overhead yet too narrow for
+                // a surface leg. Walk off loose footing to a verified tread.
+                goal = Goal::Block(p);
+                strategy = "reach_return_step";
             } else if food_search && exit.is_none() && !buried(w, origin)
                 && let Some(p) = c.forage.field_waypoint(s,w)
             {
@@ -1288,12 +1335,15 @@ impl Brain {
                     goal = Goal::Block(m.to);
                     return_step = Some(m);
                     strategy = "cut_return_step";
+                } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
+                    && let Some(m) = lateral_escape(s, w)
+                {
+                    goal = Goal::Block(m.to);
+                    return_step = Some(m);
+                    strategy = "cut_return_step";
                 } else {
                     // Unknown, enclosed or swimming: do not chase a random XZ
                     // bearing. Reassess after the normal campaign backoff.
-                    if seek_lake && c.stationary_surveys >= 2 {
-                        c.lake_legs = c.lake_legs.saturating_add(1);
-                    }
                     c.last.set("strategy", "no_dry_forage_route");
                     c.phase = "retrying";
                     return;
@@ -1341,7 +1391,10 @@ impl Brain {
             strategy = action;
         }
         // Digging back to daylight isn't a failed survey of a lake.
-        if seek_lake && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel") {
+        if seek_lake && !c.lake_recovery.charged
+            && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel")
+        {
+            c.lake_recovery.charged = true;
             c.lake_legs = c.lake_legs.saturating_add(1);
         }
         if strategy == "change_bearing" {
@@ -1354,7 +1407,7 @@ impl Brain {
             Goal::YLevel(y) => c.last.set("targetY", y),
             _ => {}
         }
-        let precision = ((food_search
+        let precision = ((food_search || seek_lake
             || ids.iter().any(|v| v.ends_with("_log"))
             || ids.contains(&"water")
             || ids.contains(&"lava"))
@@ -2234,6 +2287,104 @@ mod tests {
         w.set(s.feet().offset(3,1,0), "stone");
         assert!(b.mission_escape(&s, &w).is_none());
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn lake_budget_counts_distinct_searches_but_not_interrupted_foraging() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("lakeSearchLegs", 2);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let water = Json::obj()
+            .with("kind", "scout")
+            .with("seekLake", true)
+            .with("lookFor", vec!["water"]);
+        c.last = Json::obj();
+        b.scout(&mut c, &s, &w, &stage, &water);
+        assert_eq!(c.last.s("strategy"), Some("surface_forage"));
+        assert_eq!(c.lake_legs, 1);
+        for _ in 0..3 {
+            b.scout(&mut c, &s, &w, &stage, &water);
+        }
+        assert_eq!(c.lake_legs, 1);
+        assert_eq!(c.lake_recovery.retries, 3);
+        let food = water.clone().with("kind", "forage");
+        for _ in 0..10 {
+            b.scout(&mut c, &s, &w, &stage, &food);
+        }
+        assert_eq!(c.lake_recovery.retries, 3);
+        assert_eq!(c.lake_legs, 1);
+        assert!(c.survey_lakes(&stage));
+        s.pos.x += 10.;
+        b.scout(&mut c, &s, &w, &stage, &water);
+        assert_eq!(c.lake_legs, 2);
+        assert_eq!(c.lake_recovery.retries, 0);
+        assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn stalled_lake_search_leaves_an_open_gravel_pocket_on_foot() {
+        // The fresh-world run stalled at this elevation after gathering
+        // flint. A narrow pocket may have sky above but no long dry walk.
+        let mut sim = soil_lane(5);
+        let p = BlockPos::new(0, 58, 0);
+        let tread = p.offset(1, 0, 0);
+        sim.pos = p.bottom_center();
+        sim.world.set(p.down(), "gravel");
+        for dy in 0..=7 {
+            sim.world.set(p.offset(0, dy, 0), "air");
+        }
+        sim.world.set(tread, "air");
+        sim.world.set(tread.up(), "air");
+        let s = sim.snapshot();
+        let mut b = Brain::new("qa", "session".into());
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &sim.world, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 37;
+        let water = Json::obj()
+            .with("kind", "scout")
+            .with("seekLake", true)
+            .with("lookFor", vec!["water"]);
+        for _ in 0..3 {
+            c.last = Json::obj();
+            b.scout(&mut c, &s, &sim.world, &stage, &water);
+        }
+        assert_eq!(c.last.s("strategy"), Some("reach_return_step"));
+        assert_eq!(b.nav.goal, Some(Goal::Block(tread)));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+        assert_eq!(c.lake_legs, 37);
+        assert!(c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn enclosed_lake_search_falls_back_without_charging_retries() {
+        let (mut b, s, mut w) = fixture();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for y in 0..=3 {
+                w.set(s.feet().offset(x, y, z), "bedrock");
+            }
+        }
+        let stage = goal("credits").with("freshWorld", true).with("allowBreak", false);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 37;
+        let water = Json::obj()
+            .with("kind", "scout")
+            .with("seekLake", true)
+            .with("lookFor", vec!["water"]);
+        for _ in 0..=LakeRecovery::LIMIT {
+            c.last = Json::obj();
+            b.scout(&mut c, &s, &w, &stage, &water);
+        }
+        assert_eq!(c.last.s("strategy"), Some("lake_search_exhausted"));
+        assert_eq!(c.lake_legs, 37);
+        assert!(!c.survey_lakes(&stage));
+        assert!(b.nav_task.is_none());
+        // Respawning clears the local trap, not the stage's exploration bill.
+        c.reset_stage_routes();
+        assert_eq!(c.lake_legs, 37);
+        assert!(c.survey_lakes(&stage));
     }
 
     #[test]
