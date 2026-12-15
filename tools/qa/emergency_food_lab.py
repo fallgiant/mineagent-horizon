@@ -166,12 +166,20 @@ def trial(proc, epoch, cancelled):
     # Observation only until the first gain. No commands, movement, item
     # injection, forced target selection, healing or cleanup during the run.
     deadline = time.monotonic()+45
+    pickup_count = gain_tick = None
     while time.monotonic() < deadline:
         row = observe(proc, epoch, cancelled, True)
         rows.append(row)
         emit("sample", **row)
+        count = row["inventory"].get("mutton", 0)
+        if pickup_count is None and count:
+            pickup_count = count
         if row["food"] > 10:
-            break
+            # Food and inventory updates can arrive in adjacent packets.
+            if gain_tick is None:
+                gain_tick = row["tick"]
+            if count != pickup_count or row["tick"] - gain_tick >= 10:
+                break
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still active")
     page = mq.call("agent.wait", after=rows[0]["cursor"], all=True, limit=128)
     proof = verify(rows, page, epoch)

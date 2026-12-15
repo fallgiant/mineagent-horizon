@@ -56,6 +56,7 @@ class Evidence(unittest.TestCase):
     def test_no_fixture_commands_while_campaign_active_and_server_can_reject(self):
         for denied in (None, "qa_dealt", "qa_meals", "qa_sheep"):
             rows, page = example()
+            rows.insert(-1, dict(rows[1], tick=126, food=12))
             active = False
             commands = []
 
