@@ -521,8 +521,7 @@ impl Cycle {
     // contiguous inner-ring tile only. Never attack fire, cross the rim,
     // replace terrain, or assume a bed at the new site belongs to us.
     fn alternate(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> Option<Site> {
-        if site.corner()
-            || self.spent?.foot != site.foot
+        if self.spent?.foot != site.foot
             || self.shifts >= 2
             || s.tick.saturating_sub(self.use_tick) > 60
             || ![site.foot, site.head]
@@ -530,6 +529,23 @@ impl Cycle {
                 .all(|p| w.block(p).is_some_and(|b| b.is_air() || b.id == "fire"))
         {
             return None;
+        }
+        if site.corner() {
+            // Mirror across the pillar while staying on the same inner
+            // tile. Re-align to the new edge before issuing any click.
+            let tangent = site.tangent();
+            let shift = |p: BlockPos| p.offset(-4 * tangent.x as i32, 0, -4 * tangent.z as i32);
+            let other = Site {
+                foot: shift(site.foot),
+                head: shift(site.head),
+                ..site
+            };
+            return (other.clear(w)
+                && Self::safe_site(s, w, other)
+                && !s.entities.iter().any(|e| {
+                    e.alive && e.aabb().intersects(&Aabb::entity(other.target(), 1., 1.8))
+                }))
+            .then_some(other);
         }
         let dx = site.foot.x - site.stand.x;
         let dz = site.foot.z - site.stand.z;
@@ -881,7 +897,12 @@ impl Cycle {
             if let Some(to) = self.alternate(s, w, site) {
                 self.status = Some("sidestep");
                 self.shifts += 1;
-                self.sidestep = Some((site, s.tick));
+                if site.corner() {
+                    self.status = Some("mirror_corner");
+                    self.centers = 0;
+                } else {
+                    self.sidestep = Some((site, s.tick));
+                }
                 self.site = Some(to);
                 self.spent = None;
                 return Some(hold());
@@ -1686,5 +1707,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn corner_fire_recovery_keeps_the_player_on_one_verified_tile() {
+        let (mut s, _, _) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(1, 62, 0),
+            foot: BlockPos::new(-2, 63, 2),
+            head: BlockPos::new(-3, 63, 2),
+            facing: "west",
+        };
+        s.pos = site.target();
+        let mut c = Cycle {
+            use_tick: s.tick,
+            ..Default::default()
+        };
+        w.set(site.foot, "fire");
+        assert!(c.alternate(&s, &w, site).is_none());
+        c.spent = Some(site);
+        let other = c.alternate(&s, &w, site).unwrap();
+        assert_eq!(other.stand, site.stand);
+        assert_eq!(other.head, BlockPos::new(-3, 63, -2));
+        assert_eq!(other.target().block(), site.stand);
+        w.set(other.head, "end_stone");
+        assert!(c.alternate(&s, &w, site).is_none());
+        w.set(other.head, "air");
+        w.set(site.foot, "red_bed");
+        assert!(c.alternate(&s, &w, site).is_none());
     }
 }
