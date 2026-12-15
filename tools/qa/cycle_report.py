@@ -104,6 +104,7 @@ def analyze(rows):
     trace = proof["tracking"] or {}
     return dict(diagnosticOnly=True, supplied=True, creditsEligible=False, suite=proof["suite"],
                 state=state, route=route, corroboratedOutcome=won, verifierOutcome=proof["verifierOutcome"],
+                recordedOutcome=proof["recordedOutcome"], legacyVerdict=proof["legacyVerdict"],
                 nativeHitWindow=phase, lastSeconds=times[-1], stoppedEarly=result.get("stoppedEarly", False),
                 failure=failure or ("death" if dead else campaign.get("phase") if state == "failed" else None),
                 native={k: best.get(k) for k in ("status", "placed", "uses", "confirmed", "beforePerch",

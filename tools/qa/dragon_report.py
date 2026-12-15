@@ -12,7 +12,8 @@ Inventory decreases are not proof of a hit. Health changes are sampled net
 deltas, not damage attribution. The optional faster witness uses game ticks
 without converting to wall time. Add --replay to compare a completed log
 to the live verifier and list missing evidence. No save files are accessed.
-Only a matching recorded wrapper verdict can corroborate a supplied win.
+Corroboration requires both the recorded saved-world audit and the matching
+wrapper verdict. Older ordinary wins without an audit remain legacy records.
 An early null dragon is normal until tracking begins. A live dragon leaving
 tracking range, zero player HP or a dragon dying animation cannot prove a win.
 """
@@ -108,6 +109,13 @@ def repeated_goals(samples):
     for goal, start, end in windows(samples,"seconds",GAP,destination):
         seen.setdefault(goal,[]).append(start["seconds"])
     return [dict(goal=list(k),started=v) for k,v in seen.items() if len(v)>1]
+
+
+def legacy_end_verdict(events):
+    verdict = events.get("verdict", {})
+    return (verdict.get("outcome") == "supplied_end_win" and verdict.get("passed") is True
+            and "saveAuditRequired" not in verdict
+            and not any(k in events for k in ("end_audit", "minimal_audit", "cycle_audit")))
 
 
 def summarize(rows):
@@ -225,7 +233,9 @@ def summarize(rows):
                 elapsedSeconds=result.get("seconds",before["seconds"]), lastScreen=before["screen"],
                 campaignPhase=campaign.get("phase",before.get("phase")), sampleGaps=gaps,
                 recorded=dict(result=result.get("ok"),restorationObserved="restored" in events,
-                              outcome=events.get("cycle_audit",{}).get("outcome"),verdict=events.get("verdict",{}).get("passed")),
+                              outcome=events.get("cycle_audit",{}).get("outcome"),
+                              legacyVerdict=legacy_end_verdict(events),
+                              verdict=events.get("verdict",{}).get("passed")),
                 route=dict(firstSeconds=marks, horizontalBlocks=horizontal, outwardBlocks=retreat,
                            closest=dict(distance=radius(lowest),seconds=lowest["seconds"],pos=lowest["pos"]),
                            longest=longest, actionSeconds=by_action, repeatedGoals=repeated_goals(samples)),
@@ -281,7 +291,9 @@ def replay(rows, partial=False):
     result = events.get("result",{})
     campaign = result.get("campaign",{})
     server = events.get("server_check",{})
-    saved = events.get("cycle_audit",{})
+    minimal = header.get("minimalKit") is True
+    audit = "cycle_audit" if cycle else "minimal_audit" if minimal else "end_audit"
+    saved = events.get(audit,{})
     verdict = events.get("verdict",{})
     restored = events.get("restored",{})
     damage = restored.get("serverDamage")
@@ -299,7 +311,8 @@ def replay(rows, partial=False):
     core = list(rows)
     if core[-1]["event"]=="verdict":
         core.pop()
-    if cycle and core and core[-1]["event"]=="cycle_audit":
+    audit_at_exit = bool(core and core[-1]["event"] == audit)
+    if audit_at_exit:
         core.pop()
     try:
         raw = dimension_lab.verify(core,suite,header["epoch"])
@@ -315,7 +328,12 @@ def replay(rows, partial=False):
         suppliedResult=result.get("ok") is True,
         noDeathScreen=not any(r.get("screen")=="dead" for r in samples),
         restoredOverworld=restored.get("dimension")==dimension_lab.OVERWORLD,
-        childOutcome=raw in (("zero_cycle","one_cycle") if cycle else ("supplied_end_win",)),
+        childOutcome=raw in (("zero_cycle","one_cycle") if cycle else
+                             ("supplied_minimal_end_win",) if minimal else ("supplied_end_win",)),
+        savedDragonKill=saved.get("dragonKilled") is True,
+        savedCredits=saved.get("seenCredits") is True,
+        savedAuditAtExit=audit_at_exit,
+        matchingKit=verdict.get("minimalKit", False) is minimal,
         wrapperVerdict=rows[-1]["event"]=="verdict" and verdict.get("passed") is True
                        and bool(verdict.get("version")) and verdict.get("outcome")==raw and raw is not None)
     if cycle:
@@ -326,8 +344,6 @@ def replay(rows, partial=False):
             noObservedCapClearance=not counts["cleared_cap"] and result.get("clearedCaps")==[],
             tenServerCrystals=server.get("crystals")==["Test passed. Count: 10"],
             serverBossAbsent=server.get("absent")==["Test passed"],
-            savedDragonKill=saved.get("dragonKilled") is True,
-            savedCredits=saved.get("seenCredits") is True,
             auditMatches=raw is not None and saved.get("outcome")==raw)
     missing = [k for k,v in milestones.items() if not v]
     return dict(diagnosticOnly=True,supplied=True,creditsEligible=False,suite=suite,
@@ -335,6 +351,7 @@ def replay(rows, partial=False):
                 playerDeathScreen=any(r.get("screen")=="dead" for r in samples),
                 clearedCaps=result.get("clearedCaps"),serverCrystalReceipt=server.get("crystals"),
                 tracking=witness, verifierOutcome=raw, recordedOutcome=verdict.get("outcome"),
+                legacyVerdict=legacy_end_verdict(events),
                 corroboratedSuppliedWin=raw if not missing else None,
                 milestones=milestones,unverified=missing,serverDamage=damage)
 

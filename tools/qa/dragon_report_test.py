@@ -110,6 +110,7 @@ def wrapper(cycle="one_cycle"):
         rows.append(dict(event="cycle_audit",outcome=cycle,dragonKilled=True,seenCredits=True))
     else:
         rows=evidence("end")
+        rows.append(dict(event="end_audit",dragonKilled=True,seenCredits=True))
     rows.append(dict(event="verdict",outcome=cycle,passed=True,version="test"))
     return [dict(row,supplied=True,creditsEligible=False,epoch="session",instance="mineagent-lab-3",suite=suite)
             for row in rows]
@@ -142,6 +143,36 @@ class Replay(unittest.TestCase):
                 self.assertEqual(t["leadingNulls"],1)
                 self.assertEqual(len(t["observedPairs"]),2)
                 self.assertEqual(t["lethalObservation"],"boss_zero_hp" if mode=="one_cycle" else "boss_dying_flight")
+
+    def test_conventional_audit_is_mandatory_and_legacy_remains_readable(self):
+        rows = wrapper("supplied_end_win")
+        rows.pop(-2)
+        r = report.replay(rows)
+        self.assertTrue(r["legacyVerdict"])
+        self.assertIsNone(r["corroboratedSuppliedWin"])
+        self.assertEqual(r["recordedOutcome"], "supplied_end_win")
+        rows[-1]["saveAuditRequired"] = True
+        self.assertFalse(report.replay(rows)["legacyVerdict"])
+        for delta in ({"dragonKilled":1}, {"seenCredits":False}, {"event":"cycle_audit"},
+                      {"event":"minimal_audit"}, {"epoch":"other"}):
+            rows = wrapper("supplied_end_win")
+            rows[-2].update(delta)
+            self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+        rows = wrapper("supplied_end_win")
+        rows[-2], rows[-3] = rows[-3], rows[-2]
+        self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+
+    def test_minimal_kit_has_a_distinct_saved_receipt(self):
+        from dimension_lab_test import minimal_rows
+        rows = wrapper("supplied_end_win")
+        for row, data in zip(rows, minimal_rows()):
+            row.update(data)
+        rows[-1].update(outcome="supplied_minimal_end_win", minimalKit=True)
+        self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+        rows[-2]["event"] = "minimal_audit"
+        self.assertEqual(report.replay(rows)["corroboratedSuppliedWin"], "supplied_minimal_end_win")
+        rows[-1]["minimalKit"] = False
+        self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
 
     def test_kill_without_win_and_dead_player(self):
         rows=wrapper()

@@ -17,7 +17,8 @@ Compare like kits only. This is a modeled loadout, not a measured fresh arrival.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
 Add --stop-failed-cycle to end failed attempts after collecting window evidence.
 Cycle requires all ten crystals after the win plus persisted fight evidence.
-End requires the supplied encounter's audited win. Only the final verdict after
+All End kits require a clean initial save and persisted kill and credits on exit.
+Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
 """
 import argparse
@@ -295,7 +296,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
             tempfile.TemporaryDirectory(prefix="dim-", dir="/tmp") as tmp:
         game, runtime = Path(home), Path(tmp)
         course.copy_world(game)
-        if suite == "cycle" or minimal_kit:
+        if suite in ("cycle", "end"):
             saved_cycle(game, False)
         check(not cancelled(), "Interrupted")
         # course.launch and wait_course use NAME. SOURCE stays pinned to lab 2.
@@ -312,8 +313,9 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
-            if minimal_kit:
-                emit(dict(event="minimal_audit", **saved_cycle(game, True)), suite, epoch)
+            if suite == "end":
+                audit = "minimal_audit" if minimal_kit else "end_audit"
+                emit(dict(event=audit, **saved_cycle(game, True)), suite, epoch)
             if suite == "cycle":
                 save = saved_cycle(game, True)
                 emit(dict(event="cycle_audit", outcome=outcome, **save), suite, epoch)
@@ -321,6 +323,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
         finally:
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
+              **({"saveAuditRequired": True} if suite == "end" else {}),
               **({"minimalKit": True} if minimal_kit else {}),
               **({"ironKit": True} if iron_kit else {})), suite, epoch)
 

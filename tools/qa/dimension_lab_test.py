@@ -410,10 +410,26 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"crystal_clearance"):
                 self.simulate("cycle",events=rows)
 
+    def test_end_saved_facts_before_launch_and_after_clean_shutdown(self):
+        with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)) as audit:
+            result = self.simulate("end")
+            self.assertEqual([call.args[1] for call in audit.call_args_list], [False, True])
+            self.assertEqual(result[-2]["event"], "end_audit")
+            self.assertTrue(result[-2]["dragonKilled"] and result[-2]["seenCredits"])
+            self.assertIs(result[-1]["saveAuditRequired"], True)
+            audit.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "Unclean shutdown"):
+                self.simulate("end", exit_code=1)
+            self.assertEqual([c.args[1] for c in audit.call_args_list], [False])
+        with patch.object(lab, "saved_cycle", side_effect=[{}, RuntimeError("Missing saved credits")]):
+            with self.assertRaisesRegex(RuntimeError, "Missing saved credits"):
+                self.simulate("end")
+
     def test_disposable_runs(self):
         for suite, outcome in dict(blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
                                    end="supplied_end_win").items():
-            rows = self.simulate(suite)
+            with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)):
+                rows = self.simulate(suite)
             self.assertTrue(all(r["supplied"] and not r["creditsEligible"] and r["suite"] == suite
                                 for r in rows))
             self.assertEqual(rows[-1]["outcome"], outcome)
@@ -431,7 +447,7 @@ class DimensionTests(unittest.TestCase):
 
     def test_failure_cleanup(self):
         for kwargs in (dict(code=1), dict(tail=b"{"), dict(cancel=True), dict(exit_code=1)):
-            with self.assertRaises(RuntimeError):
+            with patch.object(lab, "saved_cycle", return_value={}), self.assertRaises(RuntimeError):
                 self.simulate("end", **kwargs)
 
     def test_extended_ordinary_end_passes_duration_and_waits_for_receipts(self):

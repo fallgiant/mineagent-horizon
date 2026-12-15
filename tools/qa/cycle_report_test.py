@@ -34,6 +34,15 @@ class CycleSummary(unittest.TestCase):
             rows[-1]["passed"] = False
             self.assertIsNone(analyze(rows)["corroboratedOutcome"])
 
+    def test_legacy_end_pass_is_visible_but_not_corroborated(self):
+        rows = fixture("supplied_end_win")
+        rows.pop(-2)
+        result = analyze(rows)
+        self.assertTrue(result["legacyVerdict"])
+        self.assertEqual(result["recordedOutcome"], "supplied_end_win")
+        self.assertEqual(result["state"], "unverified")
+        self.assertIsNone(result["corroboratedOutcome"])
+
     def test_failed_attempt_preserves_native_progress_through_death(self):
         rows = fixture()
         rows[1].update(dragonCycle=dict(uses=2, confirmed=2, placed=2, firstPerch=1, beforePerch=1))
