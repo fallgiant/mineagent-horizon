@@ -1,0 +1,12 @@
+{"event":"campaign","seconds":4.9,"steps":1,"position":[-34,76,-51],"phase":"gathering","strategy":null,"health":20.0,"gravel":null,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":13.52,"steps":2,"position":[-39,72,-51],"phase":"gathering","strategy":null,"health":20.0,"gravel":null,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":17.18,"steps":2,"position":[-39,74,-53],"phase":"checking_pickup","strategy":null,"health":20.0,"gravel":1,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":18.52,"steps":3,"position":[-39,74,-53],"phase":"gathering","strategy":null,"health":20.0,"gravel":1,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":22.33,"steps":3,"position":[-39,75,-54],"phase":"checking_pickup","strategy":null,"health":20.0,"gravel":2,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":23.67,"steps":4,"position":[-39,75,-54],"phase":"gathering","strategy":null,"health":20.0,"gravel":2,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":27.45,"steps":4,"position":[-39,76,-55],"phase":"checking_pickup","strategy":null,"health":20.0,"gravel":3,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":28.76,"steps":5,"position":[-39,76,-55],"phase":"gathering","strategy":null,"health":20.0,"gravel":3,"flint":null,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":31.22,"steps":5,"position":[-39,76,-55],"phase":"packing","strategy":null,"health":20.0,"gravel":3,"flint":1,"igniter":null,"lakeLegs":0}
+{"event":"campaign","seconds":32.57,"steps":6,"position":[-39,77,-55],"phase":"exploring","strategy":"leave_stone_stair","health":20.0,"gravel":3,"flint":null,"igniter":1,"lakeLegs":0}
+{"event":"campaign","seconds":42.49,"steps":6,"position":[-37,94,-68],"phase":"packing","strategy":"leave_stone_stair","health":20.0,"gravel":3,"flint":null,"igniter":1,"lakeLegs":0}
+{"event":"campaign","seconds":43.82,"steps":6,"position":[-37,94,-68],"phase":"exploring","strategy":"surface_forage","health":20.0,"gravel":3,"flint":null,"igniter":1,"lakeLegs":1}
