@@ -787,6 +787,8 @@ pub struct Endgame {
     sight_survey: bool,
     sight_corridor: bool,
     room_branches: Vec<BlockPos>,
+    roof_edge: Option<(u64, crate::path::Move)>,
+    roof_steps: u8,
     room_steps: Vec<BlockPos>,
     // Keep the return treads for loop checks without spending the room
     // survey's excavation allowance on the separate ocean approach.
@@ -1301,7 +1303,8 @@ impl Endgame {
         self.survey.report(
             self.destination.filter(|_| self.triangulated),
             self.flight.as_ref(),
-        ).with("ocean", self.ocean_report())
+        ).with("ocean", self.ocean_report()).with("roofSteps", self.roof_steps as u32)
+            .with("roofTarget", self.roof_edge.as_ref().map(|(_, m)| m.to.arr()))
     }
 
     pub(crate) fn tracking_stronghold(&self) -> bool {
@@ -1311,7 +1314,7 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty())
+        if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty() || self.roof_edge.is_some())
             && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
         {
@@ -1319,6 +1322,8 @@ impl Endgame {
             self.landing = None;
             self.room_steps.clear();
             self.room_branches.clear();
+            self.roof_edge = None;
+            self.roof_steps = 0;
             self.ocean_cuts = 0;
         }
         if !s.in_world || s.dead || !s.pos.is_finite() {
@@ -2063,6 +2068,87 @@ impl Endgame {
         None
     }
 
+    // A confirmed downward cut can expose the top of a stronghold.
+    // Underfoot masonry is evidence of a structure, not a walkable room.
+    // Take one reversible edge at a time, only from the last actual landing.
+    fn roof_step(&mut self, s: &Snapshot, w: &dyn BlockView, first: bool) -> Option<Step> {
+        use crate::path::{MoveKind, PathContext};
+        let f = s.feet();
+        let prev = *self.room_steps.last()?;
+        let brick = |id: &str| matches!(id, "stone_bricks" | "cracked_stone_bricks" | "mossy_stone_bricks");
+        if self.roof_steps >= 6 || self.room_search >= 192 || self.survey.rays.is_empty()
+            || !self.sight_corridor || s.creative || !s.on_ground || s.dead || s.in_water
+            || s.in_lava || s.on_fire || s.vehicle.is_some() || s.health < 16. || s.food < 12
+            || !dry(w, f) || !dry(w, prev)
+            || prev.y > f.y && !w.block(f.up().up()).is_some_and(|b| b.is_air())
+            || (prev.x - f.x).abs() + (prev.z - f.z).abs() != 1
+            || !(0..=1).contains(&(prev.y - f.y))
+            || !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
+                && it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n > 6))
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+                && e.pos.distance_sqr(s.pos) < 64.)
+        { return None; }
+        if let Some((_, last)) = &self.roof_edge {
+            if last.to != f || last.from != prev { return None; }
+        } else if !first || self.roof_steps != 0 || prev.y != f.y + 1
+            || !w.block(f.down()).is_some_and(|b| brick(&b.id))
+            || !stronghold_visible(s, w, f.down())
+        { return None; }
+
+        // Leave actual galleries, doors and frames to their controllers.
+        // A two-block sightline may be absent at a tight junction.
+        let mut open = 0;
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let q = f.offset(dx,0,dz);
+            if q != prev && dry(w,q) && Self::room_cue(w,q).is_some()
+                && stronghold_visible(s,w,q.down()) { open += 1; }
+        }
+        if open >= 2 { return None; }
+        let cost = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s,b);
+        let mut ctx = PathContext::new(w,&cost);
+        ctx.allow_break = true;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = false;
+        ctx.allow_sprint = false;
+        ctx.max_fall = 1;
+        let mut choices = Vec::new();
+        ctx.neighbours(f, &mut choices);
+        let m = choices.into_iter().filter(|m| {
+            let q = m.to;
+            let down = m.kind == MoveKind::Descend && q.y == f.y - 1;
+            (down || m.kind == MoveKind::Traverse && q.y == f.y && !m.breaks.is_empty())
+                && (q.x - f.x).abs() + (q.z - f.z).abs() == 1 && m.place.is_none()
+                && !self.room_steps.iter().any(|v| v.x == q.x && v.z == q.z && v.y.abs_diff(q.y) <= 4)
+                && w.block(q.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
+                    && b.fluid == Fluid::None && !b.id.starts_with("infested_"))
+                && m.breaks.iter().all(|&p| p.x == q.x && p.z == q.z && p.y >= q.y
+                    && w.block(p).is_some_and(|b| !b.falls && !b.avoid_break && (brick(&b.id)
+                        || matches!(b.id.as_str(), "stone" | "deepslate" | "andesite" | "diorite"
+                            | "granite" | "tuff" | "calcite" | "dirt"))))
+                && (m.breaks.is_empty() || m.breaks.iter().any(|&p| stronghold_visible(s,w,p)))
+                && (-1..=2).all(|dy| [(0,0),(1,0),(-1,0),(0,1),(0,-1)].iter().all(|&(x,z)|
+                    w.block(q.offset(x,dy,z)).is_some_and(|b| !b.dangerous && b.fluid == Fluid::None
+                        && !b.climbable && !matches!(b.id.as_str(), "end_portal" | "end_portal_frame"
+                            | "nether_portal" | "spawner" | "lava" | "water"))))
+        }).min_by_key(|m| (m.to.y, m.breaks.len(),
+            m.to.x - f.x != f.x - prev.x || m.to.z - f.z != f.z - prev.z))?;
+        let mut step = travel(m.to);
+        step.1.set("allowBreak", !m.breaks.is_empty());
+        step.1.set("allowSprint", false);
+        step.1.set("oceanCut", true);
+        self.room_steps.push(f);
+        self.visit(f);
+        self.roof_steps += 1;
+        self.roof_edge = Some((s.tick, m));
+        Some(step)
+    }
+
+    pub(crate) fn roof_move(&self, s: &Snapshot, target: BlockPos) -> Option<crate::path::Move> {
+        let (tick, m) = self.roof_edge.as_ref()?;
+        (*tick == s.tick && m.from == s.feet() && m.to == target).then(|| m.clone())
+    }
+
     // With sightLimitedStronghold the estimate controls only horizontal
     // alignment. A direction one level down is not a prediction of a room.
     // Loaded terrain still vetoes unsafe cuts and unreachable walk orders.
@@ -2343,7 +2429,14 @@ impl Endgame {
             // survey the area for actual frames before using more eyes.
             if self.triangulated {
                 if self.sight_survey {
-                    return self.sight_room(s, w, plan.b("allowBreak") == Some(true));
+                    let first = !self.sight_corridor;
+                    let dig = plan.b("allowBreak") == Some(true);
+                    let step = self.sight_room(s, w, dig);
+                    if step.is_none() && dig && plan.b("freshWorld") == Some(true) {
+                        return self.roof_step(s, w, first);
+                    }
+                    if step.is_some() { self.roof_edge = None; }
+                    return step;
                 }
                 let step = self.room(s, w, plan.b("allowBreak").unwrap_or(false));
                 // A shallow intersection can miss the entrance. After an
@@ -2444,6 +2537,8 @@ impl Endgame {
             self.room_target = None;
             self.room_steps.clear();
             self.room_branches.clear();
+            self.roof_edge = None;
+            self.roof_steps = 0;
             self.ocean_cuts = 0;
             self.ocean = None;
             self.landing = None;
@@ -3993,6 +4088,85 @@ mod tests {
             survey: Survey::with_test_ray(s.pos),
             ..Default::default()
         }
+    }
+
+    fn roof_landing() -> (Snapshot, GridWorld, Endgame, Json) {
+        let mut s = player("overworld");
+        s.pos = Vec3::new(0.5, 40., 0.5);
+        s.inventory.push(Some(Item::new("diamond_pickaxe", 1)));
+        let f = s.feet();
+        let prev = f.offset(0,1,-1);
+        let mut w = GridWorld::flat();
+        // Translated roof cross-section. Thin ceiling over a deep unsupported
+        // drop on both sides. Only the double-thick edge can take a step.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                w.set(f.offset(x,-1,z), "stone_bricks");
+                w.set(f.offset(x,-2,z), if z >= 1 { "stone_bricks" } else { "air" });
+            }
+        }
+        w.set(f.offset(0,-1,1), "mossy_stone_bricks");
+        w.set(f.offset(1,-1,1), "infested_stone_bricks");
+        for dy in 0..=2 {
+            w.set(f.offset(0,dy,0), "air");
+            w.set(prev.offset(0,dy,0), "air");
+            w.set(f.offset(0,dy,2), "stone_bricks");
+        }
+        // The unobserved gallery is a test fixture, not a target hint.
+        for z in 2..=7 {
+            w.set(f.offset(0,-3,z), "stone_bricks");
+            if z > 2 {
+                for h in -2..=0 { w.set(f.offset(0,h,z), "air"); }
+            }
+        }
+        let mut policy = sight_policy(&s);
+        policy.room_steps.push(prev);
+        let plan = hint("locate").with("sightLimitedStronghold",true)
+            .with("freshWorld",true).with("allowBreak",true);
+        (s,w,policy,plan)
+    }
+
+    #[test]
+    fn verified_roof_stair_reaches_a_dry_gallery_without_digging_through_the_floor() {
+        let (mut s, mut w, mut policy, plan) = roof_landing();
+        let origin = s.feet();
+        for i in 1..=2 {
+            let q = origin.offset(0,-i,i);
+            let (_, args) = policy.next(&s,&w,&plan).unwrap();
+            assert_eq!(args.b("oceanCut"), Some(true), "{args}");
+            let m = policy.roof_move(&s,q).unwrap();
+            assert_eq!(m.kind, crate::path::MoveKind::Descend);
+            assert!(!m.breaks.contains(&q.down()) && !m.breaks.contains(&s.feet().down()));
+            for p in m.breaks { w.set(p,"air"); }
+            assert!(dry(&w,q) && dry(&w,s.feet()));
+            s.tick += 60;
+            assert!(policy.roof_move(&s,q).is_none());
+            s.pos = q.bottom_center();
+        }
+        let (_, walk) = policy.next(&s,&w,&plan).unwrap();
+        assert_eq!(walk.b("allowBreak"), Some(false), "{walk}");
+        assert!(walk.i("z").unwrap() >= 4);
+        assert_eq!(policy.roof_steps,2);
+    }
+
+    #[test]
+    fn roof_entry_needs_permission_and_a_reversible_uninfested_edge() {
+        for flag in ["freshWorld", "allowBreak"] {
+            let (s,w,mut policy,plan) = roof_landing();
+            assert!(policy.next(&s,&w,&plan.with(flag,false)).is_none());
+        }
+        for (dy, obstacle) in [(-2,"air"), (-2,"lava"), (-1,"infested_stone_bricks"),
+                                (0,"end_portal_frame"), (1,"gravel"), (0,"water")] {
+            let (s,mut w,mut policy,plan) = roof_landing();
+            let f = s.feet();
+            w.set(f.offset(0,dy,1),obstacle);
+            let _ = policy.next(&s,&w,&plan);
+            // A lateral check on stable roof is allowed, never the bad cut.
+            assert!(policy.roof_move(&s, f.offset(0,-1,1)).is_none(), "{obstacle}");
+        }
+        let (s,w,mut policy,plan) = roof_landing();
+        assert!(policy.next(&s,&w,&plan).is_some());
+        assert!(policy.next(&s,&w,&plan).is_none(), "no repeated cut after a stall");
     }
 
     fn blind_fork() -> (Snapshot, GridWorld, Endgame) {
