@@ -94,3 +94,83 @@ class ClientEvidence(unittest.TestCase):
         self.assertEqual(east([2,64,0]),'bed_observed')
         cells.append([2,64,0,'minecraft:end_stone'])
         self.assertEqual(east([2,64,0]),'stance_obstructed')
+
+
+def observed_entity(identifier):
+    return dict(type="minecraft:ender_dragon",id=identifier,player=False,alive=True,hostile=identifier==21,
+                health=200,pos=[0.5,64.,identifier-19.],velocity=[0.,0.,.2],uuid="private",name="private")
+
+
+class Capture(unittest.TestCase):
+    def setUp(self):
+        from concurrent.futures import Future
+        self.pool=Mock()
+        def submit(fn,tool,**kwargs):
+            f=Future()
+            if tool=='world.get_nearby_entities':
+                f.set_result(dict(entities=[observed_entity(k) for k in range(20,25)]))
+            elif tool=='inventory.find':
+                f.set_result(dict(count=8,slots=[dict(inventorySlot=i) for i in range(8,16)]))
+            else:
+                raise AssertionError(tool)
+            return f
+        self.pool.submit.side_effect=submit
+        self.rec=arena.OpportunityRecorder(self.pool)
+
+    def frame(self,tick,phase):
+        return dict(dimension=arena.END,creative=False,ticks=tick,selected=9,yaw=0.,pitch=47.,
+                    held=dict(item='minecraft:white_bed'),target=dict(pos=[0,62,3]),
+                    player=dict(position=[0.5,62,2.5],on_ground=True,velocity=[0.,0.,0.]),
+                    fight=dict(dragon=dict(id=20,phase=phase,health=200)),keys=['private'])
+
+    def test_live_pair_and_first_perch_only(self):
+        with patch.object(arena.time,'monotonic',side_effect=range(50)):
+            for tick,phase in enumerate([0,1,2,3,6,5,4,2,3,6]):
+                self.rec.observe(self.frame(tick,phase),[],self.rec.ready())
+        info=self.rec.report()
+        self.assertEqual([s['phase'] for s in info['samples']],[2,3,6,5])
+        self.assertTrue(info['firstWindowClosed'])
+        self.assertNotIn('private',str(info))
+        row=info['samples'][0]
+        self.assertEqual((row['requestTick'],row['observedByTick']),(2,3))
+        self.assertEqual(row['parts']['head']['id'],21)
+        self.assertEqual(row['parts']['neck']['id'],22)
+        self.assertEqual(row['parts']['separation'],1.)
+        self.assertEqual(row['parts']['neck']['velocity'],[0.,0.,.2])
+        self.assertEqual(row['selectedSlot'],8)
+        self.assertEqual(row['hotbarBeds'],[8])
+        self.assertEqual(row['bedCount'],8)
+        self.assertEqual(row['aimedBlock'],[0,62,3])
+        self.assertTrue(row['heldBed'] and row['grounded'])
+
+    def test_missing_head_not_replaced(self):
+        result=arena.observed_parts(dict(entities=[observed_entity(i) for i in [20,22,23]]),20)
+        self.assertEqual(set(result),{'neck'})
+        self.assertEqual(arena.observed_parts(dict(entities=[observed_entity(21)]*2),20),{})
+
+    def test_limits_and_backpressure(self):
+        from concurrent.futures import Future
+        delayed=Future()
+        self.pool.submit.side_effect=lambda *a,**kw:delayed
+        with patch.object(arena.time,'monotonic',side_effect=range(2000)):
+            for tick in range(100):
+                self.rec.observe(self.frame(tick,3),None,self.rec.ready())
+            self.assertEqual(self.pool.submit.call_count,2)
+            delayed.set_exception(TimeoutError())
+            for tick in range(100,110):
+                self.rec.observe(self.frame(tick,3),None,self.rec.ready())
+        self.assertEqual(self.pool.submit.call_count,6)
+        self.assertEqual(self.rec.report()['readFailures'],3)
+
+    def test_preserves_witness_and_caps(self):
+        with patch.object(arena.time,'monotonic',side_effect=range(2000)):
+            for tick in range(500):
+                self.rec.observe(self.frame(tick,2),None,self.rec.ready())
+        self.assertEqual(len(self.rec.report()['samples']),80)
+        def run(rec):
+            stop=Mock()
+            stop.is_set.side_effect=[False,False,True]
+            cells=dict(blocks=[[0,62,0,'minecraft:bedrock']])
+            with patch.object(arena,'ctl',side_effect=[self.frame(510,3),cells,self.frame(511,3),cells]):
+                return arena.witness(stop,rec)
+        self.assertEqual(run(None),run(self.rec))

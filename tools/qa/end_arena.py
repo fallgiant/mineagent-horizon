@@ -43,10 +43,110 @@ BED_KIT = [*KIT[:7], ('white_bed', 1), KIT[8]]
 PERCH = (5, 6, 7)
 
 
-def witness(stop):
+def observed_parts(response, root):
+    # The adapter marks root+1 as the sole hostile dragon part and removes
+    # the unpickable root. Never substitute the root or a nearby wing.
+    parts = {}
+    for item in response.get('entities', []):
+        if item.get('type') != 'minecraft:ender_dragon' or item.get('player') is not False:
+            continue
+        part = {root+1:'head', root+2:'neck'}.get(item.get('id'))
+        if not part:
+            continue
+        if part in parts:
+            return {}
+        pos, velocity = item['pos'], item['velocity']
+        if len(pos) != 3 or len(velocity) != 3 or not all(math.isfinite(n) for n in [*pos,*velocity]):
+            return {}
+        parts[part] = dict(id=item['id'],pos=pos,velocity=velocity,alive=item['alive'],
+                           hostile=item['hostile'],health=item.get('health'))
+    if 'head' in parts and 'neck' in parts:
+        parts['separation'] = math.dist(parts['head']['pos'],parts['neck']['pos'])
+    return parts
+
+
+class OpportunityRecorder:
+    """Diagnostic reads only. The scoring witness never waits for the native socket.
+
+    Inputs are sampled by different client APIs. requestTick is the Horizon
+    status just before dispatch; observedByTick is a later status after both
+    native replies. Neither promises exact tick alignment.
+    """
+    def __init__(self, pool):
+        self.pool = pool
+        self.samples = []
+        self.pending = None
+        self.remaining = {'approach':80,'landing':120,'perch':160}
+        self.next_read = 0.
+        self.perched = self.closed = False
+        self.failures = 0
+
+    def ready(self):
+        return self.pending is not None and all(f.done() for f in self.pending[1:])
+
+    def collect(self, tick=None):
+        if not self.pending:
+            return
+        row, parts, inventory = self.pending
+        if tick is not None and not (parts.done() and inventory.done()):
+            return
+        self.pending = None
+        try:
+            row['observedByTick'] = tick
+            response = parts.result()
+            if 'entities' not in response:
+                raise ValueError('No entity observation')
+            row['parts'] = observed_parts(response, row['boss'])
+            stock = inventory.result()
+            row['bedCount'] = stock['count']
+            row['hotbarBeds'] = [s['inventorySlot'] for s in stock['slots'] if 0<=s['inventorySlot']<9]
+            json.dumps(row, allow_nan=False)
+            self.samples.append(row)
+        except Exception:
+            self.failures += 1
+
+    def observe(self, status, beds, precompleted=False):
+        try:
+            tick = status['ticks']
+            if precompleted:
+                self.collect(tick)
+            boss = status['fight'].get('dragon') or {}
+            phase = boss.get('phase')
+            if phase in PERCH:
+                self.perched = True
+            elif phase in (4,9) or self.perched and phase is not None:
+                self.closed = True
+            if self.closed or self.pending or self.failures >= 3 or phase not in (2,3,*PERCH):
+                return
+            group = {2:'approach',3:'landing'}.get(phase,'perch')
+            now = time.monotonic()
+            if not self.remaining[group] or now < self.next_read or not boss.get('id'):
+                return
+            player = status['player']
+            row = dict(requestTick=tick,phase=phase,boss=boss['id'],bossHP=boss.get('health'),
+                       pos=player['position'],velocity=player.get('velocity'),grounded=player.get('on_ground'),
+                       hp=player.get('health'),food=player.get('food'),yaw=status.get('yaw'),pitch=status.get('pitch'),
+                       selectedSlot=status['selected']-1,heldBed=(status.get('held') or {}).get('item')=='minecraft:white_bed',
+                       aimedBlock=(status.get('target') or {}).get('pos'),observedBeds=beds)
+            self.remaining[group] -= 1
+            self.next_read = now + (.24 if phase==2 else .1)
+            self.pending = (row,
+                self.pool.submit(call,'world.get_nearby_entities',radius=128,typeContains='ender_dragon',
+                                 maxResults=8,timeout=.35),
+                self.pool.submit(call,'inventory.find',item='minecraft:white_bed',timeout=.35))
+        except Exception:
+            self.failures += 1
+
+    def report(self):
+        self.collect()
+        return dict(samples=self.samples,readFailures=self.failures,firstWindowClosed=self.closed)
+
+
+def witness(stop, recorder=None):
     """Observe the game independently of campaign counters. No control writes."""
     trace = []
     while not stop.is_set():
+        precompleted = recorder is not None and recorder.ready()
         status = ctl('status', timeout=5)
         check(status['dimension'] == END and not status['creative'], 'Invalid cycle observer state')
         boss = status['fight'].get('dragon') or {}
@@ -65,6 +165,8 @@ def witness(stop):
         if not trace or row != trace[-1]:
             trace.append(row)
         check(len(trace) <= 50000, 'Oversized cycle trace')
+        if recorder is not None:
+            recorder.observe(status,beds,precompleted)
         stop.wait(.025 if phase in (3, *PERCH) else .12)
     return trace
 
@@ -448,14 +550,15 @@ def main():
         if not args.bed_cycle:
             return score(epoch, args.seconds)
         stop = threading.Event()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            observer = pool.submit(witness, stop)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            recorder = OpportunityRecorder(pool)
+            observer = pool.submit(witness, stop, recorder)
             try:
                 won = score(epoch, args.seconds, True)
             finally:
                 stop.set()
             trace = observer.result()
-            emit('cycle_trace', trace=trace)
+            emit('cycle_trace', trace=trace, opportunities=recorder.report())
         # Only the disposable wrapper can audit the saved game after shutdown.
         return won
     except Exception as error:
