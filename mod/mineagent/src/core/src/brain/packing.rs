@@ -306,7 +306,7 @@ impl Packing {
     // Only explicitly opted-in fresh starts may discard mining spoil.
     // Preserve three full stacks. Surface byproducts may instead rely
     // on three untouched stacks of regular cobblestone for scaffolding.
-    fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<(usize, bool)> {
+    fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize, uphill: bool) -> Option<(usize, bool)> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
             || free > 4 || (free > 2 && !early_room(args,s)) || (s.millis < self.discard_after && !self.retry_spoil(args,s,free))
         {
@@ -322,6 +322,10 @@ impl Packing {
         let descent = free <= 1 && iron_descent(args, s);
         let late = free <= 2 && late_supplies(args, s);
         let probe = free == 0 && probe_load(args,s);
+        // A previous gallery's fourth deepslate tail occupies a slot
+        // throughout the upper stone layer. Keep the cobble receiving
+        // stack and three whole stacks of each primary material.
+        let upper = uphill && free < 2 && upper_probe(args,s) && full_stacks(s,"cobblestone") >= 3;
         let slot = (9..36).filter_map(|slot| {
             let it = s.item(slot)?;
             if !regular(it) || !matches!(it.short(),
@@ -333,7 +337,7 @@ impl Packing {
                 .filter(|other| regular(other) && other.id == it.id);
             let surplus = if it.count == 64 {
                 matching.map(|other| other.count).sum::<u32>() >= 256
-            } else if nether || descent || late {
+            } else if nether || descent || late || upper && it.short() == "cobbled_deepslate" {
                 matching.filter(|other| other.count == 64).take(3).count() == 3
             } else {
                 // Keep the usual bulk release when a fourth full stack
@@ -365,8 +369,8 @@ impl Packing {
         Some((slot, probe_release))
     }
 
-    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
-        let (slot, _) = self.spoil_candidate(args, s, free)?;
+    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize, uphill: bool) -> Option<usize> {
+        let (slot, _) = self.spoil_candidate(args, s, free, uphill)?;
         let item = s.item(slot)?;
         self.aiming = None;
         self.retried_spoil = self.nearby_spoil(s);
@@ -481,6 +485,15 @@ fn incidental_tail(s: &Snapshot) -> Option<usize> {
         if s.food < 16 && unique {return None;}
         Some((unique, it.count, slot))
     }).min().map(|(_,_,slot)| slot)
+}
+
+fn upper_probe(args: &Json, s: &Snapshot) -> bool {
+    s.feet().y >= 48 && early_room(args,s) && surface_margin(args,s)
+        && s.count("water_bucket") > 0 && s.count("obsidian") == 0
+        && crate::progression::deep_meal::reserve(s) >= 8
+        && s.count("diamond_pickaxe") + s.count("netherite_pickaxe") > 0
+        && !s.eye_in_water && s.vehicle_id.is_none()
+        && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
 }
 
 fn iron_descent(args: &Json, s: &Snapshot) -> bool {
@@ -621,18 +634,26 @@ impl Brain {
             && (!early_room(args, s) || s.eye_in_water || s.vehicle_id.is_some()
                 || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit)))
         { return false; }
-        let candidate = self.packing.spoil_candidate(args,s,free);
+        let lane = (free <= 4 && upper_probe(args,s)).then(|| stair_throw(s,w)).flatten();
+        let upper = lane.is_some();
+        if self.packing.aiming.is_some_and(|(p,_,strict)| p == s.feet() && strict)
+            && s.feet().y >= 48 && !upper
+        { return false; }
+        let candidate = self.packing.spoil_candidate(args,s,free,upper);
         let gallery = candidate.is_some_and(|(slot,_)|
             self.campaign.as_ref().is_some_and(|c|
                 gallery_load(args,s,free,slot).is_some_and(|after| c.gallery_room(&after,w))));
-        let candidate = candidate.map(|(slot,strict)| (slot,strict || gallery));
+        // A descent from a high plateau can run for many flights above
+        // Y48. Throwing straight into the next cut there reclaims the stack
+        // immediately. Require the same uphill proof as deeper staircases.
+        let candidate = candidate.map(|(slot,strict)| (slot,strict || gallery || upper));
         if self.packing.aiming.is_some_and(|(p,_,strict)| p == s.feet() && strict)
             && !candidate.is_some_and(|(_, strict)| strict)
         {
             self.packing.aiming = None;
             return false;
         }
-        if (descent || s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
+        if (descent || upper || s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
             && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0))
             && let Some((slot, probe_release)) = candidate
         {
@@ -641,7 +662,7 @@ impl Brain {
             // miner need not discard another stack for a hypothetical
             // workshop after the throw cooldown expires. A new material
             // consuming that last slot immediately restores eligibility.
-            if !descent && !gallery && free > 0 && crate::progression::deep_meal::equipped(s, 0)
+            if !descent && !gallery && !upper && free > 0 && crate::progression::deep_meal::equipped(s, 0)
                 && crate::progression::deep_meal::reserve(s) >= 8
             {
                 self.packing.aiming = None;
@@ -649,14 +670,21 @@ impl Brain {
             }
             // Never keep an authorized throw queued across a turn. On
             // every snapshot re-check stock, ground, threats and the stair.
-            if probe_release && !gallery {
+            if probe_release && !gallery && !upper {
                 // Check the entire departure budget with this one slot
                 // available. Real inventory still gates actual movement.
                 let mut after = s.clone();
                 after.inventory[slot] = None;
                 if !crate::progression::deep_meal::equipped(&after,0) { return false; }
             }
-            let aim = if descent || probe_release { mine_throw(s,w) } else { stair_throw(s,w) };
+            let aim = if upper {
+                if s.inventory_pending || !w.block(s.feet().down()).is_some_and(|b|
+                    b.full() && b.standable() && !b.unsafe_floor && !b.falls && !b.dangerous
+                    && b.fluid == crate::blocks::Fluid::None)
+                    || ![s.feet(),s.feet().up()].into_iter().all(|p|w.block(p).is_some_and(|b|b.is_air()))
+                { return false; }
+                lane
+            } else if descent || probe_release { mine_throw(s,w) } else { stair_throw(s,w) };
             // Prefer an empty horizontal gallery, then the cleared stair.
             // A vertical toss would come straight back before the next flight.
             if probe_release && aim.is_none_or(|(_,pitch)|pitch == -90.) { return false; }
@@ -692,7 +720,7 @@ impl Brain {
             && (!w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
                 && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
         { return false; }
-        let Some(index) = self.packing.spoil(args, s, free) else {
+        let Some(index) = self.packing.spoil(args, s, free, upper) else {
             return false;
         };
         self.pending_inventory.push_back(InvOp::Throw { index, all: true });
@@ -876,15 +904,15 @@ mod tests {
         let mut pack = Packing::default();
         for id in ["gold_ingot", "obsidian", "cobblestone"] {
             s.inventory[9..13].fill(Some(Item::new(id, 64)));
-            assert_eq!(pack.spoil(&args.clone().with("discardSurplus", false), &s, 0), None);
-            assert_eq!(pack.spoil(&args.clone().with("freshWorld", false), &s, 0), None);
-            assert_eq!(pack.spoil(&args, &s, 3), None);
-            assert_eq!(pack.spoil(&args, &s, 1), (id == "cobblestone").then_some(9));
+            assert_eq!(pack.spoil(&args.clone().with("discardSurplus", false), &s, 0,false), None);
+            assert_eq!(pack.spoil(&args.clone().with("freshWorld", false), &s, 0,false), None);
+            assert_eq!(pack.spoil(&args, &s, 3,false), None);
+            assert_eq!(pack.spoil(&args, &s, 1,false), (id == "cobblestone").then_some(9));
         }
-        assert_eq!(pack.spoil(&args, &s, 1), None);
+        assert_eq!(pack.spoil(&args, &s, 1,false), None);
         s.millis += 5001;
         s.inventory[9] = None;
-        assert_eq!(pack.spoil(&args, &s, 1), None);
+        assert_eq!(pack.spoil(&args, &s, 1,false), None);
     }
 
     fn credits_spoil() -> (Snapshot, Json) {
@@ -1276,6 +1304,87 @@ mod tests {
         }
     }
 
+    // O17 at 3681s, aggregate inventory with reconstructed storage order.
+    // Two more throws had been picked back up before the shaft was abandoned.
+    fn plateau_inventory() -> (Snapshot,Json) {
+        let (mut s,args)=credits_spoil();
+        s.pos.y=69.;
+        for (slot,(id,n)) in [
+            ("stone_pickaxe",1),("iron_pickaxe",1),("diamond_pickaxe",1),("stone_axe",1),
+            ("stone_pickaxe",1),("water_bucket",1),("bucket",1),("flint_and_steel",1),("cooked_mutton",2),
+            ("cobblestone",64),("cobblestone",64),("cobblestone",64),("cobblestone",27),
+            ("cobbled_deepslate",64),("cobbled_deepslate",64),("cobbled_deepslate",64),("cobbled_deepslate",5),
+            ("andesite",64),("andesite",12),("diorite",14),("granite",13),("tuff",3),
+            ("birch_log",3),("birch_planks",2),("dirt",64),("dirt",9),("crafting_table",1),
+            ("furnace",1),("gravel",1),("lapis_lazuli",5),("leather",1),("string",1),
+            ("sunflower",2),("white_wool",1),("wooden_pickaxe",1),
+        ].into_iter().enumerate(){s.inventory[slot]=Some(Item::new(id,n));}
+        for (ix,id) in ["iron_boots","iron_leggings","iron_chestplate","iron_helmet","shield"].into_iter().enumerate(){
+            s.inventory[36+ix]=Some(Item::new(id,1));
+        }
+        (s,args)
+    }
+
+    #[test]
+    fn plateau_descent_aims_behind_before_releasing_stale_stone() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,args)=plateau_inventory();
+            let mut w=GridWorld::flat();
+            w.ground=80;
+            for d in 0..=2 {
+                for h in 0..3 { w.set(s.feet().offset(d*dx,d+h,d*dz),"air"); }
+            }
+            let mut b=Brain::new("test","epoch".into());
+            assert_eq!(s.count("cobbled_deepslate"),197);
+            assert_eq!(s.count("cobblestone"),219);
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert!(b.pending_inventory.is_empty());
+            (s.yaw,s.pitch)=b.pending_look.take().unwrap();
+            assert_eq!(s.yaw,crate::geom::yaw_of(Vec3::new(dx as f64,0.,dz as f64)));
+            assert!(s.pitch < -30.);
+            s.millis+=120;
+            s.inventory_pending=true;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.inventory_pending=false;
+            let q=s.feet().offset(dx,2,dz);
+            w.set(q,"lava");
+            assert!(!b.pack_supplies(&args,&s,&w));
+            w.set(q,"air");
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:16,all:true}));
+            s.millis+=5300;
+            assert!(!b.pack_supplies(&args,&s,&w),"no immediate repeat after refusal or pickup");
+            s.inventory[16]=None;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            assert_eq!(s.count("cobbled_deepslate"),192);
+            assert!(crate::workshop::can_accept(&s,&Item::new("obsidian",10)));
+            assert_eq!(s.count("stone_pickaxe"),2);
+            assert_eq!(s.count("wooden_pickaxe"),1);
+        }
+    }
+
+    #[test]
+    fn upper_probe_preserves_three_stacks_of_both_materials_and_protected_tails(){
+        let (s,args)=plateau_inventory();
+        let select=|s:&Snapshot,a:&Json| Packing::default().spoil_candidate(a,s,1,true).map(|v|v.0);
+        assert_ne!(Packing::default().spoil_candidate(&args,&s,1,false).map(|v|v.0),Some(16));
+        assert_eq!(select(&s,&args),Some(16));
+        for flag in ["freshWorld","creditsRun","discardSurplus"] {
+            assert_eq!(select(&s,&args.clone().with(flag,false)),None);
+        }
+        for index in [9,13] {
+            let mut short=s.clone();
+            short.inventory[index].as_mut().unwrap().count=63;
+            assert_ne!(select(&short,&args),Some(16));
+        }
+        let mut protected=s.clone();
+        protected.inventory[16].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        assert_ne!(select(&protected,&args),Some(16));
+        let mut ordinary=s.clone();
+        ordinary.inventory[2]=Some(Item::new("iron_pickaxe",1));
+        assert_ne!(select(&ordinary,&args),Some(16));
+    }
+
     #[test]
     fn deep_spoil_aims_up_the_dry_stair_then_rechecks_before_throwing() {
         for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
@@ -1352,13 +1461,13 @@ mod tests {
             let mut short = s.clone();
             short.inventory[9..11].fill(Some(Item::new("stone_pickaxe", 1)));
             assert_eq!(
-                b.packing.spoil_candidate(&args, &short, 0),
+                b.packing.spoil_candidate(&args, &short, 0,false),
                 Some((18, true))
             );
             for replacement in [("dirt", 30), (bulk, 63)] {
                 let mut t = s.clone();
                 t.inventory[14] = Some(Item::new(replacement.0, replacement.1));
-                assert_eq!(b.packing.spoil_candidate(&args, &t, 0), Some((18, true)));
+                assert_eq!(b.packing.spoil_candidate(&args, &t, 0,false), Some((18, true)));
             }
             assert!(b.pack_supplies(&args, &s, &w));
             (s.yaw, s.pitch) = b.pending_look.take().unwrap();
@@ -1409,14 +1518,14 @@ mod tests {
         ] {s.inventory[slot]=Some(Item::new(id,n));}
         let mut w=GridWorld::flat();
         let mut b=Brain::new("test","epoch".into());
-        assert_eq!(b.packing.spoil_candidate(&args,&s,0),Some((20,true)));
+        assert_eq!(b.packing.spoil_candidate(&args,&s,0,false),Some((20,true)));
         let mut short=s.clone();
         short.inventory[11]=Some(Item::new("cobblestone",63));
-        assert_eq!(b.packing.spoil_candidate(&args,&short,0),Some((16,true)));
+        assert_eq!(b.packing.spoil_candidate(&args,&short,0,false),Some((16,true)));
         let mut protected=s.clone();
         protected.inventory[20].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
         protected.inventory[17]=Some(Item::new("dirt",64));
-        assert_eq!(b.packing.spoil_candidate(&args,&protected,0),Some((16,true)));
+        assert_eq!(b.packing.spoil_candidate(&args,&protected,0,false),Some((16,true)));
         assert!(!b.pack_supplies(&args,&s,&w),"no safe throw path");
         for d in 0..=2 {
             for h in 0..3 {w.set(s.feet().offset(d,d+h,0),"air");}
