@@ -2282,6 +2282,14 @@ impl<'a> Survey<'a> {
             return Some(("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1)));
         }
         let lake = self.lake_route();
+        // Fast-start travel needs 16 hunger, while general survival only
+        // interrupts at 14. At 15, eat before recalculating the armor bill
+        // or a funded surface search can turn into an unrelated iron mine.
+        if self.fast_start && lake && self.lake_iron() == 0 && s.health >= 16.
+            && s.food == 15 && self.nutrition > 0
+        {
+            return Some(("food", self.provision()));
+        }
         let launch = if lake { None } else { self.local_launch() };
         if self.tier < 3 && !lake && launch.is_none() && !(self.survey_lakes && self.near("nether_portal").is_some()) {
             return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));

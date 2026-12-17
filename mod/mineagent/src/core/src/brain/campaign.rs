@@ -5149,6 +5149,51 @@ mod tests {
     }
 
     #[test]
+    fn funded_lava_scout_eats_at_fifteen_and_keeps_the_remaining_search() {
+        let (mut b, mut s, w) = fixture();
+        s.integrated = true;
+        s.food = 16;
+        for (slot, (id, n)) in [
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("shield", 1), ("iron_chestplate", 1),
+            ("bucket", 1), ("water_bucket", 1), ("flint_and_steel", 1), ("cobblestone", 64),
+            ("porkchop", 3), ("mutton", 1), ("furnace", 1), ("oak_planks", 1),
+        ].into_iter().enumerate() {
+            s.inventory[slot] = Some(Item::new(id, n));
+        }
+        let stage = goal("credits").with("freshWorld", true).with("fastStart", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 18; // previous gravel and water searches
+        c.observe_lava_supplies(&s, &stage);
+        let plan = |c: &Campaign, s: &Snapshot| {
+            let a = stage.clone().with("goal", "dragon").with("pinnedGather", true)
+                .with("allowBreak", true).with("creditsRun", true).with("surveyLakes", c.survey_lakes(&stage));
+            crate::progression::plan(s, &w, &EventStore::new("qa".into()), &a)
+        };
+        c.lake_legs += 8;
+        assert_eq!(plan(&c, &s).get("next").unwrap().get("lookFor"), Some(&Json::from(vec!["lava"])));
+        s.food = 15;
+        let meal = plan(&c, &s);
+        assert_eq!(meal.s("stage"), Some("food"), "{meal}");
+        assert_eq!(meal.get("next").unwrap().s("tool"), Some("player.eat"), "{meal}");
+        // One carried porkchop leaves eight nutrition in reserve, with no
+        // fuel purchase, extra iron or reset of the search allowance.
+        s.inventory[8] = Some(Item::new("porkchop", 2));
+        s.food = 18;
+        c.observe_lava_supplies(&s, &stage);
+        let resume = plan(&c, &s);
+        assert_eq!(resume.get("next").unwrap().get("lookFor"), Some(&Json::from(vec!["lava"])), "{resume}");
+        assert_eq!((c.lake_legs, c.lava_start), (26, Some(18)));
+        c.lake_legs = 65;
+        assert!(c.survey_lakes(&stage));
+        c.lake_legs = 66;
+        c.observe_lava_supplies(&s, &stage);
+        assert!(!c.survey_lakes(&stage));
+        s.food = 15;
+        assert_ne!(plan(&c, &s).get("next").unwrap().b("seekLake"), Some(true));
+    }
+
+    #[test]
     fn lake_budget_counts_distinct_searches_but_not_interrupted_foraging() {
         let (mut b, mut s, w) = fixture();
         let stage = goal("credits").with("lakeSearchLegs", 2);
