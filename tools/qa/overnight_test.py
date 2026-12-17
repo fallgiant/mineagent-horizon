@@ -36,6 +36,30 @@ def blocked_iron(n):
 
 
 class HostPressure(unittest.TestCase):
+    def test_between_series_waits_only_for_pending_headroom(self):
+        pending = o.bounded.PendingHeadroom("reserved")
+        with patch.object(o, "resources", side_effect=[pending, None]) as admission, \
+                patch.object(o.time, "sleep") as delay:
+            o.admit_series(lambda: False)
+            delay.assert_called_once_with(5)
+            self.assertEqual(admission.call_count, 2)
+            admission.assert_called_with(admit=True)
+        with patch.object(o, "resources", side_effect=RuntimeError("audit")), \
+                patch.object(o.time, "sleep") as delay:
+            self.assertRaisesRegex(RuntimeError, "audit", o.admit_series, lambda: False)
+            delay.assert_not_called()
+
+    def test_pending_wait_obeys_deadline_and_cancellation(self):
+        with patch.object(o, "resources", side_effect=o.bounded.PendingHeadroom("reserved")), \
+                patch.object(o.time, "monotonic", side_effect=[0, 300]), \
+                patch.object(o.time, "sleep") as delay:
+            self.assertRaises(o.bounded.PendingHeadroom, o.admit_series, lambda: False)
+            delay.assert_not_called()
+        with patch.object(o, "resources") as admission:
+            self.assertRaisesRegex(RuntimeError, "Lane stopped", o.admit_series, lambda: True)
+            admission.assert_not_called()
+
+
     def test_transient_pressure_only_for_active_client_with_headroom(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"memory"
@@ -334,9 +358,8 @@ class Audit(unittest.TestCase):
         with patch.object(o, "resources"), patch.object(o.subprocess, "Popen") as popen:
             worker = popen.return_value
             worker.poll.return_value = None
-            cancelled = iter([False, False, True])
             self.assertRaisesRegex(RuntimeError, "interrupted", o.run, self.policy, 2,
-                                   lambda: next(cancelled))
+                                   lambda: popen.called)
             worker.terminate.assert_called_once()
             worker.wait.assert_called_once()
             popen.assert_called_once()

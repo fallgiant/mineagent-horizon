@@ -25,6 +25,10 @@ DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SWAYSOCK")
 FORWARD = ("PATH", "MQ_INSTANCE", "MINEAGENT_INSTANCE", "LAB_COUNT", "RUSTUP_HOME", "CARGO_HOME")
 
 
+class PendingHeadroom(RuntimeError):
+    """Other admitted jobs may still consume their reserved working sets."""
+
+
 def require(valid, reason):
     if not valid:
         raise RuntimeError(reason)
@@ -179,8 +183,8 @@ def admission(group, requested, unit=None, proc=Path("/proc"), slots=1):
     # larger reservations. Keep 256 MiB below the slice's hard stop.
     require(elastic or used + pending + requested <= 4864*MIB,
             "Residual working set leaves insufficient room below the slice hard limit")
-    require(int(amount)*1024 >= 6144*MIB + requested + pending,
-            "Host lacks 6 GiB headroom for all pending job allocations")
+    if int(amount)*1024 < 6144*MIB + requested + pending:
+        raise PendingHeadroom("Host lacks 6 GiB headroom for all pending job allocations")
 
 
 def disk_cache():

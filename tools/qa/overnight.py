@@ -242,8 +242,24 @@ def emit(**record):
     print(json.dumps(record), flush=True)
 
 
+def admit_series(stopped):
+    # Between worlds the prior client has shut down, but concurrent
+    # builds and launches can still be drawing on their estimates. Wait with
+    # no client and recheck every admission rule before creating evidence.
+    deadline = time.monotonic() + 300
+    while True:
+        check(not stopped(), "Lane stopped")
+        try:
+            resources(admit=True)
+            return
+        except bounded.PendingHeadroom:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
+
+
 def run_one(policy, folder, index, prior, stopped):
-    resources(admit=True)
+    admit_series(stopped)
     out = folder / f"series-{index}.jsonl"
     cmd = [sys.executable, "-B", "-u", str(Path(streak.__file__).resolve()), policy["version"],
            "--instance", policy["instance"], "--seconds", str(policy["seconds"])]
