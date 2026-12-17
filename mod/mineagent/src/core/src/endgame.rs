@@ -1077,6 +1077,20 @@ impl Endgame {
             target == id && at.dist_sqr(pos) < separation)
     }
 
+    // A lone healing cage can outlast three narrow corner shots. Only
+    // extend a real sequence of distinct draws, never a stale visit count.
+    // The ordinary draw and route checks still reject spent positions.
+    fn cage_reserve(&self, s: &Snapshot, e: &crate::snapshot::EntityInfo) -> bool {
+        let draws = self.shots.get(&e.uuid).copied().unwrap_or(0);
+        (3..6).contains(&draws) && !e.uuid.is_empty()
+            && self.crystal_stances.iter().filter(|(id,_)| *id == e.id).count() >= draws as usize
+            && crate::progression::ammo(s) > 12 && s.health >= 16. && s.food >= 14
+            && s.hurt_time == 0 && s.damage_taken == 0.
+            && !s.entities.iter().any(|p| p.alive && (p.is_player || p.tamed || p.custom_named
+                || p.id != e.id && p.short_kind() == "end_crystal"
+                || Self::incoming_fireball(s, p)))
+    }
+
     fn crystal_budget(&self, s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
         let attempts = self.shots.get(&e.uuid).copied().unwrap_or(0);
         // Two repeats consumed the eighth and tenth shots before either
@@ -1101,6 +1115,11 @@ impl Endgame {
         // heal the entire fight. Spend at most two spare arrows on changed
         // angles after surveying all ten, never ahead of another target.
         let cap = e.pos.block().down();
+        if self.cage_reserve(s, e) && w.block(cap).is_some_and(|b| b.id == "bedrock")
+            && has_cage(w, cap)
+        {
+            return true;
+        }
         attempts < 5 && self.shots.len() >= 10 && crate::progression::ammo(s) > 4
             && cap.y >= 92 && w.block(cap).is_some_and(|b| b.id == "bedrock")
             && !has_cage(w, cap)
@@ -1518,10 +1537,12 @@ impl Endgame {
             if perched && (!caged || e.uuid.is_empty()) { continue; }
             // A fireball can force us off a clear diagonal before drawing.
             // For the last cage only, allow up to three other distinct,
-            // short approaches. Do not replenish the actual shot budget.
+            // short approaches. After three recorded draws the final
+            // reserve can fund up to three more distinct approaches.
             let visits = self.cage_visits.iter().filter(|(id, _)| *id == e.id).count();
             let retry = visits >= 3;
-            if retry && (visits >= 6 || !caged || e.uuid.is_empty()
+            let visit_limit = if caged && self.cage_reserve(s, e) { 9 } else { 6 };
+            if retry && (visits >= visit_limit || !caged || e.uuid.is_empty()
                 || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item || s.food < 14
                 || s.entities.iter().any(|p| p.alive && (p.is_player || p.tamed || p.custom_named
                     || p.id != e.id && p.short_kind() == "end_crystal"
@@ -4706,6 +4727,33 @@ mod tests {
             assert_eq!(policy.crystals(&s, &w).unwrap().0, "player.use_item_for");
             assert_eq!(policy.shots["149"], 2);
         }
+    }
+
+    #[test]
+    fn last_healing_cage_gets_a_new_lane_only_with_a_real_draw_history_and_reserve() {
+        let (mut s, w, _) = perched_cage_lane();
+        let mut policy = Endgame::default();
+        policy.shots.insert("149".into(), 3);
+        policy.cage_visits = (0..6).map(|i| (149, BlockPos::new(i, 62, 30))).collect();
+        assert!(policy.cage_vantage(&s, &w).is_none());
+        policy.crystal_stances = vec![(149, BlockPos::new(3,62,30)),
+            (149, BlockPos::new(20,62,31)), (149, BlockPos::new(22,62,29))];
+        s.inventory[1] = Some(Item::new("arrow",12));
+        assert!(policy.cage_vantage(&s, &w).is_none());
+        s.inventory[1] = Some(Item::new("arrow",178));
+        s.entities.push(mob("end_crystal", 505));
+        assert!(policy.cage_vantage(&s, &w).is_none());
+        s.entities.pop();
+        let (_, args) = policy.cage_vantage(&s, &w).unwrap();
+        s.pos = checked_destination(&args).bottom_center();
+        let (_, aim) = policy.crystals(&s, &w).unwrap();
+        s.yaw = aim.f("yaw").unwrap() as f32;
+        s.pitch = aim.f("pitch").unwrap() as f32;
+        assert_eq!(policy.crystals(&s, &w).unwrap().0, "player.use_item_for");
+        assert_eq!(policy.shots["149"], 4);
+        assert!(policy.spent_stance(149, s.feet(), true));
+        policy.shots.insert("149".into(), 6);
+        assert!(!policy.crystal_budget(&s, &w, &s.entities[1]));
     }
 
     #[test]
