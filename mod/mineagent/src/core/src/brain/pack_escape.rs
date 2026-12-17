@@ -67,14 +67,13 @@ impl Pack {
                     && (e.pos.y - s.pos.y).abs() <= 2.5
                     && e.pos.distance_sqr(s.pos) < 256.
             })
-            .map(|e| e.pos)
             .collect();
         if pack.len() < 2 {
             return false;
         }
         let gap = |p: BlockPos| {
             pack.iter()
-                .map(|e| p.bottom_center().sub(*e).horizontal_length())
+                .map(|e| p.bottom_center().sub(e.pos).horizontal_length())
                 .fold(f64::INFINITY, f64::min)
         };
         let feet = s.feet();
@@ -82,9 +81,31 @@ impl Pack {
         let Some(end) = nav.moves.iter().skip(nav.index).take(3).last() else {
             return false;
         };
-        if initial < 6. || gap(end.to) > initial - 0.85 {
+        let close = initial < 6.;
+        if close {
+            // A route through the pack can have a safe-looking endpoint
+            // beyond it. Intervene only on an actual inward first move.
+            if gap(nav.moves[nav.index].to) > initial - 0.45
+                || pack
+                    .iter()
+                    .any(|e| !crate::combat::line_of_sight(w, s.eye(), e.eye()))
+            {
+                return false;
+            }
+        } else if gap(end.to) > initial - 0.85 {
             return false;
         }
+        // A normal survey step vetoes every cell within six blocks of
+        // any hostile. Already inside that radius, require a strictly
+        // widening gap on each step instead for these visible walkers
+        // only. Keep all other threat and terrain checks intact.
+        let retreat = close.then(|| {
+            let mut view = s.clone();
+            view.entities
+                .retain(|e| !pack.iter().any(|walker| walker.id == e.id));
+            view
+        });
+        let view = retreat.as_ref().unwrap_or(s);
         let mut score = f64::NEG_INFINITY;
         let mut best = Vec::new();
         for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -94,11 +115,20 @@ impl Pack {
                 let Some(mut step) = [(0, Traverse), (1, Ascend), (-1, Descend)]
                     .into_iter()
                     .find_map(|(y, kind)| {
-                        return_path::surface_step(s, w, from, from.offset(x, y, z), kind)
+                        return_path::surface_step(view, w, from, from.offset(x, y, z), kind)
                     })
                 else {
                     break;
                 };
+                if close
+                    && (gap(step.to) < gap(from) + 0.25
+                        || pack.iter().any(|e| {
+                            let before = from.bottom_center().sub(e.pos).horizontal_length();
+                            step.to.bottom_center().sub(e.pos).horizontal_length() < before.min(6.)
+                        }))
+                {
+                    break;
+                }
                 from = step.to;
                 if gap(from) < initial - 0.45 {
                     break;
@@ -151,6 +181,13 @@ impl Pack {
         if !hit && !anticipate && self.ids.is_empty() {
             return vec![];
         }
+        // Without a meal, do not wait until a third walker has followed
+        // the scout into a hollow where a sprint can no longer start.
+        let depleted = anticipate
+            && s.food <= 14
+            && !s.inventory.iter().take(36).flatten().any(|i| {
+                i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some()
+            });
         let mut visible = vec![];
         for e in &s.entities {
             if !e.hostile
@@ -167,7 +204,7 @@ impl Pack {
             }
             let d = e.pos.distance_sqr(s.pos);
             if d < 16. * 16.
-                && (self.ids.contains(&e.id) || d < 10. * 10.)
+                && (self.ids.contains(&e.id) || d < 10. * 10. || depleted && d < 11. * 11.)
                 && crate::combat::line_of_sight(w, s.eye(), e.eye())
             {
                 visible.push((e.id, e.pos.block(), d));
@@ -177,9 +214,11 @@ impl Pack {
         visible.truncate(8);
         let imminent =
             anticipate && visible.len() >= 2 && visible[0].2 <= 3.5 * 3.5 && visible[1].2 < 7. * 7.;
-        if (hit || imminent)
-            && visible.first().is_some_and(|e| e.2 < 5. * 5.)
-            && (visible.len() >= 2 || s.health <= 10. || !self.ids.is_empty())
+        let closing_pack = depleted && visible.len() >= 3 && visible[0].2 < 8. * 8.;
+        if closing_pack
+            || (hit || imminent)
+                && visible.first().is_some_and(|e| e.2 < 5. * 5.)
+                && (visible.len() >= 2 || s.health <= 10. || !self.ids.is_empty())
         {
             self.until = s.millis.saturating_add(15_000);
             self.ids = visible.iter().map(|e| e.0).collect();
@@ -309,5 +348,76 @@ mod tests {
         s.millis += 1201;
         assert!(!p.redirect(&s, &w, &mut n, &c));
         assert_eq!(n.moves, before);
+    }
+
+    #[test]
+    fn depleted_scout_leaves_three_visible_walkers_before_the_next_descent() {
+        let (_, mut s, w, _, _) = reversal();
+        s.food = 10;
+        s.health = 11.68;
+        for (e, distance) in s.entities.iter_mut().zip([7.37, 10.02, 10.8]) {
+            e.pos.z = s.pos.z + distance;
+        }
+        for mode in [
+            "empty",
+            "pair",
+            "behind_wall",
+            "meal",
+            "healthy",
+            "no_sprint",
+        ] {
+            let mut sample = s.clone();
+            let mut grid = w.clone();
+            match mode {
+                "pair" => {
+                    sample.entities.pop();
+                }
+                "behind_wall" => grid.set(sample.feet().offset(0, 1, 9), "minecraft:stone"),
+                "meal" => sample.inventory[0] = Some(crate::snapshot::Item::new("bread", 1)),
+                "healthy" => sample.health = 20.,
+                "no_sprint" => sample.food = 6,
+                _ => {}
+            }
+            let mut p = Pack::default();
+            let seen = p.observe(&sample, &grid, true, false);
+            assert_eq!(seen.len(), if mode == "empty" { 3 } else { 0 }, "{mode}");
+            assert_eq!(p.committed(&sample), mode == "empty", "{mode}");
+        }
+    }
+
+    #[test]
+    fn close_reversal_requires_an_outward_dry_lane_clear_of_unrelated_mobs() {
+        for mode in ["dry", "lava", "untracked", "outward"] {
+            let (p, mut s, mut w, mut nav, controls) = reversal();
+            for (e, d) in s.entities.iter_mut().zip([3.21, 4.77, 5.11]) {
+                e.pos.z = s.pos.z + d;
+            }
+            match mode {
+                "lava" => w.set(s.feet().offset(0, 0, -2), "minecraft:lava"),
+                "untracked" => {
+                    let mut other = s.entities[0].clone();
+                    other.id = 99;
+                    other.pos.z = -4.;
+                    s.entities.push(other);
+                }
+                "outward" => nav.moves[0].to = s.feet().offset(0, 0, -1),
+                _ => {}
+            }
+            let original = nav.moves.clone();
+            assert_eq!(
+                p.redirect(&s, &w, &mut nav, &controls),
+                mode == "dry",
+                "{mode}"
+            );
+            if mode == "dry" {
+                assert_eq!(nav.moves.len(), 3);
+                assert!(nav.moves.iter().all(|m| m.to.z < m.from.z
+                    && m.sprint
+                    && m.breaks.is_empty()
+                    && m.place.is_none()));
+            } else {
+                assert_eq!(nav.moves, original);
+            }
+        }
     }
 }
