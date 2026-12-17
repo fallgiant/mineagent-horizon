@@ -24,7 +24,8 @@ def sample(proc, epoch, cancelled, running):
     state = mq.call("game.get_state")
     campaign = mq.call("agent.campaign_status")
     host = mq.ctl("state")
-    server = mq.ctl("status")["server"]
+    status = mq.ctl("status")
+    server = status["server"]
     check(bridge["epoch"] == epoch and bridge["instance"] == arena.NAME and bridge["inWorld"]
           and host["world"] == arena.lab.WORLD and server["address"] == "local"
           and server["players"] == ["CourseQA2"] and host["dimension"] == server["dimension"]
@@ -34,14 +35,17 @@ def sample(proc, epoch, cancelled, running):
           and campaign["active"] is running and (not running or campaign["creativeSeen"] is False
           and campaign["respawns"] == 0), "Lost unaided survival")
     mobs = {}
+    distances = {}
     for e in state["entities"]:
         x, y, z = e["pos"]
         if abs(x-X-.5)<33.5 and abs(z-Z-.5)<15.5 and Y<=y<Y+9 and e["health"] is not None:
             check(e["type"] == "minecraft:zombie" and e["hostile"] and not e["player"],
                   "Unexpected combatant")
             mobs[e["id"]] = e["health"]
+            distances[e["id"]] = math.dist(state["position"], e["pos"])
     return dict(tick=host["ticks"], pos=state["position"], hp=state["health"],
-                phase=campaign.get("phase"), zombies=mobs)
+                phase=campaign.get("phase"), zombies=mobs, distances=distances,
+                attacks=mq.call("combat.get_status").get("attacks"), held=(status.get("held") or {}).get("item"))
 
 
 def score(start, rows):
@@ -70,11 +74,14 @@ def trial(proc, epoch, cancelled):
     field.cmd("scoreboard objectives add counter_hit minecraft.custom:minecraft.damage_dealt")
     field.cmd("scoreboard players set @s counter_hit 0")
     field.server_items("stone_axe", 1)
+    mq.call("inventory.select_hotbar", slot=0)
+    field.until("axe selected", lambda: mq.ctl("inventory"), lambda inv: inv["selected"] == 1)
     field.ticks(30)
     for dx, dz in ((3, 0), (5, 1)):
         field.cmd(f'summon zombie {X+dx+.5} {Y} {Z+dz+.5} {{IsBaby:0b,Tags:["meal_qa"]}}')
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     start = sample(proc, epoch, cancelled, False)
+    check(start["held"] == "minecraft:stone_axe", "Missing equipped axe")
     emit("start", **start)
     check(mq.call("agent.campaign_start", **arena.POLICY)["active"], "Campaign refused")
     rows = []
