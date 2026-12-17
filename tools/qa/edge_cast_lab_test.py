@@ -94,6 +94,42 @@ def grade_evidence(turn):
 
 
 class EdgeCast(unittest.TestCase):
+    def test_only_audited_crossing_can_invalidate_a_terrain_read(self):
+        _,(_,live,lit,_),changes,_ = evidence()
+        end = dict(world=lab.lab.WORLD,gamemode="survival",ticks=507,dimension=lab.stair.NETHER)
+        row = dict(lit,tick=499)
+        with patch.object(lab,"observe",return_value={}), patch.object(lab.mq,"ctl",return_value=end), \
+                patch.object(lab.stair,"audit") as audit, patch.object(lab,"emit"):
+            for case in ("grade","fan"):
+                self.assertIsNone(lab.shore_read(0,case,row,lit,{},changes))
+                audit.assert_called_with({},changes)
+                for sample,prior,events in ((row,lit,[]),(row,live,changes),
+                        (dict(row,tick=503),lit,changes),(dict(row,hp=19),lit,changes)):
+                    with self.assertRaises(RuntimeError):
+                        lab.shore_read(0,case,sample,prior,{},events)
+                end["dimension"] = lab.stair.OVER
+                with self.assertRaisesRegex(RuntimeError,"Collateral|Missing shore"):
+                    lab.shore_read(0,case,row,lit,{},[])
+                end["dimension"] = lab.stair.NETHER
+
+    def test_paired_fan_pickups_must_match_measured_inventory_and_terrain_window(self):
+        _,rows,*_ = fan_evidence(0)
+        clicks = {}
+        for i,t in enumerate((634,641,722,730)):
+            step = rows[15+i*2]["compactEdgeTrace"]["clicks"][-1]
+            clicks[t] = dict(step,tick=t,observedTick=t+2,emptyBefore=2-i%2,
+                             emptyAfter=1-i%2,lavaBefore=i%2,lavaAfter=1+i%2)
+        a = dict(rows[14],tick=609)
+        b = dict(rows[17],tick=633,shoreReadTick=643,items={"lava_bucket":2})
+        self.assertEqual(len(lab.fan_proof(0,[a,b],clicks)["observedOblique"]),2)
+        for bad in (dict(b,shoreReadTick=642),dict(b,shoreReadTick=650),
+                    dict(b,lava=rows[15]["lava"]),dict(b,items={"lava_bucket":1})):
+            with self.assertRaises(RuntimeError):
+                lab.fan_proof(0,[a,bad],clicks)
+        clicks[641]["lavaBefore"] = 0
+        with self.assertRaises(RuntimeError):
+            lab.fan_proof(0,[a,b],clicks)
+
     def irregular(self, turn, case):
         cells = fixture(turn)
         for p in lab.pool(turn):

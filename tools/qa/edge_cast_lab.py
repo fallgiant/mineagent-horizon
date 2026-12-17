@@ -257,17 +257,36 @@ def fan_proof(turn, frames, clicks):
         check(tuple(c.get("target",()))==q and tuple(map(math.floor,c.get("feet",()))) in bank,
               ("Missing oblique pickup from the original shore",c))
         angled.append(q)
-        # Match an independently polled, short source-to-bucket transition.
-        # Polls can straddle two pickups. Require the same gain and loss
-        # count, including this donor, before any lava is spent.
-        for a,b in zip(frames,frames[1:]):
-            if not a["tick"]<=tick<=b["tick"]+2 or b["tick"]-a["tick"]>16:
+        # State, inventory, status and terrain are independent reads. A
+        # paired scoop may be split across them. Bracket it with measured
+        # poll boundaries and require an unbroken native bucket sequence
+        # matching both independent inventory totals AND every lost cell.
+        for i,a in enumerate(frames):
+            if not 0<=tick-a["tick"]<=40:
                 continue
-            lost = set(map(tuple,a["lava"])) - set(map(tuple,b["lava"]))
-            gain = b["items"].get("lava_bucket",0)-a["items"].get("lava_bucket",0)
-            spent = a["items"].get("bucket",0)-b["items"].get("bucket",0)
-            if q in lost and gain==len(lost)==spent and 1<=gain<=2:
-                observed.append(q)
+            for b in frames[i+1:i+4]:
+                through = b.get("shoreReadTick",b["tick"])
+                if not b["tick"]<=through<=a["tick"]+40 or through<c["observedTick"]:
+                    continue
+                lost = set(map(tuple,a["lava"])) - set(map(tuple,b["lava"]))
+                if q not in lost or len(lost)>2:
+                    continue
+                lava,empty = a["items"].get("lava_bucket",0),a["items"].get("bucket",0)
+                matched = set()
+                for t,step in sorted(clicks.items()):
+                    if not a["tick"]<=t<=through:
+                        continue
+                    cell = tuple(step["lostSources"][0])
+                    if (step["observedTick"]>through or cell not in lost
+                            or (step["lavaBefore"],step["emptyBefore"])!=(lava,empty)):
+                        break
+                    matched.add(cell)
+                    lava,empty = step["lavaAfter"],step["emptyAfter"]
+                else:
+                    if matched==lost and (lava,empty)==(b["items"].get("lava_bucket",0),b["items"].get("bucket",0)):
+                        observed.append(q)
+                        break
+            if q in observed:
                 break
     check(len(angled)>=4 and observed, "No independent oblique source and bucket evidence")
     return dict(obliqueSources=angled, observedOblique=observed)
@@ -431,6 +450,30 @@ def verify(turn, rows, changes, events, case="standard"):
                 frame=proof["frame"], portal=proof["portal"], transition=changes[0], arrival=last["pos"])
 
 
+def shore_read(turn,case,row,previous,cursors,changes):
+    cells = observe(turn)
+    if case in ("grade","fan"):
+        # The initial player sample can precede the dimension change while
+        # the terrain read already refers to the Nether. Never interpret
+        # that read as a missing Overworld obstruction or evidence of entry.
+        end = mq.ctl("state")
+        check(end["world"]==lab.WORLD and end["gamemode"]=="survival"
+              and end["ticks"]>=row["tick"], "Changed shoreline session")
+        if end["dimension"]==stair.NETHER:
+            stair.audit(cursors,changes)
+            check(row["hp"]==20 and row["screen"]=="playing" and row["obsidian"]==0
+                  and not any(row["items"].get(k,0) for k in FORBIDDEN)
+                  and row["cursor"]>=previous["cursor"] and row["tick"]>=previous["tick"]
+                  and len(changes)==1 and gate(turn,previous)
+                  and row["tick"]<=changes[0]["tick"]<=end["ticks"],
+                  "Unverified transition during terrain read")
+            emit("shore_transition",tick=row["tick"],through=end["ticks"])
+            return None  # require a new fully guarded Nether sample
+        check(end["dimension"]==stair.OVER, "Unexpected shoreline dimension")
+        row["shoreReadTick"] = end["ticks"]
+    return read_scene(turn,cells,case)
+
+
 def trial(proc, epoch, turn, case="standard"):
     setup(proc, epoch, turn, case)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
@@ -453,7 +496,10 @@ def trial(proc, epoch, turn, case="standard"):
                 status = mq.call("agent.campaign_status")
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
-                row.update(read_scene(turn, observe(turn), case), phase=status["phase"], plan=result.get("next") or {})
+                scene = shore_read(turn,case,row,rows[-1],cursors,changes)
+                if scene is None:
+                    continue
+                row.update(scene, phase=status["phase"], plan=result.get("next") or {})
                 if case=="grade":
                     row.update(action=result.get("action"), gradeSwing=(result.get("reply") or {}).get("swing"))
                 if row["phase"] == "speedcasting":
