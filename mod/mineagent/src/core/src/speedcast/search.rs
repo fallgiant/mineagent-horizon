@@ -17,7 +17,14 @@ const LIMIT: usize = 12_000;
 enum Purpose {
     FillBucket,
     CoolEdge,
+    CastOrCool,
     CastFrame,
+}
+
+impl Purpose {
+    fn cooling(self) -> bool {
+        matches!(self, Self::CoolEdge | Self::CastOrCool)
+    }
 }
 
 // JNI level queries can dwarf path planning. Cache reads for this one
@@ -316,6 +323,15 @@ impl Speedcast {
     // lake is too small for a mould. Preview the actual bucket policy
     // from a dry stance before sending the player towards the source.
     pub(crate) fn mining_bank(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        Self::mining_bank_for(s, world, false)
+    }
+
+    // A conventional obsidian survey already pays to locate nearby lava.
+    // When a fresh run can still cast locally, inspect those same sources
+    // before falling back to cooling. No extra survey or lake leg.
+    pub(crate) fn mining_bank_for(
+        s: &Snapshot, world: &dyn BlockView, allow_compact: bool,
+    ) -> Option<BlockPos> {
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open {
             return None;
         }
@@ -325,6 +341,12 @@ impl Speedcast {
         }
         let purpose = if water {
             Purpose::FillBucket
+        } else if allow_compact && s.food >= 16 && !s.gliding && s.damage_taken <= 0.
+            && s.count("shield") > 0 && s.count("obsidian") < 10
+            && s.count("blaze_rod") + s.count("blaze_powder") + s.count("ender_eye") == 0
+            && crate::progression::deep_meal::reserve(s) >= 8 && edge::stocked(s)
+        {
+            Purpose::CastOrCool
         } else {
             Purpose::CoolEdge
         };
@@ -430,13 +452,13 @@ fn survey(
         world,
         seen: RefCell::new(HashMap::new()),
     };
-    let mut compact_probes = if purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
+    let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let mut nearby = leads(s, w, water);
     // A single row of shallow sources is useful with a diamond pick.
     // Even/even sampling misses every odd row or column. Interleave a
     // sparse offset lattice at floor height only, without consuming the
     // minimum budget for distant probes and routes on rugged ground.
-    if purpose == Purpose::CoolEdge && nearby.is_empty() {
+    if purpose.cooling() && nearby.is_empty() {
         let f = s.feet();
         'rows: for x in (-RADIUS + 1..RADIUS).step_by(2) {
             for z in (-RADIUS + 1..RADIUS).step_by(2) {
@@ -480,7 +502,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
         // Vary the lateral offset across cooling rings. Aligned probes
         // miss an entire two-wide channel between multiples of three.
         // Keep the same number of samples and the same radial limits.
-        let stagger = if purpose == Purpose::CoolEdge {
+        let stagger = if purpose.cooling() {
             (radius / 3) % 3
         } else {
             0
@@ -573,8 +595,10 @@ fn route(
                         };
                         (at, Cover::Clear)
                     }
-                    Purpose::CoolEdge if solid(w, p.down()) && clean_bank(s, w, bank, (a, b)) == Some(Cover::Clear) => {
-                        (bank.offset(a, 0, b), Cover::Clear)
+                    Purpose::CoolEdge | Purpose::CastOrCool if solid(w, p.down()) => {
+                        let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };
+                        if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
+                        (bank.offset(a, 0, b), cover)
                     }
                     Purpose::CastFrame => {
                         let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };
@@ -597,8 +621,10 @@ fn route(
             // before the conventional position sampler drops them.
             if *compact_probes > 0 && size >= 16 {
                 let mut faces = HashSet::new();
-                for &(cost, at, (a, b), _) in &candidates {
+                for &(cost, stance, (a, b), _) in &candidates {
                     if faces.len() == 2 { break; }
+                    // Cooling candidates already stand on the rear row.
+                    let at = if purpose.cooling() { stance.offset(-a, 0, -b) } else { stance };
                     let back = at.offset(a, 0, b);
                     if faces.contains(&(a,b))
                         || failed.iter().any(|(p, _, kind)| !*kind && p.dist_sqr(back) <= 100)
@@ -1094,6 +1120,81 @@ mod tests {
             }
         }
         sim
+    }
+
+    fn late_diamond_load(d: (i32,i32)) -> (Snapshot,GridWorld) {
+        let mut sim = compact_pool(d,18);
+        let at = |x,z| BlockPos::new(d.0*z + d.1*x, 63, d.1*z - d.0*x);
+        // Two solid centre supports under an otherwise deep pool. Both
+        // dry lip cells need the compact controller's exact grass trim.
+        for x in -1..=2 {
+            for z in 18..24 {
+                if z!=18 || !(0..=1).contains(&x) {
+                    sim.world.set(at(x,z).down(),"lava");
+                }
+            }
+        }
+        for x in 0..=1 { sim.world.set(at(x,17).up(), "short_grass"); }
+        sim.give(2, "cobblestone", 33);
+        sim.give(4, "dirt", 47);
+        for slot in 5..=8 { sim.give(slot, "cobblestone",64); }
+        for (i,(id,n)) in [("diamond_pickaxe",1),("stone_axe",1),("iron_chestplate",1),
+            ("shield",1),("bread",3),("obsidian",3),("crafting_table",1),("furnace",1),
+            ("iron_boots",1),("iron_leggings",1),("iron_helmet",1),("acacia_log",1),
+            ("andesite",29),("cobbled_deepslate",37),("diorite",16),("granite",22),
+            ("iron_pickaxe",1),("stone_pickaxe",1),("wooden_pickaxe",1),("gravel",11),
+            ("cooked_chicken",1),("feather",2)].into_iter().enumerate()
+        { sim.give(i+9,id,n); }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        (s,sim.world)
+    }
+
+    #[test]
+    fn spent_survey_can_route_to_a_compact_cast_before_cooling_individual_sources() {
+        for (dx,dz) in DIR {
+            let (mut s,w) = late_diamond_load((dx,dz));
+            assert_eq!(s.count("cobblestone"),289);
+            assert_eq!(s.inventory.iter().take(36).filter(|i|i.is_none()).count(),5);
+            assert!(edge::stocked(&s));
+            assert_eq!(Speedcast::mining_bank(&s,&w),None);
+            let rear = BlockPos::new(16*dx,64,16*dz);
+            assert_eq!(Speedcast::mining_bank_for(&s,&w,true),Some(rear));
+            s.pos = rear.bottom_center();
+            let args = Json::obj().with("goal","dragon").with("freshWorld",true)
+                .with("fastStart",true).with("creditsRun",true).with("surveyLakes",false)
+                .with("allowPlace",true).with("allowBreak",true).with("pinnedGather",true);
+            let plan = crate::progression::plan(&s,&w,&crate::agent::EventStore::new("qa".into()),&args);
+            let next = plan.get("next").unwrap().clone();
+            assert_eq!(next.b("compactEdge"),Some(true),"{plan}");
+            assert_eq!(next.s("plug"),Some("dirt"));
+            let launch = next.with("allowPlace",true).with("allowBreak",true);
+            assert!(Speedcast::default().start(&s,&w,&launch).is_some());
+        }
+    }
+
+    #[test]
+    fn compact_mining_preview_keeps_read_cap_support_and_cooling_fallback() {
+        use std::cell::Cell;
+        struct Count(GridWorld,Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self,p:BlockPos) -> Option<BlockInfo> {
+                self.1.set(self.1.get()+1);
+                self.0.block(p)
+            }
+        }
+        let (mut s,world) = late_diamond_load((0,1));
+        let mut w = Count(world,Cell::new(0));
+        assert!(Speedcast::mining_bank_for(&s,&w,true).is_some());
+        assert!(w.1.get()<=LIMIT);
+        s.food=15;
+        assert_eq!(Speedcast::mining_bank_for(&s,&w,true),None);
+        s.food=20;
+        w.0.set(BlockPos::new(1,62,18),"lava");
+        assert_eq!(Speedcast::mining_bank_for(&s,&w,true),None);
+        w.0.set(BlockPos::new(16,63,0),"lava");
+        let ordinary = Speedcast::mining_bank(&s,&w).unwrap();
+        assert_eq!(Speedcast::mining_bank_for(&s,&w,true),Some(ordinary));
     }
 
     #[test]

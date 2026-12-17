@@ -2829,7 +2829,10 @@ impl Brain {
                 .map(|(_, p)| *p);
             if seek_bank
                 && c.stationary_surveys < 2
-                && let Some(p) = crate::speedcast::Speedcast::mining_bank(s,w)
+                && let Some(p) = crate::speedcast::Speedcast::mining_bank_for(s,w,
+                    fresh_scout && stage.s("goal") == Some("credits") && stage.b("fastStart") == Some(true)
+                    && stage.b("allowPlace") != Some(false) && stage.b("speedcast") != Some(false)
+                    && s.millis >= c.cast_after)
             {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
