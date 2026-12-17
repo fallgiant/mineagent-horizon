@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+On `141ddc2e52f3` the [dry shaft](results/dec17/shaft_rejoin1.jsonl) replay returned from off-axis crafting and descended four steps. A [sealed water source](results/dec17/shaft_rejoin2.jsonl) triggered ascent instead. At 14 hunger the [chicken and steak](results/dec17/probe_ration1.jsonl) case kept the steak and made twelve confirmed cuts. With [bread and steak](results/dec17/probe_ration2.jsonl) it ate the steak and skipped the descent. All four trials supplied equipment.
+
 On `141ddc2e52f3` both [bottom repairs](results/dec17/ruined_portal2.jsonl) and a [rotated side repair](results/dec17/ruined_portal3.jsonl) used precisely the supplied obsidian and reached the Nether. The first audit rejected the transition. The revised audit requires one native dimension change stop during transit and retains the event history. The original attempt remains a failure.
 
 The preceding fresh survival trial on `d9a4f49bee32` lost its Wayland connection after 2,264 seconds during a lava search. It counts as a failed series. No credits were observed.
