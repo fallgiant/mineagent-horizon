@@ -2915,10 +2915,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else {
         ("eyes", survey.eyes(target))
     };
-    let fresh_miner = goal == "dragon" && dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
-        && matches!(survey.tier, 2 | 3)
+    let solo_miner = goal == "dragon" && dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
         && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player);
+    let fresh_miner = solo_miner && matches!(survey.tier, 2 | 3);
     // Carry fuel, replacement handles and a shield's worth of timber before
     // leaving a tree. Only take already reachable logs, never start a second
     // wood survey in place of an active search for food or a needed tool.
@@ -3019,8 +3019,11 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next = step;
     }
-    if fresh_miner && let Some(step) = survey.recover_ignition(&next,args,events)
-        .or_else(|| survey.ignition_reserve(&next, events))
+    // A diamond pick ends the iron equipment budget, but does not light
+    // the frame. Keep the campaign's bounded, adjacent gravel check active.
+    if solo_miner && survey.tier >= 2 && let Some(step) = survey.recover_ignition(&next,args,events) {
+        next = step;
+    } else if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events)
         .or_else(|| survey.coal_reserve(&next, events))
         .or_else(|| survey.armor_fuel(&next, events, stage == "armor" && args.b("creditsRun") == Some(true)))
     {
@@ -4833,6 +4836,22 @@ mod tests {
         let ready = go(&s, &w, a);
         assert_eq!(next(&ready).s("tool"), Some("furnace.smelt"), "{ready}");
         assert_eq!(next(&ready).get("arguments").unwrap().i("count"), Some(7));
+    }
+
+    #[test]
+    fn diamond_upgrade_keeps_the_funded_ignition_handoff() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        for (n, id) in ["diamond_pickaxe", "bucket", "water_bucket", "iron_ingot", "flint"].iter().enumerate() {
+            s.inventory[12+n] = Some(Item::new(*id, 1));
+        }
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld", true).with("creditsRun", true).with("recoverIgnition", true);
+        let plan = go(&s, &w, a.clone());
+        assert_eq!(next(&plan).s("kind"), Some("finish_ignition"), "{plan}");
+        for key in ["freshWorld", "recoverIgnition", "speedcast", "creditsRun"] {
+            assert_ne!(next(&go(&s, &w, a.clone().with(key, false))).s("kind"), Some("finish_ignition"));
+        }
     }
 
     #[test]

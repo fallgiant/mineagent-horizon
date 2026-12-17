@@ -88,7 +88,7 @@ impl Survey<'_> {
         if next.s("kind") == Some("scout") {
             let ids = next.get("lookFor")?.as_array()?;
             if stage != "eyes"
-                || iron + raw > 0
+                || iron > 0
                 || next.b("seekLake") == Some(true)
                 || next.i("nearbyMatches").unwrap_or(0) > 0
                 || !ids
@@ -96,6 +96,23 @@ impl Survey<'_> {
                     .any(|id| matches!(id.as_str(), Some("diamond_ore" | "obsidian")))
             {
                 return None;
+            }
+            // A previous adjacent drop is only raw iron. Convert it once
+            // both ingredients are in hand, without a fuel search or a
+            // detour away from a visible lake. Keep one coal for the trip.
+            if raw > 0 {
+                if !self.speedcast
+                    || s.count("bucket") == 0
+                    || s.count("flint") + s.count("gravel") == 0
+                    || !self.pickup_ready(events, "ignitionBatch")
+                {
+                    return None;
+                }
+                let fuel = ["coal", "charcoal"].into_iter().find(|id| s.count(id) >= 2)?;
+                return Some(
+                    self.smelt_job("raw_iron", "iron_ingot", 1, Some(normalize(fuel)))
+                        .with("ignitionBatch", true),
+                );
             }
         } else {
             let args = next.get("arguments")?;
@@ -377,6 +394,35 @@ mod tests {
         );
         events.push("mission_step_started", s.millis, pin);
         assert!(check(&s, &sim.world, vec!["obsidian", "lava"], &events).is_none());
+    }
+
+    #[test]
+    fn finish_the_reserved_raw_drop_only_on_a_blind_leg_with_spare_fuel() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for (slot, id) in ["diamond_pickaxe", "water_bucket", "bucket", "shield", "furnace",
+            "iron_chestplate", "cooked_beef", "raw_iron", "flint", "coal"].into_iter().enumerate() {
+            sim.give(slot, id, 1);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut events = EventStore::new("qa".into());
+        let check = |s: &Snapshot, matches: i32, events: &EventStore| {
+            let mut survey = Survey::new(s, &sim.world);
+            survey.speedcast = true;
+            survey.can_cast = true;
+            survey.dig = true;
+            survey.pinned = true;
+            survey.deep_ignition("eyes", &Json::obj().with("kind", "scout")
+                .with("lookFor", vec!["obsidian", "lava"]).with("nearbyMatches", matches), events)
+        };
+        assert!(check(&s, 0, &events).is_none());
+        s.inventory[9].as_mut().unwrap().count = 2;
+        assert!(check(&s, 1, &events).is_none());
+        let job = check(&s, 0, &events).unwrap();
+        assert_eq!(job.s("tool"), Some("furnace.smelt"));
+        assert_eq!(job.get("arguments").unwrap().i("count"), Some(1));
+        events.push("mission_step_started", s.millis, job);
+        assert!(check(&s, 0, &events).is_none());
     }
 
     #[test]
