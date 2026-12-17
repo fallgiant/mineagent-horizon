@@ -141,7 +141,70 @@ impl Forage {
     }
 
     pub(crate) fn gravel_waypoint(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
-        self.source_waypoint(s, w, true)
+        self.source_waypoint(s, w, true).or_else(|| self.gravel_soil(s,w))
+    }
+
+    // A forest bank can hide a deposit under grass and one layer of dirt.
+    // Only approach a loaded shallow seam if the existing local controller
+    // can already prove a stair from the expected arrival. It will recompute
+    // every cut on arrival using the normal campaign permission checks.
+    fn gravel_soil(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        let f = s.feet();
+        if !self.allow_kitchen || !s.integrated || !can_survey(s,world,None)
+            || s.health < 16. || s.food < 14 || s.hurt_time > 0 || s.damage_taken > 0.
+            || s.on_fire || s.creative || s.vehicle.is_some() || s.gliding || s.screen_open
+            || f.y < 48 || near_threat(s,s.pos) || s.count("iron_ingot")==0
+            || s.count("gravel")+s.count("flint")+s.count("flint_and_steel")+s.count("fire_charge")>0
+        { return None; }
+        let view = frontier::View::new(world);
+        let w = &view;
+        if roofed(w,f) { return None; }
+        let mut hints = Vec::new();
+        // At most 96 columns, at most seven probes each on a miss.
+        for i in 0..32 {
+            let (dz,dx) = (i as f64 * std::f64::consts::TAU / 32.).sin_cos();
+            for r in [8.,11.,14.] {
+                let at = f.offset((dx*r).round() as i32,0,(dz*r).round() as i32);
+                for y in -5..=1 {
+                    let p = at.offset(0,y,0);
+                    if !w.block(p).is_some_and(|b| b.id=="gravel" && b.breakable() && !b.avoid_break)
+                        || !harvestable(w,p,true)
+                    { continue; }
+                    let soil = |q| w.block(q).is_some_and(|b|
+                        matches!(b.id.as_str(),"grass_block"|"dirt"|"coarse_dirt"|"podzol")
+                        && b.fluid==Fluid::None && !b.avoid_break);
+                    if !soil(p.up()) { continue; }
+                    let q = p.offset(0,if soil(p.up().up()) {3} else {2},0);
+                    if q.y.abs_diff(f.y)>4 || !safe(w,q) || near_threat(s,q.center())
+                        || roofed(w,q) || self.avoided(q)
+                        || self.last_choice.is_some_and(|old|old.dist_sqr(q)<=16)
+                        || self.surveys.iter().any(|old|old.dist_sqr(p)<=36)
+                    { continue; }
+                    hints.push((f.dist_sqr(q),q,p));
+                    break;
+                }
+            }
+        }
+        hints.sort_unstable();
+        let mut ctx = dry_context(w);
+        ctx.allow_sprint = false;
+        let walk = |a,b| {
+            let path = path::plan(&ctx,a,&Goal::Block(b),320);
+            path.end()==Some(b) && path.moves.len()<=20 && safe_route(s,w,&path)
+                && path.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()
+                    && m.from.y.abs_diff(m.to.y)<=1
+                    && w.block(m.to.down()).is_some_and(|b| !b.id.ends_with("_leaves")))
+        };
+        for (_,q,p) in hints.into_iter().take(2) {
+            let mut arrival = s.clone();
+            arrival.pos = q.bottom_center();
+            if let Some((pin,_)) = Forage::default().shallow_gravel(&arrival,w)
+                && pin.dist_sqr(p)<=4 && walk(f,q) && walk(q,f)
+            {
+                return self.issue_leg(f,q);
+            }
+        }
+        None
     }
 
     // The local gather rejects falling support below the player. On a
@@ -500,6 +563,70 @@ mod tests {
         let route = Forage::default().gravel_valley(&s,&w).unwrap();
         assert_eq!(route.last().unwrap().to.y,f.y-4);
         assert!(route.iter().all(|m| m.to.y.abs_diff(m.from.y) <= 1));
+    }
+
+    #[test]
+    fn soil_probe_limits_empty_hillside_reads_and_skips_stocked_scouts() {
+        use std::cell::Cell;
+        struct Count(GridWorld,Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self,p:BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get()+1);
+                self.0.block(p)
+            }
+        }
+        let (mut s,w)=fixture();
+        let w=Count(w,Cell::new(0));
+        s.integrated=true;
+        s.inventory[0]=Some(Item::new("iron_ingot",1));
+        let mut scout=Forage::default();
+        scout.allow_kitchen=true;
+        assert_eq!(scout.gravel_soil(&s,&w),None);
+        assert!((600..=700).contains(&w.1.get()));
+        for id in ["flint","gravel","flint_and_steel","fire_charge"] {
+            w.1.set(0);
+            s.inventory[1]=Some(Item::new(id,1));
+            assert_eq!(scout.gravel_soil(&s,&w),None);
+            assert!(w.1.get()<=5);
+        }
+    }
+
+    #[test]
+    fn approach_soil_covered_forest_seam_only_for_a_verified_local_stair() {
+        for (dx,dz) in SIDES {
+            let (mut s,mut w)=fixture();
+            s.integrated=true;
+            s.inventory[0]=Some(Item::new("iron_ingot",1));
+            s.inventory[1]=Some(Item::new("stone_pickaxe",1));
+            let f=s.feet();
+            let p=f.offset(-6*dx-9*dz,0,9*dx-6*dz);
+            let q=p.offset(0,3,0);
+            // Same vertical section as the birch bank, rotated. Broad
+            // soil treads lead to a buried patch outside the local sphere.
+            for x in -17i32..=17 {
+                for z in -17i32..=17 {
+                    let rise=(x.abs().max(z.abs())-2).clamp(0,3);
+                    for h in 0..rise { w.set(f.offset(x,h,z),if h+1==rise {"grass_block"}else{"dirt"}); }
+                }
+            }
+            w.set(p,"gravel");
+            let mut scout=Forage::default();
+            assert_eq!(scout.gravel_soil(&s,&w),None);
+            scout.allow_kitchen=true;
+            assert_eq!(scout.gravel_waypoint(&s,&w),Some(q));
+            assert_eq!(scout.gravel_waypoint(&s,&w),None);
+            s.pos=q.bottom_center();
+            assert_eq!(scout.shallow_gravel(&s,&w).unwrap().0,p);
+            s.pos=f.bottom_center();
+            for (bad,id) in [(p.down(),"air"),(p.up(),"water"),(p.offset(1,0,0),"lava"),
+                             (q,"birch_log"),(q.down(),"sand")] {
+                let mut altered=w.clone();
+                altered.set(bad,id);
+                let mut probe=Forage::default();
+                probe.allow_kitchen=true;
+                assert_eq!(probe.gravel_soil(&s,&altered),None,"{bad:?} {id}");
+            }
+        }
     }
 
     #[test]
