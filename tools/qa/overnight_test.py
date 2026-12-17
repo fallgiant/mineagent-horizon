@@ -23,6 +23,18 @@ def retry(n, **changes):
     return dict(row, **changes)
 
 
+def blocked_iron(n):
+    goal = dict(kind="scout", lookFor=["iron_ore", "deepslate_iron_ore"], nearbyMatches=2,
+                finishIronLoad=False, rangedSupply=True)
+    row = retry(n, lastNext=goal, inventory={"minecraft:cooked_mutton": 2, "minecraft:stick": 2},
+                foodAnimals={"rabbit": {"nearest": 10.49+n%23}}, lakeStalls=8, inventorySelected=5)
+    plan = row["previousPlanSnapshot"]
+    plan.update(stage="iron", onGround=True, inWater=False, surveyLakes=False)
+    if n % 5 == 1:
+        row.update(phase="mission", planSnapshot=dict(plan, tick=plan["tick"]+1), next=goal)
+    return row
+
+
 class HostPressure(unittest.TestCase):
     def test_transient_pressure_only_for_active_client_with_headroom(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,6 +74,44 @@ class Stall(unittest.TestCase):
                         elif fault == "route":
                             row["navigation"]["planning"] = True
                 self.assertEqual(plateau.observe(row), fault in ("normal","armor") and n >= 61)
+
+    def test_positive_matches_require_unchanged_idle_iron_retries(self):
+        for fault in (None, "count", "target", "food", "route", "animal", "attempt", "selected",
+                      "threat", "position", "steps", "action", "inventory", "unfed", "navigation"):
+            with self.subTest(fault=fault):
+                detector = o.Plateau()
+                for n in range(63):
+                    r = blocked_iron(n)
+                    if fault == "unfed":
+                        r["food"] = 15
+                    if n == 31:
+                        if fault == "count":
+                            r["lastNext"]["nearbyMatches"] += 1
+                        elif fault == "target":
+                            r["lastNext"]["observedAt"] = [2,60,2]
+                        elif fault == "food":
+                            r["food"] = 19
+                        elif fault == "route":
+                            r["navigation"]["next"] = {"kind":"traverse"}
+                        elif fault == "animal":
+                            r["foodAnimals"]["rabbit"]["nearest"] = 4
+                        elif fault == "attempt":
+                            r["attempts"] = 0
+                        elif fault == "selected":
+                            r["inventorySelected"] += 1
+                        elif fault == "threat":
+                            r["threats"] = [{"type":"skeleton"}]
+                        elif fault == "position":
+                            r["position"][0] += 1
+                        elif fault == "steps":
+                            r["steps"] += 1
+                        elif fault == "action":
+                            r["action"] = "baritone.mine"
+                        elif fault == "inventory":
+                            r["inventory"]["minecraft:stick"] += 1
+                        elif fault == "navigation":
+                            r["navigation"]["planning"] = True
+                    self.assertEqual(detector.observe(r), fault is None and n in (60, 62))
 
     def test_stranded_fortress_requires_inactive_crossing(self):
         goal = dict(kind="fortress", required=7)
@@ -162,6 +212,14 @@ class Audit(unittest.TestCase):
         self.assertRaises(RuntimeError, self.verdict)
         self.assertRaises(RuntimeError, self.verdict, (str(self.game), 42))
         self.events[10]["health"] = 19
+        self.assertRaises(RuntimeError, self.verdict, receipt)
+
+    def test_blocked_iron_audit_rejects_midstream_progress(self):
+        self.events[3:-2] = [blocked_iron(i) for i in range(61)]
+        self.events[-1]["reason"] = "KeyboardInterrupt: SIGTERM"
+        receipt = (str(self.game), self.events[-3]["observedTick"])
+        self.assertEqual(self.verdict(receipt), "plateau")
+        self.events[34]["lastNext"]["nearbyMatches"] = 3
         self.assertRaises(RuntimeError, self.verdict, receipt)
 
     def test_failed_workers_and_changed_shutdown(self):

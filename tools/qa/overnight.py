@@ -39,9 +39,16 @@ class Plateau:
         retry = row.get("phase") == "retrying"
         # A mine survey is offered to the mission between failed retries.
         # An unchanged, idle offer can bridge samples but cannot retire a run.
+        # Nearby matches may be inaccessible. Keep the full goal and
+        # count in the equality key and reject any actionable handoff.
+        matches = goal.get("nearbyMatches")
+        blocked = (type(matches) is int and matches > 0
+                   and row.get("strategy") == "no_dry_survey_route"
+                   and row.get("dimension") == "minecraft:overworld")
         mine = (goal.get("kind") == "scout" and plan.get("stage") in ("iron", "armor")
                 and goal.get("lookFor") == ["iron_ore", "deepslate_iron_ore"]
-                and goal.get("nearbyMatches") == 0 and row.get("lastPhase") == "needs_assistance")
+                and type(matches) is int and (matches == 0 or blocked)
+                and row.get("lastPhase") == "needs_assistance")
         offered = row.get("planSnapshot")
         handoff = (mine and row.get("phase") == "mission" and row.get("next") == goal
                    and isinstance(offered, dict)
@@ -71,7 +78,9 @@ class Plateau:
                 and all(row[k] is False for k in ("inWater", "eyeInWater", "usingItem", "blocking"))
                 and all(row[k] is None for k in ("destination", "jobFailure"))
                 and nav.get("state") == "idle" and nav["task"] is None and nav["planning"] is False
-                and nav["pathLength"] == 0 and "action" in row and "strategy" in row
+                and nav["pathLength"] == 0 and nav.get("next") is None
+                and "action" in row and "strategy" in row and isinstance(row.get("foodAnimals"), dict)
+                and not any(k in goal for k in ("tool", "arguments", "observedAt"))
                 and plan.get("stage") and plan.get("block") == row["position"]
                 and len(row["position"]) == 3 and isinstance(row["inventory"], dict)
                 and all(type(row[k]) is int for k in ("steps", "attempts", "observedTick"))):
@@ -85,12 +94,26 @@ class Plateau:
             self.key = None
             return False
         stable = {k: row[k] for k in keys}
-        if mine and isinstance(row["foodAnimals"], dict):
+        if mine:
             # Distant livestock moving above the mine is irrelevant to this
             # search. Retain all nearby animals and all non-mining telemetry.
+            radius = 24
+            if blocked:
+                if plan.get("onGround") is not True or plan.get("inWater") is not False:
+                    self.key = None
+                    return False
+                stable.update(navigation=nav, lakeStalls=row.get("lakeStalls"),
+                              inventorySelected=row.get("inventorySelected"))
+                # A fed, stocked iron scout does not hunt passing rabbits.
+                # Keep changes inside the six-block local survey, where a
+                # passive animal can still obstruct the player's route.
+                if row["food"] == row["health"] == 20 and any(
+                        row["inventory"].get("minecraft:cooked_" + meat, 0) > 0
+                        for meat in ("beef", "chicken", "mutton", "porkchop", "rabbit", "salmon", "cod")):
+                    radius = 6
             stable["foodAnimals"] = {k:v for k,v in row["foodAnimals"].items()
                                      if not isinstance(v, dict) or not isinstance(v.get("nearest"), (float, int))
-                                     or not v["nearest"] > 24}
+                                     or not v["nearest"] > radius}
         stable["plan"] = {k: v for k, v in plan.items() if k != "tick"}
         now, attempts, tick = row["seconds"], row["attempts"], row["observedTick"]
         if (self.key != stable or not 0 <= now - self.last[0] <= 15
