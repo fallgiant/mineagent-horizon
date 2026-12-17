@@ -111,6 +111,50 @@ fn emergency_ration(s: &Snapshot, args: &Json) -> Option<usize> {
     (0..36).find(|&i| s.item(i).is_some_and(|it| it.short()=="rotten_flesh" && it.count>0))
 }
 
+// The first bites after a hunt can restore sprint immediately. Once safe,
+// cooking the last portion can be the difference between a long wounded
+// search and regeneration. Never leave the current stance to seek supplies.
+fn recovery_roast(s: &Snapshot, w: &dyn BlockView, args: &Json) -> Option<Json> {
+    if args.s("goal") != Some("dragon") || args.b("creditsRun") != Some(true)
+        || args.b("freshWorld") != Some(true) || args.b("allowBreak") != Some(true)
+        || args.b("allowPlace") == Some(false) || !s.integrated || !s.in_world
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !(10..=14).contains(&s.food) || !(s.health > 0. && s.health <= 12.)
+        || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+        || s.gliding || s.vehicle.is_some() || s.screen_open || s.menu.is_some()
+        || s.using_item || s.blocking || s.hurt_time > 0 || s.damage_taken > 0.
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
+            || e.alive && (e.hostile || e.fuse_lit || e.targeting_me || matches!(e.short_kind(),"arrow"|"trident"))
+            && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos)<24.*24.))
+    { return None; }
+    let bag = s.inventory.get(..36)?;
+    let mut food = bag.iter().flatten().filter(|i| i.count > 0 && i.short() != "chicken"
+        && inventory::food_value(&i.id).is_some());
+    let raw = food.next()?;
+    if raw.count != 1 || food.next().is_some() || s.food + inventory::food_value(&raw.id)?.0 >= 18
+        || !matches!(raw.short(), "beef"|"porkchop"|"mutton"|"salmon"|"cod"|"rabbit")
+    { return None; }
+    let cooked = format!("minecraft:cooked_{}", raw.short());
+    if s.food + inventory::food_value(&cooked)?.0 < 18 || s.count("furnace") == 0
+        || !bag.iter().flatten().any(|i| i.short().ends_with("_pickaxe")
+            && i.durability_left().is_none_or(|n| n > 3))
+        || bag.iter().filter(|i| i.is_none()).count() < 3
+    { return None; }
+    let fuel = crate::workshop::choose_fuel(s, &raw.id, 1)?;
+    let burn = crate::workshop::burn_ticks(&fuel)?;
+    if !bag.iter().flatten().any(|i| i.id == fuel && i.count * burn >= 200)
+        || fuel == "minecraft:stick" && s.count("stick") < 4 && !bag.iter().flatten()
+            .any(|i| i.short().ends_with("_log") || i.short().ends_with("_planks") && i.count >= 2)
+    { return None; }
+    crate::workshop::station_site(s, w, &[])?;
+    let verify = Json::obj().with("kind","inventory").with("item", cooked.clone()).with("count",1);
+    let job = Json::obj().with("input",raw.id.clone()).with("output",cooked).with("count",1)
+        .with("fuel",fuel).with("privateFurnace",true).with("cleanupAfter",true);
+    Some(Json::obj().with("stage","food").with("next",Json::obj().with("kind","smelt")
+        .with("tool","furnace.smelt").with("arguments",job).with("verify",vec![verify])))
+}
+
 impl Brain {
     pub(super) fn holding_emergency_ration(&self, s: &Snapshot) -> bool {
         self.mission.as_ref().is_some_and(|m| m.phase=="emergency_ration"
@@ -762,7 +806,15 @@ impl Brain {
             return None;
         }
         let urgent = s.food <= 14 && m.args.s("goal") != Some("food");
-        if urgent
+        let roast = if urgent && self.campaign.is_some() && !self.campaign_work_unsafe(s)
+            && !m.escape.active() && !Combat::exposed_to_bow(s, w)
+            && s.millis >= self.workshop.smelt_after && self.pending_inventory.is_empty()
+            && !self.events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms) < 60_000)
+                .any(|e| e.kind == "recovery_roast")
+        {
+            recovery_roast(s, w, &m.args)
+        } else { None };
+        if urgent && roast.is_none()
             && !Combat::exposed_to_bow(s, w)
             && s.inventory
                 .iter()
@@ -825,7 +877,12 @@ impl Brain {
             let arena = m.args.s("goal") == Some("dragon")
                 && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end");
             let args = if urgent && !fresh && !arena { &food } else { &m.args };
-            let plan = if let Some(plan) = replanned.filter(|_| !urgent) {
+            let plan = if let Some(plan) = roast {
+                // Keep normal job verification and station recovery. A failed
+                // attempt must not block the next ordinary emergency bite.
+                self.event("recovery_roast", plan.clone());
+                plan
+            } else if let Some(plan) = replanned.filter(|_| !urgent) {
                 plan
             } else if args.b("pinnedGather") == Some(true) {
                 let view = self.mining.survey(s, w);
@@ -1223,6 +1280,79 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    fn last_beef() -> (Snapshot, GridWorld, Json) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+        for (slot,id,n) in [(0,"stone_pickaxe",1),(1,"furnace",1),(2,"birch_log",3),
+                           (3,"stick",2),(4,"beef",1),(5,"rotten_flesh",2)] {
+            sim.give(slot,id,n);
+        }
+        let mut s=sim.snapshot();
+        s.integrated=true;
+        s.food=12;
+        s.health=7.82;
+        let args=Json::obj().with("goal","dragon").with("freshWorld",true)
+            .with("pinnedGather",true).with("allowBreak",true).with("creditsRun",true);
+        (s,sim.world,args)
+    }
+
+    #[test]
+    fn last_beef_reaches_regeneration_without_a_second_hunt() {
+        for mode in ["cook","retry","recent_hit","immediate"] {
+            let (mut s,w,args)=last_beef();
+            let mut b=Brain::new("trial","epoch".into());
+            if mode=="immediate" {
+                s.food=6;
+                s.inventory[4].as_mut().unwrap().count=3;
+            }
+            b.call("agent.campaign_start",&Json::obj().with("goal","credits").with("freshWorld",true),&s,&w);
+            b.mission_start(&args,&s,&w);
+            if mode=="retry" { b.event("recovery_roast",Json::Null); }
+            if mode=="recent_hit" { b.workshop.smelt_after=s.millis+5000; }
+            b.mission_tick(&s,&w);
+            if mode!="cook" {
+                assert!(!b.workshop.busy() && b.eating.is_some(),"{mode}");
+                continue;
+            }
+            let m=b.mission.as_ref().unwrap();
+            assert!(b.workshop.busy() && b.eating.is_none());
+            assert_eq!(m.phase,"smelting");
+            let job=m.next.get("arguments").unwrap();
+            assert_eq!(job.s("input"),Some("minecraft:beef"));
+            assert_eq!(job.s("output"),Some("minecraft:cooked_beef"));
+            assert_eq!(job.s("fuel"),Some("minecraft:stick"));
+            assert_eq!(job.b("privateFurnace"),Some(true));
+            assert_eq!(job.b("cleanupAfter"),Some(true));
+            let conditions=m.next.get("verify").unwrap().as_array().unwrap();
+            assert_eq!(evaluate(&s,&w,&b.events,conditions).unwrap().b("passed"),Some(false));
+            s.inventory[4]=Some(crate::snapshot::Item::new("cooked_beef",1));
+            assert_eq!(evaluate(&s,&w,&b.events,conditions).unwrap().b("passed"),Some(true));
+        }
+    }
+
+    #[test]
+    fn reserve_the_last_cut_only_on_a_quiet_funded_site() {
+        use crate::snapshot::{Item, EntityInfo};
+        for mode in ["danger","no_handles","tool","meal","low","unfunded","placement","public","blocked","pork","mutton"] {
+            let (mut s,mut w,mut args)=last_beef();
+            match mode {
+                "danger" => s.entities.push(EntityInfo {id:2,kind:"minecraft:zombie".into(),hostile:true,
+                    alive:true,pos:s.pos.add(Vec3::new(0.,0.,18.)),..Default::default()}),
+                "no_handles" => s.inventory[2]=None,
+                "tool" => s.inventory[0]=None,
+                "meal" => s.inventory[9]=Some(Item::new("bread",1)),
+                "low" => s.food=9,
+                "unfunded" => s.inventory[3]=None,
+                "placement" => args.set("allowPlace",false),
+                "public" => s.integrated=false,
+                "blocked" => for x in -4..=4 { for z in -4..=4 {
+                    if x!=0 || z!=0 {for y in 0..=1 {w.set(s.feet().offset(x,y,z),"minecraft:stone");}}
+                }},
+                _ => s.inventory[4]=Some(Item::new(if mode=="pork" {"porkchop"} else {"mutton"},1)),
+            }
+            assert_eq!(recovery_roast(&s,&w,&args).is_some(),matches!(mode,"pork"|"mutton"),"{mode}");
+        }
+    }
 
     #[test]
     fn critical_ration_is_scoped_and_rechecked_for_each_bite() {
