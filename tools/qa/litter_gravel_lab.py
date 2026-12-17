@@ -104,7 +104,7 @@ def setup(proc,epoch,cancelled):
     check(random_tick_speed()==speed,"Unrestored random ticks")
     field_lab.session(proc,epoch)
     hint = mq.call("agent.progression",**dict(GOAL,goal="dragon",creditsRun=True,pinnedGather=True))["next"]
-    emit("fixture",start=START,kit=KIT,goal=GOAL,hint=hint,cells=len(cells),supplied=True,creditsEligible=False)
+    emit("fixture",start=START,kit=KIT,goal=GOAL,hint=hint,cells=len(cells))
     check(hint.get("kind")=="scout" and hint.get("seekLake") and hint.get("forFlint")
           and hint.get("lookFor")==["gravel"] and hint.get("nearbyMatches")==29,
           ("Expected S25 gravel opportunity",hint))
@@ -214,5 +214,5 @@ if __name__ == "__main__":
     try:
         print(json.dumps(run(parser.parse_args().version,lambda:interrupted,scenario=trial)),flush=True)
     except Exception as exc:
-        emit("verdict",passed=False,reason=str(exc),supplied=True,creditsEligible=False)
+        emit("verdict",passed=False,reason=str(exc))
         sys.exit(1)
