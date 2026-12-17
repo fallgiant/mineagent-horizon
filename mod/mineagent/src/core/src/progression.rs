@@ -1839,6 +1839,54 @@ impl<'a> Survey<'a> {
     // Three raw beef pass the ordinary eight-point travel gate. Once the
     // mining bill is paid, turn them into a real reserve before a long bank
     // survey or Nether crossing. Never start a food, fuel or station search.
+    // A long bank survey can consume the whole raw stack before the next
+    // food check. Prepare the missing station or fuel from carried stock
+    // only when the entire three-meal load is already funded.
+    fn relocation_kitchen(&mut self, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let stack = |id: &str, n: u32| s.inventory.iter().take(36).flatten()
+            .any(|it| it.short() == id && it.count >= n);
+        let furnace = stack("furnace", 1);
+        let boards = s.inventory.iter().take(36).flatten().any(|it|
+            it.short().ends_with("_planks") && it.count >= 4 && workshop::burn_ticks(&it.id) == Some(300));
+        let fuel = boards || stack("coal", 1) || stack("charcoal", 1);
+        if furnace && fuel || s.food < 16 || !stack("crafting_table", 1)
+            || s.count("raw_iron") > 0 || !stack("beef", 3) && !stack("porkchop", 3)
+            || s.inventory.iter().take(36).filter(|it| it.is_none()).count()
+                < 2 + usize::from(!fuel) + usize::from(!furnace)
+        { return None; }
+        if !furnace {
+            // Keep the portal and probe reserve. Do not spend a new
+            // furnace if an existing station is still awaiting recovery.
+            if s.count("cobblestone") < 8 + 16 || !stack("cobblestone", 8)
+                || interact::nearest_block(s, self.world, "furnace", 5).is_some()
+            { return None; }
+            let r = workshop::find_recipe(s, "furnace")?;
+            if r.result_count != 1 || r.width != 3 || r.height != 3
+                || r.ingredients.len() != 8 || !r.ingredients.iter().all(|opts|
+                    opts.iter().any(|id| short(id) == "cobblestone"))
+                || !workshop::can_craft(r, &self.stock)
+            { return None; }
+        }
+        let (item, flag) = if !fuel {
+            // Avoid spending a log if existing planks may already cover
+            // the ordinary two-meal job. Leave one log plus two handles.
+            if self.count("planks") > 0 || self.count("log") < 2 { return None; }
+            let log = LOGS.iter().copied().find(|id| stack(id, 1) && self.usable_meal_log(id))?;
+            (planks(log), "surveyMealBoards")
+        } else {
+            ("furnace".to_owned(), "surveyMealFurnace")
+        };
+        if !self.pickup_ready(events, flag) || events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(), "world_joined" | "world_left") && s.millis.saturating_sub(e.at_ms) < 120_000)
+            .any(|e| e.kind == "mission_ended" && e.data.get("next").is_some_and(|n| n.b(flag)==Some(true)))
+        { return None; }
+        workshop::station_site(s, self.world, &[])?;
+        let step = self.craft(&item, fuel);
+        (step.s("tool") == Some("crafting.craft")).then(|| step.with(flag, true)
+            .with("reason", "Prepare a full batch of carried meat before the next bank survey."))
+    }
+
     fn portal_meal(&mut self, next: &Json, events: &EventStore, args: &Json) -> Option<Json> {
         let s = self.s;
         // A cooked chicken plus raw beef covers ordinary travel but not
@@ -1897,6 +1945,11 @@ impl<'a> Survey<'a> {
                 && e.pos.distance_sqr(s.pos) < 100.)
         {
             return None;
+        }
+        if relocating && !deep && next.i("nearbyMatches") == Some(0)
+            && let Some(step) = self.relocation_kitchen(events)
+        {
+            return Some(step);
         }
         let ready = if final_meal {
             self.stock.iter().filter(|(id, _)| food_value(id).is_some_and(|(n, _)| n >= 5))
@@ -2009,6 +2062,15 @@ impl<'a> Survey<'a> {
                 .any(|it| it.id == fuel && it.count.saturating_mul(ticks) >= count * 200)))
         {
             return None;
+        }
+        // Two planks burn for exactly three steaks. On a long survey use
+        // that last cook before cleanup discards the remaining burn time.
+        if relocating && count == 2 && capacity >= 3
+            && s.inventory.iter().take(36).flatten().any(|it| it.short() == raw && it.count >= 3)
+            && workshop::burn_ticks(&fuel).is_some_and(|ticks| s.inventory.iter().take(36).flatten()
+                .any(|it| it.id == fuel && it.count.saturating_mul(ticks) >= 600))
+        {
+            count = 3;
         }
         // A single steak funds the short probe but stops the later gallery.
         // Add at most one item to this same load, only if that reaches the
@@ -4208,7 +4270,11 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && let Some(step) = survey.portal_meal(&next, events, args)
     {
         stage = "food";
-        next = step.with("portalMeal", true);
+        // Preparations are individually bounded. Only the smelt itself
+        // should suppress a following batch on another mission handoff.
+        next = if step.b("surveyMealBoards") == Some(true) || step.b("surveyMealFurnace") == Some(true) {
+            step
+        } else { step.with("portalMeal", true) };
     }
     if fresh_miner && stage == "food" && next.s("kind") == Some("forage")
         && let Some(step) = fleece::hunt_supply(&survey, args, events)
@@ -6460,6 +6526,61 @@ mod tests {
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
             .with("creditsRun",true).with("surveyLakes",false);
         (s,GridWorld::flat(),a)
+    }
+
+    #[test]
+    fn bank_survey_converts_one_spare_log_and_surplus_stone_then_cooks_three() {
+        let (mut s, w, args) = deep_armor_kit();
+        let a = args.with("conventionalSurvey", true);
+        s.food = 17;
+        s.inventory[5] = Some(Item::new("beef", 3));
+        s.inventory[7] = None;
+        s.inventory[8] = Some(Item::new("birch_log", 2));
+        s.inventory[11] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[36] = Some(Item::new("iron_boots", 1));
+        s.inventory[39] = Some(Item::new("iron_helmet", 1));
+        for slot in 12..33 { s.inventory[slot] = Some(Item::new("dirt", 64)); }
+        s.recipes = vec![recipe("birch_planks", 4, &["birch_log"], 1, 1),
+                          recipe("furnace", 1, &["cobblestone"; 8], 3, 3)].into();
+        let mut events = EventStore::new("qa".into());
+        for case in ["threat", "single_log", "last_blocks", "no_table", "no_room", "hunger", "disabled"] {
+            let (mut player, mut options) = (s.clone(), a.clone());
+            match case {
+                "threat" => player.entities.push(EntityInfo {
+                    hostile: true, alive: true, pos: Vec3::new(15.5, 64., 0.5), ..Default::default()
+                }),
+                "single_log" => player.inventory[8] = Some(Item::new("birch_log", 1)),
+                "last_blocks" => player.inventory[6] = Some(Item::new("cobblestone", 23)),
+                "no_table" => player.inventory[3] = None,
+                "no_room" => player.inventory[33] = Some(Item::new("dirt", 64)),
+                "hunger" => player.food = 14,
+                _ => options.set("conventionalSurvey", false),
+            }
+            let refused = go(&player, &w, options);
+            assert_ne!(next(&refused).b("surveyMealBoards"), Some(true), "{case}: {refused}");
+        }
+        for (flag, item, count, slot) in [
+            ("surveyMealBoards", "birch_planks", 4, 33),
+            ("surveyMealFurnace", "furnace", 1, 7),
+        ] {
+            let proposed = plan(&s, &w, &events, &a);
+            let step = next(&proposed);
+            assert_eq!(step.b(flag), Some(true), "{proposed}");
+            assert_eq!(step.get("arguments").unwrap().s("item"), Some(normalize(item).as_str()));
+            events.push("mission_ended", 0, Json::obj().with("next", step.clone()));
+            assert_ne!(next(&plan(&s, &w, &events, &a)).b(flag), Some(true));
+            s.inventory[slot] = Some(Item::new(item, count));
+            if item == "birch_planks" { s.inventory[8] = Some(Item::new("birch_log", 1)); }
+            else { s.inventory[6] = Some(Item::new("cobblestone", 56)); }
+        }
+        let ready = plan(&s, &w, &events, &a);
+        assert_eq!(next(&ready).b("portalMeal"), Some(true), "{ready}");
+        let job = next(&ready).get("arguments").unwrap();
+        assert_eq!(job.s("output"), Some("minecraft:cooked_beef"));
+        assert_eq!(job.s("fuel"), Some("minecraft:birch_planks"));
+        assert_eq!(job.i("count"), Some(3));
+        assert_eq!(job.b("privateFurnace"), Some(true));
+        assert_eq!(job.b("cleanupAfter"), Some(true));
     }
 
     #[test]
