@@ -1593,6 +1593,101 @@ impl<'a> Survey<'a> {
         self.adjacent_meal_log().map(|step| step.with("bankMealLog", true))
     }
 
+    // Do not recover and replace the first table for the axe if the
+    // same stance already supplies both tools. The ordinary pick remains
+    // the fallback after any failed receipt or change in terrain.
+    fn daytime_tools(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || !self.survey_lakes || self.tier != 1
+            || next.s("tool") != Some("crafting.craft")
+            || next.get("arguments")?.s("item") != Some("minecraft:stone_pickaxe")
+            || !matches!(s.day_time, Some(0..10500)) || !self.pickup_safe()
+            || s.food < 18 || s.health < 18. || s.gliding || s.damage_taken > 0.
+            || s.count("crafting_table")==0 || s.count("diamond")>=3 || s.count("obsidian")>0
+            || ["obsidian","diamond_ore","deepslate_diamond_ore","nether_portal"].iter()
+                .any(|id| self.nearest.contains_key(*id))
+            || s.inventory.iter().flatten().any(|i| i.short().ends_with("_axe") || i.short().ends_with("_sword"))
+        { return None; }
+        let recent = || events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(),"world_left"|"world_joined") && s.millis.saturating_sub(e.at_ms)<120_000);
+        let attempted = |key:&str| recent().any(|e| e.kind=="mission_step_started" && e.data.b(key)==Some(true));
+        if attempted("stonePair") { return None; }
+        let mut pair = next.clone();
+        workshop::batch_gear(s,&mut pair,&["stone_pickaxe","stone_axe"]);
+        if pair.get("arguments")?.get("items").is_some() {
+            return Some(pair.with("stonePair",true));
+        }
+
+        // Only delay a ready pick when the normal recipes demonstrably
+        // accept six cobble and four sticks. Never scout for missing stock.
+        for id in ["stone_pickaxe","stone_axe"] {
+            let r=workshop::find_recipe(s,id)?;
+            if r.result_count!=1 || r.ingredients.len()!=5 || r.ingredients.iter().enumerate()
+                .any(|(i,v)| !v.iter().any(|it|short(it)==if i<3 {"cobblestone"} else {"stick"}))
+            { return None; }
+        }
+        let handles=s.count("stick")<4;
+        if handles {
+            let r=workshop::find_recipe(s,"stick")?;
+            if attempted("pairHandles") || !r.fits_2x2() || r.result_count!=4 || r.ingredients.len()!=2
+                || !r.ingredients.iter().flatten().all(|id| id.ends_with("_planks"))
+                || !workshop::can_craft(r,&self.stock)
+            { return None; }
+        }
+        let held=s.count("cobblestone");
+        if held>=6 {
+            return handles.then(||self.craft("stick",false).with("pairHandles",true));
+        }
+        let missing=6-held;
+        if missing>3 || !self.surveyed || !s.inventory.iter().take(36).flatten().any(|i|
+            i.short()=="wooden_pickaxe" && i.durability_left().is_some_and(|n|n>missing+3))
+        { return None; }
+        let mut opened=Vec::new();
+        let mut starts=0;
+        for e in recent().filter(|e| e.data.get("pairStone").is_some()) {
+            if e.kind=="mission_step_started" {
+                starts+=1;
+                if starts>=3 || e.data.i("pairStone")? >= i64::from(held) { return None; }
+            } else if e.kind=="mission_step_verified" {
+                opened.push(e.data.get("observedAt")?.clone());
+            }
+        }
+
+        // Use only stone walls identified by the existing local survey.
+        // Never cut through a return tread. Open head first, then allow a
+        // lower cut only beneath our own verified opening.
+        let f=s.feet();
+        let rock=self.sources.get("stone")?;
+        let stable=|p|self.world.block(p).is_some_and(|b| b.standable() && b.full() && !b.falls
+            && !b.dangerous && b.fluid==crate::blocks::Fluid::None);
+        if !stable(f.down()) {return None;}
+        let ticks=|b:&crate::blocks::BlockInfo|crate::inventory::route_break_ticks(s,b);
+        let mut ctx=PathContext::new(self.world,&ticks);
+        ctx.allow_water=false;
+        let mut available=0;
+        let mut first=None;
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let base=f.offset(dx,0,dz);
+            let head=base.up();
+            if !rock.contains(&base) || !stable(base.down()) || !stable(head.up())
+                || ctx.clear_cost(base)>=path::cost::INF {continue;}
+            let (p,count)=if rock.contains(&head) && ctx.clear_cost(head)<path::cost::INF {
+                (head,2)
+            } else if opened.contains(&Json::from(head.arr())) && self.world.block(head)?.is_air() {
+                (base,1)
+            } else {continue};
+            if interact::exposed_hit(self.world,s.eye(),p).is_none() {continue;}
+            first.get_or_insert(p);
+            available+=count;
+            if available>=missing {break;}
+        }
+        if available<missing {return None;}
+        Some(gain("gather","Finish both stone tools from this exposed wall before placing the table.",
+            "baritone.mine",Json::obj().with("blocks",vec![normalize("stone")]).with("quantity",1),
+            "cobblestone",held+1).with("observedAt",first?.arr()).with("dimension",s.dimension.as_str())
+            .with("noTerrainEdits",true).with("pairStone",held))
+    }
+
     // At dusk an approach can be interrupted between the first table
     // and the first stone vein. Put the weapon first, but only when the
     // exact recipes also fund the scheduled pick in the same table job.
@@ -3917,6 +4012,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step;
     }
     if solo_miner && let Some(step) = survey.dusk_tools(&next,events)
+        .or_else(||survey.daytime_tools(&next,events))
         .or_else(||survey.starter_timber(&next, events)) {
         next = step;
     }
@@ -4414,6 +4510,79 @@ mod tests {
         s.inventory[0] = None;
         s.food = 10;
         assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn daylight_quarry_finishes_two_stone_tools_in_one_table_job() {
+        let a=args("dragon").with("fastStart",true).with("surveyLakes",true).with("freshWorld",true)
+            .with("creditsRun",true).with("pinnedGather",true).with("allowBreak",true).with("allowPlace",true);
+        let mut s=snapshot(&[("wooden_pickaxe",1),("crafting_table",1),("spruce_planks",3),("stick",2),
+            ("cobblestone",3),("spruce_log",6),("porkchop",3)]);
+        s.integrated=true;
+        s.day_time=Some(1520);
+        s.block_reach=4.5;
+        let rock=["cobblestone","cobblestone","cobblestone","stick","stick"];
+        s.recipes=vec![recipe("stone_pickaxe",1,&rock,3,3),recipe("stone_axe",1,&rock,2,3),
+            recipe("stick",4,&["spruce_planks";2],1,2)].into();
+        let mut w=GridWorld::flat();
+        let east=s.feet().offset(1,0,0);
+        let west=s.feet().offset(-1,0,0);
+        for foot in [east,west] {
+            for y in 0..=2 {w.set(foot.offset(0,y,0),"stone");}
+        }
+        let pick_only=|p:&Json| {
+            assert_eq!(next(p).get("arguments").and_then(|a|a.s("item")),Some("minecraft:stone_pickaxe"),"{p}");
+            assert!(next(p).get("arguments").unwrap().get("items").is_none());
+        };
+        for case in ["insufficient","wet","sand","handles","wear","no_lake","night","remote","recent","injured"] {
+            let mut t=s.clone();
+            let mut map=w.clone();
+            let mut args=a.clone();
+            match case {
+                "insufficient"=>map.set(west.up(),"air"),
+                "wet"=>map.set(west.offset(0,1,1),"water"),
+                "sand"=>map.set(west.up().up(),"sand"),
+                "handles"=>t.inventory[2]=Some(Item::new("spruce_planks",1)),
+                "wear"=>t.inventory[0].as_mut().unwrap().damage=54,
+                "no_lake"=>args.set("surveyLakes",false),
+                "night"=>t.day_time=Some(14000),
+                "remote"=>t.integrated=false,
+                "recent"=>t.damage_taken=1.,
+                _=>t.health=17.,
+            }
+            pick_only(&go(&t,&map,args));
+        }
+        let mut events=EventStore::new("quarry".into());
+        for p in [east.up(),east,west.up()] {
+            let r=plan(&s,&w,&events,&a);
+            let step=next(&r);
+            assert_eq!(step.get("observedAt"),Some(&Json::from(p.arr())),"{r}");
+            assert_eq!(step.b("noTerrainEdits"),Some(true));
+            events.push("mission_step_started",0,step.clone());
+            pick_only(&plan(&s,&w,&events,&a));
+            w.set(p,"air");
+            s.inventory[4].as_mut().unwrap().count+=1;
+            events.push("mission_step_verified",0,step.clone());
+        }
+        let out=plan(&s,&w,&events,&a);
+        assert_eq!(next(&out).b("pairHandles"),Some(true),"{out}");
+        events.push("mission_step_started",0,next(&out).clone());
+        pick_only(&plan(&s,&w,&events,&a));
+        s.inventory[3].as_mut().unwrap().count+=4;
+        s.inventory[2].as_mut().unwrap().count-=2;
+        let out=plan(&s,&w,&events,&a);
+        let step=next(&out);
+        assert_eq!(step.b("stonePair"),Some(true),"{out}");
+        let params=step.get("arguments").unwrap();
+        assert!(workshop::CraftJob::start(&s,&w,params).is_ok());
+        for list in [params.get("items"),step.get("verify")] {
+            let pair=list.unwrap().as_array().unwrap();
+            assert_eq!(pair.len(),2);
+            assert_eq!(pair[0].s("item"),Some("minecraft:stone_pickaxe"));
+            assert_eq!(pair[1].s("item"),Some("minecraft:stone_axe"));
+        }
+        events.push("mission_step_started",0,step.clone());
+        pick_only(&plan(&s,&w,&events,&a));
     }
 
     #[test]
