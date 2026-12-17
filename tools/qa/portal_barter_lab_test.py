@@ -92,5 +92,69 @@ class Verification(unittest.TestCase):
         self.assertNotEqual(lab.terrain("west"),lab.terrain("east"))
 
 
+def supply_trace():
+    rows = trace("east")
+    for row in rows:
+        row["screen"] = "playing"
+        row["inv"]["blaze_powder"] = 12
+    for n, z in enumerate([53, 63, 73, 77, 77, 77, 67, 57, 47, 47] + [47]*6):
+        inv = dict(blaze_powder=12, leather=3, gold_nugget=2)
+        if n in (3, 4):
+            inv.update(gold_nugget=11)
+        elif 5 <= n <= 8:
+            inv.update(gold_ingot=1)
+        elif n == 15:
+            inv.update(leather=6)
+        tick = rows[-1]["tick"] + 20
+        rows.append(dict(rows[-1], tick=tick, seconds=tick/20, pos=[3.5,112,z+.5],
+                         merchant=2 if z==47 else None, inv=inv))
+    return rows
+
+
+class ResupplyTrial(unittest.TestCase):
+    def test_repeat_drop_is_a_separate_receipt(self):
+        rows = supply_trace()
+        result = lab.verify("resupply", rows, [1])
+        self.assertEqual(result["batches"], [11, 9])
+        self.assertEqual(result["pickups"], {"leather":6})
+        self.assertEqual(result["spent"], 2)
+        self.assertEqual(result["returnTicks"], 80)
+        self.assertFalse(result["eye"])
+        for row in rows[17:]:
+            row["inv"]["ender_pearl"] = row["inv"].pop("leather")
+        result = lab.verify("resupply", rows, [1])
+        self.assertEqual(result["pickups"], {"ender_pearl":6})
+        self.assertFalse(result["eye"])
+
+    def test_refuses_unfunded_repeated_spending_and_disappearing_loot(self):
+        for index, updates in [(22, {"gold_nugget":8}), (24, {"leather":2}),
+                               (28, {"gold_ingot":1}), (28, {"leather":6}),
+                               (33, {"leather":3}), (33, {"ender_eye":1})]:
+            rows = supply_trace()
+            rows[index]["inv"].update(updates)
+            with self.assertRaises(RuntimeError, msg=str(updates)):
+                lab.verify("resupply", rows, [1])
+        rows = supply_trace()
+        rows[27]["merchant"] = None
+        with self.assertRaises(RuntimeError):
+            lab.verify("resupply", rows, [1])
+
+    def test_requires_both_veins_and_real_nugget_yield(self):
+        result = lab.verify("resupply", supply_trace(), [1])
+        vein = [(4,112,6), (4,112,7), (4,112,78), (4,113,78)]
+        lab.verify_yield(result, vein)
+        for cuts in (vein[:-1], vein[1:], vein[:2]*2, vein[2:]*2):
+            with self.assertRaises(RuntimeError):
+                lab.verify_yield(result, cuts)
+
+    def test_resupply_only_changes_supply_and_goal_count(self):
+        self.assertEqual(lab.SINGLE_CASES, ("west", "east", "empty"))
+        self.assertEqual(lab.stages("resupply"), [lab.STAGES[0], dict(lab.STAGES[1], count=12)])
+        self.assertEqual(lab.gear("resupply"), {**lab.GEAR, "hotbar.2":"blaze_powder 12"})
+        self.assertEqual(lab.stages("east"), lab.STAGES)
+        self.assertEqual(lab.gear("east"), lab.GEAR)
+        self.assertIn("fill 4 112 77 4 113 87 nether_gold_ore", lab.terrain("resupply"))
+
+
 if __name__ == "__main__":
     unittest.main()

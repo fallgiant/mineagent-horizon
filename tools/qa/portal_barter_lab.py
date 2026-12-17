@@ -3,6 +3,10 @@
 python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 580 -- \
   python3 -B -u tools/qa/portal_barter_lab.py VERSION --case all
 
+Opt-in two earned batches (separate from the original --case all):
+python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 390 -- \
+  python3 -B -u tools/qa/portal_barter_lab.py VERSION --case resupply --seconds 240
+
 Supplied linked gates, tools, boots and powder. No gold currency, destination
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
@@ -28,6 +32,8 @@ from portal_spring import scan
 # Mining next to any piglin is unsafe even through walls. Offset the initially
 # occluded trader far enough from the *whole* exposed vein on both layouts.
 CASES = {"west": (-1, 46), "east": (1, 51), "empty": (1, None)}
+SINGLE_CASES = tuple(CASES)
+CASES["resupply"] = (1, 46)
 STAGES = [dict(goal="portal"), dict(goal="eyes", count=1, freshWorld=True, allowBreak=True, allowPlace=True)]
 GEAR = {**KIT, "hotbar.3": "iron_pickaxe", "hotbar.4": "crafting_table"}
 STAT = dict(hurt="custom:minecraft.damage_taken", dealt="custom:minecraft.damage_dealt",
@@ -37,9 +43,93 @@ GATE = ["fill -1 111 0 2 115 0 obsidian", "fill 0 112 0 1 114 0 air",
         "fill 0 112 0 1 114 0 nether_portal[axis=x]"]
 
 
+def gear(case):
+    return {**GEAR, "hotbar.2": "blaze_powder 12"} if case == "resupply" else GEAR
+
+
+def stages(case):
+    # Two real rolls can yield at most eight pearls. Even a lucky first roll
+    # must leave the ordinary eyes goal active for the supply trip.
+    return [STAGES[0], dict(STAGES[1], count=12)] if case == "resupply" else STAGES
+
+
+class Resupply:
+    """Inventory ledger for two separately earned, paid and received rolls."""
+
+    def __init__(self):
+        self.crafts, self.offers, self.receipts = [], [], []
+        self.loot = Counter()
+        self.picked = 0
+        self.first_batch = None
+
+    def observe(self, row):
+        if row["dim"] != NETHER or row["screen"] != "playing":
+            return False
+        inv = Counter(row["inv"])
+        z = math.floor(row["pos"][2])
+        check(not row["completed"] and not inv["ender_eye"] and inv["blaze_powder"] == 12,
+              "Unexpected eye credit or missing powder")
+        held = len(self.crafts) - len(self.offers)
+        wallet = inv["gold_ingot"]
+        check(wallet in (0, 1), "Multiple ingots in one batch")
+        if wallet > held:
+            batch = len(self.crafts)
+            check(batch == len(self.receipts) < 2 and self.picked >= 9 * (batch+1)
+                  and (z < 21 if batch == 0 else z >= 70), "Missing independent funded craft")
+            self.crafts.append(row["tick"])
+        elif wallet < held:
+            check(row["merchant"] is not None and row["merchant"] <= 5 and 32 <= z < 65,
+                  "Payment away from merchant")
+            self.offers.append(row["tick"])
+        picked = inv["gold_nugget"] + 9 * len(self.crafts)
+        check(picked >= self.picked, "Lost currency")
+        if picked > self.picked:
+            check((not self.offers and z < 21) or (len(self.receipts) == 1 and z >= 70),
+                  "Gold pickup outside independent supply trips")
+            self.picked = picked
+        loot = Counter({k: inv[k] for k in REWARDS if inv[k]})
+        if loot != self.loot:
+            delta = loot - self.loot
+            check(not self.loot - loot and len(delta) == 1
+                  and len(self.offers) == len(self.receipts)+1
+                  and row["tick"] - self.offers[-1] >= 80
+                  and (not delta["ender_pearl"] or 2 <= delta["ender_pearl"] <= 4),
+                  "Unmatched trade receipt")
+            self.loot = loot
+            self.receipts.append(dict(tick=row["tick"], loot=dict(delta)))
+            if len(self.receipts) == 1:
+                check(9 <= picked < 18, "Pre-funded second payment")
+                self.first_batch = picked
+        return len(self.receipts) == 2
+
+    def result(self):
+        check(len(self.receipts) == 2 and self.picked >= 18, "Missing resupply or return trade")
+        return dict(spent=2, pickups=dict(self.loot), eye=False, outcome="two_trades",
+                    nuggets=self.picked, batches=[self.first_batch, self.picked-self.first_batch],
+                    crafts=self.crafts, offers=self.offers, receipts=self.receipts,
+                    resupplyTicks=self.crafts[1]-self.receipts[0]["tick"],
+                    returnTicks=self.offers[1]-self.crafts[1])
+
+
+def vein_cells(case):
+    cells = scan(-4,112,5,4,113,16)
+    if case == "resupply":
+        cells.update(scan(-4,112,77,4,113,87))
+    return cells
+
+
+def verify_yield(metrics, vein):
+    batches = metrics.get("batches", [metrics["nuggets"]])
+    for i, nuggets in enumerate(batches):
+        count = sum(int(z >= 77) == i for _, _, z in vein)
+        check((2 if not i else 1) <= count <= 6 and 2*count <= nuggets <= 6*count,
+              "Invalid cut count or nugget yield")
+
+
 def terrain(case):
     d, _ = CASES[case]
-    return ["fill -7 110 -4 7 119 58 netherrack hollow",
+    commands = [
+            "fill -7 110 -4 7 119 58 netherrack hollow",
             "fill -6 111 -3 6 111 57 netherrack",
             "fill -6 118 -3 6 118 57 shroomlight",
             "fill -6 112 -3 6 117 -2 basalt",
@@ -52,12 +142,23 @@ def terrain(case):
             "fill -6 112 32 -6 117 57 blackstone",
             "fill 6 112 32 6 117 57 blackstone",
             f"fill {-5*d} 112 39 {-4*d} 115 40 chiseled_polished_blackstone"]
+    if case == "resupply":
+        # Open the far wall onto a second deposit outside the 24-block
+        # piglin exclusion radius. Keep the merchant mobile throughout.
+        commands.extend(["fill -7 110 57 7 119 92 netherrack hollow",
+                         "fill -6 112 57 6 117 58 air",
+                         "fill -6 111 57 6 111 91 netherrack",
+                         "fill -6 118 57 6 118 91 shroomlight",
+                         "fill 4 112 77 4 113 87 nether_gold_ore"])
+    return commands
 
 
 def audit_vein(case, cells):
     d, _ = CASES[case]
     expected = {(x, y, z) for x, first, end in [(-4*d, 5, 17), (4*d, 6, 16)]
                 for z in range(first, end) for y in (112, 113)}
+    if case == "resupply":
+        expected.update((4, y, z) for z in range(77, 88) for y in (112, 113))
     exposed = {p for p, block in cells.items() if block == "nether_gold_ore"}
     check(exposed <= expected and all(cells.get(p, "air") == "air" for p in expected-exposed),
           "Unexpected vein edits")
@@ -71,6 +172,7 @@ def verify(case, rows, transitions):
     contact, arrived, flank, found, offer, receipt = (None,)*6
     last = None
     peak = 0
+    ledger = Resupply() if case == "resupply" else None
     for row in rows:
         x, y, z = map(math.floor, row["pos"])
         inv = Counter(row["inv"])
@@ -89,10 +191,13 @@ def verify(case, rows, transitions):
             check(contact is not None and x in (0, 1) and y == 112 and abs(z) <= 1,
                   "Wrong arrival gate")
             arrived = row["seconds"]
-        check(y == 112 and abs(x) <= 6 and -1 <= z <= 57, "Escaped the supplied course")
+        check(y == 112 and abs(x) <= 6 and -1 <= z <= (91 if ledger else 57), "Escaped the supplied course")
         if 21 <= z <= 26:
             check(d*x >= 1 and (z < 25 or d*x >= 3), "Wrong flank or lava crossing")
             flank = row["seconds"]
+        if ledger:
+            ledger.observe(row)
+            continue
         peak = max(peak, inv["gold_nugget"])
         if row.get("screen", "playing") != "playing":
             continue  # cursor contents are absent from the inventory snapshot
@@ -110,6 +215,9 @@ def verify(case, rows, transitions):
             check(offer is not None and row["tick"]-offer >= 80 and len(loot) == 1
                   and (receipt is None or receipt == loot), "Unmatched item gain")
             receipt = loot
+    if ledger:
+        check(flank is not None, "No observed flank")
+        return dict(case=case, seconds=rows[-1]["seconds"], entered=arrived, flank=flank, **ledger.result())
     # A second drop may arrive between opening the table and the recipe
     # consuming nine nuggets. Reconcile the full count against the server's
     # picked_up counter and the independently verified single craft below.
@@ -133,16 +241,19 @@ class Passage(Arrival):
         self.command("tp @s 0.5 112 4.5", OVER)
         for line in ["fill -6 110 -6 6 119 7 stone hollow", "fill -5 111 -5 5 111 6 stone", *GATE]:
             self.command(line, OVER)
-        self.transfer(OVER, NETHER, "0.5 112 3.5")
+        # Center the spectator while preparing the longer course so both
+        # veins and the portal fit inside the normal five-chunk view.
+        self.transfer(OVER, NETHER, "0.5 112 46.5" if self.case == "resupply" else "0.5 112 3.5")
         for line in terrain(self.case):
             self.command(line, NETHER)
-        self.command("kill @e[type=item,x=-7,y=110,z=-4,dx=14,dy=9,dz=62]", NETHER)
+        length = 96 if self.case == "resupply" else 62
+        self.command(f"kill @e[type=item,x=-7,y=110,z=-4,dx=14,dy=9,dz={length}]", NETHER)
         self.command("difficulty normal", NETHER)
         self.command("difficulty", NETHER, "The difficulty is Normal")
         self.command("execute unless entity @e[type=piglin,distance=..64]", NETHER, "Test passed")
         self.command("execute if block 0 112 0 nether_portal[axis=x]", NETHER, "Test passed")
         self.command("execute if block 0 113 25 basalt", NETHER, "Test passed")
-        check(not audit_vein(self.case, scan(-4,112,5,4,113,16)), "Missing ore before handoff")
+        check(not audit_vein(self.case, vein_cells(self.case)), "Missing ore before handoff")
         self.trader = None
         if target:
             # Inspect the live merchant before returning for the actual handoff.
@@ -157,7 +268,7 @@ class Passage(Arrival):
         for cmd in ("tp @s 0.5 112 4.5 180 0", "gamemode survival @s", "clear @s", "effect clear @s",
                     "effect give @s instant_health 1 10 true", "effect give @s saturation 1 20 true"):
             self.command(cmd, OVER)
-        for slot, stack in GEAR.items():
+        for slot, stack in gear(self.case).items():
             self.command(f"item replace entity @s {slot} with {stack}", OVER)
         for i, (stat, criterion) in enumerate({**STAT, **{k: f"picked_up:minecraft.{k}" for k in REWARDS}}.items()):
             name = self.tag + str(i)
@@ -167,12 +278,13 @@ class Passage(Arrival):
             self.command(f"scoreboard players set @s {name} 0", OVER)
         ticks(22)
         self.command("execute if block 0 112 0 nether_portal[axis=x]", OVER, "Test passed")
-        expected = Counter({item.split()[0]: int((item.split()+["1"])[1]) for item in GEAR.values()})
+        expected = Counter({item.split()[0]: int((item.split()+["1"])[1]) for item in gear(self.case).values()})
         check(inventory(mq.call("game.get_state")) == expected, "Wrong kit or supplied currency")
 
     def fight(self, seconds):
         self.playing = True
         rows, transitions = [], []
+        ledger = Resupply() if self.case == "resupply" else None
         cursors = {key: mq.ctl(key)["last"] for key in ("events", "input-log")}
         began = time.monotonic()
         while True:
@@ -210,10 +322,13 @@ class Passage(Arrival):
             rows.append(row)
             report("step", case=self.case, **row)
             if len(rows) == 1:
-                check(row["dim"] == OVER and mq.call("agent.campaign_start", stages=STAGES, seconds=seconds)["active"],
+                check(row["dim"] == OVER and mq.call("agent.campaign_start", stages=stages(self.case), seconds=seconds)["active"],
                       "Campaign refused")
                 continue
-            if host["screen"] == "playing" and (row["completed"] or (self.trader and any(inv[k] for k in REWARDS if k != "ender_pearl"))
+            if ledger:
+                if ledger.observe(row):
+                    break
+            elif host["screen"] == "playing" and (row["completed"] or (self.trader and any(inv[k] for k in REWARDS if k != "ender_pearl"))
                     or (not self.trader and row["dim"] == NETHER and row["pos"][2] >= 32 and inv["gold_ingot"])):
                 break
             check(status["active"], "Premature campaign exit")
@@ -228,12 +343,11 @@ class Passage(Arrival):
         self.metrics = verify(self.case, rows, transitions)
         end = inventory(mq.call("game.get_state"))
         check(end == rows[-1]["inv"], "Inventory changed during cancellation")
-        vein = audit_vein(self.case, scan(-4,112,5,4,113,16))
+        vein = audit_vein(self.case, vein_cells(self.case))
         count = len(vein)
-        check(2 <= count <= 6 and 2*count <= self.metrics["nuggets"] <= 6*count,
-              "Invalid cut count or nugget yield")
+        verify_yield(self.metrics, vein)
         self.metrics["vein"] = vein
-        scores = dict(hurt=0, dealt=0, ore=count, ingot=1, nuggets=self.metrics["nuggets"],
+        scores = dict(hurt=0, dealt=0, ore=count, ingot=2 if ledger else 1, nuggets=self.metrics["nuggets"],
                       eye=int(self.metrics["eye"]))
         for k, name in self.stats.items():
             n = scores.get(k, self.metrics["pickups"].get(k, 0))
@@ -259,5 +373,7 @@ if __name__ == "__main__":
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
-    run_cases(args.version, CASES if args.case == "all" else [args.case], 0, args.seconds,
+    if args.case == "resupply" and args.require_eye:
+        parser.error("resupply measures two receipts and cannot complete twelve eyes")
+    run_cases(args.version, SINGLE_CASES if args.case == "all" else [args.case], 0, args.seconds,
               args.require_eye, lambda: interrupted, Passage)
