@@ -209,6 +209,14 @@ impl Navigator {
     fn supported_position(&self, s: &Snapshot, world: &dyn BlockView) -> BlockPos {
         let feet = standing_pos(s, world);
         if let Some(m) = self.moves.get(self.index) {
+            // The host can still report ground contact on the first frame
+            // after a support breaks. Crossing the next block boundary on
+            // that frame is not a landing, even at the final goal.
+            if m.kind == MoveKind::Downward && feet == m.to && s.on_ground
+                && !s.in_water && s.pos.y - m.to.y as f64 >= 0.01
+            {
+                return m.from;
+            }
             if m.kind == MoveKind::Bridge && feet == m.to && s.on_ground
                 && !world.block(feet.down()).is_some_and(|b| b.standable())
             {
@@ -483,7 +491,9 @@ impl Navigator {
                 // stay perched on its neighbour. Move to the middle first.
                 let correction = m.from.bottom_center().sub(s.pos);
                 c.sneak = s.on_ground;
-                if s.on_ground && feet == m.from && b == feet.down() {
+                if s.on_ground && feet == m.from && b == feet.down()
+                    && (s.pos.y - m.from.y as f64).abs() < 0.01
+                {
                     if correction.horizontal_length() > 0.16 {
                         c.yaw = Some(yaw_of(correction));
                         c.forward = 1.;

@@ -964,8 +964,7 @@ impl Brain {
                     // issue the next swing on this very landing tick.
                     s.on_ground && w.block(s.feet().down()).is_some_and(|b| b.standable())
                         && self.nav.moves.iter().skip(self.nav.index).find(|m| m.from == s.feet())
-                            .is_some_and(|m| m.kind != crate::path::MoveKind::Downward
-                                || !vertical::can_cut(s,w,m.to))
+                            .is_some_and(|m| !vertical::retain_descent(s,w,m))
                 } else {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| {
                         m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())

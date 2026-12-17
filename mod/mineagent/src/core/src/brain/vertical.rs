@@ -26,7 +26,7 @@ fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| b.is_air())
 }
 
-fn ready(s: &Snapshot, w: &dyn BlockView) -> bool {
+fn clear_stance(s: &Snapshot, w: &dyn BlockView) -> bool {
     let p = s.feet();
     s.in_world
         && !s.creative
@@ -42,13 +42,20 @@ fn ready(s: &Snapshot, w: &dyn BlockView) -> bool {
         && s.vehicle_id.is_none()
         && s.health >= 8.
         && s.pos.is_finite()
-        && (s.pos.y - p.y as f64).abs() < 0.01
         && clear(w, p)
         && clear(w, p.up())
         && !s
             .entities
             .iter()
             .any(|e| e.alive && (e.hostile || e.is_player) && e.pos.distance_sqr(s.pos) < 64.)
+}
+
+fn at_floor(s: &Snapshot) -> bool {
+    (s.pos.y - s.feet().y as f64).abs() < 0.01
+}
+
+fn ready(s: &Snapshot, w: &dyn BlockView) -> bool {
+    at_floor(s) && clear_stance(s, w)
 }
 
 fn safe_ring(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -63,8 +70,28 @@ fn safe_ring(w: &dyn BlockView, p: BlockPos) -> bool {
 // waits for a stationary stance before swinging, so accept ordinary drift
 // here while still aborting rapid displacement or a change of support.
 pub(super) fn can_cut(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    at_floor(s) && checked_column(s, w, p)
+}
+
+// During a one-cell fall the host can retain on_ground for the first
+// fractional frame. Preserve the pin only. The executor checks physical
+// landing separately before advancing or swinging again.
+pub(super) fn retain_descent(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    if m.from != s.feet() || m.kind != MoveKind::Downward || m.to != m.from.down() {
+        return false;
+    }
+    if at_floor(s) {
+        return can_cut(s, w, m.to);
+    }
+    s.vel.y <= 0.
+        && s.pos.sub(m.from.bottom_center()).horizontal_length() <= 0.16
+        && s.vel.horizontal_length() < 0.035
+        && checked_column(s, w, m.to)
+}
+
+fn checked_column(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     p == s.feet().down()
-        && ready(s, w)
+        && clear_stance(s, w)
         && s.vel.horizontal_length() < 0.3
         && w.block(p)
             .is_some_and(|b| stable(&b) && soil_or_rock(&b.id) && b.breakable())
@@ -662,6 +689,57 @@ mod tests {
         }
         assert_eq!(nav.replans, 0, "{}", nav.status());
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn stale_ground_between_shaft_cuts_retains_the_pin_without_attacking() {
+        let mut sim = rig(64);
+        let moves = descent(&sim).unwrap();
+        let mut nav = Navigator::default();
+        nav.start(
+            Goal::Block(moves.last().unwrap().to),
+            NavSettings {
+                allow_water: false,
+                ..Default::default()
+            },
+        );
+        nav.moves = moves.clone();
+        nav.segment_complete = true;
+        for (i, m) in moves.iter().enumerate() {
+            sim.world.set(m.to, "air");
+            for fraction in [0.92, 0.77, 0.23] {
+                let mut s = sim.snapshot();
+                s.pos.y = m.to.y as f64 + fraction;
+                s.vel.y = -0.08;
+                s.on_ground = true;
+                if let Some(next) = moves.get(i + 1) {
+                    assert!(!can_cut(&s, &sim.world, next.to));
+                    assert!(retain_descent(&s, &sim.world, next));
+                    let mut danger = sim.world.clone();
+                    danger.set(next.to.down(), "lava");
+                    assert!(!retain_descent(&s, &danger, next));
+                    let mut drifting = s.clone();
+                    drifting.vel.x = 0.1;
+                    assert!(!retain_descent(&drifting, &sim.world, next));
+                }
+                let c = nav.tick(&s, &sim.world);
+                assert!(nav.active() && !c.attack_hold && !c.use_click);
+                assert_eq!(nav.index, i);
+                sim.tick += 1;
+            }
+            sim.pos = m.to.bottom_center();
+            let mut s = sim.snapshot();
+            s.on_ground = true;
+            s.crosshair = None;
+            let c = nav.tick(&s, &sim.world);
+            if let Some(next) = moves.get(i + 1) {
+                assert!(can_cut(&s, &sim.world, next.to));
+                assert!(c.attack_hold);
+                assert_eq!(nav.index, i + 1);
+            }
+        }
+        assert_eq!(nav.replans, 0);
+        assert_eq!(nav.state, NavState::Arrived);
     }
 
     #[test]
