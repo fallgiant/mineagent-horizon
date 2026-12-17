@@ -1,6 +1,8 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-ac81cbaaeeb2` with bridge SHA-256 `b372edec5dcbd39faa05ef5773bcedbb768ea2fc4b5e8232732f42a6240303a1`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-e25edd704f97` with bridge SHA-256 `d56a7a3ed34a02e24790d6d789782597c78846ee634d0a38b6f889411d96e9aa`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+
+Build 189 comes from `4bd8545`. The integrated suite passed 1,929 Rust and 1,064 Python tests. After 605 seconds of repeated trips over the same narrow bank on the older client, the [island replay](results/dec18/island-v189.jsonl) recorded a crossing at 99.39 seconds, a landing at 102.06 seconds and gathering on the mainland at 107.73 seconds. It retained full health and air in these observations. This resumed trial is ineligible for the streak.
 
 The [interrupted portal test](results/dec18/interrupted-cast-v188.jsonl) on build 188 added a stationary zombie after seven casts. The controller paused and retained the original seven blocks. It resumed progress 72 ticks after the fixture removed the threat, ignited the ten-block frame after 136.246 seconds and entered the Nether after 144.963 seconds at full health. The kit, lava pool and mob were supplied. The fresh streak excludes this result.
 
