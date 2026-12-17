@@ -50,6 +50,59 @@ class Admission(unittest.TestCase):
         self.stats(job)
         return job
 
+    def elastic(self):
+        for name, value in (("memory.max", "max"), ("memory.high", "max"), ("cpu.max", "1200000 100000")):
+            (self.group/name).write_text(value)
+        (self.proc/"meminfo").write_text("MemAvailable: 24576000 kB\n")
+        cache = self.group.parent/"allocations"
+        cache.mkdir()
+        change = mock.patch.object(b, "CACHE", cache)
+        change.start()
+        self.addCleanup(change.stop)
+
+    def test_elastic_six_seats_and_simultaneous_workers(self):
+        self.elastic()
+        for i in range(6):
+            unit = f"mineagentqa-{i:032x}.service"
+            job = self.reserve(unit, 2048)
+            (job/"memory.max").write_text("max")
+            if i < 5:
+                self.admit()
+        with self.assertRaisesRegex(RuntimeError, "Six Horizon"):
+            self.admit()
+        (self.proc/"self/cgroup").write_text(f"0::/user.slice/{b.SLICE}/{unit}")
+        self.admit(unit=unit)
+        with self.assertRaisesRegex(RuntimeError, "Six Horizon"):
+            b.admission(self.group, 2048*b.MIB, unit, self.proc, slots=2)
+
+    def test_elastic_external_clients_and_duel(self):
+        self.elastic()
+        self.reserve(self.unit, 2048)
+        folder = b.workspace(self.unit)
+        folder.mkdir()
+        (folder/"allocation").write_text("2048 2")
+        for i in range(5):
+            client = self.proc/str(i+10)
+            client.mkdir()
+            (client/"comm").write_text("horizon-client")
+            (client/"cgroup").write_text("0::/" + (self.unit if i == 0 else "external"))
+            if i < 4:
+                self.admit()
+        with self.assertRaisesRegex(RuntimeError, "Six Horizon"):
+            self.admit()
+
+    def test_elastic_host_pressure_and_headroom(self):
+        self.elastic()
+        self.reserve(self.unit, 2048)
+        (self.proc/"meminfo").write_text("MemAvailable: 9000000 kB\n")
+        with self.assertRaisesRegex(RuntimeError, "headroom"):
+            self.admit()
+        (self.proc/"pressure/memory").write_text("some avg10=10\nfull avg10=0\n")
+        with self.assertRaisesRegex(RuntimeError, "pressure"):
+            self.admit()
+        cmd = b.launch_args(self.unit, 512, 60, "/cache", ["true"], elastic=True)
+        self.assertIn("--property=MemoryMax=infinity", cmd)
+
     def test_full_reservation_cannot_be_oversubscribed(self):
         self.reserve(self.unit, 2048)
         self.admit(2048)

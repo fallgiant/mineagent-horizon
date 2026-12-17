@@ -42,6 +42,13 @@ def group_path():
 
 
 def limits(group):
+    if (group / "memory.max").read_text().strip() == "max":
+        require((group / "memory.high").read_text().strip() == "max"
+                and (group / "memory.swap.max").read_text().strip() == str(256*MIB),
+                "Incomplete elastic QA profile")
+        quota, period = map(int, (group / "cpu.max").read_text().split())
+        require(period > 0 and quota == 12 * period, "Unexpected elastic CPU quota")
+        return True
     # Verify the kernel's actual cgroup v2 limits, including after a reboot.
     for name, expected in (("memory.high", HIGH), ("memory.max", 5120*MIB),
                            ("memory.swap.max", 256*MIB)):
@@ -70,16 +77,51 @@ def working_set(group):
     return current - max(0, cold - protected)
 
 
-def job_limit(child):
+def allocation(child):
+    # Previously launched, single-client jobs may have no reservation file.
+    f = workspace(child.name) / "allocation"
+    if not f.exists():
+        return 2048*MIB, 1
+    mib, slots = map(int, f.read_text().split())
+    require(256 <= mib <= 4096 and slots in (1, 2), "Invalid job estimate")
+    return mib*MIB, slots
+
+
+def check_sessions(group, unit, slots, proc):
+    # Count reservations as well as live clients so overlapping launches
+    # cannot both claim the sixth seat. Budget one seat even for builds.
+    reservations = {}
+    for child in group.iterdir():
+        if child.is_dir() and child.name != unit:
+            reservations[child.name] = allocation(child)[1] if UNIT.fullmatch(child.name) else 1
+    live = {}
+    for process in proc.glob("[0-9]*"):
+        try:
+            if (process / "comm").read_text().strip() != "horizon-client":
+                continue
+            name = Path((process / "cgroup").read_text().strip()).name
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        live[name] = live.get(name, 0) + 1
+    occupied = sum(max(live.get(k, 0), reservations.get(k, 0)) for k in live.keys() | reservations.keys())
+    require(occupied + slots <= 6, "Six Horizon sessions reserved or running")
+
+
+def job_limit(child, elastic=False):
+    if elastic and (child / "memory.max").read_text().strip() == "max":
+        require(UNIT.fullmatch(child.name), "Unlimited unmanaged worker")
+        return allocation(child)[0]
     cap = int((child / "memory.max").read_text())
     swap = int((child / "memory.swap.max").read_text())
     require(0 < cap <= HIGH and 0 <= swap <= 64*MIB, f"Unsafe job limits for {child.name}")
     return cap
 
 
-def admission(group, requested, unit=None, proc=Path("/proc")):
+def admission(group, requested, unit=None, proc=Path("/proc"), slots=1):
     require(256*MIB <= requested <= HIGH, "Choose --mib between 256 and 4096")
-    limits(group)
+    elastic = limits(group)
+    if elastic:
+        check_sessions(group, unit, slots, proc)
     pressure(proc / "pressure/memory")
     pressure(group / "memory.pressure")
     available = next(line for line in (proc / "meminfo").read_text().splitlines()
@@ -97,7 +139,7 @@ def admission(group, requested, unit=None, proc=Path("/proc")):
         own = group / unit
         require((proc / "self/cgroup").read_text().strip() == "0::/" + str(own.relative_to(CGROUP)),
                 "Worker is outside its assigned cgroup")
-        require(job_limit(own) == requested, "Unexpected worker limit")
+        require(job_limit(own, elastic) == requested, "Unexpected worker limit")
         used = max(0, used - int((own / "memory.current").read_text()))
     reserved = pending = 0
     for child in group.iterdir():
@@ -105,17 +147,17 @@ def admission(group, requested, unit=None, proc=Path("/proc")):
             continue
         require(UNIT.fullmatch(child.name) or MANAGED.fullmatch(child.name),
                 f"Unmanaged job in {SLICE}: {child.name}")
-        cap = job_limit(child)
+        cap = job_limit(child, elastic)
         reserved += cap
         # Another job may still be starting. Its unspent allocation can
         # disappear from MemAvailable before this worker reaches peak use.
         pending += max(0, cap - working_set(child))
-    require(max(reserved, used) + requested <= HIGH,
+    require(elastic or max(reserved, used) + requested <= HIGH,
             f"QA slice has insufficient unreserved memory ({reserved//MIB} MiB reserved, "
             f"{used//MIB} MiB working set, {requested//MIB} MiB requested)")
     # Charge residual non-reclaimable memory even when idle workers hold
     # larger reservations. Keep 256 MiB below the slice's hard stop.
-    require(used + pending + requested <= 4864*MIB,
+    require(elastic or used + pending + requested <= 4864*MIB,
             "Residual working set leaves insufficient room below the slice hard limit")
     require(int(amount)*1024 >= 6144*MIB + requested + pending,
             "Host lacks 6 GiB headroom for all pending job allocations")
@@ -130,7 +172,7 @@ def disk_cache():
     require(shutil.disk_usage(CACHE).free >= 4096*MIB, "Less than 4 GiB free on QA volume")
 
 
-def launch_args(unit, mib, runtime, folder, argv):
+def launch_args(unit, mib, runtime, folder, argv, elastic=False):
     # ExecStopPost belongs to the service manager, not to the terminal.
     # Keep the actual payload as MainPID so KillMode=mixed still lets it save.
     cleanup = [sys.executable, "-B", str(Path(__file__).resolve()), "--cleanup", unit]
@@ -140,7 +182,7 @@ def launch_args(unit, mib, runtime, folder, argv):
         "--expand-environment=no", "--service-type=exec", "--slice=" + SLICE, "--unit=" + unit,
         "--property=ExecStopPost=" + post,
         "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
-        f"--property=RuntimeMaxSec={runtime}s", f"--property=MemoryMax={mib}M",
+        f"--property=RuntimeMaxSec={runtime}s", ("--property=MemoryMax=infinity" if elastic else f"--property=MemoryMax={mib}M"),
         "--property=MemorySwapMax=64M", "--property=OOMPolicy=kill", "--property=UMask=0077",
         *(f"--setenv={key}" if key in os.environ else f"--setenv={key}=" for key in DESKTOP),
         *(f"--setenv={key}" for key in FORWARD if key in os.environ),
@@ -220,7 +262,7 @@ def stop_job(child, unit, permit):
             continue
 
 
-def run(mib, runtime, argv):
+def run(mib, runtime, argv, elastic=False, slots=1):
     unit = f"mineagentqa-{uuid.uuid4().hex}.service"
     print(f"{unit} under {SLICE}, {mib} MiB reserved", file=sys.stderr, flush=True)
     # Never raise from a signal handler while Popen is creating the launcher
@@ -242,7 +284,9 @@ def run(mib, runtime, argv):
             folder.rmdir()
             raise
         try:
-            cmd = launch_args(unit, mib, runtime, folder, argv)
+            if elastic:
+                (folder / "allocation").write_text(f"{mib} {slots}\n")
+            cmd = launch_args(unit, mib, runtime, folder, argv, elastic)
             if cancelled:
                 return 130
             with subprocess.Popen(cmd, start_new_session=True) as child:
@@ -268,7 +312,7 @@ def run(mib, runtime, argv):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mib", type=int, default=2048, help="Reserve and cap MiB for the entire job")
+    parser.add_argument("--mib", type=int, default=2048, help="Estimated peak MiB (also enforced in the legacy profile)")
     parser.add_argument("--seconds", type=int, default=15000, help="Outer wall-clock limit, including cleanup")
     parser.add_argument("--check", action="store_true", help="Check admission without starting a job")
     parser.add_argument("--inside", help=argparse.SUPPRESS)
@@ -285,7 +329,10 @@ def main():
     if args.inside:
         require(not args.check, "Unexpected worker options")
         claim_workspace(args.inside)
-    admission(group_path(), args.mib * MIB, args.inside)
+    group = group_path()
+    elastic = limits(group)
+    slots = 2 if any(Path(a).name == "duel.py" for a in argv) else 1
+    admission(group, args.mib * MIB, args.inside, slots=slots)
     disk_cache()
     if args.check:
         print(f"{SLICE} can admit {args.mib} MiB")
@@ -293,7 +340,7 @@ def main():
     if args.inside:
         check_workspace(args.inside, claimed=True)
         os.execvp(argv[0], argv)
-    return run(args.mib, args.seconds, argv)
+    return run(args.mib, args.seconds, argv, elastic, slots)
 
 
 if __name__ == "__main__":

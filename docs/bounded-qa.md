@@ -1,5 +1,20 @@
 # Bounded MineAgent QA
 
+## Six-session profile
+
+The overnight session uses a runtime-only systemd override for the QA slice. This affects QA processes only. After restarting the user manager, start the base slice described below and reapply the override if needed.
+
+```sh
+systemctl --user set-property --runtime mineagentqa.slice MemoryHigh=infinity MemoryMax=infinity CPUQuota=1200%
+python3 -B tools/qa/isolated_lane.py --mib 1950 --seconds 44100 -- python3 -B -u tools/qa/credits_streak.py VERSION --instance mineagent-credits-7
+```
+
+The wrapper checks for the exact profile before treating `--mib` as a peak estimate. New jobs have no hard RAM cap. It withholds 6 GiB of available memory for the host after accounting for pending estimates, checks pressure and retains the swap restrictions. These are admission checks. A running job can exceed its estimate. Each concurrent job reserves one of six places, including builds as a conservative allowance. The paired duel reserves two. A Horizon client outside the wrapper counts toward the limit at admission. Always use the wrapper for new QA sessions and launch one client per job except the paired duel.
+
+Use one disposable desktop per lane. Each qualifying series needs a distinct credits instance. Keep checkpoint tests on disposable lab profiles and mark them ineligible for the survival streak. Avoid changing display geometry while a menu is open.
+
+## Base profile
+
 Use Linux with cgroup v2, PSI, findmnt and a systemd user manager. All workers share one slice. If the slice exists only under `$XDG_RUNTIME_DIR/systemd/user`, it disappears on logout or reboot. For persistence install this unit as `~/.config/systemd/user/mineagentqa.slice` after checking for existing settings.
 
 ```ini
@@ -23,7 +38,7 @@ python3 -B tools/qa/bounded.py --mib 1536 --seconds 600 -- python3 -B tools/qa/b
 
 Use the private agent desktop environment for any GUI job. Pass additional job variables with `-- env KEY=value COMMAND`. Include the entire client process tree in the foreground job. Detached services and existing clients are outside the wrapper's control.
 
-The default job limit is 2048 MiB for 15000 seconds. The wrapper verifies kernel limits and repeats admission inside the new service. Total job budgets cannot exceed 4096 MiB. It requires 6 GiB available beyond the requested budget and the unspent memory budgets of running jobs, less than 128 MiB of slice swap use and ten-second memory pressure below 5% some and 2% full on both host and slice. Missing metrics and unmanaged slice children block launch.
+In the base profile the default job limit is 2048 MiB for 15000 seconds. The wrapper verifies kernel limits and repeats admission inside the new service. Total job budgets cannot exceed 4096 MiB. It requires 6 GiB available beyond the requested budget and the unspent memory budgets of running jobs, less than 128 MiB of slice swap use and ten-second memory pressure below 5% some and 2% full on both host and slice. Missing metrics and unmanaged slice children block launch.
 
 The wrapper accepts other wrapper jobs and direct `mineagent-*.service` jobs with a positive memory limit up to 4096 MiB and a swap limit up to 64 MiB. Every worker reserves its full memory limit. The wrapper checks the active working set separately, discounting only inactive file cache after withholding dirty, writeback, shared and mapped pages. It allows for growth of all running jobs and retains a 256 MiB margin below the slice hard limit. The pressure checks still apply after cache deductions.
 
@@ -31,7 +46,7 @@ For example, one 2336 MiB visible trial and one 1536 MiB headless trial leave on
 
 Each job needs at least 4 GiB free on the disk volume containing `~/.cache/horizon-mineagent/tmp`. Temporary files and Cargo targets use a private subdirectory with two build jobs. Copy any required artifacts out before the command exits. Avoid overriding TMPDIR or the Cargo target directory. Ctrl+C, SIGTERM and SIGHUP revoke the launch permit and stop only the printed transient service, retrying if registration is still pending. The main process receives SIGTERM first and has up to 90 seconds for shutdown. Save-aware runners need their own SIGTERM handler. The wrapper removes its own workspace on exit. After a hard kill, confirm the printed service has stopped before removing any leftover job directory.
 
-## Keep concurrent clients visible
+## Legacy shared display for non-qualifying trials
 
 Use one private agentdesk for the windows you want to watch together. In each launching shell for that session, run `eval "$(agentdesk env)"` before starting the wrapper. Give each trial its own disposable game directory, runtime sockets and instance identity. Check the actual budget of each new job after the preceding service starts. If two 2336 MiB jobs are required, run them in sequence. Tiling cannot increase the 4096 MiB reservation limit.
 
