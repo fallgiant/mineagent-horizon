@@ -175,6 +175,7 @@ def trial(proc, epoch, cancelled, wet=False):
     rows = [sample(proc,epoch,cancelled,False,True)]
     after = rows[0]["cursor"]
     events = []
+    first_cooling = None
     start = time.monotonic()
     check(mq.call("agent.campaign_start",**GOAL)["active"] is True,"Refused campaign")
     while time.monotonic()-start < (70 if wet else GOAL["seconds"]-10):
@@ -198,7 +199,18 @@ def trial(proc, epoch, cancelled, wet=False):
         else:
             check(row["pos"][1]<=TOP,"Climbed out of supplied mine")
             if "obsidian" in row["pool"]:
-                break
+                if first_cooling is None:
+                    first_cooling = row["tick"]
+                # A fresh pour can run back onto the final tread. Let the
+                # controller reclaim the source before stopping its actions.
+                x,y,z = tread(DEPTH)
+                bottom = mq.ctl("blocks",x,y,z,x,y+2,z)["blocks"]
+                recovered = field.counts().get("water_bucket") == 1
+                emit("runoff", tick=row["tick"], bottom=bottom, recovered=recovered)
+                check(row["tick"]-first_cooling <= 160 and not row["count"],
+                      "No dry return before the first obsidian pickup")
+                if recovered and not bottom:
+                    break
         time.sleep(.03)
     else:
         raise RuntimeError("Timed out before bank cooling or alternate ascent")
@@ -226,6 +238,9 @@ def trial(proc, epoch, cancelled, wet=False):
             field.expect((MOUTH-1,TOP,Z),"deepslate")
             proof["pillarSupport"] = material
     else:
+        field.server_items("water_bucket", 1)
+        proof["coolingTick"] = first_cooling
+        proof["dryReturnTick"] = rows[-1]["tick"]
         require_test(f"if score @s shaft_rock matches {3*DEPTH}")
         for pos in proof["cooled"]:
             field.expect(pos,"obsidian")
