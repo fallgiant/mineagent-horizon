@@ -136,7 +136,10 @@ impl Combat {
                     && !e.custom_named
                     && e.health.is_none_or(|hp| hp > 0.)
                     && e.pos.is_finite()
-                    && e.pos.distance_sqr(s.pos) <= 22. * 22.
+                    // Match the idle shield horizon. A distant volley
+                    // must not strip the guard as soon as it sets us on
+                    // fire. Only close blazes can trigger retreat below.
+                    && e.pos.distance_sqr(s.pos) <= 48. * 48.
                     && line_of_sight(w, s.eye(), e.eye())
             })
             .min_by_key(|e| e.pos.block().dist_sqr(s.feet()))
@@ -250,6 +253,28 @@ mod tests {
             }
         }
         (s, w)
+    }
+
+    #[test]
+    fn distant_burn_keeps_guard_without_chasing_across_the_gap() {
+        let (mut s, _) = fixture(1, 0);
+        let mut w = GridWorld::flat();
+        let mut b = Brain::new("trial", "burn".into());
+        s.entities[0].pos = s.pos.add(Vec3::new(3., 1., -31.));
+        s.pitch = -75.;
+        let c = b.tick(&s, &w);
+        assert!(c.use_hold && !c.moving() && !c.attack_click);
+        s.tick += 1;
+        s.blocking = true;
+        s.using_item = true;
+        assert!(b.tick(&s, &w).use_hold);
+        for x in -1..=3 {
+            for y in 0..=4 {
+                w.set(s.feet().offset(x, y, -4), "basalt");
+            }
+        }
+        s.tick += 1;
+        assert!(!b.tick(&s, &w).use_hold);
     }
 
     #[test]
