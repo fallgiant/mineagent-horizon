@@ -637,6 +637,44 @@ impl Interrupted {
     }
 }
 
+pub(crate) fn quiet_kitchen(s: &Snapshot) -> bool {
+    s.integrated
+        && Interrupted::solo(s)
+        && s.on_ground
+        && !s.in_water
+        && !s.in_lava
+        && !s.on_fire
+        && !s.using_item
+        && s.vehicle.is_none()
+        && s.hurt_time == 0
+        && s.damage_taken <= 0.
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && (e.hostile || e.targeting_me || e.fuse_lit)
+                && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) < 256.)
+        })
+}
+
+// Keep one whole smelt of slack for menu receipts and input changeover.
+// Quick-move transfers a whole stack, so both inputs must match exactly.
+pub(crate) fn shared_iron_burn(s: &Snapshot, raw: &str, cooked: &str, meals: u32, ore: u32, fuel: &str) -> bool {
+    let intact = |id: &str, n| {
+        s.count(id) == n && s.inventory.iter().take(36).flatten().any(|it| it.short() == id && it.count == n)
+    };
+    quiet_kitchen(s)
+        && s.health >= 16.
+        && s.food >= 18
+        && matches!((raw, cooked), ("porkchop", "cooked_porkchop") | ("beef", "cooked_beef"))
+        && matches!(fuel, "coal" | "charcoal")
+        && meals > 0
+        && ore > 0
+        && meals.saturating_add(ore) < burn_ticks(fuel).unwrap_or(0) / 200
+        && intact(raw, meals)
+        && intact("raw_iron", ore)
+        && intact(fuel, 1)
+        && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 4
+}
+
 pub struct StationJob {
     salvage: Option<Interrupted>,
     pub op: Operation,
@@ -664,6 +702,7 @@ pub struct StationJob {
     fuel: Option<String>,
     explicit_fuel: bool,
     mixed: Option<MixedBatch>,
+    iron_after_meal: Option<(u32, u32)>,
     vein: Option<overlap::Vein>,
     plank_load: Option<overlap::PlankLoad>,
     count: u32,
@@ -707,6 +746,7 @@ impl StationJob {
             fuel: None,
             explicit_fuel: false,
             mixed: None,
+            iron_after_meal: None,
             vein: None,
             plank_load: None,
             count: 0,
@@ -766,6 +806,26 @@ impl StationJob {
             });
             first
         } else { fuel };
+        if let Some(n) = a.i("ironAfterMeal") {
+            let ore = u32::try_from(n).unwrap_or(0);
+            if !j.private_furnace
+                || !j.extract
+                || !j.explicit_fuel
+                || a.b("creditsRun") != Some(true)
+                || a.b("freshWorld") != Some(true)
+                || !shared_iron_burn(
+                    s,
+                    input.trim_start_matches("minecraft:"),
+                    output.trim_start_matches("minecraft:"),
+                    count,
+                    ore,
+                    fuel.trim_start_matches("minecraft:"),
+                )
+            {
+                return Err(("unsafe_shared_burn".into(), "The meal and iron load no longer match.".into()));
+            }
+            j.iron_after_meal = Some((ore, s.count("iron_ingot")));
+        }
         j.events.push(("furnace_started".into(), Json::obj().with("input", input.as_str()).with("output", output.as_str()).with("count", count).with("fuel", fuel.as_str())));
         j.input = Some(input);
         j.output = Some(output);
@@ -895,7 +955,11 @@ impl StationJob {
             return self.fail(s, world, ledger, "local_player_dead");
         }
         self.ticks += 1;
-        let limit = if self.op == Operation::Smelt { self.count as u64 * 500 + 1200 } else { 1200 };
+        let limit = if self.iron_after_meal.is_some() {
+            // Switching to a short iron load must not shrink the timeout
+            // below the time already spent on the meal.
+            7 * 500 + 1200
+        } else if self.op == Operation::Smelt { self.count as u64 * 500 + 1200 } else { 1200 };
         if self.mixed.is_some() && self.phase == "smelting" && self.ticks >= limit - 3 {
             return self.abandon_mixed("mixed_smelt_timeout");
         }
@@ -1361,6 +1425,47 @@ impl StationJob {
             return Step::Wait;
         }
         let collected = s.count(&output).saturating_sub(self.starting_output);
+        if collected >= self.count
+            && let Some((ore, ingots)) = self.iron_after_meal
+            && input != "minecraft:raw_iron"
+        {
+            // Only switch recipes after a server-confirmed meal receipt
+            // and while our private, empty furnace is still burning.
+            if self.ticks - self.last_load < 5 {
+                return Step::Wait;
+            }
+            if collected != self.count
+                || !self.placed_here
+                || !quiet_kitchen(s)
+                || !self.pos.is_some_and(|p| ledger.owns_station(&s.dimension, p, "furnace") && furnace_lit(world, p))
+                || menu.kind != "minecraft:furnace"
+                || menu.carried.is_some()
+                || menu.slot(0).is_some()
+                || menu.slot(1).is_some()
+                || s.count(&input) != 0
+                || s.count("iron_ingot") != ingots
+                || s.count("raw_iron") != ore
+                || !menu
+                    .player_slot_with("minecraft:raw_iron")
+                    .and_then(|slot| menu.slot(slot))
+                    .is_some_and(|it| it.count == ore)
+                || !can_accept(s, &Item::new("iron_ingot", ore))
+                || s.health < 16.
+                || s.food < 16
+            {
+                return self.fail(s, world, ledger, "shared_burn_changed");
+            }
+            self.events.push((
+                "furnace_meal_verified".into(),
+                Json::obj().with("item", output).with("count", collected).with("iron", ore),
+            ));
+            self.input = Some("minecraft:raw_iron".into());
+            self.output = Some("minecraft:iron_ingot".into());
+            self.starting_output = ingots;
+            self.count = ore;
+            self.last_load = self.ticks;
+            return Step::Run(self.quick_move_player(menu, "minecraft:raw_iron").unwrap());
+        }
         if collected >= self.count {
             self.cleaning = true;
             let next = if self.extract { "extracting" } else { "closing" };
@@ -1381,6 +1486,9 @@ impl StationJob {
         let lit = self.pos.is_some_and(|p| furnace_lit(world, p));
         if !lit && menu.slot(1).is_none() && menu.slot(0).is_some() && self.ticks - self.last_load >= 5 {
             let fuel = self.fuel.clone().unwrap();
+            if self.iron_after_meal.is_some() {
+                return self.fail(s,world,ledger,"shared_burn_exhausted");
+            }
             if self.plank_load.is_some() {
                 return self.fail(s, world, ledger, "overlap_plank_budget_exhausted");
             }
@@ -2273,7 +2381,7 @@ pub(crate) mod tests {
                 Some(Screen::Furnace(p)) => {
                     let idx = inv_index(container, slot);
                     let Some(it) = self.sim.inventory[idx].clone() else { return };
-                    let target = if it.id.starts_with("minecraft:raw_") || it.id == "minecraft:kelp" { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
+                    let target = if it.id.starts_with("minecraft:raw_") || matches!(it.short(),"kelp"|"porkchop"|"beef") { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
                     let f = self.furnaces.get_mut(&p).unwrap();
                     match &mut f.0[target] {
                         None => f.0[target] = Some(it),
@@ -2410,6 +2518,8 @@ pub(crate) mod tests {
                             let input = f.0[0].as_mut().unwrap();
                             let out = if input.id == "minecraft:kelp" {
                                 "minecraft:dried_kelp".to_owned()
+                            } else if matches!(input.short(),"porkchop"|"beef") {
+                                format!("minecraft:cooked_{}",input.short())
                             } else {
                                 input.id.replace("raw_", "") + "_ingot"
                             };
@@ -3206,6 +3316,51 @@ pub(crate) mod tests {
         assert_eq!(s.count("coal"), 1);
         assert_eq!(s.count("furnace"), 1);
         assert!(b.stations.is_empty());
+    }
+
+    #[test]
+    fn meal_and_iron_share_one_private_coal_and_recover_station() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:furnace", 1);
+        b.sim.give(1, "minecraft:raw_iron", 2);
+        b.sim.give(2, "minecraft:coal", 1);
+        b.sim.give(3, "minecraft:stone_pickaxe", 1);
+        b.sim.give(4, "minecraft:porkchop", 5);
+        b.sim.give(5, "minecraft:oak_planks", 1);
+        let mut ws = Workshop::default();
+        let mut s = b.snapshot();
+        s.integrated = true;
+        let a = Json::obj()
+            .with("input", "porkchop")
+            .with("output", "cooked_porkchop")
+            .with("count", 5)
+            .with("fuel", "coal")
+            .with("privateFurnace", true)
+            .with("ironAfterMeal", 2)
+            .with("creditsRun", true)
+            .with("freshWorld", true);
+        assert!(StationJob::smelt(&s, &a.clone().with("freshWorld", false)).is_err());
+        assert!(StationJob::smelt(&s, &a.clone().with("count", 4)).is_err());
+        ws.start("job-1", "furnace.smelt", &a, &s, &b.sim.world).unwrap();
+        for _ in 0..1800 {
+            let mut s = b.snapshot();
+            s.integrated = true;
+            let out = ws.tick(&s, &b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+            if let Some((_, ok, r)) = out.finished {
+                assert!(ok, "{r}");
+                let s = b.snapshot();
+                assert_eq!(s.count("cooked_porkchop"), 5);
+                assert_eq!(s.count("iron_ingot"), 2);
+                assert_eq!(s.count("oak_planks"), 1);
+                assert_eq!(s.count("furnace"), 1);
+                assert_eq!(s.count("coal"), 0);
+                assert!(b.stations.is_empty());
+                assert_eq!(b.opened, 1);
+                return;
+            }
+        }
+        panic!("shared furnace stalled");
     }
 
     #[test]

@@ -746,6 +746,87 @@ impl<'a> Survey<'a> {
         self.smelt_job(input, output, n, Some(fuel))
     }
 
+    // On lean starts one coal is often our entire fuel supply. When
+    // the scheduled iron cannot buy either defense yet, use the surplus
+    // burn for a meal before the ore, without a second furnace placement.
+    fn meal_iron(&self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        let ore = s.count("raw_iron");
+        if !self.fast_credits
+            || !self.survey_lakes
+            || !self.pinned
+            || self.tier != 2
+            || s.count("stone_axe") == 0
+            || s.count("shield") + s.count("iron_chestplate") > 0
+            || self.count("planks") + 4 * self.count("log") >= 6
+            || ore == 0
+            || ore + s.count("iron_ingot") >= 8
+            || self.prepared_food() > 0
+            || s.count("coal") + s.count("charcoal") != 1
+            || events
+                .events
+                .iter()
+                .rev()
+                .take_while(|e| {
+                    !matches!(e.kind.as_str(), "world_left" | "world_joined") && s.millis.saturating_sub(e.at_ms) < 90_000
+                })
+                .any(|e| e.kind == "mission_ended" && e.data.get("next").is_some_and(|n| n.b("ironKitchen") == Some(true)))
+        {
+            return None;
+        }
+        let a = next.get("arguments")?;
+        let smelting = next.s("tool") == Some("furnace.smelt")
+            && a.s("input") == Some("minecraft:raw_iron")
+            && a.i("count")? == i64::from(ore);
+        if !smelting && !(next.s("tool") == Some("crafting.craft") && a.s("item") == Some("minecraft:furnace")) {
+            return None;
+        }
+        // An injured player should not wait through a furnace load for
+        // regeneration. Only spend a raw bite with travel food left over.
+        if s.health < 18.
+            && s.food < 20
+            && s.food >= 17
+            && s.health >= 12.
+            && s.count("porkchop") + s.count("beef") >= 4
+            && workshop::quiet_kitchen(s)
+        {
+            return Some(
+                advice("eat", "Restore hunger before committing to the furnace.", &[])
+                    .with("tool", "player.eat")
+                    .with("arguments", Json::obj())
+                    .with("verify", vec![Json::obj().with("kind", "food").with("minimum", s.food + 1)]),
+            );
+        }
+        if !smelting {
+            return None;
+        }
+        let fuel = a.s("fuel")?;
+        for (raw, cooked) in [("porkchop", "cooked_porkchop"), ("beef", "cooked_beef")] {
+            let meals = s.count(raw);
+            if !workshop::shared_iron_burn(s, raw, cooked, meals, ore, short(fuel)) {
+                continue;
+            }
+            let mut step = self.smelt_job(raw, cooked, meals, Some(fuel.into()));
+            let args = step.get_mut("arguments")?;
+            args.set("freshWorld", true);
+            args.set("creditsRun", true);
+            args.set("ironAfterMeal", ore);
+            let mut verify = step.get("verify")?.as_array()?.clone();
+            verify.push(
+                Json::obj()
+                    .with("kind", "inventory")
+                    .with("item", "minecraft:iron_ingot")
+                    .with("count", s.count("iron_ingot") + ore),
+            );
+            return Some(
+                step.with("verify", verify)
+                    .with("ironKitchen", true)
+                    .with("reason", "Cook a meal, then finish the iron on the same coal."),
+            );
+        }
+        None
+    }
+
     fn smelt_job(&self, input: &str, output: &str, n: u32, fuel: Option<String>) -> Json {
         let s = self.s;
         let mut args = Json::obj()
@@ -3737,6 +3818,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next = step;
     }
+    if fresh_miner && stage == "armor" && let Some(step) = survey.meal_iron(&next, events) {
+        stage = "food";
+        next = step;
+    }
     if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
         && (stage == "eyes" || stage == "armor" && next.b("beforeOptionalArmor") == Some(true)
             || solo_miner && stage == "stronghold" && next.s("kind") == Some("enter_end"))
@@ -6312,6 +6397,42 @@ mod tests {
         let mut job = survey.smelt_job("raw_iron", "iron_ingot", 1, Some(normalize("acacia_planks")));
         survey.reserve_handles(&mut job);
         assert_eq!(job.get("arguments").unwrap().s("fuel"), Some("minecraft:coal"));
+    }
+
+    #[test]
+    fn lean_iron_uses_meal_first_only_after_recovery_and_before_shield_funding() {
+        let (mut s, w, a) = underfunded_lake_departure();
+        let a = a.with("creditsRun", true);
+        s.integrated = true;
+        s.health = 15.999998;
+        s.food = 19;
+        s.inventory[2] = Some(Item::new("porkchop", 4));
+        s.inventory[6] = Some(Item::new("raw_iron", 2));
+        s.inventory[8] = Some(Item::new("acacia_planks", 1));
+        s.inventory[9] = Some(Item::new("coal", 1));
+        let p = go(&s, &w, a.clone());
+        assert_eq!(next(&p).s("tool"), Some("player.eat"), "{p}");
+        s.food = 20;
+        s.health = 18.;
+        s.inventory[2] = Some(Item::new("porkchop", 3));
+        let p = go(&s, &w, a.clone());
+        let step = next(&p);
+        assert_eq!(step.b("ironKitchen"), Some(true), "{p}");
+        assert_eq!(step.get("arguments").unwrap().i("ironAfterMeal"), Some(2));
+        assert_eq!(step.get("verify").unwrap().as_array().unwrap().len(), 2);
+        for reason in ["wounded", "hit", "no_slack", "shield", "not_fresh"] {
+            let mut t = s.clone();
+            let mut flags = a.clone();
+            match reason {
+                "wounded" => t.health = 11.,
+                "hit" => t.hurt_time = 3,
+                "no_slack" => t.inventory[6] = Some(Item::new("raw_iron", 5)),
+                "shield" => t.inventory[8] = Some(Item::new("acacia_planks", 6)),
+                _ => flags.set("freshWorld", false),
+            }
+            let p = go(&t, &w, flags);
+            assert_ne!(next(&p).b("ironKitchen"), Some(true), "{reason}: {p}");
+        }
     }
 
     #[test]
