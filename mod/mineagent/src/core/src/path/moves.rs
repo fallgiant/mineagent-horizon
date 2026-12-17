@@ -78,6 +78,7 @@ pub struct PathContext<'a> {
     pub allow_break: bool,
     pub allow_place: bool,
     pub allow_parkour: bool,
+    pub surface_parkour: bool,
     pub allow_sprint: bool,
     pub allow_water: bool,
     /// Highest fall onto solid ground (3 is damage-free).
@@ -102,6 +103,7 @@ impl<'a> PathContext<'a> {
             allow_break: true,
             allow_place: true,
             allow_parkour: true,
+            surface_parkour: false,
             allow_sprint: true,
             allow_water: true,
             max_fall: 3,
@@ -248,6 +250,9 @@ impl<'a> PathContext<'a> {
     }
 
     fn push(&self, out: &mut Vec<Move>, mut m: Move) {
+        if self.surface_parkour && m.kind == MoveKind::Parkour && !super::surface::clear(self.world, &m) {
+            return;
+        }
         if m.cost < INF {
             m.cost += self.hazard(m.to);
             out.push(m);
@@ -475,6 +480,9 @@ impl<'a> PathContext<'a> {
                     .all(|y| clear(BlockPos::new(m.to.x, y, m.to.z)))
             }
             MoveKind::Parkour => {
+                if self.surface_parkour && (!self.allow_parkour || !super::surface::clear(self.world, m)) {
+                    return false;
+                }
                 if !self.standable(m.from.down()) || !self.standable(floor) || (m.sprint && !self.allow_sprint) { return false; }
                 (0..=dx.abs().max(dz.abs())).all(|k| {
                     let c = m.from.offset(k * dx.signum(), 0, k * dz.signum());

@@ -26,6 +26,7 @@ pub struct NavSettings {
     pub allow_break: bool,
     pub allow_place: bool,
     pub allow_parkour: bool,
+    pub surface_parkour: bool,
     pub allow_sprint: bool,
     pub allow_water: bool,
     /// Maximum permitted dry drop in blocks. Capped at three.
@@ -46,6 +47,7 @@ impl Default for NavSettings {
             allow_break: true,
             allow_place: true,
             allow_parkour: true,
+            surface_parkour: false,
             allow_sprint: true,
             allow_water: true,
             max_fall: 3,
@@ -66,6 +68,7 @@ struct Pending {
     slices: u32,
     scaffold: u32,
     sprint: bool,
+    parkour: bool,
     breath: Option<(i32, i32)>,
 }
 
@@ -190,6 +193,8 @@ impl Navigator {
             .with("allowBreak", self.settings.allow_break)
             .with("allowPlace", self.settings.allow_place)
             .with("allowWater", self.settings.allow_water)
+            .with("allowParkour", self.settings.allow_parkour)
+            .with("surfaceParkour", self.settings.surface_parkour)
             .with("maxFall", self.settings.max_fall.clamp(0,3))
             .with("avoidHostiles", self.settings.avoid_hostiles)
             .with("blocksBroken", self.blocks_broken)
@@ -231,7 +236,9 @@ impl Navigator {
         let mut ctx = PathContext::new(world, bt);
         ctx.allow_break = self.settings.allow_break;
         ctx.allow_place = self.settings.allow_place;
-        ctx.allow_parkour = self.settings.allow_parkour;
+        ctx.surface_parkour = self.settings.surface_parkour;
+        ctx.allow_parkour = self.settings.allow_parkour && (!ctx.surface_parkour
+            || self.settings.allow_sprint && self.settings.max_fall >= 1 && super::surface::ready(s));
         ctx.allow_sprint = self.settings.allow_sprint && s.food > 6;
         ctx.allow_water = self.settings.allow_water;
         ctx.max_fall = self.settings.max_fall.clamp(0,3);
@@ -260,7 +267,7 @@ impl Navigator {
         let reserve = s.max_air * 2 / 5;
         let breath = (s.max_air > 0 && !s.creative).then_some(((s.air - reserve).max(0), s.max_air - reserve));
         let resume = self.pending_search.take().filter(|p| p.start == start && p.goal == goal
-            && p.scaffold == ctx.throwaway && p.sprint == ctx.allow_sprint && p.breath == breath);
+            && p.scaffold == ctx.throwaway && p.sprint == ctx.allow_sprint && p.parkour == ctx.allow_parkour && p.breath == breath);
         if resume.is_none() {
             self.planned_at = s.tick;
             self.planned_danger = if self.settings.avoid_hostiles { Danger::nearby(s) } else { Vec::new() };
@@ -268,7 +275,7 @@ impl Navigator {
         let policy = Policy { failed: &self.failed_edges, mobs: &self.planned_danger, breath };
         let mut pending = resume.unwrap_or_else(|| Box::new(Pending {
             start, goal: goal.clone(), reason, slices: 0, search: Search::new(start, &goal, &policy),
-            scaffold: ctx.throwaway, sprint: ctx.allow_sprint, breath,
+            scaffold: ctx.throwaway, sprint: ctx.allow_sprint, parkour: ctx.allow_parkour, breath,
         }));
         let reason = pending.reason;
         pending.slices += 1;

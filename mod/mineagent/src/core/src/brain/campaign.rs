@@ -625,11 +625,21 @@ impl Brain {
                 "Specify credits as the final stage when using a stages array",
             );
         }
-        let stages = match a.get("stages") {
+        let mut stages = match a.get("stages") {
             None => vec![a.clone()],
             Some(Json::Arr(v)) if !v.is_empty() && v.len() <= 128 => v.clone(),
             _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
         };
+        for key in ["allowParkour", "allowSprint"] {
+            if std::iter::once(a).chain(stages.iter()).any(|j|
+                j.get(key).is_some() && j.b(key).is_none())
+            {
+                return err("invalid_arguments", "Expected boolean surface movement settings");
+            }
+            if a.b(key) == Some(false) {
+                for stage in &mut stages { stage.set(key, false); }
+            }
+        }
         for (i, stage) in stages.iter().enumerate() {
             for key in ["endBeds", "suppliedBedCycle", "suppliedElevatedCycle", "portalCamp"] {
                 if stage.get(key).is_some_and(|v| !matches!(v, Json::Bool(_))) {
@@ -3093,18 +3103,29 @@ impl Brain {
                 }
             }
         }
+        // Keep pinned approaches, recovery and edits on their original
+        // movement policy. Only unconstrained surface scouting may jump.
+        let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
+        let shortcut = sprint && self.extra.settings.allow_parkour
+            && self.extra.settings.max_fall >= 1 && stage.b("allowParkour") != Some(false)
+            && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
+            && surface_walk.is_none() && return_step.is_none() && c.stationary_surveys == 0
+            && matches!(strategy, "surface_forage" | "survey_bank" | "tree_waypoint" | "approach_field")
+            && crate::path::surface::ready(s);
         self.nav.start(
             goal,
             NavSettings {
                 allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe") && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing",
+                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe")
+                    && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
-                allow_parkour: false,
+                allow_parkour: shortcut,
+                surface_parkour: shortcut,
                 max_fall: if strategy == "leave_canopy" && return_step.as_ref().is_some_and(|m|
-                    m.kind == crate::path::MoveKind::Fall) { 3 } else { 1 },
+                    m.kind == crate::path::MoveKind::Fall) { 3 } else if shortcut { self.extra.settings.max_fall.min(2) } else { 1 },
                 avoid_hostiles: true,
                 max_nodes: 8000,
                 max_fruitless_replans: 3,
@@ -6443,6 +6464,56 @@ mod tests {
             let hint = Json::obj().with("kind", "forage");
             b.scout(&mut c, &s, &w, &stage, &hint);
             assert!(b.nav_task.is_none(), "{roof} {}", c.last);
+        }
+    }
+
+mod tests {
+    #[test]
+    fn surface_shortcuts_obey_campaign_and_navigation_opt_outs() {
+        for key in [
+            "ready",
+            "global",
+            "allowParkour",
+            "allowSprint",
+            "hungry",
+            "unarmored",
+        ] {
+            let (mut b, mut s, w) = fixture();
+            s.integrated = true;
+            if key != "unarmored" {
+                s.inventory[38] = Some(Item::new("iron_chestplate", 1));
+            }
+            if key == "hungry" {
+                s.food = 15;
+            }
+            if key == "global" {
+                b.extra.settings.allow_parkour = false;
+            }
+            let stage = goal("credits").with("freshWorld", true);
+            let mut args = Json::obj().with("stages", vec![stage]);
+            if key.starts_with("allow") {
+                args.set(key, false);
+            }
+            start(&mut b, &s, &w, args);
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let stage = c.stages[0].clone();
+            b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind", "forage"));
+            assert_eq!(c.last.s("strategy"), Some("surface_forage"), "{key}");
+            assert_eq!(
+                b.nav.settings.surface_parkour,
+                matches!(key, "ready" | "unarmored"),
+                "{key}"
+            );
+            assert_eq!(
+                b.nav.settings.allow_parkour,
+                matches!(key, "ready" | "unarmored"),
+                "{key}"
+            );
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            if matches!(key, "ready" | "unarmored") {
+                assert!(b.nav.settings.allow_sprint);
+            }
         }
     }
 
