@@ -287,7 +287,10 @@ impl Packing {
     // only free slot. Permit one more attempt, only after the first click
     // had time to settle. A second refusal must stop at this location.
     fn retry_spoil(&self, args: &Json, s: &Snapshot, free: usize) -> bool {
-        free == 0 && iron_descent(args, s) && !self.retried_spoil && self.nearby_spoil(s)
+        free == 0 && !self.retried_spoil && self.nearby_spoil(s)
+            && (iron_descent(args, s) || (probe_load(args,s)
+                && self.last_spoil.as_ref().is_some_and(|(id,expected,_)|
+                    *expected == 192 && s.count(id) < 256)))
             && s.millis.saturating_add(3500) >= self.discard_after
     }
 
@@ -308,6 +311,7 @@ impl Packing {
             && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit));
         let descent = free <= 1 && iron_descent(args, s);
         let late = free <= 2 && late_supplies(args, s);
+        let probe = free == 0 && probe_load(args,s);
         let slot = (9..36).filter_map(|slot| {
             let it = s.item(slot)?;
             if !regular(it) || !matches!(it.short(),
@@ -319,8 +323,12 @@ impl Packing {
                 .filter(|other| regular(other) && other.id == it.id);
             let surplus = if it.count == 64 {
                 matching.map(|other| other.count).sum::<u32>() >= 256
+            } else if nether || descent || late {
+                matching.filter(|other| other.count == 64).take(3).count() == 3
             } else {
-                (nether || descent || late) && matching.filter(|other| other.count == 64).take(3).count() == 3
+                // Keep the usual bulk release when a fourth full stack
+                // exists. Only a smaller isolated tail needs this exception.
+                probe && matching.filter(|other| other.count == 64).take(4).count() == 3
             };
             surplus.then_some((it.count, slot))
         }).min()?.1;
@@ -392,6 +400,17 @@ fn iron_descent(args: &Json, s: &Snapshot) -> bool {
         && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
 }
 
+// The first deepslate can consume the only free slot even with a
+// fourth stack of surface cobble. Only a fully funded private probe may
+// clear this slot. The actual throw also requires a usable dry lane.
+fn probe_load(args: &Json, s: &Snapshot) -> bool {
+    s.feet().y < 48 && early_room(args,s) && s.count("obsidian")==0
+        && s.count("water_bucket")>0 && s.count("diamond_pickaxe")+s.count("netherite_pickaxe")>0
+        && !s.eye_in_water && s.vehicle_id.is_none()
+        && crate::progression::deep_meal::reserve(s)>=8
+        && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
+}
+
 // Throw into a cleared gallery. In an isolated shaft, maximize the
 // pickup window for a newly mined drop by tossing the stack upward.
 fn mine_throw(s: &Snapshot, w: &dyn BlockView) -> Option<(f32, f32)> {
@@ -441,7 +460,7 @@ impl Brain {
         { return false; }
         if (descent || s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
             && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0))
-            && self.packing.spoil_candidate(args,s,free).is_some()
+            && let Some(slot) = self.packing.spoil_candidate(args,s,free)
         {
             // Between deep probe flights the water bucket is reused in
             // place. All ten obsidian fit in one slot. A stocked, fed
@@ -456,7 +475,19 @@ impl Brain {
             }
             // Never keep an authorized throw queued across a turn. On
             // every snapshot re-check stock, ground, threats and the stair.
-            let aim = if descent { mine_throw(s,w) } else { stair_throw(s,w) };
+            let partial_probe = !descent && free == 0 && probe_load(args,s)
+                && !late_supplies(args,s) && s.item(slot).is_some_and(|it| it.count < 64);
+            if partial_probe {
+                // Check the entire departure budget with this one slot
+                // available. Real inventory still gates actual movement.
+                let mut after = s.clone();
+                after.inventory[slot] = None;
+                if !crate::progression::deep_meal::equipped(&after,0) { return false; }
+            }
+            let aim = if descent || partial_probe { mine_throw(s,w) } else { stair_throw(s,w) };
+            // Prefer an empty horizontal gallery, then the cleared stair.
+            // A vertical toss would come straight back before the next flight.
+            if partial_probe && aim.is_none_or(|(_,pitch)|pitch == -90.) { return false; }
             // A shaft toss buys time for an immediate pickup only. When
             // a slot is already free prefer the next dry gallery or stair.
             if descent && (aim.is_none() || free > 0 && aim.is_some_and(|(_,p)| p == -90.)) {
@@ -851,6 +882,66 @@ mod tests {
             w.set(obstruction,"air");
             assert!(b.pack_supplies(&args,&s,&w));
             assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        }
+    }
+
+    #[test]
+    fn first_deepslate_keeps_the_probe_by_releasing_only_the_fourth_cobble_tail() {
+        for side in [true,false] {
+            let (mut s,args)=credits_spoil();
+            s.pos.y=4.;
+            s.inventory[..36].fill(Some(Item::new("stone_pickaxe",1)));
+            s.inventory[0]=Some(Item::new("diamond_pickaxe",1));
+            s.inventory[1]=Some(Item::new("water_bucket",1));
+            s.inventory[2]=Some(Item::new("cooked_mutton",2));
+            s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+            s.inventory[12]=Some(Item::new("cobblestone",14));
+            s.inventory[13]=Some(Item::new("cobbled_deepslate",5));
+            let mut w=GridWorld::flat();
+            let f=s.feet();
+            for h in 0..6 { w.set(f.offset(0,h,0),"air"); }
+            let mut b=Brain::new("test","epoch".into());
+            assert!(!b.pack_supplies(&args,&s,&w),"no shaft toss");
+            for d in 1..=2 {
+                for h in 0..3 { w.set(f.offset(0,d+h,d),"air"); }
+            }
+            if side {
+                for dx in 1..=3 {
+                    w.set(f.offset(dx,0,0),"air");
+                    w.set(f.offset(dx,1,0),"air");
+                }
+            }
+            for fault in ["permission","food","wear","tool","reserve","free"] {
+                let mut t=s.clone();
+                let mut a=args.clone();
+                match fault {
+                    "permission"=>a.set("discardSurplus",false),
+                    "food"=>t.inventory[2]=Some(Item::new("cooked_mutton",1)),
+                    "wear"=>t.inventory[0].as_mut().unwrap().damage=1540,
+                    "tool"=>t.inventory[12]=Some(Item::new("iron_pickaxe",1)),
+                    "reserve"=>t.inventory[9]=Some(Item::new("dirt",64)),
+                    _=>t.inventory[13]=None,
+                }
+                assert!(!b.pack_supplies(&a,&t,&w),"{fault}");
+            }
+            for attempt in 0..2 {
+                assert!(b.pack_supplies(&args,&s,&w));
+                (s.yaw,s.pitch)=b.pending_look.take().unwrap();
+                assert_eq!(s.pitch,if side {0.} else {-42.});
+                s.millis+=100;
+                s.hurt_time=1;
+                assert!(!b.pack_supplies(&args,&s,&w));
+                s.hurt_time=0;
+                assert!(b.pack_supplies(&args,&s,&w));
+                assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:12,all:true}));
+                let tail=s.inventory[12].take();
+                assert_eq!(s.count("cobblestone"),192);
+                assert!(crate::progression::deep_meal::equipped(&s,0));
+                s.inventory[12]=tail;
+                s.millis+=if attempt==0 {1500} else {10_000};
+            }
+            assert!(!b.pack_supplies(&args,&s,&w),"bounded reacquisition");
+            assert!(b.pending_inventory.is_empty());
         }
     }
 
