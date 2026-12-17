@@ -14,9 +14,16 @@ def trace(case):
     first, live, lit, last = stages
     distance, height = qa.CASES[case]
     first.update(items=qa.KIT.copy(), pos=list(qa.start(case)))
+    if case == "mixed":
+        for stage in (first, live, lit):
+            stage["lava"] = sorted(set(stage["lava"]) & qa.pool(case))
+        first["plants"] = list(qa.PLANTS.values())
+        live["plants"] = lit["plants"] = ["air", "air", "fern", "short_grass"]
+        live["plan"]["trim"] = [dict(zip(("x","y","z"), qa.at(*p)), expected=name)
+                                for p, name in qa.WORK.items()]
     rows = [first]
     for z in range(-distance, -2, 2):
-        if case == "ridge":
+        if case != "gully":
             y = int(z <= -15) + int(z <= -10)
             x = 1
         else:
@@ -36,12 +43,19 @@ def trace(case):
         if stage["phase"] == "speedcasting":
             stage["plan"]["plug"] = "cobblestone"
         rows.append(stage)
+    if case == "mixed":
+        dry = deepcopy(rows[-4])
+        dry.update(tick=live["tick"]-12, seconds=live["seconds"]-.6, pos=list(qa.at(1,0,-2)),
+                   phase="speedcasting", plan=live["plan"].copy(), strategy=None)
+        cleared = deepcopy(dry)
+        cleared.update(tick=dry["tick"]+6, seconds=dry["seconds"]+.3, plants=live["plants"].copy())
+        rows[-3:-3] = [dry, cleared]
     changes[0]["tick"] += 10*distance
     return rows, changes, events
 
 
 class Approach(unittest.TestCase):
-    def test_both_cases_have_graded_terrain_and_exact_stock(self):
+    def test_all_cases_have_graded_terrain_and_exact_stock(self):
         self.assertEqual(qa.KIT["cobblestone"], 14)
         self.assertFalse(set(qa.KIT).intersection({"dirt", "iron_shovel"}))
         for case in qa.CASES:
@@ -54,7 +68,15 @@ class Approach(unittest.TestCase):
                     for y in range(a[1], b[1]+1):
                         for z in range(a[2], b[2]+1):
                             cells[qa.at(x,y,z)] = material
-            qa.edge.validate_start(0, cells)
+            qa.validate_start(case, cells)
+            if case == "mixed":
+                self.assertEqual(len(qa.pool(case)), 21)
+                self.assertEqual(qa.scene(case, cells)["plants"], list(qa.PLANTS.values()))
+                for p, _ in qa.mixed_blocks():
+                    broken = cells.copy()
+                    broken[qa.at(*p)] = "air"
+                    with self.assertRaises(RuntimeError):
+                        qa.validate_start(case, broken)
             x, y, z = qa.start(case)
             self.assertEqual(cells[x, y-1, z], "dirt")
             self.assertNotIn((x,y,z), cells)
@@ -62,6 +84,39 @@ class Approach(unittest.TestCase):
             self.assertEqual(len(proof["portal"]), 6)
             self.assertGreater(proof["entrySeconds"], proof["ignitionSeconds"])
             self.assertGreater(proof["sampledTravel"], qa.CASES[case][0]-3)
+
+    def test_mixed_requires_planned_selective_trim_while_dry(self):
+        proof = qa.verify("mixed", *trace("mixed"))
+        self.assertLess(proof["trimSeconds"], proof["firstWaterSeconds"])
+        self.assertEqual(len(proof["trimmed"]), 2)
+        for fault in ("target", "species", "partial", "early", "collateral", "washed", "rectangle"):
+            rows, changes, events = trace("mixed")
+            if fault == "target":
+                rows[-5]["plan"]["trim"][1]["x"] += 1
+            elif fault == "species":
+                rows[-5]["plan"]["trim"][0]["expected"] = "fern"
+            elif fault == "partial":
+                rows[-4]["plants"][1] = "fern"
+            elif fault == "early":
+                rows[2]["plants"][0] = "air"
+            elif fault == "collateral":
+                rows[-4]["plants"][2] = "air"
+            elif fault == "washed":
+                rows[-4]["water"] = [qa.at(1,0,-1)]
+            else:
+                rows[0]["lava"] = sorted(qa.edge.pool(0))
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("mixed", rows, changes, events)
+
+    def test_dry_plug_can_coincide_with_clearance_sample(self):
+        rows, changes, events = trace("mixed")
+        plug = qa.at(1, -1, 0)
+        rows[-4]["lava"].remove(plug)
+        rows[-4]["scaffold"] = [plug]
+        qa.verify("mixed", rows, changes, events)
+        rows[-4]["scaffold"] = []
+        with self.assertRaises(RuntimeError):
+            qa.verify("mixed", rows, changes, events)
 
     def test_no_prepositioning_or_teleported_success(self):
         for case in qa.CASES:

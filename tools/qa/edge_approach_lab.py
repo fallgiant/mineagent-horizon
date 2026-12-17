@@ -1,7 +1,7 @@
 """Supplied autonomous compact lake approaches in disposable FleetLab copies.
 
 eval "$(agentdesk env)"
-python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/edge_approach_lab.py VERSION --case all
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 1350 -- python3 -B -u tools/qa/edge_approach_lab.py VERSION --case all
 
 The only campaign instruction is a credits goal with ordinary survival permissions.
 No supplied destinations, clicks, movement, gear changes or commands after setup.
@@ -24,12 +24,51 @@ from edge_cast_lab import NAME, lab, field, field_lab, mq, stair, check, emit
 KIT = {k: v for k, v in edge.KIT.items() if k not in ("dirt", "iron_shovel")}
 KIT["cobblestone"] = 14
 POLICY = dict(edge.POLICY)
-CASES = {"ridge": (20, 2), "gully": (44, 3)}
+CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2)}
 FORBIDDEN = edge.FORBIDDEN + ("dirt",)
 
 
 def at(x, y, z):
     return edge.at(0, x, y, z)
+
+
+# Only these two plants obstruct work. The two outer plants mark walkable
+# shoulders and must survive clearing, before water may legitimately spread.
+WORK = {(1, 0, -1): "short_grass", (2, 0, -2): "fern"}
+SHOULDERS = {(0, 0, -2): "fern", (3, 0, -2): "short_grass"}
+PLANTS = WORK | SHOULDERS
+SHELF = {(0, -1, 4), (0, -1, 5), (1, -1, 5)}
+
+
+def pool(case):
+    return edge.pool(0) - ({at(*p) for p in SHELF} if case == "mixed" else set())
+
+
+def mixed_blocks():
+    for p in sorted(SHELF):
+        yield p, "andesite"
+    for (x, y, z), plant in PLANTS.items():
+        yield (x, y-1, z), "podzol" if plant == "fern" else "coarse_dirt"
+        yield (x, y, z), plant
+
+
+def validate_start(case, cells):
+    # Validate every modification before comparing the remaining cells to
+    # the unchanged rectangular control fixture.
+    baseline = cells.copy()
+    if case == "mixed":
+        for p, material in mixed_blocks():
+            check(cells.get(at(*p)) == material, ("Wrong natural shoreline", p, material))
+            baseline[at(*p)] = "lava" if p in SHELF else "stone" if p[1] < 0 else "air"
+    edge.validate_start(0, baseline)
+
+
+def scene(case, cells):
+    row = edge.read_scene(0, cells)
+    if case == "mixed":
+        row["plants"] = [cells.get(at(*p), "air") for p in PLANTS]
+        check(all(cells.get(at(*p)) == "andesite" for p in SHELF), "Rock shelf changed")
+    return row
 
 
 def start(case):
@@ -45,7 +84,7 @@ def layout(case):
     yield (-11, -8, rear-1), (11, 9, 12), "glass hollow"
     yield (-10, -7, rear), (10, -1, -7), "dirt"
     yield (-10, -7, -6), (10, -1, 11), "stone"
-    levels = [-10, -15] if case == "ridge" else [-17, -26, -36]
+    levels = [-10, -15] if case != "gully" else [-17, -26, -36]
     for h, end in enumerate(levels):
         yield (-10, h, rear), (10, h, end), "dirt"
     # An off-axis shoulder creates relief outside the chosen straight line.
@@ -53,7 +92,15 @@ def layout(case):
     if case == "gully":
         # A three-block drop cuts the direct line. Both flanks remain open.
         yield (-1, -1, -32), (3, 1, -29), "air"
-    yield (0, -1, 0), (3, -1, 5), "lava"
+    if case == "mixed":
+        # Place the shelf before filling so lava cannot replace its rock.
+        for p, material in mixed_blocks():
+            yield p, p, material
+        yield (0, -1, 0), (3, -1, 3), "lava"
+        yield (1, -1, 4), (3, -1, 4), "lava"
+        yield (2, -1, 5), (3, -1, 5), "lava"
+    else:
+        yield (0, -1, 0), (3, -1, 5), "lava"
 
 
 def setup(proc, epoch, case):
@@ -79,18 +126,47 @@ def setup(proc, epoch, case):
             field.expect(at(i, 1, -30), "dirt")
     for name in FORBIDDEN + ("iron_shovel", "lava_bucket", "cobblestone", "water_bucket", "bucket"):
         field.server_items(name, KIT.get(name, 0))
-    for p in edge.pool(0):
+    if case == "mixed":
+        for p, material in mixed_blocks():
+            field.expect(at(*p), material)
+    for p in pool(case):
         field.expect(p, "lava[level=0]")
-    edge.validate_start(0, edge.observe(0))
+    validate_start(case, edge.observe(0))
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
     emit("fixture", epoch=epoch, case=case, start=start(case), goal=POLICY, kit=KIT, terrain=list(layout(case)))
+
+
+def verify_trim(frames, cast):
+    expected = [dict(zip(("x", "y", "z"), at(*p)), expected=id_) for p, id_ in WORK.items()]
+    check(cast["plan"].get("trim") == expected, "Missing exact mixed-plant trim plan")
+    start = frames.index(cast)
+    check(all(r["plants"] == list(PLANTS.values()) for r in frames[:start]), "Premature clearing")
+    remaining = list(WORK.values())
+    cleared = None
+    for r in frames[start:]:
+        if r["water"] or r["cooled"]:
+            break
+        # A sample can straddle the first dry plug. That changes one source
+        # without washing away any plant. Reject every other lake change.
+        plug = at(1, -1, 0)
+        sources = set(map(tuple, r["lava"]))
+        check(sources == pool("mixed") or (sources == pool("mixed") - {plug}
+              and plug in set(map(tuple, r["scaffold"]))), "Unexpected lake change during trim")
+        check(r["plants"][2:] == list(SHOULDERS.values()), "Collateral shore clearing")
+        current = r["plants"][:2]
+        check(all(now in (old, "air") for old, now in zip(remaining, current)), "Unexpected work cell")
+        if current == ["air", "air"] and cleared is None:
+            cleared = r["seconds"]
+        remaining = current
+    check(cleared is not None, "Missing dry cleared shore before water")
+    return dict(trimSeconds=cleared, trimmed=expected)
 
 
 def verify(case, rows, changes, events):
     first, last = rows[0], rows[-1]
     check(first["pos"] == list(start(case)) and first["items"] == KIT and first["dim"] == stair.OVER
           and not first["cooled"] and not first["water"] and not first["gate"] and not first["scaffold"]
-          and set(map(tuple, first["lava"])) == edge.pool(0), "Missing supplied ridge or untouched pool")
+          and set(map(tuple, first["lava"])) == pool(case), "Missing supplied ridge or untouched pool")
     check(last["dim"] == stair.NETHER and all(r["dim"] == stair.OVER for r in rows[:-1])
           and len(last["pos"]) == 3 and all(type(v) is int for v in last["pos"])
           and len(changes) == 1 and changes[0]["event"] == "dimension"
@@ -113,6 +189,7 @@ def verify(case, rows, changes, events):
         edge.check_plan(row["plan"])
         check(row["plan"].get("plug") == "cobblestone", "Unexpected plug")
     cast = live[0]
+    trim = verify_trim(frames, cast) if case == "mixed" else {}
     walk = frames[:frames.index(cast)+1]
     legs = [r for r in walk if r.get("strategy") == "approach_bank"]
     # The gully spawn is beyond the bank scanner. An ordinary scout leg can
@@ -128,7 +205,7 @@ def verify(case, rows, changes, events):
           and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
           "Unverified survey to bank handoff")
     check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
-              and set(map(tuple, r["lava"])) == edge.pool(0) for r in walk[:-1]), "Premature world edits")
+              and set(map(tuple, r["lava"])) == pool(case) for r in walk[:-1]), "Premature world edits")
     travel = 0.
     for a, b in zip(walk, walk[1:]):
         delta = math.dist(a["pos"], b["pos"])
@@ -152,7 +229,7 @@ def verify(case, rows, changes, events):
                 for p in r["water"] for q in rim-made)), None)
     check(wet and any(0 < len(made) < 10 for _, made in progress)
           and any(r["items"].get("lava_bucket") for r, _ in progress)
-          and len(edge.pool(0)-set(map(tuple, lit["lava"]))) >= 10, "No staged water and lava casting")
+          and len(pool(case)-set(map(tuple, lit["lava"]))) >= 10, "No staged water and lava casting")
     permitted = {at(x,y,z) for x in range(-3,7) for y in range(-1,6) for z in range(-3,8)}
     peak, generated = edge.scaffold_counts(0, frames)
     check(peak <= KIT["cobblestone"] and all(set(map(tuple, r["scaffold"])) <= permitted for r in frames),
@@ -162,7 +239,7 @@ def verify(case, rows, changes, events):
     return dict(approachSeconds=cast["seconds"], approachTicks=cast["tick"]-first["tick"],
                 sampledTravel=round(travel, 2), approachSamples=len(walk), firstWaterSeconds=wet["seconds"],
                 ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"], entryTicks=last["tick"]-first["tick"],
-                peakScaffold=peak, generatedLakeCobble=generated, transition=changes[0], arrival=last["pos"], **proof)
+                peakScaffold=peak, generatedLakeCobble=generated, transition=changes[0], arrival=last["pos"], **trim, **proof)
 
 
 def clicks(epoch):
@@ -178,7 +255,7 @@ def trial(proc, epoch, case):
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
-    first.update(edge.read_scene(0, edge.observe(0)), items=field.counts(), seconds=0, plan={})
+    first.update(scene(case, edge.observe(0)), items=field.counts(), seconds=0, plan={})
     rows, events, changes = [first], [], []
     after = first["cursor"]
     began = time.monotonic()
@@ -196,7 +273,7 @@ def trial(proc, epoch, case):
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row["beforeClicks"] = clicks(epoch)
-                row.update(edge.read_scene(0, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
+                row.update(scene(case, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
                            strategy=result.get("strategy"), destination=result.get("destination"))
                 row["afterClicks"] = clicks(epoch)
                 if row["strategy"] in ("surface_forage", "survey_bank", "approach_bank"):
@@ -204,7 +281,8 @@ def trial(proc, epoch, case):
                          tick=row["tick"], elapsed=row["seconds"])
                 if row["phase"] == "speedcasting":
                     edge.check_plan(row["plan"])
-                if any(row[k] != rows[-1][k] for k in ("water", "cooled", "gate", "lava", "scaffold", "items")):
+                if any(row.get(k) != rows[-1].get(k) for k in
+                       ("water", "cooled", "gate", "lava", "scaffold", "items", "plants")):
                     emit("shore", case=case, **row)
             rows.append(row)
             if row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
