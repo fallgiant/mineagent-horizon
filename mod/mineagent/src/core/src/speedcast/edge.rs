@@ -910,6 +910,48 @@ impl Run {
         best
     }
 
+    // After a scoop, the low pillars can often be poured directly from the
+    // lateral bank. The first drain may also be visible from the lintel
+    // stance. Never move to a new shortcut or change the prescribed face.
+    // A preview skips only the walk. The actual pick, coolant, containment,
+    // inventory and receipt checks still run, including after every swap.
+    fn bank_cast(&self, s: &Snapshot, w: &dyn BlockView, act: Act) -> bool {
+        let Act::Cast(q, support, coolant) = act else {
+            return false;
+        };
+        let rim = self.plan.rim;
+        let (x, z) = self.bank_xz(s.feet());
+        let (side, depth) = self.bank_xz(q);
+        let low_pillar = matches!(side, 0 | 3)
+            && (1..=2).contains(&(q.y - rim.origin.y))
+            && ((z == -1 && (0..=3).contains(&x))
+                || ((x, side) == (-1, 0) || (x, side) == (4, 3)) && (0..=2).contains(&z));
+        let first_drain = q == rim.p(2, 0, 0) && (1..=2).contains(&x) && z == -1;
+        if depth != 0
+            || !(low_pillar || first_drain)
+            || !w.block(q).is_some_and(|b| {
+                b.is_air() || matches!(b.fluid, Fluid::Water { source: false, .. })
+            })
+            || s.tick.saturating_sub(self.progress) >= 12
+            || s.feet() != rim.p(x, 1, z)
+            || !s.on_ground
+            || s.in_water
+            || s.eye_in_water
+            || !rim.dry(w, x, z)
+            || !air(w, s.feet())
+            || matches!(s.crosshair, Some(Crosshair::Entity { .. }))
+            || occupied(s, q)
+            || support != q.down()
+            || !bank(w, support)
+            || !w.block(coolant).is_some_and(|b| b.is_water())
+        {
+            return false;
+        }
+        let args = xyz(support).with("face", "up");
+        crate::utility::command("world.use_block", &args, s, w)
+            .is_some_and(|(reply, _)| reply.get("error").is_none())
+    }
+
     fn pair(&self, s: &Snapshot, w: &dyn BlockView, act: Act) -> Option<Job> {
         if s.count("lava_bucket") != 1
             || s.count("bucket") == 0
@@ -1111,7 +1153,9 @@ impl Run {
             if !solid(w, stand.down()) || !transit(w, stand) || !air(w, stand.up()) {
                 return Some(pause());
             }
-            return Some(walk(stand));
+            if !self.bank_cast(s, w, act) {
+                return Some(walk(stand));
+            }
         }
         // A descent from the ledge may leave the player's collision box
         // over one sill. Both cells light the same checked aperture. Choose
@@ -1917,6 +1961,84 @@ mod tests {
             sim.world.set(q, "lava[level=3]");
             assert!(run.scoop(&snapshot(&sim), &sim.world).is_none());
         }
+    }
+
+    #[test]
+    fn paired_pours_keep_the_real_scoop_stance_and_verified_pick_in_each_rotation() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let run = launch(&sim);
+            for (side, x, wet) in [(0, -1, 1), (3, 4, 2)] {
+                sim.pos = r.p(x, 1, 0).bottom_center();
+                for y in 1..=2 {
+                    let q = r.p(side, y, 0);
+                    let coolant = r.p(wet, y, 0);
+                    sim.world.set(q.down(), "obsidian");
+                    sim.world.set(coolant, "water[level=1]");
+                    let act = Act::Cast(q, q.down(), coolant);
+                    let s = block_pick(&sim);
+                    assert!(run.bank_cast(&s, &sim.world, act), "{dir:?} {act:?}");
+                    let args = xyz(q.down()).with("face", "up");
+                    let (_, c) =
+                        crate::utility::command("world.use_block", &args, &s, &sim.world).unwrap();
+                    if !c.use_click {
+                        sim.yaw = c.yaw.unwrap();
+                        sim.pitch = c.pitch.unwrap();
+                    }
+                    let (_, pick) = crate::utility::command(
+                        "world.use_block",
+                        &args,
+                        &block_pick(&sim),
+                        &sim.world,
+                    )
+                    .unwrap();
+                    assert!(pick.use_click, "{dir:?} {act:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_expires_and_rejects_changed_bank_coolant_or_support_ray() {
+        let (r, mut sim) = fixture((0, 1));
+        let run = launch(&sim);
+        sim.pos = r.p(-1, 1, 0).bottom_center();
+        let q = r.p(0, 2, 0);
+        let coolant = r.p(1, 2, 0);
+        let act = Act::Cast(q, q.down(), coolant);
+        sim.world.set(q.down(), "obsidian");
+        let mut s = snapshot(&sim);
+        assert!(!run.bank_cast(&s, &sim.world, act));
+        sim.world.set(coolant, "water");
+        assert!(run.bank_cast(&s, &sim.world, act));
+        sim.world.set(s.feet().down(), "lava");
+        assert!(!run.bank_cast(&s, &sim.world, act));
+        sim.world.set(s.feet().down(), "stone");
+        sim.world.set(q.down(), "air");
+        assert!(!run.bank_cast(&s, &sim.world, act));
+        sim.world.set(q.down(), "obsidian");
+        s.tick = run.progress + 12;
+        assert!(!run.bank_cast(&s, &sim.world, act));
+    }
+
+    #[test]
+    fn reuse_lintel_for_first_drain_only_if_the_lower_face_is_exposed() {
+        let (r, mut sim) = fixture((0, 1));
+        let run = launch(&sim);
+        sim.pos = r.p(2, 1, -1).bottom_center();
+        let q = r.p(2, 0, 0);
+        let coolant = r.p(1, 0, 0);
+        let act = Act::Cast(q, q.down(), coolant);
+        sim.world.set(q, "water[level=1]");
+        sim.world.set(coolant, "water");
+        assert!(run.bank_cast(&snapshot(&sim), &sim.world, act));
+        sim.world.set(q.up(), "stone");
+        assert!(!run.bank_cast(&snapshot(&sim), &sim.world, act));
+        assert!(!run.bank_cast(
+            &snapshot(&sim),
+            &sim.world,
+            Act::Cast(coolant, coolant.down(), coolant.up())
+        ));
     }
 
     #[test]
