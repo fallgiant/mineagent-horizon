@@ -584,6 +584,9 @@ impl Endgame {
             .with("backtracks", a.map_or(0, |a| a.retreats as u32))
             .with("cuts", self.ocean_cuts + a.map_or(0, |a| a.dead_ends.len()))
             .with("roomSearch", self.room_search)
+            .with("roomBudget", self.room_budget())
+            .with("roomBranches", self.room_branches.len())
+            .with("roomBudgetExhausted", self.room_search >= self.room_budget())
             .with("gallery", self.gallery.report())
     }
 
@@ -907,6 +910,20 @@ mod tests {
         sim::{GridWorld, Sim},
         snapshot::Item,
     };
+
+    #[test]
+    fn gallery_report_distinguishes_exhaustion_from_a_blocked_search_slice() {
+        let mut policy = Endgame::default();
+        policy.sight_corridor = true;
+        policy.room_branches.push(BlockPos::new(4, 60, 8));
+        policy.room_search = policy.room_budget();
+        let report = policy.ocean_report();
+        assert_eq!(report.i("roomBranches"), Some(1));
+        assert_eq!(report.i("roomSearch"), report.i("roomBudget"));
+        assert_eq!(report.b("roomBudgetExhausted"), Some(true));
+        policy.gallery.mark(BlockPos::new(0, 60, 8));
+        assert_eq!(policy.ocean_report().b("roomBudgetExhausted"), Some(false));
+    }
 
     fn beach() -> (Snapshot, GridWorld, Endgame, Json) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));

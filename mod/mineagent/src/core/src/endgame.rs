@@ -3565,6 +3565,10 @@ impl Endgame {
     // With sightLimitedStronghold the estimate controls only horizontal
     // alignment. A direction one level down is not a prediction of a room.
     // Loaded terrain still vetoes unsafe cuts and unreachable walk orders.
+    fn room_budget(&self) -> usize {
+        self.gallery.search_budget(self.sight_corridor && self.roof_edge.is_none())
+    }
+
     fn sight_room(&mut self, s: &Snapshot, w: &dyn BlockView, dig: bool) -> Option<Step> {
         let f = s.feet();
         let anchor = self.destination.map(|p| p.block());
@@ -3576,7 +3580,7 @@ impl Endgame {
             || s.in_lava
             || s.on_fire
             || s.vehicle.is_some()
-            || self.room_search >= self.gallery.search_budget(self.sight_corridor && self.roof_edge.is_none())
+            || self.room_search >= self.room_budget()
         {
             return None;
         }
