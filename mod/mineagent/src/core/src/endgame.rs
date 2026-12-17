@@ -1,6 +1,6 @@
 //! Late-game actions from the dragon planner's next step and client observations.
 //! Keep one instance per mission. A tool request is never evidence of success.
-mod clearance;
+pub(crate) mod clearance;
 mod cycle;
 mod doors;
 mod fortress;

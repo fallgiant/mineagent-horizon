@@ -4,6 +4,9 @@ use super::{BlockPos, BlockView, Endgame, Fluid, Json, Snapshot, Step, dry, neth
 use crate::snapshot::{Controls, Crosshair};
 
 mod basalt;
+mod spiral;
+mod shore;
+pub(crate) mod sea;
 
 const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 

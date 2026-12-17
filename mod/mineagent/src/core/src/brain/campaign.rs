@@ -289,6 +289,7 @@ pub(super) struct Campaign {
     gold_pin: Option<(BlockPos, u64)>,
     portal_alcove: crate::portal::Alcove,
     portal_memory: crate::portal::Memory,
+    sea: crate::endgame::clearance::sea::Crossing,
     gateway: gateway::Gateway,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
@@ -885,6 +886,7 @@ impl Brain {
             gold_pin: None,
             portal_alcove: Default::default(),
             portal_memory: Default::default(),
+            sea: Default::default(),
             gateway: Default::default(),
             shore: None,
             gravel: Default::default(),
@@ -1025,6 +1027,7 @@ impl Brain {
                 c.awaiting = false;
             }
             c.last = Json::obj().with("phase","dimension_changed").with("from",c.dimension.as_str());
+            c.sea = Default::default();
             c.dimension.clone_from(&s.dimension);
             c.travel = Default::default();
             c.entry = None;
@@ -1169,7 +1172,9 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if c.last.b("duneReturn")==Some(true) {
+                || if c.last.s("strategy") == Some("basalt_crossing") {
+                    self.nav.moves.get(self.nav.index).is_some_and(|m| !c.sea.valid(s,w,m))
+                } else if c.last.b("duneReturn")==Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|!dune::retain(s,w,m))
                 } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
                     self.nav.moves.iter().skip(self.nav.index).take(3).any(|m| !ridge::retain(s,w,m))
@@ -2062,6 +2067,32 @@ impl Brain {
                             return None;
                         }
                         let step = route.or_else(|| c.endgame.next(s, w, &next));
+                        // Only replace a passive fortress poll or a return walk on the
+                        // recorded crossing. Normal hunting and retreat take priority.
+                        let back = next.s("kind")==Some("return");
+                        if credits && next.b("freshWorld")==Some(true)
+                            && next.b("allowPlace")==Some(true) && stage.b("explore")!=Some(false)
+                            && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether")
+                            && step.as_ref().is_some_and(|(tool,_)| {
+                                back && matches!(tool.as_str(),"walk"|"baritone.goto"|"game.get_state")
+                                || protect && tool=="game.get_state"
+                            })
+                            && let Some(m) = c.sea.next(s,w,back)
+                        {
+                            self.nav.start(Goal::Block(m.to),NavSettings {
+                                allow_break:false,allow_place:m.place.is_some(),allow_parkour:false,
+                                allow_sprint:false,allow_water:false,avoid_hostiles:true,
+                                scaffold_reserve:32,max_fall:1,..Default::default()
+                            });
+                            self.nav.moves=vec![m];
+                            self.nav.segment_complete=true;
+                            self.nav_task=Some(NavTask::Goto);
+                            c.phase="exploring";
+                            c.next=s.millis;
+                            c.last=Json::obj().with("strategy","basalt_crossing")
+                                .with("surfaceWalk",true).with("returning",back);
+                            return None;
+                        }
                         c.gateway.guard(s, w, &next, step)
                     };
                     if let Some((tool, mut args)) = action {
@@ -2474,6 +2505,7 @@ impl Brain {
                 c.lost_lake_kit = Some(s.feet());
             }
             c.portal_camp.death(s);
+            c.sea = Default::default();
             c.reclaim.record(s, recover);
             c.death = Some((s.millis, false));
             c.phase = "awaiting_respawn";
