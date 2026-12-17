@@ -503,6 +503,7 @@ impl BlockView for HostWorld<'_> {
 fn feed_item(id: &str, count: u32, damage: u32, plain: bool) -> Item {
     let mut item = Item::new(id, count);
     item.damage = damage;
+    item.plain_stack = plain;
     item.plain_pick &= plain;
     item.plain_tool &= plain;
     item
@@ -512,8 +513,9 @@ fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
     let id = stack.item().id(host);
     let mut item = Item::new(&id, stack.count());
     item.damage = stack.damage();
-    item.plain_tool &= stack.components().is_none() && !stack.provenance_flagged();
-    item.plain_pick &= stack.components().is_none() && !stack.provenance_flagged();
+    item.plain_stack = stack.components().is_none() && !stack.provenance_flagged();
+    item.plain_tool &= item.plain_stack;
+    item.plain_pick &= item.plain_stack;
     if item.max_damage == 0 {
         item.max_damage = mineagent_core::inventory::default_max_damage(&id);
     }
@@ -1585,6 +1587,8 @@ mod tests {
 
     #[test]
     fn emergency_tool_feed_preserves_damage_and_requires_plain_cheap_pick() {
+        assert!(feed_item("minecraft:cobblestone", 12, 0, true).plain_stack);
+        assert!(!feed_item("minecraft:cobblestone", 12, 0, false).plain_stack);
         let pick = feed_item("minecraft:stone_pickaxe", 1, 128, true);
         assert!(pick.plain_pick);
         assert_eq!(pick.damage, 128);

@@ -30,7 +30,7 @@ pub(super) struct Packing {
 }
 
 fn regular(i: &Item) -> bool {
-    i.id.starts_with("minecraft:")
+    i.plain_stack && i.id.starts_with("minecraft:")
         && i.damage == 0
         && i.max_damage == 0
         && i.enchantments.is_empty()
@@ -435,6 +435,24 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         || s.vehicle_id.is_some()
         || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
     { return None; }
+    if s.inventory_pending { return None; }
+    // A surface meal can require the last two slots in succession for
+    // fuel and cooked output. Unlike a loaded mine departure, this case
+    // has no travel ration yet and no uphill stair to authorize a throw.
+    // Keep six full stacks and do not touch the hotbar or equipment.
+    if early_room(args,s) && s.count("furnace") > 0
+        && crate::progression::deep_meal::reserve(s) == 0
+        && s.inventory.iter().take(36).flatten().any(|it| matches!(it.short(),
+            "beef" | "mutton" | "chicken" | "porkchop" | "cod" | "salmon" | "rabbit"))
+        && full_stacks(s,"cobblestone") >= 3 && full_stacks(s,"cobbled_deepslate") >= 3
+        && let Some((_,slot)) = (9..36).filter_map(|slot| {
+            let it = s.item(slot)?;
+            (regular(it) && it.count < 64 && matches!(it.short(),"cobblestone" | "cobbled_deepslate"))
+                .then_some((it.count, slot))
+        }).min()
+    {
+        return Some(slot);
+    }
     incidental_tail(s)
 }
 
@@ -1717,6 +1735,62 @@ mod tests {
         assert_eq!(surface_tail(&args,&s,1),Some(16));
         s.inventory[16].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
         assert_eq!(surface_tail(&args,&s,1),None);
+    }
+
+    // O19 at 6601s. Pick slots and remaining uses are recorded, other
+    // positions reconstructed from the aggregate counts. Put tuff in the
+    // hotbar so the incidental-tail fallback cannot mask the failure.
+    #[test]
+    fn post_mine_meal_reserves_space_for_coal_and_pork_without_using_tools() {
+        let (mut s,args)=credits_spoil();
+        for (slot,(id,n)) in [
+            ("diamond_pickaxe",1),("stone_axe",1),("iron_pickaxe",1),("stone_pickaxe",1),
+            ("water_bucket",1),("bucket",1),("flint_and_steel",1),("tuff",43),("dirt",64),
+            ("crafting_table",1),("furnace",1),("wooden_pickaxe",1),
+            ("cobblestone",64),("cobblestone",64),("cobblestone",64),("cobblestone",32),
+            ("cobbled_deepslate",64),("cobbled_deepslate",64),("cobbled_deepslate",64),("cobbled_deepslate",12),
+            ("andesite",64),("azure_bluet",1),("black_wool",2),("blue_egg",1),("brown_mushroom",3),
+            ("coarse_dirt",9),("dirt",9),("gravel",11),("leather",3),("porkchop",1),("rotten_flesh",2),
+            ("spider_eye",1),("string",2),("white_wool",2),("wildflowers",5),("coal",1),
+            ("iron_boots",1),("iron_leggings",1),("iron_chestplate",1),("iron_helmet",1),("shield",1),
+        ].into_iter().enumerate() { s.inventory[slot]=Some(Item::new(id,n)); }
+        for (slot,left) in [(0,230),(2,137),(3,3),(11,56)] {
+            let pick=s.inventory[slot].as_mut().unwrap();
+            pick.damage=pick.max_damage-left;
+        }
+        let mut b=Brain::new("test","epoch".into());
+        let mut w=GridWorld::flat();
+        for flag in ["freshWorld","creditsRun","discardSurplus","pinnedGather"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false),&s,&w));
+        }
+        w.set(s.feet().down(),"gravel");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet().down(),"stone");
+        let mut protected=s.clone();
+        for i in [15,19] { protected.inventory[i].as_mut().unwrap().plain_stack=false; }
+        assert!(!b.pack_supplies(&args,&protected,&w));
+        protected=s.clone();
+        protected.inventory[16].as_mut().unwrap().plain_stack=false;
+        assert!(!b.pack_supplies(&args,&protected,&w),"custom stone is not reserve");
+        protected=s.clone();
+        protected.inventory.swap(1,19);
+        assert_eq!(surface_tail(&args,&protected,0),Some(15),"skip the hotbar");
+        protected.inventory.swap(4,15);
+        assert_eq!(surface_tail(&args,&protected,0),None);
+        let mut before=s.clone();
+        before.inventory[35]=None;
+        assert!(b.pack_supplies(&args,&before,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:19,all:true}));
+        let mut b=Brain::new("test","epoch".into());
+        for index in [19,15] {
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index,all:true}));
+            s.millis+=5100;
+            assert!(!b.pack_supplies(&args,&s,&w),"a refused click must not loop");
+            s.inventory[index]=None;
+        }
+        assert_eq!((s.count("cobblestone"),s.count("cobbled_deepslate")),(192,192));
+        assert!(!b.pack_supplies(&args,&s,&w));
     }
 
     // S41: the third dirt stack filled the final slot immediately below

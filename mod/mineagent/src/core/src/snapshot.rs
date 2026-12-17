@@ -14,6 +14,8 @@ pub struct Item {
     /// Food nutrition when edible (0 otherwise).
     pub nutrition: u32,
     pub saturation: f32,
+    /// No component overrides or provenance flags. Required for disposing of spoil.
+    pub plain_stack: bool,
     /// Cheap pick with no component overrides beyond damage. Native adapters
     /// must clear this when extra metadata is present, including custom names.
     pub plain_pick: bool,
@@ -26,7 +28,7 @@ pub struct Item {
 impl Item {
     pub fn new(id: &str, count: u32) -> Self {
         let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
-        let mut item = Item { id, count, ..Default::default() };
+        let mut item = Item { id, count, plain_stack: true, ..Default::default() };
         item.plain_pick = matches!(item.short(), "wooden_pickaxe" | "stone_pickaxe");
         item.plain_tool = ["_pickaxe", "_axe", "_shovel", "_hoe"].iter().any(|suffix| item.short().ends_with(suffix));
         item.max_damage = crate::inventory::default_max_damage(&item.id);
