@@ -42,7 +42,7 @@ class Horizon(unittest.TestCase):
                 if x*x+z*z <= 1024:
                     for depth in range(1,10):
                         reads += 1
-                        if lab.at(1+x,7-depth,-63+z) in cells:
+                        if cells.get(lab.at(1+x,7-depth,-63+z), "air") != "air":
                             break
         self.assertGreater(reads,6200)
         # Even with zero overhead, the previous fixed depth sweep cannot

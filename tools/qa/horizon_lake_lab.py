@@ -30,6 +30,9 @@ POOL = edge.pool(0)
 def layout(hidden):
     # Keep the near disk at the valley elevation except for the seven
     # descending treads. A narrow strip would change the sampled mode.
+    # Clear inherited FleetLab obstacles before placing the treads.
+    for z in range(-96, 12, 27):
+        yield (-32, 0, z), (34, 11, z + 26), "air"
     yield (-32, -2, -96), (34, -1, 11), "stone"
     for h in range(7):
         yield (-1, h, -66), (3, h, -57-h), "stone"
