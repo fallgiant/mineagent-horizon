@@ -36,9 +36,28 @@ fn mainland(b: &BlockInfo) -> bool {
         )
 }
 
+fn open(w: &dyn BlockView, p: BlockPos) -> bool {
+    (0..=2).all(|y| w.block(p.offset(0, y, 0)).is_some_and(|b| air(&b)))
+}
+
+fn landing(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down()).is_some_and(|b| mainland(&b)) && open(w, p)
+}
+
+fn corridor(w: &dyn BlockView, p: BlockPos, (dx, dz): (i32, i32)) -> bool {
+    open(w, p)
+        && [-1, 1].into_iter().all(|side| {
+            (-1..=2).all(|y| {
+                w.block(p.offset(-dz * side, y, dx * side))
+                    .is_some_and(|b| dry(&b))
+            })
+        })
+}
+
 /// Returns feet cells, excluding launch. Budget counts only missing supports.
-/// Require three consecutive full-width natural rows and a fourth forward
-/// exit. Finish at the middle of the protected 3x3, not on the exposed lip.
+/// Three consecutive natural rows must share a three-wide lane, followed
+/// by an open level exit. Whole rows can step up or down; isolated pits,
+/// pillars and floating shoulders do not count as a protected landing.
 pub(crate) fn span(
     w: &dyn BlockView,
     launch: BlockPos,
@@ -50,82 +69,102 @@ pub(crate) fn span(
     {
         return None;
     }
+    let side = |p: BlockPos, i: i32| p.offset(-dz * i, 0, dx * i);
+    let lanes = [0, -1, 1];
+    let mut width = [0; 3];
     let mut left = budget.min(MAX_SUPPORTS);
-    let mut rise = i32::MAX;
-    let at = |n: i32, up: i32| launch.offset(dx * n, i32::from(n >= up), dz * n);
-    let sides = |p: BlockPos| [p.offset(-dz, 0, dx), p.offset(dz, 0, -dx)];
     let mut gaps = 0u128;
-    let mut wide = 0;
-    let mut exit = None;
-    // On open sea, reject an unfunded or shoreless heading with just one
-    // read per column. Validate the full corridor only after seeing land.
-    for n in 1..=MAX_SUPPORTS as i32 + 4 {
-        let mut p = at(n, rise);
+    let mut cells = vec![launch];
+    let mut changes = 0;
+    for n in 1..=MAX_SUPPORTS + 4 {
+        let prev = cells[n - 1];
+        let mut p = prev.offset(dx, 0, dz);
+        // Keep a straight run as the first choice. If the only sheltered
+        // 3x3 is offset by one block, take the lateral step entirely on
+        // land at the middle row. Never turn a projected bridge in air.
+        for (i, shift) in lanes.into_iter().enumerate() {
+            if width[i] < 3 {
+                continue;
+            }
+            let beyond = side(p, shift);
+            if !landing(w, beyond) || !corridor(w, beyond, dir) {
+                continue;
+            }
+            let center = side(cells[n - 2], shift);
+            if shift != 0 && (!corridor(w, center, dir) || !corridor(w, side(prev, shift), dir)) {
+                continue;
+            }
+            for (j, &tread) in cells.iter().enumerate() {
+                if !corridor(w, tread, dir)
+                    || gaps & (1u128 << j) != 0 && !dry(&w.block(tread.down().down())?)
+                {
+                    return None;
+                }
+            }
+            cells.pop();
+            if shift != 0 {
+                cells.push(center);
+            }
+            return Some(cells.split_off(1));
+        }
         let mut support = w.block(p.down())?;
         if air(&support) {
-            if n >= rise {
-                return None;
+            // Probe lower terrain only after known land, never on open
+            // sea. A downstep is onto solid ground, not a new placement.
+            if width.iter().any(|&k| k > 0)
+                && w.block(p.down().down()).is_some_and(|b| mainland(&b))
+            {
+                p = p.down();
+                support = w.block(p.down())?;
+            } else {
+                if changes != 0 {
+                    return None;
+                }
+                left = left.checked_sub(1)?;
+                gaps |= 1u128 << n;
+                width = [0; 3];
+                cells.push(p);
+                continue;
             }
-            left = left.checked_sub(1)?;
-            gaps |= 1u128 << n;
-            wide = 0;
-            continue;
         }
         if !floor(&support) {
             return None;
         }
         let body = w.block(p)?;
         if !air(&body) {
-            if n >= rise || !mainland(&body) {
+            if !mainland(&body) {
                 return None;
             }
-            rise = n;
-            wide = 0;
             p = p.up();
             support = body;
         }
-        if !mainland(&support) {
-            wide = 0;
-            continue;
-        }
-        if wide >= 3 {
-            exit = Some(n);
-            break;
-        }
-        let mut full = true;
-        for side in sides(p) {
-            full &= mainland(&w.block(side.down())?)
-                && air(&w.block(side)?)
-                && air(&w.block(side.up())?);
-        }
-        wide = if full { wide + 1 } else { 0 };
-    }
-    let exit = exit?;
-    for n in 0..=exit {
-        let p = at(n, rise);
-        // Match the spiral's safety margin below every projected support.
-        if gaps & (1u128 << n) != 0 && !dry(&w.block(p.down().down())?) {
-            return None;
-        }
-        for y in 0..=2 {
-            if !air(&w.block(p.offset(0, y, 0))?) {
+        if p.y != prev.y {
+            changes += 1;
+            let lower = if p.y < prev.y { p } else { prev };
+            if changes > 3
+                || p.y <= w.min_y()
+                || p.y + 2 >= w.max_y()
+                || !air(&w.block(lower.offset(0, 3, 0))?)
+            {
                 return None;
             }
         }
-        // Jump apex requires a fourth cell on the low side. This also
-        // leaves headroom to descend the same edge on the return.
-        if n + 1 == rise && !air(&w.block(p.offset(0, 3, 0))?) {
-            return None;
+        cells.push(p);
+        if !mainland(&support) {
+            width = [0; 3];
+            continue;
         }
-        for side in sides(p) {
-            for y in -1..=2 {
-                if !dry(&w.block(side.offset(0, y, 0))?) {
-                    return None;
-                }
-            }
+        let l = landing(w, side(p, -1));
+        let r = landing(w, side(p, 1));
+        for (k, ok) in width.iter_mut().zip([
+            l && r,
+            l && landing(w, side(p, -2)),
+            r && landing(w, side(p, 2)),
+        ]) {
+            *k = if ok { *k + 1 } else { 0 };
         }
     }
-    Some((1..=exit - 2).map(|n| at(n, rise)).collect())
+    None
 }
 
 #[cfg(test)]
@@ -200,6 +239,74 @@ mod tests {
             w.set(pos(dir, n, y, width), name);
             assert!(span(&w, START, dir, 64).is_none(), "{n} {y} {width} {name}");
         }
+    }
+
+    fn tiered(dir: (i32, i32), shift: i32, heights: [i32; 4]) -> GridWorld {
+        let mut w = GridWorld::flat();
+        w.ground = 20;
+        for (r, y) in heights.into_iter().enumerate() {
+            for side in shift - 1..=shift + 1 {
+                for h in -3..y {
+                    w.set(
+                        pos(dir, 9 + r as i32, h, side),
+                        if h + 1 == y {
+                            "soul_soil"
+                        } else {
+                            "netherrack"
+                        },
+                    );
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn reversible_terraces_accept_whole_rows_and_shift_only_on_land() {
+        for dir in super::super::DIRS {
+            for shift in [-1, 0, 1] {
+                for heights in [[0, 1, 1, 1], [1, 2, 2, 2], [0, -1, -1, -1], [0, 1, 0, 0]] {
+                    let w = tiered(dir, shift, heights);
+                    let path = span(&w, START, dir, 8).unwrap();
+                    assert_eq!(path.len(), 10 + usize::from(shift != 0));
+                    assert_eq!(*path.last().unwrap(), pos(dir, 10, heights[1], shift));
+                    assert_eq!(path[8], pos(dir, 9, heights[0], 0));
+                    assert_eq!(path[9], pos(dir, 10, heights[1], 0));
+                    let mut prev = START;
+                    for p in path {
+                        assert_eq!((p.x - prev.x).abs() + (p.z - prev.z).abs(), 1);
+                        assert!(p.y.abs_diff(prev.y) <= 1);
+                        if p.y != prev.y {
+                            let low = if p.y < prev.y { p } else { prev };
+                            assert!(air(&w.block(low.offset(0, 3, 0)).unwrap()));
+                            assert!(mainland(&w.block(p.down()).unwrap()));
+                        }
+                        prev = p;
+                    }
+                    assert!(span(&w, START, dir, 7).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_landing_requires_dry_outer_shoulder_and_reversible_headroom() {
+        let dir = (0, 1);
+        for (n, y, side, block) in [
+            (9, 3, 0, "basalt"),
+            (10, 0, 2, "air"),
+            (10, 1, 2, "lava"),
+            (10, 0, 1, "soul_sand"),
+            (11, 2, 1, "soul_fire"),
+            (12, 0, 1, "water"),
+        ] {
+            let mut w = tiered(dir, 1, [0, 1, 1, 1]);
+            w.set(pos(dir, n, y, side), block);
+            assert!(span(&w, START, dir, 8).is_none(), "{n} {y} {side} {block}");
+        }
+        let mut w = tiered(dir, 0, [0, -1, -1, -1]);
+        w.set(pos(dir, 10, 2, 0), "basalt");
+        assert!(span(&w, START, dir, 8).is_none(), "blocked reverse jump");
     }
 
     #[test]
