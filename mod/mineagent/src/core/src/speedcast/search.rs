@@ -958,6 +958,41 @@ fn survey(
     (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0)
 }
 
+// The nine-deep horizon cannot see even an unobstructed valley floor
+// from a taller ridge. Estimate the level in each cardinal fan using
+// only already-read six-grid columns. No material or source lookup here:
+// independent height votes can change probe depth, never nominate a bank.
+fn valley_levels(f: BlockPos, w: &Survey<'_>) -> [Option<i32>; 4] {
+    let seen = w.seen.borrow();
+    let mut votes = [[0u8; 9]; 4];
+    for dx in (-30..=30).step_by(6) {
+        for dz in (-30..=30).step_by(6) {
+            if !(12 * 12..=RADIUS * RADIUS).contains(&(dx * dx + dz * dz)) {
+                continue;
+            }
+            // These columns were extended only if the ordinary scan
+            // ended in air. Never look past an unknown interval or roof.
+            for depth in 9..=18 {
+                let p = f.offset(dx, -depth, dz);
+                let Some(b) = seen.get(&p).and_then(Option::as_ref) else { break; };
+                if b.is_air() { continue; }
+                if depth > 9 {
+                    for (i, (a,b)) in DIR.into_iter().enumerate() {
+                        if dx*a + dz*b >= (dx*b - dz*a).abs() {
+                            votes[i][(depth-10) as usize] += 1;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    votes.map(|sector| sector.into_iter().enumerate()
+        .filter(|&(_, n)| n >= 3)
+        .max_by_key(|&(_, n)| n)
+        .map(|(i,_)| f.y - 10 - i as i32))
+}
+
 // Sweep square rings in every cardinal direction, leaving at least a
 // quarter of all reads for route validation. Source observations still
 // need a clear eye ray. At grazing angles only the back of a pool is
@@ -974,6 +1009,11 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, level: Option<i32>, s
     // ridge above Y63, eight reads each exhausted the budget at ring 39.
     // Keep full nearby profiles until we must reserve one read per later
     // column. If even that cannot fit, preserve every other ring instead.
+    let valleys = if !water && level.is_none() {
+        valley_levels(f, w)
+    } else {
+        [None; 4]
+    };
     let mut remaining = 1880usize;
     let sparse = level.is_some() && w.seen.borrow().len() + remaining > LIMIT - 3000;
     for radius in (24..=80).step_by(stride).chain((!water).then_some(80)) {
@@ -987,7 +1027,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, level: Option<i32>, s
         };
         for side in (-radius..radius).step_by(stride) {
             let side = side + stagger;
-            for (a, b) in DIR {
+            for (sector, (a, b)) in DIR.into_iter().enumerate() {
                 if w.seen.borrow().len() >= LIMIT - 3000 {
                     stats.horizon_cut = true;
                     return leads;
@@ -1013,7 +1053,34 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, level: Option<i32>, s
                     // A buried source, unloaded interval or overhang
                     // cannot become a lead through a one-height probe.
                 }
-                let Some(p) = surface(w, f.offset(dx, -1, dz), water, 8) else {
+                // On a steep open slope the old full profiles exhausted
+                // the sweep early. Keep the near-level test on *every*
+                // column, then probe the voted floor instead of walking
+                // through up to eight air cells. Retain interleaved full
+                // profiles at intermediate heights while budget permits.
+                let top = f.offset(dx, -1, dz);
+                let mut depth = 8;
+                let thin_valley = radius % 6 == 0
+                    || w.seen.borrow().len() + remaining * 2 + 9 > LIMIT - 3000;
+                if let Some(y) = valleys[sector]
+                    && thin_valley
+                    && w.block(top).is_some_and(|b| b.is_air())
+                {
+                    stats.horizon_thin += 1;
+                    let low = BlockPos::new(top.x, y, top.z);
+                    if w.seen.borrow().len() + 1 >= LIMIT - 3000 || !source(w,low,false) {
+                        continue;
+                    }
+                    // A guessed height cannot authorize looking through
+                    // an intervening roof or a missing column. Re-run the
+                    // entire contiguous profile before emitting a lead.
+                    depth = (top.y - low.y) as u8;
+                    if w.seen.borrow().len() + depth as usize > LIMIT - 3000 {
+                        stats.horizon_cut = true;
+                        return leads;
+                    }
+                }
+                let Some(p) = surface(w, top, water, depth) else {
                     continue;
                 };
                 if !source(w, p, water) || !seen.insert(p) {
@@ -2142,6 +2209,83 @@ mod tests {
             }
             assert!(probe(&sim.world, true).is_empty());
         }
+    }
+
+    #[test]
+    fn ridge_horizon_finds_a_dry_compact_approach_below_the_normal_profile() {
+        for d in DIR {
+            let mut sim = compact_pool(d, 42);
+            sim.pos.y = 76.;
+            let at = |r: i32, y: i32, side: i32| {
+                BlockPos::new(r*d.0 + side*d.1, y, r*d.1 - side*d.0)
+            };
+            // Broad, walkable stairs down to a valley floor thirteen
+            // blocks below the start. No part of the lake is local.
+            for r in 0..12 {
+                for side in -3..=3 {
+                    for y in 64..76-r {
+                        sim.world.set(at(r,y,side), "stone");
+                    }
+                }
+            }
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            assert!(surface(&sim.world, at(42,75,0), false, 8).is_none());
+            let mut policy = Speedcast::default();
+            let leg = policy.approach_bank(&s,&sim.world).expect("dry valley approach");
+            assert_eq!(leg, at(32,64,0), "{d:?}");
+            let report = policy.lava_report();
+            assert!(report.i("visibleSeeds").unwrap() > 0);
+            assert!(report.i("reads").unwrap() <= LIMIT as i64);
+            // A fresh observer needs a real continuous column, line of
+            // sight, and an actual dry path even after a correct vote.
+            let mut roof = sim.world.clone();
+            for r in 42..48 {
+                for side in -1..=2 {
+                    roof.set(at(r,69,side), "stone");
+                }
+            }
+            assert!(approach_bank(&s,&roof).is_none());
+            let mut screen = sim.world.clone();
+            for side in -3..=3 {
+                for y in 64..78 {
+                    screen.set(at(23,y,side),"stone");
+                }
+            }
+            assert!(approach_bank(&s,&screen).is_none());
+            let mut cliff = sim.world;
+            for side in -3..=3 {
+                for y in 64..76 {
+                    cliff.set(at(1,y,side),"air");
+                }
+            }
+            assert!(approach_bank(&s,&cliff).is_none());
+        }
+    }
+
+    #[test]
+    fn lower_valley_votes_keep_the_high_shelf_and_ignore_roofed_sources() {
+        let mut sim = prep();
+        sim.pos.y = 76.;
+        sim.world.set(BlockPos::new(0,75,0), "stone");
+        for x in 42..=46 {
+            for z in -2..=2 {
+                sim.world.set(BlockPos::new(x,75,z), "lava");
+                sim.world.set(BlockPos::new(-x,63,z), "lava");
+                sim.world.set(BlockPos::new(-x,68,z), "stone");
+            }
+        }
+        let s = sim.snapshot();
+        let w = Survey::new(&sim.world, LIMIT);
+        let (near,level) = leads(&s,&w,false);
+        assert!(near.is_empty() && level.is_none());
+        let reads = w.seen.borrow().len();
+        assert_eq!(valley_levels(s.feet(),&w), [Some(63); 4]);
+        assert_eq!(reads, w.seen.borrow().len());
+        let seeds = horizon(&s,&w,Purpose::CastFrame,level,&mut Scan::default());
+        assert!(seeds.iter().any(|p| p.x == 42 && p.y == 75));
+        assert!(seeds.iter().all(|p| p.x > 0));
+        assert!(w.seen.borrow().len() <= LIMIT-3000);
     }
 
     #[test]
