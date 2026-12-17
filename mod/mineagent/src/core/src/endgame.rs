@@ -973,6 +973,7 @@ pub struct Endgame {
     off_gate_since: Option<u64>,
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
+    blaze_farm: Option<fortress::farm::Farm>,
     nether_coverage: fortress::Coverage,
     cliff: fortress::egress::Egress,
     cliff_enabled: bool,
@@ -2463,6 +2464,9 @@ impl Endgame {
         if s.dragon_phase != Some(2) || s.dimension.trim_start_matches("minecraft:") != "the_end" {
             self.high_watch = None;
         }
+        if !s.in_world || s.dead || s.dimension.trim_start_matches("minecraft:") != "the_nether" {
+            self.blaze_farm = None;
+        }
         self.cycle.observe(s, w);
         if let Some(lower) = self.cliff.landed(s, w) {
             if self.lower_stairs.len() == 8 { self.lower_stairs.pop_front(); }
@@ -2823,6 +2827,9 @@ impl Endgame {
             && let Some(step) = fight(s, kind, target, skip)
         {
             self.record_hunt(s, kind, &step)?;
+            if nether && kind == "blaze" {
+                self.blaze_farm = fortress::farm::Farm::armed(s, w, &step);
+            }
             return Some(step);
         }
         if !nether {
@@ -2834,6 +2841,12 @@ impl Endgame {
             && let Some((p, step)) = self.blaze_landing(s, w, skip)
         {
             self.visit(p);
+            return Some(step);
+        }
+        if kind == "blaze"
+            && let Some(farm) = self.blaze_farm.as_mut()
+            && let Some(step) = farm.stage(s, w, skip)
+        {
             return Some(step);
         }
         // Approach a distant visible mob on foot, reacquiring its UUID

@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod egress;
 mod frontier;
+pub(super) mod farm;
 
 // Outbound coverage is independent of the reversible route to the gate.
 // Returning to a junction loop-erases that route, not the explored valley.
@@ -537,6 +538,7 @@ impl Endgame {
         }
         let action = fight(s, "blaze", Some(&target.uuid), None)?;
         self.record_hunt(s, "blaze", &action)?;
+        self.blaze_farm = farm::Farm::armed(s, w, &action);
         Some(action)
     }
 
