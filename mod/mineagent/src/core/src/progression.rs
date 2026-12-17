@@ -2144,10 +2144,14 @@ impl<'a> Survey<'a> {
         let fuel = a.s("fuel")?;
         let s = self.s;
         let stack = |id: &str, n| s.inventory.iter().take(36).flatten().any(|i| i.id == id && i.count >= n);
+        let count = u32::try_from(a.i("count")?).ok()?;
+        let [first, second] = workshop::split_loads(count)?;
         if a.s("input") != Some("minecraft:raw_iron") || a.s("output") != Some("minecraft:iron_ingot")
-            || a.i("count") != Some(8) || a.b("privateFurnace") != Some(true) || a.b("cleanupAfter") != Some(true)
+            || count < 8 && !self.fast_credits
+            || a.b("privateFurnace") != Some(true) || a.b("cleanupAfter") != Some(true)
             || !fuel.ends_with("_planks") || workshop::burn_ticks(fuel) != Some(300)
-            || !stack(fuel, 6) || !stack("minecraft:raw_iron", 8) || !stack("minecraft:furnace", 1)
+            || !stack(fuel, workshop::split_boards(count)) || !stack("minecraft:raw_iron", count)
+            || !stack("minecraft:furnace", 1)
             || workshop::split_sites(s, self.world).is_none()
         { return None; }
 
@@ -2171,12 +2175,12 @@ impl<'a> Survey<'a> {
             args.set("fastStart", true);
             args.set("freshWorld", true);
             return Some(step.with("splitFurnace", true)
-                .with("reason", "Smelt four iron in each private furnace and recover both stations."));
+                .with("reason", format!("Smelt {first} iron in one private furnace and {second} in the other. Recover both stations.")));
         }
 
         // Keep sixteen blocks for scaffolding and tool repairs. Never use
         // need() here: missing materials must not trigger another survey.
-        if attempted || s.count("furnace") != 1 || !stack("minecraft:crafting_table", 1)
+        if count == 4 || attempted || s.count("furnace") != 1 || !stack("minecraft:crafting_table", 1)
             || self.stock.get("minecraft:cobblestone").copied().unwrap_or(0) < 8 + 16
         { return None; }
         let r = workshop::find_recipe(s, "furnace")?;
@@ -2189,7 +2193,7 @@ impl<'a> Survey<'a> {
         let mut step = self.craft("furnace", true);
         step.get_mut("arguments")?.set("recipeId", r.id.as_str());
         Some(step.with("secondFurnace", true)
-            .with("reason", "Craft one more furnace from surplus cobblestone for this eight-ore load."))
+            .with("reason", "Craft one more furnace from surplus cobblestone to smelt the carried iron in parallel."))
     }
 
     // Keep these optional preparations local to a healthy first food leg.
@@ -6330,6 +6334,36 @@ mod tests {
         w.set(second,"air");
         events.push("furnace_failed",0,Json::obj().with("splitFurnace",true));
         assert_eq!(next(&plan(&s,&w,&events,&a)),next(&fallback));
+    }
+
+    #[test]
+    fn five_ore_departure_crafts_once_then_splits_three_and_two_on_four_boards() {
+        let (mut s, w, _) = full_iron_load();
+        s.integrated = true;
+        let check = |s: &Snapshot, count: u32| {
+            let mut v = Survey::new(s, &w);
+            v.can_cast = true;
+            v.fast_start = true;
+            v.fast_credits = true;
+            let step = v.smelt_job("raw_iron", "iron_ingot", count, Some("minecraft:birch_planks".into()));
+            v.split_iron(&step, &EventStore::new("pair".into()))
+        };
+        s.inventory[4] = Some(Item::new("raw_iron", 5));
+        s.inventory[5] = Some(Item::new("birch_planks", 4));
+        assert!(check(&s, 4).is_none(), "only use two existing stations for four ore");
+        assert_eq!(check(&s,5).unwrap().b("secondFurnace"), Some(true));
+        s.inventory[6] = Some(Item::new("furnace", 2));
+        for count in [4,5] {
+            let split = check(&s,count).unwrap();
+            assert_eq!(split.b("splitFurnace"), Some(true));
+            assert_eq!(split.get("arguments").unwrap().i("count"), Some(i64::from(count)));
+        }
+        s.inventory[5] = Some(Item::new("birch_planks", 3));
+        assert!(check(&s, 5).is_none());
+        assert!(check(&s, 3).is_none());
+        s.inventory[5] = Some(Item::new("birch_planks", 4));
+        s.health = 17.;
+        assert!(check(&s, 5).is_none());
     }
 
     #[test]

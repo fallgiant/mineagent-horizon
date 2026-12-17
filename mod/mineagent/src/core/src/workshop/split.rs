@@ -6,6 +6,20 @@ const ORE: &str = "minecraft:raw_iron";
 const INGOT: &str = "minecraft:iron_ingot";
 const FURNACE: &str = "minecraft:furnace";
 
+// Start the longer load first. Two equal batches of two would
+// burn four planks, so use three plus one for a four-ingot order.
+pub(crate) fn split_loads(total: u32) -> Option<[u32; 2]> {
+    if !(4..=8).contains(&total) {
+        return None;
+    }
+    let first = total.div_ceil(2).max(3);
+    Some([first, total - first])
+}
+
+pub(crate) fn split_boards(ore: u32) -> u32 {
+    (ore * 2).div_ceil(3)
+}
+
 fn ready(s: &Snapshot) -> bool {
     s.in_world
         && !s.creative
@@ -98,7 +112,6 @@ impl Pair {
         ]
         .into_iter()
         .all(|flag| a.b(flag) == Some(true))
-            || job.count != 8
             || !job.explicit_fuel
             || job.input.as_deref() != Some(ORE)
             || job.output.as_deref() != Some(INGOT)
@@ -106,6 +119,7 @@ impl Pair {
         {
             return None;
         }
+        let loads = split_loads(job.count)?;
         let fuel = job.fuel.as_deref()?;
         let stack = |id: &str, n| {
             s.inventory
@@ -116,20 +130,20 @@ impl Pair {
         };
         if !fuel.ends_with("_planks")
             || burn_ticks(fuel) != Some(300)
-            || !stack(fuel, 6)
-            || !stack(ORE, 8)
+            || !stack(fuel, split_boards(job.count))
+            || !stack(ORE, job.count)
             || !stack(FURNACE, 2)
         {
             return None;
         }
         let sites = super::split_sites(s, w)?;
-        let half = || {
+        let half = |count| {
             let mut part = StationJob::smelt(s, a).ok()?;
             part.events.clear();
-            part.count = 4;
+            part.count = count;
             part.mixed = Some(MixedBatch {
-                boards: vec![(fuel.into(), 3)],
-                remaining: 3,
+                boards: vec![(fuel.into(), split_boards(count))],
+                remaining: split_boards(count),
                 pending: None,
                 fuel_sent: 0,
                 input_sent: false,
@@ -137,10 +151,10 @@ impl Pair {
             });
             Some(part)
         };
-        let mut second = half()?;
+        let mut second = half(loads[1])?;
         second.rejected = exclusions(s.feet(), sites[0]);
         Some(Self {
-            jobs: [half()?, second],
+            jobs: [half(loads[0])?, second],
             sites,
             origin: s.feet(),
             phase: Phase::LoadFirst,
@@ -169,7 +183,7 @@ impl Pair {
                 "positions",
                 self.sites.map(|p| Json::from(p.arr())).to_vec(),
             )
-            .with("requestedOutput", 8)
+            .with("requestedOutput", self.jobs[0].count + self.jobs[1].count)
             .with(
                 "collectedOutput",
                 s.count(INGOT).saturating_sub(self.ingots),
@@ -200,6 +214,10 @@ impl Pair {
     pub(super) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView, l: &mut Ledger) -> Step {
         self.age += 1;
         let i = self.index();
+        let first = self.jobs[0].count;
+        let second = self.jobs[1].count;
+        let total = first + second;
+        let first_boards = split_boards(first);
         let j = &self.jobs[i];
         if self.age > 3200
             || !s.in_world
@@ -270,16 +288,16 @@ impl Pair {
             && j.phase == "smelting"
             && j.mixed
                 .as_ref()
-                .is_some_and(|b| b.pending.is_none() && b.remaining == 0 && b.fuel_sent == 3)
+                .is_some_and(|b| b.pending.is_none() && b.remaining == 0 && b.fuel_sent == first_boards)
             && let Some(m) = s.menu.as_ref()
             && m.carried.is_none()
-            && m.slot(0).is_some_and(|it| it.id == ORE && it.count == 4)
+            && m.slot(0).is_some_and(|it| it.id == ORE && it.count == first)
             && m.slot(1)
-                .is_some_and(|it| it.id == self.fuel && it.count == 2)
+                .is_some_and(|it| it.id == self.fuel && it.count == first_boards - 1)
             && m.slot(2).is_none()
             && furnace_lit(w, self.sites[0])
-            && s.count(ORE) == self.ore - 4
-            && s.count(&self.fuel) == self.boards - 3
+            && s.count(ORE) == self.ore - first
+            && s.count(&self.fuel) == self.boards - first_boards
             && s.count(FURNACE) == self.stations - 1
             && s.count(INGOT) == self.ingots
         {
@@ -304,9 +322,9 @@ impl Pair {
         };
         if self.phase == Phase::RecoverFirst {
             let cleaned = ok
-                && s.count(ORE) == self.ore - 4
-                && s.count(&self.fuel) == self.boards - 3
-                && s.count(INGOT) == self.ingots + 4
+                && s.count(ORE) == self.ore - first
+                && s.count(&self.fuel) == self.boards - first_boards
+                && s.count(INGOT) == self.ingots + first
                 && s.count(FURNACE) == self.stations
                 && s.menu.is_none()
                 && !s.screen_open
@@ -318,10 +336,10 @@ impl Pair {
             );
         }
         if !ok
-            || s.count(ORE) != self.ore - 8
-            || s.count(&self.fuel) != self.boards - 6
+            || s.count(ORE) != self.ore - total
+            || s.count(&self.fuel) != self.boards - split_boards(total)
             || s.count(FURNACE) != self.stations - i as u32
-            || s.count(INGOT) != self.ingots + 8 - 4 * i as u32
+            || s.count(INGOT) != self.ingots + if i == 1 { second } else { total }
             || s.menu.is_some()
             || s.screen_open
             || l.owns_station(&s.dimension, self.sites[i], FURNACE)
@@ -330,7 +348,7 @@ impl Pair {
         }
         if i == 1 {
             self.phase = Phase::CollectFirst;
-            self.jobs[0].starting_output = self.ingots + 4;
+            self.jobs[0].starting_output = self.ingots + second;
             self.jobs[0].enter("opening");
             Step::Wait
         } else {

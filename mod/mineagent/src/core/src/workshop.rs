@@ -1752,22 +1752,25 @@ impl CraftJob {
 mod split;
 mod overlap;
 pub(crate) use overlap::iron_overlap;
-pub(crate) use split::split_sites;
+pub(crate) use split::{split_boards, split_loads, split_sites};
 
 // A private table pickup can end on one of the planned furnace cells.
 // Never navigate or excavate to recover an optional speedup. Recheck the
 // exact one-cell aisle and both prospective placements on every input.
 pub(crate) fn split_return_step(s: &Snapshot, w: &dyn BlockView, origin: BlockPos) -> Option<Controls> {
     let f = s.feet();
+    // A second station is only crafted for five or more ingots.
+    // The mission also replans from the proposed centre before moving.
+    let ore = s.count("raw_iron").min(8);
     if f.y != origin.y || f.dist_sqr(origin) > 1 || !s.pos.is_finite() || !s.vel.is_finite()
         || (s.pos.y - origin.y as f64).abs() > 0.02 || s.vel.horizontal_length() > 0.35
-        || s.count("furnace") < 2 || s.count("raw_iron") < 8
+        || s.count("furnace") < 2 || ore < 5
         || ![f,origin].into_iter().all(|p| dry_stance(w, p)
             && w.block(p.down()).is_some_and(|b| !b.dangerous && !b.unsafe_floor))
         || s.entities.iter().any(|e| e.alive && !e.kind.ends_with("item")
             && e.pos.distance_sqr(origin.bottom_center()) < 1.0)
         || !s.inventory.iter().take(36).flatten().any(|it| it.id.ends_with("_planks")
-            && it.count >= 6 && burn_ticks(&it.id) == Some(300))
+            && it.count >= split_boards(ore) && burn_ticks(&it.id) == Some(300))
     { return None; }
     let mut centered = s.clone();
     centered.pos = origin.bottom_center();
@@ -3233,6 +3236,50 @@ pub(crate) mod tests {
             }
         }
         panic!("split furnace timed out: {}", ws.status(&b.snapshot()));
+    }
+
+    #[test]
+    fn smaller_paired_loads_overlap_without_extra_fuel_or_unverified_inventory() {
+        assert_eq!(split_loads(3), None);
+        assert_eq!(split_loads(9), None);
+        for count in 4..=7 {
+            let [first,second] = split_loads(count).unwrap();
+            assert_eq!(split_boards(first) + split_boards(second), split_boards(count));
+            for extra in [0, 2] {
+                let (mut b, args) = split_bench();
+                b.sim.give(1, "raw_iron", count + extra);
+                b.sim.give(2, "birch_planks", split_boards(count) + extra);
+                let mut ws = Workshop::default();
+                let sites = split_sites(&b.snapshot(), &b.sim.world).unwrap();
+                start(&mut b, &mut ws, "furnace.smelt", args.with("count", count)).unwrap();
+                let mut paired = false;
+                let mut complete = false;
+                // Require both furnaces lit together and the complete cleanup
+                // before a single furnace could finish processing this load.
+                for _ in 0..count * 200 {
+                    let out = ws.tick(&b.snapshot(), &b.sim.world);
+                    b.step(&out.controls.unwrap_or_default());
+                    paired |= sites.iter().zip([first,second]).all(|(p,n)| b.furnaces.get(p)
+                        .is_some_and(|f| f.1 > 0 && f.0[0].as_ref().is_some_and(|it| it.count == n)));
+                    if let Some((_,ok,result)) = out.finished {
+                        assert!(ok && paired, "{count} {extra} {result}");
+                        assert_eq!(result.i("requestedOutput"), Some(i64::from(count)));
+                        assert_eq!(result.i("collectedOutput"), Some(i64::from(count)));
+                        assert_eq!(result.b("cleanupComplete"), Some(true));
+                        complete = true;
+                        break;
+                    }
+                }
+                assert!(complete, "{count} {extra} {}", ws.status(&b.snapshot()));
+                let s = b.snapshot();
+                assert_eq!(s.count("iron_ingot"), count+2);
+                assert_eq!(s.count("raw_iron"), extra);
+                assert_eq!(s.count("birch_planks"), extra);
+                assert_eq!(s.count("furnace"), 2);
+                assert_eq!(s.count("stick"), 2);
+                assert!(b.stations.is_empty() && b.furnaces.is_empty() && s.menu.is_none());
+            }
+        }
     }
 
     #[test]
