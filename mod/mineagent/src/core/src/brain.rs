@@ -1047,6 +1047,15 @@ impl Brain {
             c.chat.push(line);
             c.active = true;
         }
+        // A distant blaze can keep firing while the campaign waits for
+        // an observation. Do not take a tick from movement, eating, work,
+        // a scheduled interaction or any other queued action.
+        if !c.active && self.campaign.is_some() && self.nav_task.is_none()
+            && !self.extra.paused && !self.extra.busy() && self.eating.is_none()
+            && !self.workshop.busy() && self.reflexes.active.is_none()
+        {
+            self.combat.idle_blaze_guard(s, world, &mut c);
+        }
         c
     }
 

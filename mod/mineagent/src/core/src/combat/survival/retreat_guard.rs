@@ -58,7 +58,7 @@ pub(super) fn drawing(e: &EntityInfo) -> Option<bool> {
 }
 
 impl Combat {
-    fn guard_hand(s: &Snapshot, c: &mut Controls) -> bool {
+    pub(in crate::combat) fn guard_hand(s: &Snapshot, c: &mut Controls) -> bool {
         let free = |slot| {
             s.item(slot).is_none_or(|i| {
                 i.short().ends_with("_sword")

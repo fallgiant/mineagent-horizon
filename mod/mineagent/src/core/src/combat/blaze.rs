@@ -1,4 +1,4 @@
-//! Jump through an observed blaze volley without changing aim, attack or shield.
+//! Dodge in combat and cover stationary waits between campaign actions.
 use super::*;
 
 #[derive(Default)]
@@ -12,21 +12,24 @@ pub(super) struct Volley {
     hits: u64,
     takeoffs: u64,
     pressure: u64,
+    idle_watch: Option<(i32, u64)>,
+    idle_blocks: u64,
 }
 
-fn incoming(s: &Snapshot, w: &dyn BlockView) -> bool {
+fn incoming(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
     // One moving shot is evidence for the following shots of the burst.
     // A stationary, departing or occluded projectile is not.
-    s.entities.iter().any(|e| {
+    s.entities.iter().find_map(|e| {
         if !e.alive || e.short_kind() != "small_fireball" || e.vel.length() < 0.06 {
-            return false;
+            return None;
         }
         let delta = s.pos.add(Vec3::new(0., 0.95, 0.)).sub(e.pos);
         let along = delta.dot(e.vel.normalize());
-        along > 0.
+        (along > 0.
             && along < 20.
             && delta.length_sqr() - along * along < 5.
-            && line_of_sight(w, s.eye(), e.pos)
+            && line_of_sight(w, s.eye(), e.pos))
+        .then_some(e.pos)
     })
 }
 
@@ -62,6 +65,122 @@ fn safe_jump(s: &Snapshot, w: &dyn BlockView, c: &Controls) -> bool {
 }
 
 impl Combat {
+    // This is a last-priority guard. Do not make a distant shooter a
+    // pursuit target, particularly across a lava channel. A visible blaze
+    // may have fired before its projectile entered the entity feed.
+    pub(crate) fn idle_blaze_guard(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        if c.active
+            || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            || !self.self_defense
+            || !self.shield_enabled
+            || self.paused
+            || self.order.is_some()
+            || self.guard.is_some()
+            || !s.integrated
+            || !s.in_world
+            || s.dead
+            || s.creative
+            || !s.on_ground
+            || s.gliding
+            || s.vehicle.is_some()
+            || s.vehicle_id.is_some()
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.inventory_pending
+            || s.screen_open
+            || s.menu.is_some()
+            || s.using_item && !s.blocking
+            || s.offhand_cooldown
+            || !s.offhand().is_some_and(|i| {
+                i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|d| d > 0)
+            })
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+        {
+            return;
+        }
+        let Some(blaze) = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.short_kind() == "blaze"
+                    && e.alive
+                    && e.health.is_none_or(|hp| hp > 0.)
+                    && e.pos.is_finite()
+                    && (36.0..=48. * 48.).contains(&e.pos.distance_sqr(s.pos))
+            })
+            .min_by_key(|e| {
+                (
+                    s.attacker != Some(e.id) && !e.targeting_me,
+                    e.pos.block().dist_sqr(s.feet()),
+                )
+            })
+        else {
+            return;
+        };
+        let shot = incoming(s, w);
+        let aim = shot.unwrap_or_else(|| blaze.eye());
+        if !aim.is_finite()
+            || shot.is_none() && !crate::clear_area::visible_target(w, s.eye(), aim.block())
+        {
+            return;
+        }
+        // Cover the opening and any observed burst. Leave a ten-tick
+        // release window for idle work that requires a lowered shield.
+        // Real incoming fire always renews the full window.
+        let age = self
+            .volley
+            .idle_watch
+            .filter(|(id, _)| *id == blaze.id)
+            .and_then(|(_, t)| s.tick.checked_sub(t));
+        if age.is_none_or(|dt| dt >= 70) || shot.is_some() {
+            self.volley.idle_watch = Some((blaze.id, s.tick));
+        } else if age.is_some_and(|dt| dt >= 60) {
+            return;
+        }
+        if !Self::guard_hand(s, c) {
+            c.active = c.select.is_some();
+            return;
+        }
+        c.active = true;
+        c.yaw = Some(look_angles(s.eye(), aim).0);
+        // Shield direction is horizontal. Keep Use off nearby merchants
+        // or workstations and allow a fresh aim observation before raising.
+        c.pitch = Some(-75.);
+        if !s.blocking && s.crosshair.is_some() {
+            // In a tunnel the raised view can still hit the ceiling.
+            // Never start Use against an entity, container or switch.
+            let Some(crate::snapshot::Crosshair::Block { pos, .. }) = s.crosshair.as_ref() else {
+                return;
+            };
+            if s.pitch > -70.
+                || !w.block(*pos).is_some_and(|b| {
+                    matches!(
+                        b.id.as_str(),
+                        "netherrack"
+                            | "nether_bricks"
+                            | "blackstone"
+                            | "basalt"
+                            | "cobblestone"
+                            | "shroomlight"
+                            | "polished_blackstone_bricks"
+                            | "soul_soil"
+                    )
+                })
+            {
+                return;
+            }
+        }
+        c.use_hold = true;
+        self.last_block_tick = Some(s.tick);
+        self.volley.idle_blocks += 1;
+    }
+
     // Reflexes and mission escapes can preempt combat for a whole burn.
     // Count actual observations before arbitration, even on those ticks.
     pub(crate) fn observe_exposure(&mut self, s: &Snapshot) {
@@ -72,6 +191,7 @@ impl Combat {
 impl Volley {
     pub(super) fn reset(&mut self) {
         self.last_seen = None;
+        self.idle_watch = None;
         self.holding = false;
     }
 
@@ -81,6 +201,7 @@ impl Volley {
             .with("burningTicks", self.fire_ticks)
             .with("hurtEvents", self.hits)
             .with("pressureTicks", self.pressure)
+            .with("idleGuardTicks", self.idle_blocks)
             .with("jumpStarts", self.takeoffs)
     }
 
@@ -132,7 +253,7 @@ impl Volley {
             self.reset();
             return;
         }
-        if incoming(s, w) {
+        if incoming(s, w).is_some() {
             self.last_seen = Some(s.tick);
         }
         if !self
@@ -184,6 +305,79 @@ mod tests {
             ..Default::default()
         };
         (s, sim.world, c)
+    }
+
+    fn wait_fixture() -> (Combat, Snapshot, GridWorld) {
+        let (mut s, w, _) = arena();
+        s.integrated = true;
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[OFFHAND] = Some(crate::snapshot::Item::new("shield", 1));
+        s.inventory[0] = Some(crate::snapshot::Item::new("iron_sword", 1));
+        s.entities[0].pos = Vec3::new(0.5, 65., -32.5);
+        s.entities[0].id = 41;
+        s.entities.truncate(1);
+        (Combat::default(), s, w)
+    }
+
+    #[test]
+    fn distant_blaze_covers_a_wait_without_chasing_and_releases_between_bursts() {
+        let (mut combat, mut s, w) = wait_fixture();
+        let mut input = Controls::idle();
+        combat.idle_blaze_guard(&s, &w, &mut input);
+        assert!(input.active && input.use_hold && !input.moving() && !input.attack_click);
+        assert!(input.yaw.unwrap().abs() > 179.);
+        assert!(combat.order.is_none() && combat.defense.is_none());
+        s.tick += 60;
+        let mut release = Controls::idle();
+        combat.idle_blaze_guard(&s, &w, &mut release);
+        assert!(!release.active);
+        // An approaching fireball, even from the opposite direction,
+        // takes precedence over the observed caster and the release gap.
+        s.entities.push(arena().0.entities[1].clone());
+        combat.idle_blaze_guard(&s, &w, &mut release);
+        assert!(release.use_hold && release.yaw.unwrap().abs() < 1.);
+        s.entities.truncate(1);
+        s.tick += 1;
+        let mut retreat = Controls {
+            active: true,
+            forward: 1.,
+            sprint: true,
+            ..Default::default()
+        };
+        combat.idle_blaze_guard(&s, &w, &mut retreat);
+        assert!(retreat.sprint && !retreat.use_hold && retreat.yaw.is_none());
+    }
+
+    #[test]
+    fn distant_guard_requires_an_exposed_solo_wait_and_an_available_shield() {
+        for case in [
+            "wall",
+            "menu",
+            "meal",
+            "player",
+            "cooldown",
+            "other_world",
+            "food_in_hand",
+        ] {
+            let (mut combat, mut s, mut w) = wait_fixture();
+            match case {
+                "wall" => {
+                    for y in 64..=67 {
+                        w.set(BlockPos::new(0, y, -8), "netherrack");
+                    }
+                }
+                "menu" => s.screen_open = true,
+                "meal" => s.using_item = true,
+                "player" => s.entities[0].is_player = true,
+                "cooldown" => s.offhand_cooldown = true,
+                "other_world" => s.dimension = "overworld".into(),
+                _ => s.inventory[0] = Some(crate::snapshot::Item::new("cooked_beef", 1)),
+            }
+            let mut input = Controls::idle();
+            combat.idle_blaze_guard(&s, &w, &mut input);
+            assert!(!input.use_hold && !input.moving(), "{case}");
+            assert_eq!(input.select.is_some(), case == "food_in_hand");
+        }
     }
 
     #[test]
