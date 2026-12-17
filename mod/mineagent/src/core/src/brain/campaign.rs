@@ -474,7 +474,7 @@ impl Campaign {
     // A visible or revalidated remembered bank always gets first refusal.
     fn charge_lake_leg(&mut self, s: &Snapshot, stage: &Json, lava: bool, strategy: &str, goal: &Goal) -> bool {
         if self.lake_recovery.charged
-            || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley")
+            || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley" | "leave_sand_shelf")
         {
             return true;
         }
@@ -1160,7 +1160,7 @@ impl Brain {
                 } else if c.last.s("strategy") == Some("leave_timber_pocket") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
                         .any(|m| !forage_exit::retain_timber_step(s, w, m))
-                } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "surface_forage"))
+                } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "leave_sand_shelf" | "surface_forage"))
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
@@ -1355,7 +1355,7 @@ impl Brain {
                 // normal planner revalidate the live stance, kit and goal.
                 if c.scout_hint.b("forFlint") == Some(true) && s.integrated
                     && matches!(c.last.s("strategy"), Some("surface_forage" | "change_bearing"
-                        | "survey_gravel_valley" | "approach_gravel"))
+                        | "survey_gravel_valley" | "leave_sand_shelf" | "approach_gravel"))
                     && s.food > 10 && s.count("flint") == 0 && s.count("iron_ingot") > 0
                     && s.count("gravel") > 0 && crate::speedcast::igniter(s).is_none()
                     && let Some(stage) = c.stages.get(c.index)
@@ -3426,6 +3426,17 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = if seek_bank && !food_search { "survey_bank" } else { "surface_forage" };
+            } else if exit.is_none() && fresh_scout && stage.s("goal")==Some("credits")
+                && stage.b("explore")!=Some(false)
+                && (bank_search && ids.as_slice()==["gravel"] || barren && c.stationary_surveys==0)
+                && let Some(moves)=forage_exit::sand_shelf(s,w,span,&c.surface_surveys)
+                && let Some(last)=moves.last()
+            {
+                c.remember_surface(origin,s.tick);
+                c.remember_surface(last.to,s.tick);
+                goal=Goal::Block(last.to);
+                surface_walk=Some(moves);
+                strategy="leave_sand_shelf";
             } else if bank_search && fresh_scout && ids.as_slice() == ["gravel"]
                 && exit.is_none() && stage.b("explore") != Some(false)
                 && origin.y >= 96 && s.food >= 12 && s.health >= 12. && !s.using_item

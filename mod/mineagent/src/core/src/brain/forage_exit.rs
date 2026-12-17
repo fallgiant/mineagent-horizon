@@ -43,6 +43,34 @@ pub(super) fn bank_route(
     search(s, w, span, recent, false, repeated)
 }
 
+// A one-block lip often leads onto a broad sand shelf *two* lower.
+// A failed distant path already establishes the need for a local exit.
+// Don't require three additional returns before permitting the second
+// dry step. Keep the same reversible treads, novelty and search bound.
+pub(super) fn sand_shelf(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
+) -> Option<Vec<Move>> {
+    if !s.integrated
+        || s.creative
+        || s.vehicle_id.is_some()
+        || s.using_item
+        || s.health < 10.
+        || !quiet_bank(s)
+        || !w.block(s.feet().down()).is_some_and(|b| {
+            matches!(
+                b.id.as_str(),
+                "sand" | "red_sand" | "sandstone" | "red_sandstone"
+            )
+        })
+    {
+        return None;
+    }
+    search(s, w, span, recent, false, true)
+}
+
 // The ordinary bearing search can reject every distant survey waypoint on
 // a ridge. Take a short, reversible route on loaded ground, preferring
 // lower terrain in the highlands. Never infer that a nearby mob is sealed.
@@ -289,6 +317,44 @@ mod tests {
             f.food_walk(&s, &w, 16., true, return_path::surface_step)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resume_shore_reaches_the_lower_dry_shelf_on_the_first_try() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            w.ground = 58;
+            let p = BlockPos::new(0, 65, 0);
+            let at = |n, h, side| p.offset(n * x - side * z, h, n * z + side * x);
+            // The S35 shoulder falls one step, then another to sea level.
+            // Adjacent water at y62 cannot support the return.
+            for n in -1..=10 {
+                for side in -1..=1 {
+                    let floor = if n < 0 { 0 } else { -n.min(2) };
+                    w.set(at(n, floor - 4, side), "sandstone");
+                    for h in floor - 3..floor {
+                        w.set(at(n, h, side), if side == 0 { "sand" } else { "water" });
+                    }
+                }
+            }
+            let mut s = Sim::new(w.clone(), p.bottom_center()).snapshot();
+            s.integrated = true;
+            let history = VecDeque::new();
+            assert!(route(&s, &w, 16., &history).is_none());
+            let path = sand_shelf(&s, &w, 16., &history).unwrap();
+            assert!(path.len() >= 5 && path.len() <= 9);
+            assert_eq!(path.last().unwrap().to.y, 63);
+            for m in &path {
+                assert!(m.place.is_none() && m.breaks.is_empty() && !m.sprint);
+                let reverse = if m.kind == Descend { Ascend } else { Traverse };
+                assert!(return_path::surface_step(&s, &w, m.to, m.from, reverse).is_some());
+            }
+            for id in ["air", "water", "lava"] {
+                let mut blocked = w.clone();
+                blocked.set(at(1, -5, 0), id);
+                assert!(sand_shelf(&s, &blocked, 16., &history).is_none());
+            }
+        }
     }
 
     #[test]
