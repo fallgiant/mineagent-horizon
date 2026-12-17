@@ -3197,6 +3197,23 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = if seek_bank && !food_search { "survey_bank" } else { "surface_forage" };
+            } else if bank_search && fresh_scout && ids.as_slice() == ["gravel"]
+                && exit.is_none() && stage.b("explore") != Some(false)
+                && origin.y >= 96 && s.food >= 12 && s.health >= 12. && !s.using_item
+                && s.hurt_time == 0 && s.damage_taken == 0.
+                && s.count("flint") == 0 && crate::speedcast::igniter(s).is_none()
+                && let Some(moves) = forage_exit::ridge_route(s, w, span, &c.surface_surveys)
+                && let Some(last) = moves.last()
+                && last.to.y <= origin.y - 2
+            {
+                // Series 25. Long surveys can spend the A* slice before
+                // checking a short slope. Keep the exact reversible treads
+                // and bill a normal gravel survey before trying to climb.
+                c.remember_surface(origin, s.tick);
+                c.remember_surface(last.to, s.tick);
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "survey_gravel_valley";
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.
@@ -3362,7 +3379,7 @@ impl Brain {
             let downhill = wood_only && strategy == "change_bearing"
                 && highland_timber(w, origin, &c.surface_surveys);
             if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
-                && let Some(moves) = forage_exit::wood_route(s, w, span, &c.surface_surveys)
+                && let Some(moves) = forage_exit::ridge_route(s, w, span, &c.surface_surveys)
                 && let Some(last) = moves.last()
             {
                 // Retry a verified short exit before repeating the same long
@@ -5897,6 +5914,64 @@ mod tests {
         assert_eq!(c.lake_legs, 2);
         assert_eq!(c.lake_recovery.retries, 0);
         assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn mountain_gravel_scout_can_descend_the_littered_ridge_without_astar() {
+        // Series 25, local floor heights above the low edge. A..G
+        // encode heights 0..6 under leaf litter. Omit unverified cells.
+        let rows = [
+            "10000........", "11110000.....", "B11111111000.", "222222C11100.",
+            "3DD333D2C1100", "4E444443DDC10", "FF5F5F5EEXDDC", "FFF5544EDDCC.",
+            "5F55444D220..", "FF5544321....", "GFFEE3C0.....", "655E320......",
+            "6F4321.......",
+        ];
+        for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            s.pos.y = 140.;
+            s.integrated = true;
+            let origin = s.feet();
+            for (z, row) in rows.iter().enumerate() {
+                for (x, code) in row.bytes().enumerate() {
+                    if matches!(code, b'.' | b'X') { continue; }
+                    let litter = code.is_ascii_uppercase();
+                    let y = i32::from(code - if litter { b'A' } else { b'0' }) - 6;
+                    let (x,z) = (x as i32 - 6, z as i32 - 6);
+                    let p = origin.offset(x*dx-z*dz, y, z*dx+x*dz);
+                    w.set(p,"grass_block");
+                    w.set(p.down(),"dirt");
+                    w.set(p.down().down(),"stone");
+                    if litter { w.set(p.up(),"leaf_litter[facing=south,segment_amount=1]"); }
+                }
+            }
+            let stage = goal("credits").with("freshWorld",true);
+            let hint = Json::obj().with("kind","scout").with("seekLake",true)
+                .with("forFlint",true).with("lookFor",vec!["gravel"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            crate::path::with_tick_budget(std::time::Duration::ZERO,
+                || b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("survey_gravel_valley"),"{}",c.last);
+            assert_eq!(c.lake_legs,1);
+            assert!(b.nav.segment_complete && (2..=6).contains(&b.nav.moves.len()));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place
+                && !b.nav.settings.allow_water && !b.nav.settings.allow_parkour);
+            for m in &b.nav.moves {
+                assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                assert!(m.from.y.abs_diff(m.to.y)<=1);
+                let back = match m.kind {
+                    crate::path::MoveKind::Descend => crate::path::MoveKind::Ascend,
+                    crate::path::MoveKind::Ascend => crate::path::MoveKind::Descend,
+                    _ => crate::path::MoveKind::Traverse,
+                };
+                assert!(return_path::surface_step(&s,&w,m.from,m.to,m.kind).is_some());
+                assert!(return_path::surface_step(&s,&w,m.to,m.from,back).is_some());
+            }
+            let end = b.nav.moves.last().unwrap().to;
+            assert!(end.y <= origin.y - 2);
+            assert!(c.surface_surveys.iter().any(|&(p,_)| p == end));
+        }
     }
 
     #[test]

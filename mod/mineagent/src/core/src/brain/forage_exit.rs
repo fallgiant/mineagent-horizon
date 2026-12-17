@@ -17,10 +17,10 @@ pub(super) fn route(
     search(s, w, span, recent, false)
 }
 
-// The ordinary bearing search can reject every distant tree waypoint on
+// The ordinary bearing search can reject every distant survey waypoint on
 // a ridge. Take a short, reversible route on loaded ground, preferring
 // lower terrain in the highlands. Never infer that a nearby mob is sealed.
-pub(super) fn wood_route(
+pub(super) fn ridge_route(
     s: &Snapshot,
     w: &dyn BlockView,
     span: f64,
@@ -290,7 +290,7 @@ mod tests {
                 });
             }
             let recent = VecDeque::from([(s.feet(), s.tick)]);
-            let moves = wood_route(&s, &sim.world, 6., &recent).unwrap();
+            let moves = ridge_route(&s, &sim.world, 6., &recent).unwrap();
             assert!(moves.len() <= 6);
             let end = moves.last().unwrap().to;
             assert!(end.y < y && horizontal_dist_sqr(s.feet(), end) > 4);
@@ -312,7 +312,7 @@ mod tests {
         let sim = ridge(RIDGE, 155);
         let mut s = sim.snapshot();
         let p = s.feet();
-        let route = |s: &Snapshot, w: &GridWorld| wood_route(s, w, 6., &VecDeque::new());
+        let route = |s: &Snapshot, w: &GridWorld| ridge_route(s, w, 6., &VecDeque::new());
         assert!(route(&s, &sim.world).is_some());
         for (q, id) in [
             (p, "snow[layers=3]"),
