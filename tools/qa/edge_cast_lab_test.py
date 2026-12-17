@@ -52,6 +52,15 @@ class EdgeCast(unittest.TestCase):
             for change in [dict(items={"cobblestone":1}), dict(water=[]), dict(items={"dirt":1})]:
                 self.assertEqual(lab.scaffold_counts(turn, [dict(before, **change), after]), (2, 0))
 
+    def test_returned_plug_requires_no_intervening_click(self):
+        before = dict(items={"cobblestone":1}, water=[lab.at(0,2,0,2)], scaffold=[],
+                      beforeClicks=40, action="game.get_state")
+        after = dict(before, scaffold=[lab.at(0,2,-1,2)], afterClicks=40)
+        self.assertEqual(lab.scaffold_counts(0, [before, after]), (0, 1))
+        for change in [dict(afterClicks=41), dict(afterClicks=None), dict(action="world.use_block"),
+                       dict(items={})]:
+            self.assertEqual(lab.scaffold_counts(0, [before, dict(after, **change)]), (1, 0))
+
     def test_rotations_and_proof_of_real_transit(self):
         for turn in range(4):
             lab.validate_start(turn, fixture(turn))

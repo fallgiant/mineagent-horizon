@@ -126,7 +126,14 @@ def scaffold_counts(turn, frames):
     for row in frames:
         current = set(map(tuple, row["scaffold"]))
         generated.intersection_update(current)
-        if (not prior["items"].get("cobblestone") and not row["items"].get("cobblestone")
+        # When a temporary plug dropped back into inventory, require
+        # unchanged stock AND a native counter proving no placement click
+        # from before the previous terrain read through the current one.
+        same_clicks = (type(prior.get("beforeClicks")) is int
+                       and prior["beforeClicks"] == row.get("afterClicks")
+                       and prior.get("action") == row.get("action") == "game.get_state")
+        stock = prior["items"].get("cobblestone", 0)
+        if (stock == row["items"].get("cobblestone", 0) and (not stock or same_clicks)
                 and prior["items"].get("dirt", 0) == row["items"].get("dirt", 0)):
             new = current - set(map(tuple, prior["scaffold"]))
             wet = set(map(tuple, prior["water"])) | set(map(tuple, row["water"]))

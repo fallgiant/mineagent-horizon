@@ -155,6 +155,14 @@ def verify(case, rows, changes, events):
                 peakScaffold=peak, generatedLakeCobble=generated, transition=changes[0], arrival=last["pos"], **proof)
 
 
+def clicks(epoch):
+    status = mq.call("mineagent.bridge_status")
+    check(status["epoch"] == epoch and status["instance"] == NAME, "Changed client during terrain read")
+    count = status["adapter"]["useClicks"]
+    check(type(count) is int and count >= 0, "Missing native use counter")
+    return count
+
+
 def trial(proc, epoch, case):
     setup(proc, epoch, case)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
@@ -176,8 +184,10 @@ def trial(proc, epoch, case):
             if row["dim"] == stair.OVER:
                 status = mq.call("agent.campaign_status")
                 result = status.get("lastResult") or {}
+                row["beforeClicks"] = clicks(epoch)
                 row.update(edge.read_scene(0, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
                            strategy=result.get("strategy"), destination=result.get("destination"))
+                row["afterClicks"] = clicks(epoch)
                 if row["strategy"] == "approach_bank":
                     emit("approach", case=case, pos=row["pos"], destination=row["destination"],
                          tick=row["tick"], elapsed=row["seconds"])
