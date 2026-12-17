@@ -13,6 +13,8 @@ pub(super) struct Totals {
 #[derive(Default)]
 pub(super) struct Scan {
     pub seeds: usize,
+    pub witness: Option<BlockPos>,
+    pub intermediate: bool,
     pub visible: usize,
     pub nearest: Option<i64>,
     pub visible_nearest: Option<i64>,
@@ -94,6 +96,7 @@ impl Totals {
         result: Option<(BlockPos, BlockPos)>,
     ) {
         let outcome = match result {
+            Some(_) if scan.intermediate => "reacquire_pool",
             Some((bank, _)) if bank == s.feet() => "at_bank",
             Some(_) => "approach",
             None => scan.outcome(purpose),
@@ -132,7 +135,8 @@ impl Totals {
                 .with("horizonThin", scan.horizon_thin)
                 .with("horizonRange", (scan.horizon_range_sq as f64).sqrt())
                 .with("candidateLimit", scan.capped)
-                .with("bank", result.map(|r| r.0.arr())),
+                .with("waypoint", result.filter(|_| scan.intermediate).map(|r| r.1.arr()))
+                .with("bank", result.filter(|_| !scan.intermediate).map(|r| r.0.arr())),
         );
     }
 

@@ -12,6 +12,9 @@ use std::{
 
 #[path = "search_report.rs"]
 mod search_report;
+#[path = "pool_recovery.rs"]
+mod pool_recovery;
+use pool_recovery::Pool;
 use search_report::{Scan, Totals};
 
 const RADIUS: i32 = 32;
@@ -301,6 +304,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, shore: Shore) -> Op
 #[derive(Default)]
 pub(super) struct Memory {
     lava: Totals,
+    pool: Option<Pool>,
     lake_sample: Option<(u64, BlockPos, bool)>,
     limited_cast: Option<(u64, BlockPos)>,
     water: Totals,
@@ -656,12 +660,12 @@ impl Speedcast {
     pub(crate) fn mining_bank_for(
         s: &Snapshot, world: &dyn BlockView, allow_compact: bool,
     ) -> Option<BlockPos> {
-        Self::survey_for(s, world, allow_compact, &mut Totals::default())
+        Self::survey_for(s, world, allow_compact, &mut Totals::default(), &mut None)
     }
 
     pub(crate) fn survey_mining_bank(&mut self, s: &Snapshot, w: &dyn BlockView, compact: bool) -> Option<BlockPos> {
         let log = if s.count("water_bucket") == 0 { &mut self.survey.water } else { &mut self.survey.lava };
-        Self::survey_for(s, w, compact, log)
+        Self::survey_for(s, w, compact, log, &mut self.survey.pool)
     }
 
     pub(crate) fn water_report(&self) -> Json {
@@ -672,7 +676,7 @@ impl Speedcast {
         self.survey.lava.report()
     }
 
-    fn survey_for(s: &Snapshot, world: &dyn BlockView, allow_compact: bool, log: &mut Totals) -> Option<BlockPos> {
+    fn survey_for(s: &Snapshot, world: &dyn BlockView, allow_compact: bool, log: &mut Totals, pool: &mut Option<Pool>) -> Option<BlockPos> {
         let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open {
             log.skip(s, "not_ready");
@@ -690,7 +694,7 @@ impl Speedcast {
         } else {
             Purpose::CoolEdge
         };
-        survey(s, world, &VecDeque::new(), purpose, None, log).0.map(|r| r.1)
+        survey(s, world, &VecDeque::new(), purpose, None, log, pool).0.map(|r| r.1)
     }
 
     // Passive observations only at non-lake handoffs. At most 160 quick
@@ -802,7 +806,7 @@ impl Speedcast {
             && igniter(s).is_some())
         .then_some(&memory.sightings);
         let log = if water { &mut memory.water } else { &mut memory.lava };
-        let (route, empty, limited) = survey(s, w, &memory.failed, purpose, recalled, log);
+        let (route, empty, limited) = survey(s, w, &memory.failed, purpose, recalled, log, &mut None);
         if !water {
             memory.lake_sample = Some((s.tick, s.feet(), empty));
             if limited { memory.limited_cast = Some((s.tick, s.feet())); }
@@ -970,6 +974,7 @@ fn survey(
     purpose: Purpose,
     recalled: Option<&VecDeque<Sighting>>,
     log: &mut Totals,
+    pool: &mut Option<Pool>,
 ) -> (Option<(BlockPos, BlockPos)>, bool, bool) {
     let water = purpose == Purpose::FillBucket;
     let w = &Survey::new(world, LIMIT);
@@ -990,6 +995,13 @@ fn survey(
                 nearby.insert(0,sight.seed);
             }
         }
+    }
+    // Recheck the witnessed surface first if still in view, even if the
+    // new survey lattice happens to straddle it after a retreat.
+    if purpose.cooling() && let Some(p) = pool.as_ref().and_then(|m| m.visible_again(s,w))
+        && !nearby.contains(&p)
+    {
+        nearby.insert(0,p);
     }
     // A single row of shallow sources is useful with a diamond pick.
     // Even/even sampling misses every odd row or column. Interleave a
@@ -1020,6 +1032,12 @@ fn survey(
     let mut rays = Vec::new();
     if recheck { rays.extend(nearby.iter().copied().take(12)); }
     let mut result = route(s, w, purpose, (nearby, visible), failed, &mut compact_probes, &mut stats);
+    if result.is_none() && purpose.cooling() && stats.reached == 0
+        && let Some(at) = pool.as_mut().and_then(|m| m.waypoint(s,w))
+    {
+        stats.intermediate = true;
+        result = Some((at,at));
+    }
     if result.is_none() {
         if w.seen.borrow().len() > LIMIT - 4000 {
             stats.horizon_cut = true;
@@ -1038,6 +1056,15 @@ fn survey(
             result = route(s,w,purpose,(vec![p], visible),failed,&mut compact_probes,&mut stats);
         } else if let Some(p) = grazing_sight(s, w, &rays, stop) {
             result = route(s,w,purpose,(vec![p], far_surface),failed,&mut compact_probes,&mut stats);
+        }
+    }
+    if purpose.cooling() {
+        if result.is_some() && !stats.intermediate {
+            *pool = None;
+        } else if result.is_none() && stats.reached == 0 && stats.routes > 0
+            && let Some(seed) = stats.witness
+        {
+            Pool::remember(pool, s, seed);
         }
     }
     stats.reads = w.seen.borrow().len();
@@ -1348,6 +1375,13 @@ fn route(
         stats.capped |= size >= 96;
         stats.banks += candidates.len();
         if !candidates.is_empty() && (purpose != Purpose::CastFrame || size >= 10) {
+            if purpose.cooling() && size >= 10 && seed.y >= 47 && s.feet().y >= 48
+                && s.feet().dist_sqr(seed) >= 16 * 16 && stats.witness.is_none()
+            {
+                // The seed passed the actual eye ray above. Never retain a
+                // connected edge, an occluded sample or a projected stance.
+                stats.witness = Some(seed);
+            }
             regions += 1;
             // Try at least one bank per pool before more expensive alternate
             // routes. A nearby ravine should not consume the whole search.
