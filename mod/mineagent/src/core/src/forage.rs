@@ -387,12 +387,15 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool, prefer_wool: boo
 // Recheck the adult, approach and available fuel after every pickup.
 pub(crate) fn batch_chicken<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
     let raw = s.count("chicken");
-    if !(1..=2).contains(&raw) || !s.integrated || !s.in_world || s.dead || s.creative
+    // With a private furnace already packed, a second bird covers the
+    // travel reserve. Never pursue a third or start a separate walking leg.
+    let packed = s.count("furnace") > 0;
+    if !(1..=2).contains(&raw) || (packed && raw != 1) || !s.integrated || !s.in_world || s.dead || s.creative
         || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
         || s.food < 18 || s.health < 18. || !s.health.is_finite() || !s.pos.is_finite()
         || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.gliding || s.vehicle.is_some()
         || s.screen_open || s.menu.is_some() || s.using_item || s.hurt_time != 0 || s.damage_taken > 0.
-        || s.count("furnace") > 0 || s.count("crafting_table")==0 || s.feet().y < 48
+        || s.count("crafting_table")==0 || s.feet().y < 48
         || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
         || !s.inventory.iter().take(36).flatten().any(|i|
             matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
@@ -408,6 +411,7 @@ pub(crate) fn batch_chicken<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'
     let fuel = workshop::choose_fuel(s, "minecraft:chicken", raw+1)?;
     let available = s.count(&fuel).saturating_sub(if fuel=="minecraft:stick" {2} else {0});
     if available * workshop::burn_ticks(&fuel)? < (raw+1)*200 {
+        if packed { return None; }
         // kitchen_prep can turn one spare log into four planks before
         // placing the furnace. Never budget the final log or a missing recipe.
         if !s.inventory.iter().take(36).flatten().any(|it| it.count>=2
@@ -419,8 +423,9 @@ pub(crate) fn batch_chicken<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'
                         && r.ingredients[0].contains(&it.id))
             })) { return None; }
     }
-    hunt_candidates(s,w,0.0..=12.,true).into_iter()
-        .filter(|(_,_,drop)| *drop=="chicken").take(3)
+    let range = if packed { 5. } else { 12. };
+    hunt_candidates(s,w,0.0..=range,true).into_iter()
+        .filter(|(e,_,drop)| *drop=="chicken" && (!packed || e.vel.horizontal_length() <= 0.12)).take(3)
         .map(|(e,_,_)| e)
         .find(|e| line_of_sight(w,s.eye(),e.eye()) && approach(s,w,e.pos))
 }
@@ -1332,7 +1337,8 @@ impl Forage {
         }
         if let Some(animal) = self.next_chicken(s,w) {
             self.chicken_trip = Some((s.tick,s.count("chicken"),animal.pos.distance(s.pos)<=5.));
-            return Some(self.hunt_order(s,animal,"chicken",6));
+            let seconds = if s.count("furnace") > 0 { 3 } else { 6 };
+            return Some(self.hunt_order(s,animal,"chicken",seconds));
         }
         if s.on_ground
             && safe(w, s.feet())
@@ -2068,6 +2074,35 @@ mod tests {
         s.entities.pop();
         w.set(s.feet().offset(1,-1,0),"lava");
         assert!(batch_chicken(&s,&w).is_none());
+    }
+
+    #[test]
+    fn packed_furnace_allows_one_short_engagement_without_another_walk() {
+        let (mut s,w) = fixture();
+        s.integrated = true;
+        s.food = 20;
+        for (i,(id,n)) in [("stone_pickaxe",1),("crafting_table",1),("oak_planks",3),
+            ("chicken",1),("furnace",1)].into_iter().enumerate() {
+            s.inventory[i] = Some(Item::new(id,n));
+        }
+        s.entities.push(EntityInfo { height:0.7, width:0.4, ..entity("chicken",9,6) });
+        let mut f = Forage::default();
+        f.allow_kitchen = true;
+        assert!(batch_chicken(&s,&w).is_none());
+        s.entities[0].pos.x -= 2.;
+        s.entities[0].vel.x = 0.25;
+        assert!(batch_chicken(&s,&w).is_none());
+        s.entities[0].vel.x = 0.;
+        s.inventory[2] = Some(Item::new("oak_planks",1));
+        assert!(batch_chicken(&s,&w).is_none());
+        s.inventory[2] = Some(Item::new("oak_planks",3));
+        let attack = f.next(&s,&w).unwrap();
+        assert_eq!(attack.0,"combat.start_entity");
+        assert_eq!(attack.1.i("seconds"),Some(3));
+        assert!(f.next_chicken(&s,&w).is_none());
+        s.inventory[3] = Some(Item::new("chicken",2));
+        assert!(batch_chicken(&s,&w).is_none());
+        assert_eq!(cook(&s).unwrap().1.i("count"),Some(2));
     }
 
     #[test]

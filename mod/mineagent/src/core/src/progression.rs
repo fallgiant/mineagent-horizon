@@ -1221,6 +1221,26 @@ impl<'a> Survey<'a> {
             .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum()
     }
 
+    // Two raw steaks or porkchops are six safe food points. Do not lose
+    // an immediately castable bank to a distant fuel scout. This permits
+    // construction only: the normal reserve check still precedes entry.
+    fn cast_before_timber(&mut self, meal: &Json) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || !self.survey_lakes || !self.speedcast
+            || meal.s("kind") != Some("scout")
+            || !meal.get("lookFor")?.as_array()?.iter().any(|id| id.as_str()==Some("oak_log"))
+            || s.food != 20 || s.health < 20. || s.count("porkchop") + s.count("beef") < 2
+            || s.count("water_bucket") == 0 || s.count("bucket") == 0 || s.count("shield") == 0
+            || s.count("furnace") == 0 || crate::speedcast::igniter(s).is_none()
+            || s.gliding || s.vehicle.is_some() || s.using_item || s.damage_taken > 0. || s.hurt_time > 0
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+            || self.near("lava").is_none() || !self.lake_route() || self.gear().is_some()
+        { return None; }
+        crate::speedcast::hint_with_break(s, self.world, self.dig)
+            .filter(|p| p.s("kind")==Some("speedcast") && p.get("base").is_some())
+    }
+
     // At the mine exit the final two planks may be the only replacement
     // handles. Convert one log, or take one exposed adjacent trunk segment
     // on the existing bank route. Never start another scouting leg for fuel.
@@ -3062,6 +3082,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             && !s.entities.iter().any(|e| e.alive && matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken" | "rabbit"))
         {
             ("tools", survey.need("log", 1))
+        } else if let Some(cast) = survey.cast_before_timber(&meal) {
+            ("eyes", cast)
         } else if dim == "overworld"
             && s.food >= 18
             && meal.s("kind") == Some("forage")
@@ -3273,7 +3295,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     // verified meal. Two handoffs cover a short approach and an engagement.
     if fresh_miner && stage == "food" && survey.fast_start && survey.can_cast
         && args.b("creditsRun") == Some(true) && (1..=2).contains(&s.count("chicken"))
-        && (next.get("arguments").and_then(|a| a.s("item")) == Some("minecraft:furnace")
+        && (next.s("tool") == Some("furnace.smelt")
+                && next.get("arguments").and_then(|a| a.s("input")) == Some("minecraft:chicken")
+            || next.get("arguments").and_then(|a| a.s("item")) == Some("minecraft:furnace")
             || next.get("lookFor").or_else(|| next.get("arguments")?.get("blocks"))
                 .and_then(Json::as_array).is_some_and(|ids| ids.iter().any(|id|
                     id.as_str().is_some_and(|id| matches!(short(id), "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate")))))
@@ -3281,10 +3305,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             !matches!(e.kind.as_str(), "world_joined" | "world_left") && s.millis.saturating_sub(e.at_ms) < 60_000)
             .filter(|e| e.kind == "mission_ended" && e.data.get("next")
                 .is_some_and(|n| n.i("batchChicken") == Some(i64::from(s.count("chicken")))))
-            .take(2).count() < 2
+            .take(2).count() < if s.count("furnace") > 0 { 1 } else { 2 }
         && crate::forage::batch_chicken(s,world).is_some()
     {
-        next = advice("forage", "Collect a nearby adult chicken before the first furnace trip.", &[])
+        next = advice("forage", "Collect a nearby adult chicken before deploying the furnace.", &[])
             .with("batchChicken", s.count("chicken"));
     }
     if goal == "dragon" && dim == "overworld"
@@ -4634,6 +4658,64 @@ mod tests {
         assert_eq!(go(&s, &w, mining("dragon")).s("stage"), Some("iron"));
         s.inventory[0].as_mut().unwrap().damage = 130;
         assert_eq!(go(&s, &w, a).s("stage"), Some("tools"));
+    }
+
+    #[test]
+    fn full_hunger_keeps_verified_bank_before_blind_fuel_trip_but_not_before_a_meal() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("stone_axe",1),("iron_chestplate",1),
+            ("shield",1),("water_bucket",1),("bucket",1),("flint_and_steel",1),
+            ("cobblestone",40),("crafting_table",1),("furnace",1),("porkchop",2)]);
+        s.integrated = true;
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut w = GridWorld::flat();
+        let wood = go(&s,&w,a.clone());
+        assert_eq!(wood.s("stage"),Some("food"),"{wood}");
+        assert_eq!(next(&wood).s("kind"),Some("scout"),"{wood}");
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x,63,z),"lava");
+            }
+        }
+        let cast = go(&s,&w,a.clone());
+        assert_eq!(next(&cast).s("kind"),Some("speedcast"),"{cast}");
+        for flag in ["speedcast","allowBreak","allowPlace","creditsRun","fastStart"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).s("kind"),Some("speedcast"));
+        }
+        s.food = 16;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("eat"));
+        s.food = 20;
+        s.inventory[11] = Some(Item::new("coal",1));
+        assert_eq!(next(&go(&s,&w,a.clone())).s("tool"),Some("furnace.smelt"));
+        s.inventory[11] = None;
+        s.inventory[10] = Some(Item::new("porkchop",1));
+        assert_ne!(next(&go(&s,&w,a)).s("kind"),Some("speedcast"));
+    }
+
+    #[test]
+    fn packed_furnace_batches_once_then_cooks_even_if_the_flock_remains() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("crafting_table",1),("stone_axe",1),
+            ("oak_planks",3),("furnace",1),("chicken",1)]);
+        s.integrated = true;
+        s.entities.push(EntityInfo { id:7, kind:"minecraft:chicken".into(), uuid:"bird".into(),
+            width:0.4, height:0.7, health:Some(4.), alive:true, pos:Vec3::new(5.,64.,0.5),
+            ..Default::default() });
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut events = EventStore::new("packed".into());
+        let r = plan(&s,&w,&events,&a);
+        assert_eq!(next(&r).i("batchChicken"),Some(1),"{r}");
+        events.push("mission_ended",0,Json::obj().with("next",next(&r).clone()));
+        for count in [1,2] {
+            s.inventory[5] = Some(Item::new("chicken",count));
+            let r = plan(&s,&w,&events,&a);
+            assert_eq!(next(&r).s("tool"),Some("furnace.smelt"),"{r}");
+            assert_eq!(next(&r).get("arguments").unwrap().i("count"),Some(i64::from(count)));
+        }
+        s.inventory[5] = Some(Item::new("chicken",1));
+        s.food = 16;
+        assert_eq!(next(&go(&s,&w,a)).s("tool"),Some("furnace.smelt"));
     }
 
     #[test]
