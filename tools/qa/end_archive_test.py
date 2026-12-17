@@ -46,3 +46,21 @@ class EndArchive(unittest.TestCase):
         self.assertFalse(tracking['perch'])
         self.assertEqual(tracking['lethalObservation'], 'boss_zero_hp')
         self.assertEqual(dimension_lab.verify_cycle(rows, rows[0]['epoch']), 'zero_cycle')
+
+    def test_supplied_fallback_measures_recovery_without_a_win(self):
+        path = Path(__file__).resolve().parents[2] / 'docs/results/dragon/v161-supplied-fallback-timeout.jsonl'
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertTrue(all(r['supplied'] and not r['creditsEligible'] for r in rows))
+        sample, result, _, restored, report = rows[-5:]
+        self.assertEqual(report['event'], 'fallback_metrics')
+        self.assertEqual(restored['dimension'], dimension_lab.OVERWORLD)
+        self.assertFalse(result['ok'] or result['campaign']['creditsSeen'])
+        self.assertEqual(result['initialInputSeq'], result['inputSeq'])
+        self.assertEqual((sample['hp'], sample['dragon']['health']), (20, 94.75))
+        self.assertEqual(len(set(result['clearedCaps'])), 10)
+        metrics = dimension_lab.end_fallback.measure(rows[:-1])
+        self.assertEqual({k: report[k] for k in metrics}, metrics)
+        self.assertEqual(metrics['cleared'], dict(entityId=278, drawTick=6273, clearTick=6323))
+        self.assertEqual((metrics['afterClearDamage'], metrics['arrowsSpent']), (93.25, 44))
+        with self.assertRaises(RuntimeError):
+            dimension_lab.verify_fallback(rows[:-1], rows[0]['epoch'], metrics)
