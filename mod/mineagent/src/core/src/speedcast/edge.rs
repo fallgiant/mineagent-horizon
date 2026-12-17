@@ -2311,9 +2311,13 @@ mod tests {
             let direct = r.p(4, 1, 2);
             let middle = r.p(4, 1, 1);
             run.plan.supply = vec![(direct, source)];
-            sim.pos = r.p(4, 1, 0).bottom_center();
+            // A stop short of centre clips the low rear stop. The next
+            // cell changes the angle enough to clear that same block.
+            sim.pos = r.p(4, 1, 0).bottom_center().add(Vec3::new(
+                -0.25 * dir.0 as f64, 0., -0.25 * dir.1 as f64,
+            ));
             sim.give(2, "lava_bucket", 1);
-            sim.world.set(r.p(3, 2, 1), "stone");
+            sim.world.set(r.p(2, 1, 1), "cobblestone");
             let s = snapshot(&sim);
             assert!(!can_collect(&s, &sim.world, source));
             assert_eq!(run.scoop(&s, &sim.world).unwrap().0, middle);
