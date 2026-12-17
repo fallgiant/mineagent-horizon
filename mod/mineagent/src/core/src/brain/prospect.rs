@@ -1031,7 +1031,7 @@ mod tests {
         let end = f.offset(4,0,0);
         let ore = end.offset(0,0,1);
         sim.world.set(ore,"iron_ore");
-        sim.world.set(ore.offset(1,0,0),"iron_ore");
+        sim.world.set(ore.offset(0,0,1),"iron_ore");
         let check = |w:&GridWorld, recent:&[BlockPos],uses| {
             let cost=|b:&crate::blocks::BlockInfo|inventory::best_break_ticks(&s,b);
             let ctx=PathContext::new(w,&cost);
