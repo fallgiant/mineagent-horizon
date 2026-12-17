@@ -1173,6 +1173,8 @@ impl Brain {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|!dune::retain(s,w,m))
                 } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
                     self.nav.moves.iter().skip(self.nav.index).take(3).any(|m| !ridge::retain(s,w,m))
+                } else if c.last.s("strategy") == Some("leave_wet_bank") {
+                    !forage_exit::retain_bank_escape(s,w,&self.nav.moves)
                 } else if c.last.s("strategy") == Some("leave_timber_pocket") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
                         .any(|m| !forage_exit::retain_timber_step(s, w, m))
@@ -3668,7 +3670,17 @@ impl Brain {
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.
-                if allow_break && stage.b("freshWorld") == Some(true)
+                if food_search && allow_break && stage.s("goal")==Some("credits")
+                    && stage.b("freshWorld")==Some(true) && stage.b("explore")!=Some(false)
+                    && c.stationary_surveys>=2 && !buried(w,origin)
+                    && let Some(moves)=forage_exit::bank_escape(s,w)
+                    && let Some(last)=moves.last()
+                {
+                    c.remember_surface(origin,s.tick);
+                    goal=Goal::Block(last.to);
+                    surface_walk=Some(moves);
+                    strategy="leave_wet_bank";
+                } else if allow_break && stage.b("freshWorld") == Some(true)
                     && c.stationary_surveys >= 2 && exit.is_none()
                     && origin.y >= 48 && !buried(w,origin)
                     && let Some(m) = upwards_step(s,w,c.heading,None)
@@ -4059,7 +4071,7 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "leave_ridge_shelf" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")

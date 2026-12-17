@@ -300,12 +300,273 @@ fn search(
     best.map(|(_, moves)| moves)
 }
 
+// A stranded forager can have open sky but no dry step at all. Cut
+// one grass cap above the waterline only for a complete escape along
+// solid ground. A visible melee mob behind the bank may keep sight of
+// the first landing. Every step must lead away, beyond its danger zone.
+const DIRECTIONS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+fn away_from_melee(s: &Snapshot, from: BlockPos, to: BlockPos, end: bool) -> bool {
+    s.entities.iter().all(|e| {
+        if e.is_player || e.short_kind() == "player" || e.fuse_lit {
+            return false;
+        }
+        if !e.alive || !(e.hostile || e.targeting_me) {
+            return true;
+        }
+        let start = e.pos.distance_sqr(from.center());
+        let next = e.pos.distance_sqr(to.center());
+        if start.min(next) > 18. * 18. && e.pos.is_finite() {
+            return true;
+        }
+        if start.min(next) >= 12. * 12. && e.short_kind() == "creeper" {
+            return true;
+        }
+        matches!(e.short_kind(), "zombie" | "husk")
+            && e.height >= 1.7
+            && e.pos.is_finite()
+            && e.vel.is_finite()
+            && e.pos.distance_sqr(s.pos) >= 25.
+            && start >= 25.
+            && next > start
+            && (!end || next >= 64.)
+    })
+}
+
+pub(super) fn retain_bank_escape(s: &Snapshot, w: &dyn BlockView, moves: &[Move]) -> bool {
+    use crate::blocks::Fluid;
+    let [first, second, last] = moves else {
+        return false;
+    };
+    let f = first.from;
+    let lip = first.to;
+    let dry = |p| {
+        w.block(p).is_some_and(|b| {
+            b.fluid == Fluid::None && !b.dangerous && !b.unsafe_floor && !b.falls && !b.climbable
+        })
+    };
+    let air = |p| dry(p) && w.block(p).is_some_and(|b| b.is_air());
+    let ground = |p| {
+        dry(p)
+            && w.block(p).is_some_and(|b| {
+                b.full()
+                    && b.standable()
+                    && matches!(
+                        b.id.as_str(),
+                        "grass_block" | "dirt" | "stone" | "coarse_dirt" | "podzol"
+                    )
+            })
+    };
+    if !s.in_world
+        || !s.integrated
+        || s.creative
+        || s.dead
+        || !s.pos.is_finite()
+        || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || !s.health.is_finite()
+        || s.health < 6.
+        || s.hurt_time > 0
+        || s.damage_taken > 0.
+        || s.on_fire
+        || s.in_water
+        || s.in_lava
+        || s.eye_in_water
+        || s.gliding
+        || s.vehicle.is_some()
+        || s.vehicle_id.is_some()
+        || s.screen_open
+        || s.menu.is_some()
+        || s.using_item
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || f.y < 48
+        || first.kind != Ascend
+        || lip.y != f.y + 1
+        || f.dist_sqr(lip) != 2
+        || !(first.breaks.as_slice() == [lip] || first.breaks.is_empty() && air(lip))
+        || second.from != lip
+        || last.from != second.to
+        || ![f, f.up(), f.up().up(), lip.up(), lip.up().up()]
+            .into_iter()
+            .all(air)
+        || !ground(f.down())
+        || !ground(lip.down())
+        || !w.block(lip).is_some_and(|b| {
+            b.is_air()
+                || matches!(b.id.as_str(), "dirt" | "grass_block")
+                    && b.breakable()
+                    && !b.avoid_break
+                    && dry(lip)
+        })
+        || !DIRECTIONS
+            .iter()
+            .all(|&(x, z)| dry(lip.offset(x, 0, z)) && dry(lip.offset(x, 1, z)))
+        || !DIRECTIONS
+            .iter()
+            .any(|&(x, z)| w.block(f.offset(x, -1, z)).is_some_and(|b| b.is_water()))
+        || moves.iter().any(|m| m.place.is_some() || m.sprint)
+        || !away_from_melee(s, f, lip, false)
+    {
+        return false;
+    }
+    [second, last].into_iter().all(|m| {
+        m.breaks.is_empty()
+            && m.kind == Traverse
+            && m.from.dist_sqr(m.to) == 1
+            && m.to.y == lip.y
+            && m.to.dist_sqr(f) > m.from.dist_sqr(f)
+            && ground(m.to.down())
+            && return_path::surface_step(s, w, m.from, m.to, Traverse).is_some()
+            && away_from_melee(s, m.from, m.to, m.to == last.to)
+    })
+}
+
+pub(super) fn bank_escape(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    use crate::path::cost;
+    let f = s.feet();
+    if !s.on_ground
+        || !s.entities.iter().any(|e| {
+            e.hostile
+                && e.alive
+                && matches!(e.short_kind(), "zombie" | "husk")
+                && e.pos.distance_sqr(s.pos) < 64.
+        })
+    {
+        return None;
+    }
+    let step = |from, to| Move {
+        from,
+        to,
+        kind: Traverse,
+        cost: cost::WALK_ONE_BLOCK,
+        breaks: vec![],
+        place: None,
+        sprint: false,
+    };
+    for (x, z) in DIRECTIONS {
+        let lip = f.offset(x, 1, z);
+        let Some(b) = w.block(lip) else {
+            continue;
+        };
+        if !away_from_melee(s, f, lip, false) {
+            continue;
+        }
+        // If interrupted immediately after the break, the exposed
+        // landing is still a valid escape without any further edits.
+        let mut first = Move {
+            kind: Ascend,
+            cost: cost::WALK_ONE_BLOCK + cost::jump_one_block(),
+            ..step(f, lip)
+        };
+        if !b.is_air() {
+            if !matches!(b.id.as_str(), "grass_block" | "dirt")
+                || !crate::interact::exposed_hit(w, s.eye(), lip)
+                    .is_some_and(|h| s.eye().distance(h) <= s.block_reach)
+            {
+                continue;
+            }
+            first.cost += crate::inventory::best_break_ticks(s, &b)?;
+            first.breaks.push(lip);
+        }
+        for (dx, dz) in DIRECTIONS {
+            let mid = lip.offset(dx, 0, dz);
+            if mid.dist_sqr(f) <= 2 || !return_path::surface_safe(s, w, mid) {
+                continue;
+            }
+            for (a, b) in DIRECTIONS {
+                let end = mid.offset(a, 0, b);
+                if end.dist_sqr(f) <= mid.dist_sqr(f) {
+                    continue;
+                }
+                let moves = [first.clone(), step(lip, mid), step(mid, end)];
+                if retain_bank_escape(s, w, &moves) {
+                    return Some(moves.into());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::EntityInfo;
+
+    #[test]
+    fn wet_bank_opens_one_soil_cap_away_from_the_visible_pursuer() {
+        for (x, z) in DIRECTIONS {
+            let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.block_reach = 4.5;
+            s.health = 7.82;
+            s.food = 7;
+            let f = s.feet();
+            let at = |r, y, t| f.offset(r * x + t * z, y, r * z - t * x);
+            let mut w = sim.world;
+            // S44 dry toe and water on two sides, two high on both others.
+            w.set(f.down(), "grass_block");
+            w.set(at(-1, -1, 0), "water");
+            w.set(at(0, -1, 1), "water");
+            for (r, t) in [(1, 0), (0, -1)] {
+                w.set(at(r, 0, t), "dirt");
+                w.set(at(r, 1, t), "grass_block");
+            }
+            w.set(at(1, 0, 1), "grass_block");
+            w.set(at(2, 0, 1), "grass_block");
+            for y in 0..4 {
+                w.set(at(2, y, 0), "stone");
+            }
+            s.entities.push(EntityInfo {
+                alive: true,
+                hostile: true,
+                height: 1.95,
+                kind: "minecraft:zombie".into(),
+                pos: at(-6, -1, -1).center(),
+                ..Default::default()
+            });
+            assert!(route(&s, &w, 12., &VecDeque::new()).is_none());
+            let moves = bank_escape(&s, &w).expect("dry runout");
+            assert_eq!(moves[0].breaks, vec![at(1, 1, 0)]);
+            assert_eq!(moves[2].to, at(2, 1, 1));
+            for (q, id) in [
+                (f.down(), "sand"),
+                (at(1, 1, 0), "furnace"),
+                (at(1, 2, 0), "gravel"),
+                (at(1, 1, -1), "water"),
+                (at(1, 0, 1), "air"),
+                (at(2, 0, 1), "magma_block"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(q, id);
+                assert!(!retain_bank_escape(&s, &bad, &moves), "{q:?} {id}");
+                assert!(bank_escape(&s, &bad).is_none(), "{q:?} {id}");
+            }
+            for kind in ["skeleton", "creeper", "drowned"] {
+                let mut bad = s.clone();
+                bad.entities[0].kind = kind.into();
+                assert!(bank_escape(&bad, &w).is_none());
+            }
+            w.set(at(1, 1, 0), "air");
+            assert!(
+                bank_escape(&s, &w)
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.breaks.is_empty())
+            );
+            for m in &moves {
+                assert!(retain_bank_escape(&s, &w, &moves));
+                s.pos = m.to.bottom_center();
+                assert!(return_path::surface_safe(&s, &w, m.to));
+            }
+            s.entities[0].pos = s.pos;
+            assert!(!retain_bank_escape(&s, &w, &moves));
+        }
+    }
 
     #[test]
     fn stocked_hunger_without_reserve_uses_a_longer_route_only_after_a_miss() {
