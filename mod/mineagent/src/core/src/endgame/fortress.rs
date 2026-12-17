@@ -311,6 +311,69 @@ pub(crate) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
     })
 }
 
+// A rod can settle beneath a floating spawner. The entity fits but a
+// two-block player cannot walk into that cell. Keep the usual kill and
+// freshness checks in Hunt, and approach the nearest dry adjacent cell
+// whose centre overlaps the item pickup box with a margin.
+pub(super) fn under_cage(w: &dyn BlockView, drop: Vec3) -> bool {
+    let p = drop.block();
+    drop.is_finite()
+        && w.block(p.up()).is_some_and(|b| b.id == "spawner")
+        && w.block(p)
+            .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
+        && w.block(p.down())
+            .is_some_and(|b| b.full() && b.standable() && !b.falls && b.fluid == Fluid::None)
+}
+
+pub(super) fn cage_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
+    let at = drop.block();
+    if !under_cage(w, drop)
+        || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+        || s.in_lava
+        || s.in_water
+        || s.on_fire
+        || s.health <= 10.
+        || s.entities.iter().any(|e| {
+            e.alive
+                && (e.is_player || e.hostile || e.fuse_lit || e.targeting_me)
+                && (e.pos.distance_sqr(s.pos) < 64. || e.pos.distance_sqr(drop) < 64.)
+        })
+    {
+        return None;
+    }
+    if !s.on_ground || drop.y - at.y as f64 > 0.25 {
+        return Some(observe());
+    }
+    let mut options = Vec::new();
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let q = at.offset(x, 0, z);
+        let d = q.bottom_center().sub(drop);
+        if d.x.abs() <= 1.15
+            && d.z.abs() <= 1.15
+            && dry(w, q)
+            && protected_deck(w, q)
+            && !piglin_exposure(s, q)
+            && crate::combat::line_of_sight(
+                w,
+                q.bottom_center().add(Vec3::new(0., 0.65, 0.)),
+                drop.add(Vec3::new(0., 0.1, 0.)),
+            )
+        {
+            options.push(q);
+        }
+    }
+    options.sort_by_key(|p| p.dist_sqr(s.feet()));
+    for q in options.into_iter().take(2) {
+        if q == s.feet() && (s.pos.x - drop.x).abs() < 1.3 && (s.pos.z - drop.z).abs() < 1.3 {
+            return Some(observe());
+        }
+        if let Some(step) = outbound_leg(s, w, q) {
+            return Some(step);
+        }
+    }
+    None
+}
+
 impl Endgame {
     // The moving search may run for several seconds after a blaze
     // becomes visible. Stop before walking past a verified fight, while
@@ -599,6 +662,76 @@ mod tests {
         s.dimension = "minecraft:the_nether".into();
         (s, sim.world)
     }
+    #[test]
+    fn rod_below_a_cage_is_collected_from_the_nearest_clear_adjacent_tile() {
+        use crate::snapshot::Item;
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = valley();
+            let at = s.feet().offset(3 * dx, 0, 3 * dz);
+            w.set(at.up(), "spawner");
+            let drop = at.bottom_center().add(Vec3::new(-0.08, 0., 0.05));
+            s.entities.push(EntityInfo {
+                id: 77,
+                kind: "minecraft:item".into(),
+                pos: drop,
+                alive: true,
+                ..Default::default()
+            });
+            let mut h = Hunt {
+                dimension: s.dimension.clone(),
+                kind: "blaze",
+                uuid: "killed".into(),
+                seen: s.tick,
+                at: drop,
+                old_drops: vec![],
+                stock: 0,
+                pickup_attempts: 0,
+            };
+            let (tool, a) = h.pickup(&s, &w).expect("adjacent pickup");
+            assert_eq!(tool, "baritone.goto");
+            let stand = at.offset(-dx, 0, -dz);
+            assert_eq!(a.i("x"), Some(stand.x.into()));
+            assert_eq!(a.i("z"), Some(stand.z.into()));
+            assert_eq!(a.b("allowPlace"), Some(false));
+            assert_eq!(a.b("allowBreak"), Some(false));
+            s.pos = stand.bottom_center();
+            assert_eq!(h.pickup(&s, &w).unwrap().0, "game.get_state");
+            s.inventory[0] = Some(Item::new("blaze_rod", 1));
+            assert!(h.pickup(&s, &w).is_none());
+        }
+    }
+
+    #[test]
+    fn cage_pickup_does_not_chase_unsafe_or_old_drops() {
+        let (mut s, mut w) = valley();
+        let at = s.feet().offset(3, 0, 0);
+        let drop = at.bottom_center();
+        w.set(at.up(), "spawner");
+        s.entities.push(EntityInfo {
+            id: 77,
+            kind: "minecraft:item".into(),
+            pos: drop,
+            alive: true,
+            ..Default::default()
+        });
+        let mut h = Hunt {
+            dimension: s.dimension.clone(),
+            kind: "blaze",
+            uuid: "killed".into(),
+            seen: s.tick.saturating_sub(20),
+            at: drop,
+            old_drops: vec![77],
+            stock: 0,
+            pickup_attempts: 0,
+        };
+        s.tick += 21;
+        assert!(h.pickup(&s, &w).is_none());
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            w.set(at.offset(x, -1, z), "lava");
+        }
+        assert!(cage_pickup(&s, &w, drop).is_none());
+    }
+
     #[test]
     fn a_same_deck_blaze_across_lava_needs_a_reversible_flank() {
         let (mut s, mut w) = valley();

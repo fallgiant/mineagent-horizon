@@ -858,7 +858,7 @@ impl Hunt {
                     && e.pos.sub(self.at).horizontal_length() < 4.
                     && (e.pos.y - self.at.y).abs() <= 12.
                     && e.pos.distance(s.pos) < 24.
-                    && dry(w, e.pos.block())
+                    && (dry(w, e.pos.block()) || self.kind=="blaze" && fortress::under_cage(w,e.pos))
             })
             .min_by(|a, b| {
                 a.pos
@@ -867,6 +867,9 @@ impl Hunt {
             });
         if let Some(item) = drop {
             self.pickup_attempts += 1;
+            if self.kind=="blaze" && fortress::under_cage(w,item.pos) {
+                return fortress::cage_pickup(s,w,item.pos);
+            }
             return Some(if s.feet() == item.pos.block() {
                 observe()
             } else {
