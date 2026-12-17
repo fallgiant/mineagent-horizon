@@ -893,7 +893,11 @@ impl Forage {
             *tick = s.tick;
             return;
         }
-        if self.empty_ground.len() >= 16 { self.empty_ground.pop_front(); }
+        // Keep a short walk's misses for the same number of legs as
+        // the survey history. A 16-leg window forgets the first lane
+        // before a winding return through the same basin. Still expire at
+        // two minutes, or immediately on food, death or world departure.
+        if self.empty_ground.len() >= 64 { self.empty_ground.pop_front(); }
         self.empty_ground.push_back((s.tick, at));
     }
 

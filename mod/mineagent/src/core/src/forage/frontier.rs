@@ -182,7 +182,13 @@ impl Forage {
         view.limit = 1800;
         let w = &view;
         if roofed(w,start) { return None; }
-        let pasture = self.herd.recall(s);
+        // This bounded walk runs before the wider radial survey. Repeated
+        // successful short walks can therefore bypass that survey indefinitely.
+        // Apply the same empty-ground edge and stale-herd checks here too.
+        let pasture = self.herd.recall(s).filter(|&at| !self.spent_pasture(s,at));
+        let boundary = if pasture.is_none() && s.food <= 14 {
+            Self::empty_boundary(s,&self.empty_ground)
+        } else { None };
         let toward = pasture.map(|at| at.sub(s.pos).horizontal().normalize());
         let direction = toward.or(self.bearing).or_else(|| self.surveys.iter().rev()
             .map(|p| start.bottom_center().sub(p.bottom_center()).horizontal())
@@ -214,8 +220,14 @@ impl Forage {
                         let clearance = self.surveys.iter().rev().take(16)
                             .map(|q| p.bottom_center().sub(q.bottom_center()).horizontal_length())
                             .fold(14.,f64::min);
+                        // Exiting an empty region must beat even an opposite
+                        // stale heading (two points per block in either direction).
+                        // Keep scoring every verified route when the outward
+                        // side is blocked. No extra terrain reads or searches.
+                        let outward = boundary.as_ref().map_or(0.,|edges|survey_gain(edges,delta));
                         let score = 3.*distance + if toward.is_some() { 7.*forward + clearance }
-                            else { 2.*forward + 3.*clearance } - 2.*f64::from(up) - walk.len() as f64;
+                            else { 2.*forward + 3.*clearance + 5.*outward }
+                            - 2.*f64::from(up) - walk.len() as f64;
                         if distance >= 7. && clearance >= 4. && !self.avoided(p)
                             && pasture.is_none_or(|at| p.bottom_center().distance(at)+4. <= s.pos.distance(at))
                             && best.as_ref().is_none_or(|(old,_,_)| score>*old)
@@ -372,6 +384,53 @@ pub(super) fn choose(
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn hungry_short_walk_leaves_parallel_empty_tracks_even_against_its_bearing() {
+        use crate::path::{Move,MoveKind};
+        fn flat(_: &Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+            (kind==MoveKind::Traverse && from.y==to.y && safe(w,from) && safe(w,to))
+                .then_some(Move{from,to,kind,cost:1.,sprint:false,breaks:Vec::new(),place:None})
+        }
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for case in ["open","blocked","stale"] {
+                let mut w=GridWorld::flat();
+                let mut s=Sim::new(w.clone(),Vec3::new(0.5,64.,0.5)).snapshot();
+                s.integrated=true;
+                s.food=7;
+                s.health=14.4;
+                let start=s.feet();
+                let p=|x,z|start.offset(dx*x-dz*z,0,dz*x+dx*z);
+                let mut f=Forage::default();
+                f.allow_kitchen=true;
+                // Across the valley and back along a parallel lane. The
+                // nearest old stops are beyond the 14-step local search.
+                for (x,z) in [(0,-42),(28,-42),(56,-28),(56,28),(28,42),(0,42)] {
+                    s.pos=p(x,z).bottom_center();
+                    s.tick+=70;
+                    f.record_survey(&s);
+                    f.missed_food(&s);
+                }
+                s.pos=start.bottom_center();
+                s.tick+=if case=="stale" { 2400 } else { 70 };
+                f.food_miss=Some(s.tick);
+                f.bearing=Some(Vec3::new(dx as f64,0.,dz as f64));
+                if case=="blocked" {
+                    for z in -16..=16 { w.set(p(-2,z).down(),"lava"); }
+                }
+                let route=f.food_walk(&s,&w,16.,true,flat).unwrap();
+                let end=route.last().unwrap().to;
+                let advance=end.x*dx+end.z*dz;
+                match case {
+                    "open"=>assert!(advance<=-10,"{dx},{dz}: {end:?}"),
+                    "blocked"=>assert!(route.iter().all(|m|m.to.x*dx+m.to.z*dz>=-1)),
+                    _=>assert!(advance>=10,"{dx},{dz}: {end:?}"),
+                }
+                assert!(route.len()<=14 && route.iter().all(|m|safe(&w,m.to) && !m.sprint
+                    && m.breaks.is_empty() && m.place.is_none()));
+            }
+        }
+    }
 
     #[test]
     fn frozen_ocean_prefers_a_visible_shore_beyond_the_next_ice_leg() {
