@@ -10,6 +10,8 @@ mod ignition_replay;
 mod vertical;
 #[path = "detour.rs"]
 mod detour;
+#[path = "forage_exit.rs"]
+mod forage_exit;
 #[path = "return_path.rs"]
 mod return_path;
 #[path = "deep_lake.rs"]
@@ -2933,6 +2935,18 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "survey_gravel_valley";
+            } else if food_search && exit.is_none() && c.stationary_surveys >= 1
+                && stage.b("explore") != Some(false)
+                && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
+                && let Some(last) = moves.last()
+            {
+                // Pin a short reversible exit before spending another tick's
+                // search budget on the same distant survey candidates.
+                c.remember_surface(origin, s.tick);
+                c.remember_surface(last.to, s.tick);
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "leave_forage_pocket";
             } else if let Some(p) = (food_search || barren || bank_search || seek_bank)
                 .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
@@ -6918,6 +6932,63 @@ mod tests {
             path
         };
         assert_eq!(route(false), route(true));
+    }
+
+    #[test]
+    fn repeated_forage_handoff_exits_low_canopy_even_with_no_astar_slice() {
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, s, mut w) = fixture();
+            let f=s.feet();
+            let at=|side,forward|f.offset(side*z+forward*x,0,forward*z-side*x);
+            for side in -6..=6 {
+                for forward in -6..=6 {
+                    let q=at(side,forward);
+                    if side>=2 { w.set(q.down(),"water"); continue; }
+                    let high=if side<0 {1}else{0};
+                    if high==1 { w.set(q,"grass_block"); }
+                    w.set(q.offset(0,high,0),"leaf_litter");
+                    if forward<=0 { w.set(q.up().up(),"oak_leaves"); }
+                }
+            }
+            let stage=goal("credits").with("freshWorld",true).with("allowBreak",false).with("allowPlace",false);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            let hint=Json::obj().with("kind","forage");
+            c.last_survey=Some(f);
+            c.last=Json::obj();
+            crate::path::with_tick_budget(std::time::Duration::ZERO,||b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("leave_forage_pocket"),"{}",c.last);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert!(!b.nav.settings.allow_sprint && !b.nav.settings.allow_parkour);
+            assert!((2..=6).contains(&b.nav.moves.len()));
+            for m in &b.nav.moves {assert!(return_path::still_safe(&s,&w,m));}
+            let dest=b.nav.moves.last().unwrap().to;
+            assert!((dest.x-f.x)*x+(dest.z-f.z)*z>0);
+            assert!(c.surface_surveys.iter().any(|&(p,_)|p==dest));
+        }
+    }
+
+    #[test]
+    fn forage_pocket_never_authorizes_wet_threatened_or_repeated_exit() {
+        let (_,mut s,mut w)=fixture();
+        let f=s.feet();
+        for h in 0..=2 {
+            for x in -1..=3 {
+                for z in [-1,1] {w.set(f.offset(x,h,z),"stone");}
+            }
+            for x in [-1,3] { w.set(f.offset(x,h,0),"stone"); }
+        }
+        let q=f.offset(2,0,0);
+        let route=|s:&Snapshot,w:&GridWorld|forage_exit::route(s,w,6.,&VecDeque::new());
+        assert_eq!(route(&s,&w).unwrap().last().unwrap().to,q);
+        assert!(forage_exit::route(&s,&w,6.,&VecDeque::from([(q,s.tick)])).is_none());
+        for id in ["lava","water","magma_block","powder_snow"] {
+            w.set(f.offset(1,-1,0),id);
+            assert!(route(&s,&w).is_none(),"{id}");
+        }
+        w.set(f.offset(1,-1,0),"stone");
+        s.entities.push(EntityInfo{alive:true,hostile:true,pos:q.center(),..Default::default()});
+        assert!(route(&s,&w).is_none());
     }
 
     #[test]
