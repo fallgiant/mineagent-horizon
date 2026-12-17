@@ -20,6 +20,7 @@ pub(super) struct Lift {
     wing_holds: u32,
     early_sweep_use: bool,
     sweep_tick: Option<u64>,
+    impact_tick: Option<u64>,
     blocked_directions: Option<u32>,
     blocking_kind: Option<String>,
     braces: u32,
@@ -124,7 +125,7 @@ fn moving_parts(s: &Snapshot, site: Site, reach: f64, lead: f64) -> bool {
 // and four down. After a confirmed blast, do not jump through this zone
 // just because the head itself is clear. A short projection may veto
 // a retry, never authorize a click or replace the observed part boxes.
-fn wing_over_jump(s: &Snapshot, head: i32) -> bool {
+fn wing_over_jump(s: &Snapshot, head: i32, project: bool) -> bool {
     let jump = Aabb::entity(s.pos, 0.6, 1.8 + 1.26);
     [6, 7].into_iter().any(|offset| {
         let Some(wing) = head.checked_add(offset).and_then(|id| s.entity(id)) else {
@@ -133,9 +134,10 @@ fn wing_over_jump(s: &Snapshot, head: i32) -> bool {
         if !wing.alive || wing.short_kind() != "ender_dragon"
             || !(3.99..=4.01).contains(&wing.width) || !(1.99..=2.01).contains(&wing.height)
         { return false; }
-        if !wing.pos.is_finite() || !wing.vel.is_finite() { return true; }
+        if !wing.pos.is_finite() || !wing.vel.is_finite() { return project; }
         let bounds = wing.aabb();
-        (0..=4).any(|tick| {
+        let horizon = if project { 4 } else { 0 };
+        (0..=horizon).any(|tick| {
             let shift = wing.vel.scale(tick as f64);
             Aabb::new(bounds.min.add(shift).sub(Vec3::new(4.,4.,4.)),
                 bounds.max.add(shift).add(Vec3::new(4.,0.,4.))).intersects(&jump)
@@ -425,15 +427,26 @@ impl Cycle {
         let inward = site.outward();
         let radial = delta.dot(inward);
         let lateral = delta.sub(inward.scale(radial));
+        // A late, descending wing in v146 pushed the player at blast+42.
+        // Track the fresh hurt receipt separately from a projected sweep.
+        // Require this dragon's observed wing over the player, not a future
+        // position or a stale hurt animation. The impulse lasts a few ticks.
+        if (39..=60).contains(&age) && s.dragon_phase == Some(3)
+            && s.damage_taken > 0. && s.hurt_time > 0
+            && self.boss.is_some_and(|id| wing_over_jump(s, id, false))
+        {
+            self.lift.impact_tick = Some(s.tick);
+        }
         let brace = self.lift.blocks == 2 && self.lift.launch.is_none()
             && self.placing.is_none() && !self.waiting
             && self.confirmed > 0 && self.confirmed == self.uses
             && self.spent.is_some_and(|old| old.foot == site.foot)
-            // A delayed descending wing can arrive after the usual
-            // blast window. Require a very recent blocked jump for this
-            // extension. Never carry that observation to another blast.
+            // Past the ordinary window, require a recent blocked jump
+            // or a newly observed hit on this same approach.
             && (age <= 24 || age <= 40 && self.lift.sweep_tick.is_some_and(|t|
-                t > self.use_tick && s.tick.checked_sub(t).is_some_and(|d| d <= 5)))
+                t > self.use_tick && s.tick.checked_sub(t).is_some_and(|d| d <= 5))
+                || self.lift.impact_tick.is_some_and(|t|
+                    t > self.use_tick && s.tick.checked_sub(t).is_some_and(|d| d <= 4)))
             && s.dragon_phase == Some(3)
             && (0.14..=0.77).contains(&radial) && lateral.length() < 0.15
             && (0.0..=0.20).contains(&(s.pos.y - site.stand.y as f64))
@@ -711,7 +724,7 @@ impl Cycle {
             // head at 67.0 on blast+12. Recheck even on the first return,
             // including after the quick-return window expires. No extra
             // attempt or bed is spent while waiting on the dry support.
-            if self.confirmed > 0 && wing_over_jump(s, head.id) {
+            if self.confirmed > 0 && wing_over_jump(s, head.id, true) {
                 self.lift.last_rejection = Some("wing_sweep");
                 self.lift.wing_holds += 1;
                 self.lift.sweep_tick = Some(s.tick);

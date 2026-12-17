@@ -3448,6 +3448,58 @@ mod tests {
     }
 
     #[test]
+    fn late_wing_impact_braces_only_with_an_observed_wing_and_new_damage() {
+        for cause in ["impact", "no_damage", "wrong_boss", "future", "invalid", "expired"] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            s.entities[0].health = Some(145.63);
+            s.tick += 2;
+            c.observe(&s, &w);
+            s.tick += 40;
+            s.pos = Vec3::new(1.967, 64.041, 0.477);
+            s.vel = Vec3::new(0.217, -0.038, -0.008);
+            s.on_ground = false;
+            s.damage_taken = 4.;
+            s.hurt_time = 10;
+            let mut wing = EntityInfo {
+                id: s.entities[0].id + 6,
+                kind: "minecraft:ender_dragon".into(),
+                pos: Vec3::new(-2.1, 69.9, 4.8),
+                alive: true, width: 4., height: 2.,
+                ..Default::default()
+            };
+            match cause {
+                "no_damage" => s.damage_taken = 0.,
+                "wrong_boss" => wing.id += 20,
+                "future" => {
+                    wing.pos.y += 2.;
+                    wing.vel.y = -1.;
+                }
+                "invalid" => wing.vel.y = f64::NAN,
+                "expired" => s.tick += 20,
+                _ => {}
+            }
+            s.entities.push(wing);
+            let input = c.tick(&s, &w, &stage);
+            if cause == "impact" {
+                let i = input.unwrap();
+                assert!(i.sneak && i.forward > 0. && !i.jump && !i.use_click);
+                assert!(crate::geom::view_vector(i.yaw.unwrap(), 0.).x < -0.95);
+                s.damage_taken = 0.;
+                s.entities.pop();
+                s.tick += 2;
+                assert!(c.tick(&s, &w, &stage).unwrap().sneak);
+                s.tick += 3;
+                assert!(c.tick(&s, &w, &stage).is_none());
+            } else {
+                assert!(input.is_none() && !c.lift.active());
+            }
+        }
+    }
+
+    #[test]
     fn receipt_jump_waits_for_clearance_above_the_grounded_player() {
         for offset in [6, 7] {
             let (mut c, mut s, mut w, stage) = raised_first_use();
