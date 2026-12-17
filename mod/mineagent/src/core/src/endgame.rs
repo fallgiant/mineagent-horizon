@@ -2125,7 +2125,7 @@ impl Endgame {
         let f = s.feet();
         if !s.on_ground || s.using_item || s.health < 12. || !dry(w, f)
             || !matches!(s.dragon_phase, Some(0..=3))
-            || !(1.5..=5.).contains(&f.bottom_center().horizontal_length())
+            || f.bottom_center().horizontal_length() > 5. || (f.x == 0 && f.z == 0)
             || !w.block(f.down()).is_some_and(|b| b.id == "bedrock")
             || !s.entities.iter().any(|e| e.alive && e.hostile && e.short_kind() == "ender_dragon"
                 && e.health.is_some_and(|hp| hp > 0.) && !e.tamed && !e.is_player && !e.custom_named)
@@ -2135,7 +2135,7 @@ impl Endgame {
         let score = |(x,z): (i32,i32)| x * (2*f.x+1) + z * (2*f.z+1);
         directions.sort_by_key(|&d| -score(d));
         for (dx,dz) in directions {
-            if score((dx,dz)) <= 0 { continue; }
+            if out.length()<1.5 || score((dx,dz)) <= 0 { continue; }
             for dy in [0,1,-1] {
                 let q = f.offset(dx,dy,dz);
                 let at = q.bottom_center();
@@ -2148,6 +2148,36 @@ impl Endgame {
                 if let Some((tool,args)) = checked_leg(s,w,q,false,|route| route.moves.len()==1) {
                     return Some((tool,args.with("leaveFountain",true)));
                 }
+            }
+        }
+        // The detonation stance can be in the bowl, two bedrock
+        // treads short of the island. A projectile dodge should not
+        // be the only way to leave after the dragon takes off.
+        if f.x.abs().max(f.z.abs()) > 2 || s.damage_taken > 0. || s.hurt_time > 0
+            || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
+        { return None; }
+        for (dx,dz) in directions {
+            if f.x*dx + f.z*dz <= 0 { continue; }
+            let mut from = f;
+            for distance in 1..=4 {
+                let Some(to) = [0,1].into_iter().map(|dy|from.offset(dx,dy,dz))
+                    .find(|&q| dry(w,q))
+                else { break; };
+                if self.interrupt_for_breath(s,to)
+                    || s.entities.iter().any(|e| e.alive && (e.hostile || e.is_player
+                        || e.short_kind()=="area_effect_cloud") && e.pos.distance_sqr(to.center())<49.)
+                { break; }
+                let Some(floor) = w.block(to.down()) else { break; };
+                if floor.id=="bedrock" { from=to; continue; }
+                if floor.id=="end_stone" && distance>1
+                    && let Some((tool,args)) = checked_leg(s,w,to,false,|route| {
+                        route.moves.len()==distance && route.moves.iter().all(|m|
+                            m.to.x-m.from.x==dx && m.to.z-m.from.z==dz && m.to.y>=m.from.y)
+                    })
+                {
+                    return Some((tool,args.with("leaveFountain",true).with("bowlSteps",distance)));
+                }
+                break;
             }
         }
         None
@@ -5369,6 +5399,43 @@ mod tests {
             }
             s.dragon_phase = Some(5);
             assert!(Endgame::default().leave_fountain_rim(&s,&w).is_none());
+        }
+    }
+
+    #[test]
+    fn post_blast_bowl_exit_climbs_only_a_checked_outward_series_after_takeoff() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,_,plan)=ordinary_perch();
+            let mut w=GridWorld::flat();
+            w.ground=52;
+            let at=|i,y| BlockPos::new(i*dx,y,i*dz);
+            s.pos=at(1,62).bottom_center();
+            s.entities[0].pos=Vec3::new(30.,88.,0.);
+            s.dragon_phase=Some(0);
+            w.set(at(1,61),"bedrock");
+            w.set(at(1,64),"wall_torch");
+            w.set(at(2,61),"bedrock");
+            w.set(at(3,62),"bedrock");
+            w.set(at(4,63),"end_stone");
+            let mut policy=Endgame::default();
+            let (tool,args)=policy.arena(&s,&w,&plan).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.i("bowlSteps"),Some(3));
+            assert_eq!(checked_destination(&args),at(4,64));
+            s.dragon_phase=Some(6);
+            assert!(policy.leave_fountain_rim(&s,&w).is_none());
+            s.dragon_phase=Some(1);
+            for (p,block,restore) in [(at(2,61),"air","bedrock"),
+                (at(2,62),"fire","air"),(at(3,63),"water","air"),
+                (at(3,64),"obsidian","air"),(at(4,63),"obsidian","end_stone")] {
+                w.set(p,block);
+                assert!(policy.leave_fountain_rim(&s,&w).is_none(),"{block}");
+                w.set(p,restore);
+            }
+            let mut cloud=mob("area_effect_cloud",800);
+            cloud.pos=at(3,63).bottom_center();
+            s.entities.push(cloud);
+            assert!(policy.leave_fountain_rim(&s,&w).is_none());
         }
     }
 
