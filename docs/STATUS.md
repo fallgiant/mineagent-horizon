@@ -34,6 +34,8 @@ The [rooted tree](results/dec17/canopy1.jsonl) test on `8ff42800830e` took 106 t
 
 In the [furnace ambush](results/dec17/workshop_ambush3.jsonl) on `81a24bf242b6`, the bot closed its lit furnace with an approaching zombie 4.48 blocks away. It hit the zombie 13 ticks later with no damage taken. The trial ends after that hit and does not test finishing the fight or recovering the furnace.
 
+From an off-center start, the bot [mined down eight levels and returned by pillaring](results/dec17/shaft1.jsonl) in 493 ticks on `81a24bf242b6`. It kept the shaft floor intact and took a staircase instead in both the [hidden pit](results/dec17/shaft2.jsonl) and [sealed lava](results/dec17/shaft3.jsonl) trials. The tests supplied a short-lived pick, blocks and food. All three ended on dry ground at full health.
+
 ## Running the installed build
 
 Run `horizon-multi 5` to open five independent profiles at their title screens. Use `horizon-multi --status` to list responding instances. Each instance has separate saves, trust settings, goals and sockets. Pass `instance` explicitly to tools whenever multiple games are running. A shared online server needs a separate account per player. The launcher reads its build ID from `~/.local/state/horizon-mineagent/native-version`.
