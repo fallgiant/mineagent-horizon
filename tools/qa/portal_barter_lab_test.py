@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import unittest
 
 import portal_barter_lab as lab
@@ -29,6 +31,22 @@ def trace(case="west", eye=False):
 
 
 class Verification(unittest.TestCase):
+    def test_two_deposit_gameplay_receipts(self):
+        path = Path(__file__).resolve().parents[2] / "docs/results/dec18/resupply-v164.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        rows = [r for r in records if r["event"] == "step"]
+        self.assertTrue(all(r["supplied"] and not r["creditsEligible"] for r in rows))
+        dimensions = [r["dim"] for r in rows]
+        changes = [(a, b) for a, b in zip(dimensions, dimensions[1:]) if a != b]
+        self.assertEqual(changes, [(lab.OVER, lab.NETHER)])
+        metrics = lab.verify("resupply", rows, changes)
+        self.assertEqual(metrics["batches"], [10, 10])
+        self.assertEqual(metrics["pickups"], {"leather": 2, "fire_charge": 1})
+        self.assertFalse(metrics["eye"])
+        metrics["vein"] = records[-2]["vein"]
+        lab.verify_yield(metrics, metrics["vein"])
+        self.assertEqual(records[-1]["scores"], [metrics])
+
     def test_mirrored_rolls(self):
         for case in ("west", "east"):
             for eye in (False, True):
