@@ -654,6 +654,19 @@ impl Navigator {
             if sel != Some(s.selected) || !ops.is_empty() {
                 c.select = sel;
                 c.inventory = ops;
+                // On returning shafts the previous click was aimed straight
+                // down. Turn to the exposed ceiling during the hotbar change.
+                // Never attack until the next tick rechecks tool and terrain.
+                if i < 9 && s.on_ground && !s.in_water && !s.in_lava && !s.screen_open
+                    && self.moves.get(self.index).is_some_and(|m| m.kind == MoveKind::Pillar
+                        && m.from == s.feet() && b == m.to.up() && m.breaks.contains(&b))
+                    && let Some(hit) = crate::interact::exposed_hit(world, s.eye(), b)
+                {
+                    let (yaw, pitch) = look_angles(s.eye(), hit);
+                    c.yaw = Some(yaw);
+                    c.pitch = Some(pitch);
+                    c.sneak = true;
+                }
                 return;
             }
         } else if self.return_cut && s.held().is_some_and(|it| it.max_damage > 0) {
@@ -707,6 +720,18 @@ impl Navigator {
             let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
             c.select = sel;
             c.inventory = ops;
+            // A centered tower jump needs no held item until its apex.
+            // Overlap launch with a plain hotbar selection only. If the
+            // change fails, the next tick must still resolve it before use.
+            if m.kind == MoveKind::Pillar && i < 9 && s.on_ground && s.feet() == p
+                && !s.in_water && !s.in_lava && !s.screen_open && s.menu.is_none()
+                && !s.using_item && s.pos.sub(p.bottom_center()).length() <= 0.16
+                && s.vel.horizontal_length() < 0.035
+                && world.block(m.to.up()).is_some_and(|b| b.is_air())
+            {
+                c.pitch = Some(90.);
+                c.jump = true;
+            }
             return;
         }
         match m.kind {
@@ -1143,6 +1168,42 @@ mod tests {
         }
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
         assert!(nav.blocks_broken > 0 && nav.blocks_broken <= sim.broken);
+    }
+
+    #[test]
+    fn shaft_hotbar_handoffs_overlap_aim_and_takeoff_but_never_click() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(1, "diamond_pickaxe", 1);
+        sim.give(2, "cobblestone", 8);
+        let mut s = sim.snapshot();
+        s.selected = 2;
+        s.on_ground = true;
+        let from = s.feet();
+        let head = from.up().up();
+        sim.world.set(head, "stone");
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(from.up()), NavSettings::default());
+        nav.moves.push(Move { from, to: from.up(), kind: MoveKind::Pillar, cost: 12.,
+            breaks: vec![head], place: Some(from), sprint: false });
+        let c = nav.tick(&s, &sim.world);
+        assert_eq!(c.select, Some(1));
+        assert!(c.pitch.is_some_and(|v| v < -80.) && !c.jump && !c.attack_hold && !c.use_click);
+        sim.world.set(head, "air");
+        s.selected = 1;
+        let c = nav.tick(&s, &sim.world);
+        assert_eq!(c.select, Some(2));
+        assert!(c.jump && c.pitch == Some(90.) && !c.use_click && !c.attack_hold);
+        for case in ["airborne", "drift", "offset", "menu_swap"] {
+            let mut changed = s.clone();
+            match case {
+                "airborne" => changed.on_ground = false,
+                "drift" => changed.vel.x = 0.1,
+                "offset" => changed.pos.z += 0.25,
+                _ => changed.inventory.swap(2, 15),
+            }
+            let c = nav.tick(&changed, &sim.world);
+            assert!(!c.jump && !c.use_click && !c.attack_hold, "{case}");
+        }
     }
 
     #[test]

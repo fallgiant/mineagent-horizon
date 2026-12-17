@@ -786,6 +786,35 @@ fn valley_infill(s: &Snapshot, w: &Survey<'_>) -> Vec<BlockPos> {
     seeds
 }
 
+// visible() accepts only strictly descending rays. A 3x3 solid floor
+// and both complete rings enclose every such ray, including corner exits
+// and an open shaft above the eyes. Use an opaque terrain allowlist rather
+// than inferring opacity from collision alone (glass, slabs, leaves).
+fn sealed_shaft(s: &Snapshot, w: &dyn BlockView) -> bool {
+    let f = s.feet();
+    if f.y >= 48 || !s.on_ground || (s.pos.y - f.y as f64).abs() > 0.01
+        || s.eye().block() != f.up()
+    {
+        return false;
+    }
+    for dy in [1, 0, -1] {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let Some(b) = w.block(f.offset(dx, dy, dz)) else { return false };
+                if dx == 0 && dz == 0 && dy >= 0 {
+                    if !b.is_air() { return false; }
+                } else if !b.full() || b.passable() || !matches!(b.id.as_str(),
+                    "stone" | "deepslate" | "cobblestone" | "cobbled_deepslate" | "dirt"
+                    | "andesite" | "diorite" | "granite" | "tuff" | "calcite" | "sandstone")
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn survey(
     s: &Snapshot,
     world: &dyn BlockView,
@@ -797,6 +826,12 @@ fn survey(
     let water = purpose == Purpose::FillBucket;
     let w = &Survey::new(world, LIMIT);
     let mut stats = Scan::default();
+    if purpose.cooling() && sealed_shaft(s, w) {
+        // Report the actual small local sample, never a horizon sweep.
+        stats.reads = w.seen.borrow().len();
+        log.finish(s, purpose, &stats, None);
+        return None;
+    }
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let (mut nearby, level) = leads(s, w, water);
     // Share the ordinary scan budget, failed-bank exclusions and full dry
@@ -1186,6 +1221,53 @@ mod tests {
         sim.give(1, "bucket", 1);
         policy.survey_mining_bank(&sim.snapshot(), &sim.world, false);
         assert_eq!(policy.lava_report(), trace);
+    }
+
+    #[test]
+    fn opaque_shafts_skip_blind_horizon_work_but_reprobe_every_opening() {
+        let mut sim = prep();
+        sim.pos.y = 12.;
+        let s = sim.snapshot();
+        let f = s.feet();
+        sim.world.set(f, "air");
+        sim.world.set(f.up(), "air");
+        for i in 2..=52 {
+            sim.world.set(f.offset(0, i, 0), "air");
+        }
+        let mut policy = Speedcast::default();
+        let counted = Survey::new(&sim.world, LIMIT);
+        assert!(policy.survey_mining_bank(&s, &counted, false).is_none());
+        assert_eq!(counted.seen.borrow().len(), 27);
+        let trace = policy.lava_report();
+        assert_eq!(trace.i("reads"), Some(27));
+        assert_eq!(trace.b("horizon"), Some(false));
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    if dx == 0 && dz == 0 && dy >= 0 { continue; }
+                    let p = f.offset(dx, dy, dz);
+                    for id in ["air", "glass", "oak_leaves", "lava"] {
+                        sim.world.set(p, id);
+                        assert!(!sealed_shaft(&s, &sim.world), "{p:?} {id}");
+                    }
+                    sim.world.set(p, "stone");
+                }
+            }
+        }
+        sim.world.limit = 0;
+        assert!(!sealed_shaft(&s, &sim.world));
+        sim.world.limit = 100;
+        // The same handoff after a gallery opens must really rerun the
+        // full survey and find a reachable, visible cooling bank.
+        sim.world.blocks.clear();
+        sim.world.ground = f.y;
+        for x in 8..13 {
+            for z in -2..=2 {
+                sim.world.set(f.offset(x,-1,z),"lava");
+            }
+        }
+        assert!(policy.survey_mining_bank(&s, &sim.world, false).is_some());
+        assert!(policy.lava_report().i("visibleSeeds").unwrap() > 0);
     }
 
     #[test]
