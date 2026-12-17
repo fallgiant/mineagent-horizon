@@ -94,22 +94,32 @@ impl Rearm {
             && super::food_return::touching_gate(s, w)
         {
             self.retry = s.tick + 25;
-            for n in [2, 1] {
-                for (dx, dz) in DIRS {
-                    let p = s.feet().offset(dx * n, 0, dz * n);
-                    if (1..=n).all(|i| {
-                        let q = s.feet().offset(dx * i, 0, dz * i);
-                        safe(w, q)
-                            && dry(w, q)
-                            && s.entities.iter().all(|e| {
-                                !e.alive
-                                    || !(e.targeting_me || e.hostile)
-                                    || e.pos.distance_sqr(q.center()) > 64.
-                            })
-                    }) && let Some(step) = nether_leg(s, w, p, false)
-                    {
-                        self.attempts += 1;
-                        return Some(tag(step));
+            // The Overworld builder leaves its sill one block above the
+            // surrounding ground. Prefer level exits, then allow the first
+            // step to descend onto a dry apron. The lower tread needs three
+            // clear cells so we can jump back onto the same obsidian sill.
+            for dy in [0, -1] {
+                if dy == -1 && !aperture(w, s.feet()) {
+                    continue;
+                }
+                for n in [2, 1] {
+                    for (dx, dz) in DIRS {
+                        let p = s.feet().offset(dx * n, dy, dz * n);
+                        if (1..=n).all(|i| {
+                            let q = s.feet().offset(dx * i, dy, dz * i);
+                            safe(w, q)
+                                && dry(w, q)
+                                && (dy == 0 || i > 1 || clear(w, q.up().up()))
+                                && s.entities.iter().all(|e| {
+                                    !e.alive
+                                        || !(e.targeting_me || e.hostile || e.fuse_lit)
+                                        || e.pos.distance_sqr(q.center()) > 64.
+                                })
+                        }) && let Some(step) = nether_leg(s, w, p, false)
+                        {
+                            self.attempts += 1;
+                            return Some(tag(step));
+                        }
                     }
                 }
             }
@@ -719,6 +729,88 @@ mod tests {
                 } else {
                     "baritone.goto"
                 }
+            );
+        }
+    }
+
+    // O1 rebound: the build scaffold fills one side, and the opposite
+    // grass apron is one lower. Fire four blocks away is off the route.
+    fn raised_gate(x: i32, z: i32) -> (Endgame, Snapshot, GridWorld, BlockPos) {
+        let (mut e, mut s, _, _, _) = pocket();
+        let mut w = GridWorld::flat();
+        let gate = s.feet().up();
+        let local = |side: i32, y: i32, out: i32| gate.offset(side * z + x * out, y, side * x - z * out);
+        for i in -2..=1 {
+            for y in -1..=3 {
+                let id = if i == 1 || i == -2 {
+                    if y == -1 || y == 3 {
+                        "cobblestone"
+                    } else {
+                        "obsidian"
+                    }
+                } else if y == -1 || y == 3 {
+                    "obsidian"
+                } else {
+                    "nether_portal"
+                };
+                w.set(local(i, y, 0), id);
+            }
+        }
+        for i in [-1, 0] {
+            for y in -1..=-i {
+                w.set(local(i, y, -1), "cobblestone");
+            }
+        }
+        for n in 1..=3 {
+            w.set(local(0, -2, n), "grass_block");
+        }
+        w.set(local(0, -1, 4), "fire");
+        e.observe(&s, &w);
+        s.pos = gate.bottom_center();
+        s.dimension = "minecraft:overworld".into();
+        s.tick = 15;
+        e.observe(&s, &w);
+        (e, s, w, local(0, -1, 1))
+    }
+
+    #[test]
+    fn raised_gate_leaves_sill_and_can_reenter_after_cooldown() {
+        for (x, z) in DIRS {
+            let (mut e, mut s, w, lip) = raised_gate(x, z);
+            let gate = s.feet();
+            let (tool, args) = e.rearm.exit(&s, &w, gate).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let landing = lip.offset(x, 0, -z);
+            assert_eq!(args.i("x"), Some(landing.x as i64));
+            assert_eq!(args.i("y"), Some(landing.y as i64));
+            assert_eq!(args.i("z"), Some(landing.z as i64));
+            assert_eq!(args.b("gateExit"), Some(true));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            s.pos = landing.bottom_center();
+            s.tick += 13;
+            e.observe(&s, &w);
+            assert!(e.rearm.exit(&s, &w, gate).is_none());
+            assert!(nether_leg(&s, &w, gate, true).is_some());
+        }
+    }
+
+    #[test]
+    fn rebound_does_not_drop_without_clear_safe_return() {
+        for (dy, id) in [
+            (-1, "air"),
+            (-1, "gravel"),
+            (-1, "magma_block"),
+            (0, "water"),
+            (1, "fire"),
+            (2, "stone"),
+        ] {
+            let (mut e, s, mut w, lip) = raised_gate(0, 1);
+            w.set(lip.offset(0, dy, 0), id);
+            assert_eq!(
+                e.rearm.exit(&s, &w, s.feet()).unwrap().0,
+                "game.get_state",
+                "{dy} {id}"
             );
         }
     }
