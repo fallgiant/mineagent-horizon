@@ -57,6 +57,51 @@ fn opening(w: &dyn BlockView, pos: Vec3, dir: Vec3, length: f64) -> Option<i32> 
     None
 }
 
+// A cheap pick can make a horizontal XZ goal burrow all the way through a
+// ridge. Look past short water crossings while a dry shoulder is still
+// reachable. Single caps, brush clearing and intended stairs do not count.
+fn long_tunnel(w: &dyn BlockView, start: BlockPos, moves: &[crate::path::Move]) -> bool {
+    let mut run = 0;
+    for m in moves.iter().take(32) {
+        if m.kind != crate::path::MoveKind::Traverse
+            || m.from.y != m.to.y
+            || !m.breaks.contains(&m.to)
+            || !m.breaks.contains(&m.to.up())
+        {
+            run = 0;
+            continue;
+        }
+        if !(0..=2).all(|dy| {
+            w.block(m.to.offset(0, dy, 0)).is_some_and(|b| {
+                b.full()
+                    && !b.falls
+                    && !b.dangerous
+                    && matches!(
+                        b.id.as_str(),
+                        "stone"
+                            | "andesite"
+                            | "diorite"
+                            | "granite"
+                            | "tuff"
+                            | "calcite"
+                            | "dirt"
+                            | "grass_block"
+                            | "deepslate"
+                            | "sandstone"
+                    )
+            })
+        }) {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        if run == 3 {
+            return (2..=6).all(|dy| w.block(start.offset(0, dy, 0)).is_some_and(|b| b.is_air()));
+        }
+    }
+    false
+}
+
 impl Travel {
     // Long XZ legs can be planned before the far terrain is loaded. The
     // navigator can also approach a ravine outside the original bearing.
@@ -83,15 +128,21 @@ impl Travel {
             return false;
         }
         let start = s.feet();
-        let Some(drop) = moves.iter().take(8).find(|m| {
-            m.kind == crate::path::MoveKind::Fall && m.from.y - m.to.y >= 3 && m.to.y <= start.y - 3
-        }) else {
-            return false;
-        };
         let delta = Vec3::new(x - s.pos.x, 0., z - s.pos.z);
         let len = delta.length();
-        // Leave water crossings to the boat and swimming controllers.
-        if len <= 24. || !footing(w, drop.to) || !footing(w, start) {
+        if len <= 24. {
+            return false;
+        }
+        let drop = moves.iter().take(8).any(|m| {
+            m.kind == crate::path::MoveKind::Fall
+                && m.from.y - m.to.y >= 3
+                && m.to.y <= start.y - 3
+                && footing(w, m.to)
+        });
+        if !drop && (len <= 48. || !long_tunnel(w, start, moves)) {
+            return false;
+        }
+        if !footing(w, start) {
             return false;
         }
         self.next_probe = s.tick.saturating_add(24);
@@ -417,6 +468,54 @@ mod tests {
             assert_eq!(args.b("allowPlace"), Some(false));
             assert_eq!(args.i("maxFall"), Some(1));
         }
+    }
+
+    #[test]
+    fn long_rock_tunnel_beyond_a_stream_prompts_a_dry_turn_before_entering() {
+        let mut sim = trench(3, true);
+        let s = sim.snapshot();
+        let report = Json::obj().with("target", vec![300.5, 0.5]);
+        let mut args = Json::obj().with("x", 128.5).with("z", 0.5);
+        let mut travel = Travel::default();
+        assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+        let mut moves = Vec::new();
+        for x in 1..=19 {
+            let to = s.feet().offset(x, 0, 0);
+            let mut breaks = vec![];
+            if x >= 17 {
+                for dy in 0..=2 {
+                    sim.world.set(to.offset(0, dy, 0), "stone");
+                }
+                breaks = vec![to.up(), to];
+            }
+            moves.push(crate::path::Move {
+                from: to.offset(-1, 0, 0),
+                to,
+                kind: if (4..=8).contains(&x) {
+                    crate::path::MoveKind::Swim
+                } else {
+                    crate::path::MoveKind::Traverse
+                },
+                cost: 1.,
+                breaks,
+                place: None,
+                sprint: false,
+            });
+        }
+        assert!(!travel.avoid_drop(&s, &sim.world, &moves[..18]));
+        sim.world.set(s.feet().up().up(), "stone");
+        assert!(!travel.avoid_drop(&s, &sim.world, &moves));
+        sim.world.set(s.feet().up().up(), "air");
+        moves[17].kind = crate::path::MoveKind::Descend;
+        assert!(!travel.avoid_drop(&s, &sim.world, &moves));
+        moves[17].kind = crate::path::MoveKind::Traverse;
+        assert!(travel.avoid_drop(&s, &sim.world, &moves));
+        assert!(travel.finish(&s, false));
+        assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+        let p = pos_arg(&args).unwrap();
+        assert!(p.x > 0 && p.z.abs() > 2);
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowWater"), Some(false));
     }
 
     #[test]
