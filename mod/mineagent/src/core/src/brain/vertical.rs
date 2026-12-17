@@ -839,6 +839,7 @@ pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Optio
             None
         })
         .min_by_key(|m| (m.breaks.len(), from.y - m.to.y))
+        .or_else(|| super::super::canopy::spruce_exit(s, w))
         .or_else(|| {
             allow_break
                 .then(|| trunk(s, w).or_else(|| approach(s, w)))

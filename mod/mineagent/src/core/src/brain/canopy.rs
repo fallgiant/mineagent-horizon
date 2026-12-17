@@ -457,6 +457,89 @@ fn bank_exit(s: &Snapshot, w: &dyn BlockView, start: BlockPos, heels: Aabb) -> O
     })
 }
 
+// A lower spruce whorl can be a much shorter route than hand-mining
+// each trunk block. Search only downhill or level, with no edits. Each
+// returned step must be part of a complete walk to a dry ground exit.
+pub(super) fn spruce_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let from = origin(s, w, false)?;
+    if s.health < 12.
+        || s.food < 12
+        || s.hurt_time > 0
+        || s.damage_taken > 0.
+        || s.count("wooden_pickaxe") == 0
+        || !spruce_support(w, from.down())
+    {
+        return None;
+    }
+    let mut seen = vec![from];
+    let mut queue = std::collections::VecDeque::from([(from, None::<Move>, 0)]);
+    while let Some((at, first, depth)) = queue.pop_front() {
+        if depth >= 9 {
+            continue;
+        }
+        for (dx, dz) in SIDES {
+            let side = at.offset(dx, 0, dz);
+            if seen.iter().any(|q| q.x == side.x && q.z == side.z) {
+                continue;
+            }
+            // No overhang bypass: inspect the complete swept column,
+            // stopping at its first obstruction even above a valid shelf.
+            let Some(drop) =
+                (0..=3).find(|&n| w.block(side.offset(0, -n - 1, 0)).is_none_or(|b| !pass(&b)))
+            else {
+                continue;
+            };
+            let to = side.offset(0, -drop, 0);
+            let Some(floor) = w.block(to.down()) else {
+                continue;
+            };
+            let ground = soil(&floor);
+            // tread() proves the live leaf chain for both supports.
+            if (!ground && floor.id != "spruce_leaves" && !upright_spruce(w, to.down()))
+                || !(0..=drop + 1).all(|h| w.block(to.offset(0, h, 0)).is_some_and(|b| b.is_air()))
+            {
+                continue;
+            }
+            if ground || drop > 1 {
+                // Protect the overshoot cell as well as the landing.
+                let runout = to.offset(dx, 0, dz);
+                if !(w.block(runout.down()).is_some_and(|b| soil(&b))
+                    || !ground && spruce_support(w, runout.down()))
+                    || ![runout, runout.up()]
+                        .iter()
+                        .all(|&p| w.block(p).is_some_and(|b| pass(&b)))
+                {
+                    continue;
+                }
+            }
+            let route = if ground { Route::Shore } else { Route::Trunk };
+            let Some((_, m)) = tread(s, w, at, (dx, dz), drop, route) else {
+                continue;
+            };
+            if !m.breaks.is_empty() {
+                continue;
+            }
+            let lead = first.clone().unwrap_or(m);
+            if ground {
+                return Some(lead);
+            }
+            if seen.len() < 48 {
+                seen.push(to);
+                queue.push_back((to, Some(lead), depth + 1));
+            }
+        }
+    }
+    None
+}
+
+fn spruce_support(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| match b.id.as_str() {
+        "spruce_leaves" => anchored(w, p, &[]),
+        "spruce_log" => upright_spruce(w, p),
+        _ => false,
+    })
+}
+
 fn upright_spruce(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p)
         .is_some_and(|b| branch(&b) && b.id == "spruce_log" && b.breakable())
@@ -809,6 +892,75 @@ mod tests {
             blocked.set(p, id);
             assert!(shore_step(&s, &blocked).is_none(), "{p:?} {id}");
         }
+    }
+
+    // Translated S43 crown. A gap beside the crafting site has a six
+    // block fall. A turn on the next whorl splits it into two dry threes.
+    fn shelf(x: i32, z: i32) -> (Snapshot, GridWorld, BlockPos) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 78., 0.5));
+        sim.give(0, "wooden_pickaxe", 1);
+        let f = sim.snapshot().feet();
+        let p = |u: i32, v: i32, h: i32| f.offset(u * x - v * z, h, u * z + v * x);
+        for h in -6..=-1 {
+            sim.world.set(p(-1, 2, h), SPRUCE);
+        }
+        for (u, v, d) in [(0, 2, 1), (0, 1, 2), (0, 0, 3), (1, 1, 3), (1, 2, 2)] {
+            sim.world.set(
+                p(u, v, -1),
+                &format!("spruce_leaves[distance={d},persistent=false,waterlogged=false]"),
+            );
+        }
+        sim.world.set(p(0, 2, 0), NEEDLE);
+        for u in 0..=3 {
+            sim.world.set(
+                p(u, 2, -4),
+                &format!(
+                    "spruce_leaves[distance={},persistent=false,waterlogged=false]",
+                    u + 1
+                ),
+            );
+        }
+        for v in 0..=2 {
+            sim.world.set(p(2, v, -7), "grass_block");
+        }
+        (sim.snapshot(), sim.world, p(2, 1, -6))
+    }
+
+    #[test]
+    fn rotated_spruce_shelf_descends_to_ground_without_chopping() {
+        for (x, z) in SIDES {
+            let (mut s, w, end) = shelf(x, z);
+            let mut drops = 0;
+            for _ in 0..5 {
+                let m = spruce_exit(&s, &w).expect("connected dry shelf");
+                assert_eq!(m.from, s.feet());
+                assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                assert!((0..=3).contains(&(m.from.y - m.to.y)));
+                drops += usize::from(m.kind == MoveKind::Fall);
+                s.pos = m.to.bottom_center();
+            }
+            assert_eq!(s.feet(), end);
+            assert_eq!(drops, 2);
+        }
+    }
+
+    #[test]
+    fn crown_exit_rechecks_anchor_clearance_and_safe_runout() {
+        let (mut s, w, end) = shelf(1, 0);
+        for (p, id) in [
+            (end.offset(-3, 2, 1), "air"),
+            (end.offset(0, 2, 1), DECAY),
+            (end.offset(1, 2, 1), "air"),
+            (end.offset(0, 4, 1), "water"),
+            (end.offset(0, -1, -1), "air"),
+            (end, "lava"),
+        ] {
+            let mut bad = w.clone();
+            bad.set(p, id);
+            assert!(spruce_exit(&s, &bad).is_none(), "{p:?} {id}");
+        }
+        s.inventory[0] = None;
+        assert!(spruce_exit(&s, &w).is_none());
     }
 
     fn giant() -> (Snapshot, GridWorld) {
