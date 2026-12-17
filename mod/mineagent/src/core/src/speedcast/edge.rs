@@ -280,7 +280,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Plan> {
 pub(super) fn stocked(s: &Snapshot) -> bool {
     kit(s, false).is_some()
 }
-fn kit(s: &Snapshot, before_fill: bool) -> Option<()> {
+pub(super) fn kit(s: &Snapshot, before_fill: bool) -> Option<()> {
     if !eligible(s)
         || igniter(s) != Some("flint_and_steel")
         || plug_hand(s).is_none()
@@ -531,6 +531,54 @@ fn program(r: Rim, material: &'static str) -> Vec<Job> {
     v
 }
 
+// From the raised step the middle of the header is hidden by the
+// temporary front plug. Aim beneath the plug into the bottom of our
+// source. As with ordinary scoops the actual view ray must also pass.
+fn header_aim(r: Rim, s: &Snapshot, w: &dyn BlockView, src: BlockPos) -> Option<Vec3> {
+    if src != r.p(1, 4, 0) || s.feet() != r.p(2, 2, -2) || !source(w, src, true) {
+        return None;
+    }
+    let aim = src.bottom_center().add(Vec3::new(0., 0.045, 0.));
+    ray(s, w, src, aim.sub(s.eye()).normalize()).then_some(aim)
+}
+
+// Seal the last floor from the same raised step used by the top pour.
+// The floor's lower support is occluded here. Its exposed left footing
+// offers a side click instead. Both views are checked before walking and
+// again from the actual stance, and the standard click checks still run.
+fn dry_finish(r: Rim, s: &Snapshot, w: &dyn BlockView) -> Option<Job> {
+    let stand = r.p(2, 2, -2);
+    let target = r.p(1, 0, 0);
+    let support = r.p(0, 0, 0);
+    if !obs(w, support)
+        || !obs(w, r.p(2, 0, 0))
+        || !obs(w, r.p(2, 4, 0))
+        || !bank(w, stand.down())
+        || !air(w, stand)
+        || !air(w, stand.up())
+        || s.in_water
+        || s.eye_in_water
+        || !s.on_ground
+    {
+        return None;
+    }
+    let mut preview;
+    let at = if s.feet() == stand {
+        s
+    } else {
+        preview = s.clone();
+        preview.pos = stand.bottom_center();
+        &preview
+    };
+    header_aim(r, at, w, r.p(1, 4, 0))?;
+    let args = xyz(support).with("face", face(support, target)?);
+    let (reply, _) = crate::utility::command("world.use_block", &args, at, w)?;
+    if reply.get("error").is_some() {
+        return None;
+    }
+    Some((stand, Act::Cast(target, support, target.up())))
+}
+
 // A diagonal bucket ray can cross a second source at a cell boundary.
 // Capture only still-exposed neighbours within the same usable lake before
 // the click. A changed fluid level alone cannot authorize another action.
@@ -607,6 +655,7 @@ pub(super) struct Run {
     owned: Option<BlockPos>,
     cut: Option<u64>,
     trim_sent: Option<u64>,
+    ledge_rejected: bool,
 }
 impl Run {
     pub(super) fn report(&self, status: &str) -> Json {
@@ -654,6 +703,7 @@ impl Run {
             water: None,
             cut: None,
             trim_sent: None,
+            ledge_rejected: false,
         })
     }
 
@@ -812,8 +862,9 @@ impl Run {
             return None;
         }
         self.trace.stage = "settling";
-        let reclaim = self.water.is_some_and(|src| can_collect(s, w, src))
-            && matches!(self.jobs.get(self.i), Some((_, Act::Scoop(_, true))));
+        let reclaim = self.water.is_some_and(|src| {
+            can_collect(s, w, src) || header_aim(self.plan.rim, s, w, src).is_some()
+        }) && matches!(self.jobs.get(self.i), Some((_, Act::Scoop(_, true))));
         if s.screen_open
             || s.menu.is_some()
             || !reclaim && (!s.on_ground || s.vel.horizontal_length() > 0.08)
@@ -941,6 +992,18 @@ impl Run {
             (stand, act) = self.scoop(s, w)?;
         } else if let Some(extra) = self.pair(s, w, act) {
             (stand, act) = extra;
+        } else if matches!(act,Act::Cast(q,_,_) if q==p(1,0,0))
+            && self.water == Some(p(1, 4, 0))
+            && s.tick - self.progress < 65
+            && !self.ledge_rejected
+        {
+            if let Some(raised) = dry_finish(r, s, w) {
+                (stand, act) = raised;
+            } else {
+                // A centering preview must not start another round trip
+                // after the real view at the step failed.
+                self.ledge_rejected = true;
+            }
         }
         self.trace.selected = Some(act);
         self.trace.stage = "approach";
@@ -1008,10 +1071,25 @@ impl Run {
                 {
                     return None;
                 }
-                if !can_collect(s, w, q) || matches!(s.crosshair, Some(Crosshair::Entity { .. })) {
+                if matches!(s.crosshair, Some(Crosshair::Entity { .. })) {
+                    return None;
+                }
+                let low = water.then(|| header_aim(r, s, w, q)).flatten();
+                if low.is_none() && !can_collect(s, w, q) {
                     return None;
                 }
                 if let Some(step) = prepare_collection(s, w, q) {
+                    if let Some(aim) = low
+                        && step.0 == "player.look"
+                    {
+                        return Some((
+                            step.0,
+                            Json::obj()
+                                .with("x", aim.x)
+                                .with("y", aim.y)
+                                .with("z", aim.z),
+                        ));
+                    }
                     return Some(step);
                 }
                 (
@@ -1586,6 +1664,83 @@ mod tests {
         let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
         assert_eq!(tool, "baritone.goto");
         assert_eq!(args.i("y"), Some(65));
+    }
+
+    #[test]
+    fn raised_finish_seals_floor_and_recovers_water_beneath_the_guard() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let low = r.p(2, 2, -2);
+            let q = r.p(1, 0, 0);
+            let src = r.p(1, 4, 0);
+            for (i, (stand, act)) in run.jobs.iter().copied().enumerate() {
+                if matches!(act,Act::Cast(p,_,_) if p==q) {
+                    run.i = i;
+                    sim.pos = stand.bottom_center();
+                    break;
+                }
+                match act {
+                    Act::Place(p, _, id) => sim
+                        .world
+                        .set(p, if id == "water_bucket" { "water" } else { id }),
+                    Act::Remove(p) => sim.world.set(p, "air"),
+                    Act::Cast(p, _, _) => sim.world.set(p, "obsidian"),
+                    Act::Scoop(p, true) => sim.world.set(p, "air"),
+                    _ => {}
+                }
+            }
+            for (x, z) in [(0, 0), (3, 0), (1, 1), (2, 1)] {
+                sim.world.set(r.p(x, 0, z), "obsidian");
+            }
+            for y in 0..4 {
+                sim.world.set(q.offset(0, y, 0), "water[level=8]");
+            }
+            run.water = Some(src);
+            sim.give(2, "lava_bucket", 1);
+            sim.give(3, "lava_bucket", 1);
+            sim.selected = 2;
+            let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "baritone.goto", "{dir:?}");
+            assert_eq!(args.i("y"), Some(low.y.into()));
+            assert_eq!(args.b("allowWater"), Some(false));
+            sim.pos = low.bottom_center();
+            let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "player.look", "{dir:?}");
+            sim.yaw = args.f("yaw").unwrap() as f32;
+            sim.pitch = args.f("pitch").unwrap() as f32;
+            let (tool, args) = run.next(&block_pick(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "world.use_block", "{dir:?}");
+            assert_eq!(args.s("face"), face(r.p(0, 0, 0), q));
+            sim.world.set(q, "obsidian");
+            sim.give(2, "bucket", 1);
+            sim.tick += 5;
+            let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "player.look", "{dir:?}");
+            let aim = Vec3::new(
+                args.f("x").unwrap(),
+                args.f("y").unwrap(),
+                args.f("z").unwrap(),
+            );
+            assert!(aim.y < src.y as f64 + 0.1);
+            (sim.yaw, sim.pitch) = crate::geom::look_angles(snapshot(&sim).eye(), aim);
+            assert_eq!(
+                run.next(&snapshot(&sim), &sim.world).unwrap().0,
+                "player.use_item"
+            );
+            sim.world.set(src, "air");
+            sim.give(2, "water_bucket", 1);
+            sim.tick += 5;
+            assert_eq!(
+                run.next(&snapshot(&sim), &sim.world).unwrap().0,
+                "game.get_state"
+            );
+            assert_eq!(run.trace.stage, "drain");
+            assert!(run.cut.is_none());
+            sim.world.set(src, "water");
+            sim.world.set(r.p(1, 3, 0), "stone");
+            assert!(dry_finish(r, &snapshot(&sim), &sim.world).is_none());
+        }
     }
 
     #[test]
