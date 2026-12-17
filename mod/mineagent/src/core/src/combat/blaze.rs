@@ -14,6 +14,7 @@ pub(super) struct Volley {
     takeoffs: u64,
     pressure: u64,
     idle_watch: Option<(i32, u64)>,
+    guard_request: Option<(u64, u8)>,
     idle_blocks: u64,
     burn: burn::Escape,
 }
@@ -92,7 +93,13 @@ impl Combat {
             || s.inventory_pending
             || s.screen_open
             || s.menu.is_some()
-            || s.using_item && !s.blocking
+            // Use becomes true before the shield becomes blocking. A
+            // one-frame release here restarts the full warmup indefinitely.
+            // Continue only our own immediately preceding, same-slot use.
+            || s.using_item && !s.blocking && !self.volley.guard_request.is_some_and(|(at,slot)|
+                s.tick.checked_sub(at) == Some(1) && slot == s.selected
+                    && s.held().is_none_or(|it| it.short().ends_with("_sword")
+                        || it.short().ends_with("_pickaxe") || it.short()=="stick"))
             || s.offhand_cooldown
             || !s.offhand().is_some_and(|i| {
                 i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|d| d > 0)
@@ -184,6 +191,7 @@ impl Combat {
         }
         c.use_hold = true;
         self.last_block_tick = Some(s.tick);
+        self.volley.guard_request = Some((s.tick, s.selected));
         self.volley.idle_blocks += 1;
     }
 
@@ -198,6 +206,7 @@ impl Volley {
     pub(super) fn reset(&mut self) {
         self.last_seen = None;
         self.idle_watch = None;
+        self.guard_request = None;
         self.holding = false;
     }
 
@@ -327,6 +336,35 @@ mod tests {
         s.entities[0].id = 41;
         s.entities.truncate(1);
         (Combat::default(), s, w)
+    }
+
+    #[test]
+    fn idle_blaze_shield_owns_continuous_warmup_only_on_the_observed_free_hand() {
+        for mode in ["warmup","new_slot","food","gap","cooldown"] {
+            let (mut combat,mut s,w)=wait_fixture();
+            s.entities[0].pos=s.pos.add(Vec3::new(1.66,1.4,6.13));
+            for age in 0..=8 {
+                s.tick+=1;
+                s.using_item=age>0;
+                s.blocking=age>=6;
+                if age==3 {
+                    match mode {
+                        "new_slot"=>s.selected=1,
+                        "food"=>s.inventory[0]=Some(crate::snapshot::Item::new("cooked_beef",1)),
+                        "gap"=>s.tick+=1,
+                        "cooldown"=>s.offhand_cooldown=true,
+                        _=>{}
+                    }
+                }
+                let mut input=Controls::idle();
+                combat.idle_blaze_guard(&s,&w,&mut input);
+                if age==3 && mode!="warmup" {
+                    assert!(!input.active && !input.use_hold,"{mode}");
+                    break;
+                }
+                assert!(input.use_hold && !input.moving(),"{mode} tick {age}");
+            }
+        }
     }
 
     #[test]

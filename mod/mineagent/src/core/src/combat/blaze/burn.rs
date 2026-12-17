@@ -76,7 +76,51 @@ fn lane(s: &Snapshot, w: &dyn BlockView, blaze: &EntityInfo) -> Option<Vec3> {
             best = Some((score, dir));
         }
     }
-    best.map(|(_, dir)| dir)
+    best.map(|(_, dir)| dir).or_else(|| wall_exit(s, w, blaze))
+}
+
+// A runner pressed against solid cover can fit with a 0.30 half-width
+// while the 0.31 safety sweep clips the wall on every parallel sample.
+// Angle slightly inward for one short leg. Never shrink the sweep or
+// treat the edge of a platform, a flame or an unknown cell as a wall.
+fn wall_exit(s: &Snapshot, w: &dyn BlockView, blaze: &EntityInfo) -> Option<Vec3> {
+    let feet = s.feet();
+    let offset = s.pos.sub(feet.bottom_center());
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let normal = Vec3::new(x as f64, 0., z as f64);
+        let wall = feet.offset(x, 0, z);
+        if !(0.19..=0.200001).contains(&offset.dot(normal))
+            || ![wall, wall.up()].into_iter().all(|p| {
+                w.block(p).is_some_and(|b| {
+                    b.full()
+                        && !b.falls
+                        && !b.dangerous
+                        && !b.unsafe_floor
+                        && b.fluid == crate::blocks::Fluid::None
+                })
+            })
+        {
+            continue;
+        }
+        for side in [-1., 1.] {
+            let dir = Vec3::new(normal.z * side, 0., -normal.x * side)
+                .sub(normal.scale(0.10))
+                .normalize();
+            if s.pos.sub(blaze.pos).dot(dir) < 0.5 || !clear(s, w, dir, 16) {
+                continue;
+            }
+            if s.entities.iter().any(|e| {
+                e.alive
+                    && e.id != blaze.id
+                    && (e.hostile || e.targeting_me || e.fuse_lit || e.short_kind() == "piglin")
+                    && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos.add(dir.scale(2.))) < 49.)
+            }) {
+                continue;
+            }
+            return Some(dir);
+        }
+    }
+    None
 }
 
 impl Combat {
@@ -253,6 +297,42 @@ mod tests {
             }
         }
         (s, w)
+    }
+
+    #[test]
+    fn peel_away_from_a_mine_wall_only_on_verified_ground() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, _) = fixture(x, z);
+            let mut w = GridWorld::flat();
+            let normal = Vec3::new(x as f64, 0., z as f64);
+            let along = Vec3::new(z as f64, 0., -x as f64);
+            let feet = s.feet();
+            s.pos = feet.bottom_center().add(normal.scale(0.19549));
+            s.entities[0].pos = s.pos.sub(along.scale(6.13)).sub(normal.scale(1.66));
+            for step in -7..=10 {
+                let q = feet.offset(z * step, 0, -x * step);
+                for side in [1, -2] {
+                    let p = q.offset(x * side, 0, z * side);
+                    w.set(p, "netherrack");
+                    w.set(p.up(), "netherrack");
+                }
+            }
+            assert!(!clear(&s, &w, along, 8));
+            let dir = lane(&s, &w, &s.entities[0]).unwrap();
+            assert!(dir.dot(along) > 0.99 && dir.dot(normal) < 0.);
+            assert!(clear(&s, &w, dir, 16));
+            let mut brain = Brain::new("trial", "wall".into());
+            let input = brain.tick(&s, &w);
+            assert!(input.sprint && input.moving() && !input.jump);
+            w.set(feet.offset(z, -1, -x), "lava");
+            assert!(lane(&s, &w, &s.entities[0]).is_none());
+            s.tick += 1;
+            let stop = brain.tick(&s, &w);
+            assert!(stop.use_hold && !stop.moving());
+            w.set(feet.offset(z, -1, -x), "nether_bricks");
+            w.set(feet.offset(x, 0, z), "air");
+            assert!(wall_exit(&s, &w, &s.entities[0]).is_none());
+        }
     }
 
     #[test]
