@@ -148,7 +148,11 @@ class Patrol(Arrival):
             if reached(row, self.sign):
                 break
             time.sleep(.07)
-        self.stop()
+        # Trial.stop sends a control wait. Cancel natively before the final
+        # input audit and leave every lab command until after verification.
+        check(not mq.call("agent.campaign_cancel")["active"], "Campaign still active")
+        self.snapshot(False)
+        self.playing = False
         audit(cursors, transitions)
         check(not transitions, "Unexpected dimension change")
         proof = verify(rows, self.sign)

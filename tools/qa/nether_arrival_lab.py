@@ -68,7 +68,7 @@ def audit(cursors,transitions, *, itinerary=((NETHER, OVER),)):
             check(event["seq"]==cursor,"Missing history")
             if stream=="input-log":
                 check(event.get("origin")=="game" and event.get("kind") not in (None,"command"),
-                      "Unexpected input")
+                      ("Unexpected input", event.get("origin"), event.get("kind"), cursor))
             else:
                 kind=event["event"]
                 check(kind not in ("user-input","teleport","death","world"),"Intervention or death")

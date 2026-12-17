@@ -169,6 +169,7 @@ def verify(case, frames, events):
     check(last_ground == Y+base(case) and frames[-1]["position"][2] >= Z+57
           and frames[-1]["tick"]-frames[0]["tick"] <= 2600, "Did not reach the grove in time")
     scouts, pin, cut = [], None, None
+    harvested, verified, converted = [], False, False
     for e in events:
         kind, d = e["type"], e.get("data") or {}
         check(kind not in ("damage_taken", "player_died", "world_left", "disconnected"),
@@ -177,16 +178,29 @@ def verify(case, frames, events):
             nxt = d.get("next") or {}
             if nxt.get("kind") == "scout" and "spruce_log" in (nxt.get("lookFor") or []):
                 scouts.append((e["id"], d["lastPlanSnapshot"]["block"]))
+        # The first log can be made into planks between status polls.
+        # Require both inventory verification and completed conversion
+        # before accepting a new pin. An unpaired second break still fails.
+        if kind == "mission_step_verified" and d.get("tool") == "baritone.mine" and cut:
+            verified = tuple(d.get("observedAt") or []) == cut[1]
+        if kind == "crafting_completed" and verified:
+            converted |= any(v.get("item") == "minecraft:spruce_planks" and v.get("verifiedGain") == 4
+                             for v in d.get("completed", []))
         if kind == "mission_step_started" and d.get("tool") == "baritone.mine":
+            if pin:
+                check(cut and verified and converted, "Unverified previous spruce harvest")
+            cut, verified, converted = None, False, False
             pin = (e["id"], tuple(d.get("observedAt") or []))
             check(pin[1] in logs(case), ("Unrelated mining", pin))
         if kind == "block_mined":
             check(pin and not cut and tuple(d["pos"]) == pin[1], "Unverified or duplicate mining")
+            check(pin[1] not in harvested, "Duplicate spruce position")
             cut = (e["id"], pin[1])
+            harvested.append(cut[1])
     check(cut and scouts and scouts[0][1] == list(at(0, 0, 0))
           and any(i < pin[0] < cut[0] and p[1] < Y and p[2] >= Z+10 for i, p in scouts),
           ("Missing autonomous timber scout or mine", scouts, pin, cut))
-    return dict(case=case, scouts=scouts, log=cut[1], drop=Y-last_ground, ticks=len(frames)-1)
+    return dict(case=case, scouts=scouts, log=cut[1], harvested=harvested, drop=Y-last_ground, ticks=len(frames)-1)
 
 
 def trial(proc, epoch, cancelled, case):
@@ -245,7 +259,8 @@ def trial(proc, epoch, cancelled, case):
             events.append(e)
     emit("history", events=events, frames=len(frames))
     proof = verify(case, frames, events)
-    field.expect(proof["log"], "air")
+    for block in proof["harvested"]:
+        field.expect(block, "air")
     field.server_items("spruce_log", 1)
     return proof
 

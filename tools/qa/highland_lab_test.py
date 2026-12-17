@@ -129,6 +129,19 @@ class Highland(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify("ridge", frames, events)
 
+    def test_new_pin_requires_proven_conversion_of_previous_pickup(self):
+        frames, events = example("ridge")
+        original = events[-1]["data"]["pos"]
+        second = next(q for q in lab.logs("ridge") if tuple(original) != q)
+        more = [dict(id=5, type="mission_step_verified", data=dict(tool="baritone.mine", observedAt=original)),
+                dict(id=6, type="crafting_completed", data=dict(completed=[dict(item="minecraft:spruce_planks", verifiedGain=4)])),
+                dict(id=7, type="mission_step_started", data=dict(tool="baritone.mine", observedAt=second)),
+                dict(id=8, type="block_mined", data=dict(pos=second))]
+        self.assertEqual(len(lab.verify("ridge", frames, events+more)["harvested"]), 2)
+        for i in range(len(more)):
+            with self.assertRaises(RuntimeError):
+                lab.verify("ridge", frames, events+more[:i]+more[i+1:])
+
     def test_requires_decisions_and_pinned_harvest(self):
         frames, events = example("summit")
         for i in range(len(events)):
