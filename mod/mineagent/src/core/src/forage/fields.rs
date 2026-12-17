@@ -340,7 +340,14 @@ impl Forage {
                 continue;
             }
             let mut stands = Vec::new();
-            // Pinned gathering rejects falling drop floors below the player.
+            // Prefer a stable lip to standing on a falling beach. Only the
+            // cardinal neighbours can expose the pinned cap from above.
+            if gravel && w.block(p.down()).is_some_and(|b| b.id == "gravel") {
+                for (dx,dz) in SIDES {
+                    let q = p.offset(dx,1,dz);
+                    if shallow::cap_lip(s,w,p,q) { stands.push(Goal::Block(q)); }
+                }
+            }
             let heights: &[i32] = if !gravel {
                 &[0, -1]
             } else if w.block(p.down()).is_some_and(|b| b.falls) {
@@ -372,6 +379,8 @@ impl Forage {
             let route = path::plan(&ctx, s.feet(), &Goal::Any(stands), 800);
             if safe_route(s, w, &route)
                 && let Some(last) = route.moves.last()
+                && (!gravel || last.to.y != p.y+1 || !w.block(p.down()).is_some_and(|b| b.id=="gravel")
+                    || safe_route(s,w,&path::plan(&ctx,last.to,&Goal::Block(s.feet()),800)))
             {
                 self.last_choice = Some(last.to);
                 return self.last_choice;

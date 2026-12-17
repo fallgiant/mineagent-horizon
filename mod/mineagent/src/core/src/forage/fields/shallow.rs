@@ -52,6 +52,26 @@ fn seam(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     false
 }
 
+// A stack cannot support a normal walk, but progression can harvest
+// its top from a cardinal non-falling lip. Check the whole stack, the
+// one-step pickup and the jump back out, as well as the actual hit ray.
+pub(super) fn cap_lip(s: &Snapshot, w: &dyn BlockView, p: BlockPos, q: BlockPos) -> bool {
+    if q.y != p.y + 1
+        || q.dist_sqr(p) != 2
+        || !landing(s, w, q)
+        || !w.block(p.down()).is_some_and(|b| b.id == "gravel")
+        || !seam(s, w, p)
+        || ![p.up(), p.up().up(), q.up().up()]
+            .into_iter()
+            .all(|r| w.block(r).is_some_and(|b| b.is_air()))
+        || !SIDES.into_iter().all(|(x, z)| dry(w, p.offset(x, 1, z)))
+    {
+        return false;
+    }
+    let eye = q.bottom_center().add(s.eye().sub(s.pos));
+    interact::exposed_hit(w, eye, p).is_some_and(|hit| eye.distance(hit) <= s.block_reach)
+}
+
 // Each tread leaves three cells of clearance to jump back to the
 // preceding one. The previous tread's support is never a mining target.
 fn descent(s: &Snapshot, w: &dyn BlockView, from: BlockPos, dx: i32, dz: i32) -> Option<Move> {
@@ -235,6 +255,36 @@ impl Forage {
                 queue.push_back(to);
             }
         }
+        // Prefer an existing lip to digging a staircase into the bank.
+        // The level flood already proved a reversible, unedited walk.
+        let mut shortest = None;
+        for &(depth, p) in &sources {
+            if depth != 1 || !w.block(p.down()).is_some_and(|b| b.id == "gravel") {
+                continue;
+            }
+            for (dx, dz) in SIDES {
+                let q = p.offset(dx, 1, dz);
+                let Some(walk) = walks.get(&q) else {
+                    continue;
+                };
+                if !cap_lip(s, w, p, q) {
+                    continue;
+                }
+                if walk.is_empty() {
+                    return None;
+                }
+                if self.avoided(q) {
+                    continue;
+                }
+                if shortest.is_none_or(|(n, _, _)| walk.len() < n) {
+                    shortest = Some((walk.len(), p, q));
+                }
+            }
+        }
+        if let Some((_, p, q)) = shortest {
+            self.issue_leg(f, q)?;
+            return Some((p, walks.remove(&q)?));
+        }
         let mut best = None;
         for (depth, p) in sources {
             for (dx, dz) in SIDES {
@@ -362,6 +412,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn near_and_distant_compact_beaches_reach_a_real_cap_gather_without_access_cuts() {
+        for (dx, dz) in SIDES {
+            for distance in [4, 16] {
+                let (mut s, mut w) = fixture();
+                s.block_reach = 4.5;
+                let p = s.feet().offset(dx * distance, -1, dz * distance);
+                for depth in 0..4 {
+                    w.set(p.offset(0, -depth, 0), "gravel");
+                }
+                let mut forage = Forage::default();
+                let q = if distance == 4 {
+                    let (pin, moves) = forage.shallow_gravel(&s, &w).unwrap();
+                    assert_eq!(pin, p);
+                    assert!(moves.iter().all(|m| m.kind == MoveKind::Traverse
+                        && m.breaks.is_empty()
+                        && m.place.is_none()));
+                    moves.last().unwrap().to
+                } else {
+                    forage.gravel_waypoint(&s, &w).unwrap()
+                };
+                assert_eq!(q, p.offset(-dx, 1, -dz));
+                assert!(cap_lip(&s, &w, p, q));
+                s.pos = q.bottom_center();
+                assert!(forage.shallow_gravel(&s, &w).is_none());
+                let args = Json::obj()
+                    .with("goal", "resource")
+                    .with("item", "flint")
+                    .with("pinnedGather", true)
+                    .with("allowBreak", true);
+                let plan = progression::plan(&s, &w, &EventStore::new("lip".into()), &args);
+                let next = plan.get("next").unwrap();
+                assert_eq!(next.get("observedAt"), Some(&Json::from(p.arr())), "{plan}");
+                assert_eq!(next.b("gravelCap"), Some(true), "{plan}");
+                assert_eq!(next.b("noTerrainEdits"), Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_lip_requires_stable_footing_stack_and_return_clearance() {
+        let (mut s, mut w) = fixture();
+        s.block_reach = 4.5;
+        let p = s.feet().offset(16, -1, 0);
+        let q = p.offset(-1, 1, 0);
+        w.set(p, "gravel");
+        w.set(p.down(), "gravel");
+        assert!(cap_lip(&s, &w, p, q));
+        for (cell, id) in [
+            (q.down(), "gravel"),
+            (p.down().down(), "air"),
+            (p.down().down(), "sand"),
+            (p.up(), "water"),
+            (p.up().up(), "leaves"),
+            (q.up().up(), "stone"),
+            (p.offset(0, 0, 1), "water"),
+            (p.offset(0, 1, 1), "lava"),
+        ] {
+            let mut bad = w.clone();
+            bad.set(cell, id);
+            assert!(!cap_lip(&s, &bad, p, q), "{cell:?} {id}");
+        }
+        s.block_reach = 1.;
+        assert!(!cap_lip(&s, &w, p, q));
     }
 
     #[test]
