@@ -526,6 +526,7 @@ struct Trace {
     selected: Option<Act>,
     clicks: Vec<Json>,
     pool: Vec<BlockPos>,
+    opening_swings: u32,
 }
 impl Trace {
     fn click(&mut self, s: &Snapshot, w: &dyn BlockView, r: Rim, act: Act) {
@@ -779,6 +780,7 @@ pub(super) struct Run {
     plug: &'static str,
     owned: Option<BlockPos>,
     cut: Option<u64>,
+    opening_return: Option<u64>,
     trim_sent: Option<u64>,
     ledge_rejected: bool,
     salvaged: bool,
@@ -801,6 +803,8 @@ impl Run {
             .with("started", self.started)
             .with("job", self.jobs.get(self.i).map(|(_, act)| act.describe()))
             .with("selected", self.trace.selected.map(Act::describe))
+            .with("openingSwings", self.trace.opening_swings)
+            .with("openingReturnTick", self.opening_return)
             .with("clicks", self.trace.clicks.clone())
     }
 
@@ -839,6 +843,7 @@ impl Run {
             receipt: None,
             water: None,
             cut: None,
+            opening_return: None,
             trim_sent: None,
             ledge_rejected: false,
             salvaged: false,
@@ -1081,12 +1086,27 @@ impl Run {
         match act {
             Act::Remove(q) if q == r.p(1, 0, 0) => {
                 let src = r.p(2, 0, 0);
-                self.water == Some(src) && source(w, src, true)
-                    && (self.cut.is_some()
-                        || self.owned == Some(q)
-                            && s.tick.saturating_sub(self.progress) < 12
-                            && w.block(q).is_some_and(|b| b.id == self.plug)
-                            && crate::interact::exposed_hit(w, s.eye(), q).is_some())
+                if self.water != Some(src) || !source(w, src, true) {
+                    return false;
+                }
+                if !w.block(q).is_some_and(|b| b.id == self.plug) {
+                    // The cut succeeded. Observe cooling here, even if
+                    // fluid propagation takes longer than a shovel swing.
+                    return self.cut.is_some();
+                }
+                // A visible side ray can leave the plug intact. Return
+                // to the prescribed dry cell before the 40-tick deadline,
+                // keeping the original cut timer and ownership checks.
+                let limit = if s.held().is_some_and(|i| i.short().ends_with("_shovel")) {
+                    6
+                } else {
+                    18
+                };
+                self.owned == Some(q)
+                    && self.opening_return.is_none()
+                    && self.cut.map_or_else(|| s.tick.saturating_sub(self.progress) < 12,
+                        |t| s.tick.saturating_sub(t) < limit)
+                    && crate::interact::exposed_hit(w, s.eye(), q).is_some()
             }
             Act::Place(q, support, "cobblestone") if self.water.is_none()
                 && support == q.down() && s.tick.saturating_sub(self.progress) < 12
@@ -1421,6 +1441,9 @@ impl Run {
                 return Some(pause());
             }
             if !self.bank_cast(s, w, act) && !self.opening_stance(s, w, act) {
+                if self.i == 2 && self.cut.is_some() && matches!(act, Act::Remove(_)) {
+                    self.opening_return.get_or_insert(s.tick);
+                }
                 return Some(walk(stand));
             }
         }
@@ -1475,12 +1498,25 @@ impl Run {
                 if !held(s, tool) {
                     return Some(ready(tool));
                 }
-                if !matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==q) {
-                    let at = q.center();
+                // The opening bucket was poured against the plug's
+                // side. Do not reuse that grazing pick through water when
+                // sneak lowers the eye. Aim inside the top face instead.
+                let oblique = self.i == 2 && s.feet() != stand;
+                if !matches!(s.crosshair, Some(Crosshair::Block{pos, face})
+                    if pos == q && (!oblique || face == [0,1,0]))
+                {
+                    let at = if oblique {
+                        q.bottom_center().add(Vec3::new(0., 0.9, 0.))
+                    } else {
+                        q.center()
+                    };
                     return Some((
                         "player.look".into(),
                         Json::obj().with("x", at.x).with("y", at.y).with("z", at.z),
                     ));
+                }
+                if self.i == 2 {
+                    self.trace.opening_swings += 1;
                 }
                 self.cut.get_or_insert(s.tick);
                 return Some(("edge.break".into(), xyz(q).with("expected", self.plug)));
@@ -2973,6 +3009,48 @@ mod tests {
                 sim.inventory[1].as_mut().unwrap().count -= 1;
                 assert!(run.receipt.as_ref().unwrap().done(&snapshot(&sim), &sim.world));
             }
+        }
+    }
+
+    #[test]
+    fn bucket_side_pick_is_reaimed_and_intact_plug_returns_to_direct_stance() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let plug = r.p(1, 0, 0);
+            let src = r.p(2, 0, 0);
+            sim.pos = r.p(2, 1, -1).bottom_center()
+                .add(Vec3::new(-0.17 * dir.1 as f64, 0., 0.17 * dir.0 as f64));
+            sim.world.set(plug, "dirt");
+            sim.world.set(src, "water");
+            sim.inventory[2] = None;
+            sim.give(3, "bucket", 2);
+            sim.selected = 4;
+            run.i = 2;
+            run.water = Some(src);
+            run.owned = Some(plug);
+            let mut s = snapshot(&sim);
+            s.crosshair = Some(Crosshair::Block { pos: plug, face: [dir.1, 0, -dir.0] });
+            let (look, at) = run.next(&s, &sim.world).unwrap();
+            assert_eq!(look, "player.look");
+            assert!(run.cut.is_none());
+            let aim = Vec3::new(at.f("x").unwrap(), at.f("y").unwrap(), at.f("z").unwrap());
+            (sim.yaw, sim.pitch) = crate::geom::look_angles(s.eye(), aim);
+            assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0, "edge.break");
+            let first = run.cut.unwrap();
+            sim.tick = first + 6;
+            let (tool, args) = run.next(&block_pick(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowWater"), Some(false));
+            assert_eq!(run.opening_return, Some(sim.tick));
+            sim.pos = r.p(1, 1, -1).bottom_center();
+            sim.tick += 8;
+            (sim.yaw, sim.pitch) = crate::geom::look_angles(snapshot(&sim).eye(), plug.center());
+            assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0, "edge.break");
+            assert_eq!(run.cut, Some(first));
+            assert_eq!(run.trace.opening_swings, 2);
+            assert_eq!(run.i, 2);
         }
     }
 
