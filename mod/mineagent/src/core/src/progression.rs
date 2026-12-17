@@ -1576,7 +1576,11 @@ impl<'a> Survey<'a> {
 
     fn usable_meal_log(&self, log: &str) -> bool {
         let boards = planks(log);
-        log.ends_with("_log") && workshop::burn_ticks(&boards) == Some(300)
+        let sticks = short(&self.s.dimension) == "the_nether" && log.ends_with("_stem")
+            && workshop::find_recipe(self.s,"stick").is_some_and(|r| r.fits_2x2()
+                && r.result_count == 4 && r.ingredients.len() == 2
+                && r.ingredients.iter().all(|opts| opts.iter().any(|id| short(id)==boards)));
+        (sticks || log.ends_with("_log") && workshop::burn_ticks(&boards) == Some(300))
             && workshop::find_recipe(self.s, &boards).is_some_and(|r| r.fits_2x2()
                 && r.result_count == 4 && r.ingredients.len() == 1
                 && r.ingredients[0].iter().any(|id| short(id) == log))
@@ -1825,6 +1829,40 @@ impl<'a> Survey<'a> {
         let before = if raw == "chicken" { 0 } else { food_value(raw)?.0 };
         let gain = food_value(cooked)?.0.checked_sub(before)?.max(1);
         (available > 0).then_some(FOOD_RESERVE.saturating_sub(self.nutrition).div_ceil(gain).min(available))
+    }
+
+    // Never send a hungry Nether traveller scouting for Overworld logs.
+    // Stems cannot burn, but their planks make ordinary four-stick batches.
+    fn nether_chicken(&mut self) -> Option<Json> {
+        let s = self.s;
+        if s.count("furnace")==0 || self.tier==0 || !self.can_cast { return None; }
+        if !s.on_ground || s.in_lava || s.on_fire || s.damage_taken>0. || s.hurt_time>0 {
+            return Some(advice("escape","Get clear before cooking a recovery meal.",&[]));
+        }
+        let need = (18 - s.food).div_ceil(6).min(s.count("chicken"));
+        if workshop::choose_fuel(s,"minecraft:chicken",need).is_some() {
+            return Some(self.smelt("chicken","cooked_chicken",need));
+        }
+        if s.count("warped_planks") + s.count("crimson_planks") >= 2 {
+            let step = self.craft("stick",false);
+            if step.s("tool")==Some("crafting.craft") { return Some(step); }
+        }
+        if let Some(source) = self.plank_source(LOGS) {
+            let step = self.craft(&planks(source),false);
+            if step.s("tool")==Some("crafting.craft") { return Some(step); }
+        }
+        if let Some((count,_)) = workshop::rescue_fuel(s) {
+            let mut job = self.smelt_job("chicken","cooked_chicken",count,None);
+            let args = job.get_mut("arguments")?;
+            args.set("netherChicken",true);
+            args.set("freshWorld",true);
+            args.set("creditsRun",true);
+            return Some(job.with("reason","Combine spare fuel for a cooked recovery meal before continuing."));
+        }
+        if s.inventory.iter().take(36).any(Option::is_none) && s.count("stone_axe")+s.count("iron_axe")+s.count("diamond_axe")>0 {
+            return self.adjacent_meal_log();
+        }
+        None
     }
 
     fn provision(&mut self) -> Json {
@@ -3620,6 +3658,15 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         }
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
+    } else if fresh_nether(s, args)
+        && (s.food <= 14 || s.health < 16. && s.food < 18)
+        && survey.nutrition == 0 && s.count("chicken") > 0
+    {
+        if let Some(step)=survey.pantry().or_else(|| survey.nether_chicken()) {
+            ("food",step)
+        } else {
+            ("return",advice("return","No safe local cooking fuel. Return through the known gate to resupply.",&[]))
+        }
     } else if goal == "dragon"
         && (s.food <= 14 || (s.health < 16. && s.food < 18
             && (survey.nutrition > 0
@@ -4350,6 +4397,39 @@ mod tests {
         assert_eq!(go(&s, &w, a.clone()).s("stage"), Some("iron"));
         s.food = 14;
         assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn nether_recovers_with_spare_fuel_or_stem_sticks_without_an_oak_survey() {
+        let mut s=snapshot(&[("chicken",3),("furnace",2),("wooden_pickaxe",1),("stick",1),
+            ("white_wool",1),("diamond_pickaxe",1),("stone_axe",1)]);
+        s.dimension="minecraft:the_nether".into();
+        s.integrated=true;
+        s.food=10;
+        s.health=1.78;
+        let w=GridWorld::flat();
+        let a=mining("dragon").with("freshWorld",true).with("creditsRun",true);
+        let result=go(&s,&w,a.clone());
+        let job=next(&result).get("arguments").unwrap();
+        assert_eq!(job.b("netherChicken"),Some(true),"{result}");
+        assert_eq!(job.i("count"),Some(2));
+        s.inventory[7]=Some(Item::new("cooked_chicken",1));
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("eat"));
+        s.inventory[7]=Some(Item::new("coal",1));
+        assert_eq!(next(&go(&s,&w,a.clone())).get("arguments").unwrap().s("fuel"),Some("minecraft:coal"));
+        s.inventory[7]=None;
+        s.inventory[2]=None;
+        s.inventory[4]=None;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("return"));
+        s.recipes=std::sync::Arc::new(vec![
+            recipe("warped_planks",4,&["warped_stem"],0,0),
+            recipe("stick",4,&["warped_planks","warped_planks"],1,2),
+        ]);
+        for (held,output) in [("warped_stem","minecraft:warped_planks"),("warped_planks","minecraft:stick")] {
+            s.inventory[7]=Some(Item::new(held,2));
+            let report=go(&s,&w,a.clone());
+            assert_eq!(next(&report).s("recipe"),Some(output),"{report}");
+        }
     }
 
     #[test]

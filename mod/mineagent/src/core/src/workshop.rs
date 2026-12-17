@@ -57,7 +57,8 @@ pub fn burn_ticks(id: &str) -> Option<u32> {
         "coal_block" => 16000,
         "dried_kelp_block" => 4000,
         // 26.3 assigns both items cooking/time_dry_plants.
-        "stick" | "leaf_litter" => 100,
+        "stick" | "leaf_litter" | "white_wool" => 100,
+        "wooden_pickaxe" => 200,
         "crimson_planks" | "warped_planks" | "crimson_stem" | "warped_stem" => return None,
         "bamboo" => 50,
         "bamboo_block" | "stripped_bamboo_block" => 300,
@@ -164,6 +165,48 @@ pub(crate) fn mixed_fuel_capacity(s: &Snapshot, input: &str) -> u32 {
     let Some(best) = choose_fuel(s, "minecraft:raw_iron", n) else { return 0 };
     if s.count(&best) * burn_ticks(&best).unwrap_or(0) >= n * 200 { return 0; }
     n
+}
+
+// A Nether expedition can have only fractions of a meal's fuel left.
+// 26.3 cooking/time_wool and time_wood_items_large give 100 and 200
+// ticks respectively. Neither becomes an automatic general-purpose fuel.
+pub(crate) fn rescue_fuel(s: &Snapshot) -> Option<(u32, Vec<(String, u32)>)> {
+    let bag = &s.inventory[..s.inventory.len().min(36)];
+    if !s.integrated || s.creative || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+        || s.food >= 18 || (s.food > 14 && s.health >= 16.) || s.health <= 0.
+        || !s.on_ground || s.hurt_time > 0 || s.damage_taken > 0. || s.on_fire || s.in_lava
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+        || s.inventory.iter().flatten().any(|i| i.short() != "chicken" && crate::inventory::food_value(&i.id).is_some())
+        || !bag.iter().any(Option::is_none)
+        || !bag.iter().flatten().any(|i| i.short()=="furnace")
+        || !bag.iter().flatten().any(|i| matches!(i.short(),"stone_pickaxe"|"iron_pickaxe"|"diamond_pickaxe"|"netherite_pickaxe")
+            && i.durability_left().is_some_and(|uses| uses > 3))
+    { return None; }
+    let held = |id: &str| bag.iter().flatten().filter(|i| i.short()==id).map(|i| i.count).sum::<u32>();
+    let raw = bag.iter().flatten().filter(|i| i.short()=="chicken").map(|i| i.count).max()?;
+    let need = raw.min((18 - s.food).div_ceil(6));
+    let mut fuels = Vec::new();
+    let mut halves = 0;
+    for id in ["stick","leaf_litter","white_wool"] {
+        // Keep complete bed sets. Only take an unmatched white offcut.
+        let mut n = held(id).min(need * 2 - halves);
+        if id == "white_wool" { n = n.min(held(id) % 3); }
+        if n > 0 { fuels.push((normalize(id),n)); halves += n; }
+    }
+    if halves % 2 != 0 {
+        let last = fuels.last_mut()?;
+        last.1 -= 1;
+        if last.1 == 0 { fuels.pop(); }
+    }
+    let mut count = halves / 2;
+    if count < need && s.count("wooden_pickaxe")==1 && bag.iter().flatten()
+        .any(|i| i.short()=="wooden_pickaxe" && i.plain_pick && i.enchantments.is_empty())
+    {
+        fuels.push((normalize("wooden_pickaxe"),1));
+        count += 1;
+    }
+    (count > 0).then_some((count,fuels))
 }
 
 struct MixedBatch {
@@ -780,9 +823,19 @@ impl StationJob {
         if s.count(&input) < count {
             return Err(("insufficient_input".into(), format!("Need at least {count} {input}")));
         }
+        let rescue = if a.b("netherChicken") == Some(true) {
+            let Some((_, fuels)) = rescue_fuel(s).filter(|(n,_)| *n == count
+                && a.b("freshWorld")==Some(true) && a.b("creditsRun")==Some(true)
+                && a.b("privateFurnace")==Some(true) && a.b("cleanupAfter")==Some(true)
+                && input=="minecraft:chicken" && output=="minecraft:cooked_chicken"
+                && a.get("fuel").is_none()) else {
+                return Err(("invalid_fuel".into(), "Nether recovery load is no longer verified".into()));
+            };
+            Some(fuels)
+        } else { None };
         let fuel = match a.s("fuel") {
             Some(f) => Some(normalize(f)),
-            None => choose_fuel(s, &input, count),
+            None => rescue.as_ref().map(|items| items[0].0.clone()).or_else(|| choose_fuel(s, &input, count)),
         };
         let Some(fuel) = fuel else { return Err(("fuel_not_found".into(), "No furnace fuel found in inventory".into())) };
         if s.count(&fuel) == 0 || burn_ticks(&fuel).is_none() {
@@ -794,7 +847,13 @@ impl StationJob {
         j.extract = a.b("cleanupAfter").unwrap_or(true);
         j.break_owned = j.extract;
         j.starting_output = s.count(&output);
-        let fuel = if !j.explicit_fuel && j.private_furnace && j.extract && output == "minecraft:iron_ingot"
+        let fuel = if let Some(boards) = rescue {
+            j.mixed = Some(MixedBatch {
+                remaining: boards.iter().map(|(_,n)| *n).sum(), boards,
+                pending: None, fuel_sent: 0, input_sent: false, output_sent: false,
+            });
+            fuel
+        } else if !j.explicit_fuel && j.private_furnace && j.extract && output == "minecraft:iron_ingot"
             && count <= mixed_fuel_capacity(s, &input)
             && s.count(&fuel) * burn_ticks(&fuel).unwrap_or(0) < count * 200
         {
@@ -1386,6 +1445,9 @@ impl StationJob {
         if batch.remaining == 0 { return Step::Wait; }
         let Some((id, available)) = batch.boards.iter_mut().find(|(_, n)| *n > 0) else { return Step::Wait };
         let Some(slot) = menu.player_slot_with(id) else { return self.abandon_mixed("mixed_fuel_unavailable") };
+        if id == "minecraft:wooden_pickaxe" && !(s.count(id) == 1 && s.inventory.iter().take(36).flatten()
+            .any(|i| i.id == *id && i.plain_pick && i.enchantments.is_empty()))
+        { return self.abandon_mixed("mixed_fuel_changed"); }
         let n = batch.remaining.min(*available).min(menu.slot(slot).unwrap().count);
         if s.count(id) < n { return self.abandon_mixed("mixed_fuel_unavailable"); }
         let Some(c) = transfer(menu, id, n, 1) else { return Step::Wait };
@@ -2381,7 +2443,7 @@ pub(crate) mod tests {
                 Some(Screen::Furnace(p)) => {
                     let idx = inv_index(container, slot);
                     let Some(it) = self.sim.inventory[idx].clone() else { return };
-                    let target = if it.id.starts_with("minecraft:raw_") || matches!(it.short(),"kelp"|"porkchop"|"beef") { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
+                    let target = if it.id.starts_with("minecraft:raw_") || matches!(it.short(),"kelp"|"porkchop"|"beef"|"chicken") { 0 } else if burn_ticks(&it.id).is_some() { 1 } else { return };
                     let f = self.furnaces.get_mut(&p).unwrap();
                     match &mut f.0[target] {
                         None => f.0[target] = Some(it),
@@ -2518,7 +2580,7 @@ pub(crate) mod tests {
                             let input = f.0[0].as_mut().unwrap();
                             let out = if input.id == "minecraft:kelp" {
                                 "minecraft:dried_kelp".to_owned()
-                            } else if matches!(input.short(),"porkchop"|"beef") {
+                            } else if matches!(input.short(),"porkchop"|"beef"|"chicken") {
                                 format!("minecraft:cooked_{}",input.short())
                             } else {
                                 input.id.replace("raw_", "") + "_ingot"
@@ -3779,6 +3841,63 @@ pub(crate) mod tests {
         assert!(ws.emergency(&s));
         let out = ws.tick(&s, &b.sim.world);
         assert!(out.controls.is_none() && out.finished.is_some() && !ws.busy());
+    }
+
+    #[test]
+    fn nether_rescue_cooks_exactly_two_meals_without_losing_the_station() {
+        let mut b=Bench::new();
+        for (slot,(id,n)) in [("furnace",2),("chicken",3),("stick",1),("white_wool",1),
+            ("wooden_pickaxe",1),("diamond_pickaxe",1)].into_iter().enumerate() {
+            b.sim.give(slot,id,n);
+        }
+        let snapshot=|b:&mut Bench| {
+            let mut s=b.snapshot();
+            s.dimension="minecraft:the_nether".into();
+            s.integrated=true;
+            s.food=10;
+            s.health=1.78;
+            s
+        };
+        let s=snapshot(&mut b);
+        let args=Json::obj().with("netherChicken",true).with("input","chicken").with("output","cooked_chicken")
+            .with("freshWorld",true).with("creditsRun",true).with("count",2)
+            .with("privateFurnace",true).with("cleanupAfter",true);
+        assert_eq!(choose_fuel(&s,"minecraft:chicken",2),None);
+        assert_eq!(rescue_fuel(&s).unwrap().0,2);
+        for flag in ["freshWorld","creditsRun","privateFurnace","cleanupAfter"] {
+            assert!(StationJob::smelt(&s,&args.clone().with(flag,false)).is_err());
+        }
+        for fault in ["custom","last_pick","contact","healthy","food","dimension","wool_set"] {
+            let mut bad=s.clone();
+            match fault {
+                "custom"=>bad.inventory[4].as_mut().unwrap().plain_pick=false,
+                "last_pick"=>bad.inventory[5]=None,
+                "contact"=>bad.hurt_time=2,
+                "healthy"=>bad.food=18,
+                "food"=>bad.inventory[6]=Some(Item::new("bread",1)),
+                "dimension"=>bad.dimension="minecraft:overworld".into(),
+                _=>bad.inventory[3].as_mut().unwrap().count=3,
+            }
+            assert!(StationJob::smelt(&bad,&args).is_err(),"{fault}");
+        }
+        let mut ws=Workshop::default();
+        ws.start("job-1","furnace.smelt",&args,&s,&b.sim.world).unwrap();
+        for _ in 0..1200 {
+            let out=ws.tick(&snapshot(&mut b),&b.sim.world);
+            b.step(&out.controls.unwrap_or_default());
+            if let Some((_,ok,r))=out.finished {
+                assert!(ok,"{r}");
+                let done=snapshot(&mut b);
+                for (id,n) in [("furnace",2),("chicken",1),("cooked_chicken",2),("stick",0),
+                    ("white_wool",0),("wooden_pickaxe",0),("diamond_pickaxe",1)] {
+                    assert_eq!(done.count(id),n,"{id}");
+                }
+                assert_eq!(b.opened,1);
+                assert!(b.stations.is_empty());
+                return;
+            }
+        }
+        panic!("recovery batch did not finish");
     }
 
     #[test]
