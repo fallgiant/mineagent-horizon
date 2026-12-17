@@ -184,7 +184,11 @@ impl Probe {
         }
         let mut arrival = s.clone();
         arrival.pos = base.bottom_center();
-        super::vertical::up(&arrival, w, None).is_some()
+        // No target lets the normal pillar stop at any side gallery.
+        // Put the target beyond our block budget so that only the open
+        // surface check (Y >= 48 and five clear cells) can finish the proof.
+        let beyond = base.offset(0, PILLAR as i32 + 1, 0);
+        super::vertical::up(&arrival, w, Some(beyond)).is_some()
     }
 
     pub(super) fn leg(
@@ -833,6 +837,11 @@ mod tests {
     fn wet_first_shaft_does_not_spend_the_probe_on_a_dry_landing() {
         let (mut s, mut w, trail, stage) = shaft_mine();
         let mut p = Probe::default();
+        // A single adjacent shelf provides a step-off but no ascent
+        // out of the mine. It must not hide the blocked column above.
+        w.set(s.feet().offset(1, 1, 0), "air");
+        w.set(s.feet().offset(1, 2, 0), "air");
+        assert!(super::super::vertical::up(&s, &w, None).is_some());
         w.set(BlockPos::new(0, 51, 0), "gravel");
         w.set(BlockPos::new(0, 62, 0), "water");
         for _ in 0..2 {
