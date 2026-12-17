@@ -5950,6 +5950,7 @@ mod tests {
         start(&mut b, &s, &w, stage.clone());
         let mut c = b.campaign.take().unwrap();
         c.lake_legs = 2;
+        c.last = Json::obj();
         let water = Json::obj().with("kind", "scout").with("seekLake", true)
             .with("lookFor", vec!["water"]);
         for _ in 0..=LakeRecovery::LIMIT { c.lake_recovery.revisit(s.feet(), &s); }
