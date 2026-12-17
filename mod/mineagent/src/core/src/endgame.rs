@@ -3626,6 +3626,15 @@ impl Endgame {
                 let shift = retries % seen.len();
                 seen.rotate_left(shift);
             }
+            if retries == 0 && let Some(door) = self.doors.fresh_exit(s)
+                && let Some((q,step)) = self.gallery.open_span(s,w,door,&seen)
+            {
+                self.doors.remember_visible(s,w);
+                self.visit(f);
+                self.visit(q);
+                self.remember_wings(alternatives,q);
+                return Some(step);
+            }
             if let Some(step) = self.doors.approach(s,w) {
                 // Crossing this threshold may hide every other exit.
                 self.remember_wings(alternatives, f);

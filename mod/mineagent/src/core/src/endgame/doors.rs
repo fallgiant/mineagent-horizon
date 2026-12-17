@@ -383,9 +383,30 @@ impl Doors {
         self.align_threshold(s,w)
     }
 
+    // Stepping out of an iron door often reveals an open room and a
+    // closer side door. Check the open span once before paying for another
+    // threshold. A click alone, an old arrival or a walk back cannot arm it.
+    pub(super) fn fresh_exit(&self, s:&Snapshot) -> Option<BlockPos> {
+        let (door,exit,tick)=self.arrival?;
+        let f=s.feet();
+        if self.attempt.is_some() || self.crossing.is_some() || f.y!=exit.y
+            || f.dist_sqr(exit)>2 || s.tick.checked_sub(tick)? > 30
+            || !self.passages.iter().any(|&(d,e,returned)|d==door && e==exit && returned.is_none())
+        {return None;}
+        Some(door)
+    }
+
+    pub(super) fn remember_visible(&mut self,s:&Snapshot,w:&dyn BlockView) {
+        let _ = self.scan_approaches(s,w,true);
+    }
+
     // A familiar floor is not a visited doorway. Approach the exact
     // operating stance only if both the door and stance have been seen.
     pub(super) fn approach(&mut self, s:&Snapshot, w:&dyn BlockView) -> Option<Step> {
+        self.scan_approaches(s,w,false)
+    }
+
+    fn scan_approaches(&mut self, s:&Snapshot,w:&dyn BlockView, remember_only:bool) -> Option<Step> {
         let f = s.feet();
         if !footing(w,f.down()) || s.using_item || s.screen_open || s.menu.is_some()
             || self.attempt.is_some() {return None;}
@@ -442,6 +463,7 @@ impl Doors {
                 }
             }
         }
+        if remember_only {return None;}
         choices.sort_unstable();
         for (lookout,_,door,click) in choices.into_iter().take(2) {
             if let Some(step)=checked_leg(s,w,click,false,|r| r.moves.len()<=10 && r.moves.iter().all(|m|
@@ -584,6 +606,43 @@ mod tests {
         let p = s.feet().offset(2, 0, 0);
         door(&mut w, p, kind, false);
         (s, w, p)
+    }
+
+    #[test]
+    fn witnessed_exit_checks_an_open_level_gallery_before_the_side_door() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut s=Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5)).snapshot();
+            s.tick=70;
+            let f=s.feet();
+            let side=f.offset(-4*dz,0,4*dx);
+            let entry=f.offset(-dx,0,-dz);
+            let end=f.offset(10*dx,0,10*dz);
+            let mut w=GridWorld::flat();
+            for i in 0..=10 {
+                w.set(f.offset(i*dx,-1,i*dz),"stone_bricks");
+            }
+            for i in 0..=5 {
+                w.set(f.offset(-i*dz,-1,i*dx),"mossy_stone_bricks");
+            }
+            for (q,half) in [(side,"lower"),(side.up(),"upper")] {
+                w.set(q,&format!("minecraft:oak_door[facing={},half={half},hinge=left,open=false,powered=false]",face(-dz,dx)));
+            }
+            let mut policy=Endgame{sight_corridor:true,..Default::default()};
+            policy.doors.arrival=Some((entry,f,60));
+            assert_eq!(policy.doors.fresh_exit(&s),None,"no physical crossing");
+            policy.doors.crossed(entry,f,60);
+            let (tool,args)=policy.sight_room(&s,&w,false).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.b("openGallery"),Some(true));
+            assert_eq!(args.i("x"),Some(end.x as i64));
+            assert_eq!(args.i("z"),Some(end.z as i64));
+            assert_eq!(args.b("allowPlace"),Some(false));
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert_eq!(policy.doors.entrances.len(),1,"keep the side entrance");
+            assert_eq!(policy.gallery.report().i("openExits"),Some(1));
+            s.tick=91;
+            assert_eq!(policy.doors.fresh_exit(&s),None,"expired crossing");
+        }
     }
 
     #[test]

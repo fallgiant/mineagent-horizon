@@ -100,6 +100,7 @@ pub(super) struct Trail {
     cut_short: bool,
     last_fork: Option<usize>,
     fork_turns: usize,
+    open_exits: Vec<BlockPos>,
 }
 
 impl Trail {
@@ -144,6 +145,67 @@ impl Trail {
             .iter()
             .rev()
             .any(|q| q.y == p.y && q.dist_sqr(p) <= 4)
+    }
+
+    // A short side door should not always win over a broad gallery.
+    // Require another observed patch near the destination and continuous
+    // level masonry. Unseen or disconnected floor beyond a broken wall
+    // cannot justify a detour, jump, or a route through the last doorway.
+    pub(super) fn open_span(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        door: BlockPos,
+        seen: &[(u8, std::cmp::Reverse<i64>, BlockPos)],
+    ) -> Option<(BlockPos, Step)> {
+        let f = s.feet();
+        if self.open_exits.len() >= 16
+            || self.open_exits.contains(&door)
+            || s.hurt_time > 0
+            || s.health < 12.
+            || s.using_item
+            || s.screen_open
+            || s.menu.is_some()
+        {
+            return None;
+        }
+        let mut tried = 0;
+        for &(priority, _, q) in seen.iter().take(16) {
+            if priority != 1
+                || q.y != f.y
+                || f.dist_sqr(q) < 49
+                || self.walked_near(q)
+                || q.dist_sqr(door) <= f.dist_sqr(door)
+                || !seen.iter().any(|&(v, _, p)| {
+                    v == 1 && p.y == q.y && (1..=8).contains(&p.dist_sqr(q)) && p.dist_sqr(f) >= 25
+                })
+            {
+                continue;
+            }
+            tried += 1;
+            if let Some((tool, args)) = checked_leg(s, w, q, false, |r| {
+                r.moves.len() <= 15
+                    && !runs_into_pack(s, w, r)
+                    && r.moves.iter().all(|m| {
+                        m.to.y == f.y
+                            && m.to != door
+                            && Endgame::room_cue(w, m.to) == Some(1)
+                            && w.block(m.to).is_some_and(|b| !b.id.ends_with("_door"))
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.fuse_lit || e.targeting_me)
+                                    && e.pos.distance_sqr(m.to.center()) < 49.
+                            })
+                    })
+            }) {
+                self.open_exits.push(door);
+                return Some((q, (tool, args.with("openGallery", true))));
+            }
+            if tried >= 2 {
+                break;
+            }
+        }
+        None
     }
 
     // An open hall can provide a new visible floor on every leg, starving
@@ -196,6 +258,7 @@ impl Trail {
         Json::obj()
             .with("treads", self.floors.len())
             .with("forkTurns", self.fork_turns)
+            .with("openExits", self.open_exits.len())
             .with("surveyed", self.surveyed.len())
             .with("regions", self.regions.len())
             .with("failedSurveys", self.failed.map_or(0, |(_, _, n)| n))
@@ -1031,6 +1094,43 @@ mod tests {
         assert_eq!(trail.due_fork(&branches, at, next, 7), None);
         assert_eq!(trail.due_fork(&branches, at, next, 8), Some(0));
         assert_eq!(trail.due_fork(&branches, at, at.offset(4, 0, 0), 8), None);
+    }
+
+    #[test]
+    fn open_span_requires_two_seen_tiles_safe_masonry_and_a_new_exit() {
+        let f = BlockPos::new(0, 64, 0);
+        let s = Snapshot {
+            on_ground: true,
+            pos: f.bottom_center(),
+            health: 20.,
+            ..Default::default()
+        };
+        let door = f.offset(-1, 0, 0);
+        let mut w = GridWorld::flat();
+        for x in 0..=10 {
+            w.set(f.offset(x, -1, 0), "stone_bricks");
+        }
+        let visible = [10, 9].map(|x| (1, std::cmp::Reverse(i64::from(x * x)), f.offset(x, 0, 0)));
+        let mut trail = Trail::default();
+        assert!(trail.open_span(&s, &w, door, &visible[..1]).is_none());
+        for bad in ["water", "lava", "stone"] {
+            w.set(f.offset(4, -1, 0), bad);
+            assert!(trail.open_span(&s, &w, door, &visible).is_none(), "{bad}");
+        }
+        w.set(f.offset(4, -1, 0), "stone_bricks");
+        let mut threat = s.clone();
+        threat.entities.push(crate::snapshot::EntityInfo {
+            hostile: true,
+            alive: true,
+            pos: f.offset(6, 0, 0).center(),
+            ..Default::default()
+        });
+        assert!(trail.open_span(&threat, &w, door, &visible).is_none());
+        assert!(trail.open_span(&s, &w, door, &visible).is_some());
+        assert!(
+            trail.open_span(&s, &w, door, &visible).is_none(),
+            "already checked this door"
+        );
     }
 
     #[test]
