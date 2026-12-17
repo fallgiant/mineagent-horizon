@@ -259,6 +259,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, shore: Shore) -> Op
 pub(super) struct Memory {
     lava: Totals,
     lake_sample: Option<(u64, BlockPos, bool)>,
+    limited_cast: Option<(u64, BlockPos)>,
     water: Totals,
     old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
@@ -428,6 +429,29 @@ fn lava_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) 
     local + 18. * (span + remaining - margin).clamp(0., 32.)
 }
 
+// High ridges can spend the distant survey budget tracing air columns
+// down to the valley. After a truncated cast scan, favor a contour or
+// gentle descent toward recently walked ground. Never score a block by
+// hidden fluid data or reward descending below the known local floor.
+// The cap matches one obstructed outlook, so a fresh lane still wins
+// over backtracking to the valley. A necessary climb stays eligible.
+fn ridge_cost(origin: BlockPos, end: BlockPos, trail: &VecDeque<BlockPos>) -> f64 {
+    if origin.y < 48 || end.y < 48 {
+        return 0.;
+    }
+    let low = trail.iter()
+        .filter(|p| p.y >= 48 && origin.dist_sqr(**p) <= 80 * 80)
+        .map(|p| p.y)
+        .min().unwrap_or(origin.y);
+    if low >= origin.y {
+        return 0.;
+    }
+    // Four blocks down covers half the local eight-layer profile.
+    // Keep a gradient even on taller ridges. Never prefer a pit.
+    let floor = low.max(origin.y - 4);
+    6. * f64::from((end.y - floor).abs().min(8))
+}
+
 // A long surface loop can return after the local 64-step trail has
 // expired. Retain sparse, actual departure positions, never proposed
 // destinations. Nothing here can authorize a move or suppress a real bank.
@@ -526,8 +550,10 @@ impl Speedcast {
         let planner = &mut self.survey.mining_frontier;
         if s.count("water_bucket") > 0 {
             let old = self.survey.old_lanes.nearby(s.tick, s.feet());
+            let limited = self.survey.limited_cast == Some((s.tick, s.feet()));
             let result = planner.view_frontier(&terrain, w, heading, span, exit,
-                Some((&|from,p,trail| lava_coverage(from,p,trail) + old_lane_cost(from,p,&old),
+                Some((&|from,p,trail| lava_coverage(from,p,trail) + old_lane_cost(from,p,&old)
+                    + if limited { ridge_cost(from,p,trail) } else { 0. },
                     Some(outlook))));
             if result.is_some() {
                 self.survey.old_lanes.record(s.tick, s.feet());
@@ -688,6 +714,7 @@ impl Speedcast {
 
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
         self.survey.lake_sample = None;
+        self.survey.limited_cast = None;
         let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
             if water { self.survey.water.skip(s, "not_ready"); }
@@ -728,9 +755,10 @@ impl Speedcast {
             && igniter(s).is_some())
         .then_some(&memory.sightings);
         let log = if water { &mut memory.water } else { &mut memory.lava };
-        let (route, empty) = survey(s, w, &memory.failed, purpose, recalled, log);
+        let (route, empty, limited) = survey(s, w, &memory.failed, purpose, recalled, log);
         if !water {
             memory.lake_sample = Some((s.tick, s.feet(), empty));
+            if limited { memory.limited_cast = Some((s.tick, s.feet())); }
         }
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
@@ -895,7 +923,7 @@ fn survey(
     purpose: Purpose,
     recalled: Option<&VecDeque<Sighting>>,
     log: &mut Totals,
-) -> (Option<(BlockPos, BlockPos)>, bool) {
+) -> (Option<(BlockPos, BlockPos)>, bool, bool) {
     let water = purpose == Purpose::FillBucket;
     let w = &Survey::new(world, LIMIT);
     let mut stats = Scan::default();
@@ -903,7 +931,7 @@ fn survey(
         // Report the actual small local sample, never a horizon sweep.
         stats.reads = w.seen.borrow().len();
         log.finish(s, purpose, &stats, None);
-        return (None, false);
+        return (None, false, false);
     }
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let (mut nearby, level) = leads(s, w, water);
@@ -969,7 +997,9 @@ fn survey(
     stats.denied = w.denied.get();
     stats.missing = w.missing.get();
     log.finish(s, purpose, &stats, result);
-    (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0)
+    let limited = purpose == Purpose::CastFrame && stats.horizon && stats.horizon_cut
+        && !stats.denied && result.is_none() && stats.visible == 0;
+    (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0, limited)
 }
 
 type SightCheck = fn(&Snapshot, &dyn BlockView, BlockPos) -> bool;
@@ -1702,6 +1732,37 @@ mod tests {
             lava_coverage(origin, along, &trail),
             overlap(origin, along, &trail)
         );
+    }
+
+    #[test]
+    fn limited_cast_prefers_known_lower_ground_without_penalizing_fresh_plateaus() {
+        let high = BlockPos::new(0, 82, 0);
+        for (x, z) in DIR {
+            let down = high.offset(16*x, -3, 16*z);
+            let level = high.offset(16*x, 0, 16*z);
+            let up = high.offset(16*x, 3, 16*z);
+            let mut trail = VecDeque::from([high, high.offset(0, -40, 0), high.offset(90, -8, 0)]);
+            assert_eq!(ridge_cost(high, up, &trail), 0.);
+            trail.push_back(high.offset(-32*x, -3, -32*z));
+            assert_eq!(ridge_cost(high, down, &trail), 0.);
+            assert!(ridge_cost(high, level, &trail) < ridge_cost(high, up, &trail));
+            assert!(ridge_cost(high, down.down(), &trail) > 0.);
+            assert!(ridge_cost(high, up.up(), &trail) <= 48.);
+        }
+    }
+
+    #[test]
+    fn limited_cast_applies_only_at_a_truncated_survey_origin() {
+        let sim = prep();
+        let mut policy = Speedcast::default();
+        let mut s = sim.snapshot();
+        assert!(policy.approach_bank(&s, &sim.world).is_none());
+        assert!(policy.survey.limited_cast.is_none());
+        s.pos.y = 90.;
+        assert!(policy.approach_bank(&s, &sim.world).is_none());
+        assert_eq!(policy.survey.limited_cast, Some((s.tick, s.feet())));
+        assert!(policy.approach_bank(&s, &sim.world).is_none());
+        assert!(policy.survey.limited_cast.is_none(), "throttled sample retained an old ranking");
     }
 
     #[test]
