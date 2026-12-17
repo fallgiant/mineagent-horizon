@@ -57,9 +57,10 @@ def limits(group):
     require(period > 0 and quota == 4 * period, f"Unsafe {SLICE} CPU limit")
 
 
-def pressure(path, *, running_with_reserve=False):
+def pressure(path, *, running_with_reserve=False, ample=False):
     rows = {row.split()[0]: dict(item.split("=") for item in row.split()[1:])
             for row in path.read_text().splitlines()}
+    quiet = True
     for key, cap in (("some", 5), ("full", 2)):
         value = float(rows[key]["avg10"])
         if running_with_reserve:
@@ -68,10 +69,16 @@ def pressure(path, *, running_with_reserve=False):
             avg = float(rows[key]["avg60"])
             # A decaying minute average alone can outlast the stall.
             # Keep the acute cap and reject sustained current pressure.
-            require(math.isfinite(avg) and avg >= 0 and (avg < cap or value < cap),
+            # With 12 GiB available and negligible QA stalls, a host-only
+            # burst can span a minute. Still stop on acute or long pressure.
+            long_avg = float(rows[key]["avg300"]) if ample else cap
+            require(math.isfinite(long_avg) and long_avg >= 0, "Invalid long pressure")
+            require(math.isfinite(avg) and avg >= 0 and (avg < cap or value < cap or long_avg < cap),
                     f"Sustained memory pressure at {path}: {key} {avg}%")
             cap *= 2.5
         require(math.isfinite(value) and 0 <= value < cap, f"Memory pressure at {path}: {key} {value}%")
+        quiet &= value < 0.1
+    return quiet
 
 
 def working_set(group):

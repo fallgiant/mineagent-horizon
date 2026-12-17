@@ -223,11 +223,12 @@ def resources(admit=False):
         check(bounded.allocation(group / unit)[1] == 1, "Need one isolated client lane")
         bounded.admission(group, bounded.job_limit(group / unit, bounded.limits(group)), unit)
     else:
-        bounded.pressure(group/"memory.pressure")
+        quiet = bounded.pressure(group/"memory.pressure")
         free = next(int(r.split()[1]) for r in (proc/"meminfo").read_text().splitlines()
                     if r.startswith("MemAvailable:"))
         check(free >= 4096*1024, "Host memory reserve reached")
-        bounded.pressure(proc/"pressure/memory", running_with_reserve=free >= 8192*1024)
+        bounded.pressure(proc/"pressure/memory", running_with_reserve=free >= 8192*1024,
+                         ample=quiet and free >= 12288*1024)
     check(shutil.disk_usage(credits.LAB_ROOT).free >= 4096*bounded.MIB
           and shutil.disk_usage("/tmp").free >= 256*bounded.MIB, "Low disk space")
 

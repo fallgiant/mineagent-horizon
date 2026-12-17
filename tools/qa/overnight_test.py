@@ -51,6 +51,23 @@ class HostPressure(unittest.TestCase):
                 self.assertRaises(RuntimeError, o.bounded.pressure, path, running_with_reserve=True)
 
 
+    def test_quiet_group_and_large_reserve_survive_only_short_host_bursts(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = o.Path(root)/"memory"
+            def report(now, long):
+                path.write_text(f"some avg10={now} avg60=3 avg300=1\nfull avg10={now} avg60=2.27 avg300={long}\n")
+            report(0.01, 0.1)
+            self.assertTrue(o.bounded.pressure(path))
+            report(0.1, 0.1)
+            self.assertFalse(o.bounded.pressure(path))
+            report(4.11, 0.63)
+            self.assertRaises(RuntimeError, o.bounded.pressure, path, running_with_reserve=True)
+            o.bounded.pressure(path, running_with_reserve=True, ample=True)
+            for now, long in [(5, 0.63), (3, 2), (3, "nan")]:
+                report(now, long)
+                self.assertRaises(RuntimeError, o.bounded.pressure, path, running_with_reserve=True, ample=True)
+
+
 class Stall(unittest.TestCase):
     def test_idle_iron_reoffers_and_distant_livestock(self):
         goal = dict(kind="scout", lookFor=["iron_ore", "deepslate_iron_ore"], nearbyMatches=0)
