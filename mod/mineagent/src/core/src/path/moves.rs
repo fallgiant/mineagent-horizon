@@ -155,6 +155,10 @@ impl<'a> PathContext<'a> {
     /// INF otherwise. Refuses breaks that would release lava/water into the path or drop a
     /// falling column on the player.
     pub fn clear_cost(&self, p: BlockPos) -> f64 {
+        self.cut_cost(p, false)
+    }
+
+    fn cut_cost(&self, p: BlockPos, sand_removed_first: bool) -> f64 {
         let Some(b) = self.get(p) else { return INF };
         if b.passable() && (self.allow_water || !b.is_water()) {
             return 0.0;
@@ -173,7 +177,7 @@ impl<'a> PathContext<'a> {
         }
         // No move may rely on clearing an unstable column blindly.
         // Clearing the upper block first is still allowed.
-        if self.get(p.up()).is_some_and(|b| b.falls) { return INF; }
+        if !sand_removed_first && self.get(p.up()).is_some_and(|b| b.falls) { return INF; }
         let Some(ticks) = (self.break_ticks)(&b) else { return INF };
         ticks + cost::BREAK_ADDITIONAL
     }
@@ -458,10 +462,43 @@ impl<'a> PathContext<'a> {
         }
     }
 
+    // Pinned dune stairs list every cut from the exposed top down. The
+    // executor attacks only the first uncleared cell, then revalidates
+    // before each swing. Never relax the cost of that first cut or of
+    // any terrain edit considered by the route planner.
+    fn ordered_sand_stair(&self, m: &Move) -> bool {
+        if m.kind != MoveKind::Descend || m.from.y != m.to.y + 1
+            || m.from.x.abs_diff(m.to.x) + m.from.z.abs_diff(m.to.z) != 1
+            || !(2..=7).contains(&m.breaks.len()) || m.place.is_some() || self.allow_water
+            || !crate::forage::supported(self.world, m.to.down()) || !crate::forage::safe(self.world, m.from)
+        {
+            return false;
+        }
+        let mut sand_above = false;
+        let mut pending = false;
+        for (i, &p) in m.breaks.iter().enumerate() {
+            if p != m.to.offset(0, (m.breaks.len() - 1 - i) as i32, 0) { return false; }
+            let Some(b) = self.get(p) else { return false; };
+            if b.is_air() {
+                if pending { return false; }
+                continue;
+            }
+            if !matches!(b.id.as_str(), "sand" | "red_sand" | "sandstone" | "red_sandstone")
+                || b.avoid_break || self.cut_cost(p, sand_above) >= INF
+            { return false; }
+            pending = true;
+            sand_above = matches!(b.id.as_str(), "sand" | "red_sand");
+        }
+        true
+    }
+
     /// Recheck the swept cells of the next move against current world data.
     /// Newly appeared blocks must trigger a new plan, never an implicit dig.
     pub(super) fn valid_step(&self, m: &Move) -> bool {
-        let clear = |p| self.occupiable(p) || (m.breaks.contains(&p) && self.clear_cost(p) < INF);
+        let sand_stair = m.kind == MoveKind::Descend && m.breaks.len() >= 2
+            && (m.breaks.len() > 3 || m.breaks.iter().any(|&p| self.get(p).is_some_and(|b| b.falls)));
+        if sand_stair && !self.ordered_sand_stair(m) { return false; }
+        let clear = |p| self.occupiable(p) || (m.breaks.contains(&p) && (sand_stair || self.clear_cost(p) < INF));
         let supports = |p| self.standable(p) || (m.place == Some(p) && self.placeable(p));
         if !clear(m.to) || !clear(m.to.up()) { return false; }
         let floor = m.to.down();
@@ -566,5 +603,49 @@ impl<'a> PathContext<'a> {
 
     pub fn fluid_at(&self, p: BlockPos) -> Fluid {
         self.get(p).map(|b| b.fluid).unwrap_or(Fluid::None)
+    }
+}
+
+#[cfg(test)]
+mod sand_stair_tests {
+    use super::*;
+    use crate::sim::GridWorld;
+
+    #[test]
+    fn only_a_supported_top_down_sand_cut_can_precede_a_descent() {
+        let mut w = GridWorld::flat();
+        let from = BlockPos::new(0,64,0);
+        let to = from.offset(1,-1,0);
+        let mut m = Move { from, to, kind: MoveKind::Descend, cost: 1., place: None,
+            sprint: false, breaks: vec![to.up(), to] };
+        let valid = |w: &GridWorld, m: &Move, protected: bool| {
+            let mut ctx = PathContext::new(w, &|_| Some(1.));
+            ctx.allow_water = false;
+            if protected { ctx.no_break.push(Region::new(to, to)); }
+            ctx.valid_step(m)
+        };
+        for h in [1, 6] {
+            m.breaks = (0..=h).rev().map(|y|to.offset(0,y,0)).collect();
+            for &p in &m.breaks {
+                w.set(p, if p.y <= to.y + h - 4 { "sandstone" } else { "sand" });
+            }
+            let top = m.breaks[0];
+            assert_eq!(PathContext::new(&w,&|_| Some(1.)).clear_cost(top.down()), INF);
+            assert!(!valid(&w,&m,true));
+            m.breaks.reverse();
+            assert!(!valid(&w,&m,false));
+            m.breaks.reverse();
+            for (p,id) in [(top.up(),"sand"),(to.offset(0,0,1),"water"),(to.down(),"air")] {
+                let mut changed = w.clone();
+                changed.set(p,id);
+                assert!(!valid(&changed,&m,false));
+            }
+            for &p in &m.breaks {
+                assert!(valid(&w,&m,false));
+                assert!(!w.block(p.up()).unwrap().falls);
+                w.set(p,"air");
+            }
+            assert!(valid(&w,&m,false));
+        }
     }
 }

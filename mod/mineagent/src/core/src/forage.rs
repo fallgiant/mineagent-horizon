@@ -98,7 +98,7 @@ fn sand(id: &str) -> bool {
 // A dune may be several layers thick. Follow the whole vertical load path
 // to a known solid base. Never assume a suspended sheet is safe merely
 // because the game has not yet processed a neighboring block update.
-fn supported(w: &dyn BlockView, floor: BlockPos) -> bool {
+pub(crate) fn supported(w: &dyn BlockView, floor: BlockPos) -> bool {
     const MAX_SAND: i32 = 12;
     for depth in 0..=MAX_SAND {
         let q = floor.offset(0, -depth, 0);
