@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-141ddc2e52f3` with bridge SHA-256 `c40f2db1992e38e30d82b98c1868b9deafd03d168367b57e26d9acb5479330bc`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-0c333a098ba3` with bridge SHA-256 `90a24ec4572adc0709c51d4282e734e9706cf37cd7f6924d0ce8e0ec2e9f4441`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [quarter-turn rerun](results/dec17/edge_cast27.jsonl) on `0c333a098ba3` passed in 45.007 seconds after synchronizing the two observations. The original failed audit is retained. All four orientations now have at least one verified Nether entry. The [uneven-bank run](results/dec17/edge_cast26.jsonl) took 47.502 seconds with both cuts and all 22 protected cells verified. These tests supply gear and a lake. They do not measure the probability of locating one in fresh survival.
 
 The [first isolated approach](results/dec17/oak_start3.jsonl) failed on an inventory screen. The [settled inventory replay](results/dec17/oak_start4.jsonl) on `0c333a098ba3` accounted for all twelve boards including crafting expenses and completed the wooden pick in 576 ticks.
 
