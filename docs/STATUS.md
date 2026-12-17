@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [first isolated approach](results/dec17/oak_start3.jsonl) failed on an inventory screen. The [settled inventory replay](results/dec17/oak_start4.jsonl) on `0c333a098ba3` accounted for all twelve boards including crafting expenses and completed the wooden pick in 576 ticks.
+
+The same build entered the Nether in all four supplied fan orientations. Three audits passed at [43.236](results/dec17/edge_cast22.jsonl), [43.821](results/dec17/edge_cast24.jsonl) and [45.552 seconds](results/dec17/edge_cast25.jsonl). The [quarter turn](results/dec17/edge_cast23.jsonl) failed independent source and bucket verification. None count toward the fresh survival streak.
+
 The [first fan shortcut](results/dec17/edge_cast17.jsonl) left the dirt plug intact. On `31aa262796e4` the [fan retry](results/dec17/edge_cast19.jsonl) entered the Nether in 49.947 seconds and the [grade retry](results/dec17/edge_cast20.jsonl) in 46.529 seconds. The fan opening saved nine ticks but the later bucket route took longer. On `396c39931f45` the [next fan trial](results/dec17/edge_cast21.jsonl) converted the plug to cobblestone. I stopped that failed trial once the controller had abandoned the site.
 
 The [tall grass contact](results/dec17/oak_start1.jsonl) replay on `31aa262796e4` verified three logs and boards in 283 ticks. The [spawn approach](results/dec17/oak_start2.jsonl) timed out after 90 seconds with competing trees beyond the test platform.
