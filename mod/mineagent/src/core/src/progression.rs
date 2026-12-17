@@ -5239,7 +5239,9 @@ mod tests {
         let a = mining("dragon").with("surveyLakes", true).with("fastStart", true)
             .with("freshWorld", true).with("creditsRun", true).with("allowPlace", true);
         let meal = go(&s, &w, a.clone());
+        assert_eq!(meal.s("stage"), Some("food"), "{meal}");
         assert_eq!(next(&meal).s("tool"), Some("player.eat"), "{meal}");
+        assert_ne!(next(&meal).b("departureSupply"), Some(true));
         for fault in ["ingot", "bucket", "meal", "expired"] {
             let mut other = s.clone();
             let mut args = a.clone();
@@ -5250,7 +5252,20 @@ mod tests {
                 _ => args.set("surveyLakes", false),
             }
             let step = go(&other, &w, args);
-            assert_ne!(next(&step).s("tool"), Some("player.eat"), "{fault}: {step}");
+            if fault == "expired" {
+                // The independent mining supply policy can eat at fifteen
+                // too. Its receipt must still belong to the iron trip.
+                assert_eq!(step.s("stage"), Some("iron"), "{step}");
+                assert_eq!(next(&step).b("departureSupply"), Some(true));
+                assert_eq!(next(&step).s("tool"), Some("player.eat"));
+                other.food = 20;
+                other.inventory[12] = None;
+                let resumed = go(&other, &w, a.clone().with("surveyLakes", false));
+                assert_eq!(resumed.s("stage"), Some("iron"), "{resumed}");
+                assert_ne!(next(&resumed).b("seekLake"), Some(true));
+            } else {
+                assert_ne!(next(&step).s("tool"), Some("player.eat"), "{fault}: {step}");
+            }
         }
         s.food = 20;
         s.inventory[12] = None;
