@@ -61,6 +61,7 @@ pub(super) struct Probe {
     attempted: Option<(BlockPos, u64)>,
     failed_steps: Option<(BlockPos, Option<BlockPos>, u64)>,
     returned_to_stair: bool,
+    witnessed_exit: Option<[BlockPos; 3]>,
 }
 
 fn authorized(stage: &Json) -> bool {
@@ -637,6 +638,9 @@ impl Probe {
             return None;
         }
         self.rejoining = true;
+        // All three were grounded no-return observations on the climb.
+        // A continuous descent can skip the middle grounded sample.
+        self.witnessed_exit = Some([base, mid, top]);
         self.decision = "revisit_new_stair";
         Some(vec![down, last])
     }
@@ -971,7 +975,7 @@ impl Probe {
             if extend {
                 let remaining = (deep_meal::LONG_GALLERY - self.flat) as usize * FLIGHT as usize;
                 let departure = self.columns.get(..=self.exit_len)?;
-                if !trail.gallery_spine(s, w, departure, remaining) {
+                if !trail.gallery_spine(s, w, departure, remaining, self.witnessed_exit) {
                     return None;
                 }
             }
@@ -2047,6 +2051,15 @@ mod tests {
 
     #[test]
     fn recovered_pocket_surveys_straight_and_replays_every_tread_back_to_the_exit() {
+        recovered_pocket(false);
+    }
+
+    #[test]
+    fn airborne_rejoin_requires_the_exact_witnessed_stair_at_the_gallery_mouth() {
+        recovered_pocket(true);
+    }
+
+    fn recovered_pocket(airborne: bool) {
         use crate::snapshot::Item;
         for (axis, (dx, dz)) in AXES.into_iter().enumerate() {
             let (mut s, _, _, stage) = mine_at(-6);
@@ -2072,9 +2085,11 @@ mod tests {
             assert!(probe.returned_to_stair);
             trail.observe(&s, &w, true);
             for m in down {
+                s.on_ground = !(airborne && m.to == mid);
                 land(&mut s, &mut w, &mut trail, &m);
             }
             assert_eq!(s.feet(), base);
+            assert_eq!(trail.recorded(mid), !airborne);
             // Keep only the carried cooked mutton and three free slots.
             s.inventory[2] = Some(Item::new("cooked_mutton", 2));
             for slot in 3..33 {
@@ -2092,7 +2107,15 @@ mod tests {
                 }
                 if n == 17 {
                     assert_eq!(probe.flat, FLAT_LEGS);
-                    for reason in ["rations", "wear", "storage", "wet", "cap"] {
+                    if airborne {
+                        for witness in [None, Some([base, mid, top.offset(1, 0, 0)])] {
+                            let mut denied = probe.clone();
+                            denied.witnessed_exit = witness;
+                            assert!(denied.leg(&s, &w, &stage, &trail, 0).is_none());
+                            assert_eq!(denied.decision, "no_return");
+                        }
+                    }
+                    for reason in ["rations", "wear", "storage", "wet", "ceiling", "cap"] {
                         let mut denied = probe.clone();
                         let mut poor = s.clone();
                         let mut world = w.clone();
@@ -2105,6 +2128,7 @@ mod tests {
                                     poor.inventory[slot] = Some(Item::new("dirt", 1));
                                 }
                             }
+                            "ceiling" => world.set(mid.up().up(), "stone"),
                             "wet" => world.set(mid, "water"),
                             _ => args.set("lakeSearchLegs", 30),
                         }
@@ -2137,7 +2161,12 @@ mod tests {
             flooded.set(bank.unwrap(), "water");
             assert!(trail.route(&s, &flooded).is_none());
             while s.feet() != top {
-                let back = trail.route(&s, &w).unwrap();
+                let back = if airborne && s.feet() == base {
+                    assert!(deep_meal::mine_cover(&w, base));
+                    super::super::return_path::branch_ascent(&s, &w, &[]).unwrap()
+                } else {
+                    trail.route(&s, &w).unwrap()
+                };
                 assert!(back.len() <= 52 && back.last().unwrap().to.y > s.feet().y);
                 for m in back {
                     assert!(m.breaks.is_empty() && m.place.is_none());

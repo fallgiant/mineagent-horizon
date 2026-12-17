@@ -251,6 +251,7 @@ impl ReturnPath {
         w: &dyn BlockView,
         departure: &[BlockPos],
         remaining: usize,
+        witnessed_exit: Option<[BlockPos; 3]>,
     ) -> bool {
         let Some(&origin) = departure.first() else { return false; };
         if self.trail.back() != Some(&s.feet())
@@ -274,6 +275,24 @@ impl ReturnPath {
                 return false;
             }
             if found && to.y >= origin.y + 2 {
+                return true;
+            }
+            // A short rejoin can land directly at the base without a
+            // grounded sample in the middle. Require the exact earlier
+            // climb and departure, plus a fresh, reversible branch_ascent
+            // from that same base. Never patch a gap deeper in the mine.
+            if to == origin && index + remaining + 2 < CAPACITY
+                && let Some(path) = witnessed_exit
+                && departure == path.as_slice()
+                && crate::progression::deep_meal::mine_cover(w, origin)
+                && path.windows(2).all(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    reverse_kind(a, b) == Some(MoveKind::Ascend)
+                        && dry_step(s, w, a, b, MoveKind::Ascend).is_some()
+                        && dry_step(s, w, b, a, MoveKind::Descend).is_some()
+                        && !fork(w, b)
+                })
+            {
                 return true;
             }
             found |= to == origin;
