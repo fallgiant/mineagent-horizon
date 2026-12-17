@@ -27,7 +27,7 @@ impl BedSupply {
             .flatten()
             .any(|i| i.short().ends_with("_wool") && i.count >= 3);
         let opportunity = match (s.day_time, s.can_sleep_now) {
-            (Some(12000..24000), Some(true)) => bed || wool,
+            (Some(12000..24000), Some(true)) => bed || wool || self.cover.opportunity(s, stage),
             (Some(10500..13000), Some(false)) => !bed && wool,
             (Some(0..12000), Some(false)) => {
                 !bed && !wool

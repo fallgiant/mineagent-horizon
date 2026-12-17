@@ -9,6 +9,8 @@ use crate::progression::fleece::TARGET;
 use crate::snapshot::{Controls, Snapshot};
 use crate::workshop;
 
+#[path = "night_cover.rs"]
+mod night_cover;
 #[path = "night_refuge.rs"]
 mod night_refuge;
 
@@ -46,6 +48,7 @@ struct Site {
 #[derive(Default)]
 pub(super) struct BedSupply {
     refuge: night_refuge::Refuge,
+    cover: night_cover::Cover,
     aim: Option<(Site, u64)>,
     pending: Option<(Site, Receipt, u64)>,
     owned: Option<BlockPos>,
@@ -446,6 +449,11 @@ impl BedSupply {
         stage: &Json,
         enabled: bool,
     ) -> Option<Step> {
+        if enabled && self.owned.is_none() && self.aim.is_none() && self.pending.is_none()
+            && let Some(input) = self.cover.tick(s, w, stage, &mut self.status)
+        {
+            return Some(Step::Input(input));
+        }
         if enabled && let Some(action) = self.refuge_step(s, w, stage) {
             return Some(action);
         }
