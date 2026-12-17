@@ -66,7 +66,9 @@ def pressure(path, *, running_with_reserve=False):
             # Only existing clients with ample host memory and healthy
             # local pressure may ride out a short system-wide spike.
             avg = float(rows[key]["avg60"])
-            require(math.isfinite(avg) and 0 <= avg < cap,
+            # A decaying minute average alone can outlast the stall.
+            # Keep the acute cap and reject sustained current pressure.
+            require(math.isfinite(avg) and avg >= 0 and (avg < cap or value < cap),
                     f"Sustained memory pressure at {path}: {key} {avg}%")
             cap *= 2.5
         require(math.isfinite(value) and 0 <= value < cap, f"Memory pressure at {path}: {key} {value}%")

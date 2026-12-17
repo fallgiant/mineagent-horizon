@@ -32,7 +32,9 @@ class HostPressure(unittest.TestCase):
             report(4.88, 3.72, 1.70)
             self.assertRaises(RuntimeError, o.bounded.pressure, path)
             o.bounded.pressure(path, running_with_reserve=True)
-            for args in [(6, 5, 1), (13, 1, 1), (1, 1, 2), (1, 1, "nan"), (1, "nan", 1)]:
+            report(0.05, 0.03, 2.12)
+            o.bounded.pressure(path, running_with_reserve=True)
+            for args in [(6, 5, 1), (13, 1, 1), (1, 2, 2), (1, 1, "nan"), (1, "nan", 1)]:
                 report(*args)
                 self.assertRaises(RuntimeError, o.bounded.pressure, path, running_with_reserve=True)
 
