@@ -14,7 +14,72 @@ pub(super) fn route(
     span: f64,
     recent: &VecDeque<(BlockPos, u64)>,
 ) -> Option<Vec<Move>> {
+    search(s, w, span, recent, false)
+}
+
+// The ordinary bearing search can reject every distant tree waypoint on
+// a ridge. Take a short, reversible route on loaded ground, preferring
+// lower terrain in the highlands. Never infer that a nearby mob is sealed.
+pub(super) fn wood_route(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
+) -> Option<Vec<Move>> {
+    if s.creative
+        || s.vehicle_id.is_some()
+        || s.health < 10.
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+    {
+        return None;
+    }
+    search(s, w, span, recent, true)
+}
+
+fn wood_tread(w: &dyn BlockView, p: BlockPos) -> bool {
+    // The coarse classifier reports every snow depth as passable.
+    if w.block(p).is_some_and(|b| b.id == "snow")
+        && !matches!(
+            w.state_string(p).as_deref(),
+            Some("minecraft:snow[layers=1]" | "snow[layers=1]")
+        )
+    {
+        return false;
+    }
+    // Avoid sliding and keep the approach at least a shoulder away from
+    // powder snow or an open crevasse. Side floors can be one step down.
+    let firm = |q| {
+        w.block(q).is_some_and(|b| {
+            b.standable()
+                && b.full()
+                && !b.falls
+                && b.fluid == crate::blocks::Fluid::None
+                && !b.id.ends_with("_leaves")
+                && !matches!(
+                    b.id.as_str(),
+                    "ice" | "packed_ice" | "blue_ice" | "frosted_ice"
+                )
+        })
+    };
+    firm(p.down())
+        && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(x, z)| {
+            let q = p.offset(x, -1, z);
+            firm(q)
+                || w.block(q)
+                    .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
+                    && firm(q.down())
+        })
+}
+
+fn search(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
+    wood: bool,
+) -> Option<Vec<Move>> {
     let start = s.feet();
+    let descending = wood && start.y >= 96;
     let dry = |p: BlockPos| {
         return_path::safe(s, w, p)
             && w.block(p.down())
@@ -22,8 +87,12 @@ pub(super) fn route(
             && !s.entities.iter().any(|e| {
                 e.alive
                     && (e.hostile || e.targeting_me || e.fuse_lit)
-                    && e.pos.distance_sqr(p.center()) < 64.
+                    && (e.pos.distance_sqr(p.center()) < 64.
+                        || wood
+                            && e.pos.distance_sqr(p.center()) < 144.
+                            && e.pos.distance_sqr(p.center()) < e.pos.distance_sqr(start.center()))
             })
+            && (!wood || wood_tread(w, p))
     };
     if !s.in_world
         || s.dead
@@ -57,7 +126,11 @@ pub(super) fn route(
                 (-1, Descend, Ascend),
             ] {
                 let to = from.offset(dx, dy, dz);
-                if to.y < start.y - 1 || to.y > start.y + 3 || seen.contains(&to) || !dry(to) {
+                if to.y < start.y - (if descending { 5 } else { 1 })
+                    || to.y > start.y + 3
+                    || seen.contains(&to)
+                    || !dry(to)
+                {
                     continue;
                 }
                 let Some(m) = return_path::dry_step(s, w, from, to, kind) else {
@@ -80,12 +153,14 @@ pub(super) fn route(
                         s.tick >= t && s.tick - t < 600 && horizontal_dist_sqr(p, to) <= 4
                     })
                 {
-                    let rank = distance + 4 * i64::from(to.y - start.y) - leg.len() as i64;
+                    let height = i64::from(to.y - start.y);
+                    let vertical = if descending { -6 * height } else { 4 * height };
+                    let rank = distance + vertical - leg.len() as i64;
                     if best.as_ref().is_none_or(|(old, _)| rank > *old) {
                         best = Some((rank, leg.clone()));
                     }
                 }
-                if seen.len() >= 32 {
+                if seen.len() >= (if wood { 64 } else { 32 }) {
                     break 'search;
                 }
                 queue.push_back((to, leg));
@@ -94,4 +169,132 @@ pub(super) fn route(
         }
     }
     best.map(|(_, moves)| moves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Vec3;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::EntityInfo;
+
+    // Surface slices from the two series-17 summit stalls, translated
+    // around player feet. Digits encode snow-layer elevation + 5. Letters
+    // encode ice surface elevation + 5, '.' has no verified floor.
+    const RIDGE: [&str; 13] = [
+        "776777887777.",
+        "666677777776.",
+        "666667777666F",
+        "5556667666665",
+        "5555566666655",
+        "4444555555554",
+        "3333445554444",
+        "B2223344D4443",
+        "1112223333333",
+        "0001122.33333",
+        "00001.......2",
+        "...00.......2",
+        ".............",
+    ];
+    const RIDGE2: [&str; 13] = [
+        "7665544322110",
+        "7766554332211",
+        "7776655433221",
+        "877766E4D3322",
+        "8877766544332",
+        "8777665544332",
+        "7776655443332",
+        "77665554433C2",
+        "766654444333B",
+        "66655444333B2",
+        "6555544C33222",
+        "555544433B221",
+        "55544433222A0",
+    ];
+    fn ridge(rows: [&str; 13], y: i32) -> Sim {
+        let mut w = GridWorld::flat();
+        let start = BlockPos::new(0, y, 0);
+        for (z, row) in rows.into_iter().enumerate() {
+            for (x, code) in row.bytes().enumerate() {
+                if code == b'.' {
+                    continue;
+                }
+                let ice = code.is_ascii_uppercase();
+                let height = i32::from(code - if ice { b'A' } else { b'0' }) - 5;
+                let p = start.offset(x as i32 - 6, height, z as i32 - 6);
+                w.set(
+                    p,
+                    if ice {
+                        "ice"
+                    } else {
+                        "minecraft:snow[layers=1]"
+                    },
+                );
+                for n in 1..=4 {
+                    w.set(p.offset(0, -n, 0), if ice { "ice" } else { "snow_block" });
+                }
+            }
+        }
+        Sim::new(w, start.bottom_center())
+    }
+
+    #[test]
+    fn summit_routes_descend_both_recorded_slopes_without_editing() {
+        for (rows, y) in [(RIDGE, 155), (RIDGE2, 161)] {
+            let sim = ridge(rows, y);
+            let mut s = sim.snapshot();
+            if y == 155 {
+                s.entities.push(EntityInfo {
+                    kind: "minecraft:creeper".into(),
+                    pos: Vec3::new(8.436, 150., -7.214),
+                    alive: true,
+                    hostile: true,
+                    ..Default::default()
+                });
+            }
+            let recent = VecDeque::from([(s.feet(), s.tick)]);
+            let moves = wood_route(&s, &sim.world, 6., &recent).unwrap();
+            assert!(moves.len() <= 6);
+            let end = moves.last().unwrap().to;
+            assert!(end.y < y && horizontal_dist_sqr(s.feet(), end) > 4);
+            for m in moves {
+                assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                assert!(wood_tread(&sim.world, m.to));
+                assert!(
+                    s.entities
+                        .iter()
+                        .all(|e| e.pos.distance_sqr(m.to.center()) >= 144.)
+                );
+                assert!(m.from.y.abs_diff(m.to.y) <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn wood_escape_refuses_unsafe_snow_crevasses_and_close_threats() {
+        let sim = ridge(RIDGE, 155);
+        let mut s = sim.snapshot();
+        let p = s.feet();
+        let route = |s: &Snapshot, w: &GridWorld| wood_route(s, w, 6., &VecDeque::new());
+        assert!(route(&s, &sim.world).is_some());
+        for (q, id) in [
+            (p, "snow[layers=3]"),
+            (p, "snow"),
+            (p.down(), "powder_snow"),
+            (p.down(), "ice"),
+            (p.offset(0, -2, 1), "air"),
+            (p.offset(0, -2, 1), "powder_snow"),
+        ] {
+            let mut w = sim.world.clone();
+            w.set(q, id);
+            assert!(route(&s, &w).is_none(), "{q:?} {id}");
+        }
+        s.entities.push(EntityInfo {
+            alive: true,
+            hostile: true,
+            pos: p.offset(1, -4, 1).center(),
+            ..Default::default()
+        });
+        assert!(route(&s, &sim.world).is_none());
+    }
 }
