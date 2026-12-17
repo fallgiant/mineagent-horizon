@@ -17,6 +17,7 @@ pub(super) struct Lift {
     fire_replacements: u32,
     fire_picks: u32,
     wing_holds: u32,
+    blocked_directions: Option<u32>,
     braces: u32,
     preload_for: Option<u64>,
     preloads: u32,
@@ -56,6 +57,7 @@ impl Lift {
             .with("fireReplacementAttempts", self.fire_replacements)
             .with("fireTopPicks", self.fire_picks)
             .with("wingHoldFrames", self.wing_holds)
+            .with("blockedCapDirections", self.blocked_directions)
             .with("wingBraceFrames", self.braces)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
@@ -228,6 +230,15 @@ impl Cycle {
                 // Continue ordinary alignment, never wait in place or
                 // start a jump until the entire exclusion zone is clear.
                 self.lift.last_rejection = Some(reason);
+                if reason == "near_enderman" {
+                    let foot = BlockPos::new(0, old.stand.y + 4, 0);
+                    self.lift.blocked_directions = Some([(1,0),(-1,0),(0,1),(0,-1)]
+                        .into_iter().filter(|&(x,z)| {
+                            let head = foot.offset(x,0,z).center();
+                            s.entities.iter().any(|e| e.alive && e.short_kind() == "enderman"
+                                && e.pos.distance_sqr(head) < 144.)
+                        }).count() as u32);
+                }
                 if s.dragon_phase != Some(2)
                     || !matches!(reason, "near_entity" | "near_enderman" | "near_dragon")
                 {

@@ -921,8 +921,17 @@ impl Cycle {
 
     fn adjacent_corner(&self, s: &Snapshot, w: &dyn BlockView, old: Site, lift: bool) -> Option<(Site, Step)> {
         let center = old.pillar();
-        for (x, z, facing) in [(1,0,"east"),(-1,0,"west"),(0,1,"south"),(0,-1,"north")] {
-            if x * old.stand.x + z * old.stand.z != 0 { continue; }
+        // A bystander approaching along a radius can veto both neighboring
+        // cap directions while the far side remains clear. Reserve the
+        // longer crossing for LandingApproach, never the short growl.
+        let mut directions = [(1,0,"east"),(-1,0,"west"),(0,1,"south"),(0,-1,"north")];
+        directions.sort_by_key(|&(x,z,_)| x * old.stand.x + z * old.stand.z != 0);
+        for (x, z, facing) in directions {
+            let steps = match x * old.stand.x + z * old.stand.z {
+                0 => 2,
+                1 if lift && s.dragon_phase == Some(2) => 4,
+                _ => continue,
+            };
             let stand = center.offset(-x, 0, -z);
             for sign in [-1, 1] {
                 let foot = center.offset(2*(x-z*sign), 1, 2*(z+x*sign));
@@ -934,7 +943,7 @@ impl Cycle {
                         .any(|p| e.aabb().intersects(&Aabb::block(p))))
                 { continue; }
                 let Some((tool, args)) = checked_leg(s,w,stand,false,|route| {
-                    route.moves.len() == 2 && route.moves.iter().all(|m|
+                    route.moves.len() == steps && route.moves.iter().all(|m|
                         m.from.manhattan(m.to) == 1 && m.to.y == old.stand.y
                         && w.block(m.to.down()).is_some_and(|b| b.id == "bedrock")
                         && !threat_at(s, m.to.bottom_center())
@@ -2589,6 +2598,39 @@ mod tests {
         s.dragon_phase = Some(7);
         for p in &mut s.entities { p.vel = Vec3::ZERO; }
         assert!(!opportunity(&s,site,true));
+    }
+
+    #[test]
+    fn only_a_clear_opposite_cap_may_use_the_longer_prelanding_turn() {
+        let (mut c, mut s, mut w, stage) = cap_fixture();
+        let old = c.site.unwrap();
+        let far = BlockPos::new(-1,62,0);
+        s.entities.push(EntityInfo {
+            kind: "minecraft:enderman".into(), id: 202, alive: true,
+            pos: Vec3::new(-10.8,66.5,0.5), ..Default::default()
+        });
+        assert_eq!(c.lift_site(&s, &w, old).err(), Some("near_enderman"));
+        s.dragon_phase = Some(7);
+        assert!(c.adjacent_corner(&s, &w, old, true).is_none());
+        s.dragon_phase = Some(2);
+        for z in [-1, 1] { w.set(BlockPos::new(0,62,z), "fire"); }
+        assert!(c.adjacent_corner(&s, &w, old, true).is_none());
+        for z in [-1, 1] { w.set(BlockPos::new(0,62,z), "air"); }
+        let (new, _) = c.adjacent_corner(&s, &w, old, true).unwrap();
+        assert_eq!(new.stand, far);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        let (tool, args) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowSprint"), Some(false));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(c.site.unwrap().stand, far);
+        assert!(c.lift_turn);
+        s.pos = far.bottom_center();
+        s.entities.last_mut().unwrap().pos.x = -7.;
+        s.tick += 18;
+        c.tick(&s, &w, &stage);
+        assert!(!c.lift.active());
+        assert_eq!(c.lift.report().i("blockedCapDirections"), Some(4));
     }
 
     #[test]
