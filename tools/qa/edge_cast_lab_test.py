@@ -209,6 +209,20 @@ class EdgeCast(unittest.TestCase):
             self.assertEqual(proof["protectedCells"],22)
             self.assertEqual(proof["arrival"],[0,66,0])
 
+    def test_first_grade_receipt_can_share_a_poll_with_the_second_authorized_swing(self):
+        for turn in range(4):
+            args = grade_evidence(turn)
+            rows = args[1]
+            del rows[2]  # tick 34 now observes the first cut AND the second swing
+            self.assertEqual(lab.verify(*args)["cutTicks"], [34,45])
+            rows[2]["gradeSoil"] = list(lab.GRADE.values())
+            with self.assertRaisesRegex(RuntimeError,"Unverified or collateral swing"):
+                lab.verify(*args)
+            rows[2]["gradeSoil"] = ["air","coarse_dirt"]
+            del rows[1]  # second swing can never stand in for the first
+            with self.assertRaisesRegex(RuntimeError,"Cap missing before swing"):
+                lab.verify(*args)
+
     def test_reject_early_pour_collateral_swing_and_unconfirmed_handoff(self):
         for index,change in [(0,dict(gradeSoil=["air","air"])),(1,dict(gradeSwing=[9,9,9])),
                              (1,dict(action="game.get_state")), (1,dict(gradeSoil=["air","air"])),

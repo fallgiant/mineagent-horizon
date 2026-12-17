@@ -336,6 +336,7 @@ def verify_grade(turn,frames,wet):
             step = trace.get("confirmedCuts")
             check(type(step) is int and 0<=step<2 and trace.get("status")=="gradingRear"
                   and trace.get("gradeRear")==expected[step:]
+                  and r["gradeSoil"][:step]==["air"]*step
                   and r.get("gradeSwing")==targets[step]
                   and r["pos"]==list(at(turn,1,0,-2)), "Unverified or collateral swing")
             if not swings or swings[-1]!=step:
@@ -348,7 +349,11 @@ def verify_grade(turn,frames,wet):
         # No material changes apart from the next approved cap. A poll
         # can also see the dry plug immediately after the fresh preview.
         if len(cleared)<2 and soil==["air"]*(len(cleared)+1)+original[len(cleared)+1:]:
-            check(swings==list(range(len(cleared)+1)), "Cap missing before swing")
+            # The status and terrain reads are separate. The next swing
+            # may already be active on the first poll showing the prior
+            # removal. Its confirmedCuts and empty prefix were checked above.
+            count = len(cleared)+1
+            check(swings[:count]==list(range(count)), "Cap missing before swing")
             cleared.append(r["tick"])
         check(soil==["air"]*len(cleared)+original[len(cleared):], "Unexpected grading change")
         plug = at(turn,1,-1,0)
