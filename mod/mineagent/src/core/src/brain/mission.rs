@@ -292,6 +292,7 @@ impl Brain {
         {
             return Some(c);
         }
+        if let Some(input) = self.pillar_refuge(s,w) { return Some(input); }
         // Yield this observation to ordinary combat before either short
         // mission retreats or longer campaign escapes can claim the input.
         if (self.mission.is_some() || self.campaign.is_some())

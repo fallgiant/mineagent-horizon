@@ -35,6 +35,8 @@ mod rest;
 mod retreat_meal;
 #[path = "pack_escape.rs"]
 mod pack_escape;
+#[path = "refuge.rs"]
+mod refuge;
 #[path = "bed_supply.rs"]
 mod bed_supply;
 #[path = "gateway.rs"]
@@ -268,6 +270,7 @@ pub(super) struct Campaign {
     pillager_gap: Option<(i32,u64)>,
     cover_after: u64,
     pack: pack_escape::Pack,
+    refuge: refuge::Refuge,
     melee_runner: Option<(i32, u64)>,
     work_after: u64,
     exit_observed: Option<u64>,
@@ -957,6 +960,7 @@ impl Brain {
             pillager_gap: None,
             cover_after: 0,
             pack: Default::default(),
+            refuge: Default::default(),
             melee_runner: None,
             work_after: 0,
             exit_observed: None,
@@ -1082,7 +1086,9 @@ impl Brain {
                         r.set("phase", m.s("phase").unwrap_or("planning"));
                     }
                 }
-                if c.evade.active() {
+                if c.refuge.active() {
+                    r.set("phase", "pillar_refuge");
+                } else if c.evade.active() {
                     r.set("phase", "evading_mobs");
                     r.set("retreat", c.evade.status());
                 }
@@ -1230,6 +1236,9 @@ impl Brain {
             c.forage.observe_bank(s,w);
         }
         if s.dead { c.ore_mouth = None; c.wet_probe = None; }
+        if s.dead || !matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld") {
+            c.refuge = Default::default();
+        }
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
                 || s.dead
@@ -1613,6 +1622,7 @@ impl Brain {
             || c.portal_alcove.active()
             || c.boat.active()
             || c.evade.active()
+            || c.refuge.active()
             || s.millis < c.work_after
             || c.gravel.active()
             || self.extra.paused
