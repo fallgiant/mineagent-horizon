@@ -14,7 +14,30 @@ pub(super) fn route(
     span: f64,
     recent: &VecDeque<(BlockPos, u64)>,
 ) -> Option<Vec<Move>> {
-    search(s, w, span, recent, false)
+    search(s, w, span, recent, false, false)
+}
+
+// The 32-cell escape on flat ground can terminate only three blocks
+// away. After several such returns, look past the old shoulders before
+// accepting another short leg. Keep the same bidirectional movement proof.
+pub(super) fn bank_route(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
+) -> Option<Vec<Move>> {
+    let repeated = recent
+        .iter()
+        .filter(|&&(p, t)| {
+            s.tick >= t
+                && s.tick - t < 600
+                && p.y.abs_diff(s.feet().y) <= 4
+                && horizontal_dist_sqr(p, s.feet()) <= 100
+        })
+        .take(3)
+        .count()
+        == 3;
+    search(s, w, span, recent, false, repeated)
 }
 
 // The ordinary bearing search can reject every distant survey waypoint on
@@ -33,7 +56,7 @@ pub(super) fn ridge_route(
     {
         return None;
     }
-    search(s, w, span, recent, true)
+    search(s, w, span, recent, true, false)
 }
 
 fn wood_tread(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -77,6 +100,7 @@ fn search(
     span: f64,
     recent: &VecDeque<(BlockPos, u64)>,
     wood: bool,
+    widen: bool,
 ) -> Option<Vec<Move>> {
     let start = s.feet();
     let descending = wood && start.y >= 96;
@@ -114,7 +138,7 @@ fn search(
     let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
     let mut seen = BTreeSet::from([start]);
     let mut best = None;
-    let limit = span.clamp(2., 6.) as usize;
+    let limit = span.clamp(2., if widen { 9. } else { 6. }) as usize;
     'search: while let Some((from, path)) = queue.pop_front() {
         if path.len() >= limit {
             continue;
@@ -126,7 +150,15 @@ fn search(
                 (-1, Descend, Ascend),
             ] {
                 let to = from.offset(dx, dy, dz);
-                if to.y < start.y - (if descending { 5 } else { 1 })
+                if to.y
+                    < start.y
+                        - (if descending {
+                            5
+                        } else if widen {
+                            3
+                        } else {
+                            1
+                        })
                     || to.y > start.y + 3
                     || seen.contains(&to)
                     || !dry(to)
@@ -155,12 +187,30 @@ fn search(
                 {
                     let height = i64::from(to.y - start.y);
                     let vertical = if descending { -6 * height } else { 4 * height };
-                    let rank = distance + vertical - leg.len() as i64;
+                    let novelty = if widen {
+                        recent
+                            .iter()
+                            .filter(|&&(_, t)| s.tick >= t && s.tick - t < 600)
+                            .map(|&(p, _)| horizontal_dist_sqr(p, to).min(64))
+                            .min()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let rank = distance + novelty + vertical - leg.len() as i64;
                     if best.as_ref().is_none_or(|(old, _)| rank > *old) {
                         best = Some((rank, leg.clone()));
                     }
                 }
-                if seen.len() >= (if wood { 64 } else { 32 }) {
+                if seen.len()
+                    >= (if widen {
+                        128
+                    } else if wood {
+                        64
+                    } else {
+                        32
+                    })
+                {
                     break 'search;
                 }
                 queue.push_back((to, leg));
@@ -177,6 +227,37 @@ mod tests {
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::EntityInfo;
+
+    #[test]
+    fn repeated_bank_walks_escape_the_previous_cluster() {
+        let w = GridWorld::flat();
+        let start = BlockPos::new(0, 64, 0);
+        let s = Sim::new(w.clone(), start.bottom_center()).snapshot();
+        let recent = [
+            (start, s.tick),
+            (start.offset(3, 0, 0), s.tick),
+            (start.offset(-3, 0, 0), s.tick),
+        ]
+        .into();
+        let moves = bank_route(&s, &w, 16., &recent).unwrap();
+        let last = moves.last().unwrap().to;
+        assert!(
+            recent
+                .iter()
+                .all(|&(p, _)| horizontal_dist_sqr(p, last) >= 25)
+        );
+        assert!(
+            moves.len() <= 9
+                && moves
+                    .iter()
+                    .all(|m| m.place.is_none() && m.breaks.is_empty())
+        );
+        let mut water = w.clone();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            water.set(start.offset(x, -1, z), "water");
+        }
+        assert!(bank_route(&s, &water, 16., &recent).is_none());
+    }
 
     #[test]
     fn littered_beach_exits_on_supported_sand_but_not_a_suspended_cap() {
@@ -201,10 +282,15 @@ mod tests {
             let s = Sim::new(w.clone(), start.bottom_center()).snapshot();
             assert!(!return_path::safe(&s, &w, start));
             let walk = route(&s, &w, 16., &VecDeque::new()).unwrap();
-            assert!(walk.len() >= 3 && walk.iter().all(|m| {
-                m.kind == Traverse && m.breaks.is_empty() && m.place.is_none()
-                    && return_path::surface_step(&s, &w, m.to, m.from, Traverse).is_some()
-            }));
+            assert!(
+                walk.len() >= 3
+                    && walk.iter().all(|m| {
+                        m.kind == Traverse
+                            && m.breaks.is_empty()
+                            && m.place.is_none()
+                            && return_path::surface_step(&s, &w, m.to, m.from, Traverse).is_some()
+                    })
+            );
             for block in ["air", "water", "lava", "oak_leaves", "gravel"] {
                 w.set(at(0, -6, 0), block);
                 assert!(route(&s, &w, 16., &VecDeque::new()).is_none(), "{block}");

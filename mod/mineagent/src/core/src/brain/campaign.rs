@@ -3020,7 +3020,7 @@ impl Brain {
                 && stage.b("explore") != Some(false)
                 && exit.is_none_or(|mouth| w.block(mouth.down()).is_some_and(|b| b.is_air())
                     && (2..=7).all(|y| w.block(origin.offset(0,y,0)).is_some_and(|b| b.is_air())))
-                && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
+                && let Some(moves) = forage_exit::bank_route(s, w, span, &c.surface_surveys)
                 && let Some(last) = moves.last()
             {
                 if exit.is_some() { c.stair_exit = None; }
