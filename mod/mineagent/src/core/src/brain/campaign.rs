@@ -479,7 +479,7 @@ impl Campaign {
     // At a mission boundary, a conventional route that actually gained useful
     // supplies away from the trap may retry once. Preserve both leg counters
     // and the stage-wide latch across death, dimension changes and refills.
-    fn retry_lake_after_progress(&mut self, s: &Snapshot, args: &Json) {
+    fn retry_lake_after_progress(&mut self, s: &Snapshot, w: &dyn BlockView, args: &Json) {
         if self.lake_rearmed
             || self.lake_recovery.retries < LakeRecovery::LIMIT
             || !self.survey_budget_available(args)
@@ -507,12 +507,22 @@ impl Campaign {
             || !self
                 .lake_recovery
                 .origin
-                .is_some_and(|p| p.dist_sqr(s.feet()) >= 6 * 6)
+                .is_some_and(|p| horizontal_dist_sqr(p, s.feet()) >= 6 * 6)
         {
             return;
         }
+        // Crafting the first iron pick in the fallback shaft is progress
+        // toward diamonds, not a reason to excavate back to the beach.
+        // Leave the one retry unspent until a natural return to dry ground.
+        // A surface stall and an underground exit have separate recovery.
+        let feet = s.feet();
         if let Some(before) = self.lake_recovery.stalled_kit.as_ref()
             && LakeKit::observed(s).gained_since(before)
+            && feet.y >= 48 && crate::forage::safe(w, feet)
+            && !self.stair_exit.as_ref().is_some_and(|(dim, mouth)|
+                dim == &s.dimension && mouth.y > feet.y && within_mine(feet, *mouth))
+            && (2..=7).all(|y| w.block(feet.offset(0,y,0)).is_some_and(|b|
+                (b.is_air() || b.id.ends_with("_leaves")) && b.fluid == crate::blocks::Fluid::None))
         {
             self.lake_recovery = Default::default();
             self.lake_rearmed = true;
@@ -1992,7 +2002,7 @@ impl Brain {
         if credits || args.b("freshWorld") == Some(true) {
             c.observe_lava_supplies(s, &args);
             c.lake_recovery.landed_above_trap(s, w);
-            c.retry_lake_after_progress(s, &args);
+            c.retry_lake_after_progress(s, w, &args);
             if self.finish_ignition(c, s, w, &args) { return None; }
             self.watch_ignition(c,s,&mut args);
             args.set("surveyLakes", c.survey_lakes(&args));
@@ -6009,7 +6019,7 @@ mod tests {
         exhaust_local_lake_search(&mut c, &s);
         assert!(!c.survey_lakes(&stage));
         s.inventory[37] = Some(Item::new("iron_leggings", 1));
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.lake_rearmed);
         s.pos.x += 8.;
         assert_eq!(b.campaign_plan(&mut c, &s, &w), None);
@@ -6019,8 +6029,46 @@ mod tests {
         exhaust_local_lake_search(&mut c, &s);
         s.pos.x += 10.;
         s.inventory[39] = Some(Item::new("iron_helmet", 1));
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn fallback_pick_cannot_redirect_an_underground_mission_to_a_spent_surface_search() {
+        let (mut b, mut s, mut w) = fixture();
+        let stage = goal("credits").with("freshWorld", true).with("fastStart",true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 40;
+        c.lava_start = Some(40);
+        for (slot,id) in [(0,"water_bucket"),(1,"bucket"),(2,"flint_and_steel"),
+            (38,"iron_chestplate"),(40,"shield")] {
+            s.inventory[slot] = Some(Item::new(id,1));
+        }
+        exhaust_local_lake_search(&mut c,&s);
+        s.inventory[3] = Some(Item::new("iron_pickaxe",1));
+        s.pos.x += 24.;
+        let mouth = s.feet();
+        s.pos.y = 37.;
+        for dy in 0..=2 { w.set(s.feet().offset(0,dy,0),"air"); }
+        for _ in 0..3 {
+            c.retry_lake_after_progress(&s,&w,&stage);
+            assert!(!c.lake_rearmed && !c.survey_lakes(&stage));
+        }
+        // A higher gallery is still underground. So is an open shaft
+        // below a remembered entry, even when its ceiling is out of sight.
+        s.pos.y = 51.;
+        for dy in 0..=2 { w.set(s.feet().offset(0,dy,0),"air"); }
+        c.retry_lake_after_progress(&s,&w,&stage);
+        assert!(!c.lake_rearmed);
+        c.stair_exit=Some((s.dimension.clone(),mouth));
+        for dy in 3..=9 { w.set(s.feet().offset(0,dy,0),"air"); }
+        c.retry_lake_after_progress(&s,&w,&stage);
+        assert!(!c.lake_rearmed);
+        s.pos=mouth.bottom_center();
+        c.retry_lake_after_progress(&s,&w,&stage);
+        assert!(c.lake_rearmed && c.survey_lakes(&stage));
+        assert_eq!((c.lake_legs,c.lava_start),(40,Some(40)));
     }
 
     #[test]
@@ -6033,17 +6081,17 @@ mod tests {
         s.inventory[1] = Some(Item::new("iron_chestplate", 1));
         exhaust_local_lake_search(&mut c, &s);
         s.pos.z += 12.;
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.lake_rearmed);
         s.inventory.swap(0, 40);
         s.inventory.swap(1, 38);
         s.inventory[2] = Some(Item::new("iron_ingot", 7));
         s.inventory[3] = Some(Item::new("shield", 1));
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.lake_rearmed);
         s.inventory[38] = None;
         s.inventory[37] = Some(Item::new("iron_leggings", 1));
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.lake_rearmed);
         s.inventory[38] = Some(Item::new("iron_chestplate", 1));
         s.inventory[37] = None;
@@ -6051,7 +6099,7 @@ mod tests {
         broken.max_damage = 64;
         broken.damage = 64;
         s.inventory[0] = Some(broken);
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.lake_rearmed);
     }
 
@@ -6073,15 +6121,15 @@ mod tests {
             "allowPlace",
             "explore",
         ] {
-            c.retry_lake_after_progress(&s, &stage.clone().with(key, false));
+            c.retry_lake_after_progress(&s, &w, &stage.clone().with(key, false));
             assert!(!c.lake_rearmed, "{key}");
         }
         for limit in [0, 12] {
-            c.retry_lake_after_progress(&s, &stage.clone().with("lakeSearchLegs", limit));
+            c.retry_lake_after_progress(&s, &w, &stage.clone().with("lakeSearchLegs", limit));
             assert!(!c.lake_rearmed);
         }
         let limited = stage.with("lakeSearchLegs", 13);
-        c.retry_lake_after_progress(&s, &limited);
+        c.retry_lake_after_progress(&s, &w, &limited);
         assert!(c.survey_lakes(&limited) && c.lake_rearmed);
         assert_eq!((c.lake_legs, c.lava_start), (12, Some(5)));
         c.lake_legs += 1;
@@ -6100,7 +6148,7 @@ mod tests {
         exhaust_local_lake_search(&mut c, &s);
         s.inventory[0] = Some(Item::new("flint_and_steel", 1));
         s.pos.x += 8.;
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(c.lake_rearmed);
         s.dead = true;
         s.screen_open = true;
@@ -6117,7 +6165,7 @@ mod tests {
         exhaust_local_lake_search(&mut c, &s);
         s.inventory[1] = Some(Item::new("iron_pickaxe", 1));
         s.pos.x += 8.;
-        c.retry_lake_after_progress(&s, &stage);
+        c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.survey_lakes(&stage));
         assert_eq!(c.lake_legs, 11);
         b.checkpoint(&mut c, &s, Json::obj());
