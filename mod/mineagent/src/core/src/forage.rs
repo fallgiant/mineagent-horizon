@@ -194,12 +194,20 @@ fn dry_context(w: &dyn BlockView) -> crate::path::PathContext<'_> {
     ctx
 }
 
+// Crossing a low tread to a higher grid cell can require a 1.5-block
+// jump. Stay level through village steps and avoid jumping on crops.
+pub(crate) fn survey_transition(w: &dyn BlockView, from: BlockPos, to: BlockPos) -> bool {
+    from.y == to.y || [from, to].into_iter().all(|p| w.block(p.down()).is_some_and(|b|
+        b.id != "farmland" && !b.id.ends_with("_stairs")
+            && !(b.id.ends_with("_slab") && b.collision < 1.)))
+}
+
 fn safe_route(s: &Snapshot, w: &dyn BlockView, route: &crate::path::PlanResult) -> bool {
     route.complete
         && route
             .moves
             .iter()
-            .all(|m| safe(w, m.to) && !near_threat(s, m.to.center()))
+            .all(|m| safe(w, m.to) && survey_transition(w, m.from, m.to) && !near_threat(s, m.to.center()))
 }
 
 // Combat moves independently of navigation. Only initiate it on a short,
@@ -760,19 +768,21 @@ fn berries(
     best.map(|(p, side, fruit, _)| (p, side, fruit))
 }
 
-// The navigation executor stands above a path, but raw position.floor()
-// lies inside it. Only promote an observed, loaded path at its actual
-// top surface. Keep real eye height and collision coordinates untouched.
+// Only admit known dry treads to reversible, no-edit village walks.
+// These supports never authorize cuts, placements or mining returns.
 pub(crate) fn village_path(b: &crate::blocks::BlockInfo) -> bool {
-    b.id == "dirt_path" && b.standable() && !b.falls && b.fluid == Fluid::None
-        && (b.collision - 0.9375).abs() < 0.001
+    b.standable() && !b.falls && b.fluid == Fluid::None
+        && (matches!(b.id.as_str(), "dirt_path" | "farmland") && (b.collision - 0.9375).abs() < 0.001
+            || b.id.ends_with("_slab") && (b.collision - 0.5).abs() < 0.001)
 }
 
 pub(crate) fn survey_feet(s: &Snapshot, w: &dyn BlockView) -> BlockPos {
     let p = s.feet();
-    if s.on_ground && !s.in_water && !s.in_lava
-        && (s.pos.y - p.y as f64 - 0.9375).abs() < 0.001
-        && w.block(p).is_some_and(|b| village_path(&b))
+    let y = s.pos.y - p.y as f64;
+    if s.on_ground && !s.in_water && !s.in_lava && y > 0.
+        && w.block(p).is_some_and(|b|
+            village_path(&b) && (y - f64::from(b.collision)).abs() < 0.001
+                || crate::path::executor::on_lower_stair(s, w, &b))
     { p.up() } else { p }
 }
 

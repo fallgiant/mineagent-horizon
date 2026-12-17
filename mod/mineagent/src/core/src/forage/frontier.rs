@@ -49,6 +49,14 @@ impl BlockView for View<'_> {
         cells.insert(p, b.clone());
         b
     }
+    // A cached stair still needs its half property to resolve the
+    // player's standing height. Never probe a new cell through this path.
+    fn state_string(&self, p: BlockPos) -> Option<String> {
+        if !self.cells.borrow().get(&p)?.as_ref()?.id.ends_with("_stairs") {
+            return None;
+        }
+        self.world.state_string(p)
+    }
     fn min_y(&self) -> i32 {
         self.world.min_y()
     }

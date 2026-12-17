@@ -588,6 +588,7 @@ pub(super) fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,ki
 pub(super) fn surface_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
     if !matches!(kind, MoveKind::Traverse | MoveKind::Ascend | MoveKind::Descend)
         || !surface_safe(s,w,to) { return None; }
+    if !crate::forage::survey_transition(w,from,to) { return None; }
     checked_step(s,w,from,to,kind)
 }
 

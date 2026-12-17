@@ -42,7 +42,7 @@ fn harvestable(w: &dyn BlockView, p: BlockPos, gravel: bool) -> bool {
 }
 
 fn sightings(s: &Snapshot, w: &dyn BlockView, gravel: bool) -> Vec<BlockPos> {
-    let origin = s.feet();
+    let origin = if gravel { s.feet() } else { survey_feet(s, w) };
     let eye = s.eye();
     let mut hits = Vec::new();
     // Always sample level crops. Alternate downhill and raised beds
@@ -386,7 +386,8 @@ impl Forage {
         w: &dyn BlockView,
         gravel: bool,
     ) -> Option<BlockPos> {
-        if !can_survey(s, w, None) {
+        let origin = if gravel { s.feet() } else { survey_feet(s, w) };
+        if !can_survey_from(s, w, None, origin) {
             return None;
         }
         self.record_survey(s);
@@ -439,7 +440,7 @@ impl Forage {
             if stands.is_empty() {
                 continue;
             }
-            let route = path::plan(&ctx, s.feet(), &Goal::Any(stands), 800);
+            let route = path::plan(&ctx, origin, &Goal::Any(stands), 800);
             if safe_route(s, w, &route)
                 && let Some(last) = route.moves.last()
                 && (!gravel || last.to.y != p.y+1 || !w.block(p.down()).is_some_and(|b| b.id=="gravel")
@@ -764,6 +765,35 @@ mod tests {
         assert_eq!(scout(&w), None);
         s.pos = q.bottom_center();
         assert!(interact::exposed_hit(&w, s.eye(), p).is_some());
+    }
+
+    #[test]
+    fn stair_and_slab_approaches_reach_a_ripe_field_from_dry_farmland() {
+        for (floor,dy) in [
+            ("sandstone_stairs[half=bottom,facing=west,shape=outer_right,waterlogged=false]",0.5),
+            ("smooth_sandstone_slab[type=bottom]",0.5),
+            ("farmland[moisture=7]",0.0625),
+        ] {
+            let (mut s,mut w) = fixture();
+            let start = s.feet();
+            let crop = start.offset(16,0,0);
+            w.set(start.down(),floor);
+            s.pos = start.bottom_center().add(Vec3::new(0.37,-dy,0.48));
+            for x in 1..=17 {
+                for z in -2..=2 {
+                    w.set(start.offset(x,-1,z),"farmland[moisture=7]");
+                }
+            }
+            w.set(crop,"carrots[age=7]");
+            let q = Forage::default().field_waypoint(&s,&w).unwrap_or_else(||panic!("{floor}"));
+            assert_eq!(q.y,crop.y);
+            assert!(q.dist_sqr(crop) <= 4);
+            s.pos = q.bottom_center().add(Vec3::new(0.,-0.0625,0.));
+            assert_eq!(survey_feet(&s,&w),q);
+            let args = Json::obj().with("goal","food").with("pinnedGather",true);
+            let plan = progression::plan(&s,&w,&EventStore::new("field".into()),&args);
+            assert_eq!(plan.get("next").unwrap().get("observedAt"),Some(&Json::from(crop.arr())),"{plan}");
+        }
     }
 
     #[test]

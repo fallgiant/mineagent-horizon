@@ -825,10 +825,24 @@ fn horiz_dist(p: Vec3, b: BlockPos) -> f64 {
 /// are standing on top of (slabs, path blocks).
 pub fn standing_pos(s: &Snapshot, world: &dyn BlockView) -> BlockPos {
     let f = s.feet();
-    if world.block(f).is_some_and(|b| b.collision > 0.0 && !b.passable() && b.collision < 1.0 && s.pos.y - f.y as f64 > 0.0) {
+    if world.block(f).is_some_and(|b| {
+        (b.collision > 0.0 && !b.passable() && b.collision < 1.0 && s.pos.y - f.y as f64 > 0.0)
+            || on_lower_stair(s, world, &b)
+    }) {
         return f.up();
     }
     f
+}
+
+// The host returns a stair's maximum collision height, including its
+// upper half. A grounded half-height observation on a bottom stair is
+// still the surface of that block. Do not infer it from Y alone.
+pub(crate) fn on_lower_stair(s: &Snapshot, world: &dyn BlockView, b: &BlockInfo) -> bool {
+    b.id.ends_with("_stairs") && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None
+        && s.on_ground && !s.in_water && !s.in_lava
+        && (s.pos.y - s.feet().y as f64 - 0.5).abs() < 0.001
+        && world.state_string(s.feet()).is_some_and(|state|
+            state.split(['[', ',', ']']).any(|prop| prop == "half=bottom"))
 }
 
 // walk() normally releases sprint within a block of each move's center.

@@ -8900,6 +8900,51 @@ mod tests {
     }
 
     #[test]
+    fn corner_stair_and_low_village_treads_allow_level_foraging_only() {
+        for (block,offset) in [
+            ("smooth_sandstone_stairs[facing=west,half=bottom,shape=outer_right,waterlogged=false]", 0.5),
+            ("sandstone_slab[type=bottom,waterlogged=false]", 0.5),
+            ("farmland[moisture=7]", 0.0625),
+        ] {
+            let (_,mut s,mut w) = fixture();
+            let f = BlockPos::new(-13,64,11);
+            s.pos = f.bottom_center().add(Vec3::new(0.3724,-offset,0.48028));
+            s.on_ground = true;
+            s.integrated = true;
+            w.ground = 61;
+            w.set(f.down(),block);
+            for n in 1..=6 {
+                let p = f.offset(-n,0,0);
+                w.set(p.down(),if n == 1 {
+                    "smooth_sandstone_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+                } else { "farmland[moisture=7]" });
+                if n >= 2 { w.set(p,"wheat[age=4]"); }
+            }
+            assert_eq!(crate::forage::survey_feet(&s,&w),f);
+            assert_eq!(crate::path::executor::standing_pos(&s,&w),f);
+            let route = |w: &GridWorld| forage_exit::route(&s,w,8.,&Default::default());
+            let moves = route(&w).unwrap_or_else(||panic!("no exit from {block}"));
+            assert_eq!(moves[0].from,f);
+            assert!(moves.len() >= 2);
+            assert!(moves.iter().all(|m| m.to.y == f.y && m.place.is_none() && m.breaks.is_empty()));
+            for hazard in ["stone","water","lava"] {
+                let mut obstructed = w.clone();
+                obstructed.set(f.offset(-1,1,0),hazard);
+                assert!(route(&obstructed).is_none());
+            }
+            let mut steep = w.clone();
+            steep.set(f.offset(-1,0,0),"stone");
+            assert!(route(&steep).is_none());
+            for bad in ["smooth_sandstone_stairs[half=top]", "oak_slab[type=bottom,waterlogged=true]",
+                "stone", "oak_stairs[half=bottom,waterlogged=true]"] {
+                w.set(f.down(),bad);
+                assert_eq!(crate::forage::survey_feet(&s,&w),s.feet());
+                assert!(route(&w).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn dry_village_pier_reports_supported_feet_through_survey_handoff() {
         for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
             let (mut b, mut s, mut w) = fixture();
@@ -8950,7 +8995,7 @@ mod tests {
             let first=&b.nav.moves[0];
             w.set(first.to.down(),"water");
             assert!(return_path::surface_step(&s,&w,first.from,first.to,first.kind).is_none());
-            for bad in ["air","water","oak_slab[type=bottom]","farmland"] {
+            for bad in ["air","water","oak_slab[type=bottom]","stone"] {
                 w.set(f.down(),bad);
                 assert_eq!(crate::forage::survey_feet(&s,&w),s.feet());
             }
