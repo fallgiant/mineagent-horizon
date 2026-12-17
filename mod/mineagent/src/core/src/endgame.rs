@@ -30,7 +30,10 @@ pub(crate) fn avoid_traversal_gaze(s: &Snapshot, w: &dyn BlockView, c: &mut crat
         || c.attack_click || c.attack_hold || c.use_click || c.use_hold || c.interact_entity.is_some()
         || !c.inventory.is_empty() || !c.actions.is_empty()
     { return; }
-    let (Some(yaw), Some(pitch)) = (c.yaw, c.pitch) else { return };
+    // The adapter retains an omitted axis. A yaw-only landing correction
+    // or a coast with the previous pitch can still cross an Enderman's eyes.
+    let yaw = c.yaw.unwrap_or(s.yaw);
+    let pitch = c.pitch.unwrap_or(s.pitch);
     let eye = s.eye();
     let risky = |angle| {
         let view = crate::geom::view_vector(yaw, angle);
@@ -4373,6 +4376,16 @@ mod tests {
         let mut c=walk();
         avoid_traversal_gaze(&s,&w,&mut c);
         assert_eq!(c.pitch,Some(36.));
+        s.yaw = 0.;
+        s.pitch = 15.;
+        for (yaw, pitch) in [(None, Some(15.)), (Some(0.), None), (None, None)] {
+            let mut coast = Controls { yaw, pitch, forward: 1., ..walk() };
+            avoid_traversal_gaze(&s, &w, &mut coast);
+            assert_eq!((coast.yaw, coast.pitch, coast.forward), (yaw, Some(36.), 1.));
+        }
+        let mut away = Controls { yaw: Some(180.), pitch: None, ..walk() };
+        avoid_traversal_gaze(&s, &w, &mut away);
+        assert_eq!(away.pitch, None);
         for mut input in [Controls{attack_hold:true,..walk()}, Controls{use_click:true,..walk()},
             Controls{attack_click:true,..walk()}, Controls{use_hold:true,..walk()}] {
             avoid_traversal_gaze(&s,&w,&mut input);
