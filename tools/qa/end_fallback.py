@@ -182,8 +182,15 @@ def mixed_beds(trace, tail, state, result, start):
     extra = tail[0]["beds"] - tail[-1]["beds"]
     later = result["campaign"]["dragonCycle"].get("laterPerch")
     if extra or later:
-        check(later and later["priorUses"] >= state["uses"]
-              and later["priorUses"] + later["placed"] == state["placed"] + extra
+        # A bed abandoned during breath consumes stock without recording
+        # a use. Only the frozen first approach may supply that debit.
+        unfired = state["placed"] - state["uses"]
+        check(later and all(type(later.get(k)) is int and later[k] >= 0
+                            for k in ("priorUses", "priorUnfired", "placed", "uses"))
+              and later["priorUnfired"] == unfired and unfired in (0, 1)
+              and (not unfired or (state["status"] == "budget" and state["uses"] == state["confirmed"]))
+              and later["priorUses"] >= state["uses"] and later["uses"] <= later["placed"]
+              and later["priorUses"] + unfired + later["placed"] == state["placed"] + extra
               and any(r["tick"] > start and r["phase"] in (0,1) for r in trace),
               "Missing later bed receipts or independent orbit")
     return dict(bedHitTick=hit, laterBeds=extra, deathTick=death)

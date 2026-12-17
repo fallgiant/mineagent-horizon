@@ -25,7 +25,7 @@ def mixed_rows(later=False):
         for r in rows:
             if r['event'] == 'sample' and r['seconds'] >= 3:
                 r['beds'] = 4
-        result['campaign']['dragonCycle']['laterPerch'] = dict(priorUses=1, placed=1, uses=1)
+        result['campaign']['dragonCycle']['laterPerch'] = dict(priorUses=1, priorUnfired=0, placed=1, uses=1)
         server['beds'] = 4
     return rows
 
@@ -50,6 +50,24 @@ class MixedFight(unittest.TestCase):
                 lab.verify_cycle(rows, 'session')
             with self.assertRaises(RuntimeError):
                 end_fallback.measure(rows)
+
+    def test_cloud_loss_debits_stock_without_counting_as_a_hit(self):
+        rows = mixed_rows(True)
+        for r in rows:
+            if r["event"] == "sample" and r["dragonCycle"]["terminal"]:
+                r["dragonCycle"]["placed"] = 2
+                r["beds"] -= 1
+        rows[-2]["beds"] -= 1
+        state = rows[-4]["campaign"]["dragonCycle"]
+        state["placed"] = 2
+        later = state["laterPerch"]
+        later["priorUnfired"] = 1
+        self.assertEqual(end_fallback.measure(rows, mixed=True)["laterBeds"], 1)
+        for changes in (dict(priorUnfired=0, priorUses=2), dict(priorUnfired=True),
+                        dict(priorUnfired=2), dict(uses=2), dict(placed=2)):
+            state["laterPerch"] = dict(later, **changes)
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                end_fallback.measure(rows, mixed=True)
 
     def test_missing_receipts_fail_closed(self):
         for case in ('old_log', 'bed_only', 'boss', 'gap', 'unloaded', 'death', 'input',
