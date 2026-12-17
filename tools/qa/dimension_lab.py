@@ -329,8 +329,10 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
             mq.RUN.mkdir(mode=0o700)
             # Horizon lan/entity/cells.rs caps tracking at view_distance*16.
             # During v140 the dragon left the 80-block radius for 35 ticks
-            # in a strafe. Keep strict 8-tick verification unchanged.
-            distance = 7 if suite == "cycle" else 5
+            # in a strafe. Seven chunks also lost it during the walk from
+            # the platform. Use the native dragon limit (lan/tracking.rs)
+            # only for this trial. The strict 8-tick audit is unchanged.
+            distance = 10 if suite == "cycle" else 5
             proc = course.launch(game, folder, runtime, render_distance=distance)
             try:
                 course.wait_course(proc, cancelled)

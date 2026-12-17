@@ -63,7 +63,7 @@ def copy_world(game):
 
 
 def launch(game, folder, runtime, *, render_distance=5):
-    check(render_distance in (5, 7), "Unexpected lab render distance")
+    check(render_distance in (5, 10), "Unexpected lab render distance")
     control = mq.RUN/f"{NAME}.control.sock"
     check(mq.RUN == runtime/"horizon-mineagent" and not any(mq.RUN.iterdir())
           and len(os.fsencode(control)) < 108, "Expected fresh local control directory")
