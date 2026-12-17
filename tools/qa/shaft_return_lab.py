@@ -16,6 +16,22 @@ import signal
 import sys
 import time
 
+def paired(candidate, version, cancelled):
+    """A failed baseline cannot establish a speedup or erase the candidate's proof."""
+    emit("candidate", proof=candidate)
+    try:
+        baseline = disposable(version, cancelled, scenario=lambda *a: trial(*a,False))
+    except Exception as exc:
+        return dict(event="verdict", supplied=True, creditsEligible=False, passed=False,
+                    candidate=candidate, candidatePassed=True, baselineVersion=version,
+                    baselinePassed=False, comparison=None, comparisonValid=False,
+                    reason=f"Invalid comparison: baseline failed verification ({exc})")
+    emit("baseline", proof=baseline)
+    comparison = compare(baseline, candidate)
+    return dict(candidate, baselineVersion=version, comparison=comparison,
+                candidatePassed=True, baselinePassed=True, comparisonValid=True)
+
+
 if __name__ == "__main__":
     os.environ["MQ_INSTANCE"] = "mineagent-lab-2"
 
@@ -217,12 +233,10 @@ if __name__ == "__main__":
         result = disposable(args.version, lambda: interrupted, scenario=lambda *a: trial(*a,True))
         result["comparison"] = None
         if args.baseline:
-            emit("candidate", proof=result)
-            baseline = disposable(args.baseline, lambda: interrupted, scenario=lambda *a: trial(*a,False))
-            emit("baseline", proof=baseline)
-            result["comparison"] = compare(baseline, result)
-            result["baselineVersion"] = args.baseline
+            result = paired(result, args.baseline, lambda: interrupted)
         print(json.dumps(result), flush=True)
+        if not result["passed"]:
+            sys.exit(1)
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
         sys.exit(1)

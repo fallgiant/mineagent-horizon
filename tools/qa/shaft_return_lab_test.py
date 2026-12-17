@@ -75,6 +75,32 @@ class ShaftReturn(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.compare({**old,key:new[key]},new)
 
+    def test_failed_baseline_never_counts_as_a_timing_win(self):
+        candidate = dict(version="new", passed=True, capsPreserved=12)
+        with patch.object(lab, "emit"), patch.object(lab, "compare") as compare, \
+             patch.object(lab, "disposable", side_effect=RuntimeError("Ore or gravel cap disturbed")):
+            result = lab.paired(candidate, "old", lambda: False)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["comparisonValid"])
+        self.assertFalse(result["baselinePassed"])
+        self.assertIsNone(result["comparison"])
+        self.assertEqual(result["candidate"], candidate)
+        self.assertIn("Ore or gravel cap disturbed", result["reason"])
+        compare.assert_not_called()
+
+    def test_valid_baseline_still_requires_both_improvements(self):
+        candidate = dict(version="new", passed=True, rise=28, returnTicks=858,
+                         horizontalBlocks=1., columns=[0,1])
+        baseline = dict(candidate, version="old", returnTicks=981,
+                        horizontalBlocks=3., columns=[0,1,2])
+        with patch.object(lab, "emit"), patch.object(lab, "disposable", return_value=baseline):
+            result = lab.paired(candidate, "old", lambda: False)
+            self.assertTrue(result["comparisonValid"])
+            self.assertEqual(result["comparison"]["ticksSaved"], 123)
+            baseline["horizontalBlocks"] = 1.
+            with self.assertRaises(RuntimeError):
+                lab.paired(candidate, "old", lambda: False)
+
     def test_no_steering(self):
         rows,page,cells=example()
         calls=[]
