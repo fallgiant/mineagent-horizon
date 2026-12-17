@@ -2,12 +2,15 @@
 
 python3 -B tools/qa/cast_pace.py ~/.cache/horizon-mineagent/logs/edge_*.jsonl
 
-Boundaries are first observations, not exact action timestamps. Durations use
+Phase boundaries use first observations. openingClicks uses native dispatch
+ticks with confirmed receipts. Its horizontal distance sums chords between
+click positions, a lower bound that excludes unsampled detours. Durations use
 game ticks and nominal 20 TPS. Shore events are change-driven. A gap between
 events need not be idle time. Never awards a pass or credits.
 """
 import argparse
 import json
+import math
 from pathlib import Path
 from statistics import median
 
@@ -59,6 +62,91 @@ DETAIL = {
     "secondRunoff": ("recovery10", "dry10"),
     "dryToIgnition": ("dry10", "lit"),
 }
+
+
+def opening_clicks(shore):
+    """Anchor at the low water pour. Never renumber later scaffolds after lost samples."""
+    result = dict(missing=None, waterTick=None, recoveryTick=None, sixth=None, seventh=None)
+    clicks = {}
+    for row in shore:
+        trace = row.get("compactEdgeTrace") or {}
+        for c in trace.get("clicks", []):
+            # Each snapshot carries a rolling three-click window. A click
+            # may first appear pending, then have multiple receipt samples.
+            if c.get("confirmed") is not True:
+                continue
+            tick, observed = c.get("tick"), c.get("observedTick")
+            if type(tick) is not int or type(observed) is not int or not 0 <= tick <= observed:
+                continue
+            key = (trace.get("started"), tick)
+            if key in clicks and any(c.get(k) != clicks[key].get(k) for k in
+                                     ("kind", "target", "support", "feet")):
+                return dict(result, missing="conflicting click samples")
+            clicks.setdefault(key, c)
+
+    def point(p):
+        return isinstance(p, list) and len(p) == 3 and all(type(v) is int for v in p)
+
+    pours = [(run, c) for (run, _), c in clicks.items()
+             if c.get("kind") == "water_bucket" and point(c.get("target"))
+             and point(c.get("support")) and c["target"][1] == c["support"][1]
+             and c.get("face") in ("east", "west", "south", "north")
+             and type(c.get("feet")) is list and len(c["feet"]) == 3
+             and type(c["feet"][1]) in (float, int)
+             and abs(c["feet"][1]-c["target"][1]-1) < .01]
+    if len(pours) != 1:
+        return dict(result, missing="ambiguous opening" if pours else "opening water receipt")
+    run, water = pours[0]
+    a, b, d = water["support"]
+    dx, dz = water["target"][0]-a, water["target"][2]-d
+    if abs(dx)+abs(dz) != 1 or water.get("normal") != [dx, 0, dz] or water.get("crosshair") != water["support"]:
+        return dict(result, missing="water face")
+    result["waterTick"] = water["tick"]
+    sequence = [water]
+
+    def append(kind, target, support):
+        candidates = [c for (start, tick), c in clicks.items()
+                      if start == run and tick > sequence[-1]["tick"]
+                      and tick >= sequence[-1]["observedTick"] and c.get("kind") == kind
+                      and c.get("target") == target and c.get("support") == support]
+        if len(candidates) != 1:
+            return False
+        sequence.append(candidates[0])
+        return True
+
+    if not append("recoverWater", water["target"], None):
+        return dict(result, missing="water recovery receipt")
+    for c, delta in zip(sequence, (1, -1)):
+        if type(c.get("emptyBefore")) is not int or type(c.get("emptyAfter")) is not int \
+                or c["emptyAfter"] - c["emptyBefore"] != delta:
+            return dict(result, missing="water bucket delta")
+    result["recoveryTick"] = sequence[-1]["tick"]
+
+    def span():
+        last = sequence[-1]
+        out = dict(dispatchTick=last["tick"], confirmedTick=last["observedTick"],
+                   dispatchTicks=last["tick"]-water["tick"], stanceChanges=None,
+                   horizontalLowerBound=None)
+        positions = [c.get("feet") for c in sequence]
+        if all(isinstance(p, list) and len(p) == 3 and
+               all(type(v) in (int, float) and math.isfinite(v) for v in p) for p in positions):
+            pairs = list(zip(positions, positions[1:]))
+            out["stanceChanges"] = sum(tuple(map(math.floor, u)) != tuple(map(math.floor, v))
+                                       for u, v in pairs)
+            out["horizontalLowerBound"] = round(sum(math.hypot(u[0]-v[0], u[2]-v[2])
+                                                     for u, v in pairs), 3)
+        return out
+
+    # Local offsets relative to the plug. The far bank is perpendicular
+    # to the plug-to-water normal for each of the four rim rotations.
+    mould = [(1,1,1), (0,1,1), (0,2,1), (0,1,-2), (0,2,-2), (1,1,-2), (0,3,1)]
+    for i, (x, y, z) in enumerate(mould, 1):
+        tx, tz = a+x*dx-z*dz, d+x*dz+z*dx
+        if not append("cobblestone", [tx,b+y,tz], [tx,b+y-1,tz]):
+            return dict(result, missing=f"scaffold {i} receipt")
+        if i >= 6:
+            result["sixth" if i == 6 else "seventh"] = span()
+    return result
 
 
 def summarize(rows):
@@ -118,7 +206,7 @@ def summarize(rows):
     return dict(diagnosticOnly=True, version=verdict.get("version"),
                 case=fixture.get("case", "shore"), turn=fixture.get("turn"),
                 recordedPass=verdict.get("passed"), reason=verdict.get("reason"),
-                observedTicks=marks, phaseSeconds=spans(PHASES), detailSeconds=spans(DETAIL))
+                openingClicks=opening_clicks(shore), observedTicks=marks, phaseSeconds=spans(PHASES), detailSeconds=spans(DETAIL))
 
 
 def reports(rows):
@@ -148,6 +236,11 @@ def medians(results):
                 values = [r[key][name] for r in group if r[key][name] is not None]
                 if values:
                     stats[name] = dict(n=len(values), median=round(median(values), 3))
+        for ordinal in ("sixth", "seventh"):
+            values = [r["openingClicks"][ordinal]["dispatchTicks"] for r in group
+                      if r["openingClicks"][ordinal] is not None]
+            if values:
+                stats[f"waterTo{ordinal.title()}Scaffold"] = dict(n=len(values), median=round(median(values)/20, 3))
         yield dict(diagnosticOnly=True, version=version, case=case,
                    recordedPasses=len(group), nominalSeconds=stats)
 

@@ -1,6 +1,6 @@
 import unittest
 
-from cast_pace import medians, reports, summarize
+from cast_pace import medians, opening_clicks, reports, summarize
 
 
 def trial(axis=0, passed=True):
@@ -30,7 +30,64 @@ def trial(axis=0, passed=True):
     ]
 
 
+def opening(dx=1, dz=0):
+    def pos(x,y,z):
+        return [x*dx-z*dz, y, x*dz+z*dx]
+
+    def click(kind, tick, target, support, x):
+        return dict(kind=kind, tick=tick, observedTick=tick+4, target=target, support=support,
+                    confirmed=True, feet=[v+.5 if i!=1 else v for i,v in enumerate(pos(x,1,-1))])
+
+    water=click("water_bucket",246,pos(1,0,0),pos(0,0,0),1)
+    water.update(normal=pos(1,0,0),crosshair=water["support"],emptyBefore=1,emptyAfter=2,
+                 face={(1,0):"east",(0,1):"south",(-1,0):"west",(0,-1):"north"}[(dx,dz)])
+    recover=click("recoverWater",274,pos(1,0,0),None,0)
+    recover.update(emptyBefore=2,emptyAfter=1)
+    clicks=[water,recover]
+    for tick,x,y,z in [(282,1,1,1),(288,0,1,1),(294,0,2,1),(300,0,1,-2),
+                        (306,0,2,-2),(320,1,1,-2),(337,0,3,1)]:
+        clicks.append(click("cobblestone",tick,pos(x,y,z),pos(x,y-1,z),int(tick>=320)))
+    return [dict(compactEdgeTrace=dict(started=205,clicks=clicks))]
+
+
 class CastPace(unittest.TestCase):
+    def test_receipts_use_dispatch_ticks_across_rotations_and_duplicates(self):
+        for dx,dz in [(1,0),(0,1),(-1,0),(0,-1)]:
+            rows=opening(dx,dz)
+            clicks=rows[0]["compactEdgeTrace"]["clicks"]
+            pending=dict(clicks[0],confirmed=False)
+            r=opening_clicks([dict(compactEdgeTrace=dict(started=205,clicks=[pending]))]+rows*2)
+            self.assertIsNone(r["missing"])
+            self.assertEqual(r["sixth"]["dispatchTicks"],74)
+            self.assertEqual(r["seventh"]["dispatchTicks"],91)
+            self.assertEqual(r["sixth"]["stanceChanges"],2)
+            self.assertEqual(r["sixth"]["horizontalLowerBound"],2)
+
+    def test_missing_samples_never_shift_scaffold_indices(self):
+        for i in range(9):
+            rows=opening()
+            rows[0]["compactEdgeTrace"]["clicks"][i]["confirmed"]=False
+            r=opening_clicks(rows)
+            self.assertTrue(r["missing"])
+            self.assertEqual(r["sixth"] is None,i<8)
+            self.assertIsNone(r["seventh"])
+        rows=opening()
+        rows[0]["compactEdgeTrace"]["clicks"][2].pop("feet")
+        r=opening_clicks(rows)
+        self.assertIsNone(r["sixth"]["stanceChanges"])
+        self.assertIsNone(r["sixth"]["horizontalLowerBound"])
+        self.assertEqual(r["sixth"]["dispatchTicks"],74)
+
+    def test_unrelated_receipts_and_campaign_restarts_cannot_complete_a_chain(self):
+        rows=opening()
+        clicks=rows[0]["compactEdgeTrace"]["clicks"]
+        self.assertIsNone(opening_clicks([dict(compactEdgeTrace=dict(started=1,clicks=clicks[:4])),
+                                        dict(compactEdgeTrace=dict(started=2,clicks=clicks[4:]))])["sixth"])
+        clicks[3]["target"]=[0,99,0]
+        self.assertEqual(opening_clicks(rows)["missing"],"scaffold 2 receipt")
+        clicks[1]["emptyAfter"]=2
+        self.assertEqual(opening_clicks(rows)["missing"],"water bucket delta")
+
     def test_frame_excludes_supports_in_both_orientations(self):
         for axis in (0, 1):
             r = summarize(trial(axis))
