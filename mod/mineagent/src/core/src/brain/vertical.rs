@@ -215,6 +215,115 @@ pub(super) fn shaft_landing(
     })
 }
 
+// Gravel collection can strand the player beneath a one-high overhang.
+// Permit only a short, placement-only climb on a verified solid foundation.
+// No loose floor is ever accepted by the general shaft or mining policies.
+fn gravel_base(w: &dyn BlockView, origin: BlockPos) -> bool {
+    let mut floor = origin.down();
+    for _ in 0..=8 {
+        let Some(b) = w.block(floor) else {
+            return false;
+        };
+        if b.id != "gravel" {
+            return floor != origin.down() && stable(&b) && soil_or_rock(&b.id);
+        }
+        if !b.full()
+            || !b.standable()
+            || b.avoid_break
+            || b.fluid != crate::blocks::Fluid::None
+            || !safe_ring(w, floor)
+        {
+            return false;
+        }
+        floor = floor.down();
+    }
+    false
+}
+
+pub(super) fn gravel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    let origin = s.feet();
+    if !gravel_base(w, origin)
+        || !ready(s, w)
+        || !s.integrated
+        || s.health < 12.
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities
+            .iter()
+            .any(|e| e.is_player || e.short_kind() == "player")
+        || !safe_ring(w, origin)
+        || SIDES.into_iter().any(|(x, z)| {
+            // A dip beneath an overhang need not have a usable onward step.
+            // Defer to dry walks and open ascents at this level or above.
+            let side = origin.offset(x, 0, z);
+            super::return_path::dry_step(s, w, origin, side, MoveKind::Traverse).is_some()
+                || super::return_path::dry_step(s, w, origin, side.up(), MoveKind::Ascend).is_some()
+        })
+    {
+        return None;
+    }
+    for (x, z) in SIDES {
+        let dip = origin.offset(x, -1, z);
+        if let Some(step) = super::return_path::dry_step(s, w, origin, dip, MoveKind::Descend)
+            && !super::super::prospect::cave_exposure(s, w, dip)
+        {
+            let mut preview = s.clone();
+            preview.pos = dip.bottom_center();
+            if super::upwards_step(&preview, w, 0, None).is_some() {
+                return Some(vec![step]);
+            }
+        }
+    }
+    let mut moves = Vec::new();
+    for i in 1..=inventory::throwaway_count(s).min(4) as i32 {
+        let to = origin.offset(0, i, 0);
+        if !clear(w, to.up())
+            || !safe_ring(w, to)
+            || !safe_ring(w, to.up())
+            || super::super::prospect::cave_exposure(s, w, to)
+        {
+            return None;
+        }
+        moves.push(Move {
+            from: to.down(),
+            to,
+            kind: MoveKind::Pillar,
+            cost: cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
+            breaks: vec![],
+            place: Some(to.down()),
+            sprint: false,
+        });
+        for (x, z) in SIDES {
+            let exit = to.offset(x, 0, z);
+            if w.block(exit.down()).is_some_and(|b| stable(&b))
+                && !super::super::prospect::cave_exposure(s, w, exit)
+                && let Some(step) = super::return_path::dry_step(s, w, to, exit, MoveKind::Traverse)
+            {
+                moves.push(step);
+                return Some(moves);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn retain_gravel_exit(s: &Snapshot, w: &dyn BlockView, moves: &[Move]) -> bool {
+    let (Some(first), Some(last)) = (moves.first(), moves.last()) else {
+        return false;
+    };
+    gravel_base(w, first.from)
+        && super::return_path::still_safe(s, w, last)
+        && !super::super::prospect::cave_exposure(s, w, last.to)
+        && moves[..moves.len() - 1].iter().all(|m| {
+            safe_ring(w, m.to)
+                && safe_ring(w, m.to.up())
+                && !super::super::prospect::cave_exposure(s, w, m.to)
+                && w.block(m.from)
+                    .is_some_and(|b| b.is_air() || stable(&b) && inventory::is_throwaway(&b.id))
+        })
+}
+
 pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !ready(s, w)
@@ -734,6 +843,52 @@ mod tests {
         }
         assert_eq!(nav.replans, 0, "{}", nav.status());
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn gravel_pocket_pillars_only_to_a_clear_side_shelf_over_a_solid_base() {
+        for (dx, dz) in SIDES {
+            let mut sim = rig(39);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let feet = s.feet();
+            let shelf = feet.offset(dx, 2, dz);
+            sim.world.set(feet.down(), "gravel");
+            for (x, z) in SIDES {
+                sim.world.set(feet.offset(x, 0, z), "air");
+                sim.world.set(feet.offset(x, -1, z), "air");
+            }
+            for p in [feet.up().up(), feet.up().up().up(), shelf, shelf.up()] {
+                sim.world.set(p, "air");
+            }
+            let moves = gravel_exit(&s, &sim.world).unwrap();
+            assert_eq!(moves.len(), 3);
+            assert_eq!(moves.last().unwrap().to, shelf);
+            assert!(moves[..2].iter().all(|m| m.kind == MoveKind::Pillar
+                && m.place == Some(m.from)
+                && m.breaks.is_empty()
+                && !m.sprint));
+            assert!(retain_gravel_exit(&s, &sim.world, &moves));
+            for (p, block) in [
+                (feet.down().down(), "air"),
+                (feet.down().down(), "lava"),
+                (shelf.up(), "water"),
+                (shelf.down(), "sand"),
+                (shelf, "stone"),
+                (feet.offset(-dx, 2, -dz), "water"),
+            ] {
+                let mut changed = sim.world.clone();
+                changed.set(p, block);
+                assert!(gravel_exit(&s, &changed).is_none(), "{p:?} {block}");
+                assert!(!retain_gravel_exit(&s, &changed, &moves), "{p:?} {block}");
+            }
+            s.inventory[1] = None;
+            assert!(gravel_exit(&s, &sim.world).is_none());
+            execute(&mut sim, moves);
+            assert_eq!(sim.snapshot().feet(), shelf);
+            assert_eq!(sim.broken, 0);
+            assert_eq!(sim.placed, 2);
+        }
     }
 
     #[test]

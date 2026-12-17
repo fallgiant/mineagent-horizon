@@ -1115,6 +1115,8 @@ impl Brain {
                 } else if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
                     self.nav.moves.get(self.nav.index).is_some_and(|m|
                         !crate::forage::Forage::gravel_step_valid(s,w,m,p))
+                } else if c.last.b("gravelLift") == Some(true) {
+                    !vertical::retain_gravel_exit(s, w, &self.nav.moves)
                 } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
@@ -2855,9 +2857,22 @@ impl Brain {
         {
             c.revisit.remember(s, w);
         }
+        let mut gravel_lift = false;
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if fresh_scout && stage.s("goal") == Some("credits")
+            && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
+            && (origin.y < 48 || buried(w, origin))
+            && let Some(moves) = vertical::gravel_exit(s, w)
+        {
+            // Independent of the lake retry budget. A stranded iron survey
+            // after an interrupted return needs this same physical exit.
+            goal = Goal::Block(moves.last().unwrap().to);
+            gravel_lift = moves[0].kind == crate::path::MoveKind::Pillar;
+            surface_walk = Some(moves);
+            strategy = if gravel_lift { "shaft_up" } else { "leave_stone_stair" };
+            c.last.set("gravelLift", gravel_lift);
         } else if stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
             && c.trunk_attempt != Some(origin)
             && (next.s("kind") == Some("scout") || food_search)
@@ -3480,10 +3495,10 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_break: allow_break && !gravel_lift && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && !gravel_lift && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
@@ -6882,6 +6897,57 @@ mod tests {
         for middle in ["air", "suspicious_gravel", "white_concrete_powder", "water"] {
             w.set(p.offset(0, -3, 0), middle);
             assert!(!ascent_departure(&w, p), "{middle}");
+        }
+    }
+
+    #[test]
+    fn flooded_mine_survey_can_leave_a_stale_gravel_pocket_without_digging() {
+        for case in ["water", "iron", "no_place", "no_break", "no_explore"] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 39.;
+            s.inventory[0] = Some(Item::new("cobblestone", 2));
+            let f = s.feet();
+            w.set(f.down(), "gravel");
+            for h in 0..4 { w.set(f.offset(0,h,0), "air"); }
+            for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                w.set(f.offset(dx,0,dz), "air");
+                w.set(f.offset(dx,2,dz), "air");
+                w.set(f.offset(dx,3,dz), "air");
+            }
+            // The west dip is one block lower. Its three neighbors are
+            // open below us, so no rising step exists back out of the dip.
+            for (dx,dz) in [(-1,0),(-2,0),(-1,1),(-1,-1),(1,0),(0,1),(0,-1)] {
+                w.set(f.offset(dx,-1,dz), "air");
+            }
+            w.set(f.offset(-1,1,0), "air");
+            w.set(f.offset(0,1,-4), "water");
+            let stage = goal("credits").with("freshWorld", true)
+                .with("allowPlace", case != "no_place").with("allowBreak", case != "no_break")
+                .with("explore", case != "no_explore");
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.last_survey = Some(f);
+            c.stationary_surveys = 15;
+            let hint = Json::obj().with("kind", "scout")
+                .with("lookFor", if case == "water" {vec!["water"]} else {vec!["iron_ore"]})
+                .with("seekLake", case == "water");
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            if case.starts_with("no_") {
+                assert_ne!(c.last.b("gravelLift"), Some(true), "{case}");
+                continue;
+            }
+            assert_eq!(c.last.b("gravelLift"), Some(true), "{case}: {}", c.last);
+            assert_eq!(c.last.s("strategy"), Some("shaft_up"));
+            assert!(!b.nav.settings.allow_break && b.nav.settings.allow_place && !b.nav.settings.allow_sprint);
+            assert_eq!(b.nav.moves.len(), 3);
+            assert_eq!(c.lake_legs, 0);
+            w.set(f.down().down(), "air");
+            c.next = s.millis + 500;
+            b.campaign = Some(c);
+            b.campaign_tick(&s, &w);
+            assert!(b.nav_task.is_none());
         }
     }
 
