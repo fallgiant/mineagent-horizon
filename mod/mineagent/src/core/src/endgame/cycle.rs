@@ -58,6 +58,20 @@ impl Site {
             .sub(self.tangent().scale(0.165))
     }
 
+    // Recoil can leave the back of the player overlapping a new flame
+    // behind a spent corner. This target puts the whole box on one tile.
+    fn inset_target(self) -> Vec3 {
+        self.stand.bottom_center()
+            .sub(self.outward().scale(0.17))
+            .sub(self.tangent().scale(0.11))
+    }
+
+    fn inset_aim(self, height: f64) -> Vec3 {
+        self.foot.bottom_center().add(Vec3::new(0.,height,0.))
+            .sub(self.outward().scale(0.48))
+            .add(self.tangent().scale(0.48))
+    }
+
     fn clear_shift(self, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
         let lo = Vec3::new(
             from.x.min(to.x) - 0.3,
@@ -804,6 +818,29 @@ impl Cycle {
         None
     }
 
+    // This is not permission to cross fire. From an already occupied
+    // rear edge, motion may only reduce overlap on the same bedrock tile.
+    // Both clicks still require the entire swept box to be dry again.
+    fn inset_after_blast(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        if self.uses == 0 || self.uses != self.confirmed
+            || !self.spent.is_some_and(|p| p.foot == site.foot && p.stand == site.stand)
+            || !s.tick.checked_sub(self.use_tick).is_some_and(|t| t <= 60)
+            || !parts(s).is_some_and(|(head,_)| Some(head.id) == self.boss)
+            || !matches!(s.dragon_phase, Some(3 | 5..=7))
+            || s.feet() != site.stand || !s.on_ground || s.on_fire
+            || !site.clear_shift(w, site.inset_target(), site.inset_target())
+        { return false; }
+        let offset = s.pos.sub(site.stand.bottom_center());
+        let rear = site.stand.offset(-site.outward().x as i32,0,-site.outward().z as i32);
+        offset.dot(site.tangent()).abs() <= 0.2
+            && (-0.4..=0.).contains(&offset.dot(site.outward()))
+            && w.block(rear).is_some_and(|b| b.id == "fire")
+            && w.block(rear.up()).is_some_and(|b| b.is_air())
+            && w.block(rear.down()).is_some_and(|b| b.id == "bedrock")
+            && !s.entities.iter().any(|e| e.alive &&
+                e.aabb().intersects(&Aabb::entity(site.inset_target(),0.6,1.8)))
+    }
+
     // A confirmed blast may leave fire at either end of the bed. Horizon's
     // PlacementContext replaces clicked fire in place and checks replaceability
     // at the head. Reuse only a recent hit by this same boss at this exact
@@ -1434,7 +1471,10 @@ impl Cycle {
         // against the rim before assessing cover at the measured position.
         let outward = site.outward();
         let mirror = site.corner() && self.shifts > 0;
-        let target = if mirror {
+        let inset = mirror && self.inset_after_blast(s,w,site);
+        let target = if inset {
+            site.inset_target()
+        } else if mirror {
             site.mirror_target()
         } else {
             site.target()
@@ -1444,16 +1484,18 @@ impl Cycle {
             if s.vel.horizontal_length() > 0.009 {
                 return Some(hold());
             }
-            if mirror && !site.clear_shift(w, s.pos, target) {
+            let tolerance = if inset { 0.022 } else if mirror { 0.033 } else { 0.038 };
+            let escaping_rear = inset && offset.dot(outward) > 0.025 && self.placing.is_none();
+            if mirror && !escaping_rear && !site.clear_shift(w, s.pos, target) {
                 self.stop("blocked_corner_shift");
                 return None;
             }
-            if offset.length() > if mirror { 0.033 } else { 0.038 } {
+            if offset.length() > tolerance {
                 if self.centers >= 24 {
                     self.stop("corner_alignment");
                     return None;
                 }
-                self.status = Some("aligning_corner");
+                self.status = Some(if inset { "inset_after_blast" } else { "aligning_corner" });
                 let (yaw, _) = look_angles(s.pos, target);
                 // A first simultaneous sneak + forward input can still
                 // coast a full walking step. Establish sneak on a separate
@@ -1500,7 +1542,7 @@ impl Cycle {
                 self.stop("changed_bed");
                 return None;
             }
-            let (yaw, pitch) = look_angles(s.eye(), site.aim(0.30));
+            let (yaw, pitch) = look_angles(s.eye(), if inset { site.inset_aim(0.30) } else { site.aim(0.30) });
             let mut input = Controls {
                 yaw: Some(yaw),
                 pitch: Some(pitch),
@@ -1570,7 +1612,7 @@ impl Cycle {
         }
         let mut input = interact::place_on_floor(s, site.foot);
         if site.corner() {
-            let (yaw, pitch) = look_angles(s.eye(), site.aim(0.001));
+            let (yaw, pitch) = look_angles(s.eye(), if inset { site.inset_aim(0.001) } else { site.aim(0.001) });
             input.yaw = Some(yaw);
             input.pitch = Some(pitch);
             input.use_click |= reuse && Self::corner_fire_pick(s, w, site);
@@ -1623,6 +1665,7 @@ impl Cycle {
 mod tests {
     mod timing;
     mod hybrid_trials;
+    mod inset;
     use super::*;
     use crate::sim::GridWorld;
 
