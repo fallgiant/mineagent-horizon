@@ -96,6 +96,15 @@ fn integer(a: &Json, key: &str, min: i32, max: i32) -> Result<i32, String> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PlacementClick {
+    support: BlockPos,
+    face: [i32; 3],
+    tick: u64,
+    stance: BlockPos,
+    before: u32,
+}
+
 struct Cell {
     pos: BlockPos,
     want: String,
@@ -103,6 +112,7 @@ struct Cell {
     observed: Option<String>,
     removed: bool,
     placed: bool,
+    click: Option<PlacementClick>,
 }
 
 impl Cell {
@@ -340,6 +350,7 @@ impl Builder {
                 original,
                 removed: false,
                 placed: false,
+                click: None,
             });
         }
         cells.sort_by_key(|c| c.pos.y);
@@ -436,6 +447,11 @@ impl Builder {
                     .with("observed", c.observed.clone())
                     .with("breakConfirmed", c.removed)
                     .with("placementConfirmed", c.placed)
+                    .with("clickedSupport", c.click.map(|a| a.support.arr()))
+                    .with("clickedFace", c.click.map(|a| a.face))
+                    .with("clickedTick", c.click.map(|a| a.tick))
+                    .with("clickedFrom", c.click.map(|a| a.stance.arr()))
+                    .with("beforeCount", c.click.map(|a| a.before))
                     .with(
                         "verified",
                         c.matches() && (c.placed || c.original == c.want),
@@ -685,9 +701,24 @@ impl Builder {
                     }
                 }
             }
+            // Bind the observed face to this exact authorized gap on the
+            // dispatch tick. A click is separate from a confirmed receipt.
+            let [dx, dy, dz] = a.face;
+            if a.support.offset(dx, dy, dz) != p || !solid(w, a.support)
+                || !w.block(p).is_some_and(|b| b.is_air())
+            {
+                return self.stop("target_changed");
+            }
             input.use_click = true;
             self.missed_face = None;
             let receipt = Receipt::begin(s, p, &c.want);
+            self.cells[i].click = Some(PlacementClick {
+                support: a.support,
+                face: a.face,
+                tick: s.tick,
+                stance: s.feet(),
+                before: receipt.item_count,
+            });
             self.pending = Some(Pending::Place {
                 clicked: s.tick,
                 carried: receipt.item_count,
@@ -771,6 +802,31 @@ mod tests {
         assert!(b.cells.iter().all(Cell::matches));
         assert!(b.cells[0].removed && b.cells[0].placed);
         assert!(!b.cells[1].placed);
+    }
+
+    #[test]
+    fn repair_click_requires_current_support_and_the_exact_authorized_face() {
+        let mut sim = sim();
+        sim.give(0, "cobblestone", 2);
+        let mut s = sim.snapshot();
+        s.selected = 0;
+        let support = BlockPos::new(2, 63, 0);
+        let plan = || start(&sim, vec![cell(2, 64)]).unwrap();
+        let mut b = plan();
+        s.crosshair = Some(Crosshair::Block { pos: support, face: [1, 0, 0] });
+        assert!(!b.tick(&s, &sim.world).use_click && b.cells[0].click.is_none());
+        s.crosshair = Some(Crosshair::Block { pos: support, face: [0, 1, 0] });
+        let mut lost = sim.world.clone();
+        lost.set(support, "air");
+        assert!(!b.tick(&s, &lost).use_click && b.cells[0].click.is_none());
+        let mut b = plan();
+        assert!(b.tick(&s, &sim.world).use_click);
+        let report = b.status();
+        let gap = &report.get("cells").unwrap().as_array().unwrap()[0];
+        assert_eq!(gap.get("clickedSupport"), Some(&Json::from(support.arr())));
+        assert_eq!(gap.get("clickedFace"), Some(&Json::from([0i32, 1, 0])));
+        assert_eq!(gap.i("clickedTick"), Some(s.tick as i64));
+        assert_eq!(gap.b("placementConfirmed"), Some(false));
     }
 
     #[test]
