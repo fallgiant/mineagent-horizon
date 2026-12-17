@@ -1171,6 +1171,8 @@ impl Brain {
             && (self.nav.replans > 0
                 || if c.last.b("duneReturn")==Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|!dune::retain(s,w,m))
+                } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
+                    self.nav.moves.iter().skip(self.nav.index).take(3).any(|m| !ridge::retain(s,w,m))
                 } else if c.last.s("strategy") == Some("leave_timber_pocket") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
                         .any(|m| !forage_exit::retain_timber_step(s, w, m))
@@ -1440,6 +1442,8 @@ impl Brain {
                 // One fixed budget for the planned top-down cuts; normal
                 // stuck/replan detection still applies throughout.
                 12000 + self.nav.moves.iter().map(|m| m.breaks.len() as u64).sum::<u64>() * 1250
+            } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
+                35_000
             } else if long_return || c.last.s("strategy") == Some("revisit_iron") {
                 12000 + 300 * self.nav.moves.len().min(96) as u64
             } else { 12000 };
@@ -3640,6 +3644,16 @@ impl Brain {
                 goal=Goal::Block(last.to);
                 surface_walk=Some(moves);
                 strategy="leave_ridge";
+            } else if fresh_scout && stage.s("goal")==Some("credits") && exit.is_none()
+                && stage.b("explore")!=Some(false) && c.stationary_surveys>=2
+                && self.extra.settings.max_fall>=1
+                && let Some(moves)=ridge::shelf(s,w)
+                && let Some(last)=moves.last()
+            {
+                c.remember_surface(origin,s.tick);
+                goal=Goal::Block(last.to);
+                surface_walk=Some(moves);
+                strategy="leave_ridge_shelf";
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.
@@ -4034,10 +4048,10 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "leave_ridge_shelf" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && !gravel_lift && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
