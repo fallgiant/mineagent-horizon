@@ -555,6 +555,7 @@ impl Campaign {
             .with("rest", self.rest.report())
             .with("bedSupply", self.bed_supply.report())
             .with("portalCamp", self.portal_camp.report())
+            .with("gravelRolls", self.gravel.report(s))
             .with("fleece", self.fleece.report())
             .with("dragonPhase", s.dragon_phase.map(u32::from))
             .with("dayTime", s.day_time)
@@ -2167,7 +2168,16 @@ impl Brain {
             // action starts. Reacquire before firing range, but do not let
             // unrelated distant mobs chain the retreat across the map.
             let known = shooter && c.pursuers.iter().any(|&(id, _)| id == e.id);
-            let radius_sq = if known && c.evade.active() { 24. * 24. }
+            // During the last part of a verified bite the tracked spider
+            // can cross the ordinary eight-block alert radius. Keep holding
+            // use for one extra block only against that same pursuer.
+            let finishing = solo && e.short_kind() == "spider" && s.using_item
+                && s.hurt_time == 0 && s.damage_taken == 0.
+                && self.eating.is_some_and(|(since,before,_)| before <= 14
+                    && (1000..=2300).contains(&s.millis.saturating_sub(since)))
+                && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
+            let radius_sq = if finishing { 7. * 7. }
+                else if known && c.evade.active() { 24. * 24. }
                 else if known { 21. * 21. } else if shooter { 16. * 16. } else { 64. };
             // A sprint past a spider must clear the fast-mob meal radius,
             // even if it leaves ordinary melee range halfway through.
@@ -2319,7 +2329,16 @@ impl Brain {
                 && !matches!(it.short(),"chicken"|"golden_apple"|"enchanted_golden_apple")
                 && inventory::food_value(&it.id).is_some())
             && s.entities.iter().filter(|e| e.hostile && e.alive).all(|e|e.pos.distance_sqr(s.pos)>=21.*21.);
-        if s.on_ground && (behind || gap) {
+        // A fast pack can force a reversal at the edge of a clearing
+        // before the 16-block moving goal is reached. Use the first
+        // continuous opening that covers selection, aiming and a full bite.
+        // Do not relax the other meal guards or stop for a trailing mob.
+        let running_gap = pursuit && hungry_chase && meal_gap && !close && !shooter_present
+            && c.evade.active() && s.hurt_time == 0 && s.damage_taken == 0.
+            && c.melee_runner.is_some_and(|(id, until)| s.millis < until
+                && s.entity(id).is_some_and(|e| e.short_kind() == "spider"))
+            && retreat_meal::pack_gap(s);
+        if s.on_ground && (behind || gap || running_gap) {
             c.evade.stop();
             c.retry_evade=0;
             return self.retreat_meal(s,w);

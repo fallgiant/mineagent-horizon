@@ -17,6 +17,7 @@ const MAX_ROLLS: u8 = 32;
 pub(crate) struct Gravel {
     run: Option<Run>,
     retry_after: u64,
+    verified_breaks: u32,
 }
 
 struct Run {
@@ -31,9 +32,10 @@ struct Run {
 
 enum Phase {
     Equip,
+    Preparing(u8),
     Staging,
     Placing(Receipt),
-    Digging,
+    Digging(Option<u8>),
     Pickup,
 }
 
@@ -167,6 +169,28 @@ fn site(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
 }
 
 impl Gravel {
+    // Distinguish attempts from receipt-confirmed breaks. Inventory
+    // deltas at the runner's sampling cadence can miss entire rerolls.
+    pub(crate) fn report(&self, s: &Snapshot) -> Json {
+        let r = Json::obj().with("verifiedBreaks", self.verified_breaks);
+        let Some(run) = &self.run else {
+            return r.with("phase", "idle");
+        };
+        let phase = match run.phase {
+            Phase::Equip => "equip",
+            Phase::Preparing(_) => "stage_shovel",
+            Phase::Staging => "stage_gravel",
+            Phase::Placing(_) => "place",
+            Phase::Digging(Some(_)) => "shovel",
+            Phase::Digging(None) => "hand",
+            Phase::Pickup => "pickup",
+        };
+        r.with("phase", phase)
+            .with("phaseTicks", s.tick.saturating_sub(run.since))
+            .with("runClicks", run.rolls)
+            .with("target", run.at.arr())
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.run.is_some()
     }
@@ -235,7 +259,11 @@ impl Gravel {
 
     pub(crate) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let run = self.run.as_mut()?;
+        let digging = matches!(run.phase, Phase::Digging(_));
         if let Some(c) = run.step(s, w) {
+            if digging && matches!(run.phase, Phase::Pickup) {
+                self.verified_breaks = self.verified_breaks.saturating_add(1);
+            }
             return Some(c);
         }
         // Leave all completion accounting to the planner's next inventory read.
@@ -243,6 +271,25 @@ impl Gravel {
         self.run = None;
         Some(Controls::idle())
     }
+}
+
+// The feed does not enumerate all components. Lack of a reported Silk
+// Touch enchantment alone is not enough to identify an ordinary shovel.
+fn plain_shovel(s: &Snapshot, slot: usize) -> bool {
+    s.item(slot).is_some_and(|it| {
+        it.count == 1
+            && it.plain_tool
+            && it.short().ends_with("_shovel")
+            && it.enchantments.is_empty()
+            && it.durability_left().is_some_and(|n| n > 0)
+    })
+}
+
+fn shovel(s: &Snapshot, slots: std::ops::Range<usize>) -> Option<usize> {
+    let gravel = crate::blocks::classify("gravel");
+    slots.filter(|&i| plain_shovel(s, i)).min_by_key(|&i| {
+        crate::blocks::break_ticks(&gravel, &s.item(i).unwrap().id).unwrap_or(f32::INFINITY) as u32
+    })
 }
 
 impl Run {
@@ -262,6 +309,19 @@ impl Run {
         let clear = block.is_air();
         let idle = Controls::idle;
         match &mut self.phase {
+            Phase::Preparing(slot) => {
+                if !clear || stock != self.gravel || elapsed > 12 {
+                    return None;
+                }
+                if !plain_shovel(s, *slot as usize) {
+                    return Some(idle());
+                }
+                // Mark the attempt consumed so a delayed swap or later
+                // tool break cannot trigger another backpack transaction.
+                self.phase = Phase::Equip;
+                self.since = s.tick;
+                Some(idle())
+            }
             Phase::Equip | Phase::Staging => {
                 if elapsed > 32
                     || !clear
@@ -270,13 +330,43 @@ impl Run {
                 {
                     return None;
                 }
+                // Stage at most once, before owning a placed block. Leave
+                // another free hotbar slot for gravel and never move gear.
+                if self.rolls == 0
+                    && self.since == self.started
+                    && matches!(self.phase, Phase::Equip)
+                    && shovel(s, 0..9).is_none()
+                    && let Some(index) = shovel(s, 9..36)
+                    && let Some(slot) = (0..9).filter(|&i| s.item(i).is_none()).nth(1)
+                {
+                    self.phase = Phase::Preparing(slot as u8);
+                    return Some(Controls {
+                        active: true,
+                        inventory: vec![crate::snapshot::InvOp::Swap {
+                            index,
+                            hotbar: slot as u8,
+                        }],
+                        ..idle()
+                    });
+                }
                 if !s.held().is_some_and(|i| i.short() == "gravel") {
                     if matches!(self.phase, Phase::Staging) {
                         return Some(idle());
                     }
                     let index =
                         (0..36).find(|&i| s.item(i).is_some_and(|it| it.short() == "gravel"))?;
-                    let (select, inventory) = inventory::hold(s, index, inventory::staging_slot(s));
+                    let mut slot = inventory::staging_slot(s);
+                    if plain_shovel(s, slot as usize) {
+                        if let Some(other) = (0..9).rev().find(|&i| {
+                            !plain_shovel(s, i)
+                                && s.item(i).is_none_or(|it| {
+                                    it.max_damage == 0 && inventory::food_value(&it.id).is_none()
+                                })
+                        }) {
+                            slot = other as u8;
+                        }
+                    }
+                    let (select, inventory) = inventory::hold(s, index, slot);
                     self.phase = Phase::Staging;
                     return Some(Controls {
                         active: true,
@@ -299,12 +389,23 @@ impl Run {
                 }
                 receipt.observe(s);
                 if block.id == "gravel" && receipt.confirmed(s) {
-                    self.phase = Phase::Digging;
+                    let slot = shovel(s, 0..9).map(|i| i as u8);
+                    self.phase = Phase::Digging(slot);
                     self.since = s.tick;
+                    // Overlap turning with tool selection. Never attack
+                    // on the switching observation or before both receipts.
+                    let (yaw, pitch) = look_angles(s.eye(), p.center());
+                    return Some(Controls {
+                        active: true,
+                        select: slot,
+                        yaw: Some(yaw),
+                        pitch: Some(pitch),
+                        ..idle()
+                    });
                 }
                 Some(idle())
             }
-            Phase::Digging => {
+            Phase::Digging(slot) => {
                 if elapsed > 65 {
                     return None;
                 }
@@ -322,16 +423,22 @@ impl Run {
                     }
                     return Some(idle());
                 }
-                if block.id != "gravel"
-                    || stock + 1 != self.gravel
-                    || p == s.feet()
-                    || s.held()
-                        .is_some_and(|it| it.short() != "gravel" || it.enchant("silk_touch") != 0)
+                if block.id != "gravel" || stock + 1 != self.gravel || p == s.feet() {
+                    return None;
+                }
+                if let Some(i) = *slot {
+                    if !plain_shovel(s, i as usize) {
+                        return None;
+                    }
+                    if s.selected != i {
+                        return (elapsed <= 5).then(idle);
+                    }
+                } else if s
+                    .held()
+                    .is_some_and(|it| it.short() != "gravel" || it.enchant("silk_touch") != 0)
                 {
                     return None;
                 }
-                // Mine with the empty hand or the remaining gravel stack.
-                // Tool selection must not silently choose a Silk Touch shovel.
                 let (yaw, pitch) = look_angles(s.eye(), p.center());
                 Some(Controls {
                     active: true,
@@ -355,9 +462,23 @@ impl Run {
                     self.at = site(s, w)?;
                     self.phase = Phase::Equip;
                     self.since = s.tick;
-                    return Some(idle());
+                    // Align while selecting the next stack. Keep the
+                    // next placement on a fresh, stationary observation.
+                    let mut aim = interact::place_on_floor(s, self.at);
+                    aim.use_click = false;
+                    aim.select = (0..9)
+                        .find(|&i| s.item(i).is_some_and(|it| it.short() == "gravel"))
+                        .map(|i| i as u8)
+                        .filter(|&i| i != s.selected);
+                    return Some(aim);
                 }
-                if elapsed > 12 && stock + 1 == self.gravel && s.feet() != p {
+                // Overlap the pickup delay with a short step, but stay
+                // on the original tile when already close enough.
+                if (elapsed > 12
+                    || (elapsed >= 3 && s.pos.sub(p.bottom_center()).horizontal_length() > 1.05))
+                    && stock + 1 == self.gravel
+                    && s.feet() != p
+                {
                     return Some(interact::walk_to(s, p.bottom_center()));
                 }
                 Some(idle())
@@ -564,6 +685,9 @@ mod tests {
             let mut update = sim.snapshot();
             update.block_updates = vec![(p, "minecraft:air".into())];
             sim.apply(&g.tick(&update, &sim.world).unwrap());
+            let report = g.report(&sim.snapshot());
+            assert_eq!(report.i("verifiedBreaks"), Some((i + 1) as i64));
+            assert_eq!(report.s("phase"), Some("pickup"));
             for _ in 0..5 {
                 let c = g.tick(&sim.snapshot(), &sim.world).unwrap();
                 assert!(!c.attack_hold && !c.use_click);
@@ -578,6 +702,61 @@ mod tests {
             assert_eq!(g.active(), i < 2);
         }
         assert_eq!(sim.snapshot().count("flint"), 1);
+    }
+
+    #[test]
+    fn plain_shovel_overlaps_the_verified_break_and_custom_tools_are_never_swung() {
+        let mut times = Vec::new();
+        for (slot, plain) in [(4, true), (15, true), (4, false)] {
+            let (mut sim, _, _) = fixture();
+            let mut shovel = Item::new("iron_shovel", 1);
+            shovel.plain_tool = plain;
+            sim.inventory[slot] = Some(shovel);
+            let mut g = begin(&sim);
+            let p = place(&mut g, &mut sim);
+            confirm(&mut sim, &mut g, p);
+            let started = sim.tick;
+            for _ in 0..35 {
+                let s = sim.snapshot();
+                let c = g.tick(&s, &sim.world).unwrap();
+                if c.attack_hold {
+                    assert_eq!(
+                        s.held().unwrap().short(),
+                        if plain { "iron_shovel" } else { "gravel" }
+                    );
+                    assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==p));
+                }
+                sim.apply(&c);
+                if sim.broken > 0 {
+                    break;
+                }
+            }
+            assert_eq!(sim.broken, 1);
+            times.push(sim.tick - started);
+        }
+        assert_eq!(times[0], times[1]);
+        assert!(times[0] * 2 < times[2], "{times:?}");
+    }
+
+    #[test]
+    fn a_tool_replaced_after_selection_aborts_the_break() {
+        let (mut sim, _, _) = fixture();
+        sim.give(3, "diamond_shovel", 1);
+        let mut g = begin(&sim);
+        let p = place(&mut g, &mut sim);
+        confirm(&mut sim, &mut g, p);
+        let select = g.tick(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(select.select, Some(3));
+        assert!(!select.attack_hold);
+        sim.apply(&select);
+        sim.inventory[3]
+            .as_mut()
+            .unwrap()
+            .enchantments
+            .push(("silk_touch".into(), 1));
+        let release = g.tick(&sim.snapshot(), &sim.world).unwrap();
+        assert!(!release.attack_hold && !g.active());
+        assert_eq!(sim.broken, 0);
     }
 
     #[test]

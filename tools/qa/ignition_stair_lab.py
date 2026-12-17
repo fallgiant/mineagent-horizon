@@ -138,7 +138,7 @@ def sample(proc,epoch,running):
     p=state["player"]
     row=dict(tick=state["ticks"],dim=dim,pos=p["block_pos"],hp=p["health"],screen=state["screen"],
              cursor=bridge["cursor"],phase=status.get("phase"),strategy=last.get("strategy"),
-             action=last.get("action"),**{k:items.get(k,0) for k in
+             action=last.get("action"),gravelRolls=status.get("gravelRolls"),**{k:items.get(k,0) for k in
              ("obsidian","iron_ingot","gravel","flint","flint_and_steel")})
     emit("sample",**row)
     return row
