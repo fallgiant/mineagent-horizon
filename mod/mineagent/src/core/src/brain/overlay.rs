@@ -156,14 +156,34 @@ impl Brain {
             line("reflex", format!("{h} · target {}", pos(r.get("target").unwrap_or(&Json::Null))));
         }
 
-        // The most recent decisions, newest last.
-        let skip = self.trace.len().saturating_sub(trace_lines);
-        for t in self.trace.iter().skip(skip) {
+        // The most recent decisions, newest last. Read-only queries (status polls from the CLI or
+        // an MCP client) are left out so they don't push the bot's own decisions off the panel.
+        let mut recent: Vec<&Json> = self.trace.iter().rev().filter(|t| !is_query_entry(t)).take(trace_lines).collect();
+        recent.reverse();
+        for t in recent {
             let at = t.s("at").map(|a| a.get(11..19).unwrap_or(a).to_string()).unwrap_or_default();
             line("trace", format!("{at} {} {}", t.s("kind").unwrap_or("?"), short(t.get("data").unwrap_or(&Json::Null), 90)));
         }
         out
     }
+}
+
+/// A trace entry for a tool call that only reads state.
+fn is_query_entry(t: &Json) -> bool {
+    t.s("kind") == Some("tool") && t.get("data").and_then(|d| d.s("tool")).is_some_and(is_query_tool)
+}
+
+fn is_query_tool(tool: &str) -> bool {
+    let name = tool.rsplit('.').next().unwrap_or(tool);
+    name.starts_with("get")
+        || name.ends_with("_get")
+        || name.ends_with("status")
+        || name.ends_with("readiness")
+        || matches!(
+            name,
+            "trace_tail" | "summary" | "wait" | "poll" | "tools" | "find" | "list_recipes" | "settings" | "instances"
+                | "debug_overlay" | "progression" | "verify" | "list_modules" | "scan_blocks" | "inspect_movement"
+        )
 }
 
 #[cfg(test)]
@@ -176,6 +196,16 @@ mod tests {
         assert_eq!(goal_text(&Json::obj().with("type", "xz").with("x", -10.0).with("z", 4.4)), "-10 ~ 4");
         assert_eq!(goal_text(&Json::obj().with("x", 1.0).with("y", 64.0).with("z", 2.0)), "1 64 2");
         assert_eq!(goal_text(&Json::obj().with("y", 12.0)), "y=12");
+    }
+
+    #[test]
+    fn status_polls_are_not_decisions() {
+        for q in ["agent.campaign_status", "baritone.get_status", "agent.goal_get", "inventory.summary", "agent.trace_tail", "mineagent.debug_overlay", "game.get_state"] {
+            assert!(is_query_tool(q), "{q}");
+        }
+        for a in ["baritone.goto", "agent.campaign_start", "combat.engage", "agent.goal_set", "crafting.craft", "agent.stop"] {
+            assert!(!is_query_tool(a), "{a}");
+        }
     }
 
     #[test]
