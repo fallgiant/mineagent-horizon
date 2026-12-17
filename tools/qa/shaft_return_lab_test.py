@@ -85,11 +85,13 @@ class ShaftReturn(unittest.TestCase):
         with patch.object(lab,"setup"), patch.object(lab,"sample",side_effect=rows), \
              patch.object(lab,"observe",return_value=cells), patch.object(lab.mq,"call",side_effect=call), \
              patch.object(lab.mq,"ctl",return_value=dict(last=7,events=[])) as ctl, \
-             patch.object(lab.field,"expect") as expect, patch.object(lab.time,"sleep"):
+             patch.object(lab.field,"expect") as expect, patch.object(lab.time,"sleep"), \
+             patch.object(lab,"emit") as emit:
             lab.trial(None,"same",None,True)
             self.assertEqual(calls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
             self.assertEqual({c.args[0] for c in ctl.call_args_list},{"events","input-log"})
             self.assertEqual(expect.call_count,len(lab.CAPS))
+            emit.assert_called_once_with("history", candidate=True, page=page, capChanges=[])
 
 
 if __name__=="__main__":

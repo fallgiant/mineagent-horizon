@@ -703,6 +703,26 @@ impl<'a> Survey<'a> {
         )
     }
 
+    // A buried vein can enter the survey radius partway up a pillar.
+    // Reaching it by cutting a side passage spends the pick reserved for
+    // the exit. Even a side face needs a pickup detour in a sealed shaft.
+    // Leave open galleries and unlatched mining available as usual.
+    fn shaft_ore_detour(&self, next: &Json) -> bool {
+        if !self.pinned || next.s("kind") != Some("gather") || next.s("tool") != Some("baritone.mine")
+            || !next.get("arguments").and_then(|a| a.get("blocks")).and_then(Json::as_array)
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str().is_some_and(|id|
+                    matches!(short(id), "iron_ore" | "deepslate_iron_ore" | "diamond_ore" | "deepslate_diamond_ore"))))
+        {
+            return false;
+        }
+        let p = self.s.feet();
+        let solid = |q| self.world.block(q).is_some_and(|b| b.full());
+        solid(p.up().up()) && [(1,0), (-1,0), (0,1), (0,-1)].into_iter().all(|(dx,dz)| {
+            let side = p.offset(dx, 0, dz);
+            solid(side) && solid(side.up())
+        })
+    }
+
     // Keep the same pick eligibility and three-use reserve as prospecting.
     // A second worn tool contributes only the cuts it can actually perform.
     fn ore_trip(&self, next: &Json) -> Option<(u8, u32)> {
@@ -3375,7 +3395,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     // a midway coal pickup. Safety, food, active veins and workshop
     // receipts still take priority; the campaign owns the return latch.
     if fresh_miner && args.b("creditsRun")==Some(true) && args.b("returnForHandles")==Some(true)
-        && s.integrated && s.food>14 && s.health>10. && survey.ore_trip(&next).is_some()
+        && s.integrated && s.food>14 && s.health>10.
+        && (survey.ore_trip(&next).is_some() || survey.shaft_ore_detour(&next))
         && survey.count("log")==0 && survey.count("planks")<2 && s.count("stick")<2
         && s.inventory.iter().take(36).any(Option::is_none)
     {
@@ -5694,6 +5715,38 @@ mod tests {
         let local=go(&s,&w,a);
         assert_eq!(next(&local).s("kind"),Some("gather"),"{local}");
         assert_ne!(next(&local).b("returnForHandles"),Some(true));
+    }
+
+    #[test]
+    fn latched_handle_return_keeps_a_sealed_pillar_out_of_buried_iron() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        s.inventory[11] = None;
+        let mut w = GridWorld::flat();
+        let p = s.feet();
+        for x in -3..=3 {
+            for z in -3..=3 {
+                for y in 0..=4 {
+                    if (x,z) != (0,0) || y >= 2 { w.set(p.offset(x,y,z), "stone"); }
+                }
+            }
+        }
+        w.set(p.offset(2,0,0), "iron_ore");
+        let a = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("surveyLakes", true).with("creditsRun", true);
+        let ordinary = go(&s, &w, a.clone());
+        assert_eq!(next(&ordinary).s("kind"), Some("gather"), "{ordinary}");
+        let returning = a.with("returnForHandles", true);
+        let retreat = go(&s, &w, returning.clone());
+        assert_eq!(next(&retreat).b("returnForHandles"), Some(true), "{retreat}");
+        assert_eq!(next(&retreat).get("lookFor"), Some(&Json::from(LOGS.to_vec())));
+        w.set(p.offset(1,0,0), "iron_ore");
+        let adjacent = go(&s, &w, returning.clone());
+        assert_eq!(next(&adjacent).b("returnForHandles"), Some(true), "{adjacent}");
+        w.set(p.offset(-1,0,0), "air");
+        w.set(p.offset(-1,1,0), "air");
+        let gallery = go(&s, &w, returning);
+        assert_eq!(next(&gallery).s("kind"), Some("gather"), "{gallery}");
     }
 
     #[test]

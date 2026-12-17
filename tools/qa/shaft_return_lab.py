@@ -181,6 +181,9 @@ def trial(proc, epoch, cancelled, candidate):
     page = mq.call("agent.wait",after=after,all=True,limit=128)
     page["events"] = events+page["events"]
     audit(cursors)
+    emit("history", candidate=candidate, page=page,
+         capChanges=[dict(pos=p, before=name, after=cells.get(p, "air"))
+                     for p,name in CAPS.items() if cells.get(p) != name])
     proof = verify(rows,epoch,page,cells,candidate)
     # Independent server confirmation only after the campaign and audit.
     for p,name in CAPS.items():
