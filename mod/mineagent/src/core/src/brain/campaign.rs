@@ -2556,11 +2556,11 @@ impl Brain {
             // Allow a small lateral adjustment on angled approaches. At
             // long range preserve space to turn around terrain obstacles.
             let margin = (range - 0.75).min(21.);
-            c.evade.tick(s, &EscapeMargin {
+            c.evade.tick_escape(s, &EscapeMargin {
                 world: w, archers: &visible_shooters, min_sq: margin * margin,
             })
         } else {
-            c.evade.tick(s, w)
+            c.evade.tick_escape(s, w)
         };
         // The navigator measures full blocks. It can arrive just inside
         // the continuous tracking radius. Hand off on this same tick so

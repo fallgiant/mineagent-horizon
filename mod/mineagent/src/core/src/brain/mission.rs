@@ -296,7 +296,7 @@ impl Brain {
             if let Some((_, food, _)) = self.eating.as_mut() {
                 *food = s.food;
             }
-            let mut controls = m.escape.tick(s, w);
+            let mut controls = m.escape.tick_escape(s, w);
             self.combat.guard_retreat(s, w, &mut controls);
             return Some(controls);
         }

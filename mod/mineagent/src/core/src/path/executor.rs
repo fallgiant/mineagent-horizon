@@ -385,6 +385,14 @@ impl Navigator {
 
     /// One tick of navigation. Returns the inputs to apply (inactive when idle or finished).
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
+        self.drive(s, world, false)
+    }
+
+    pub(crate) fn tick_escape(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
+        self.drive(s, world, true)
+    }
+
+    fn drive(&mut self, s: &Snapshot, world: &dyn BlockView, escape: bool) -> Controls {
         if self.state != NavState::Moving {
             return Controls::idle();
         }
@@ -441,7 +449,7 @@ impl Navigator {
             }
         }
         if self.index >= self.moves.len() {
-            return self.tick(s, world);
+            return self.drive(s, world, escape);
         }
         let m = self.moves[self.index].clone();
         let bt = |b: &BlockInfo| inventory::route_break_ticks(s, b);
@@ -511,7 +519,7 @@ impl Navigator {
             }
             Phase::Break(b) => self.mine(s, world, b, &mut c),
             Phase::Place(p) => self.place(s, world, &m, p, &mut c),
-            Phase::Walk => walk(s, world, &m, &mut c),
+            Phase::Walk => walk(s, world, &m, &mut c, escape),
         }
         c
     }
@@ -727,14 +735,19 @@ pub fn standing_pos(s: &Snapshot, world: &dyn BlockView) -> BlockPos {
     f
 }
 
-fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls) {
+fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls, escape: bool) {
     let target = m.to.bottom_center();
     let to = target.sub(s.pos);
     let horizontal = to.horizontal_length();
     let want_yaw = if horizontal > 0.05 { yaw_of(to) } else { s.yaw };
-    c.yaw = Some(approach_angle(s.yaw, want_yaw, 35.0));
+    // Retreat may face a shield backwards after navigation. Waiting for
+    // camera alignment there would turn partway, face the attacker again
+    // and never walk. Issue the checked ground leg in world space first.
+    let direct = escape && matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal
+        | MoveKind::Ascend | MoveKind::Descend | MoveKind::Fall);
+    c.yaw = Some(if direct { want_yaw } else { approach_angle(s.yaw, want_yaw, 35.0) });
     c.pitch = Some(if m.kind == MoveKind::Downward { 90.0 } else { 15.0 });
-    let aligned = (crate::geom::wrap_degrees(want_yaw - s.yaw)).abs() < 45.0;
+    let aligned = direct || (crate::geom::wrap_degrees(want_yaw - s.yaw)).abs() < 45.0;
     if horizontal > 0.15 {
         // Rotate in place before committing. Fractional forward input is
         // still a full key press on a digital keyboard.
@@ -823,6 +836,23 @@ mod tests {
     }
 
     #[test]
+    fn only_escape_can_walk_backwards_immediately_and_still_brakes_at_a_cliff() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.9));
+        let mut s = sim.snapshot();
+        s.yaw = 0.;
+        let m = Move { from:s.feet(), to:s.feet().offset(0,0,-1), kind:MoveKind::Traverse,
+            breaks:vec![], cost:1., sprint:true, place:None };
+        for y in 1..=4 { sim.world.set(m.to.offset(0,-y,-1), "air"); }
+        let mut ordinary = Controls::idle();
+        walk(&s, &sim.world, &m, &mut ordinary, false);
+        assert_eq!(ordinary.forward, 0.);
+        let mut escape = Controls::idle();
+        walk(&s, &sim.world, &m, &mut escape, true);
+        assert!(escape.forward > 0. && escape.sneak && !escape.sprint);
+        assert!(crate::geom::view_vector(escape.yaw.unwrap(), 0.).z < -0.99);
+    }
+
+    #[test]
     fn traverse_brakes_before_cliff_but_keeps_speed_on_level_ground() {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.1, 64., 0.5));
         let mut s = sim.snapshot();
@@ -830,13 +860,13 @@ mod tests {
         let m = Move { from:s.feet(), to:s.feet().offset(1,0,0), kind:MoveKind::Traverse,
             breaks:vec![], cost:1., sprint:true, place:None };
         let mut c = Controls::idle();
-        walk(&s,&sim.world,&m,&mut c);
+        walk(&s,&sim.world,&m,&mut c,false);
         assert!(c.sprint && !c.sneak);
         for y in 1..=4 {
             sim.world.set(m.to.offset(1,-y,0), "air");
         }
         let mut c = Controls::idle();
-        walk(&s,&sim.world,&m,&mut c);
+        walk(&s,&sim.world,&m,&mut c,false);
         assert!(!c.sprint && c.sneak && c.forward > 0.);
     }
 
