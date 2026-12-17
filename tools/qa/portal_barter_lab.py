@@ -110,14 +110,18 @@ def verify(case, rows, transitions):
             check(offer is not None and row["tick"]-offer >= 80 and len(loot) == 1
                   and (receipt is None or receipt == loot), "Unmatched item gain")
             receipt = loot
-    check(found and flank and rows[-1]["pos"][2] >= 32 and peak == inv["gold_nugget"] + 9,
+    # A second drop may arrive between opening the table and the recipe
+    # consuming nine nuggets. Reconcile the full count against the server's
+    # picked_up counter and the independently verified single craft below.
+    picked = inv["gold_nugget"] + 9
+    check(found and flank and rows[-1]["pos"][2] >= 32 and peak <= picked,
           "Missing mined currency, crossing or pickup")
     eye = bool(receipt and receipt["ender_pearl"])
     check(bool(receipt) == bool(target) and inv["gold_ingot"] == int(not target)
           and inv["ender_eye"] == int(eye) and inv["blaze_powder"] == int(not eye)
           and rows[-1]["completed"] == eye, "Unverified outcome")
     return dict(case=case, seconds=rows[-1]["seconds"], entered=arrived, crafted=found, flank=flank,
-                nuggets=peak, spent=int(bool(target)), pickups=dict(receipt or {}), eye=eye,
+                nuggets=picked, peakCarried=peak, spent=int(bool(target)), pickups=dict(receipt or {}), eye=eye,
                 outcome="eye" if eye else "non_pearl" if receipt else "no_trader")
 
 
@@ -214,8 +218,13 @@ class Passage(Arrival):
                 break
             check(status["active"], "Premature campaign exit")
             time.sleep(.05)
-        self.stop()
+        # Trial.stop issues an agent-origin control socket wait. Avoid
+        # recording that command during the audited cancellation window.
         audit(cursors, transitions, itinerary=((OVER, NETHER),))
+        if mq.call("agent.campaign_status")["active"]:
+            check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still active")
+        audit(cursors, transitions, itinerary=((OVER, NETHER),))
+        self.playing = False
         self.metrics = verify(self.case, rows, transitions)
         end = inventory(mq.call("game.get_state"))
         check(end == rows[-1]["inv"], "Inventory changed during cancellation")

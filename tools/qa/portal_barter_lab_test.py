@@ -62,6 +62,18 @@ class Verification(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify("west",rows,[1])
 
+    def test_pickup_during_crafting_consumes_exactly_nine(self):
+        rows = trace()
+        rows[4]["inv"]["gold_nugget"] = 9
+        for row in rows[5:]:
+            row["inv"]["gold_nugget"] = 5
+        result = lab.verify("west", rows, [1])
+        self.assertEqual(result["nuggets"], 14)
+        self.assertEqual(result["peakCarried"], 9)
+        rows[4]["inv"]["gold_nugget"] = 15
+        with self.assertRaises(RuntimeError):
+            lab.verify("west", rows, [1])
+
     def test_exact_ore_cuts(self):
         cells = {(x,y,z):"nether_gold_ore" for x, lo, hi in ((4,5,17),(-4,6,16))
                  for y in (112,113) for z in range(lo,hi)}
