@@ -559,6 +559,19 @@ impl Brain {
                     i64::from(s.count("gravel")) == before + 1)
                     && m.observed.is_some_and(|p| w.block(p).is_some_and(|b| b.is_air())
                         && !s.entities.iter().any(|e| is_drop_near(e, &[p])));
+                // An earlier throw can fall back down the shaft while
+                // mining. Keep the original inventory test and ore pin;
+                // never count a missing ore block as a successful pickup.
+                if m.next.s("kind") == Some("gather") && m.args.b("creditsRun") == Some(true)
+                    && conditions.iter().any(|test| test.s("kind") == Some("inventory")
+                        && test.s("item").is_some_and(|id| s.count(id) == 0))
+                    && m.observed.is_some_and(|p| p.dist_sqr(s.feet()) <= 4
+                        && w.block(p).is_some_and(|b| b.is_air()))
+                    && !self.campaign_work_unsafe(s) && self.make_pickup_room(&m.args, s, w)
+                {
+                    m.next_check = s.millis + 50;
+                    return None;
+                }
                 if m.safe_ticks < 8 && !gravel_returned {
                     m.safe_ticks += 1;
                     m.next_check = s.millis + 200;

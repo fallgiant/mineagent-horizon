@@ -26,6 +26,7 @@ pub(super) struct Packing {
     discard_after: u64,
     aiming: Option<(BlockPos, u64)>,
     last_spoil: Option<(String, u32, BlockPos)>,
+    retried_spoil: bool,
 }
 
 fn regular(i: &Item) -> bool {
@@ -252,11 +253,24 @@ impl Packing {
         None
     }
 
+    fn nearby_spoil(&self, s: &Snapshot) -> bool {
+        self.last_spoil.as_ref().is_some_and(|(id, expected, at)|
+            s.count(id) > *expected && at.dist_sqr(s.feet()) < 36)
+    }
+
+    // A vertical shaft can funnel a thrown stack straight back into the
+    // only free slot. Permit one more attempt, only after the first click
+    // had time to settle. A second refusal must stop at this location.
+    fn retry_spoil(&self, args: &Json, s: &Snapshot, free: usize) -> bool {
+        free == 0 && iron_descent(args, s) && !self.retried_spoil && self.nearby_spoil(s)
+            && s.millis.saturating_add(3500) >= self.discard_after
+    }
+
     // Only explicitly opted-in fresh starts may discard mining spoil.
-    // Keep three full stacks of the same material even after a drop.
+    // Keep at least 192 blocks of the same material even after a drop.
     fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
-            || free > 4 || (free > 2 && !early_room(args,s)) || s.millis < self.discard_after
+            || free > 4 || (free > 2 && !early_room(args,s)) || (s.millis < self.discard_after && !self.retry_spoil(args,s,free))
         {
             return None;
         }
@@ -267,6 +281,7 @@ impl Packing {
         let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
             && solo_run(args, s) && s.vehicle_id.is_none() && !s.eye_in_water
             && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit));
+        let descent = free <= 1 && iron_descent(args, s);
         let slot = (9..36).filter_map(|slot| {
             let it = s.item(slot)?;
             if !regular(it) || !matches!(it.short(),
@@ -279,7 +294,7 @@ impl Packing {
             let surplus = if it.count == 64 {
                 matching.map(|other| other.count).sum::<u32>() >= 256
             } else {
-                nether && matching.filter(|other| other.count == 64).take(3).count() == 3
+                (nether || descent) && matching.filter(|other| other.count == 64).take(3).count() == 3
             };
             surplus.then_some((it.count, slot))
         }).min()?.1;
@@ -288,8 +303,9 @@ impl Packing {
         // same guard to healthy solo credits runs down to the last slot.
         // Emergency food packing retains its original stricter slot gate.
         if (free > 2 || early_room(args, s) || nether)
-            && self.last_spoil.as_ref().is_some_and(|(id,expected,at)|
-            s.count(id) > *expected && at.dist_sqr(s.feet()) < 36)
+            && self.nearby_spoil(s)
+            && !(self.retry_spoil(args,s,free) && self.last_spoil.as_ref().is_some_and(|(id,expected,_)|
+                s.item(slot).is_some_and(|it| it.id == *id && s.count(id) == *expected + it.count)))
         {
             return None;
         }
@@ -300,6 +316,7 @@ impl Packing {
         let slot = self.spoil_candidate(args, s, free)?;
         let item = s.item(slot)?;
         self.aiming = None;
+        self.retried_spoil = self.nearby_spoil(s);
         self.last_spoil = Some((item.id.clone(), s.count(&item.id).saturating_sub(item.count), s.feet()));
         self.discard_after = s.millis.saturating_add(5000);
         Some(slot)
@@ -342,6 +359,32 @@ impl Packing {
     }
 }
 
+fn iron_descent(args: &Json, s: &Snapshot) -> bool {
+    s.feet().y < 48 && early_room(args,s) && s.count("iron_pickaxe") > 0
+        && s.count("water_bucket") > 0 && s.count("diamond_pickaxe") + s.count("netherite_pickaxe") == 0
+        && !s.eye_in_water && s.vehicle_id.is_none()
+        && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
+}
+
+// Throw into a cleared gallery. In an isolated shaft, maximize the
+// pickup window for a newly mined drop by tossing the stack upward.
+fn mine_throw(s: &Snapshot, w: &dyn BlockView) -> Option<(f32, f32)> {
+    let f = s.feet();
+    let air = |q| w.block(q).is_some_and(|b| b.is_air());
+    let dry = |q| w.block(q).is_some_and(|b| b.full() && b.standable() && !b.falls
+        && !b.dangerous && !b.unsafe_floor && b.fluid == crate::blocks::Fluid::None);
+    if !air(f) || !air(f.up()) || !dry(f.down()) { return None; }
+    for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+        if (1..=3).all(|d| {
+            let q = f.offset(dx*d,0,dz*d);
+            air(q) && air(q.up()) && dry(q.down())
+        }) {
+            return Some((crate::geom::yaw_of(f.offset(dx*3,0,dz*3).bottom_center().sub(s.pos)), 0.));
+        }
+    }
+    stair_throw(s, w).or_else(|| (2..=5).all(|h| air(f.offset(0,h,0))).then_some((s.yaw,-90.)))
+}
+
 // Aim along the cleared ascending tunnel. The item is released below
 // eye height and must clear the second riser to stay behind the player.
 fn stair_throw(s: &Snapshot, w: &dyn BlockView) -> Option<(f32, f32)> {
@@ -363,8 +406,15 @@ fn stair_throw(s: &Snapshot, w: &dyn BlockView) -> Option<(f32, f32)> {
 
 impl Brain {
     fn discard_spoil(&mut self, args: &Json, s: &Snapshot, free: usize, w: &dyn BlockView) -> bool {
-        if s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
-            && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0)
+        let descent = iron_descent(args, s);
+        // Do not fall through to an unaimed throw if the authorizing
+        // conditions changed while turning, including another player joining.
+        if self.packing.aiming.is_some_and(|(p,_)| p == s.feet())
+            && (!early_room(args, s) || s.eye_in_water || s.vehicle_id.is_some()
+                || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit)))
+        { return false; }
+        if (descent || s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
+            && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0))
             && self.packing.spoil_candidate(args,s,free).is_some()
         {
             // Between deep probe flights the water bucket is reused in
@@ -372,7 +422,7 @@ impl Brain {
             // miner need not discard another stack for a hypothetical
             // workshop after the throw cooldown expires. A new material
             // consuming that last slot immediately restores eligibility.
-            if free > 0 && crate::progression::deep_meal::equipped(s, 0)
+            if !descent && free > 0 && crate::progression::deep_meal::equipped(s, 0)
                 && crate::progression::deep_meal::reserve(s) >= 8
             {
                 self.packing.aiming = None;
@@ -380,7 +430,12 @@ impl Brain {
             }
             // Never keep an authorized throw queued across a turn. On
             // every snapshot re-check stock, ground, threats and the stair.
-            let aim = stair_throw(s,w);
+            let aim = if descent { mine_throw(s,w) } else { stair_throw(s,w) };
+            // A shaft toss buys time for an immediate pickup only. When
+            // a slot is already free prefer the next dry gallery or stair.
+            if descent && (aim.is_none() || free > 0 && aim.is_some_and(|(_,p)| p == -90.)) {
+                return false;
+            }
             let previous = self.packing.aiming.filter(|(p,_)| *p==s.feet());
             if previous.is_some() && aim.is_none() { return false; }
             if let Some((yaw,pitch)) = aim {
@@ -413,7 +468,7 @@ impl Brain {
         true
     }
 
-    pub(super) fn pack_supplies(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
+    fn can_pack(&self, args: &Json, s: &Snapshot) -> bool {
         if args.s("goal") != Some("dragon")
             || args.b("pinnedGather") != Some(true)
             || s.inventory.len() < 41
@@ -439,6 +494,19 @@ impl Brain {
         {
             return false;
         }
+        true
+    }
+
+    // Do not replace the pending verification with a maintenance job.
+    // Re-open the pickup window only for a completely full pack.
+    pub(super) fn make_pickup_room(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
+        self.can_pack(args, s) && iron_descent(args, s)
+            && (0..36).all(|j| s.item(j).is_some())
+            && self.discard_spoil(args, s, 0, w)
+    }
+
+    pub(super) fn pack_supplies(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if !self.can_pack(args, s) { return false; }
         let free = (0..36).filter(|&j| s.item(j).is_none()).count();
         // An injured or hungry player needs room for food. Skip all other
         // maintenance and resume foraging as soon as one slot is available.
@@ -601,6 +669,113 @@ mod tests {
         s.inventory[13] = Some(Item::new("granite",64));
         assert!(!b.pack_supplies(&args,&s,&w));
         assert!(b.pending_inventory.is_empty());
+    }
+
+    // S23 at 2000.97s. Preserve every quantity and recorded tool slot;
+    // unreported stack positions are reconstructed.
+    fn shaft_load() -> (Snapshot, Json, GridWorld) {
+        let (mut s, args) = credits_spoil();
+        s.pos.y = -17.;
+        for (slot, (id, count)) in [
+            ("andesite", 12), ("beef", 2), ("iron_pickaxe", 1), ("stone_pickaxe", 1),
+            ("bucket", 1), ("cobbled_deepslate", 27), ("cobblestone", 64), ("stone_pickaxe", 1),
+            ("cobblestone", 64), ("cobblestone", 64), ("cobblestone", 64), ("cooked_beef", 1),
+            ("cooked_mutton", 1), ("crafting_table", 1), ("diorite", 13), ("dirt", 64),
+            ("dirt", 32), ("flint_and_steel", 1), ("furnace", 1), ("wooden_pickaxe", 1),
+            ("granite", 22), ("gravel", 14), ("leaf_litter", 6), ("leather", 1),
+            ("light_gray_wool", 1), ("oak_log", 1), ("oak_planks", 1), ("raw_copper", 2),
+            ("rotten_flesh", 1), ("stick", 2), ("stone_axe", 1), ("sugar_cane", 1),
+            ("tuff", 4), ("water_bucket", 1), ("wheat_seeds", 2), ("white_wool", 1),
+            ("iron_boots", 1), ("iron_leggings", 1), ("iron_chestplate", 1), ("iron_helmet", 1),
+            ("shield", 1),
+        ].into_iter().enumerate() {
+            s.inventory[slot] = Some(Item::new(id, count));
+        }
+        for (slot, max, left) in [(2,250,62), (3,131,3), (7,131,67), (19,59,56)] {
+            let it = s.inventory[slot].as_mut().unwrap();
+            it.max_damage = max;
+            it.damage = max - left;
+        }
+        let mut w = GridWorld::flat();
+        for h in 0..6 { w.set(s.feet().offset(0,h,0), "air"); }
+        (s, args, w)
+    }
+
+    #[test]
+    fn full_iron_shaft_gives_the_diamond_one_more_window_after_pickup_or_refusal() {
+        for recovered in [true, false] {
+            let (mut s,args,w) = shaft_load();
+            let mut b = Brain::new("test","epoch".into());
+            assert_eq!(s.count("cobblestone"), 256);
+            assert!(b.pack_supplies(&args,&s,&w));
+            (s.yaw,s.pitch) = b.pending_look.take().unwrap();
+            assert_eq!(s.pitch,-90.);
+            s.millis += 100;
+            assert!(b.pack_supplies(&args,&s,&w));
+            let Some(InvOp::Throw {index,all:true}) = b.pending_inventory.pop_front() else { panic!() };
+            assert_eq!(s.item(index).unwrap().short(),"cobblestone");
+            if recovered {
+                let tossed = s.inventory[index].take();
+                assert_eq!(s.count("cobblestone"),192);
+                assert!(!b.make_pickup_room(&args,&s,&w));
+                s.inventory[index] = tossed;
+            }
+            s.millis += 1499;
+            assert!(!b.make_pickup_room(&args,&s,&w));
+            s.millis += 1;
+            assert!(b.make_pickup_room(&args,&s,&w));
+            (s.yaw,s.pitch) = b.pending_look.take().unwrap();
+            s.millis += 100;
+            for flag in ["creditsRun","freshWorld","pinnedGather","discardSurplus"] {
+                assert!(!b.make_pickup_room(&args.clone().with(flag,false),&s,&w));
+            }
+            s.hurt_time = 1;
+            assert!(!b.make_pickup_room(&args,&s,&w));
+            s.hurt_time = 0;
+            assert!(b.make_pickup_room(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw {index,all:true}));
+            s.millis += 10_000;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            assert!(!b.make_pickup_room(&args,&s,&w));
+            assert!(b.pending_inventory.is_empty() && b.pending_look.is_none());
+        }
+    }
+
+    #[test]
+    fn cramped_descent_releases_only_the_partial_fourth_stack_into_a_dry_gallery() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,args,mut w) = shaft_load();
+            let slot = (9..36).find(|&i| s.item(i).unwrap().short()=="cobblestone").unwrap();
+            s.inventory[slot].as_mut().unwrap().count = 62;
+            let mut b = Brain::new("test","epoch".into());
+            let f = s.feet();
+            w.set(f.offset(0,2,0),"stone");
+            for d in 1..=4 {
+                let q = f.offset(dx*d,0,dz*d);
+                w.set(q,"air");
+                w.set(q.up(),"air");
+            }
+            assert!(b.pack_supplies(&args,&s,&w));
+            (s.yaw,s.pitch) = b.pending_look.take().unwrap();
+            assert_eq!(s.yaw,crate::geom::yaw_of(Vec3::new(dx as f64,0.,dz as f64)));
+            assert_eq!(s.pitch,0.);
+            s.millis += 100;
+            s.players.push(("other".into(), "guest".into()));
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.players.clear();
+            let q = f.offset(dx*2,0,dz*2);
+            w.set(q,"water");
+            assert!(!b.pack_supplies(&args,&s,&w));
+            assert!(b.pending_inventory.is_empty());
+            w.set(q,"air");
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw {index:slot,all:true}));
+            s.inventory[slot] = Some(Item::new("diamond",1));
+            assert_eq!(s.count("cobblestone"),192);
+            assert_eq!(s.count("dirt"),96);
+            s.millis += 5100;
+            assert!(!b.pack_supplies(&args,&s,&w));
+        }
     }
 
     #[test]

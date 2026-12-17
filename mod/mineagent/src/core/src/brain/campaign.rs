@@ -418,7 +418,12 @@ impl Campaign {
     // entire probe on a transient full pack. Wait only above dry support.
     fn settling_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
         if self.awaiting || self.phase != "exploring"
-            || !matches!(self.last.s("strategy"), Some("approach_bank" | "deep_lake_probe" | "rejoin_lake_probe"))
+            || !(matches!(self.last.s("strategy"), Some("approach_bank" | "deep_lake_probe" | "rejoin_lake_probe"))
+                || matches!(self.last.s("strategy"), Some("shaft_down" | "stone_stair"))
+                    && s.feet().y < 48 && s.count("iron_pickaxe") > 0
+                    && self.stages.get(self.index).is_some_and(|a| a.b("discardSurplus") == Some(true)
+                        && a.b("freshWorld") == Some(true) && a.s("goal") == Some("credits"))
+                    && s.inventory.iter().take(36).filter(|it| it.is_none()).take(3).count() < 3)
             || s.on_ground || s.vel.y > 0. || s.gliding || s.vehicle.is_some()
             || s.in_water || s.in_lava || s.on_fire || s.damage_taken > 0. || s.hurt_time > 0
             || s.health < 16. || s.food < 16
@@ -5762,6 +5767,33 @@ mod tests {
             b.mission_tick(&s,&w);
             assert_ne!(b.mission_status().s("phase"),Some("packing"));
             assert!(b.pending_inventory.is_empty());
+        }
+    }
+
+    #[test]
+    fn full_iron_descent_waits_for_ground_before_packing() {
+        for strategy in ["shaft_down","stone_stair"] {
+            let (mut b,mut s,mut w) = fixture();
+            w.ground = -17;
+            s.pos.y = -17.;
+            s.integrated = true;
+            s.inventory[..36].fill(Some(Item::new("stone_pickaxe",1)));
+            s.inventory[0] = Some(Item::new("iron_pickaxe",1));
+            s.inventory[1] = Some(Item::new("water_bucket",1));
+            s.inventory[9..13].fill(Some(Item::new("cobblestone",64)));
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true).with("discardSurplus",true));
+            let mut c = b.campaign.take().unwrap();
+            c.phase = "exploring";
+            c.last = Json::obj().with("strategy",strategy);
+            s.pos.y = -16.8;
+            s.vel.y = -0.2;
+            s.on_ground = false;
+            assert!(c.settling_bank(&s,&w));
+            s.millis += 351;
+            assert!(!c.settling_bank(&s,&w));
+            s.on_ground = true;
+            s.pos.y = -17.;
+            assert!(!c.settling_bank(&s,&w));
         }
     }
 
