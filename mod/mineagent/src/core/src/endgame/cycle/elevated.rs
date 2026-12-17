@@ -167,6 +167,41 @@ fn cap_blocker(s: &Snapshot, head: BlockPos) -> Option<&EntityInfo> {
 }
 
 impl Cycle {
+    // V138: a sixth, confirmed cap sat unused above a 14.45 HP dragon.
+    // For a finisher only, estimate damage to the same observed HEAD.
+    // Pinned Dragon::explosion_hits uses a 10-block diameter for beds.
+    // Discount exposure by 20%, add 0.45 block of motion error, and
+    // reserve two healing ticks. Never use predicted damage as a receipt.
+    fn finishing_pass(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        if self.confirmed == 0 || self.confirmed != self.uses
+            || self.spent.is_none_or(|q| q.head != site.head || q.foot != site.foot)
+        { return false; }
+        let Some((h,n)) = parts(s) else { return false; };
+        let Some(hp) = h.health else { return false; };
+        if self.boss != Some(h.id) || hp > 20. || n.health != Some(hp)
+            || !(0.9..=1.1).contains(&h.height) || h.vel.length() > 1.2
+        { return false; }
+        let a = h.pos;
+        let b = a.add(h.vel);
+        let center = site.head.center();
+        let far = a.distance(center).max(b.distance(center));
+        if far > 5.25 || a.y.min(b.y) < center.y + 1. { return false; }
+        let power = 0.8 * (1. - (far + 0.45)/10.);
+        if (power*power + power)*35. + 1. < hp as f64 + 2. { return false; }
+        // Every segment from the blast to either head box lies in this
+        // small prism. Both verified halves disappear before the blast.
+        let half = h.width * 0.5;
+        let x0 = center.x.min(a.x.min(b.x)-half).floor() as i32;
+        let x1 = center.x.max(a.x.max(b.x)+half).floor() as i32;
+        let z0 = center.z.min(a.z.min(b.z)-half).floor() as i32;
+        let z1 = center.z.max(a.z.max(b.z)+half).floor() as i32;
+        let top = (a.y.max(b.y) + h.height).floor() as i32;
+        (site.head.y..=top).all(|y| (x0..=x1).all(|x| (z0..=z1).all(|z| {
+            let p = BlockPos::new(x,y,z);
+            p == site.foot || p == site.head || w.block(p).is_some_and(|b| b.is_air())
+        })))
+    }
+
     // Rank candidate approaches using exactly the same geometry and
     // clearance as the final on-foot check. No edits before arrival.
     pub(super) fn lift_site(
@@ -514,7 +549,7 @@ impl Cycle {
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
                 && matches!(s.dragon_phase, Some(3 | 5..=7))
-                && close_pass(s, site)
+                && (close_pass(s, site) || self.finishing_pass(s,w,site))
                 && let Some((h, _)) = parts(s)
             {
                 self.uses += 1;

@@ -3154,6 +3154,36 @@ mod tests {
     }
 
     #[test]
+    fn last_bed_can_finish_a_wounded_dragon_only_on_a_clear_same_boss_pass() {
+        for cause in ["clear", "stone", "stale", "healed", "fast", "airborne", "no_pick"] {
+            let (mut c, mut s, mut w, stage) = raised_placed();
+            let site = c.site.unwrap();
+            // V138 raised iron replay, tick 1838. Five hits for 203.55
+            // damage but 14.45 HP remaining due to crystal healing.
+            s.entities[0].pos = Vec3::new(0.8642,70.1185,-2.6337);
+            s.entities[1].pos = Vec3::new(0.2301,70.1434,-1.8609);
+            c.uses = 5;
+            c.confirmed = 5;
+            c.placed = 6;
+            c.spent = Some(site);
+            c.boss = Some(s.entities[0].id);
+            c.use_tick = s.tick - 28;
+            for part in &mut s.entities { part.health = Some(14.45); }
+            match cause {
+                "stone" => w.set(site.head.up(), "end_stone"),
+                "stale" => c.boss = Some(902),
+                "healed" => for e in &mut s.entities { e.health = Some(20.); },
+                "fast" => s.entities[0].vel.z = -1.,
+                "airborne" => s.on_ground = false,
+                "no_pick" => s.crosshair = None,
+                _ => {}
+            }
+            assert_eq!(c.tick(&s,&w,&stage).unwrap().use_click, cause == "clear", "{cause}");
+            assert_eq!(c.confirmed,5);
+        }
+    }
+
+    #[test]
     fn raised_cap_is_placed_in_a_jump_but_used_only_after_landing_in_cover() {
         let (c, ..) = raised_first_use();
         assert!(c.waiting && c.lift.active());
