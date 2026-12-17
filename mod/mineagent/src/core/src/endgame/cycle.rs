@@ -2610,6 +2610,10 @@ mod tests {
             pos: Vec3::new(-10.8,66.5,0.5), ..Default::default()
         });
         assert_eq!(c.lift_site(&s, &w, old).err(), Some("near_enderman"));
+        // This captured podium has end stone at both eastern bed heads.
+        // Preserve that negative control before modeling a clear east rim.
+        assert!(c.adjacent_corner(&s, &w, old, true).is_none());
+        w.set(BlockPos::new(3,63,-2), "air");
         s.dragon_phase = Some(7);
         assert!(c.adjacent_corner(&s, &w, old, true).is_none());
         s.dragon_phase = Some(2);
