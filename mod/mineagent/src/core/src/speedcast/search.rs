@@ -1364,8 +1364,15 @@ mod tests {
     fn visible_bank_between_ridge_probes_is_rechecked_after_a_food_trip() {
         let mut sim = prep();
         sim.give(5, "cooked_beef", 1);
-        // x=13..17 lies between the deeper six-block survey columns.
+        // The ordinary valley infill now finds this offset lake. Like the
+        // food-trip lab, give the lake an overhang above the working area:
+        // it blocks downward probes but leaves a clear view from the side.
         pond(&mut sim.world, (1, 0), 13, "lava");
+        for x in 13..=17 {
+            for z in -2..=2 {
+                sim.world.set(BlockPos::new(x, 70, z), "stone");
+            }
+        }
         let mut s = sim.snapshot();
         s.integrated = true;
         s.pos.x = 6.5;
@@ -1383,7 +1390,10 @@ mod tests {
         s.pos = Vec3::new(0.5, 76., 0.5);
         s.tick += 80;
         assert!(sight.current(&s, &sim.world));
-        assert!(approach_bank(&s, &sim.world).is_none());
+        let mut open = sim.world.clone();
+        open.blocks.retain(|q, _| q.y != 70 || q.x < 13);
+        assert!(approach_bank(&s, &open).is_some(), "ordinary downhill survey");
+        assert!(approach_bank(&s, &sim.world).is_none(), "covered pool requires recall");
         for fault in ["hungry", "no_meal", "expired", "cliff", "cooled"] {
             let mut test = s.clone();
             let mut world = sim.world.clone();
@@ -1391,7 +1401,7 @@ mod tests {
                 "hungry" => test.food = 15,
                 "no_meal" => test.inventory[5] = None,
                 "expired" => test.tick += 1800,
-                "cliff" => world.blocks.retain(|q, _| q.y < 64 || q.x == 0),
+                "cliff" => world.blocks.retain(|q, _| q.y < 64 || q.x == 0 || q.x >= 13),
                 _ => world.set(sight.seed, "obsidian"),
             }
             let mut recall = Speedcast::default();
