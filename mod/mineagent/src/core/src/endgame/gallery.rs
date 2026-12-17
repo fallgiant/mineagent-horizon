@@ -228,7 +228,7 @@ impl Trail {
                 let rail = if side == 0 {
                     gap.up().up()
                 } else {
-                    f.offset(dx, 0, dz)
+                    f.offset(dx, 1, dz)
                 };
                 if !stronghold_visible(s, w, to.down()) || !stronghold_visible(s, w, rail) {
                     continue;
@@ -518,7 +518,9 @@ mod tests {
             }
             assert_eq!(Endgame::room_cue(&w, p), None);
             for x in [-2, 2] {
-                w.set(p.offset(x, 0, 0), "stone_bricks");
+                for y in 0..=5 {
+                    w.set(p.offset(x, y, 0), "stone_bricks");
+                }
             }
             assert_eq!(Endgame::room_cue(&w, p), Some(1));
         }
@@ -529,7 +531,7 @@ mod tests {
             policy.gallery.observe(&s, &w);
             goal = policy.sight_room(&s, &w, false).unwrap().1;
         }
-        assert!(goal.i("y").unwrap() < 64);
+        assert!(goal.i("y").unwrap() < 64, "{goal:?}");
         assert_eq!(goal.b("allowBreak"), Some(false));
         assert_eq!(goal.i("maxFall"), Some(1));
     }
