@@ -3655,6 +3655,67 @@ mod tests {
     }
 
     #[test]
+    fn sideways_wing_recoil_must_remain_on_the_same_support() {
+        for case in ["south", "north", "corner", "drift", "beyond", "fast",
+                     "late", "unhurt", "no_wing", "returning", "fire", "jump"] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            s.entities[0].health = Some(139.7366);
+            s.tick += 3;
+            c.observe(&s, &w);
+            // V159 blast+3. The center landed over the block at +6,
+            // then momentum carried the player past the edge.
+            let sign = if case == "north" { -1. } else { 1. };
+            s.pos = Vec3::new(1.51, 64.04, 0.5 + sign * 0.26);
+            s.vel = Vec3::new(0., -0.04, sign * 0.08);
+            s.on_ground = false;
+            s.damage_taken = 2.5;
+            s.hurt_time = 9;
+            s.entities.push(EntityInfo {
+                id: s.entities[0].id + 6, kind: "minecraft:ender_dragon".into(), alive: true,
+                width: 4., height: 2., pos: Vec3::new(3., 69., 4.), ..Default::default()
+            });
+            match case {
+                "corner" => s.pos.x = 1.88,
+                "drift" => s.vel.x = -0.1,
+                "beyond" => s.pos.z = 0.94,
+                "fast" => s.vel.z = 0.19,
+                "late" => s.tick += 3,
+                "unhurt" => { s.damage_taken = 0.; s.hurt_time = 0; }
+                "no_wing" => { s.entities.pop(); }
+                "returning" => s.vel.z = -0.08,
+                "fire" => w.set(site.stand.offset(1, -2, 0), "fire"),
+                "jump" => s.vel.y = 0.24,
+                _ => {}
+            }
+            let action = c.tick(&s, &w, &stage);
+            if !matches!(case, "south" | "north") {
+                assert!(action.is_none() && !c.lift.active(), "{case}");
+                continue;
+            }
+            let a = action.unwrap();
+            assert!(a.sneak && a.forward > 0. && !a.jump && !a.use_click);
+            assert!(crate::geom::view_vector(a.yaw.unwrap(), 0.).z * sign < -0.99);
+            s.tick += 3;
+            s.pos = Vec3::new(1.51, 64., 0.5 + sign * 0.36);
+            s.on_ground = true;
+            s.vel.z = -sign * 0.06;
+            s.hurt_time = 0;
+            s.damage_taken = 0.;
+            s.entities.pop();
+            let coast = c.tick(&s, &w, &stage).unwrap();
+            assert!(coast.sneak && coast.forward == 0. && !coast.use_click && !coast.jump);
+            assert_eq!(c.lift.report().i("sideBraceFrames"), Some(2));
+            s.tick += 1;
+            s.pos.z = 0.5 - sign * 0.31;
+            assert!(c.tick(&s, &w, &stage).is_none());
+            assert!(!c.lift.active());
+        }
+    }
+
+    #[test]
     fn only_a_recent_observed_sweep_extends_the_landing_brace() {
         for delay in [3, 6] {
             let (mut c, mut s, mut w, stage) = raised_first_use();

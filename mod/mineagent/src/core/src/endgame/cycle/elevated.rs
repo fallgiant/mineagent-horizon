@@ -26,6 +26,8 @@ pub(super) struct Lift {
     blocking_kind: Option<String>,
     braces: u32,
     rising_braces: u32,
+    side_braces: u32,
+    side_blast: Option<(u64, Vec3)>,
     preload_for: Option<u64>,
     preloads: u32,
     quick_returns: u32,
@@ -70,6 +72,7 @@ impl Lift {
             .with("lastBlockingKind", self.blocking_kind.as_deref())
             .with("wingBraceFrames", self.braces)
             .with("risingBraceFrames", self.rising_braces)
+            .with("sideBraceFrames", self.side_braces)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
             .with("displacedAt", self.displaced)
@@ -511,6 +514,24 @@ impl Cycle {
             && radial + outward_speed <= 0.75
             && lateral.sub(s.vel.horizontal().add(inward.scale(outward_speed))).length() < 0.15
             && self.boss.is_some_and(|id| wing_over_jump(s,id,false));
+        // V159 stayed over the support but a perpendicular wing impulse
+        // ended the attempt before the player could settle. There is no
+        // verified landing to the side. Require both centers (present
+        // and predicted) strictly on the support. Keep the correction
+        // on the same axis and never carry it across another blast.
+        let side_start = age <= 4 && (s.damage_taken > 0. || s.hurt_time > 0)
+            && lateral.length() >= 0.07 && lateral.dot(s.vel) < 0.
+            && self.boss.is_some_and(|id| wing_over_jump(s, id, false));
+        let side_dir = if side_start {
+            Some(lateral.normalize())
+        } else {
+            self.lift.side_blast.filter(|(t, _)| *t == self.use_tick).map(|(_, d)| d)
+        };
+        let side = side_dir.filter(|&d| age <= 14 && radial.abs() <= 0.10
+            && outward_speed.abs() <= 0.025 && (radial + outward_speed).abs() <= 0.10
+            && (0.07..=0.49).contains(&delta.dot(d))
+            && (0.0..=0.49).contains(&delta.sub(s.vel).dot(d))
+            && s.vel.horizontal_length() <= 0.14 && s.vel.y <= 0.13);
         let brace = self.lift.blocks == 2 && self.lift.launch.is_none()
             && self.placing.is_none() && !self.waiting
             && self.confirmed > 0 && self.confirmed == self.uses
@@ -522,8 +543,8 @@ impl Cycle {
                 || self.lift.impact_tick.is_some_and(|t|
                     t > self.use_tick && s.tick.checked_sub(t).is_some_and(|d| d <= 4)))
             && s.dragon_phase == Some(3)
-            && (rising || (0.14..=0.77).contains(&radial) && (s.on_ground || s.vel.y <= 0.))
-            && lateral.length() < 0.15
+            && (side.is_some() || lateral.length() < 0.15
+                && (rising || (0.14..=0.77).contains(&radial) && (s.on_ground || s.vel.y <= 0.)))
             && (0.0..=0.20).contains(&(s.pos.y - site.stand.y as f64))
             && s.vel.horizontal_length() <= 0.30
             && w.block(base.offset(base.x, -1, base.z)).is_some_and(|b| b.id == "bedrock");
@@ -633,13 +654,17 @@ impl Cycle {
             self.status = Some("bracing_cap");
             self.lift.braces += 1;
             if rising { self.lift.rising_braces += 1; }
-            let target = if rising { site.stand.bottom_center().add(inward.scale(0.2)) }
+            let target = if let Some(d) = side {
+                self.lift.side_blast = Some((self.use_tick, d));
+                self.lift.side_braces += 1;
+                s.pos.add(d)
+            } else if rising { site.stand.bottom_center().add(inward.scale(0.2)) }
                 else { site.stand.bottom_center() };
             let (yaw, _) = look_angles(s.pos, target);
             return Some(Controls {
                 sneak: true,
                 yaw: Some(yaw),
-                forward: if s.vel.dot(inward) > 0.045 { 0. } else { 1. },
+                forward: if s.vel.dot(side.unwrap_or(inward)) > 0.045 { 0. } else { 1. },
                 ..hold()
             });
         }
