@@ -16,7 +16,8 @@ def trace():
                          food=15 if tick < 92 else 20, meat=4 if tick < 92 else 3,
                          using=bite or guard, blocking=guard, slot=int(bite),
                          enemy=[x+10,y,z] if tick >= 10 else None,
-                         shooter=7 if tick >= 10 else None, draw=14 <= tick < 34))
+                         shooter=7 if tick >= 10 else None, enemyHP=20 if tick >= 12 else None,
+                         draw=14 <= tick < 34))
     history = [
         ("campaign_started", {}), ("mission_started", {}),
         ("job_started", dict(id="bite", tool="player.eat")),
@@ -38,6 +39,22 @@ class MealGuard(unittest.TestCase):
                          (16, 24, 60))
         with self.assertRaisesRegex(RuntimeError, "shield absorption"):
             lab.verify(rows, page, "qa", False)
+
+    def test_spawn_metadata_gap_must_resolve_on_the_original_skeleton(self):
+        rows, page = trace()
+        self.assertEqual(lab.verify(rows, page, "qa", True)["healthDelayTicks"], 2)
+        for case in ("changed", "never", "late", "missing_again", "hurt"):
+            rows, page = trace()
+            for r in rows:
+                tick = r["tick"]
+                if case == "changed" and tick >= 12:
+                    r["shooter"] = 8
+                if case == "never" or case == "late" and tick < 20 or case == "missing_again" and tick == 14:
+                    r["enemyHP"] = None
+                if case == "hurt" and tick == 16:
+                    r["enemyHP"] = 19
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                lab.verify(rows, page, "qa", True)
 
     def test_no_credit_for_selected_food_without_actual_use_or_no_late_bite(self):
         for case in ("selected", "warmup", "no_draw", "wrong_way", "no_release",
@@ -99,6 +116,11 @@ class MealGuard(unittest.TestCase):
                      usingItem=True, blocking=False, selected=1, cursor=10)
         with patch.object(lab.mq, "call", return_value=state):
             self.assertTrue(lab.eating(lab.observe()))
+            state["entities"] = [dict(id=41, type="minecraft:skeleton", player=False, hostile=True,
+                                      health=None, usingItem=None, pos=[-20.5,124,.5])]
+            row = lab.observe()
+            self.assertEqual(row["shooter"], 41)
+            self.assertIsNone(row["enemyHP"])
             state["player"] = "unexpected"
             with self.assertRaises(RuntimeError):
                 lab.observe()

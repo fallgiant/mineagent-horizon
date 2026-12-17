@@ -81,12 +81,14 @@ def observe():
                     40: "minecraft:shield"}, ("Kit changed", slots))
     mobs = [e for e in s["entities"] if e["hostile"] or e["player"]]
     check(not mobs or len(mobs) == 1 and mobs[0]["type"] == "minecraft:skeleton"
-          and mobs[0]["health"] == 20, ("Unexpected enemy", mobs))
+          and type(mobs[0]["id"]) is int and mobs[0]["health"] in (None, 20),
+          ("Unexpected enemy", mobs))
     mob = mobs[0] if mobs else {}
     return dict(tick=s["tick"], pos=s["position"], hp=s["health"], yaw=s["yaw"], food=s["food"],
                 using=s["usingItem"], blocking=s["blocking"], slot=s["selected"],
                 meat=sum(i["count"] for i in s["inventory"] if i["item"] == STACK),
-                enemy=mob.get("pos"), shooter=mob.get("id"), draw=mob.get("usingItem"),
+                enemy=mob.get("pos"), shooter=mob.get("id"), enemyHP=mob.get("health"),
+                draw=mob.get("usingItem"),
                 cursor=s["cursor"])
 
 
@@ -99,7 +101,7 @@ def verify(rows, page, epoch, blocked):
     check(math.dist(a["pos"], ORIGIN) < .1 and a["food"] == 15 and a["meat"] == 4
           and not a["using"] and a["shooter"] is None, "Invalid opening")
     prev = a
-    shooter = None
+    shooter = spawn = confirmed = None
     for r in rows:
         dt = r["tick"] - prev["tick"]
         check((r is a or 0 < dt <= 6) and math.dist(r["pos"], prev["pos"]) <= .6*dt + .8
@@ -110,9 +112,18 @@ def verify(rows, page, epoch, blocked):
         check(shooter is None or r["shooter"] == shooter, "Lost sighting history")
         if r["shooter"] is not None:
             if shooter is None:
-                shooter = r["shooter"]
+                shooter, spawn = r["shooter"], r["tick"]
                 check(math.dist(ORIGIN, r["enemy"]) <= 11.5, "Wrong spawn")
+            # Spawn and living metadata arrive separately. Never infer a
+            # healthy mob from its name, or replace the first network ID.
+            if r["enemyHP"] == 20:
+                if confirmed is None:
+                    confirmed = r["tick"]
+            else:
+                check(r["enemyHP"] is None and confirmed is None and r["tick"]-spawn < 8,
+                      "Missing or damaged skeleton after spawn")
         prev = r
+    check(confirmed is not None and confirmed-spawn <= 8, "Unconfirmed skeleton health")
 
     def first(after, match, reason):
         for i in range(after+1, len(rows)):
@@ -159,6 +170,7 @@ def verify(rows, page, epoch, blocked):
           and d["campaign_ended"]["complete"] is True, "Meal receipt mismatch")
     check(blocked is True, "No server-confirmed shield absorption (misses do not qualify)")
     return dict(job=d["job_started"]["id"], food=z["food"], serverBlock=True,
+                shooter=shooter, healthDelayTicks=confirmed-spawn,
                 **{k+"Tick": rows[i]["tick"]-a["tick"] for k, i in
                    zip(("bite", "draw", "release", "guard", "resume"), (bite, draw, release, guard, resume))})
 
@@ -197,6 +209,8 @@ def trial(proc, epoch, cancelled, delay):
     emit("history", events=[e["type"] for e in page["events"]])
     check(server_line(f"execute if entity @e[type=minecraft:skeleton,{PEN}]") == "Test passed. Count: 1",
           "Expected one surviving skeleton")
+    check(server_line(f"execute if entity @e[type=minecraft:skeleton,{PEN},nbt={{Health:20.0f}}]")
+          == "Test passed. Count: 1", "Server did not confirm full skeleton health")
     field.server_items("skeleton_spawn_egg", 0, owner="block " + DISPENSER)
     field.server_items(FOOD, 3)
     field.server_items("shield", 1, slots="weapon.offhand")
