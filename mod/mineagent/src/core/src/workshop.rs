@@ -1773,6 +1773,7 @@ pub struct Workshop {
     pub last_station: Option<(BlockPos, String)>,
     work_dimension: String,
     work_health: f32,
+    incoming_mob: Option<i32>,
     closing_menu: Option<String>,
     close_attempts: u8,
 }
@@ -1855,6 +1856,7 @@ impl Workshop {
             _ => return Err(("unsupported_job".into(), tool.to_string())),
         };
         self.interrupted = None;
+        self.incoming_mob = None;
         self.work_dimension.clone_from(&s.dimension);
         self.work_health = s.health;
         self.closing_menu = None;
@@ -1882,11 +1884,21 @@ impl Workshop {
         Some((id, r))
     }
 
+    // Observe before combat arbitration. A live menu masks movement, and
+    // an attack which wins arbitration first can leave that menu open.
+    pub(crate) fn observe_threat(&mut self, s: &Snapshot, world: &dyn BlockView) {
+        if self.active.is_some() && s.in_world && !s.dead && s.dimension == self.work_dimension
+            && !self.emergency(s)
+        {
+            self.incoming_mob = crate::combat::incoming(s, world);
+        }
+    }
+
     // The client can report a health drop with no attacker, damage event
     // or hostile entity while a menu is open. Check the previous work
     // observation, not just the initial health (the player may regenerate).
     pub(crate) fn emergency(&self, s: &Snapshot) -> bool {
-        self.active.is_some() && (self.closing_menu.is_some()
+        self.active.is_some() && (self.closing_menu.is_some() || self.incoming_mob.is_some()
             || matches!(&self.active, Some((_,Work::Station(st))) if st.salvage.as_ref().is_some_and(|r| r.danger(s)))
             || s.in_world && !s.dead && s.health > 0. && s.dimension == self.work_dimension
                 && (s.health < self.work_health - 0.01 || s.damage_taken > 0. || s.hurt_time > 0))
@@ -1924,7 +1936,13 @@ impl Workshop {
         }
         // Bypass normal cleanup, which would reopen the station and keep the
         // player busy. Retain ownership for subsequent verified recovery.
-        let (id, mut result) = self.cancel(s, "workshop_interrupted_by_damage").unwrap();
+        let reason = if self.incoming_mob.is_some() {
+            "workshop_interrupted_by_threat"
+        } else {
+            "workshop_interrupted_by_damage"
+        };
+        let (id, mut result) = self.cancel(s, reason).unwrap();
+        if let Some(id) = self.incoming_mob.take() { result.set("threatId", id); }
         result.set("cleanupComplete", false);
         result.set("closeAttempts", self.close_attempts as u32);
         result.set("closedScreen", self.close_attempts > 0 && same_world && !s.screen_open && s.menu.is_none());
@@ -3377,6 +3395,36 @@ pub(crate) mod tests {
             b.step(&out.controls.unwrap_or_default());
         }
         panic!("expected an active, lit furnace");
+    }
+
+    #[test]
+    fn visible_walker_closes_crafting_before_damage_and_without_extra_clicks() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_log", 1);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", Json::obj().with("item", "oak_planks")).unwrap();
+        b.screen = Some(Screen::Inventory);
+        let mut s = b.snapshot();
+        s.menu.as_mut().unwrap().carried = Some(Item::new("oak_log", 1));
+        s.entities.push(crate::snapshot::EntityInfo {
+            id: 72, kind: "minecraft:zombie".into(), pos: s.pos.add(Vec3::new(4.,0.,0.)),
+            hostile: true, alive: true, height: 1.95, ..Default::default()
+        });
+        let wall = s.feet().offset(2,1,0);
+        b.sim.world.set(wall,"stone");
+        ws.observe_threat(&s, &b.sim.world);
+        assert!(!ws.emergency(&s));
+        b.sim.world.set(wall,"air");
+        ws.observe_threat(&s, &b.sim.world);
+        let close = ws.tick(&s, &b.sim.world).controls.unwrap();
+        assert_eq!(close, Controls { actions: vec![Action::CloseScreen], active: true, ..Controls::idle() });
+        s.menu = None;
+        s.screen_open = false;
+        s.entities.clear();
+        let (_,ok,result) = ws.tick(&s, &b.sim.world).finished.unwrap();
+        assert!(!ok && !ws.busy());
+        assert_eq!(result.s("failure"),Some("workshop_interrupted_by_threat"));
+        assert_eq!(result.i("threatId"),Some(72));
     }
 
     #[test]

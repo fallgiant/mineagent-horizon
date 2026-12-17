@@ -969,6 +969,7 @@ impl Brain {
         // A menu blocks defense. Flush stale queued inputs before the adapter
         // closes it, even if another controller would normally win arbitration.
         // On the closing acknowledgment, defend on this very observation.
+        self.workshop.observe_threat(s, world);
         if !s.dead && self.workshop.emergency(s) {
             self.pending_inventory.clear();
             self.pending_select = None;

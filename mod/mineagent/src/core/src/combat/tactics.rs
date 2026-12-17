@@ -1327,10 +1327,24 @@ mod tests {
     }
 
     #[test]
+    fn mob_lock_tracks_immediately_in_either_player_profile() {
+        for mode in ["legit", "insane"] {
+            let (mut sim, mut b) = setup(2.);
+            sim.entities[0].hostile = true;
+            sim.yaw = 175.;
+            b.configure(Some(mode), None).unwrap();
+            let c = step(&mut b, &sim);
+            assert!(c.yaw.unwrap().abs()<0.1);
+        }
+    }
+
+    #[test]
     fn legit_turns_before_attacking_and_insane_tracks_immediately() {
         for mode in ["legit", "insane"] {
             let (mut sim, mut b) = setup(2.);
             sim.yaw = 175.;
+            sim.entities[0].is_player = true;
+            sim.entities[0].kind = "minecraft:player".into();
             b.configure(Some(mode), None).unwrap();
             let c = step(&mut b, &sim);
             let turn = (c.yaw.unwrap() - sim.yaw).abs();

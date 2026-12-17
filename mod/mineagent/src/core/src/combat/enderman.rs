@@ -32,7 +32,18 @@ pub(super) fn aim(
     point: Vec3,
     reach: f64,
 ) -> bool {
-    let aligned = tactics.aim(s, c, point);
+    // The player profile limits PvP turns. Mobs can be tracked immediately
+    // but still require the same visibility, gaze and reach checks.
+    let track = |c: &mut Controls, p| {
+        if target.is_player || target.short_kind() == "player" {
+            return tactics.aim(s, c, p);
+        }
+        let (yaw, pitch) = look_angles(s.eye(), p);
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+        true
+    };
+    let aligned = track(c, point);
     if !risks_gaze(s, w, c, target.id) {
         return aligned;
     }
@@ -40,7 +51,7 @@ pub(super) fn aim(
     // swing on an unrelated entity or a direction chosen just for avoidance.
     let bbox = target.aabb();
     let low = bbox.clamp(target.pos.add(Vec3::new(0., 0.55, 0.)));
-    let aligned = tactics.aim(s, c, low);
+    let aligned = track(c, low);
     if !risks_gaze(s, w, c, target.id) {
         // Outside melee range there is no attack to veto. Keep advancing
         // while looking low instead of blocking the pursuit controller.

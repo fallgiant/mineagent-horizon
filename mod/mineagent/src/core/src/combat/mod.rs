@@ -7,6 +7,8 @@ mod blaze;
 mod creeper;
 mod enderman;
 mod footwork;
+mod survival;
+pub(crate) use survival::incoming;
 pub mod policy;
 mod tactics;
 use tactics::{Mode, Style, Tactics, clear_entity_ray, safe_step};
@@ -142,6 +144,7 @@ pub struct Combat {
     pub self_defense: bool,
     pub shield_enabled: bool,
     defense: Option<(i32, u64)>,
+    survival: survival::Defense,
     cadence: AttackCadence,
     meal_charge: MealCharge,
     weapons: ShieldWeaponCycle,
@@ -179,6 +182,7 @@ impl Default for Combat {
             self_defense: true,
             shield_enabled: true,
             defense: None,
+            survival: Default::default(),
             cadence: AttackCadence::default(),
             meal_charge: MealCharge::default(),
             weapons: ShieldWeaponCycle::default(),
@@ -253,6 +257,7 @@ impl Combat {
         self.stop(true, reason);
         self.guard = None;
         self.defense = None;
+        self.survival = Default::default();
     }
 
     fn reset_round(&mut self) {
@@ -331,6 +336,7 @@ impl Combat {
             }
         }
         if self.self_defense {
+            if let Some(e) = self.survival.take(s) { return Some(e); }
             // Retain a recent attacker for 10 s; never auto-fight trusted players.
             if let Some(a) = s.attacker {
                 if let Some(e) = s.entity(a) {
@@ -469,6 +475,10 @@ impl Combat {
             ..Controls::idle()
         };
         let explicit = self.order.as_ref().is_some_and(|o| !self.paused && o.target.matches(&target));
+        // Hunt common food animals directly. This changes only the execution
+        // of an existing order, never the set of allowed targets.
+        let hunting = explicit && !target.is_player && !target.hostile && !target.targeting_me
+            && !target.fuse_lit && matches!(target.short_kind(), "pig" | "cow" | "sheep" | "rabbit" | "chicken" | "mooshroom");
         let witch = !target.is_player && target.short_kind() == "witch";
         // A witch a few blocks down a cliff can throw through the gap
         // while a melee approach circles above her. Escape on our own
@@ -489,7 +499,7 @@ impl Combat {
             self.state = "tracking";
         }
         let shooter = archer(&target);
-        self.totem_and_shield(s, &mut c, shooter);
+        if !hunting { self.totem_and_shield(s, &mut c, shooter); }
         if !c.inventory.is_empty() {
             return Some(c);
         }
@@ -509,7 +519,7 @@ impl Combat {
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
         self.tactics.order_deadline = self.order.as_ref().and_then(|o| o.deadline_ms);
-        if !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
+        if !hunting && !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
                 return Some(Controls::idle());
@@ -526,7 +536,7 @@ impl Combat {
             self.nav.stop();
             return Some(special);
         }
-        let withdraw = self
+        let withdraw = !hunting && self
             .motion
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
         let eye = s.eye();
@@ -576,8 +586,8 @@ impl Combat {
         // Overlap the bounded camera turn with weapon recharge. Keep the
         // original two-second emergency contract and recheck the shelf each
         // tick. Against a near-lethal target avoid a weaker sword opener.
-        let meal_ready = !meal || self.meal_charge.ready(s);
-        let meal_weapon = if meal {
+        let meal_ready = !hunting || self.meal_charge.ready(s);
+        let meal_weapon = if hunting {
             let lethal = target.health.and_then(|hp| best_weapon_for(s, |id| {
                 (id.ends_with("_sword") || id.ends_with("_axe"))
                     && inventory::attack_damage(id) >= hp as f64
@@ -586,7 +596,7 @@ impl Combat {
             if let Some(w) = slot.filter(|&i| i != s.selected as usize) {
                 (c.select, c.inventory) = inventory::hold(s, w, 1);
                 self.state = "equipping";
-                self.movement = "forage_hold";
+                self.movement = if meal { "forage_hold" } else { "hunt" };
                 return Some(c);
             }
             slot
@@ -601,7 +611,7 @@ impl Combat {
                 (c.select,c.inventory) = inventory::hold(s,slot,1);
                 self.state = "equipping";
             }
-            c.use_hold = !dragon && !meal && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+            c.use_hold = !dragon && !hunting && !meal && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
             // Keep the bounded camera turn, but begin closing on a checked
             // diagonal immediately instead of giving away the opening stride.
             let approach = explicit && distance < 11. && distance >= 5.
@@ -678,7 +688,7 @@ impl Combat {
             && self.last_swing_tick.is_none_or(|t| s.tick.saturating_sub(t) > 10);
         let rising_mace = held == "minecraft:mace" && !s.on_ground && s.vel.y > 0. && self.crit == Crit::None;
         let ready = (cadence_ok || smash) && in_reach && !rising_mace && !(s.using_item && !s.blocking);
-        let shield_available = self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
+        let shield_available = !hunting && self.shield_enabled && s.offhand().is_some_and(|i| i.short() == "shield") && !s.offhand_cooldown;
 
         // The integrated client consumes release-use before processing a click,
         // swallowing attacks when both arrive together. Leave an entire input
@@ -704,7 +714,7 @@ impl Combat {
         let mut attack_now = false;
         let covered = self.cover.update(s, world, &target);
         // Horizon attack_dragon treats parts as non-living. Jumping cannot crit.
-        let crit_ok = !dragon && !covered && self.tactics.style != Style::Shield
+        let crit_ok = !hunting && !dragon && !covered && self.tactics.style != Style::Shield
             && !self.tactics.webbed()
             && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
@@ -845,6 +855,14 @@ impl Combat {
             self.tactics.active = Style::Shield;
             self.tactics.action = "block";
         }
+        if hunting && !meal && in_reach {
+            // Hold the charged contact instead of backing up, jumping or
+            // knocking the animal farther away with a sprint hit.
+            self.nav.stop();
+            self.movement = "hunt";
+            self.w_tap = 0;
+            return Some(c);
+        }
         if dragon && in_reach && !withdraw {
             // Do not let a pursuit dig replace the charged swing or turn
             // away from an already reachable head/neck during recharge.
@@ -907,7 +925,13 @@ impl Combat {
             self.movement = "withdrawing";
             c.forward = -1.0;
             c.use_hold = shield_available && !c.attack_click;
-        } else if chase && separation < 12.0 && !archer_approach {
+        } else if hunting && chase && separation < 12. && separation > 1. {
+            self.nav.stop();
+            self.movement = "closing";
+            c.forward = 1.;
+            c.sprint = separation > 4. && s.food > 6;
+            c.jump = s.in_water;
+        } else if !hunting && chase && separation < 12.0 && !archer_approach {
             self.nav.stop();
             self.movement = if separation > spacing + 0.4 {
                 "closing"
@@ -1269,6 +1293,31 @@ mod tests {
         let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
         s.entities.push(zombie(7, Vec3::new(2.5, 64., 0.5)));
         (combat, s)
+    }
+
+    #[test]
+    fn ordinary_hunt_faces_the_animal_and_never_blocks_or_backs_away() {
+        for kind in ["sheep", "cow", "chicken", "pig", "rabbit"] {
+            let (mut combat,mut s)=receipt_fixture(false);
+            let w=GridWorld::flat();
+            s.inventory[0]=Some(crate::snapshot::Item::new("iron_sword",1));
+            s.inventory[40]=Some(crate::snapshot::Item::new("shield",1));
+            s.yaw=90.;
+            s.entities[0]=EntityInfo {id:7, uuid:"z-7".into(),alive:true, kind:kind.into(),
+                pos:Vec3::new(1.5,64.,0.5),width:0.9,height:1.3,..Default::default()};
+            s.attack_strength=1.;
+            for t in 0..4 {
+                s.tick=t;
+                s.millis=50*t;
+                let c=combat.tick(&s,&w,&NoTrust).unwrap();
+                assert!(!c.jump && !c.moving() && !c.use_hold && !c.use_click,"{kind}: {c:?}");
+                assert!((c.yaw.unwrap()+90.).abs()<0.1);
+            }
+            assert_eq!(combat.attacks,1);
+            s.entities[0].pos.x+=4.;
+            let c=combat.tick(&s,&w,&NoTrust).unwrap();
+            assert!(c.forward>0. && !c.use_hold && !c.attack_click);
+        }
     }
 
     #[test]

@@ -178,6 +178,19 @@ impl Brain {
         {
             return Some(c);
         }
+        // Yield this observation to ordinary combat before either short
+        // mission retreats or longer campaign escapes can claim the input.
+        if (self.mission.is_some() || self.campaign.is_some())
+            && !self.workshop.busy() && !self.extra.paused && !self.extra.busy() && self.eating.is_none()
+            && self.combat.prepare_defense(s, w, self.mission.as_ref()
+                .and_then(|m| m.args.f("retreatHealth")).unwrap_or(9.) as f32)
+        {
+            if let Some(m) = self.mission.as_mut() {
+                m.escape.stop();
+                m.safety_since = None;
+            }
+            return None;
+        }
         if let Some(controls) = self.campaign_escape(s, w) {
             return Some(controls);
         }
@@ -439,7 +452,7 @@ impl Brain {
                     && self.workshop.interrupted_job(job)
                     && self.jobs.get(job).is_some_and(|j| j.state == JobState::Failed
                         && j.result.b("closedScreen") == Some(true)
-                        && j.result.s("failure") == Some("workshop_interrupted_by_damage"))
+                        && matches!(j.result.s("failure"), Some("workshop_interrupted_by_damage" | "workshop_interrupted_by_threat")))
                 {
                     if self.campaign_work_unsafe(s) && s.food > 14 {
                         m.next_check = s.millis + 200;
