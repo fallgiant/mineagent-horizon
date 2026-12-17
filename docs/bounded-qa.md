@@ -11,6 +11,8 @@ python3 -B tools/qa/isolated_lane.py --mib 1950 --seconds 44100 -- python3 -B -u
 
 The wrapper checks for the exact profile before treating `--mib` as a peak estimate. New jobs have no hard RAM cap. It withholds 6 GiB of available memory for the host after accounting for pending estimates, checks pressure and retains the swap restrictions. These are admission checks. A running job can exceed its estimate. Each concurrent job reserves one of six places, including builds as a conservative allowance. The paired duel reserves two. A Horizon client outside the wrapper counts toward the limit at admission. Always use the wrapper for new QA sessions and launch one client per job except the paired duel.
 
+New launches require low memory pressure both on the host and inside the QA slice. An active overnight lane with at least 8 GiB available checks the same host thresholds over 60 seconds and stops immediately on a severe 10-second reading (12.5% some or 5% full). The slice always retains its original 10-second checks (5% some or 2% full). Below 8 GiB available the stricter 10-second checks apply everywhere. The host reserve for an active lane is 4 GiB.
+
 Use one disposable desktop per lane. Each qualifying series needs a distinct credits instance. Keep checkpoint tests on disposable lab profiles and mark them ineligible for the survival streak. Avoid changing display geometry while a menu is open.
 
 ## Unattended fresh worlds

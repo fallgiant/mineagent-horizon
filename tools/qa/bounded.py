@@ -57,11 +57,18 @@ def limits(group):
     require(period > 0 and quota == 4 * period, f"Unsafe {SLICE} CPU limit")
 
 
-def pressure(path):
+def pressure(path, *, running_with_reserve=False):
     rows = {row.split()[0]: dict(item.split("=") for item in row.split()[1:])
             for row in path.read_text().splitlines()}
     for key, cap in (("some", 5), ("full", 2)):
         value = float(rows[key]["avg10"])
+        if running_with_reserve:
+            # Only existing clients with ample host memory and healthy
+            # local pressure may ride out a short system-wide spike.
+            avg = float(rows[key]["avg60"])
+            require(math.isfinite(avg) and 0 <= avg < cap,
+                    f"Sustained memory pressure at {path}: {key} {avg}%")
+            cap *= 2.5
         require(math.isfinite(value) and 0 <= value < cap, f"Memory pressure at {path}: {key} {value}%")
 
 

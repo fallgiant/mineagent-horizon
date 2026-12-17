@@ -23,6 +23,20 @@ def retry(n, **changes):
     return dict(row, **changes)
 
 
+class HostPressure(unittest.TestCase):
+    def test_transient_pressure_only_for_active_client_with_headroom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"memory"
+            def report(some, full, sustained):
+                path.write_text(f"some avg10={some} avg60=3.38\nfull avg10={full} avg60={sustained}\n")
+            report(4.88, 3.72, 1.70)
+            self.assertRaises(RuntimeError, o.bounded.pressure, path)
+            o.bounded.pressure(path, running_with_reserve=True)
+            for args in [(6, 5, 1), (13, 1, 1), (1, 1, 2), (1, 1, "nan"), (1, "nan", 1)]:
+                report(*args)
+                self.assertRaises(RuntimeError, o.bounded.pressure, path, running_with_reserve=True)
+
+
 class Stall(unittest.TestCase):
     def test_idle_iron_reoffers_and_distant_livestock(self):
         goal = dict(kind="scout", lookFor=["iron_ore", "deepslate_iron_ore"], nearbyMatches=0)
