@@ -37,13 +37,7 @@ fn ready(s: &Snapshot) -> bool {
         && s.players
             .iter()
             .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
-        && !s.entities.iter().any(|e| {
-            e.is_player
-                || e.alive
-                    && (e.targeting_me
-                        || e.fuse_lit
-                        || e.hostile && e.pos.distance_sqr(s.pos) < 24. * 24.)
-        })
+        && !s.entities.iter().any(|e| clearance_threat(s, e))
 }
 
 fn apron(w: &dyn BlockView, f: BlockPos) -> Option<BlockPos> {
@@ -414,6 +408,57 @@ mod tests {
             ..Default::default()
         };
         (s, w, c)
+    }
+
+    #[test]
+    fn only_a_distant_neutral_strider_pair_relaxes_the_outer_guard() {
+        let (mut s, w, mut c) = straight();
+        let pos = s.pos.add(crate::geom::Vec3::new(0., 0., 19.67));
+        s.entities = vec![
+            EntityInfo {
+                id: 41,
+                kind: "strider".into(),
+                pos,
+                alive: true,
+                ..Default::default()
+            },
+            EntityInfo {
+                id: 42,
+                kind: "zombified_piglin".into(),
+                pos,
+                alive: true,
+                hostile: true,
+                ..Default::default()
+            },
+        ];
+        let m = c.next(&s, &w, false).unwrap();
+        assert!(c.valid(&s, &w, &m));
+        s.entities[1].pos.y += 1.6;
+        assert!(c.valid(&s, &w, &m));
+        for fault in 0..11 {
+            let mut risk = s.clone();
+            match fault {
+                0 => risk.entities[1].targeting_me = true,
+                1 => risk.attacker = Some(42),
+                2 => risk.entities[1].kind = "piglin_brute".into(),
+                3 => risk.entities[0].alive = false,
+                4 => risk.entities[0].pos.x += 1.,
+                5 => risk.entities[1].hurt_time = 1,
+                6 => risk.damage_taken = 1.,
+                7 => risk.entities[0].targeting_me = true,
+                8 => risk.entities[1].fuse_lit = true,
+                9 => risk.entities.iter_mut().for_each(|e| e.pos.z -= 5.),
+                _ => risk.entities.push(EntityInfo {
+                    id: 43,
+                    pos,
+                    kind: "blaze".into(),
+                    alive: true,
+                    hostile: true,
+                    ..Default::default()
+                }),
+            }
+            assert!(!c.valid(&risk, &w, &m), "fault {fault}");
+        }
     }
 
     #[test]

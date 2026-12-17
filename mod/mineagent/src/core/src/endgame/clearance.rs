@@ -1,7 +1,7 @@
 //! A single reversible doorway through the wall of a sealed arrival pocket.
 //! Never delegate an edit to a pathfinder that could change the target.
 use super::{BlockPos, BlockView, Endgame, Fluid, Json, Snapshot, Step, dry, nether_leg};
-use crate::snapshot::{Controls, Crosshair};
+use crate::snapshot::{Controls, Crosshair, EntityInfo};
 
 mod basalt;
 mod spiral;
@@ -153,6 +153,49 @@ struct Cut {
     remaining: [bool; 2],
     canopy: Option<BlockPos>,
     approach: Option<BlockPos>,
+}
+
+// The feed classifies zombified piglins by species and exposes no mount
+// ID. A strider passenger can appear at its mount's exact packet position
+// or at seat height. Only narrow the outer precaution ring for this pair.
+// Targeting, contact, recent injuries and the 12-block route guard remain.
+fn clearance_threat(s: &Snapshot, e: &EntityInfo) -> bool {
+    if e.is_player {
+        return true;
+    }
+    if !e.alive {
+        return false;
+    }
+    if e.targeting_me || e.fuse_lit || s.attacker == Some(e.id) {
+        return true;
+    }
+    let distance = e.pos.distance_sqr(s.pos);
+    if !e.hostile || distance >= 24. * 24. {
+        return false;
+    }
+    if e.short_kind() != "zombified_piglin"
+        || !distance.is_finite()
+        || distance < 16. * 16.
+        || e.hurt_time > 0
+        || s.damage_taken > 0.
+        || s.automatic_threat(e)
+    {
+        return true;
+    }
+    !s.entities.iter().any(|mount| {
+        let delta = e.pos.sub(mount.pos);
+        mount.id != e.id
+            && mount.short_kind() == "strider"
+            && mount.alive
+            && !mount.hostile
+            && !mount.is_player
+            && !mount.targeting_me
+            && !mount.fuse_lit
+            && mount.hurt_time == 0
+            && mount.pos.distance_sqr(s.pos) >= 16. * 16.
+            && (0.0..=2.0).contains(&delta.y)
+            && delta.x * delta.x + delta.z * delta.z <= 0.25 * 0.25
+    })
 }
 
 fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -459,11 +502,8 @@ impl Endgame {
                 .iter()
                 .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
             || s.entities.iter().any(|e| {
-                e.is_player
-                    || (e.alive
-                        && (e.targeting_me
-                            || (e.hostile && e.pos.distance_sqr(s.pos) < 24. * 24.)
-                            || e.pos.distance_sqr(s.pos) < 4. * 4. && e.short_kind() != "item"))
+                clearance_threat(s, e)
+                    || e.alive && e.pos.distance_sqr(s.pos) < 4. * 4. && e.short_kind() != "item"
             })
         {
             return None;
@@ -667,6 +707,20 @@ mod tests {
                 .with("allowBreak", true),
             wall,
         )
+    }
+
+    #[test]
+    fn distant_strider_passenger_does_not_block_clearance_but_new_aggression_does() {
+        let (mut e, mut s, w, a, _) = pocket();
+        let pos = s.pos.add(crate::geom::Vec3::new(19.67, 0., 0.));
+        s.entities = vec![
+            EntityInfo { id: 7, kind: "minecraft:strider".into(), alive: true, pos, ..Default::default() },
+            EntityInfo { id: 8, kind: "minecraft:zombified_piglin".into(), alive: true,
+                hostile: true, pos, ..Default::default() },
+        ];
+        assert!(e.clearance_tick(&s, &w, &a).is_some());
+        s.entities[1].targeting_me = true;
+        assert!(e.clearance_tick(&s, &w, &a).is_none());
     }
 
     #[test]
