@@ -553,6 +553,27 @@ impl Forage {
         if workshop::choose_fuel(s, "minecraft:chicken", 1).is_none() {
             return false;
         }
+        // At low hunger a ready furnace recipe is sufficient. Waiting
+        // for a stone pick first strands a wooden-pick start, and would
+        // spend three of the eight blocks already reserved for the meal.
+        if self.allow_kitchen && (11..=14).contains(&s.food) && s.health >= 14.
+            && s.count("furnace") == 0 && s.count("crafting_table") > 0 && s.count("chicken") == 0
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && s.integrated && s.in_world && !s.creative && !s.dead
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 4
+            && s.count("cobblestone") + s.count("cobbled_deepslate") + s.count("blackstone") >= 8
+            && let Some(recipe) = workshop::find_recipe(s,"furnace")
+            && recipe.ingredients.len() == 8 && recipe.result_count == 1
+        {
+            let mut stone = std::collections::BTreeMap::new();
+            for it in s.inventory.iter().take(36).flatten().filter(|it|
+                matches!(it.short(),"cobblestone"|"cobbled_deepslate"|"blackstone")) {
+                *stone.entry(it.id.clone()).or_insert(0) += it.count;
+            }
+            return workshop::can_craft(recipe,&stone);
+        }
         s.count("furnace") > 0 || (self.allow_kitchen
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && s.food >= 15 && s.health >= 14.
@@ -1545,6 +1566,39 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    #[test]
+    fn hungry_wooden_pick_start_uses_only_a_fully_funded_chicken_meal() {
+        for fault in ["ready", "offhand", "fuel", "recipe", "danger", "starving", "denied", "already_raw"] {
+            let (mut s,w)=fixture();
+            s.integrated=true;
+            s.food=14;
+            s.entities=vec![entity("chicken",2,2)];
+            for (i,(item,count)) in [("crafting_table",1),("wooden_pickaxe",1),("oak_planks",3),("cobblestone",8)].into_iter().enumerate(){
+                s.inventory[i]=Some(Item::new(item,count));
+            }
+            let mut f=Forage {allow_kitchen:true,..Default::default()};
+            if fault!="recipe" {
+                s.recipes=std::sync::Arc::new(vec![crate::snapshot::RecipeInfo {
+                    id:"minecraft:furnace".into(), result:"minecraft:furnace".into(), result_count:1,
+                    width:3,height:3, ingredients:vec![vec!["minecraft:cobblestone".into()];8],
+                }]);
+            }
+            match fault {
+                "offhand"=>s.inventory.swap(3,40),
+                "fuel"=>s.inventory[2]=None,
+                "danger"=>s.health=11.,
+                "starving"=>s.food=8,
+                "denied"=>f.allow_kitchen=false,
+                "already_raw"=>s.inventory[4]=Some(Item::new("chicken",1)),
+                _=>(),
+            }
+            assert_eq!(f.can_cook_chicken(&s),fault=="ready","{fault}");
+            if fault=="ready" {
+                assert_eq!(f.next(&s,&w).unwrap().0,"combat.start_entity");
+            }
+        }
     }
 
     #[test]
