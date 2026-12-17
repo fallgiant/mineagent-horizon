@@ -3082,6 +3082,9 @@ impl Endgame {
             return None;
         }
         self.room_search += 1;
+        if self.sight_corridor && self.roof_edge.is_none() && Self::room_cue(w, f) == Some(1) {
+            self.gallery.mark(f);
+        }
         if let Some(step) = self.doors.next(s, w) {
             self.sight_corridor = true;
             return Some(step);
@@ -3099,17 +3102,24 @@ impl Endgame {
                     }
                     self.sight_corridor = true;
                     let d = q.dist_sqr(f);
-                    if d >= 4 && !self.visited.iter().any(|v| v.dist_sqr(q) < 9) {
+                    if d >= 4 && (priority == 0 || !self.gallery.known(q))
+                        && !self.visited.iter().any(|v| v.dist_sqr(q) < 9) {
                         seen.push((priority, std::cmp::Reverse(d), q));
                     }
                 }
             }
         }
         seen.sort_unstable();
+        if self.sight_corridor && self.roof_edge.is_none()
+            && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
+            && let Some(step) = self.doors.approach(s,w)
+        {
+            return Some(step);
+        }
         // Keep a few distinct, witnessed floor patches at a fork. Walking
         // around a corner hides the other exits from the next sight scan.
         self.room_branches.retain(|&p| {
-            p.dist_sqr(f) >= 9 && !self.visited.iter().any(|v| v.dist_sqr(p) < 9)
+            p.dist_sqr(f) >= 9 && !self.gallery.known(p) && !self.visited.iter().any(|v| v.dist_sqr(p) < 9)
         });
         let mut alternatives = Vec::new();
         for &(priority, _, q) in &seen {

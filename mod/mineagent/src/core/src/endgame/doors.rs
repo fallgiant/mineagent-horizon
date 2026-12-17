@@ -280,6 +280,54 @@ impl Doors {
         self.align_threshold(s,w)
     }
 
+    // A familiar floor is not a visited doorway. Approach the exact
+    // operating stance only if both the door and stance have been seen.
+    pub(super) fn approach(&mut self, s:&Snapshot, w:&dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if !footing(w,f.down()) || s.using_item || s.screen_open || s.menu.is_some()
+            || self.attempt.is_some() {return None;}
+        let mut choices=Vec::new();
+        for dx in -7..=7 {
+            for dz in -7..=7 {
+                let p=f.offset(dx,0,dz);
+                let Some(b)=w.block(p) else {continue;};
+                let iron=b.id=="iron_door";
+                if !(iron || b.id=="oak_door") || f.dist_sqr(p)<=4
+                    || self.recent.iter().any(|(q,_)|*q==p)
+                    || self.alignment.is_some_and(|(q,t)|q==p && s.tick.saturating_sub(t)<120)
+                    || !footing(w,p.down()) || !w.block(p.up()).is_some_and(|h|h.id==b.id)
+                    || !stronghold_visible(s,w,p.up()) {continue;}
+                let Some((lo,hi))=w.state_string(p).zip(w.state_string(p.up())) else {continue;};
+                if property(&lo,"open")!=Some("false") || property(&hi,"open")!=Some("false")
+                    || property(&lo,"half")!=Some("lower") || property(&hi,"half")!=Some("upper")
+                    || property(&lo,"facing")!=property(&hi,"facing") {continue;}
+                for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                    if dx*x+dz*z<=0 || ![Some(face(x,z)),Some(face(-x,-z))].contains(&property(&lo,"facing"))
+                        || iron && buttons(w,p,x,z).is_none() {continue;}
+                    let click = if iron {p.offset(-2*x,0,-2*z)} else {p.offset(-x,0,-z)};
+                    if [click,p.offset(x,0,z),p.offset(-x,0,-z)].iter().all(|&q|
+                        dry(w,q) && footing(w,q.down()) && !s.entities.iter().any(|e| e.alive
+                            && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(q.center())<49.))
+                        && stronghold_visible(s,w,click.down()) {
+                        choices.push((f.dist_sqr(click),p,click));
+                    }
+                }
+            }
+        }
+        choices.sort_unstable();
+        for (_,door,click) in choices.into_iter().take(2) {
+            if let Some(step)=checked_leg(s,w,click,false,|r| r.moves.len()<=10 && r.moves.iter().all(|m|
+                !s.entities.iter().any(|e|e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(m.to.center())<49.)))
+            {
+                self.alignment=Some((door,s.tick));
+                return Some(step);
+            }
+        }
+        None
+    }
+
     // A walk to the last visible piece of a stair often finishes beside
     // the jamb. Step one tile sideways onto a witnessed threshold, then
     // let the ordinary controller validate the door again before use.
@@ -432,6 +480,28 @@ mod tests {
                 assert_eq!(doors.next(&s,&w).unwrap().0,"inventory.ensure_hotbar");
             }
         }
+    }
+
+    #[test]
+    fn a_visible_paired_iron_door_requests_only_a_checked_operating_stance() {
+        let (mut s, mut w, p) = corridor("iron");
+        s.pos=p.offset(-6,0,0).bottom_center();
+        for i in 3..=6 { w.set(p.offset(-i,-1,0),"stone_bricks"); }
+        let mut d=Doors::default();
+        let jamb=p.offset(0,1,1);
+        w.set(jamb,"stone_bricks");
+        w.set(jamb.offset(-1,0,0),"stone_button[face=wall,facing=west,powered=false]");
+        assert!(d.approach(&s,&w).is_none());
+        w.set(jamb.offset(1,0,0),"stone_button[face=wall,facing=east,powered=false]");
+        w.set(p.offset(-3,1,0),"stone_bricks");
+        assert!(d.approach(&s,&w).is_none());
+        w.set(p.offset(-3,1,0),"air");
+        let (tool,args)=d.approach(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.i("x"),Some(0));
+        assert_eq!(args.i("z"),Some(0));
+        assert_eq!(args.b("allowBreak"),Some(false));
+        assert!(d.approach(&s,&w).is_none());
     }
 
     #[test]

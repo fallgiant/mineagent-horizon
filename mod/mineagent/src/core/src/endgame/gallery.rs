@@ -4,10 +4,25 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
+    surveyed: Vec<BlockPos>,
     returning: Option<(BlockPos, u64)>,
 }
 
 impl Trail {
+    // The shared 24-entry visit queue holds only twelve room dispatches.
+    // Keep actual survey origins separately: a goal that was never reached
+    // is not evidence, and a retraced floor is still a known floor.
+    pub(super) fn mark(&mut self, at: BlockPos) {
+        if self.surveyed.len() < 192 && !self.surveyed.contains(&at) {
+            self.surveyed.push(at);
+        }
+    }
+    pub(super) fn known(&self, p: BlockPos) -> bool {
+        self.surveyed
+            .iter()
+            .any(|q| p.y == q.y && p.dist_sqr(*q) < 9)
+    }
+
     pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !s.on_ground || s.in_water || s.in_lava || s.vehicle.is_some() || !s.pos.is_finite() {
             return;
@@ -81,6 +96,18 @@ impl Trail {
 mod tests {
     use super::*;
     use crate::sim::GridWorld;
+    #[test]
+    fn survey_memory_outlives_the_shared_queue_but_not_on_other_floors() {
+        let mut trail = Trail::default();
+        let first = BlockPos::new(0, 64, 0);
+        for i in 0..40 {
+            trail.mark(first.offset(4 * i, 0, 0));
+        }
+        assert!(trail.known(first.offset(1, 0, 1)));
+        assert!(!trail.known(first.offset(0, 2, 0)));
+        assert!(!trail.known(first.offset(0, 0, 4)));
+    }
+
     #[test]
     fn uphill_dead_end_returns_only_on_verified_treads() {
         let mut w = GridWorld::flat();
