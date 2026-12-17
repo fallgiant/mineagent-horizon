@@ -2969,6 +2969,43 @@ mod tests {
     }
 
     #[test]
+    fn verified_blast_braces_on_outward_wing_knockback_only_while_supported() {
+        for cause in ["descending", "edge", "past", "side", "late", "fire"] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            s.entities[0].health = Some(150.);
+            s.tick += 2;
+            c.observe(&s, &w);
+            s.tick += 3;
+            s.on_ground = false;
+            // Observed after the second blast, rotated to the west-facing fixture.
+            s.pos = site.stand.bottom_center().add(Vec3::new(0.31445, 0.04077, -0.00916));
+            s.vel = Vec3::new(0.18663, -0.03844, -0.005);
+            match cause {
+                "edge" => s.pos.x += 0.42,
+                "past" => s.pos.x += 0.50,
+                "side" => s.pos.z += 0.38,
+                "late" => s.tick += 30,
+                "fire" => w.set(site.stand.offset(1, -2, 0), "fire"),
+                _ => {}
+            }
+            let input = c.tick(&s, &w, &stage);
+            if matches!(cause, "descending" | "edge") {
+                let input = input.unwrap();
+                assert!(input.sneak && input.forward > 0. && !input.use_click && !input.jump);
+                assert!(crate::geom::view_vector(input.yaw.unwrap(), 0.).x < -0.95);
+                assert_eq!(c.lift.report().i("wingBraceFrames"), Some(1));
+                assert_eq!(c.uses, 1);
+            } else {
+                assert!(input.is_none());
+                assert!(!c.lift.active());
+            }
+        }
+    }
+
+    #[test]
     fn delayed_cap_retry_waits_under_cover_through_an_observed_wing_sweep() {
         let (mut c, mut s, mut w, stage) = raised_first_use();
         let site = c.site.unwrap();

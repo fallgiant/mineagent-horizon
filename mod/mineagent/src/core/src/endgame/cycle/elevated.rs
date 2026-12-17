@@ -17,6 +17,7 @@ pub(super) struct Lift {
     fire_replacements: u32,
     fire_picks: u32,
     wing_holds: u32,
+    braces: u32,
     preload_for: Option<u64>,
     preloads: u32,
     quick_returns: u32,
@@ -55,6 +56,7 @@ impl Lift {
             .with("fireReplacementAttempts", self.fire_replacements)
             .with("fireTopPicks", self.fire_picks)
             .with("wingHoldFrames", self.wing_holds)
+            .with("wingBraceFrames", self.braces)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
             .with("displacedAt", self.displaced)
@@ -325,7 +327,24 @@ impl Cycle {
         let elapsed = s.tick.saturating_sub(self.lift.started?);
         let delta = site.stand.bottom_center().sub(s.pos).horizontal();
         let age = s.tick.saturating_sub(self.use_tick);
-        if delta.length() > 0.49
+        // A wing can shove the player outward just after a verified blast.
+        // Catch the short descending hop while the feet still overlap the
+        // support. Sneak enables Horizon's edge backoff on the way down.
+        // Allow only the outward lane above the pre-verified side landing.
+        let inward = site.outward();
+        let radial = delta.dot(inward);
+        let lateral = delta.sub(inward.scale(radial));
+        let brace = self.lift.blocks == 2 && self.lift.launch.is_none()
+            && self.placing.is_none() && !self.waiting
+            && self.confirmed > 0 && self.confirmed == self.uses
+            && self.spent.is_some_and(|old| old.foot == site.foot)
+            && age <= 24 && s.dragon_phase == Some(3)
+            && (0.14..=0.77).contains(&radial) && lateral.length() < 0.15
+            && (0.0..=0.20).contains(&(s.pos.y - site.stand.y as f64))
+            && (s.on_ground || s.vel.y <= 0.)
+            && s.vel.horizontal_length() <= 0.30
+            && w.block(base.offset(base.x, -1, base.z)).is_some_and(|b| b.id == "bedrock");
+        if (!brace && delta.length() > 0.49)
             || s.pos.y < base.y as f64 - 0.02
             || s.pos.y > site.stand.y as f64 + 1.32
             || s.entities.iter().any(|e| {
@@ -409,6 +428,17 @@ impl Cycle {
                 self.lift.pending = Some((s.tick, s.count("cobblestone")));
             }
             return Some(c);
+        }
+        if brace && (delta.length() > 0.16 || s.vel.horizontal_length() > 0.06) {
+            self.status = Some("bracing_cap");
+            self.lift.braces += 1;
+            let (yaw, _) = look_angles(s.pos, site.stand.bottom_center());
+            return Some(Controls {
+                sneak: true,
+                yaw: Some(yaw),
+                forward: if s.vel.dot(inward) > 0.045 { 0. } else { 1. },
+                ..hold()
+            });
         }
         if delta.length() > 0.16 || s.vel.horizontal_length() > 0.06 {
             self.leave_lift("unstable");
