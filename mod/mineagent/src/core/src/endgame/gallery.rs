@@ -1,6 +1,12 @@
 //! Return along observed gallery floors when a staircase or dogleg ends blind.
 use super::*;
 
+// Ordinary room legs outlast a button pulse. Only the dedicated
+// crossing controller can treat an open iron door as a route.
+pub(super) fn steady_tread(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.id != "iron_door")
+}
+
 #[derive(Default)]
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
@@ -143,9 +149,10 @@ impl Trail {
         let to = *self.floors.last()?;
         if from != f.up()
             || (s.pos.y - f.y as f64 - 0.5).abs() > 0.01
-            || !w
-                .block(f)
-                .is_some_and(|b| b.id == "smooth_stone_slab" && b.collision == 0.5)
+            || !w.block(f).is_some_and(|b| {
+                matches!(b.id.as_str(), "smooth_stone_slab" | "stone_brick_slab")
+                    && b.collision == 0.5
+            })
             || !dry(w, from)
             || (to.y != f.y && to.y != from.y)
             || (to.x - f.x).abs() + (to.z - f.z).abs() != 1
@@ -234,11 +241,12 @@ impl Trail {
                                 .zip(self.floors[..end].iter().rev())
                                 .all(|(m, p)| m.to == *p))
                     && route.moves.iter().all(|m| {
-                        !s.entities.iter().any(|e| {
-                            e.alive
-                                && (e.hostile || e.targeting_me || e.fuse_lit)
-                                && e.pos.distance_sqr(m.to.center()) < 16.
-                        })
+                        steady_tread(w, m.to)
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                                    && e.pos.distance_sqr(m.to.center()) < 16.
+                            })
                     })
             }) {
                 self.last_short =
@@ -347,9 +355,44 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_survey_must_not_bounce_through_a_fading_button_pulse() {
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        let to = f.offset(0, 0, -3);
+        let door = f.offset(0, 0, -1);
+        for z in -5..=1 {
+            w.set(f.offset(0, -1, z), "stone_bricks");
+            for x in [-1, 1] {
+                for y in 0..=2 {
+                    w.set(f.offset(x, y, z), "stone_bricks");
+                }
+            }
+        }
+        let mut s = Snapshot {
+            on_ground: true,
+            pos: to.bottom_center(),
+            ..Default::default()
+        };
+        let mut policy = Endgame::default();
+        policy.gallery.observe(&s, &w);
+        s.pos = f.bottom_center();
+        policy.gallery.observe(&s, &w);
+        for (kind, allowed) in [("iron_door", false), ("oak_door", true)] {
+            w.set(door, &format!("{kind}[half=lower,facing=north,open=true]"));
+            w.set(
+                door.up(),
+                &format!("{kind}[half=upper,facing=north,open=true]"),
+            );
+            assert_eq!(policy.room_leg(&s, &w, to, false).is_some(), allowed);
+            assert_eq!(policy.gallery.back(&s, &w).is_some(), allowed);
+        }
+    }
+
+    #[test]
     fn interrupted_bottom_slab_recovers_only_to_a_confirmed_full_tread() {
         for case in [
             "down",
+            "jamb",
             "up",
             "airborne",
             "water",
@@ -380,6 +423,10 @@ mod tests {
             }
             s.pos = f.bottom_center().add(Vec3::new(0., 0.5, 0.2));
             match case {
+                "jamb" => {
+                    w.set(f, "stone_brick_slab[type=bottom,waterlogged=false]");
+                    w.set(f.up(), "stone_button[face=wall,facing=south,powered=false]");
+                }
                 "airborne" => s.on_ground = false,
                 "water" => w.set(f, "smooth_stone_slab[type=bottom,waterlogged=true]"),
                 "wet_step" => w.set(to, "water"),
@@ -389,7 +436,7 @@ mod tests {
                 _ => {}
             }
             let step = policy.sight_room(&s, &w, false);
-            if matches!(case, "down" | "up") {
+            if matches!(case, "down" | "up" | "jamb") {
                 let (tool, args) = step.unwrap();
                 assert_eq!(tool, "baritone.goto");
                 assert_eq!(args.b("gallerySlabReturn"), Some(true));

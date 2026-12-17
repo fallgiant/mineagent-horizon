@@ -2870,7 +2870,7 @@ impl Endgame {
             };
             let route = path::plan(&ctx, f, &goal, 640);
             self.gallery.limited |= route.reason == "time_budget";
-            if route.complete && !route.moves.is_empty() && route.moves.iter().all(|m| dry(w, m.to))
+            if route.complete && !route.moves.is_empty() && route.moves.iter().all(|m| dry(w, m.to) && gallery::steady_tread(w,m.to))
             {
                 let mut step = travel(p);
                 if frame {
@@ -3239,7 +3239,7 @@ impl Endgame {
             }
             if let Some(step) = checked_leg(s, w, q, false, |route| {
                 route.moves.len() <= 18 && route.moves.iter().all(|m| {
-                    !s.entities.iter().any(|e| {
+                    gallery::steady_tread(w,m.to) && !s.entities.iter().any(|e| {
                         e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                             && e.pos.distance_sqr(m.to.center()) < 16.
                     })
