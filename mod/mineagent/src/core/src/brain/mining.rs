@@ -375,6 +375,33 @@ fn quarry_stances(w: &dyn BlockView, t: BlockPos, settings: &NavSettings) -> Vec
     goals
 }
 
+// A passable plant can contain the eye and win every client pick while
+// the coarse exposure ray sees straight through it. Step out on the same
+// level without harvesting the plant or changing the pinned tree. Each
+// attempt must strictly reduce distance, so this cannot orbit the trunk.
+fn timber_sidestep(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> Option<BlockPos> {
+    let f = s.feet();
+    let Some(Crosshair::Block { pos, .. }) = s.crosshair else { return None };
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire || t.y < f.y
+        || (pos != f && pos != f.up())
+        || !w.block(pos).is_some_and(|b| b.passable() && matches!(b.id.as_str(),
+            "short_grass" | "tall_grass" | "fern" | "large_fern"))
+        || !w.block(t).is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"))
+    {
+        return None;
+    }
+    [(1,0),(-1,0),(0,1),(0,-1)].into_iter()
+        .map(|(x,z)| f.offset(x,0,z))
+        .filter(|&p| p.dist_sqr(t) < f.dist_sqr(t)
+            && w.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.unsafe_floor
+                && !b.falls && b.fluid == crate::blocks::Fluid::None)
+            && [p,p.up()].into_iter().all(|q| w.block(q).is_some_and(|b| b.is_air()))
+            && !s.entities.iter().any(|e| e.alive && e.short_kind() != "item"
+                && crate::geom::Aabb::entity(p.bottom_center(),0.6,1.8).intersects(&e.aabb()))
+            && exposed_hit(w, p.bottom_center().add(Vec3::new(0.,1.62,0.)), t).is_some())
+        .min_by_key(|p| p.dist_sqr(t))
+}
+
 pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
     let mut c = Controls {
         active: true,
@@ -492,6 +519,20 @@ impl Brain {
                     Some((p, n)) if p == face => n + 1,
                     _ => 1,
                 };
+                if misses == 2 && face == t
+                    && let Some(stand) = timber_sidestep(s, world, t)
+                {
+                    let settings = NavSettings {
+                        allow_break: false, allow_place: false, allow_parkour: false,
+                        allow_water: false, allow_sprint: false, max_fall: 0,
+                        ..self.nav.settings.clone()
+                    };
+                    self.mining.missed_pick = None;
+                    self.nav.start(Goal::Any(vec![Goal::Block(stand)]), settings);
+                    self.trace("timber_pick_obstructed", Json::obj()
+                        .with("target",t.arr()).with("stand",stand.arr()));
+                    return self.nav.tick(s, world);
+                }
                 if misses >= 20 {
                     self.mining.missed_pick = None;
                     return self.reject_mine_target(t, "crosshair did not acquire mining target");
@@ -765,6 +806,58 @@ mod tests {
             let c = b.mine_block(&s, &sim.world, t);
             assert_eq!(c.attack_hold, !flooded);
             assert_eq!(sim.broken, 0);
+        }
+    }
+
+    #[test]
+    fn tall_grass_inside_the_eye_moves_to_dry_ground_before_cutting_the_same_tree() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let f = BlockPos::new(0,64,0);
+            let t = f.offset(dx*4,0,dz*4);
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(
+                0.5-0.228*dx as f64,64.,0.5-0.228*dz as f64));
+            sim.world.set(f,"minecraft:tall_grass[half=lower]");
+            sim.world.set(f.up(),"minecraft:tall_grass[half=upper]");
+            for y in 0..=4 {
+                sim.world.set(t.offset(0,y,0),"minecraft:oak_log[axis=y]");
+            }
+            let mut b = start(&sim,"oak_log",false);
+            for _ in 0..2 {
+                let mut s = sim.snapshot();
+                // The coarse simulation ignores selection shapes of plants.
+                // Reproduce the observed upper-half pick inside tall grass.
+                s.crosshair = Some(Crosshair::Block {pos:f.up(),face:[-dx,0,-dz]});
+                let c = b.navigate(&s,&sim.world);
+                assert!(!c.attack_hold && !c.attack_click && !c.use_click);
+                sim.apply(&c);
+            }
+            assert!(b.nav.goal.as_ref().is_some_and(|g| g.is_in_goal(f.offset(dx,0,dz))));
+            assert!(!b.nav.settings.allow_place && !b.nav.settings.allow_break);
+            run(&mut b,&mut sim,t);
+            assert_eq!(sim.world.block(f.up()).unwrap().id,"tall_grass");
+            assert_eq!(sim.world.block(t.up()).unwrap().id,"oak_log");
+        }
+    }
+
+    #[test]
+    fn timber_sidestep_requires_a_real_grass_pick_and_open_safe_lane() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+        let f = sim.pos.block();
+        let t = f.offset(4,1,0);
+        let stand = f.offset(1,0,0);
+        sim.world.set(t,"oak_log");
+        sim.world.set(f.up(),"tall_grass[half=upper]");
+        let mut s = sim.snapshot();
+        s.crosshair = None;
+        assert_eq!(timber_sidestep(&s,&sim.world,t),None);
+        s.crosshair = Some(Crosshair::Block {pos:f.up(),face:[-1,0,0]});
+        assert_eq!(timber_sidestep(&s,&sim.world,t),Some(stand));
+        for (p,id) in [(stand,"water"),(stand.up(),"oak_leaves"),(stand.down(),"lava"),
+                       (stand.down(),"air"),(stand.down(),"gravel"),(t,"diamond_ore"),
+                       (f.up(),"wheat"),(stand.offset(1,1,0),"stone")] {
+            let mut world = sim.world.clone();
+            world.set(p,id);
+            assert_eq!(timber_sidestep(&s,&world,t),None,"{id}");
         }
     }
 
