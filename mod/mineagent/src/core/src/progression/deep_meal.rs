@@ -33,8 +33,48 @@ pub(crate) fn reserve(s: &Snapshot) -> u32 {
         .sum()
 }
 
-pub(crate) fn ready_except_food(s: &Snapshot, flat: u32) -> bool {
-    s.feet().y <= -8 && equipped(s, flat)
+// A low valley is not an existing mine. Look for a real rock ceiling
+// above the standing room, not a tree, a single ledge or an unloaded cell.
+// The probe must separately verify a dry way back up before the first cut.
+pub(crate) fn mine_cover(w: &dyn BlockView, feet: BlockPos) -> bool {
+    if w.min_y() > BANK_Y - 2 {
+        return false;
+    }
+    let mut rock = false;
+    for dy in 2..=8 {
+        let Some(b) = w.block(feet.offset(0, dy, 0)) else {
+            return false;
+        };
+        if b.is_air() && !rock {
+            continue;
+        }
+        if !b.full()
+            || !b.standable()
+            || b.falls
+            || b.avoid_break
+            || !matches!(
+                b.id.as_str(),
+                "stone"
+                    | "deepslate"
+                    | "tuff"
+                    | "granite"
+                    | "diorite"
+                    | "andesite"
+                    | "sandstone"
+                    | "red_sandstone"
+                    | "calcite"
+                    | "smooth_basalt"
+                    | "dripstone_block"
+            )
+        {
+            return false;
+        }
+        if rock {
+            return true;
+        }
+        rock = true;
+    }
+    false
 }
 
 // The common budget includes every cut from the actual departure level.
@@ -83,9 +123,13 @@ pub(crate) fn equipped(s: &Snapshot, flat: u32) -> bool {
     }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
 }
 
-pub(super) fn before_probe(s: &Snapshot, next: &Json, args: &Json) -> bool {
+pub(super) fn before_probe(s: &Snapshot, w: &dyn BlockView, next: &Json, args: &Json) -> bool {
     args.b("creditsRun") == Some(true)
         && args.b("prepareDeepMeal") == Some(true)
+        && args.b("freshWorld") == Some(true)
+        && ["explore", "allowBreak", "allowPlace"]
+            .iter()
+            .all(|k| args.b(k) != Some(false))
         && next.s("kind") == Some("scout")
         && next.b("seekLake") != Some(true)
         && next
@@ -96,7 +140,8 @@ pub(super) fn before_probe(s: &Snapshot, next: &Json, args: &Json) -> bool {
                     .iter()
                     .all(|&id| targets.iter().any(|v| v.as_str() == Some(id)))
             })
-        && ready_except_food(s, 0)
+        && equipped(s, 0)
+        && mine_cover(w, s.feet())
 }
 
 #[cfg(test)]
@@ -111,6 +156,9 @@ mod tests {
     fn setup() -> (Snapshot, GridWorld, Json) {
         let mut world = GridWorld::flat();
         world.ground = -17;
+        for y in [-12, -11] {
+            world.set(BlockPos::new(0, y, 0), "deepslate");
+        }
         let mut sim = Sim::new(world, Vec3::new(0.5, -17., 0.5));
         for (i, (id, n)) in [
             ("diamond_pickaxe", 1),
@@ -147,6 +195,36 @@ mod tests {
             .with("prepareDeepMeal", true);
         (s, sim.world, a)
     }
+    #[test]
+    fn meal_requires_mine_cover_even_below_zero_and_respects_the_campaign_gate() {
+        let (mut s, _, a) = setup();
+        let scout = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["obsidian", "lava"]);
+        for level in [-17, -6, 4] {
+            let mut w = GridWorld::flat();
+            w.ground = level;
+            s.pos = BlockPos::new(0, level, 0).bottom_center();
+            assert!(!before_probe(&s, &w, &scout, &a));
+            w.set(s.feet().offset(0, 3, 0), "stone");
+            assert!(!before_probe(&s, &w, &scout, &a));
+            w.set(s.feet().offset(0, 4, 0), "andesite");
+            assert!(before_probe(&s, &w, &scout, &a));
+            for key in [
+                "prepareDeepMeal",
+                "freshWorld",
+                "explore",
+                "creditsRun",
+                "allowBreak",
+                "allowPlace",
+            ] {
+                assert!(!before_probe(&s, &w, &scout, &a.clone().with(key, false)));
+            }
+            w.set(s.feet().offset(0, 3, 0), "gravel");
+            assert!(!before_probe(&s, &w, &scout, &a));
+        }
+    }
+
     #[test]
     fn conventional_scout_cooks_one_pork_then_requires_a_receipt() {
         let (mut s, w, a) = setup();

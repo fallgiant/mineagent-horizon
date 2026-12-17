@@ -1281,7 +1281,7 @@ impl<'a> Survey<'a> {
     // survey or Nether crossing. Never start a food, fuel or station search.
     fn portal_meal(&mut self, next: &Json, events: &EventStore, args: &Json) -> Option<Json> {
         let s = self.s;
-        let deep = self.can_cast && deep_meal::before_probe(s,next,args);
+        let deep = self.can_cast && deep_meal::before_probe(s,self.world,next,args);
         if !(deep || next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()

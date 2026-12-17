@@ -144,7 +144,7 @@ impl Probe {
             return None;
         }
         let start = s.feet();
-        let opening = self.legs == 0 && start.y > -8;
+        let opening = self.legs == 0 && !deep_meal::mine_cover(w, start);
         if opening {
             if !(48..=MAX_MOUTH).contains(&start.y)
                 || !self.surface_ready(s, stage)
@@ -176,18 +176,21 @@ impl Probe {
         let limit = if surface {
             (super::return_path::CAPACITY as u32).div_ceil(FLIGHT as u32) + 4
         } else {
-            12
+            // Size the one-shot budget from the original departure. Do not
+            // renew it at each handoff or let the estimate shrink on descent.
+            let origin = self.columns.first().copied().unwrap_or(start);
+            ((origin.y - BANK_Y).max(0) as u32)
+                .div_ceil(FLIGHT as u32)
+                .max(12)
         };
         if self.legs >= limit + FLAT_LEGS
             || self.flat >= FLAT_LEGS
             || self.end.is_some_and(|end| end != start)
             || w.min_y() > BANK_Y - 2
             || !authorized(stage)
-            || !(if surface {
-                deep_meal::equipped(s, self.flat)
-            } else {
-                deep_meal::ready_except_food(s, self.flat)
-            })
+            || !deep_meal::equipped(s, self.flat)
+            || s.using_item
+            || s.damage_taken > 0.
             || deep_meal::reserve(s) < 8
         {
             self.done = self.legs > 0;
@@ -204,6 +207,13 @@ impl Probe {
                 return None;
             }
             if self.columns.is_empty() {
+                // Keep both the existing ascent and all planned new treads
+                // inside the same observed return trail.
+                let survey = (FLAT_LEGS as i32 * FLIGHT) as usize;
+                if (start.y - BANK_Y) as usize + exit.len() + survey >= super::return_path::CAPACITY
+                {
+                    return None;
+                }
                 self.columns.push(start);
                 self.columns.extend(exit.iter().map(|m| m.to));
             }
@@ -360,7 +370,11 @@ mod tests {
     };
 
     fn mine() -> (Snapshot, GridWorld, ReturnPath, Json) {
-        let f = BlockPos::new(0, -12, 0);
+        mine_at(-12)
+    }
+
+    fn mine_at(y: i32) -> (Snapshot, GridWorld, ReturnPath, Json) {
+        let f = BlockPos::new(0, y, 0);
         let mut sim = Sim::new(GridWorld::flat(), f.bottom_center());
         sim.give(0, "diamond_pickaxe", 1);
         sim.give(1, "water_bucket", 1);
@@ -505,34 +519,70 @@ mod tests {
     }
 
     #[test]
-    fn deep_probe_finishes_at_the_bank_horizon_with_a_dry_way_out() {
-        let (mut s, mut w, mut trail, stage) = mine();
-        let mut probe = Probe::default();
-        let mut visited = vec![s.feet()];
-        let mut cuts = 0;
-        while let Some(moves) = probe.leg(&s, &w, &stage, &trail, 2) {
-            assert!(moves.len() <= 4 && probe.legs <= 17);
-            for m in moves {
-                assert_eq!(m.from, s.feet());
-                assert!(!visited.contains(&m.to));
-                assert!(m.to.y >= BANK_Y && m.to.y <= m.from.y);
-                for p in m.breaks {
-                    assert!(!visited.iter().any(|q| q.down() == p));
-                    w.set(p, "air");
-                    cuts += 1;
-                    s.inventory[0].as_mut().unwrap().damage += 1;
-                }
-                s.pos = m.to.bottom_center();
-                s.tick += 15;
-                trail.observe(&s, &w, true);
-                visited.push(m.to);
+    fn diamond_workshop_above_deepslate_extends_only_a_verified_mine() {
+        for level in [-6, 4] {
+            let (s, mut w, trail, stage) = mine_at(level);
+            assert!(deep_meal::reserve(&s) >= 8);
+            for path in [&trail, &ReturnPath::default()] {
+                let mut probe = Probe::default();
+                let moves = probe.leg(&s, &w, &stage, path, 0).unwrap();
+                assert_eq!(moves.last().unwrap().to.y, level - FLIGHT);
+                assert!(probe.mouth.is_none() && probe.misses() == 0);
+                assert!(!moves.iter().any(|m| m.to.x < 0));
             }
-            assert!(trail.route(&s, &w).is_some());
+            let mut denied = stage.clone();
+            denied.set("allowBreak", false);
+            assert!(Probe::default().leg(&s, &w, &denied, &trail, 0).is_none());
+            let first = s.feet().offset(-1, 1, 0);
+            w.set(first, "lava");
+            assert!(Probe::default().leg(&s, &w, &stage, &trail, 0).is_none());
+            w.set(first, "air");
+            for dy in 2..=8 {
+                w.set(s.feet().offset(0, dy, 0), "air");
+            }
+            assert!(Probe::default().leg(&s, &w, &stage, &trail, 0).is_none());
         }
-        assert_eq!(s.feet().y, BANK_Y);
-        assert_eq!(probe.flat, FLAT_LEGS);
-        assert_eq!(cuts, 42 * 3 + 20 * 2);
-        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+    }
+
+    #[test]
+    fn mine_probe_keeps_the_observed_return_inside_the_trail_budget() {
+        let (s, w, trail, stage) = mine_at(54);
+        assert!(trail.route(&s, &w).is_some());
+        assert!(deep_meal::mine_cover(&w, s.feet()));
+        assert!(Probe::default().leg(&s, &w, &stage, &trail, 0).is_none());
+    }
+
+    #[test]
+    fn deep_probe_finishes_at_the_bank_horizon_with_a_dry_way_out() {
+        for level in [-12, -6, 4] {
+            let (mut s, mut w, mut trail, stage) = mine_at(level);
+            let mut probe = Probe::default();
+            let mut visited = vec![s.feet()];
+            let mut cuts = 0;
+            while let Some(moves) = probe.leg(&s, &w, &stage, &trail, 2) {
+                assert!(moves.len() <= 4 && probe.legs <= 20);
+                for m in moves {
+                    assert_eq!(m.from, s.feet());
+                    assert!(!visited.contains(&m.to));
+                    assert!(m.to.y >= BANK_Y && m.to.y <= m.from.y);
+                    for p in m.breaks {
+                        assert!(!visited.iter().any(|q| q.down() == p));
+                        w.set(p, "air");
+                        cuts += 1;
+                        s.inventory[0].as_mut().unwrap().damage += 1;
+                    }
+                    s.pos = m.to.bottom_center();
+                    s.tick += 15;
+                    trail.observe(&s, &w, true);
+                    visited.push(m.to);
+                }
+                assert!(trail.route(&s, &w).is_some());
+            }
+            assert_eq!(s.feet().y, BANK_Y);
+            assert_eq!(probe.flat, FLAT_LEGS);
+            assert_eq!(cuts, (level - BANK_Y) * 3 + 20 * 2);
+            assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
     }
 
     #[test]

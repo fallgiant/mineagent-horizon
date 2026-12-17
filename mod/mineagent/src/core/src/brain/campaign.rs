@@ -2840,7 +2840,7 @@ impl Brain {
                 strategy = "descend_bank_valley";
             } else if c.stationary_surveys < 2 && (exit.is_some() || buried(w, origin) || origin.y < 48)
                 && let Some(moves) = c.trail.route(s,w).or_else(|| {
-                    (seek_flint || seek_bank && origin.y <= -8).then(|| return_path::branch_ascent(s, w, &[])).flatten()
+                    (seek_flint || seek_bank && crate::progression::deep_meal::mine_cover(w, origin)).then(|| return_path::branch_ascent(s, w, &[])).flatten()
                 })
                 && let Some(last) = moves.last()
             {
