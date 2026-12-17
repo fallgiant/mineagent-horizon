@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-d9a4f49bee32` with bridge SHA-256 `64bb79631656367d931ea457db80a26326c5804af92bbd801fe188866009480c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-5b2941e50f2c` with bridge SHA-256 `4ac4a32e2fcfa11f7826ae3fcf0ee72333f9ed3ace0dad1de02f1d768329b4f3`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [full inventory replay](results/dec17/probe_pack4.jsonl) on `5b2941e50f2c` verified 24 cuts, a single dropped stack of 64 on the return stair, 333 cobblestone still carried, one slot free on landing and zero damage. Earlier tests found immediate pickup, an unconfirmed drop counter and a second unnecessary throw. The final verifier counts the matching server item entity and the carried inventory directly. The [fortress stairs replay](results/dec17/dimension36.jsonl) confirmed ascent, intact terrain and a server-credited kill of a stationary blaze. This isolates pursuit geometry. Moving blaze combat is tested separately.
 
 Three supplied trials on `d9a4f49bee32` checked recovery around trees. The [rooted canopy](results/dec17/canopy_table1.jsonl) produced a wooden pick and one cobblestone in 352 ticks after a failed crafting site. The [plank control](results/dec17/canopy_table2.jsonl) refused four times over 101 ticks without cutting through planks. The [poplar bank replay](results/dec17/poplar_bank1.jsonl) moved 14.43 blocks from the trapped position in 74 ticks with the kit intact. It started with a fresh search history, centered stance, no live enemy and a reconstructed perimeter.
 
