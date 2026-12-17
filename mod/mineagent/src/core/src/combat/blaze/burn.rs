@@ -7,6 +7,8 @@ pub(super) struct Escape {
     origin: Option<(u64, Vec3)>,
     lane: Option<(Vec3, u64)>,
     next: u64,
+    shot: Option<u64>,
+    aimed: Option<u64>,
 }
 
 fn footprint(w: &dyn BlockView, start: Vec3, at: Vec3) -> bool {
@@ -123,7 +125,142 @@ fn wall_exit(s: &Snapshot, w: &dyn BlockView, blaze: &EntityInfo) -> Option<Vec3
     None
 }
 
+// At a trench or a corner, the long side of the safe floor may initially
+// point slightly towards the shooter. A shallow diagonal can increase
+// separation immediately and unlock the straight corridor a few ticks later.
+// Only a fire escape can take this fallback, never a voluntary approach.
+fn angled_exit(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Vec3> {
+    let away = s.pos.sub(e.pos);
+    if away.length_sqr() > 36. || !isolated(s, e) {
+        return None;
+    }
+    for (x, z) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+        let along = Vec3::new(x, 0., z);
+        let side = Vec3::new(z, 0., -x);
+        if !(-1.0..-0.1).contains(&away.dot(along)) {
+            continue;
+        }
+        let dir = along
+            .add(side.scale(away.dot(side).signum() / 3.))
+            .normalize();
+        if away.dot(dir) > 0.15 && clear(s, w, dir, 16) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn isolated(s: &Snapshot, e: &EntityInfo) -> bool {
+    s.automatic_threat(e)
+        && !s.entities.iter().any(|other| {
+            other.id != e.id
+                && other.alive
+                && (other.hostile
+                    || other.fuse_lit
+                    || other.targeting_me
+                    || other.short_kind() == "piglin"
+                    || other.custom_named
+                    || other.tamed)
+                && (!other.pos.is_finite() || other.pos.distance_sqr(s.pos) < 16. * 16.)
+        })
+}
+
 impl Combat {
+    // Fire owns arbitration, so ordinary combat cannot swing until the
+    // burn ends. When boxed in between salvos, use the already-held melee
+    // weapon against the one exposed shooter. Never pursue or jump here.
+    fn burn_counter(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        e: &EntityInfo,
+        c: &mut Controls,
+    ) -> bool {
+        if self
+            .order
+            .as_ref()
+            .is_some_and(|o| !matches!(&o.target,TargetSpec::Entity(id) if *id==e.uuid))
+            || !isolated(s, e)
+            || !e.vel.is_finite()
+            || e.uuid.is_empty()
+            || s.vel.horizontal_length() > 0.12
+            || s.attack_strength < 0.95
+            || !(0.5..=0.8).contains(&e.width)
+            || !(1.6..=2.).contains(&e.height)
+            || !w
+                .block(s.feet().down())
+                .is_some_and(|b| b.standable() && !b.falls)
+        {
+            return false;
+        }
+        let Some(weapon) = s.held().filter(|i| {
+            i.count > 0
+                && i.durability_left() != Some(0)
+                && (i.short().ends_with("_sword") || i.short().ends_with("_axe"))
+        }) else {
+            return false;
+        };
+        let eye = s.eye();
+        let reach = if s.entity_reach > 0. {
+            s.entity_reach.min(3.)
+        } else {
+            3.
+        };
+        // A hovering blaze can expose its lower body within reach while
+        // its eyes remain above reach. Aim inside the box, above the cage.
+        let Some(aim) = [0.45, 0.2, 0.9]
+            .into_iter()
+            .map(|dy| e.pos.add(Vec3::new(0., dy, 0.)))
+            .find(|p| {
+                p.distance(eye) <= reach - 0.05
+                    && line_of_sight(w, eye, *p)
+                    && clear_entity_ray(s, e.id, *p)
+            })
+        else {
+            return false;
+        };
+        if !self.cadence.ready(
+            s.millis,
+            &weapon.id,
+            inventory::attack_speed(&weapon.id),
+            true,
+            20.,
+        ) {
+            return false;
+        }
+        // Fail closed if the client pick never settles. Re-raise the
+        // shield for the rest of this attack interval before another try.
+        let started = self.volley.burn.aimed.get_or_insert(s.tick);
+        let age = s.tick.saturating_sub(*started);
+        if (4..16).contains(&age) {
+            return false;
+        }
+        if age >= 16 {
+            *started = s.tick;
+        }
+        let (yaw, pitch) = look_angles(eye, aim);
+        c.yaw = Some(yaw);
+        c.pitch = Some(pitch);
+        self.state = "burn_aim";
+        self.movement = "hold_range";
+        if !s.blocking
+            && !s.using_item
+            && matches!(s.crosshair,Some(crate::snapshot::Crosshair::Entity{id}) if id==e.id)
+            && e.aabb()
+                .ray_hit(eye, view_vector(s.yaw, s.pitch))
+                .is_some_and(|d| d <= reach)
+        {
+            c.attack_click = true;
+            self.volley.burn.aimed = None;
+            self.cadence.sent(s.millis);
+            self.weapons.attacked(weapon.short().ends_with("_axe"));
+            self.last_swing_tick = Some(s.tick);
+            self.attacks += 1;
+            self.state = "burn_counter";
+        }
+        true
+    }
+
     // Only a confirmed reload grants the caller this short escape.
     // Unlike burn rescue this must never walk through an existing flame.
     pub(crate) fn leave_blaze_lane(
@@ -236,6 +373,10 @@ impl Combat {
         let escape = &mut self.volley.burn;
         let (tick, start) = *escape.origin.get_or_insert((s.tick, s.pos));
         let shot = incoming(s, w);
+        if shot.is_some() {
+            escape.shot = Some(s.tick);
+        }
+        let between_bursts = escape.shot.is_none_or(|at| s.tick.saturating_sub(at) > 8);
         let guard = self.shield_enabled
             && !s.offhand_cooldown
             && s.offhand().is_some_and(|i| {
@@ -254,7 +395,9 @@ impl Combat {
         {
             if s.tick >= escape.next {
                 escape.next = s.tick + 6;
-                escape.lane = lane(s, w, e).map(|dir| (dir, s.tick));
+                escape.lane = lane(s, w, e)
+                    .or_else(|| angled_exit(s, w, e))
+                    .map(|dir| (dir, s.tick));
             }
             if let Some((dir, at)) = escape.lane
                 && s.tick.checked_sub(at).is_some_and(|age| age < 6)
@@ -278,6 +421,9 @@ impl Combat {
                 c.sprint = s.food > 6;
                 return;
             }
+        }
+        if between_bursts && self.burn_counter(s, w, e, c) {
+            return;
         }
         if guard {
             self.cover_wait(s, w, c, shot.unwrap_or_else(|| e.eye()));
@@ -487,6 +633,113 @@ mod tests {
                 "{case}"
             );
             assert!(!c.attack_click && !c.use_click && !c.jump && !c.sprint);
+        }
+    }
+    fn trench(x: i32, z: i32) -> (Snapshot, GridWorld) {
+        let (mut s, _) = fixture(x, z);
+        let mut w = GridWorld::flat();
+        let center = Vec3::new(0.5, 64., 0.5);
+        let side = Vec3::new(x as f64, 0., z as f64);
+        let along = Vec3::new(-z as f64, 0., x as f64);
+        s.pos = center.sub(side.scale(0.263)).add(along.scale(0.180));
+        s.entities[0].pos = center
+            .add(side.scale(1.856))
+            .sub(along.scale(0.136))
+            .add(Vec3::new(0., 2.85, 0.));
+        let p = s.feet();
+        for i in -10..=10 {
+            let wall = p.offset(-3 * x - z * i, 0, -3 * z + x * i);
+            w.set(wall, "netherrack");
+            w.set(wall.up(), "netherrack");
+            w.set(p.offset(i * x - z * 3, -1, i * z + x * 3), "lava");
+        }
+        let cage = p.offset(2 * x, 0, 2 * z);
+        w.set(cage, "nether_bricks");
+        w.set(cage.up(), "spawner");
+        (s, w)
+    }
+
+    #[test]
+    fn leave_the_cage_diagonally_without_stepping_closer_or_crossing_the_trench() {
+        for (x, z) in [(1, 0), (-1, 0), (0, -1), (0, 1)] {
+            let (mut s, mut w) = trench(x, z);
+            let mut b = Brain::new("trial", "trench".into());
+            let shooter = &s.entities[0];
+            assert!(lane(&s, &w, shooter).is_none());
+            let escape = b.tick(&s, &w);
+            assert!(escape.sprint && escape.forward > 0. && !escape.jump && !escape.attack_click);
+            let dir = view_vector(escape.yaw.unwrap(), 0.);
+            assert!(dir.dot(s.pos.sub(shooter.pos)) > 0.15 && clear(&s, &w, dir, 16));
+            let tip = s.pos.add(dir.scale(1.5)).block();
+            w.set(tip.down(), "lava");
+            s.tick += 1;
+            let stop = b.tick(&s, &w);
+            assert!(!stop.moving() && !stop.attack_click && stop.use_hold);
+        }
+    }
+
+    #[test]
+    fn trapped_burning_player_releases_shield_then_hits_the_exposed_lower_body() {
+        for case in [
+            "hit",
+            "wrong_pick",
+            "projectile",
+            "uncertain",
+            "cooldown",
+            "unarmed",
+            "crossfire",
+            "range",
+        ] {
+            let (mut s, mut w) = trench(1, 0);
+            for x in -3..=2 {
+                w.set(s.feet().offset(x, -1, -2), "lava");
+            }
+            s.entities[0].pos.y = 66.;
+            s.food = 17;
+            s.health = 15.;
+            s.blocking = true;
+            s.using_item = true;
+            let mut b = Brain::new("trial", "trapped".into());
+            assert!(b.tick(&s, &w).use_hold);
+            s.tick += 1;
+            s.millis += 50;
+            let release = b.tick(&s, &w);
+            assert!(!release.use_hold && !release.moving() && !release.attack_click);
+            s.yaw = release.yaw.unwrap();
+            s.pitch = release.pitch.unwrap();
+            s.blocking = false;
+            s.using_item = false;
+            s.tick += 1;
+            s.millis += 50;
+            s.crosshair = Some(crate::snapshot::Crosshair::Entity { id: 51 });
+            match case {
+                "wrong_pick" => s.crosshair = Some(crate::snapshot::Crosshair::Entity { id: 52 }),
+                "projectile" => s.entities.push(EntityInfo {
+                    id: 53,
+                    kind: "small_fireball".into(),
+                    alive: true,
+                    pos: s.pos.add(Vec3::new(1., 1., 0.)),
+                    vel: Vec3::new(-0.5, 0., 0.),
+                    ..Default::default()
+                }),
+                "uncertain" => s.entities[0].custom_named = true,
+                "cooldown" => s.attack_strength = 0.75,
+                "unarmed" => s.inventory[0] = None,
+                "crossfire" => {
+                    let mut other = s.entities[0].clone();
+                    other.id = 54;
+                    other.pos.x += 5.;
+                    s.entities.push(other);
+                }
+                "range" => s.entities[0].pos.y += 2.5,
+                _ => {}
+            }
+            let input = b.tick(&s, &w);
+            assert_eq!(input.attack_click, case == "hit", "{case}");
+            assert!(!input.moving() && !input.jump && !input.attack_hold && !input.use_click);
+            s.tick += 1;
+            s.millis += 50;
+            assert!(!b.tick(&s, &w).attack_click);
         }
     }
 }
