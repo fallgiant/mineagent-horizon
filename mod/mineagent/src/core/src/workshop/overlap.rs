@@ -43,7 +43,7 @@ fn overlap_fuel(s: &Snapshot, ore: u32) -> Option<&str> {
         })
 }
 
-// Once a full eight-item armor cook is funded, keep at most one
+// Once an armor cook is funded, keep at most one
 // neighboring column for the next batch. Never refill this furnace.
 struct Stockpile {
     stance: BlockPos,
@@ -81,15 +81,43 @@ fn quiet(s: &Snapshot) -> bool {
 }
 
 fn safe_face(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    checked_face(s, w, p, false)
+}
+
+// A shorter load can cover a single previously exposed head-height face.
+// Its lower block was already mined. Never cut another block to reach it,
+// walk for its drop, or extend the cook. Keep the ordinary overlap and
+// full-column policies unchanged.
+fn checked_face(s: &Snapshot, w: &dyn BlockView, p: BlockPos, open_below: bool) -> bool {
     let Some(b) = w.block(p) else { return false };
     if !matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore") {
         return false;
     }
     let f = s.feet();
+    let supported = if open_below {
+        p.y == f.y + 1
+            && w.block(p.down()).is_some_and(|b| b.is_air())
+            && w.block(p.down().down()).is_some_and(|b| {
+                b.full()
+                    && b.standable()
+                    && !b.unsafe_floor
+                    && !b.dangerous
+                    && !b.falls
+                    && b.fluid == crate::blocks::Fluid::None
+            })
+            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .all(|(x, z)| {
+                    w.block(p.offset(x, -1, z))
+                        .is_some_and(|b| !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+                })
+    } else {
+        stable_floor(w, p.down())
+    };
     if !(f.y..=f.y + 1).contains(&p.y)
         || (p.x - f.x).abs() + (p.z - f.z).abs() != 1
         || !dry_stance(w, f)
-        || !stable_floor(w, p.down())
+        || !supported
         || [
             p.up(),
             p.offset(1, 0, 0),
@@ -164,6 +192,23 @@ pub(crate) fn iron_overlap(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
     )
 }
 
+fn armor_shortfall(s: &Snapshot, load: u32) -> bool {
+    use crate::inventory::{armor_points, armor_slot};
+    let due: u32 = [(38, 6, 8), (37, 5, 7), (39, 2, 5), (36, 2, 4)]
+        .into_iter()
+        .filter_map(|(slot, points, cost)| {
+            (!s.inventory.iter().flatten().any(|it| {
+                it.count > 0
+                    && armor_slot(&it.id) == Some(slot)
+                    && armor_points(&it.id) >= points
+                    && it.durability_left().is_none_or(|d| d >= 3)
+            }))
+            .then_some(cost)
+        })
+        .sum();
+    due > load + s.count(INGOT)
+}
+
 impl Workshop {
     pub(crate) fn stockpile_while_lit(&mut self, s: &Snapshot, w: &dyn BlockView) {
         let Some((_, Work::Station(st))) = &mut self.active else {
@@ -175,8 +220,18 @@ impl Workshop {
             || st.mixed.is_some()
             || st.input.as_deref() != Some(RAW)
             || st.output.as_deref() != Some(INGOT)
-            || st.count != 8
+            || !(4..=8).contains(&st.count)
             || s.count(RAW) != st.count
+            || st.count < 8
+                && (!armor_shortfall(s, st.count)
+                    || !st.fuel.as_deref().is_some_and(|id| {
+                        (matches!(id, "minecraft:coal" | "minecraft:charcoal")
+                            || id.ends_with("_planks"))
+                            && s.inventory.iter().take(36).flatten().any(|it| {
+                                it.id == id
+                                    && it.count * burn_ticks(id).unwrap_or(0) >= 200 * st.count
+                            })
+                    }))
             || st.vein.is_some()
             || !quiet(s)
             || s.menu.is_some()
@@ -190,6 +245,9 @@ impl Workshop {
             .into_iter()
             .filter_map(|(x, z)| {
                 let p = stance.offset(x, 0, z);
+                if st.count < 8 {
+                    return checked_face(s, w, p.up(), true).then_some((p.up(), None));
+                }
                 let bottom = safe_face(s, w, p);
                 if safe_face(s, w, p.up()) {
                     Some((p.up(), bottom.then_some(p)))
@@ -377,6 +435,18 @@ impl StationJob {
                 if spare.stance != s.feet() || self.pos == Some(v.target.up()) {
                     return None;
                 }
+                // One unit is burning. Check the actual remaining stack
+                // before closing the menu, not only the preflight inventory.
+                if self.count < 8
+                    && (!armor_shortfall(s, self.count)
+                        || self
+                            .fuel
+                            .as_deref()
+                            .and_then(burn_ticks)
+                            .is_none_or(|ticks| ticks.saturating_mul(fuel + 1) < self.count * 200))
+                {
+                    return None;
+                }
                 // The fuel click can be visible one feed before the lit state.
                 if valid && self.since() < 10 && !furnace_lit(w, self.pos?) {
                     self.vein = Some(v);
@@ -387,7 +457,7 @@ impl StationJob {
                 || !quiet(s)
                 || stored != self.count
                 || s.count(RAW) != 0
-                || !safe_face(s, w, v.target)
+                || !checked_face(s, w, v.target, v.spare.is_some() && self.count < 8)
                 || !furnace_lit(w, self.pos?)
             {
                 return None;
@@ -481,7 +551,7 @@ impl StationJob {
                     // pinned block. Both breaks share one time and move budget.
                     // Item pickups can lag the block update by several feeds.
                     if held == 0
-                        && spare.lower.is_some()
+                        && (spare.lower.is_some() || self.count < 8)
                         && w.block(v.target).is_some_and(|b| b.is_air())
                         && age - *spare.opened_at.get_or_insert(age) < 18
                     {
@@ -502,7 +572,7 @@ impl StationJob {
                     self.enter("opening");
                     return Step::Wait;
                 }
-                if safe_face(s, w, p) {
+                if checked_face(s, w, p, v.spare.is_some() && self.count < 8) {
                     return self.equip_or_act(interact::break_block(s, w, p));
                 }
                 if w.block(p).is_some_and(|b| b.is_air())
@@ -632,6 +702,112 @@ mod tests {
                     s.count("furnace")
                 ),
                 (8, extra, 1, 1)
+            );
+        }
+    }
+
+    fn short_load(planks: u32, ingots: u32) -> (Bench, Workshop, BlockPos) {
+        let (mut b, p) = bench();
+        b.sim.give(1, RAW, 5);
+        b.sim.give(2, OAK, planks);
+        b.sim.give(4, "stick", 2);
+        b.sim.give(5, INGOT, ingots);
+        b.sim.give(38, "iron_chestplate", 1);
+        b.sim.world.set(p, "air");
+        b.sim.world.set(p.up(), "iron_ore");
+        let s = b.snapshot();
+        let mut ws = Workshop::default();
+        let args = Json::obj()
+            .with("input", RAW)
+            .with("output", INGOT)
+            .with("count", 5)
+            .with("privateFurnace", true)
+            .with("cleanupAfter", true)
+            .with("fuel", OAK);
+        ws.start("armor", "furnace.smelt", &args, &s, &b.sim.world)
+            .unwrap();
+        (b, ws, p)
+    }
+
+    #[test]
+    fn short_load_requires_unfunded_armor_paid_cook_and_dry_drop() {
+        for (boards, ingots, hazard) in [
+            (3, 2, None),
+            (4, 11, None),
+            (4, 2, Some("water")),
+            (4, 2, Some("air")),
+            (4, 2, Some("gravel")),
+            (4, 2, Some("magma_block")),
+        ] {
+            let (mut b, mut ws, p) = short_load(boards, ingots);
+            if let Some(block) = hazard {
+                b.sim.world.set(p.down(), block);
+            }
+            let s = b.snapshot();
+            ws.stockpile_while_lit(&s, &b.sim.world);
+            let Some((_, Work::Station(st))) = &ws.active else {
+                panic!()
+            };
+            assert!(st.vein.is_none(), "{boards} {ingots} {hazard:?}");
+        }
+    }
+
+    #[test]
+    fn short_load_keeps_original_job_and_never_walks_for_a_drop() {
+        for flood in [false, true] {
+            let (mut b, mut ws, p) = short_load(4, 2);
+            let s = b.snapshot();
+            ws.stockpile_while_lit(&s, &b.sim.world);
+            let mut started = false;
+            let mut receipt = false;
+            let mut added = false;
+            let mut done = false;
+            let mut broken_at = None;
+            for tick in 0..1500 {
+                let s = b.snapshot();
+                let result = ws.tick(&s, &b.sim.world);
+                for (event, data) in result.events {
+                    match event.as_str() {
+                        "iron_overlap_started" => {
+                            assert!(!started);
+                            started = true;
+                            if flood {
+                                b.sim.world.set(p.offset(1, 0, 0), "water");
+                            }
+                        }
+                        "iron_overlap_stockpiled" => {
+                            assert!(!receipt);
+                            assert_eq!(data.i("extra"), Some(1));
+                            receipt = true;
+                        }
+                        "iron_overlap_loaded" => panic!("extended the original armor cook"),
+                        _ => {}
+                    }
+                }
+                let controls = result.controls.unwrap_or_default();
+                if started && s.count(INGOT) == 2 {
+                    assert_eq!((controls.forward, controls.strafe), (0., 0.));
+                }
+                b.step(&controls);
+                if !added && b.sim.world.block(p.up()).unwrap().is_air() {
+                    assert!(!flood && started);
+                    if tick - *broken_at.get_or_insert(tick) >= 10 {
+                        b.add(Item::new(RAW, 1));
+                        added = true;
+                    }
+                }
+                if let Some((_, ok, r)) = result.finished {
+                    assert!(ok, "{r}");
+                    done = true;
+                    break;
+                }
+            }
+            assert!(started && done);
+            assert_eq!((receipt, added), (!flood, !flood));
+            let s = b.snapshot();
+            assert_eq!(
+                (s.count(INGOT), s.count(RAW), s.count("furnace")),
+                (7, u32::from(!flood), 1)
             );
         }
     }
