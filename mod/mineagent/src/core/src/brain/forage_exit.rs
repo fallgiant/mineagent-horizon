@@ -328,7 +328,10 @@ fn away_from_melee(s: &Snapshot, from: BlockPos, to: BlockPos, end: bool) -> boo
             && e.vel.is_finite()
             && e.pos.distance_sqr(s.pos) >= 25.
             && start >= 25.
-            && next > start
+            // A waterborne pursuer bobs vertically. Require increasing
+            // horizontal separation even on a one-block dip in the bank.
+            && e.pos.sub(to.center()).horizontal_length()
+                > e.pos.sub(from.center()).horizontal_length()
             && (!end || next >= 64.)
     })
 }
@@ -410,14 +413,20 @@ pub(super) fn retain_bank_escape(s: &Snapshot, w: &dyn BlockView, moves: &[Move]
     {
         return false;
     }
+    if last.to.y != lip.y
+        || !matches!(
+            (second.kind, last.kind, second.to.y - lip.y),
+            (Traverse, Traverse, 0) | (Descend, Ascend, -1)
+        )
+    {
+        return false;
+    }
     [second, last].into_iter().all(|m| {
         m.breaks.is_empty()
-            && m.kind == Traverse
-            && m.from.dist_sqr(m.to) == 1
-            && m.to.y == lip.y
-            && m.to.dist_sqr(f) > m.from.dist_sqr(f)
+            && horizontal_dist_sqr(m.from, m.to) == 1
+            && horizontal_dist_sqr(m.to, f) > horizontal_dist_sqr(m.from, f)
             && ground(m.to.down())
-            && return_path::surface_step(s, w, m.from, m.to, Traverse).is_some()
+            && return_path::surface_step(s, w, m.from, m.to, m.kind).is_some()
             && away_from_melee(s, m.from, m.to, m.to == last.to)
     })
 }
@@ -470,18 +479,26 @@ pub(super) fn bank_escape(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> 
             first.breaks.push(lip);
         }
         for (dx, dz) in DIRECTIONS {
-            let mid = lip.offset(dx, 0, dz);
-            if mid.dist_sqr(f) <= 2 || !return_path::surface_safe(s, w, mid) {
-                continue;
-            }
-            for (a, b) in DIRECTIONS {
-                let end = mid.offset(a, 0, b);
-                if end.dist_sqr(f) <= mid.dist_sqr(f) {
+            for (dy, down, up) in [(0, Traverse, Traverse), (-1, Descend, Ascend)] {
+                let mid = lip.offset(dx, dy, dz);
+                if horizontal_dist_sqr(mid, f) <= 1 {
                     continue;
                 }
-                let moves = [first.clone(), step(lip, mid), step(mid, end)];
-                if retain_bank_escape(s, w, &moves) {
-                    return Some(moves.into());
+                let Some(second) = return_path::surface_step(s, w, lip, mid, down) else {
+                    continue;
+                };
+                for (a, b) in DIRECTIONS {
+                    let end = mid.offset(a, -dy, b);
+                    if horizontal_dist_sqr(end, f) <= horizontal_dist_sqr(mid, f) {
+                        continue;
+                    }
+                    let Some(last) = return_path::surface_step(s, w, mid, end, up) else {
+                        continue;
+                    };
+                    let moves = [first.clone(), second.clone(), last];
+                    if retain_bank_escape(s, w, &moves) {
+                        return Some(moves.into());
+                    }
                 }
             }
         }
@@ -516,7 +533,9 @@ mod tests {
                 w.set(at(r, 0, t), "dirt");
                 w.set(at(r, 1, t), "grass_block");
             }
-            w.set(at(1, 0, 1), "grass_block");
+            w.set(at(1, -1, 1), "grass_block");
+            w.set(at(1, -1, 2), "water");
+            w.set(at(2, -1, 2), "water");
             w.set(at(2, 0, 1), "grass_block");
             for y in 0..4 {
                 w.set(at(2, y, 0), "stone");
@@ -530,7 +549,23 @@ mod tests {
                 ..Default::default()
             });
             assert!(route(&s, &w, 12., &VecDeque::new()).is_none());
+            let relative = |r: f64, y: f64, t: f64| {
+                f.bottom_center().add(Vec3::new(
+                    r * x as f64 + t * z as f64,
+                    y,
+                    r * z as f64 - t * x as f64,
+                ))
+            };
+            s.pos = relative(-0.3874, 0., 0.3336);
+            s.entities[0].pos = relative(-5.776, -1.77, -1.193);
             let moves = bank_escape(&s, &w).expect("dry runout");
+            assert_eq!(moves[1].to, at(1, 0, 1));
+            assert_eq!(moves[2].kind, Ascend);
+            s.entities[0].pos = relative(-5.776, -0.44, -1.193);
+            assert!(retain_bank_escape(&s, &w, &moves));
+            let mut level = w.clone();
+            level.set(at(1, 0, 1), "grass_block");
+            assert_eq!(bank_escape(&s, &level).unwrap()[1].kind, Traverse);
             assert_eq!(moves[0].breaks, vec![at(1, 1, 0)]);
             assert_eq!(moves[2].to, at(2, 1, 1));
             for (q, id) in [
@@ -538,7 +573,8 @@ mod tests {
                 (at(1, 1, 0), "furnace"),
                 (at(1, 2, 0), "gravel"),
                 (at(1, 1, -1), "water"),
-                (at(1, 0, 1), "air"),
+                (at(1, -1, 1), "water"),
+                (at(1, 2, 1), "stone"),
                 (at(2, 0, 1), "magma_block"),
             ] {
                 let mut bad = w.clone();
