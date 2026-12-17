@@ -943,6 +943,11 @@ impl Brain {
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
                     Some("stone_stair" | "shaft_down" | "prospect_level" | "change_stair_origin" | "deep_lake_probe")));
         c.trail.observe(s,w,recording);
+        if !recording && (c.phase == "exploring" || c.evade.active())
+            && matches!(c.last.s("strategy"), Some("leave_stone_stair" | "cut_return_step" | "reach_return_step" | "shaft_up"))
+        {
+            c.trail.observe_egress(s, w);
+        }
         if recording && c.forage.allow_kitchen {
             c.forage.observe_quarry_gravel(s, w);
         }
@@ -965,7 +970,10 @@ impl Brain {
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
                 || s.dead
-                || s.feet().dist_sqr(*p) > 64 * 64
+                // A deep shaft can exceed the old radius while directly
+                // below its mouth. Keep the heading and climb budget, but
+                // still expire distant surface trips and lateral escapes.
+                || !within_mine(s.feet(), *p)
                 || (s.on_ground && s.feet().y >= p.y && !matches!(c.last.s("strategy"), Some("stone_stair" | "shaft_down")))
         }) {
             c.stair_exit = None;
@@ -2192,11 +2200,12 @@ impl Brain {
         // A radius-only escape can meet its target by running farther
         // down a hostile cave. Keep a checked, uphill mine exit instead.
         if c.phase == "exploring" && s.on_ground && !c.awaiting && self.mission.is_none()
-            && matches!(c.last.s("strategy"), Some("stone_stair" | "shaft_up" | "shaft_down"))
+            && matches!(c.last.s("strategy"), Some("stone_stair" | "shaft_up" | "shaft_down"
+                | "cut_return_step" | "leave_stone_stair" | "reach_return_step"))
             && matches!(self.nav_task, Some(NavTask::Goto))
-            && (super::prospect::cave_exposure(s,w,s.feet())
+            && (return_path::exposed(s,w,s.feet())
                 || self.nav.moves.iter().skip(self.nav.index).take(2)
-                    .any(|m| super::prospect::cave_exposure(s,w,m.to)))
+                    .any(|m| return_path::exposed(s,w,m.to)))
         {
             self.nav.stop();
             self.nav_task = None;
@@ -2222,6 +2231,7 @@ impl Brain {
         }
         if c.phase == "retreating_mine" {
             if c.evade.active() && c.evade.replans==0 && c.evade.index<c.evade.moves.len()
+                && return_path::safe_heading(s, w, &c.evade.moves[c.evade.index..])
                 && c.evade.moves[c.evade.index..].iter().all(|m|return_path::still_safe(s,w,m))
             {
                 let controls=c.evade.tick(s,w);
@@ -2880,7 +2890,8 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "leave_stone_stair";
-            } else if let Some(p) = exit.filter(|&p| footing(w, p) && dry_route(w, origin, p))
+            } else if let Some(p) = exit.filter(|&p| c.stationary_surveys < 2
+                && origin.dist_sqr(p) <= 64 * 64 && footing(w, p) && dry_route(w, origin, p))
                 .or_else(|| (c.stationary_surveys < 2 && (exit.is_some() || origin.y < 48 || buried(w, origin)))
                     .then(|| open_ascent(s, w, exit, allow_break)).flatten())
             {
@@ -3598,6 +3609,11 @@ fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos
     None
 }
 
+fn within_mine(feet: BlockPos, mouth: BlockPos) -> bool {
+    feet.dist_sqr(mouth) <= 64 * 64
+        || feet.y < 48 && feet.y < mouth.y && horizontal_dist_sqr(feet, mouth) <= 64 * 64
+}
+
 fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
     let cost = |_: &crate::blocks::BlockInfo| None;
     let mut ctx = crate::path::PathContext::new(w, &cost);
@@ -3774,6 +3790,7 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
         .into_iter()
         .filter(|m| {
             m.kind == crate::path::MoveKind::Ascend
+                && !return_path::exposed(s, w, m.to)
                 && m.place.is_none()
                 && w.block(m.to.down())
                     .is_some_and(|b| (b.full() || b.id == "mud") && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
@@ -4617,6 +4634,87 @@ mod tests {
         EntityInfo {
             id, kind: kind.into(), uuid: id.to_string(), hostile: true, alive: true,
             height: 1.9, width: 0.6, pos: Vec3::new(x, 64., z), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deep_exit_retains_its_heading_but_expires_on_lateral_or_surface_detours() {
+        let mouth = BlockPos::new(0, 72, 0);
+        assert!(within_mine(BlockPos::new(0, -54, 0), mouth));
+        assert!(within_mine(BlockPos::new(53, 29, 11), mouth));
+        assert!(!within_mine(BlockPos::new(65, 29, 0), mouth));
+        assert!(!within_mine(BlockPos::new(63, 51, 0), mouth));
+    }
+
+    #[test]
+    fn return_cut_rechecks_the_opening_before_exposing_the_runner() {
+        let (mut b, mut s, mut w) = fixture();
+        let p = BlockPos::new(0, 32, 0);
+        for x in 0..=11 {
+            if x == 1 { continue; }
+            for dy in 0..=1 { w.set(p.offset(x, dy, 0), "air"); }
+        }
+        s.pos = p.bottom_center();
+        start(&mut b, &s, &w, goal("credits").with("freshWorld", true));
+        let c = b.campaign.as_mut().unwrap();
+        c.phase = "exploring";
+        c.last = Json::obj().with("strategy", "cut_return_step");
+        let to = p.offset(1, 0, 0);
+        b.nav_task = Some(NavTask::Goto);
+        b.nav.start(Goal::Block(to), NavSettings::default());
+        b.nav.moves = vec![crate::path::Move {
+            from: p, to, kind: crate::path::MoveKind::Traverse,
+            breaks: vec![to, to.up()], place: None, sprint: false, cost: 1.,
+        }];
+        let mut skeleton = pressure_mob(31, "skeleton", 0., 0.);
+        skeleton.pos = p.offset(11, 0, 0).bottom_center();
+        s.entities.push(skeleton);
+        assert!(!return_path::exposed(&s, &w, p));
+        assert!(return_path::exposed(&s, &w, to));
+        assert!(b.campaign_escape(&s, &w).is_none());
+        assert!(b.nav_task.is_none() && !b.nav.active());
+        let c = b.campaign.as_ref().unwrap();
+        assert_eq!(c.last.s("interrupted"), Some("cave_exposure"));
+        assert!(!c.evade.active());
+    }
+
+    #[test]
+    fn interrupted_ascents_use_observed_level_cover_and_abort_if_it_disappears() {
+        for strategy in ["cut_return_step", "leave_stone_stair", "reach_return_step"] {
+            let (mut b, mut s, mut w) = fixture();
+            let p = BlockPos::new(0, 32, 0);
+            for x in -11..=1 {
+                for dy in 0..=1 { w.set(p.offset(x, dy, 0), "air"); }
+            }
+            let cover = p.offset(0, 0, 1);
+            w.set(cover, "air");
+            w.set(cover.up(), "air");
+            s.pos = cover.bottom_center();
+            start(&mut b, &s, &w, goal("credits").with("freshWorld", true));
+            let c = b.campaign.as_mut().unwrap();
+            for cell in [cover, p] {
+                s.tick += 4;
+                s.pos = cell.bottom_center();
+                c.trail.observe(&s, &w, false);
+                c.trail.observe_egress(&s, &w);
+            }
+            c.phase = "exploring";
+            c.last = Json::obj().with("strategy", strategy);
+            b.nav_task = Some(NavTask::Goto);
+            b.nav.start(Goal::Block(p.offset(1, 0, 0)), NavSettings::default());
+            let mut skeleton = pressure_mob(31, "skeleton", 0., 0.);
+            skeleton.pos = p.offset(-11, 0, 0).bottom_center();
+            s.entities.push(skeleton);
+            assert!(b.campaign_escape(&s, &w).is_some());
+            let c = b.campaign.as_ref().unwrap();
+            assert_eq!(c.phase, "retreating_mine", "{strategy}");
+            assert_eq!(c.evade.goal, Some(Goal::Block(cover)));
+            assert!(b.nav_task.is_none());
+            s.entities.clear();
+            s.tick += 1;
+            w.set(cover.down(), "lava");
+            assert!(b.campaign_escape(&s, &w).is_none());
+            assert!(!b.campaign.as_ref().unwrap().evade.active());
         }
     }
 

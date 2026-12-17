@@ -27,6 +27,10 @@ pub(super) struct ReturnPath {
     // Preserve individual confirmed landings even when a side trip,
     // reverse climb or workstation interrupts an otherwise useful gallery.
     footprint: VecDeque<BlockPos>,
+    // A forced retreat can descend a dozen levels without touching
+    // the original mine. Keep this separate from outbound stair history.
+    egress: VecDeque<BlockPos>,
+    egress_tick: u64,
 }
 
 fn grounded(s: &Snapshot) -> bool {
@@ -76,6 +80,7 @@ impl ReturnPath {
             self.trail.clear();
             self.stairs.clear();
             self.footprint.clear();
+            self.egress.clear();
             self.last_ground = None;
             self.dimension.clone_from(&s.dimension);
         }
@@ -84,6 +89,7 @@ impl ReturnPath {
             self.last_ground = None;
             return;
         }
+        self.egress.clear();
         if !grounded(s) { return; }
         let p = s.feet();
         if self.trail.back() == Some(&p) {
@@ -119,6 +125,55 @@ impl ReturnPath {
         self.last_ground = Some(s.tick);
     }
 
+    // Record only actual dry, grounded landings. Missing landings,
+    // same-column shafts and interrupted jobs are never walkable edges.
+    pub(super) fn observe_egress(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if !grounded(s) || self.dimension != s.dimension || s.screen_open || s.menu.is_some() {
+            return;
+        }
+        let p = s.feet();
+        if s.tick < self.egress_tick || s.tick - self.egress_tick > 20 {
+            self.egress.clear();
+        }
+        if self.egress.back() == Some(&p) {
+            self.egress_tick = s.tick;
+            return;
+        }
+        if !tread(w, p) { return; }
+        self.egress_tick = s.tick;
+        if let Some(i) = self.egress.iter().rposition(|&q| q == p) {
+            self.egress.truncate(i + 1);
+            return;
+        }
+        if self.egress.back().is_some_and(|&q| reverse_kind(p, q).is_none()) {
+            self.egress.clear();
+        }
+        if self.egress.len() == DETOUR_LIMIT { self.egress.pop_front(); }
+        self.egress.push_back(p);
+    }
+
+    fn recent_egress(&self, s: &Snapshot) -> bool {
+        self.egress.back() == Some(&s.feet()) && s.tick >= self.egress_tick
+            && s.tick - self.egress_tick <= 200
+    }
+
+    // A level step around a corner can leave the archer with no shot.
+    // Only use a short, contiguous, observed route to real cover. A
+    // failed check hands control straight back to ordinary defense.
+    fn cover(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        if !self.recent_egress(s) || !exposed(s, w, s.feet()) { return None; }
+        let mut moves = Vec::new();
+        let mut from = s.feet();
+        for &to in self.egress.iter().rev().skip(1).take(6) {
+            let kind = reverse_kind(from, to)?;
+            moves.push(dry_step(s, w, from, to, kind)?);
+            if !exposed(s, w, to) { return Some(moves); }
+            if closes_on_threat(s, from, to) { return None; }
+            from = to;
+        }
+        None
+    }
+
     // During a cave breach use the known stair only. The usual
     // connectors may dip into the very gallery we are trying to avoid.
     pub(super) fn retreat(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
@@ -126,7 +181,9 @@ impl ReturnPath {
             || !tread(w,s.feet()) { return None; }
         std::iter::once(&self.trail).chain(self.stairs.iter().rev())
             .filter_map(|t| replay(s,w,t,s.feet(),10))
+            .filter(|ms| safe_heading(s, w, ms))
             .max_by_key(|ms| ms.last().unwrap().to.y)
+            .or_else(|| self.cover(s, w))
     }
 
     // Only the return phase may look for a new connection. Recording
@@ -143,6 +200,14 @@ impl ReturnPath {
             if let Some(moves) = replay(s,w,trail,start,LEG) { return Some(moves); }
         }
 
+        // After a downhill evasion climb the verified steps before
+        // attempting a wider search. A flat reversal alone is not progress.
+        if self.recent_egress(s)
+            && let Some(moves) = replay(s, w, &self.egress, start, LEG)
+            && moves.iter().take(2).all(|m| !exposed(s, w, m.to))
+        {
+            return Some(moves);
+        }
         self.nearby(s,w).or_else(|| self.gallery(s,w))
     }
 
@@ -243,6 +308,51 @@ fn replay(s:&Snapshot,w:&dyn BlockView,trail:&VecDeque<BlockPos>,start:BlockPos,
         from=to;
     }
     (from.y>start.y).then_some(moves)
+}
+
+// LOS samples every tenth of a block. Reuse consecutive voxel reads
+// within this single probe and refuse uncertain routes in crowded caves.
+pub(super) fn exposed(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    use crate::blocks::BlockInfo;
+    use std::cell::{Cell, RefCell};
+    struct Probe<'a> {
+        w: &'a dyn BlockView,
+        reads: Cell<usize>,
+        last: RefCell<Option<(BlockPos, Option<BlockInfo>)>>,
+    }
+    impl BlockView for Probe<'_> {
+        fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+            if let Some((q, b)) = &*self.last.borrow() && p == *q {
+                return b.clone();
+            }
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            if n >= 64 { return None; }
+            let b = self.w.block(p);
+            self.last.replace(Some((p, b.clone())));
+            b
+        }
+    }
+    let probe = Probe { w, reads: Cell::new(0), last: RefCell::new(None) };
+    super::super::prospect::cave_exposure(s, &probe, p) || probe.reads.get() > 64
+}
+
+fn closes_on_threat(s: &Snapshot, from: BlockPos, to: BlockPos) -> bool {
+    s.entities.iter().any(|e| e.alive && e.hostile && !e.is_player
+        && e.pos.distance_sqr(to.center()) < 16. * 16.
+        && e.pos.distance_sqr(to.center()) < e.pos.distance_sqr(from.center()))
+}
+
+// Allow climbing away through the last exposed steps, but never
+// walk out of cover or approach a shooter on an old retreat.
+pub(super) fn safe_heading(s: &Snapshot, w: &dyn BlockView, moves: &[Move]) -> bool {
+    let mut visible = exposed(s, w, s.feet());
+    for m in moves.iter().take(2) {
+        let next = exposed(s, w, m.to);
+        if next && (!visible || closes_on_threat(s, m.from, m.to)) { return false; }
+        visible = next;
+    }
+    true
 }
 
 pub(super) fn still_safe(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
@@ -633,6 +743,84 @@ mod tests {
         s.dead = true;
         path.observe(&s,&w,false);
         assert!(path.footprint.is_empty());
+    }
+
+    #[test]
+    fn forced_descent_retraces_confirmed_landings_only_and_preserves_the_mine() {
+        let (mut w, mut s, mut path, cells) = mine();
+        let bottom = s.feet();
+        for i in 0..=12 {
+            let p = bottom.offset(i, -i, 0);
+            for dy in 0..=2 { w.set(p.offset(0, dy, 0), "air"); }
+            s.tick += 5;
+            s.pos = p.bottom_center();
+            path.observe(&s, &w, false);
+            path.observe_egress(&s, &w);
+        }
+        assert_eq!(path.trail.back(), Some(&bottom));
+        let steps = path.route(&s, &w).unwrap();
+        assert_eq!(steps.len(), 12);
+        assert!(steps.iter().all(|m| still_safe(&s, &w, m)));
+        assert_eq!(steps.last().unwrap().to, bottom);
+        let mut changed = w.clone();
+        changed.set(steps[0].to.down(), "lava");
+        assert!(path.route(&s, &changed).is_none());
+        s.tick += 201;
+        assert!(path.route(&s, &w).is_none());
+        s.pos = bottom.bottom_center();
+        assert_eq!(path.route(&s, &w).unwrap().last().unwrap().to, cells[0]);
+        path.observe_egress(&s, &w);
+        assert_eq!(path.egress.len(), 1);
+    }
+
+    #[test]
+    fn egress_never_bridges_a_shaft_or_reverses_a_flat_leg_without_cover() {
+        let mut w = GridWorld::flat();
+        let top = BlockPos::new(0, 64, 0);
+        let mut s = Sim::new(w.clone(), top.bottom_center()).snapshot();
+        let mut path = ReturnPath::default();
+        for i in 0..=70 {
+            s.pos = top.offset(i, 0, 0).bottom_center();
+            s.tick += 4;
+            path.observe(&s, &w, false);
+            path.observe_egress(&s, &w);
+        }
+        assert_eq!(path.egress.len(), DETOUR_LIMIT);
+        assert!(path.route(&s, &w).is_none());
+        let p = s.feet().offset(0, -4, 0);
+        for dy in 0..4 { w.set(p.offset(0, dy, 0), "air"); }
+        s.pos = p.bottom_center();
+        path.observe_egress(&s, &w);
+        assert_eq!(path.egress.len(), 1);
+        assert!(path.route(&s, &w).is_none());
+        s.dead = true;
+        path.observe(&s, &w, false);
+        assert!(path.egress.is_empty());
+    }
+
+    #[test]
+    fn exposure_reads_are_capped_and_uncertain_routes_are_rejected() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let mut w = GridWorld::flat();
+        let p = BlockPos::new(0, 64, 0);
+        let mut s = Sim::new(w.clone(), p.bottom_center()).snapshot();
+        w.set(p.offset(9, 1, 0), "stone");
+        let w = Count(w, Cell::new(0));
+        s.entities.push(EntityInfo { hostile: true, alive: true, kind: "skeleton".into(),
+            pos: p.offset(12, 0, 0).bottom_center(), height: 1.9, ..Default::default() });
+        assert!(!exposed(&s, &w, p));
+        assert!(w.1.get() <= 10);
+        w.1.set(0);
+        s.entities.resize(32, s.entities[0].clone());
+        assert!(exposed(&s, &w, p));
+        assert_eq!(w.1.get(), 64);
     }
 
     #[test]
