@@ -67,7 +67,7 @@ fn dry_sides(w: &dyn BlockView, p: BlockPos) -> bool {
 // Forecast only the one cut under consideration. A shooter in an
 // unrelated chamber must not veto an entire mineral layer, but a wall
 // that is about to be removed cannot be counted as cover.
-pub(super) fn cave_exposure(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> bool {
+pub(crate) fn cave_exposure(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> bool {
     struct Opening<'a>(&'a dyn BlockView, BlockPos);
     impl BlockView for Opening<'_> {
         fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {

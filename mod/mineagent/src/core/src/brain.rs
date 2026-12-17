@@ -11,6 +11,7 @@ mod mission;
 mod mining;
 mod packing;
 mod prospect;
+pub(crate) use prospect::cave_exposure;
 mod reclaim;
 mod shore;
 mod canopy;

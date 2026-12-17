@@ -2887,6 +2887,9 @@ impl Endgame {
                             })
                         })
                     })
+                    // A stair can unseal the last three blocks between
+                    // the survey and an archer in the adjacent cave.
+                    && (m.kind != MoveKind::Descend || !crate::brain::cave_exposure(s, w, q))
                     && !s.entities.iter().any(|e| {
                         e.alive
                             && (e.hostile || e.targeting_me)
@@ -3546,6 +3549,40 @@ mod tests {
 
     fn hint(kind: &str) -> Json {
         Json::obj().with("kind", kind)
+    }
+
+    #[test]
+    fn stronghold_descent_keeps_cover_between_the_stair_and_an_archer() {
+        for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut s = player("overworld");
+            s.pos = Vec3::new(0.5, -10., 0.5);
+            s.inventory.push(Some(Item::new("diamond_pickaxe", 1)));
+            let mut w = GridWorld::flat();
+            let f = s.feet();
+            w.set(f, "air");
+            w.set(f.up(), "air");
+            let q = f.offset(x, -1, z);
+            let at = |n| q.offset(x * n, 0, z * n);
+            for n in 1..=11 {
+                for dy in 0..=2 {
+                    w.set(at(n).offset(0, dy, 0), "air");
+                }
+            }
+            s.entities.push(EntityInfo {
+                pos: at(10).bottom_center(),
+                hostile: true,
+                height: 1.9,
+                ..mob("skeleton", 7)
+            });
+            let first = |w: &GridWorld| {
+                let (_, args) = Endgame::default().room_cut(&s, w, at(6)).unwrap();
+                BlockPos::new(args.i("x").unwrap() as i32, args.i("y").unwrap() as i32,
+                    args.i("z").unwrap() as i32)
+            };
+            assert_ne!(first(&w), q, "keep the last rock cap");
+            w.set(at(3).up(), "stone");
+            assert_eq!(first(&w), q, "sealed galleries still allow the direct descent");
+        }
     }
 
     #[test]
