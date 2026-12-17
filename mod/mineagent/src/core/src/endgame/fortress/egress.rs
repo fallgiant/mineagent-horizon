@@ -90,15 +90,24 @@ fn margin(w: &dyn BlockView, p: BlockPos) -> bool {
         .all(|(x, z)| (-1..=1).all(|y| clean(w, p.offset(x, y, z))))
 }
 fn cuttable(w: &dyn BlockView, p: BlockPos) -> bool {
-    w.block(p)
-        .is_some_and(|b| b.is_air() || b.id == "netherrack" && b.breakable() && !b.avoid_break)
-        && clean(w, p.up())
+    w.block(p).is_some_and(|b| {
+        b.is_air()
+            || matches!(b.id.as_str(), "netherrack" | "soul_soil")
+                && b.full()
+                && b.standable()
+                && b.fluid == Fluid::None
+                && !b.falls
+                && !b.dangerous
+                && !b.unsafe_floor
+                && b.breakable()
+                && !b.avoid_break
+    }) && clean(w, p.up())
         && DIRS.into_iter().all(|(x, z)| clean(w, p.offset(x, 0, z)))
 }
 
 // The last two cells are unedited land. A second lane at the landing
 // gives room to turn. The lower tread has three clear cells for a jump
-// in either direction, with only plain netherrack in the swept volume.
+// in either direction, with only netherrack or full, stable soul soil in the sweep.
 fn valid(s: &Snapshot, w: &dyn BlockView, path: &[BlockPos]) -> bool {
     let n = path.len();
     if n < 5 || !dry_cell(w, path[0]) || !dry_cell(w, path[n - 1]) || !dry_cell(w, path[n - 2]) {
@@ -487,5 +496,88 @@ mod tests {
         damaged.set(foot.offset(1, 4, 3), "lava");
         assert!(state.dispatch(&s, &damaged).is_none());
         assert!(!state.pending());
+    }
+
+    #[test]
+    fn soil_shelf_replay_cuts_only_three_blocks_and_preserves_the_return() {
+        // Translated crop of the stranded shelf. Each column starts one below
+        // our feet. The top three air cells come from a separate air scan.
+        let rows = [
+            "s.......... ss......... ss......... sss........ nTTT....... nnnnTTT.... nnnnnTTT...",
+            "s.......... s.......... ss......... TTT........ nTTT....... nnnnTTT.... nnnnnTTT...",
+            "s.......... T.......... TT......... TTT........ qnTTT...... qqnnnTTT... nnnnnTTT...",
+            "T.......... T.......... TT......... nTTT....... qqnnnTTT... qqnnnTTT... qnnnnTTT...",
+            "T.......... T.......... TT......... nnnnTTT.... nnnnnTTT... qnnnnTTT... qnnnnTTT...",
+            "........... ........... nnnnnTTT... TTTnnTTT... TTTnnTTT... nnnnnTTT... nnnnnTTT...",
+            "sss........ nnnnTTT.... nnnnnTTT... nnnnnTTT... nnnnTTTT... nnnnnTTT... nnnnnTTT...",
+            "nnnnnsss... nnnnnsss... nnnnTTTT... nnnnnTTT... nnnnTTTT... nnnnTTTT... nnnnTTTT...",
+            "nnnnnsss... nnnnssss... nnnnssss... nnnnssss... nnnnTTTT... nnnnTTTT... nnnnTTTT...",
+        ];
+        let (mut s, _, _) = cliff(0, 1);
+        let mut w = GridWorld::flat();
+        w.ground = 90; // no open exits beyond the surveyed crop
+        let base = BlockPos::new(0, 66, 0);
+        s.pos = crate::geom::Vec3::new(0.99028, 66., 0.50005);
+        s.health = 19.08;
+        s.food = 17;
+        s.inventory = vec![Some(Item::new("diamond_pickaxe", 1))];
+        for (z, row) in rows.iter().enumerate() {
+            for (x, col) in row.split_ascii_whitespace().enumerate() {
+                for (y, id) in col.bytes().enumerate() {
+                    w.set(
+                        base.offset(x as i32, y as i32 - 1, z as i32 - 4),
+                        match id {
+                            b'T' => "soul_soil",
+                            b's' => "soul_sand",
+                            b'q' => "nether_quartz_ore",
+                            b'n' => "netherrack",
+                            b'.' => "air",
+                            _ => unreachable!(),
+                        },
+                    );
+                }
+            }
+        }
+        let mut state = Egress::default();
+        let (_, approach) = state.dispatch(&s, &w).expect("reachable stair foot");
+        assert_eq!(approach.b("allowBreak"), Some(false));
+        s.pos = target_cell(&approach).bottom_center();
+        let path = state.active.clone().unwrap();
+        let crest = base.offset(4, 7, 3);
+        assert_eq!(path.last(), Some(&crest));
+        for (cell, id) in [
+            (base.offset(4, 5, -1), "soul_sand"),
+            (base.offset(4, 6, 0), "nether_quartz_ore"),
+            (base.offset(5, 6, -1), "lava"),
+            (base.offset(4, 7, -1), "gravel"),
+        ] {
+            let mut changed = w.clone();
+            changed.set(cell, id);
+            assert!(!valid(&s, &changed, &path), "{id}");
+        }
+        let mut cuts = BTreeSet::new();
+        for &next in &path[1..] {
+            s.tick += 30;
+            let (_, step) = state.dispatch(&s, &w).unwrap();
+            assert_eq!(target_cell(&step), next);
+            let m = state.checked(&s, next).unwrap();
+            for q in m.breaks {
+                assert_eq!(w.block(q).unwrap().id, "soul_soil");
+                assert!(cuts.insert(q));
+                w.set(q, "air");
+            }
+            s.pos = next.bottom_center();
+            assert!(dry_cell(&w, next));
+        }
+        assert_eq!(
+            cuts,
+            BTreeSet::from([
+                base.offset(4, 5, -1),
+                base.offset(4, 6, -1),
+                base.offset(4, 6, 0)
+            ])
+        );
+        assert!(state.landed(&s, &w).is_some());
+        assert!(nether_leg(&s, &w, base, false).is_some());
     }
 }
