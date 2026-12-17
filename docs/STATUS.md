@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [raised End checkpoint](results/dec17/end-checkpoint-B5Vi7sTR.jsonl) on `0bd37be803aa` failed the bed-only audit. After five explosions, the dragon had zero health at 84.66 seconds and the player had 20. The client spent an arrow during the death animation by 86.73 seconds. The trial stopped before credits and does not count as a win.
+
 The [supplied Nether trials](results/dec17/bastion_checkpoint2.jsonl) on `dd69abbe952f` confirmed server pickup for all ten trades and no damage. Housing and bridge spent four ingots each without pearls. Stable received three pearls from two trades, crafted one eye using supplied powder and retained two pearls. These nearby bastion layouts do not test finding a distant bastion.
 
 Fresh run 25 on `130ece309f74` was stopped after 1,877 seconds to rotate in the End checkpoint while the older two-game limit was in force. It never obtained ignition and counts as a loss.
