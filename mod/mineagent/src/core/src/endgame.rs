@@ -2051,6 +2051,11 @@ impl Endgame {
         {
             self.off_gate_since = None;
         }
+        if self.destination.is_none() && (s.dead || !s.in_world
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
+        {
+            self.sight_corridor = false;
+        }
         if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty() || self.roof_edge.is_some())
             && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
@@ -3018,15 +3023,46 @@ impl Endgame {
         (*tick == s.tick && m.from == s.feet() && m.to == target).then(|| m.clone())
     }
 
+    // A campaign restarted inside a stronghold has no flight history.
+    // A witnessed gallery may justify walking, never a synthetic bearing,
+    // blind excavation, or spending an eye to search from underground.
+    fn gallery_start(s: &Snapshot, w: &dyn BlockView) -> bool {
+        let f = s.feet();
+        if f.y > 48 || !dry(w, f) || Self::room_cue(w, f) != Some(1)
+            || !stronghold_visible(s, w, f.down())
+        {
+            return false;
+        }
+        let mut floor = 0;
+        let mut aged = false;
+        let mut wall = false;
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let p = f.offset(x, 0, z);
+                if Self::room_cue(w, p) == Some(1) && stronghold_visible(s, w, p.down()) {
+                    floor += 1;
+                    aged |= w.block(p.down()).is_some_and(|b|
+                        matches!(b.id.as_str(), "cracked_stone_bricks" | "mossy_stone_bricks"));
+                } else if !wall && w.block(p.up()).is_some_and(|b|
+                    matches!(b.id.as_str(), "stone_bricks" | "cracked_stone_bricks" | "mossy_stone_bricks"))
+                    && stronghold_visible(s, w, p.up())
+                {
+                    wall = true;
+                }
+            }
+        }
+        floor >= 5 && aged && wall
+    }
+
     // With sightLimitedStronghold the estimate controls only horizontal
     // alignment. A direction one level down is not a prediction of a room.
     // Loaded terrain still vetoes unsafe cuts and unreachable walk orders.
     fn sight_room(&mut self, s: &Snapshot, w: &dyn BlockView, dig: bool) -> Option<Step> {
         let f = s.feet();
-        let anchor = self.destination?.block();
+        let anchor = self.destination.map(|p| p.block());
         self.room_target = None;
-        if !self.triangulated
-            || self.survey.rays.is_empty()
+        let resumed = self.sight_corridor && !dig && anchor.is_none();
+        if !resumed && (!self.triangulated || self.survey.rays.is_empty())
             || !s.on_ground
             || s.in_water
             || s.in_lava
@@ -3117,6 +3153,7 @@ impl Endgame {
                 return Some(step);
             }
         }
+        let anchor = anchor?;
         // Never resume blind descent through a discovered structure.
         if self.sight_corridor
             || !dig
@@ -3251,6 +3288,16 @@ impl Endgame {
     }
 
     fn locate(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if self.sight_survey && self.destination.is_none() && self.survey.rays.is_empty()
+            && self.flight.is_none() && plan.b("freshWorld") == Some(true)
+            && s.integrated && !s.creative && s.on_ground && s.count("ender_eye") >= 12
+            && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            && (self.sight_corridor || Self::gallery_start(s, w))
+        {
+            self.sight_corridor = true;
+            return self.sight_room(s, w, false);
+        }
         if let Some(dest) = self.destination {
             let delta = dest.sub(s.pos).horizontal();
             if !self.triangulated {
@@ -3402,6 +3449,7 @@ impl Endgame {
             // A mission may opt in after a previous unrestricted survey.
             // Discard its target and any readings gathered without sight.
             self.sight_survey = true;
+            self.sight_corridor = false;
             self.doors = Default::default();
             self.room_target = None;
             self.room_steps.clear();
@@ -6391,6 +6439,37 @@ mod tests {
         s.pos = Vec3::new(5.5, 64., 0.5);
         assert!(!stronghold_visible(&s, &w, BlockPos::new(0, 63, 4)));
         (s, w, policy)
+    }
+
+    #[test]
+    fn restart_in_a_visible_gallery_walks_without_guessing_a_target_or_spending_eyes() {
+        let mut s = player("overworld");
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("ender_eye", 12));
+        s.pos = Vec3::new(0.5, -18., 0.5);
+        let mut w = GridWorld::flat();
+        w.ground = -18;
+        let f = s.feet();
+        let plan = hint("locate").with("freshWorld", true).with("sightLimitedStronghold", true);
+        for x in -2..=6 {
+            for z in -1..=1 {
+                w.set(f.offset(x,-1,z), "stone_bricks");
+            }
+        }
+        w.set(f.offset(1,-1,0), "mossy_stone_bricks");
+        assert!(Endgame::default().next(&s,&w,&plan).is_none());
+        w.set(f.offset(0,1,2), "stone_bricks");
+        assert!(Endgame::default().next(&s,&w,&plan.clone().with("freshWorld", false)).is_none());
+        let mut policy = Endgame::default();
+        let (tool, args) = policy.next(&s,&w,&plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert!(policy.destination.is_none() && !policy.triangulated && policy.flight.is_none());
+        assert_eq!(policy.room_search, 1);
+        s.dead = true;
+        policy.observe(&s,&w);
+        assert!(!policy.sight_corridor);
     }
 
     #[test]
