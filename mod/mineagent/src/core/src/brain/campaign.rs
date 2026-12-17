@@ -2115,6 +2115,43 @@ impl Brain {
                     return None;
                 }
                 if next.s("kind") == Some("make_room") {
+                    // Packing refuses inventory clicks under pressure. A temporary
+                    // veto is not evidence that everything in the pack is essential.
+                    // Replan with a fresh snapshot once ordinary defense or a
+                    // verified dry retreat has opened a safe packing window.
+                    if credits && stage.b("freshWorld")==Some(true) && stage.b("discardSurplus")==Some(true)
+                        && c.retries<=8 && s.integrated && !s.creative && !s.dead
+                        && matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
+                        && s.players.iter().all(|(id,_)|!id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+                        && !s.entities.iter().any(|e|e.is_player)
+                        && (0..36).all(|i|s.item(i).is_some())
+                    {
+                        let threat=s.entities.iter().filter(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(s.pos)<144.)
+                            .min_by(|a,b|a.pos.distance_sqr(s.pos).total_cmp(&b.pos.distance_sqr(s.pos)));
+                        if threat.is_some() || s.hurt_time>0 || s.damage_taken>0. {
+                            c.phase="replanning";
+                            c.last.set("strategy","defer_packing");
+                            if let Some(e)=threat && s.health>=12. && s.food>6
+                                && let Some(moves)=forage_exit::away_from(s,w,8.,&c.surface_surveys,e.pos.block())
+                                && return_path::safe_heading(s,w,&moves)
+                                && moves.iter().all(|m|return_path::still_safe(s,w,m)
+                                    && e.pos.distance_sqr(m.to.center())>=e.pos.distance_sqr(m.from.center()))
+                                && let Some(end)=moves.last().map(|m|m.to)
+                            {
+                                c.evade.start(Goal::Block(end),NavSettings {
+                                    allow_break:false, allow_place:false, allow_water:false,
+                                    allow_parkour:false, allow_sprint:true, max_fall:1,
+                                    avoid_hostiles:true, max_fruitless_replans:1, ..Default::default()
+                                });
+                                c.evade.moves=moves;
+                                c.evade.segment_complete=true;
+                                c.phase="retreating_mine";
+                                c.last.set("retreatLanding",end.arr());
+                            }
+                            return None;
+                        }
+                    }
                     return Some("inventory_full");
                 }
                 if !arena && stage.b("explore").unwrap_or(true) {
@@ -3086,7 +3123,7 @@ impl Brain {
         } else if safe_iron_scout && c.stationary_surveys < 2
             && let Some((floor,_))=c.wet_probe
             && origin.y>=floor.y+3 && !buried(w,origin)
-            && let Some(moves)=forage_exit::leave_aquifer(s,w,span,&c.surface_surveys,floor)
+            && let Some(moves)=forage_exit::away_from(s,w,span,&c.surface_surveys,floor)
         {
             c.remember_surface(origin,s.tick);
             goal=Goal::Block(moves.last().unwrap().to);
@@ -8861,6 +8898,36 @@ mod tests {
             b.campaign_tick(&s, &w);
             assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
             assert!(b.nav_task.is_some());
+        }
+    }
+
+    #[test]
+    fn full_pack_near_a_shooter_defers_once_per_attempt_without_inventory_clicks() {
+        for mode in ["threat","quiet","disabled","hurt","exhausted"] {
+            let (mut b,mut s,w)=fixture();
+            s.integrated=true;
+            for i in 0..36 { s.inventory[i]=Some(Item::new("cobblestone",64)); }
+            if mode=="hurt" {s.hurt_time=3;}
+            else if mode!="quiet" {
+                s.entities.push(EntityInfo {id:9,alive:true,hostile:true,kind:"minecraft:skeleton".into(),
+                    pos:s.pos.add(Vec3::new(10.,0.,0.)),..Default::default()});
+            }
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true).with("discardSurplus",mode!="disabled"));
+            let mut c=b.campaign.take().unwrap();
+            for attempt in 1..=if mode=="exhausted" {9} else {1} {
+                c.awaiting=true;
+                b.mission_result=Json::obj().with("phase","needs_assistance").with("next",Json::obj().with("kind","make_room"));
+                let stopped=matches!(mode,"quiet"|"disabled") || attempt==9;
+                assert_eq!(b.campaign_plan(&mut c,&s,&w),stopped.then_some("inventory_full"),"{mode} {attempt}");
+                assert!(b.pending_inventory.is_empty());
+                if mode=="threat" {
+                    assert!(c.evade.active());
+                    assert!(c.evade.moves.iter().all(|m|m.breaks.is_empty() && m.place.is_none()));
+                    assert!(c.evade.moves.last().unwrap().to.x<s.feet().x);
+                }
+                c.evade.stop();
+                s.millis+=3000;
+            }
         }
     }
 
