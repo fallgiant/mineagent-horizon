@@ -1306,6 +1306,21 @@ impl Endgame {
         {
             return Some(("player.eat".into(), Json::obj()));
         }
+        // On the last ration, each fireball dodge can restart the 360-tick
+        // wait even though food below 18 cannot regenerate HP. Stay on the
+        // outer recovery tile but allow an already safe crystal shot. Never
+        // start a pursuit, interrupt a bed attempt or lower the shot HP limit.
+        if radius >= 17. && s.food < 18 && !in_cloud && !self.cycle.staging(s)
+            && !s.using_item && s.hurt_time == 0 && s.damage_taken == 0.
+            && !s.on_fire && !s.in_lava && !s.in_water
+            && w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+            && !s.entities.iter().any(|e| e.alive && (Self::incoming_fireball(s, e)
+                || (e.hostile || e.short_kind() == "area_effect_cloud")
+                    && e.pos.distance_sqr(s.pos) < 144.))
+            && let Some(shot) = self.crystals(s, w)
+        {
+            return Some(shot);
+        }
         Some(observe())
     }
 
@@ -4296,6 +4311,42 @@ mod tests {
         hurt.health = 17.13;
         let (tool, _) = policy.next(&hurt, &sim.world, &plan).unwrap();
         assert_ne!(tool, "combat.start_entity");
+    }
+
+    #[test]
+    fn empty_ration_recovery_can_shoot_from_cover_but_never_overrides_healing_or_evasion() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.pos = Vec3::new(0.5, 64., 21.5);
+        w.set(s.feet().down(), "end_stone");
+        s.food = 16;
+        s.health = 11.77;
+        s.inventory = vec![Some(Item::new("bow", 1)), Some(Item::new("arrow", 20))];
+        let mut crystal = mob("end_crystal", 11);
+        crystal.pos = Vec3::new(37.5, 83., 21.5);
+        s.entities = vec![crystal];
+        let mut policy = Endgame::default();
+        let (tool, args) = policy.recover_in_arena(&s, &w).unwrap();
+        assert_eq!(tool, "player.look");
+        s.yaw = args.f("yaw").unwrap() as f32;
+        s.pitch = args.f("pitch").unwrap() as f32;
+        s.food = 18;
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "game.get_state");
+        s.food = 16;
+        s.inventory.push(Some(Item::new("bread", 1)));
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "player.eat");
+        s.inventory.pop();
+        s.health = 9.;
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "game.get_state");
+        s.health = 11.77;
+        let mut enemy = mob("enderman", 101);
+        enemy.pos = s.pos.add(Vec3::new(5., 0., 0.));
+        enemy.hostile = true;
+        s.entities.push(enemy);
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "game.get_state");
+        s.entities.pop();
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "player.use_item_for");
+        assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "game.get_state");
     }
 
     #[test]
