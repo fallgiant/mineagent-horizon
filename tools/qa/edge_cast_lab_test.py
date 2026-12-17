@@ -89,7 +89,7 @@ def grade_evidence(turn):
         rows.extend([swing,receipt])
     rows.append(dict(receipt,tick=50,seconds=2.,compactEdgeTrace=dict(status="active")))
     for r in (live,lit):
-        r.update(plan=plan,gradeSoil=["air","air"],protectedCells=22)
+        r.update(plan=plan,gradeSoil=["air","air"],protectedCells=24)
     return turn,[*rows,live,lit,last],changes,events,"grade"
 
 
@@ -313,7 +313,7 @@ class EdgeCast(unittest.TestCase):
             proof = lab.verify(*grade_evidence(turn))
             self.assertEqual(proof["cutTicks"],[25,45])
             self.assertEqual(proof["compactStartTick"],50)
-            self.assertEqual(proof["protectedCells"],22)
+            self.assertEqual(proof["protectedCells"],24)
             self.assertEqual(proof["arrival"],[0,66,0])
 
     def test_first_grade_receipt_can_share_a_poll_with_the_second_authorized_swing(self):
@@ -337,7 +337,7 @@ class EdgeCast(unittest.TestCase):
                              (3,dict(compactEdgeTrace=dict(confirmedCuts=2))),(3,dict(gradeSwing=None)),
                              (4,dict(gradeSoil=["dirt","air"])), (4,dict(items=dict(lab.KIT,lava_bucket=1))),
                              (5,dict(compactEdgeTrace=None)), (6,dict(plan=dict(kind="speedcast",compactEdge=True))),
-                             (7,dict(protectedCells=21)),(8,dict(dim=lab.stair.OVER))]:
+                             (7,dict(protectedCells=23)),(8,dict(dim=lab.stair.OVER))]:
             args = grade_evidence(1)
             args[1][index].update(change)
             with self.subTest(index=index,change=change), self.assertRaises(RuntimeError):

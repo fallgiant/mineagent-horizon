@@ -38,7 +38,10 @@ CASES = ("standard", "salvage", "deep", "fan", "grade")
 GRADE = {(0,0,-2):"grass_block", (2,0,-2):"coarse_dirt"}
 # Outside the working strip, directly behind each cut and on each flank.
 WITNESSES = {(0,0,-4):"grass_block", (2,0,-4):"coarse_dirt",
-             (-2,0,-2):"coarse_dirt", (5,0,-2):"grass_block"}
+             (-2,0,-2):"coarse_dirt", (5,0,-2):"grass_block",
+             # Block alternate clean rims without obstructing either donor lane.
+             (-2,0,2):"stone", (5,0,2):"stone"}
+PROTECTED_COUNT = len(WITNESSES) + 6*3  # plus all three rows of the dry approach
 STOPS = ((-1,0,3), (4,0,3))
 
 
@@ -351,7 +354,7 @@ def verify_grade(turn,frames,wet):
     expected = grade_plan(turn)
     targets = [list(at(turn,*p)) for p in GRADE]
     original = list(GRADE.values())
-    check(frames[0].get("gradeSoil")==original and all(r.get("protectedCells")==22 for r in frames),
+    check(frames[0].get("gradeSoil")==original and all(r.get("protectedCells")==PROTECTED_COUNT for r in frames),
           "Missing original soil, adjacent sentinels or continuous floor")
     swings,cleared = [],[]
     handoff = None
@@ -392,7 +395,7 @@ def verify_grade(turn,frames,wet):
             handoff = r["tick"]
     check(swings==[0,1] and handoff is not None and cleared[0]<cleared[1]<=handoff<wet["tick"],
           "Missing separate soil receipts and live compact transition before water")
-    return dict(graded=expected,cutTicks=cleared,compactStartTick=handoff,protectedCells=22)
+    return dict(graded=expected,cutTicks=cleared,compactStartTick=handoff,protectedCells=PROTECTED_COUNT)
 
 
 def verify(turn, rows, changes, events, case="standard"):
