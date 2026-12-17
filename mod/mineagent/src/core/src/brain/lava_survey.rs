@@ -1,6 +1,9 @@
 //! Bound repeated walks over the same valley during the default surface
 //! lava search. This is separate from charging the campaign's leg budget.
-use super::{BlockPos, Json, VecDeque, horizontal_dist_sqr};
+use super::{
+    BlockPos, BlockView, Json, Snapshot, VecDeque, buried, horizontal_dist_sqr, return_path,
+};
+use crate::path::{Move, MoveKind};
 
 const HISTORY: usize = 48;
 const REPEATS: u8 = 3;
@@ -8,6 +11,7 @@ const REPEATS: u8 = 3;
 #[derive(Default)]
 pub(super) struct Survey {
     arrivals: VecDeque<BlockPos>,
+    empty_banks: VecDeque<(u64, BlockPos)>,
     pending: Option<BlockPos>,
     repeated: u8,
     pub(super) exhausted: bool,
@@ -25,6 +29,145 @@ impl Survey {
             && ["allowBreak", "allowPlace", "speedcast", "explore"]
                 .iter()
                 .all(|k| stage.b(k) != Some(false))
+    }
+
+    // Short river bends never leave the ordinary overlap radius. Record
+    // actual empty observations, not destinations or the act of walking.
+    // Even a source without a proven approach warrants another look.
+    pub(super) fn sample(&mut self, tick: u64, at: BlockPos, empty: bool) {
+        if !empty {
+            self.empty_banks.clear();
+            return;
+        }
+        self.empty_banks
+            .retain(|&(t, _)| tick >= t && tick - t <= 2400);
+        if self
+            .empty_banks
+            .back()
+            .is_some_and(|&(_, p)| p.dist_sqr(at) < 16)
+        {
+            return;
+        }
+        if self.empty_banks.len() == 12 {
+            self.empty_banks.pop_front();
+        }
+        self.empty_banks.push_back((tick, at));
+    }
+
+    fn near_bank(&self, p: BlockPos) -> bool {
+        self.empty_banks
+            .iter()
+            .any(|&(_, q)| horizontal_dist_sqr(p, q) <= 25 && p.y.abs_diff(q.y) <= 4)
+    }
+
+    // Do not propose the midpoint of the same crossing as an escape.
+    // This is only a route preference, never evidence that an intervening
+    // point was observed or a reason to stop a fresh survey.
+    fn clearance(&self, q: BlockPos) -> i64 {
+        self.empty_banks
+            .iter()
+            .zip(self.empty_banks.iter().skip(1))
+            .map(|(&(_, a), &(_, b))| {
+                let x = i64::from(b.x - a.x);
+                let z = i64::from(b.z - a.z);
+                let span = x * x + z * z;
+                let along = i64::from(q.x - a.x) * x + i64::from(q.z - a.z) * z;
+                if span > 24 * 24 || span == 0 || along <= 0 || along >= span {
+                    horizontal_dist_sqr(q, a).min(horizontal_dist_sqr(q, b))
+                } else {
+                    horizontal_dist_sqr(q, a) - along * along / span
+                }
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn boxed(&self, origin: BlockPos, goal: BlockPos) -> bool {
+        if self.empty_banks.len() < 5 || !self.near_bank(goal) {
+            return false;
+        }
+        // Two returns, each separated by at least eight blocks of travel.
+        // One ordinary out-and-back, a flat contour or steady short steps
+        // cannot establish a loop.
+        let mut left = false;
+        let mut returns = 0;
+        for &(_, q) in self.empty_banks.iter().rev().skip(1) {
+            let dist = horizontal_dist_sqr(origin, q);
+            if dist > 24 * 24 || origin.y.abs_diff(q.y) > 10 {
+                break;
+            }
+            if dist >= 64 {
+                left = true;
+            } else if left && dist <= 16 && origin.y.abs_diff(q.y) <= 4 {
+                left = false;
+                returns += 1;
+                if returns == 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Prefer a fresh shoulder over yet another crossing of the spent
+    // corridor. A bounded flood can turn a corner even when A* was spent
+    // checking the main route. All steps must work in both directions.
+    pub(super) fn outlet(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+        use MoveKind::{Ascend, Descend, Traverse};
+        let origin = s.feet();
+        let dry = |p: BlockPos| {
+            return_path::surface_safe(s, w, p)
+                && w.block(p.down())
+                    .is_some_and(|b| !b.id.ends_with("_leaves") && !b.id.ends_with("ice"))
+                && w.block(p).is_some_and(|b| b.id != "snow")
+                && !s.entities.iter().any(|e| {
+                    e.alive
+                        && (e.hostile || e.fuse_lit || e.targeting_me)
+                        && e.pos.distance_sqr(p.center()) < 100.
+                })
+        };
+        if !dry(origin) {
+            return None;
+        }
+        let mut seen = std::collections::BTreeSet::from([origin]);
+        let mut queue = VecDeque::from([(origin, Vec::<Move>::new())]);
+        let mut best = None;
+        while let Some((p, path)) = queue.pop_front() {
+            if path.len() >= 12 || seen.len() >= 128 {
+                break;
+            }
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                for (dy, kind, back) in [
+                    (0, Traverse, Traverse),
+                    (1, Ascend, Descend),
+                    (-1, Descend, Ascend),
+                ] {
+                    let q = p.offset(x, dy, z);
+                    if q.y < 48 || seen.contains(&q) || !dry(q) {
+                        continue;
+                    }
+                    let Some(m) = return_path::surface_step(s, w, p, q, kind) else {
+                        continue;
+                    };
+                    if return_path::surface_step(s, w, q, p, back).is_none() {
+                        continue;
+                    }
+                    seen.insert(q);
+                    let mut moves = path.clone();
+                    moves.push(m);
+                    if !self.near_bank(q) && !buried(w, q) {
+                        let radius = self.clearance(q);
+                        let score = (radius, q.y, std::cmp::Reverse(moves.len()));
+                        if radius >= 36 && best.as_ref().is_none_or(|(old, _)| score > *old) {
+                            best = Some((score, moves.clone()));
+                        }
+                    }
+                    queue.push_back((q, moves));
+                    break;
+                }
+            }
+        }
+        best.map(|(_, path)| path)
     }
 
     // Adjacent 16-block legs overlap normally. Require an actual excursion
@@ -140,6 +283,75 @@ mod tests {
             assert_eq!(s.repeated, 0);
         }
         assert_eq!(s.arrivals.len(), HISTORY);
+    }
+
+    #[test]
+    fn only_repeated_empty_return_trips_consume_the_short_loop_allowance() {
+        let mut s = Survey::default();
+        let a = BlockPos::new(-60, 65, -38);
+        let b = BlockPos::new(-52, 67, -24);
+        for (i, p) in [a, b, a, b, a].into_iter().enumerate() {
+            s.sample(i as u64 * 120, p, true);
+            assert_eq!(s.boxed(p, if p == a { b } else { a }), i == 4);
+        }
+        assert!(
+            !s.boxed(a, a.offset(12, 0, 0)),
+            "an outward proposal remains useful"
+        );
+        assert!(!s.boxed(a, b.offset(0, 6, 0)), "another elevation");
+        s.sample(600, b, false);
+        for (i, p) in [a, b, a, b].into_iter().enumerate() {
+            s.sample(720 + i as u64 * 120, p, true);
+            assert!(
+                !s.boxed(p, if p == a { b } else { a }),
+                "a source reset the circuit"
+            );
+        }
+        s.sample(4200, a, true);
+        assert!(!s.boxed(a, b));
+        for i in 0..50 {
+            let q = at(i * 4, 0);
+            s.sample(4300 + i as u64 * 10, q, true);
+            assert!(!s.boxed(q, q.offset(-4, 0, 0)));
+        }
+        assert_eq!(s.empty_banks.len(), 12);
+    }
+
+    #[test]
+    fn river_loop_finds_a_fresh_reversible_shoulder_or_stops_at_the_water() {
+        use crate::sim::{GridWorld, Sim};
+        let start = at(0, 0);
+        let back = at(0, 16);
+        let mut survey = Survey::default();
+        for (i, p) in [start, back, start, back, start].into_iter().enumerate() {
+            survey.sample(i as u64 * 120, p, true);
+        }
+        for dx in [-1, 1] {
+            let mut w = GridWorld::flat();
+            w.ground = 44;
+            for z in 0..=16 {
+                w.set(at(0, z).down(), "grass_block");
+            }
+            let s = Sim::new(w.clone(), start.bottom_center()).snapshot();
+            for i in 1..=10 {
+                let q = start.offset(dx * i, i.min(3), 0);
+                w.set(q.down(), "stone");
+                w.set(q, "leaf_litter");
+            }
+            let path =
+                crate::path::with_tick_budget(std::time::Duration::ZERO, || survey.outlet(&s, &w))
+                    .unwrap();
+            assert!(path.len() <= 12 && path.last().unwrap().to.x * dx >= 6);
+            for m in path {
+                assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                assert!(return_path::surface_step(&s, &w, m.from, m.to, m.kind).is_some());
+            }
+            for id in ["water", "lava", "gravel", "powder_snow"] {
+                w.set(start.offset(2 * dx, 1, 0), id);
+                let path = survey.outlet(&s, &w);
+                assert!(path.is_none(), "{id}: {path:?}");
+            }
+        }
     }
 
     #[test]

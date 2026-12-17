@@ -258,6 +258,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, shore: Shore) -> Op
 #[derive(Default)]
 pub(super) struct Memory {
     lava: Totals,
+    lake_sample: Option<(u64, BlockPos, bool)>,
     water: Totals,
     old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
@@ -584,7 +585,7 @@ impl Speedcast {
         } else {
             Purpose::CoolEdge
         };
-        survey(s, world, &VecDeque::new(), purpose, None, log).map(|r| r.1)
+        survey(s, world, &VecDeque::new(), purpose, None, log).0.map(|r| r.1)
     }
 
     // Passive observations only at non-lake handoffs. At most 160 quick
@@ -646,7 +647,15 @@ impl Speedcast {
         }
     }
 
+    // Only a completed local scan counts. A throttled or not-ready
+    // handoff contributes no evidence about what the player saw.
+    pub(crate) fn empty_lake_sample(&self, s: &Snapshot) -> Option<bool> {
+        self.survey.lake_sample.and_then(|(t, p, empty)|
+            (t == s.tick && p == s.feet()).then_some(empty))
+    }
+
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        self.survey.lake_sample = None;
         let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
             if water { self.survey.water.skip(s, "not_ready"); }
@@ -687,7 +696,10 @@ impl Speedcast {
             && igniter(s).is_some())
         .then_some(&memory.sightings);
         let log = if water { &mut memory.water } else { &mut memory.lava };
-        let route = survey(s, w, &memory.failed, purpose, recalled, log);
+        let (route, empty) = survey(s, w, &memory.failed, purpose, recalled, log);
+        if !water {
+            memory.lake_sample = Some((s.tick, s.feet(), empty));
+        }
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
@@ -851,7 +863,7 @@ fn survey(
     purpose: Purpose,
     recalled: Option<&VecDeque<Sighting>>,
     log: &mut Totals,
-) -> Option<(BlockPos, BlockPos)> {
+) -> (Option<(BlockPos, BlockPos)>, bool) {
     let water = purpose == Purpose::FillBucket;
     let w = &Survey::new(world, LIMIT);
     let mut stats = Scan::default();
@@ -859,7 +871,7 @@ fn survey(
         // Report the actual small local sample, never a horizon sweep.
         stats.reads = w.seen.borrow().len();
         log.finish(s, purpose, &stats, None);
-        return None;
+        return (None, false);
     }
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let (mut nearby, level) = leads(s, w, water);
@@ -911,7 +923,7 @@ fn survey(
     stats.denied = w.denied.get();
     stats.missing = w.missing.get();
     log.finish(s, purpose, &stats, result);
-    result.filter(|r| r.0 != s.feet())
+    (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0)
 }
 
 // Sweep square rings in every cardinal direction, leaving at least a
@@ -1233,15 +1245,19 @@ mod tests {
         let counted = Survey::new(&sim.world, LIMIT+1);
         assert!(policy.approach_bank(&s, &counted).is_none());
         let blank = policy.lava_report();
+        assert_eq!(policy.empty_lake_sample(&s), Some(true));
         assert_eq!(blank.s("outcome"), Some("no_sampled_source"));
         assert_eq!(blank.i("reads"), Some(counted.seen.borrow().len() as i64));
         assert_eq!(blank.b("horizon"), Some(true));
         assert!(policy.approach_bank(&s, &counted).is_none());
         assert_eq!(policy.lava_report().s("outcome"), Some("throttled"));
+        assert_eq!(policy.empty_lake_sample(&s), None);
         sim.tick += 150;
         pond(&mut sim.world, (1, 0), 60, "lava");
         assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_some());
         let trace = policy.lava_report();
+        assert_eq!(policy.empty_lake_sample(&sim.snapshot()), Some(false));
+        assert_eq!(policy.empty_lake_sample(&s), None);
         assert_eq!(trace.s("outcome"), Some("approach"));
         assert_eq!(trace.i("sequence"), Some(3));
         assert_eq!(trace.i("largestOpenPool"), Some(25));

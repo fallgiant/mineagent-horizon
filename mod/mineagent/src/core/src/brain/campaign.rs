@@ -3358,6 +3358,37 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = "change_stair_origin";
         }
+        // Repeated short river crossings never leave the long-range
+        // overlap detector's radius. Only use actual grounded lava scans,
+        // after direct and remembered bank approaches have had priority.
+        if seek_lake && ids.as_slice() == ["lava"] && c.lava_start.is_some()
+            && lava_survey::Survey::automatic(stage) && s.count("water_bucket") > 0
+            && s.count("bucket") > 0 && crate::speedcast::igniter(s).is_some()
+            && let Some(empty) = c.speedcast.empty_lake_sample(s)
+        {
+            c.lava_survey.sample(s.tick, origin, empty);
+            if empty && strategy == "surface_forage" && origin.y >= 48 && !buried(w,origin)
+                && !c.stair_exit.as_ref().is_some_and(|(dim,p)| dim == &s.dimension && p.y > origin.y)
+                && s.health >= 14. && s.food >= 12 && s.hurt_time == 0 && s.damage_taken == 0.
+                && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 144.)
+                && let Goal::Block(p) = &goal
+                && c.lava_survey.boxed(origin,*p)
+            {
+                if let Some(moves) = c.lava_survey.outlet(s,w) {
+                    goal = Goal::Block(moves.last().unwrap().to);
+                    surface_walk = Some(moves);
+                    c.last.set("lakeDetour",true);
+                } else {
+                    // Fall back to conventional progression without charging
+                    // another loop or renewing the default surface allowance.
+                    c.lava_survey.exhausted = true;
+                    c.last.set("strategy","lava_survey_overlap");
+                    c.phase = "replanning";
+                    return;
+                }
+            }
+        }
         // Tree scouting resolves and pins its walk before the navigator
         // starts. Apply the same jump policy to that search and execution.
         let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
