@@ -16,6 +16,10 @@ const MISSES: usize = 12;
 // Prove that a proposed surface stair can continue beyond its first
 // handoff. Commit only the first flight, then recheck live terrain.
 const OPENING_DEPTH: i32 = 2 * FLIGHT;
+// vertical::up proves at most 128 blocks before committing four moves.
+// Leave the entire return budget untouched by ordinary portal scaffolding.
+const PILLAR: u32 = 128;
+const SHAFT_CHECKS: usize = 8;
 const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
 
 #[derive(Default)]
@@ -29,6 +33,8 @@ pub(super) struct Probe {
     done: bool,
     end: Option<BlockPos>,
     columns: Vec<BlockPos>,
+    shaft_checks: Vec<BlockPos>,
+    shaft: bool,
 }
 
 fn authorized(stage: &Json) -> bool {
@@ -135,6 +141,52 @@ impl Probe {
         !self.done && self.legs == 0
     }
 
+    // A same-column descent deliberately leaves no walkable treads. Use
+    // the actual pillar planner to prove an exit from a dry landing, and
+    // re-check both the entire approach and the column at every handoff.
+    // Never assume that mining the next flight will replenish supplies.
+    fn shaft_return(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
+        let base = self.columns.first().copied().unwrap_or_else(|| s.feet());
+        if base.y > 0
+            || base.y <= BANK_Y
+            || stage.get("lakeSearchLegs").is_some()
+            || !deep_meal::equipped_with_return(s, self.flat, PILLAR)
+            || s.inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .filter(|i| inventory::is_throwaway(&i.id))
+                .map(|i| i.count)
+                .sum::<u32>()
+                < PILLAR + 16
+            || !super::return_path::safe(s, w, s.feet())
+        {
+            return false;
+        }
+        if self.legs == 0 {
+            if self.shaft_checks.len() >= SHAFT_CHECKS || self.shaft_checks.contains(&base) {
+                return false;
+            }
+            self.shaft_checks.push(base);
+        } else if self.columns.last() != Some(&s.feet()) {
+            return false;
+        }
+        for pair in self.columns.windows(2).rev() {
+            let (from, to) = (pair[1], pair[0]);
+            let kind = match to.y - from.y {
+                0 => MoveKind::Traverse,
+                1 => MoveKind::Ascend,
+                _ => return false,
+            };
+            if super::return_path::dry_step(s, w, from, to, kind).is_none() {
+                return false;
+            }
+        }
+        let mut arrival = s.clone();
+        arrival.pos = base.bottom_center();
+        super::vertical::up(&arrival, w, None).is_some()
+    }
+
     pub(super) fn leg(
         &mut self,
         s: &Snapshot,
@@ -199,17 +251,27 @@ impl Probe {
             self.done = self.legs > 0;
             return None;
         }
-        // From the second handoff on, breaking is conditional on observing
-        // a real ascent. A failed/interrupted flight returns to the exit.
-        self.done = true;
+        // Only an interrupted committed flight spends the probe. A blocked
+        // exit at the foot of the ore shaft must not disqualify the next
+        // dry landing, or the first fully verified stair found later.
+        self.done = self.legs > 0;
         if !opening {
             let exit = trail
                 .route(s, w)
-                .or_else(|| super::return_path::branch_ascent(s, w, &[]))?;
-            if exit.last()?.to.y <= start.y {
-                return None;
-            }
-            if self.columns.is_empty() {
+                .or_else(|| super::return_path::branch_ascent(s, w, &[]));
+            let rising = exit
+                .as_ref()
+                .is_some_and(|moves| moves.last().is_some_and(|m| m.to.y > start.y));
+            if self.legs > 0 {
+                if !rising || self.shaft && !self.shaft_return(s, w, stage) {
+                    return None;
+                }
+            } else {
+                if !rising && !self.shaft_return(s, w, stage) {
+                    return None;
+                }
+                self.shaft = !rising;
+                let exit = exit.filter(|_| rising).unwrap_or_default();
                 // Keep both the existing ascent and all planned new treads
                 // inside the same observed return trail.
                 let survey = (FLAT_LEGS as i32 * FLIGHT) as usize;
@@ -239,7 +301,7 @@ impl Probe {
             .columns
             .windows(2)
             .last()
-            .filter(|pair| surface && pair[1] == start)
+            .filter(|pair| (surface || self.shaft) && pair[1] == start)
             .and_then(|pair| {
                 AXES.iter()
                     .position(|&(x, z)| pair[0].x + x == start.x && pair[0].z + z == start.z)
@@ -301,6 +363,11 @@ impl Probe {
             self.columns.clear();
             self.rejected.push(start);
             self.done = self.rejected.len() >= 8;
+            return None;
+        }
+        if best.is_empty() && self.legs == 0 {
+            self.columns.clear();
+            self.shaft = false;
             return None;
         }
         best.truncate(length as usize);
@@ -747,6 +814,111 @@ mod tests {
             assert!(
                 Probe::default().leg(&s, &w, &stage, &trail, 0).is_none(),
                 "{danger}"
+            );
+        }
+    }
+
+    fn shaft_mine() -> (Snapshot, GridWorld, ReturnPath, Json) {
+        let (mut s, _, _, stage) = mine_at(-16);
+        let mut w = GridWorld::flat();
+        w.set(s.feet(), "air");
+        w.set(s.feet().up(), "air");
+        for (i, n) in [64, 64, 16].into_iter().enumerate() {
+            s.inventory[4 + i] = Some(crate::snapshot::Item::new("cobblestone", n));
+        }
+        (s, w, ReturnPath::default(), stage)
+    }
+
+    #[test]
+    fn wet_first_shaft_does_not_spend_the_probe_on_a_dry_landing() {
+        let (mut s, mut w, trail, stage) = shaft_mine();
+        let mut p = Probe::default();
+        w.set(BlockPos::new(0, 51, 0), "gravel");
+        w.set(BlockPos::new(0, 62, 0), "water");
+        for _ in 0..2 {
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+            assert!(p.untried());
+        }
+        assert_eq!(p.shaft_checks.len(), 1);
+        let dry = s.feet().offset(3, 6, -3);
+        w.set(dry, "air");
+        w.set(dry.up(), "air");
+        s.pos = dry.bottom_center();
+        let steps = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert!(p.shaft && steps.len() == FLIGHT as usize);
+        assert!(
+            steps
+                .iter()
+                .all(|m| m.kind == MoveKind::Descend && m.place.is_none())
+        );
+    }
+
+    #[test]
+    fn failed_exit_can_later_use_a_real_stair_without_pillar_stock() {
+        let (s, w, _, stage) = mine();
+        let mut closed = w.clone();
+        closed.set(s.feet().offset(-1, 1, 0), "stone");
+        let mut p = Probe::default();
+        let trail = ReturnPath::default();
+        assert!(p.leg(&s, &closed, &stage, &trail, 0).is_none());
+        assert!(p.untried());
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_some());
+        assert!(!p.shaft);
+    }
+
+    #[test]
+    fn shaft_needs_carried_blocks_and_wear_and_rechecks_the_whole_return() {
+        for fault in ["ok", "stock", "wear", "water", "support", "interruption"] {
+            let (mut s, mut w, mut trail, stage) = shaft_mine();
+            let base = s.feet();
+            let mut p = Probe::default();
+            trail.observe(&s, &w, true);
+            let steps = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in steps {
+                for q in m.breaks {
+                    w.set(q, "air");
+                    s.inventory[0].as_mut().unwrap().damage += 1;
+                }
+                s.tick += 10;
+                s.pos = m.to.bottom_center();
+                trail.observe(&s, &w, true);
+            }
+            assert!(trail.route(&s, &w).is_some());
+            match fault {
+                "stock" => s.inventory[6].as_mut().unwrap().count -= 1,
+                "wear" => s.inventory[0].as_mut().unwrap().damage = 1261,
+                "water" => w.set(BlockPos::new(0, 62, 0), "water"),
+                "support" => w.set(base.down(), "air"),
+                "interruption" => s.pos = base.bottom_center(),
+                _ => (),
+            }
+            let next = p.leg(&s, &w, &stage, &trail, 1);
+            assert_eq!(next.is_some(), fault == "ok", "{fault}");
+            if let Some(next) = next {
+                assert_eq!(next[0].to, s.feet().offset(1, -1, 0));
+            } else {
+                assert!(p.done);
+            }
+        }
+    }
+
+    #[test]
+    fn shaft_proof_respects_terrain_and_explicit_caps() {
+        let (s, w, trail, stage) = shaft_mine();
+        for denied in [
+            stage.clone().with("lakeSearchLegs", 1),
+            stage.clone().with("allowPlace", false),
+        ] {
+            assert!(Probe::default().leg(&s, &w, &denied, &trail, 0).is_none());
+        }
+        for id in ["gravel", "water", "lava", "diamond_ore"] {
+            let mut blocked = w.clone();
+            blocked.set(BlockPos::new(0, 50, 0), id);
+            assert!(
+                Probe::default()
+                    .leg(&s, &blocked, &stage, &trail, 0)
+                    .is_none(),
+                "{id}"
             );
         }
     }

@@ -80,6 +80,10 @@ pub(crate) fn mine_cover(w: &dyn BlockView, feet: BlockPos) -> bool {
 // The common budget includes every cut from the actual departure level.
 // The caller chooses between extending a mine and a new surface descent.
 pub(crate) fn equipped(s: &Snapshot, flat: u32) -> bool {
+    equipped_with_return(s, flat, 0)
+}
+
+pub(crate) fn equipped_with_return(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
     if !s.integrated
         || !s.in_world
         || s.dead
@@ -119,7 +123,7 @@ pub(crate) fn equipped(s: &Snapshot, flat: u32) -> bool {
     let pack = &s.inventory[..s.inventory.len().min(36)];
     pack.iter().flatten().any(|it| {
         matches!(it.short(), "diamond_pickaxe" | "netherite_pickaxe")
-            && it.durability_left().is_some_and(|n| n >= wear)
+            && it.durability_left().is_some_and(|n| n >= wear.saturating_add(extra_cuts))
     }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
 }
 
