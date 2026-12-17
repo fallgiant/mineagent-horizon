@@ -257,6 +257,19 @@ impl Brain {
         {
             return None;
         }
+        // Burning at 11 HP just outside the melee radius can become a
+        // lethal wait before the next volley. Keep the standoff while an
+        // open line of fire remains, including during brief regeneration.
+        let retreat = m.args.f("retreatHealth").unwrap_or(9.).clamp(1., 20.) as f32;
+        let fleeing_volley = m.escape.active()
+            && matches!(m.escape.goal,Some(Goal::RunAway {distance,..}) if distance>=18.);
+        let watch_blazes = s.integrated && !s.creative
+            && matches!(s.dimension.as_str(),"minecraft:the_nether"|"the_nether")
+            && m.args.b("freshWorld")==Some(true)
+            && matches!(m.args.s("goal"),Some("eyes"|"dragon"))
+            && (fleeing_volley || s.health<=retreat.max(10.)
+                || (s.health<=12. && (s.on_fire || s.hurt_time>0 || s.damage_taken>0.)));
+        let mut volley = false;
         let mut threats = Vec::new();
         let mut close = false;
         let mut fuse = false;
@@ -272,6 +285,13 @@ impl Brain {
                 continue;
             }
             let d = e.pos.distance_sqr(s.pos);
+            if watch_blazes && e.short_kind()=="blaze" && d < (if fleeing_volley { 18.*18. } else {16.*16.})
+                && crate::combat::line_of_sight(w,s.eye(),e.eye())
+            {
+                volley=true;
+                threats.push(e.pos.block());
+                continue;
+            }
             // A mob on a separate storey cannot keep resetting a low
             // health retreat through a solid ceiling. Preserve all close
             // contacts, active fuses and live damage responses.
@@ -299,9 +319,7 @@ impl Brain {
         let stalled = m
             .safety_since
             .is_some_and(|t| s.millis.saturating_sub(t) >= 1000);
-        let urgent = fuse
-            || threats.len() >= 3
-            || s.health <= m.args.f("retreatHealth").unwrap_or(9.).clamp(1., 20.) as f32;
+        let urgent = fuse || volley || threats.len() >= 3 || s.health <= retreat;
         if threats.is_empty() && m.escape.active() && s.on_ground {
             m.escape.stop();
             m.next_check = s.millis;
@@ -322,7 +340,7 @@ impl Brain {
                     // A short retreat can actually fit inside a mine and
                     // clears the planner's danger radius without consuming
                     // the route or overwriting a pinned gathering target.
-                    distance: if urgent { 10. } else { 7. },
+                    distance: if volley { 18. } else if urgent { 10. } else { 7. },
                 },
                 NavSettings {
                     allow_break: false,
@@ -1579,6 +1597,40 @@ mod tests {
         sim.entities[0].is_player = true;
         sim.world.blocks.clear();
         assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn low_nether_health_opens_a_real_gap_before_the_next_blaze_volley() {
+        for case in ["burning","critical","healthy","wall","overworld","solo_tool"] {
+            let (mut b,mut sim)=waiting_mission();
+            let mut s=sim.snapshot();
+            s.integrated=true;
+            if case!="overworld" {s.dimension="minecraft:the_nether".into();}
+            s.health=if case=="burning" {11.03} else if case=="healthy" {20.} else {9.03};
+            s.on_fire=case=="burning";
+            s.entities[0].kind="minecraft:blaze".into();
+            s.entities[0].pos.x=if case=="burning" {6.2} else {13.5};
+            if case=="wall" {
+                for y in 64..=66 {sim.world.set(BlockPos::new(2,y,0),"nether_bricks");}
+            }
+            let m=b.mission.as_mut().unwrap();
+            m.dimension=s.dimension.clone();
+            m.args.set("freshWorld",case!="solo_tool");
+            let needed=matches!(case,"burning"|"critical");
+            assert_eq!(b.mission_escape(&s,&sim.world).is_some(),needed,"{case}");
+            if needed {
+                let nav=&b.mission.as_ref().unwrap().escape;
+                assert!(matches!(nav.goal,Some(Goal::RunAway{distance,..}) if distance>=18.));
+                assert!(!nav.settings.allow_break && !nav.settings.allow_place && !nav.settings.allow_water
+                        && !nav.settings.allow_parkour && nav.settings.max_fall==1);
+                s.on_fire=false;
+                s.health=13.;
+                s.entities[0].pos.x=15.5;
+                assert!(b.mission_escape(&s,&sim.world).is_some());
+                s.entities[0].pos.x=19.5;
+                assert!(b.mission_escape(&s,&sim.world).is_none());
+            }
+        }
     }
 
     #[test]
