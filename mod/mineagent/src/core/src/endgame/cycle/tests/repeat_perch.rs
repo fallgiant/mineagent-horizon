@@ -319,3 +319,133 @@ fn cap_exception_never_excuses_an_obstruction_or_fire_in_the_work_area() {
         assert_eq!(c.report(), first);
     }
 }
+
+#[test]
+fn slow_turn_at_range_edge_vetoes_a_stranded_replacement_not_a_closing_jaw() {
+    let (mut s, _, _) = fixture();
+    let site = Site {
+        stand: BlockPos::new(0, 62, -1),
+        foot: BlockPos::new(2, 63, 2),
+        head: BlockPos::new(2, 63, 3),
+        facing: "south",
+    };
+    s.dragon_phase = Some(6);
+    for speed in [0.05, -0.05, 0.] {
+        let mut c = Cycle {
+            staging_since: Some(20),
+            uses: 1,
+            confirmed: 1,
+            boss: Some(100),
+            lab: true,
+            ..Default::default()
+        };
+        for age in [-3., 0.] {
+            s.tick = (100. + age) as u64;
+            let angle = 3_f64.atan2(2.) + 0.65 + age * speed;
+            for (i, radius) in [6.5, 5.5].into_iter().enumerate() {
+                s.entities[i].pos = Vec3::new(
+                    0.5 + radius * angle.cos(),
+                    65.20,
+                    0.5 + radius * angle.sin(),
+                );
+            }
+            c.observe(&s, &podium());
+        }
+        assert!(opportunity(&s, site, true) && opportunity(&s, site, false));
+        assert_eq!(c.scan_misses(&s, site), speed > 0.);
+    }
+}
+
+#[test]
+fn cloud_on_second_receipted_bed_does_not_erase_a_verified_hit_or_free_the_old_bed() {
+    for case in [
+        "ok",
+        "no_cloud",
+        "early_cloud",
+        "mixed_boss",
+        "unverified",
+        "stale",
+        "no_orbit",
+        "old_site",
+    ] {
+        let (mut s, mut w, stage) = fixture();
+        s.inventory[2] = Some(Item::new("red_bed", 1));
+        let mut c = place(&mut s, &mut w, &stage);
+        // A different transient hazard delayed the first use.
+        c.bed_hazard = Some(("hostile_enderman", s.tick - 1));
+        s.dragon_phase = Some(6);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        for e in &mut s.entities {
+            e.health = Some(150.75);
+        }
+        w.set(site.foot, "air");
+        w.set(site.head, "air");
+        s.tick += 2;
+        c.observe(&s, &w);
+        assert_eq!(c.confirmed, 1);
+        s.tick += 12;
+        s.selected = 1;
+        s.crosshair = Some(Crosshair::Block {
+            pos: site.foot.down(),
+            face: interact::UP,
+        });
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        s.inventory[1] = None;
+        w.set(site.foot, "red_bed[facing=east,part=foot,occupied=false]");
+        w.set(site.head, "red_bed[facing=east,part=head,occupied=false]");
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert_eq!(c.placed, 2);
+        s.dragon_phase = Some(5);
+        s.tick += 30;
+        c.observe(&s, &w);
+        s.entities.push(EntityInfo {
+            id: 509,
+            kind: "minecraft:area_effect_cloud".into(),
+            alive: true,
+            pos: s.pos,
+            ..Default::default()
+        });
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.bed_cloud, Some(s.tick));
+        assert_eq!(c.report().s("firstBedHazard"), Some("hostile_enderman"));
+        s.entities.pop();
+        s.tick += 650;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("budget"));
+        match case {
+            "no_cloud" => c.bed_cloud = None,
+            "early_cloud" => c.bed_cloud = Some(c.use_tick),
+            "mixed_boss" => c.boss = Some(987),
+            "unverified" => c.confirmed = 0,
+            "stale" => c.first_perch = None,
+            _ => {}
+        }
+        let first = c.report();
+        if case != "no_orbit" {
+            s.dragon_phase = Some(0);
+            s.tick += 30;
+            c.observe(&s, &w);
+        }
+        if case != "old_site" {
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+        }
+        s.dragon_phase = Some(3);
+        s.tick += 120;
+        assert_eq!(c.try_repeat(&s, &w), case == "ok", "{case}");
+        let report = c.report();
+        if case == "ok" {
+            let later = report.get("laterPerch").unwrap();
+            assert_eq!(later.i("priorUses"), Some(1));
+            assert_eq!(later.i("priorUnfired"), Some(1));
+            assert_eq!(report, first.with("laterPerch", later.clone()));
+            assert!(c.placing.is_none());
+        } else {
+            assert_eq!(report, first);
+        }
+    }
+}

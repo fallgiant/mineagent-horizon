@@ -470,6 +470,9 @@ pub(super) struct Cycle {
     lift_turn: bool,
     last_hazard: Option<(&'static str, u64)>,
     bed_hazard: Option<(&'static str, u64)>,
+    // First confirmed cloud on the currently pending bed only. An
+    // earlier bed's interruption cannot account for a later placement.
+    bed_cloud: Option<u64>,
     done: bool,
     walks: u8,
     next_orbit_probe: u64,
@@ -514,6 +517,7 @@ impl Cycle {
             .with("lastHazardTick", self.last_hazard.map(|(_, tick)| tick))
             .with("firstBedHazard", self.bed_hazard.map(|(reason, _)| reason))
             .with("firstBedHazardTick", self.bed_hazard.map(|(_, tick)| tick))
+            .with("firstBedCloudTick", self.bed_cloud)
             .with("elevated", self.lift.report())
             .with("hybrid", self.hybrid.report())
             .with("alignmentPulses", self.centers as u32)
@@ -557,7 +561,10 @@ impl Cycle {
         ).min_by_key(|v| v.tick) else { return false; };
         let cross = prev.axis.x * now.axis.z - prev.axis.z * now.axis.x;
         let turn = cross.atan2(prev.axis.dot(now.axis)) / (now.tick - prev.tick) as f64;
-        if !(0.10..=0.55).contains(&turn.abs()) { return false; }
+        // On a replacement even a slower turn can carry a jaw already at
+        // the edge of reach out of range during placement confirmation.
+        let minimum = if self.confirmed > 0 { 0.025 } else { 0.10 };
+        if !(minimum..=0.55).contains(&turn.abs()) { return false; }
         let Some((h,n)) = parts(s) else { return false; };
         // Placement, receipt, three settled ticks and the use input.
         // Keep the same part in range through the first possible click.
@@ -1422,8 +1429,13 @@ impl Cycle {
         }
         // A transient hazard takes priority over any staging action.
         if let Some(kind) = hazard(s, s.pos, 0.) {
-            if self.placing.is_some() {
+            if let Some(p) = &self.placing {
                 self.bed_hazard.get_or_insert((kind, s.tick));
+                if kind == "area_effect_cloud" && p.confirmed.is_some()
+                    && self.site.is_some_and(|site| s.feet() == site.stand)
+                {
+                    self.bed_cloud.get_or_insert(s.tick);
+                }
             }
             self.last_hazard = Some((kind, s.tick));
             self.status = Some("avoiding_hazard");
@@ -1600,6 +1612,7 @@ impl Cycle {
                 self.after = None;
                 self.phase = s.dragon_phase;
                 self.placing = None;
+                self.bed_cloud = None;
                 self.status = Some("verifying");
                 input.use_click = true;
             }
@@ -1675,7 +1688,14 @@ impl Cycle {
             self.status = Some("waiting_for_clearance");
             input.use_click = false;
         }
-        if input.use_click && self.scan_misses(s, site) {
+        // A scanning jaw can settle outside use range before a second
+        // placement is confirmed. Don't lock the next bed to the old
+        // corner on the wider placement radius alone. Keep the growl
+        // turn available while the boss moves out of the first lane.
+        if input.use_click && (self.scan_misses(s, site)
+            || self.uses > 0 && site.corner() && s.dragon_phase == Some(6)
+                && !opportunity(s, site, false))
+        {
             self.scan_vetoes += 1;
             self.status = Some("watching_perch_turn");
             input.use_click = false;

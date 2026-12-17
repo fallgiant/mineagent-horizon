@@ -51,22 +51,29 @@ impl Cycle {
         })
     }
 
-    // A cloud can force evacuation after placement but before the first click.
-    // Never infer damage or click that bed on a later orbit. A new attempt
-    // needs an independently clear site and pays for the lost bed.
+    // A cloud can force evacuation after a placement, even after a
+    // successful opening hit. Never resume the old placement or credit it
+    // as damage. Charge exactly one unfired bed to the original inventory.
     fn interrupted_placement(&self) -> Option<(u64, i32)> {
         let (landed, boss) = self.first_perch?;
-        let ("area_effect_cloud", hazard) = self.bed_hazard? else {
-            return None;
-        };
         let placed = self.placing.as_ref()?.confirmed?;
+        let hazard = self.bed_cloud?;
+        let accounted = if self.uses == 0 {
+            self.boss.is_none() && self.bed_hazard == Some(("area_effect_cloud", hazard))
+        } else {
+            self.boss == Some(boss)
+                && self.first > 0
+                && self.after.is_some_and(|hp| hp > 0.)
+                && self.use_tick >= landed
+                && self.use_tick < placed
+        };
         (self.status == Some("budget")
             && self.failures == 1
             && self.repeat.extra == 0
-            && self.uses == 0
-            && self.confirmed == 0
-            && self.placed == 1
-            && self.boss.is_none()
+            && accounted
+            && self.confirmed == self.uses
+            && self.placed == self.uses + 1
+            && self.placed < 8
             && self.site.is_some()
             && !self.lift_requested
             && hazard >= placed
