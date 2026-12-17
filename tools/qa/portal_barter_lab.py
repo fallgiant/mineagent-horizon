@@ -51,6 +51,50 @@ GATE = ["fill -1 111 0 2 115 0 obsidian", "fill 0 112 0 1 114 0 air",
         "fill 0 112 0 1 114 0 nether_portal[axis=x]"]
 
 
+def chain_observations(game, bridge, client):
+    """Passive snapshots taken on adjacent ticks, never verification inputs."""
+    adapter = bridge.get("adapter") or {}
+    player = client["player"] if isinstance(client.get("player"), dict) else {}
+    slots = {i["slot"]: i["item"].removeprefix("minecraft:")
+             for i in game["inventory"] if "slot" in i}
+    motion = adapter["motion"].split() if isinstance(adapter.get("motion"), str) else []
+    fire = next((flag == "fire=true" for flag in motion if flag in ("fire=true", "fire=false")), None)
+    details = dict(food=game.get("food"), saturation=game.get("saturation"),
+                   selected=game.get("selected"), held=slots.get(game.get("selected")),
+                   offhand=slots.get(40), blocking=game.get("blocking"), usingItem=game.get("usingItem"),
+                   shieldCooldown=player.get("shield_cooldown"), combat=game.get("combat"),
+                   survival=game.get("survival"), yaw=game.get("yaw"), pitch=game.get("pitch"),
+                   hurtTime=adapter.get("hurtTime", player.get("hurt_time")),
+                   damageTaken=adapter.get("damageTaken"), onFire=game.get("onFire", fire),
+                   gameTick=game.get("tick"), clientTick=client.get("ticks"))
+    # Native status exposes projectile velocity. Older clients may only
+    # show a subset of nearby projectiles among the 24 closest entities.
+    shots = client.get("projectiles")
+    native = isinstance(shots, list)
+    if not native:
+        shots = [e for e in game.get("entities", []) if e.get("type") in (
+            "minecraft:small_fireball", "minecraft:fireball", "minecraft:arrow",
+            "minecraft:spectral_arrow", "minecraft:trident", "minecraft:wither_skull")]
+    observed = []
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        pos = shot.get("position" if native else "pos")
+        if not isinstance(pos, (tuple, list)) or len(pos) != 3 or not all(
+                isinstance(v, (int, float)) and math.isfinite(v) for v in pos):
+            continue
+        motion = shot.get("velocity")
+        if not isinstance(motion, (tuple, list)) or len(motion) != 3 or not all(
+                isinstance(v, (int, float)) and math.isfinite(v) for v in motion):
+            motion = None
+        observed.append(dict(kind=shot.get("kind" if native else "type"), id=shot.get("id"),
+                             pos=[round(v, 2) for v in pos], distance=round(math.dist(pos, game["position"]), 2),
+                             velocity=[round(v, 3) for v in motion] if motion else None))
+    details.update(projectileSource="status" if native else "entities", projectileCount=len(observed),
+                   projectiles=sorted(observed, key=lambda v: v["distance"])[:4])
+    return details
+
+
 def gear(case):
     if case == "chain":
         return {k: v for k, v in GEAR.items() if v != "blaze_powder"}
@@ -349,7 +393,8 @@ class Passage(Arrival):
             check(not self.cancelled(), "Interrupted")
             check(owns_control(self.proc, LAB), "Lost disposable client")
             host = mq.ctl("state")
-            server = mq.ctl("status")["server"]
+            client = mq.ctl("status")
+            server = client["server"]
             bridge = mq.call("mineagent.bridge_status")
             check(host["world"] == "FleetLab" and host["dimension"] in (OVER, NETHER)
                   and host["gamemode"] == "survival" and server["address"] == "local"
@@ -380,6 +425,7 @@ class Passage(Arrival):
             if self.case == "chain":
                 check(not game.get("inLava") and not game.get("creative") and not host["paused"],
                       "Unsafe fortress trial")
+                row.update(chain_observations(game, bridge, client))
                 row["blazes"] = [(e["id"], e["pos"]) for e in game["entities"] if e["type"] == "minecraft:blaze"]
                 row["kind"] = ((status.get("lastResult") or {}).get("next") or {}).get("kind")
             rows.append(row)

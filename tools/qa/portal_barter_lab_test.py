@@ -197,6 +197,43 @@ def chain_trace(eye=False):
 
 
 class FortressChain(unittest.TestCase):
+    def test_passive_combat_receipts_keep_use_and_blocking_distinct(self):
+        game = dict(food=11, saturation=0, selected=1, tick=41, position=[1, 100, 1],
+                    inventory=[dict(slot=40,item="minecraft:shield"),dict(slot=1,item="minecraft:cooked_beef")],
+                    blocking=False, usingItem=True, combat="idle")
+        bridge = dict(adapter=dict(motion="lava=false fire=true air=300", hurtTime=7, damageTaken=2.5))
+        client = dict(ticks=40, player=dict(shield_cooldown=4), projectiles=[
+            dict(id=i, kind="SmallFireball", position=[1+i,100,1], velocity=[-0.12345,0,0])
+            for i in range(6,0,-1)])
+        client["projectiles"].extend([None,dict(position=[0,1])])
+        info = lab.chain_observations(game,bridge,client)
+        self.assertEqual([info[k] for k in ("food","saturation","held","offhand","blocking","usingItem",
+                         "shieldCooldown","hurtTime","damageTaken","onFire","gameTick","clientTick")],
+                         [11,0,"cooked_beef","shield",False,True,4,7,2.5,True,41,40])
+        self.assertEqual(info["projectileCount"],6)
+        self.assertEqual([p["distance"] for p in info["projectiles"]],[1,2,3,4])
+        self.assertEqual(info["projectiles"][0]["velocity"],[-0.123,0,0])
+        self.assertEqual(info["projectileSource"],"status")
+        json.dumps(info, allow_nan=False)
+
+    def test_older_snapshot_reports_sampled_projectiles_and_no_invented_hurt(self):
+        game = dict(inventory=[], position=[1,2,3], entities=[
+            dict(id=1,type="minecraft:small_fireball",pos=[4,2,7]),
+            dict(id=2,type="minecraft:blaze",pos=[1,2,3])])
+        info = lab.chain_observations(game, dict(adapter=dict(motion={})), dict(player="legacy"))
+        self.assertEqual(info["projectileSource"],"entities")
+        self.assertEqual(info["projectileCount"],1)
+        self.assertEqual(info["projectiles"][0]["distance"],5)
+        self.assertIsNone(info["projectiles"][0]["velocity"])
+        for k in ("onFire","hurtTime","damageTaken","blocking","food"):
+            self.assertIsNone(info[k])
+        self.assertFalse(lab.chain_observations(game,dict(adapter=dict(motion="fire=false")), {})["onFire"])
+        rows = chain_trace()
+        original = lab.verify("chain",rows,[1])
+        for row in rows:
+            row.update(info)
+        self.assertEqual(lab.verify("chain",rows,[1]),original)
+
     def test_new_course_has_no_supplied_ingredient_or_waypoint(self):
         self.assertNotIn("chain", lab.SINGLE_CASES)
         self.assertEqual(lab.stages("chain"), lab.STAGES)
