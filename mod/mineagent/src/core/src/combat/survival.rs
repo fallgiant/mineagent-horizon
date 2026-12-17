@@ -72,6 +72,12 @@ pub(super) struct Defense {
 }
 
 impl Defense {
+    pub(super) fn walker_this_tick(&self, s: &Snapshot) -> Option<i32> {
+        let (tick, id) = self.selected?;
+        let e = s.entity(id)?;
+        (tick == s.tick && !e.is_player && walker(e) && s.automatic_threat(e)).then_some(id)
+    }
+
     pub(super) fn take<'a>(&mut self, s: &'a Snapshot) -> Option<&'a EntityInfo> {
         let (tick, id) = self.selected.take()?;
         s.entity(id)

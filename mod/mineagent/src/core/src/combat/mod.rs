@@ -429,6 +429,7 @@ impl Combat {
         if self.observe_outcome(s) {
             return None;
         }
+        let interceptor = self.survival.walker_this_tick(s);
         let target = self.choose_target(s, trust).cloned();
         // A hungry, wounded survivor may take a stationary meal opportunity.
         // Never turn this into a pursuit or use the last known position.
@@ -539,6 +540,11 @@ impl Combat {
         let withdraw = !hunting && self
             .motion
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
+        // A closing walker can cross the last block during a shield
+        // release plus a critical jump. Use the first charged contact.
+        // This signal belongs to this tick's solo survival defense only.
+        let intercept = interceptor == Some(target.id) && !target.is_player && !withdraw
+            && self.order.is_none() && self.guard.is_none();
         let eye = s.eye();
         let reach = if s.entity_reach > 0.0 { s.entity_reach } else { 3.0 };
         let dragon = !target.is_player && target.short_kind() == "ender_dragon";
@@ -574,7 +580,7 @@ impl Combat {
             } else {
                 center.add(lead)
             }
-        } else if dragon && let Some(point) = contact {
+        } else if (dragon || intercept) && let Some(point) = contact {
             // Move off a grazing edge only within the current visible box.
             [1.,0.5,0.2,0.05].into_iter()
                 .map(|f|point.add(center.sub(point).scale(f)))
@@ -693,7 +699,7 @@ impl Combat {
         // The integrated client consumes release-use before processing a click,
         // swallowing attacks when both arrive together. Leave an entire input
         // tick between lowering the shield and spending the charged swing.
-        let poised = target.is_player && distance <= reach + 1.2 && !withdraw;
+        let poised = (target.is_player || intercept) && distance <= reach + 1.2 && !withdraw;
         if cadence_ok && (in_reach || poised) && shield_available && self.last_block_tick.is_some_and(|at| s.tick.saturating_sub(at) < 3) {
             self.tactics.action = "lower_shield";
             self.state = "lowering_shield";
@@ -714,7 +720,7 @@ impl Combat {
         let mut attack_now = false;
         let covered = self.cover.update(s, world, &target);
         // Horizon attack_dragon treats parts as non-living. Jumping cannot crit.
-        let crit_ok = !hunting && !dragon && !covered && self.tactics.style != Style::Shield
+        let crit_ok = !intercept && !hunting && !dragon && !covered && self.tactics.style != Style::Shield
             && !self.tactics.webbed()
             && !(target.is_player && (shield_available || (self.lowered_at != 0 && s.millis.saturating_sub(self.lowered_at) < 900)))
             && !s.in_water
@@ -860,6 +866,14 @@ impl Combat {
             // knocking the animal farther away with a sprint hit.
             self.nav.stop();
             self.movement = "hunt";
+            self.w_tap = 0;
+            return Some(c);
+        }
+        if intercept && in_reach {
+            // Stop closing into the mob's reach while the client settles
+            // the swing. Shield use during recharge remains available.
+            self.nav.stop();
+            self.movement = "hold_range";
             self.w_tap = 0;
             return Some(c);
         }
@@ -1617,6 +1631,47 @@ mod tests {
             if !sim.attacks.is_empty(){break;}
         }
         assert_eq!(sim.attacks.first().map(|hit|hit.1),Some(Some(227)));
+    }
+
+    #[test]
+    fn proactive_walker_defense_releases_early_and_hits_without_a_jump() {
+        for side in [-1., 1.] {
+            for shield in [true, false] {
+                let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+                sim.give(0, "iron_sword", 1);
+                sim.give(37, "iron_leggings", 1);
+                sim.give(38, "iron_chestplate", 1);
+                if shield { sim.give(40, "shield", 1); }
+                sim.entities.push(zombie(46, Vec3::new(0.5 + side, 64., 5.2)));
+                let mut combat = Combat::default();
+                let mut hit = false;
+                for i in 0..24 {
+                    let mut s = sim.snapshot();
+                    s.attack_strength = 1.;
+                    s.entity_reach = 3.;
+                    s.tick = 300 + i;
+                    s.millis = s.tick * 50;
+                    let pos = Vec3::new(0.5 + side * 0.85, 64., 5.2 - 0.115 * i as f64);
+                    s.entities[0].pos = pos;
+                    sim.entities[0].pos = pos;
+                    assert!(combat.prepare_defense(&s, &sim.world, 9.));
+                    let input = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+                    assert!(!input.jump, "lost the charged opener at tick {i}");
+                    if input.attack_click {
+                        assert!(!input.use_hold && !input.moving());
+                        assert!(pos.distance(s.pos) > 2.8, "late strike {i}");
+                        assert!(combat.last_block_tick.is_none_or(|t| s.tick-t >= 3));
+                        sim.apply(&input);
+                        assert_eq!(sim.attacks.last().unwrap().1, Some(46));
+                        hit = true;
+                        break;
+                    }
+                    // Prescribed approach isolates aim and shield timing.
+                    sim.blocking = input.use_hold;
+                }
+                assert!(hit);
+            }
+        }
     }
 
     #[test]
