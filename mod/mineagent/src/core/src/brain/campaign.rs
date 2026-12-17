@@ -11158,6 +11158,8 @@ mod tests {
             let stage = goal("credits").with("freshWorld",true);
             start(&mut b,&s,&w,stage.clone());
             let mut c = b.campaign.take().unwrap();
+            // scout normally receives the completed mission's status object.
+            c.last = Json::obj().with("phase", "needs_assistance");
             if prior { c.remember_surface(here.offset(12,0,0),s.tick); }
             let hint = Json::obj().with("kind","scout").with("nearbyMatches",0)
                 .with("lookFor",vec!["oak_log","spruce_log","warped_stem"]);
