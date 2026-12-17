@@ -346,6 +346,39 @@ fn opportunity(s: &Snapshot, site: Site, place: bool) -> bool {
     })
 }
 
+// On a diagonal pass the base centre can miss the use sphere while the
+// near side of the jaw is already inside. Track one inset point on the
+// actual head, never the much wider neck, through the click. This applies
+// only to an already receipted bed on the first inbound pass.
+fn inbound_jaw(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+    if !site.corner() || s.dragon_phase != Some(3) || s.hurt_time > 0 || s.damage_taken > 0. {
+        return false;
+    }
+    let Some((head, _)) = parts(s) else { return false };
+    if !(0.9..=1.1).contains(&head.height) || head.vel.y >= 0. {
+        return false;
+    }
+    let center = site.head.center();
+    let side = head.width * 0.5 - 0.05;
+    let offset = center.sub(head.pos);
+    let now = head.pos.add(Vec3::new(
+        offset.x.clamp(-side, side), 0.05, offset.z.clamp(-side, side),
+    ));
+    let next = now.add(head.vel);
+    if now.distance(center) > 4.2 || next.distance(center) >= now.distance(center)
+        || head.pos.add(head.vel).distance(center) >= head.pos.distance(center)
+    {
+        return false;
+    }
+    [now, next].into_iter().all(|point| {
+        let ray = point.sub(center);
+        ray.y > 1. && (1..=42).all(|i| {
+            let p = center.add(ray.scale(i as f64 / 42.)).block();
+            p == site.head || w.block(p).is_some_and(|b| b.is_air())
+        })
+    })
+}
+
 struct Placed {
     id: String,
     count: u32,
@@ -1237,7 +1270,8 @@ impl Cycle {
             };
             if s.tick.saturating_sub(t) >= 3
                 && (self.uses == 0 || s.tick.saturating_sub(self.use_tick) >= 11)
-                && opportunity(s, site, false)
+                && (opportunity(s, site, false)
+                    || self.uses == 0 && !self.perched && inbound_jaw(s, w, site))
                 && self.followup_range(s, site, s.tick)
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
@@ -2312,6 +2346,65 @@ mod tests {
         c.approach(&s, &w).unwrap();
         assert_eq!(c.site.unwrap().stand, s.feet());
         (c, s, w, stage)
+    }
+
+    #[test]
+    fn trial_37_inbound_jaw_uses_only_a_confirmed_bed_with_a_clear_closing_lane() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(1,62,0), foot: BlockPos::new(-2,63,2),
+            head: BlockPos::new(-3,63,2), facing: "west",
+        };
+        s.pos = Vec3::new(1.88899, 62., 0.27483);
+        s.tick = 2271;
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: interact::UP });
+        s.entities[0].pos = Vec3::new(-0.98063,67.48247,1.73605);
+        s.entities[0].vel = Vec3::new(-0.63956,-0.07025,-0.493);
+        s.entities[1].pos = Vec3::new(-0.06022,67.56942,1.35491);
+        s.entities[1].vel = Vec3::new(-0.58307,-0.07382,-0.38748);
+        let mut c = Cycle {
+            lab: true, site: Some(site), start: Some(1994), descent: Some(2138),
+            placing: Some(Placed {
+                id: s.inventory[0].as_ref().unwrap().id.clone(), count: 2,
+                tick: 2271, confirmed: None,
+            }),
+            ..Default::default()
+        };
+        s.inventory[0] = None;
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        assert!(!opportunity(&s,site,false));
+        assert!(inbound_jaw(&s,&w,site));
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click, "missing receipt");
+        s.tick = 2272;
+        c.observe(&s,&w);
+        s.tick = 2281;
+        assert_eq!(c.placed,1);
+        let clean = s.clone();
+        s.entities[0].vel.x = 0.6;
+        assert!(!inbound_jaw(&s,&w,site), "receding");
+        s = clean.clone();
+        for part in &mut s.entities { part.pos.y += 0.1; }
+        assert!(!inbound_jaw(&s,&w,site), "outside the actual sphere");
+        s = clean.clone();
+        s.crosshair = None;
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        s = clean;
+        w.set(site.head.up(), "end_stone");
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        w.set(site.head.up(), "air");
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!((c.uses,c.confirmed),(1,0));
+        s.tick += 1;
+        w.set(site.foot,"air");
+        w.set(site.head,"air");
+        c.observe(&s,&w);
+        assert_eq!(c.confirmed,0, "lost blocks alone do not prove a hit");
+        s.tick += 1;
+        for part in &mut s.entities { part.health = Some(175.); }
+        c.observe(&s,&w);
+        assert_eq!((c.pre,c.confirmed),(1,1));
     }
 
     #[test]
