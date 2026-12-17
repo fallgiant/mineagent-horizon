@@ -17,6 +17,8 @@ pub struct Item {
     /// Cheap pick with no component overrides beyond damage. Native adapters
     /// must clear this when extra metadata is present, including custom names.
     pub plain_pick: bool,
+    /// Ordinary mining tool with no component overrides beyond wear.
+    pub plain_tool: bool,
     /// Enchantments as `id:level`.
     pub enchantments: Vec<(String, u32)>,
 }
@@ -26,6 +28,7 @@ impl Item {
         let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
         let mut item = Item { id, count, ..Default::default() };
         item.plain_pick = matches!(item.short(), "wooden_pickaxe" | "stone_pickaxe");
+        item.plain_tool = ["_pickaxe", "_axe", "_shovel", "_hoe"].iter().any(|suffix| item.short().ends_with(suffix));
         item.max_damage = crate::inventory::default_max_damage(&item.id);
         item.nutrition = crate::inventory::food_value(&item.id).map(|f| f.0).unwrap_or(0);
         item.saturation = crate::inventory::food_value(&item.id).map(|f| f.1).unwrap_or(0.0);

@@ -23,7 +23,7 @@ fn feed(game: &Game<'_>) {
         if let Some(s) = s {
             if s.count > 0 && i < 36 {
                 let plain = s.extra.as_deref().is_none_or(|data| {
-                    matches!(&*s.item, "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe")
+                    (s.item.ends_with("_pickaxe") || s.item.ends_with("_axe") || s.item.ends_with("_shovel") || s.item.ends_with("_hoe"))
                         && mod_mineagent::feed::plain_wear(
                             s.damage, data == &::std::default::Default::default(), data.wire.patch(),
                         )

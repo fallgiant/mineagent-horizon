@@ -214,6 +214,12 @@ pub fn throwaway_count(s: &Snapshot) -> u32 {
 
 const TOOL_RESERVE: u32 = 3;
 
+// Readiness budgets remain conservative, but a plain working pick can
+// finish a block on its final use. Preserve customized or enchanted gear.
+pub(crate) fn wear_reserve(item: &Item) -> u32 {
+    if item.plain_tool && item.enchantments.is_empty() { 0 } else { TOOL_RESERVE }
+}
+
 /// Index to hold for a break. Equal-speed ties keep the current hand so
 /// mining progress never resets. Otherwise finish one usable copy first.
 pub fn best_tool_for(s: &Snapshot, block: &BlockInfo) -> Option<usize> {
@@ -223,7 +229,7 @@ pub fn best_tool_for(s: &Snapshot, block: &BlockInfo) -> Option<usize> {
     for i in MAIN {
         let Some(item) = s.item(i) else { continue };
         let left = item.durability_left().unwrap_or(u32::MAX);
-        if item.count == 0 || left <= TOOL_RESERVE {
+        if item.count == 0 || left <= wear_reserve(item) {
             continue;
         }
         let Some(t) = break_ticks(block, &item.id) else { continue };
@@ -479,7 +485,7 @@ pub fn organize_plan(s: &Snapshot) -> Vec<InvOp> {
         ("axe", |i| if i.short().ends_with("_axe") { tier_rank(&i.id) as i64 * 10_000 + i.durability_left().unwrap_or(0) as i64 } else { -1 }),
         ("pickaxe", |i| {
             let left = i.durability_left().unwrap_or(0);
-            if i.count == 0 || !i.short().ends_with("_pickaxe") || left <= TOOL_RESERVE {
+            if i.count == 0 || !i.short().ends_with("_pickaxe") || left <= wear_reserve(i) {
                 return -1;
             }
             // Keep a viable pick in use instead of rotating in a pristine
@@ -546,27 +552,26 @@ mod tests {
         assert!(!missing.contains(&"freeSlots".to_string()), "full inventory never blocks combat");
     }
     #[test]
-    fn mining_and_organizing_prefer_a_used_pick_without_spending_the_reserve() {
-        let mut s = snap(&[
-            (2, "stone_pickaxe", 1), (10, "stone_pickaxe", 1),
-            (11, "stone_pickaxe", 1), (12, "diamond_pickaxe", 1),
-        ]);
-        for (i, left) in [(10, 36), (11, 3), (12, 2)] {
-            let it = s.inventory[i].as_mut().unwrap();
-            it.damage = it.max_damage - left;
+    fn finish_plain_pick_then_switch_to_spare_and_protect_custom_tools() {
+        let mut s = snap(&[(2,"stone_pickaxe",1),(11,"stone_pickaxe",1),(12,"diamond_pickaxe",1)]);
+        for i in [11,12] {
+            let it=s.inventory[i].as_mut().unwrap();
+            it.damage=it.max_damage-1;
         }
-        let stone = crate::blocks::classify("stone");
-        assert_eq!(best_tool_for(&s, &stone), Some(10));
-        assert!(organize_plan(&s).contains(&InvOp::Swap { index: 10, hotbar: 2 }));
-        s.selected = 2;
-        assert_eq!(best_tool_for(&s, &stone), Some(2), "never restart an equal-speed swing");
-        s.selected = 8;
-        s.inventory[10].as_mut().unwrap().damage = 128;
-        assert_eq!(best_tool_for(&s, &stone), Some(2));
-        assert!(!organize_plan(&s).iter().any(|op| matches!(op, InvOp::Swap { hotbar: 2, .. })));
-        s.inventory.swap(2, 0);
-        s.inventory.swap(2, 10);
-        assert!(organize_plan(&s).contains(&InvOp::Swap { index: 0, hotbar: 2 }));
+        s.inventory[12].as_mut().unwrap().plain_tool=false;
+        let stone=crate::blocks::classify("stone");
+        assert_eq!(best_tool_for(&s,&stone),Some(11));
+        assert!(organize_plan(&s).contains(&InvOp::Swap {index:11, hotbar:2}));
+        s.selected=2;
+        assert_eq!(best_tool_for(&s,&stone),Some(2),"never reset an equal-speed swing");
+        s.selected=8;
+        s.inventory[11]=None;
+        assert_eq!(best_tool_for(&s,&stone),Some(2));
+        let it=s.inventory[12].as_mut().unwrap();
+        it.plain_tool=true;
+        assert_eq!(best_tool_for(&s,&stone),Some(12));
+        s.inventory[12].as_mut().unwrap().damage+=1;
+        assert_eq!(best_tool_for(&s,&stone),Some(2));
     }
 
     #[test]

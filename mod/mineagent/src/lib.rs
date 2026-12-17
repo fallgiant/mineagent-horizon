@@ -189,41 +189,18 @@ struct Mod {
 
 /// The in-game debug overlay: toggled with the `debug_overlay` key mapping (F8 by default,
 /// rebindable under Options > Controls > MineAgent) or the `mineagent.debug_overlay` socket tool.
-/// Lines are rebuilt on the game thread every few ticks and only drawn in `gui_render_post`.
+/// World lines and the activity label are refreshed once per client tick.
 #[derive(Default)]
 struct Overlay {
     enabled: bool,
-    /// (label, text, colour) rows.
-    lines: Vec<(String, String, u32)>,
-    ticks: u64,
+    title: String,
+    strokes: Vec<mod_api::WorldLine>,
     /// Diagnostics: bound-key presses heard and toggles made.
     presses: u64,
 }
 
 const MOD_ID: &str = "mineagent";
 const OVERLAY_KEY: &str = "debug_overlay";
-
-fn overlay_rows(st: &State, s: &Snapshot) -> Vec<(String, String, u32)> {
-    let mut rows: Vec<(String, String, u32)> = st
-        .brain
-        .overlay_lines(s, 5)
-        .into_iter()
-        .map(|l| {
-            let colour = match l.label {
-                "bot" => 0xFF55FFFF,
-                "campaign" | "mission" | "goal" | "job" => 0xFFFFFF55,
-                "combat" | "reflex" => 0xFFFF5555,
-                "trace" => 0xFFAAAAAA,
-                _ => 0xFFFFFFFF,
-            };
-            (l.label.to_string(), l.text, colour)
-        })
-        .collect();
-    let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| k.trim_start_matches("key.")).collect();
-    let insert_at = rows.iter().position(|r| r.0 == "trace").unwrap_or(rows.len());
-    rows.insert(insert_at, ("keys".into(), if held.is_empty() { "-".into() } else { held.join(" ") }, 0xFFFFFFFF));
-    rows
-}
 
 struct State {
     brain: Brain,
@@ -455,6 +432,7 @@ fn feed_item(id: &str, count: u32, damage: u32, plain: bool) -> Item {
     let mut item = Item::new(id, count);
     item.damage = damage;
     item.plain_pick &= plain;
+    item.plain_tool &= plain;
     item
 }
 
@@ -462,6 +440,7 @@ fn item_of(host: &dyn ClientHost, stack: &ItemStack) -> Item {
     let id = stack.item().id(host);
     let mut item = Item::new(&id, stack.count());
     item.damage = stack.damage();
+    item.plain_tool &= stack.components().is_none() && !stack.provenance_flagged();
     item.plain_pick &= stack.components().is_none() && !stack.provenance_flagged();
     if item.max_damage == 0 {
         item.max_damage = mineagent_core::inventory::default_max_damage(&id);
@@ -1157,7 +1136,7 @@ impl Hooks for Mod {
         }
         if let Ok(mut o) = self.overlay.lock() {
             o.enabled = !o.enabled;
-            o.ticks = 0;
+            o.strokes.clear(); o.title.clear();
         }
         Flow::Cancel
     }
@@ -1174,40 +1153,32 @@ impl Hooks for Mod {
         if let Ok(mut o) = self.overlay.lock() {
             o.presses += 1;
             o.enabled = !o.enabled;
-            o.ticks = 0;
+            o.strokes.clear(); o.title.clear();
+        }
+    }
+
+    fn render_level_stage(&self, _: &dyn ClientHost, event: &mut mod_api::RenderLevelStageEvent<'_>) {
+        if event.stage != mod_api::RenderLevelStage::AfterLevel { return; }
+        if let Ok(o) = self.overlay.try_lock() {
+            if o.enabled && !o.strokes.is_empty() {
+                let _ = event.draw.lines(&o.strokes);
+            }
         }
     }
 
     fn gui_render_post(&self, _host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        if event.gui_hidden {
-            return;
-        }
-        let Ok(o) = self.overlay.lock() else { return };
-        if !o.enabled || o.lines.is_empty() {
-            return;
-        }
-        let [w, h] = event.batch.size();
-        // Right edge, below where F3's right-hand column ends, clear of the crosshair.
-        let max_w = (w * 0.42).max(160.0);
-        let label_w = o.lines.iter().map(|(l, _, _)| event.batch.text_width(l)).fold(0.0_f32, f32::max) + 4.0;
-        let rows: Vec<(String, String, u32)> = o
-            .lines
-            .iter()
-            .map(|(l, t, c)| (l.clone(), fit_text(|x| event.batch.text_width(x), t, max_w - label_w), *c))
-            .collect();
-        let text_w = rows.iter().map(|(_, t, _)| event.batch.text_width(t)).fold(0.0_f32, f32::max);
-        let panel_w = label_w + text_w + 8.0;
-        let line_h = 10.0;
-        let x0 = (w - panel_w - 4.0).max(0.0);
-        let y0 = (h * 0.36).round();
+        if event.gui_hidden { return; }
+        let Ok(o) = self.overlay.try_lock() else { return };
+        if !o.enabled || o.title.is_empty() { return; }
         let draw = &mut event.batch;
-        draw.fill([x0, y0, panel_w, rows.len() as f32 * line_h + 14.0], 0xA0000000);
-        draw.text("MineAgent debug", [x0 + 4.0, y0 + 3.0], 0xFF55FF55, true);
-        for (i, (label, text, colour)) in rows.iter().enumerate() {
-            let y = y0 + 14.0 + i as f32 * line_h;
-            draw.text(label, [x0 + 4.0, y], 0xFFFFAA00, true);
-            draw.text(text, [x0 + 4.0 + label_w, y], *colour, true);
-        }
+        let [w, _] = draw.size();
+        if w < 64. { return; }
+        let title = fit_text(|x| draw.text_width(x), &o.title, (w * 0.4).min(180.));
+        let width = draw.text_width(&title) + 12.;
+        let x = w - width - 5.;
+        draw.fill([x, 5., width, 15.], 0xBE091821);
+        draw.fill([x, 5., 2., 15.], if title.starts_with('!') {0xFFFF6975} else {0xFF49DFED});
+        draw.text(&title, [x + 6., 9.], 0xFFF3FFFF, true);
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut mod_api::ClientDisconnectingEvent) {
@@ -1231,12 +1202,14 @@ impl Hooks for Mod {
             let s = snapshot(st, host);
             if let Ok(mut o) = self.overlay.lock() {
                 if o.enabled {
-                    if o.ticks % 5 == 0 {
-                        o.lines = overlay_rows(st, &s);
-                    }
-                    o.ticks += 1;
-                } else if !o.lines.is_empty() {
-                    o.lines.clear();
+                    let (title, strokes) = st.brain.visual_plan(&s);
+                    o.title = title;
+                    o.strokes.clear();
+                    o.strokes.extend(strokes.into_iter().map(|(a, b, color, width)|
+                        mod_api::WorldLine::new(a, b, color, width, mod_api::WorldDepth::Tested)));
+                } else {
+                    o.strokes.clear();
+                    o.title.clear();
                 }
             }
             if !s.in_world || prior_epoch != st.recipe_epoch {
@@ -1255,7 +1228,7 @@ impl Hooks for Mod {
                         let r = match self.overlay.lock() {
                             Ok(mut o) => {
                                 o.enabled = req.args.b("enabled").unwrap_or(!o.enabled);
-                                o.ticks = 0;
+                                o.strokes.clear(); o.title.clear();
                                 Json::obj().with("enabled", o.enabled).with("key", host_key_name(world.host)).with("keyPresses", o.presses)
                             }
                             Err(_) => Json::obj().with("error", "overlay_unavailable"),

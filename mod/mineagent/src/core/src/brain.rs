@@ -20,6 +20,7 @@ mod modules;
 mod extra;
 mod work;
 mod overlay;
+mod visual;
 pub use overlay::OverlayLine;
 use crate::workshop::Workshop;
 use crate::flight::Flight;
@@ -146,7 +147,7 @@ const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("agent.job_cancel", "Cancel a running job.", &["id:string"], &["id"]),
     ("agent.stop", "Stop everything: navigation, combat (including continuous orders), jobs and watches.", &["reason:string"], &[]),
     ("agent.survival_status", "Reflex state (lava, fire, suffocation, drowning, falling), air-loop guard and recent survival events.", &[], &[]),
-    ("agent.campaign_start","Execute a survival goal or 1–128 sequential stages. Each stage has goal (route, resource, food, tools, iron, portal, eyes, dragon, credits), mission arguments and optional when conditions, stride and explore. endBeds enables optional bed supplies and dragon cycles in integrated solo survival. Only observing the win screen after entering the End finishes credits. For credits or freshWorld stages, lakeSearchLegs caps total lake surveys (0–256). If omitted, the initial 48 legs reset once when both buckets and ignition are ready, up to 96 total. sightLimitedStronghold limits only End portal and frame discovery to line of sight.",&["goal:string","stages:array","speedcast:boolean","freshWorld:boolean","discardSurplus:boolean","fastStart:boolean","splitFurnace:boolean","endBeds:boolean","when:array","unless:array","failurePolicy:string","retryLimit:integer","autoRespawn:boolean","maxRespawns:integer","autoShelter:boolean","seconds:integer","maxAttempts:integer","item:string","count:integer","waypoints:array","stride:integer","allowBreak:boolean","allowPlace:boolean","explore:boolean","maxSteps:integer","eyeReserve:integer","returnHome:boolean","retreatHealth:number","lakeSearchLegs:integer","surveyLakes:boolean","sightLimitedStronghold:boolean"],&[]),
+    ("agent.campaign_start","Execute a survival goal or 1–128 sequential stages. Each stage has goal (route, resource, food, tools, iron, portal, eyes, dragon, credits), mission arguments and optional when conditions, stride and explore. endBeds enables optional bed supplies and dragon cycles in integrated solo survival. portalCamp permits setting a bed spawn near the Overworld portal on fresh solo credits runs with shelter and respawn enabled. Only observing the win screen after entering the End finishes credits. For credits or freshWorld stages, lakeSearchLegs caps total lake surveys (0–256). If omitted, the initial 48 legs reset once when both buckets and ignition are ready, up to 96 total. sightLimitedStronghold limits only End portal and frame discovery to line of sight.",&["goal:string","stages:array","speedcast:boolean","freshWorld:boolean","discardSurplus:boolean","fastStart:boolean","splitFurnace:boolean","endBeds:boolean","portalCamp:boolean","when:array","unless:array","failurePolicy:string","retryLimit:integer","autoRespawn:boolean","maxRespawns:integer","autoShelter:boolean","seconds:integer","maxAttempts:integer","item:string","count:integer","waypoints:array","stride:integer","allowBreak:boolean","allowPlace:boolean","explore:boolean","maxSteps:integer","eyeReserve:integer","returnHome:boolean","retreatHealth:number","lakeSearchLegs:integer","surveyLakes:boolean","sightLimitedStronghold:boolean"],&[]),
     ("agent.campaign_status","Inspect stage, current mission, recovery and credits evidence.",&[],&[]),
     ("agent.campaign_cancel","End the campaign and release its controllers.",&[],&[]),
     ("baritone.shelter","Build three defensive walls with a clear exit and optional roof.",&["block:string","roof:boolean","timeoutSeconds:integer"],&[]),
@@ -1355,6 +1356,7 @@ mod tests {
             }
             let campaign = name == "agent.campaign_start";
             assert_eq!(kind("endBeds"), campaign.then_some("boolean"), "{name}");
+            assert_eq!(kind("portalCamp"), campaign.then_some("boolean"), "{name}");
             assert_eq!(kind("suppliedBedCycle"), None);
             assert_eq!(kind("lakeSearchLegs"), campaign.then_some("integer"), "{name}");
             assert_eq!(kind("pinnedGather"), (!campaign).then_some("boolean"), "{name}");
