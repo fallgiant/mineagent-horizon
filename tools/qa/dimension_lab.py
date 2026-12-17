@@ -4,7 +4,8 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/qa/dimension_lab.py VERSION --suite blaze
 
 Watch only. Barter and bastion score verified trades, including non-pearl rolls.
-Nether cases allow 15..180 seconds, cycle 15..1200 and ordinary End 15..1800.
+Use --suite blaze-waves --seconds 120 for three staggered, unmodified blazes.
+Nether cases allow 15..180 seconds (30 minimum for waves), cycle 15..1200 and ordinary End 15..1800.
 The default remains 90 seconds. To compare longer supplied no-bed runs, use
 --suite end --seconds 1800 and pass --seconds 2400 to the outer bounded.py.
 This leaves room for world startup, the 240-second runner allowance and cleanup.
@@ -32,6 +33,7 @@ import sys
 import tempfile
 import time
 
+import blaze_waves
 from barter_lab import REWARDS
 import course_lab as course
 from credits import OVERWORLD
@@ -45,6 +47,7 @@ from nether_field import rod_failure
 NETHER = "mineagent-lab-4"
 END = "mineagent-lab-3"
 SUITES = {
+    "blaze-waves": (NETHER, "blaze_waves.py", ()),
     "blaze": (NETHER, "nether_field.py", ("--blaze-only",)),
     "barter": (NETHER, "barter_lab.py", ("--case", "trade")),
     "bastion": (NETHER, "barter_lab.py", ("--case", "bastion")),
@@ -177,6 +180,8 @@ def verify(rows, suite, epoch):
           "Missing session or restoration evidence")
     if suite in ("barter", "bastion"):
         return verify_trade(rows, suite)
+    if suite == "blaze-waves":
+        return blaze_waves.verify(rows)
     if suite == "blaze":
         check(events[0] == "start" and rows[0]["blazeOnly"] is True
               and not rows[0]["kit"].get("blaze_rod") and "tick" in events
@@ -275,7 +280,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
 
 def valid_duration(suite, seconds):
     maximum = {"end": 1800, "cycle": 1200}.get(suite, 180)
-    return suite in SUITES and type(seconds) is int and 15 <= seconds <= maximum
+    minimum = 30 if suite == "blaze-waves" else 15
+    return suite in SUITES and type(seconds) is int and minimum <= seconds <= maximum
 
 
 def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
@@ -340,7 +346,7 @@ if __name__ == "__main__":
     parser.add_argument("--stop-failed-cycle", action="store_true",
                         help="Only for --suite cycle. Stop after irreversible failure and telemetry.")
     parser.add_argument("--suite", choices=SUITES, required=True)
-    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180, up to 1200 for cycle or 1800 for ordinary end (default 90)")
+    parser.add_argument("--seconds", type=int, default=90, metavar="SECONDS", help="15..180 (30 minimum for blaze-waves), up to 1200 for cycle or 1800 for ordinary end (default 90)")
     args = parser.parse_args()
     interrupted = False
 

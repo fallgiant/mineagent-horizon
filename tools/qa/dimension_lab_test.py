@@ -13,6 +13,17 @@ import nether_field as nether
 
 def evidence(suite):
     restored = dict(event="restored", dimension=lab.OVERWORLD)
+    if suite == "blaze-waves":
+        passed = ["Test passed"]
+        samples = [dict(event="wave", tick=t, alive=[1+t//200] if t<500 and t%200<100 else [],
+                        items=[], rods=int(t>=300), active=True, hp=19)
+                   for t in range(0,601,40)]
+        return [dict(event="start", epoch="session", blazeOnly=True, extraBlaze=False, openField=False, kit={}),
+                dict(event="armed", delays=[192,384], goal=dict(goal="eyes", count=10), tick=0),
+                *samples, dict(event="wave_result", kills=passed, survivors=passed, floor=passed,
+                              spent=[passed,passed], picked=passed, pickupCount=1,
+                              inventory=dict(blaze_rod=1), inventoryChat=["Test passed. Count: 1"], audit=True),
+                restored]
     if suite == "blaze":
         return [dict(event="start", epoch="session", blazeOnly=True, kit={}),
                 dict(event="tick"), dict(event="exposure", minimumHealth=10, loot={"blaze_rod": 1}),
@@ -284,9 +295,9 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(env["MQ_INSTANCE"], name)
             self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths[1]))
             self.assertEqual(args[4:8], ["--epoch", "session", "--seconds", "90"])
-            self.assertEqual(args[3].name, dict(blaze="nether_field.py", barter="barter_lab.py",
+            self.assertEqual(args[3].name, dict({"blaze-waves":"blaze_waves.py"}, blaze="nether_field.py", barter="barter_lab.py",
                                                bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
-            self.assertEqual(args[8:], dict(blaze=["--blaze-only"], barter=["--case", "trade"],
+            self.assertEqual(args[8:], dict({"blaze-waves":[]}, blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
                              + (["--minimal-kit"] if minimal else [])
                              + (["--iron-kit"] if iron else [])
@@ -425,8 +436,76 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Missing saved credits"):
                 self.simulate("end")
 
+    def test_delayed_waves_with_one_campaign_and_no_live_commands(self):
+        waves = lab.blaze_waves
+        with patch.object(nether, "INSTANCE", lab.NETHER):
+            trial = waves.Waves("session")
+        trial.objectives["blaze"] = "kills"
+        trial.stats["pickup"] = "picks"
+        rows = evidence("blaze-waves")
+        samples = iter(rows[2:-2])
+        now = {}
+        controls = []
+        def observe(_):
+            if not now:
+                now.update(tick=0)
+            else:
+                now.update(next(samples))
+            return dict(gamemode="survival", paused=False, ticks=now["tick"])
+        def call(tool, **kw):
+            if tool == "game.get_state":
+                return dict(health=now["hp"], position=[1,112,0], dead=False,
+                            inventory=[dict(item="minecraft:blaze_rod", count=now["rods"])],
+                            entities=[dict(pos=[6,112,0], id=i, health=20, type="minecraft:blaze")
+                                      for i in now["alive"]])
+            if tool == "agent.campaign_status":
+                return dict(active=True, creativeSeen=False, respawns=0, phase="endgame")
+            self.assertEqual(tool,"agent.campaign_start")
+            self.assertEqual(kw["stages"],[dict(goal="eyes", count=10)])
+            controls.append(tool)
+            return dict(active=True)
+        def stop():
+            trial.playing = False
+            controls.append("stop")
+        def command(text, dimension):
+            self.assertFalse(trial.playing)
+            self.assertEqual(controls, ["agent.campaign_start","stop"])
+            self.assertEqual(dimension, nether.NETHER)
+            return ["Test passed. Count: 1"] if "items entity" in text else ["Test passed"]
+        emitted = []
+        with patch.object(trial,"guard",side_effect=observe), patch.object(trial,"stop",side_effect=stop), \
+             patch.object(trial,"command",side_effect=command),patch.object(waves.time,"sleep"), \
+             patch.object(waves,"call",side_effect=call),patch.object(waves,"audit") as audit, \
+             patch.object(waves,"counts",return_value=dict(blaze_rod=1)), \
+             patch.object(waves,"ctl",return_value=dict(last=0)), \
+             patch.object(waves,"emit",side_effect=lambda event,**kw: emitted.append(dict(event=event,**kw))):
+            trial.fight(90)
+        self.assertGreater(audit.call_count, 3)
+        self.assertEqual(waves.verify([rows[0],*emitted,rows[-1]]),"three_blazes_and_rods")
+
+    def test_waves_require_real_delays_survival_and_full_pickup(self):
+        suite = "blaze-waves"
+        self.assertFalse(lab.valid_duration(suite,29))
+        self.assertTrue(lab.valid_duration(suite,120))
+        for index, change in [(0,dict(kit={"blaze_rod":1})), (1,dict(goal={"goal":"eyes","count":1})),
+                              (2,dict(alive=[1,2])), (3,dict(hp=0)), (4,dict(active=False)),
+                              (6,dict(tick=999)), (-3,dict(items=[7])), (-3,dict(alive=[3])),
+                              (-2,dict(kills=[])), (-2,dict(inventory={})), (-2,dict(pickupCount=0)),
+                              (-2,dict(inventoryChat=["Test failed"])), (-2,dict(floor=[])),
+                              (-2,dict(spent=[])), (-2,dict(audit=False)), (-2,dict(picked=[]))]:
+            rows = evidence(suite)
+            rows[index].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                lab.verify(rows,suite,"session")
+        rows = evidence(suite)
+        for sample in rows[2:-2]:
+            sample["rods"] = 0
+        rows[-2].update(pickupCount=0,inventory={},inventoryChat=["Test failed"])
+        with self.assertRaisesRegex(RuntimeError,"No verified rod"):
+            lab.verify(rows,suite,"session")
+
     def test_disposable_runs(self):
-        for suite, outcome in dict(blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
+        for suite, outcome in dict({"blaze-waves":"three_blazes_and_rods"}, blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
                                    end="supplied_end_win").items():
             with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)):
                 rows = self.simulate(suite)
