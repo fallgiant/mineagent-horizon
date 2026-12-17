@@ -1086,7 +1086,8 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "rejoin_lake_probe")) {
+                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "rejoin_lake_probe"))
+                    || (c.last.s("strategy") == Some("leave_stone_stair") && c.trail.from_surface_probe()) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::dry_step(s,w,m.from,m.to,m.kind).is_none())
                 } else if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
@@ -2976,6 +2977,7 @@ impl Brain {
                 }
                 if stage.i("lakeSearchLegs").is_some() { c.lake_legs += 1; }
                 c.trail.observe(s, w, true);
+                if c.deep_lake.opening_at(origin) { c.trail.reserve_probe(origin); }
             } else if seek_bank && fresh_scout && ids.contains(&"lava") && c.stationary_surveys < 2
                 && exit.is_none() && let Some(moves) = c.deep_lake.downhill(s, w, stage)
                 && let Some(last) = moves.last()

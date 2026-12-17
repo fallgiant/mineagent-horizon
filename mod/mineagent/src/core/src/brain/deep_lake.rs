@@ -63,6 +63,10 @@ impl Probe {
         }
     }
 
+    pub(super) fn opening_at(&self, p: BlockPos) -> bool {
+        self.legs == 1 && !self.rejoining && self.mouth == Some(p)
+    }
+
     pub(super) fn misses(&self) -> usize {
         self.misses.len()
     }
@@ -659,6 +663,46 @@ mod tests {
         }
         assert_eq!(s.feet().y, BANK_Y);
         assert_eq!(p.legs, 30);
+    }
+
+    #[test]
+    fn highest_surface_probe_preserves_its_mouth_after_the_whole_lateral_budget() {
+        let (mut s, mut w, mut p, stage) = surface(MAX_MOUTH);
+        let top = s.feet();
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        while let Some(moves) = p.leg(&s, &w, &stage, &trail, 0) {
+            if p.opening_at(s.feet()) {
+                trail.reserve_probe(s.feet());
+            }
+            for m in moves {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+        }
+        assert_eq!((s.feet().y, p.flat), (BANK_Y, FLAT_LEGS));
+        assert!(trail.from_surface_probe());
+        let mut returned = 0;
+        while s.feet() != top {
+            let path = trail
+                .route(&s, &w)
+                .expect("must retain the original surface tread");
+            assert!(!path.is_empty() && path.len() <= 24);
+            let next = path[0].to;
+            let support = next.down();
+            let saved = w.state(support);
+            w.set(support, "water");
+            assert!(trail.route(&s, &w).is_none());
+            w.set(support, &saved);
+            for m in path {
+                assert!(m.breaks.is_empty() && m.place.is_none());
+                assert_eq!(m.from, s.feet());
+                s.pos = m.to.bottom_center();
+                s.tick += 10;
+                returned += 1;
+                assert!(returned <= MAX_MOUTH - BANK_Y + FLAT_LEGS as i32 * FLIGHT);
+            }
+        }
+        assert_eq!(returned, MAX_MOUTH - BANK_Y + FLAT_LEGS as i32 * FLIGHT);
     }
 
     #[test]

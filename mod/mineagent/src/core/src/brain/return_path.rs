@@ -7,6 +7,11 @@ use crate::snapshot::Snapshot;
 use std::collections::{BTreeSet, VecDeque};
 
 pub(super) const CAPACITY: usize = 128;
+// Store the maximum lateral probe separately from the vertical budget.
+// Increasing CAPACITY itself would raise the permitted mouth by the same
+// number of blocks and recreate the shortfall.
+const SURFACE_CAPACITY: usize = CAPACITY
+    + crate::progression::deep_meal::FLAT_LEGS as usize * crate::progression::deep_meal::FLIGHT as usize;
 const LEG: usize = 24;
 const SEGMENTS: usize = 4;
 const MIN_FLIGHT: i32 = 3;
@@ -23,6 +28,7 @@ pub(super) struct ReturnPath {
     tick: u64,
     last_ground: Option<u64>,
     trail: VecDeque<BlockPos>,
+    surface_mouth: Option<BlockPos>,
     stairs: VecDeque<VecDeque<BlockPos>>,
     // Preserve individual confirmed landings even when a side trip,
     // reverse climb or workstation interrupts an otherwise useful gallery.
@@ -69,6 +75,16 @@ fn reverse_kind(from: BlockPos, to: BlockPos) -> Option<MoveKind> {
 }
 
 impl ReturnPath {
+    pub(super) fn reserve_probe(&mut self, mouth: BlockPos) {
+        if self.trail.back() == Some(&mouth) {
+            self.surface_mouth = Some(mouth);
+        }
+    }
+
+    pub(super) fn from_surface_probe(&self) -> bool {
+        self.surface_mouth.is_some()
+    }
+
     /// Call every campaign tick. Only a mining leg may extend the trail.
     /// Short airborne intervals during ordinary descents have no confirmed
     /// tread. Never invent one by interpolating between observations.
@@ -78,6 +94,7 @@ impl ReturnPath {
             || s.vehicle_id.is_some()
         {
             self.trail.clear();
+            self.surface_mouth = None;
             self.stairs.clear();
             self.footprint.clear();
             self.egress.clear();
@@ -109,6 +126,7 @@ impl ReturnPath {
             if self.last_ground.is_none_or(|t| s.tick.saturating_sub(t) > 20)
                 || self.trail.back().is_none_or(|&old| reverse_kind(p, old).is_none())
             {
+                self.surface_mouth = None;
                 // An ore pocket, workstation or tool change can move the
                 // player off the last tread. Preserve a substantial stair
                 // independently. Never infer an edge across that gap.
@@ -119,7 +137,15 @@ impl ReturnPath {
                     self.trail.clear();
                 }
             }
-            if self.trail.len() == CAPACITY { self.trail.pop_front(); }
+            // History preceding the mouth can expire normally. Only
+            // extend the deque when the next eviction would lose the
+            // confirmed mouth itself. A longer detour still has a hard cap.
+            if self.trail.len() >= CAPACITY {
+                if self.trail.len() >= SURFACE_CAPACITY { self.surface_mouth = None; }
+                if self.trail.front().copied() != self.surface_mouth {
+                    while self.trail.len() >= CAPACITY { self.trail.pop_front(); }
+                }
+            }
             self.trail.push_back(p);
         }
         self.last_ground = Some(s.tick);
@@ -825,6 +851,26 @@ mod tests {
         s.entities.resize(32, s.entities[0].clone());
         assert!(exposed(&s, &w, p));
         assert_eq!(w.1.get(), 64);
+    }
+
+    #[test]
+    fn surface_reserve_is_finite_and_requires_an_observed_mouth() {
+        let w = GridWorld::flat();
+        let top = BlockPos::new(0, 64, 0);
+        let mut s = Sim::new(w.clone(), top.bottom_center()).snapshot();
+        let mut path = ReturnPath::default();
+        path.reserve_probe(top);
+        assert!(!path.from_surface_probe());
+        for n in -6..SURFACE_CAPACITY as i32 {
+            record(&mut path, &mut s, &w, top.offset(n, 0, 0));
+            if n == 0 { path.reserve_probe(top); }
+            assert!(path.trail.len() <= SURFACE_CAPACITY);
+        }
+        assert_eq!(path.trail.front(), Some(&top));
+        assert_eq!(path.trail.len(), SURFACE_CAPACITY);
+        record(&mut path, &mut s, &w, top.offset(SURFACE_CAPACITY as i32, 0, 0));
+        assert!(!path.from_surface_probe());
+        assert_eq!(path.trail.len(), CAPACITY);
     }
 
     #[test]
