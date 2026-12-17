@@ -123,7 +123,11 @@ class OpportunityRecorder:
         self.pool = pool
         self.samples = []
         self.pending = None
-        self.remaining = {'approach':80,'landing':120,'perch':160}
+        # A long landing can last the full 400 ticks. Previously all 120
+        # reads ran out before the last blast. Share the original 360-read
+        # ceiling, reserving at least 80 readings for the first perch.
+        self.remaining = {'approach':80,'landing':200,'perch':160}
+        self.remaining_total = 360
         self.next_read = 0.
         self.perched = self.closed = False
         self.failures = 0
@@ -168,7 +172,7 @@ class OpportunityRecorder:
                 return
             group = {2:'approach',3:'landing'}.get(phase,'perch')
             now = time.monotonic()
-            if not self.remaining[group] or now < self.next_read or not boss.get('id'):
+            if not self.remaining_total or not self.remaining[group] or now < self.next_read or not boss.get('id'):
                 return
             player = status['player']
             row = dict(requestTick=tick,phase=phase,boss=boss['id'],bossHP=boss.get('health'),
@@ -177,6 +181,7 @@ class OpportunityRecorder:
                        selectedSlot=status['selected']-1,heldBed=(status.get('held') or {}).get('item')=='minecraft:white_bed',
                        aimedBlock=(status.get('target') or {}).get('pos'),observedBeds=beds)
             self.remaining[group] -= 1
+            self.remaining_total -= 1
             self.next_read = now + (.24 if phase==2 else .1)
             self.pending = (row,
                 self.pool.submit(call,'world.get_nearby_entities',radius=128,typeContains='ender_dragon',

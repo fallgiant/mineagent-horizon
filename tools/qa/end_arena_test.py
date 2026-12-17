@@ -331,6 +331,15 @@ class Capture(unittest.TestCase):
         self.assertEqual(arena.classify(trace, {'dragonCycle': {'confirmed': 1}}, 5, []),
                          'observation_gap')
 
+    def test_long_landing_keeps_late_contact_samples_within_total_budget(self):
+        with patch.object(arena.time, 'monotonic', side_effect=range(2000)):
+            for tick,phase in enumerate([2]*100 + [3]*200 + [6]*200):
+                self.rec.observe(self.frame(tick,phase), [], self.rec.ready())
+        rows = self.rec.report()['samples']
+        self.assertEqual([sum(s['phase']==p for s in rows) for p in (2,3,6)], [80,200,80])
+        self.assertEqual(self.pool.submit.call_count, 2*360)
+        self.assertIn('wing2',rows[279]['contactParts'])
+
     def test_preserves_witness_and_caps(self):
         with patch.object(arena.time,'monotonic',side_effect=range(2000)):
             for tick in range(500):
