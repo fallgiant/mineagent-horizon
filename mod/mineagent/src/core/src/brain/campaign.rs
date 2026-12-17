@@ -6,6 +6,9 @@ mod stronghold;
 #[cfg(test)]
 #[path = "ignition_replay.rs"]
 mod ignition_replay;
+#[cfg(test)]
+#[path = "shore_replay.rs"]
+mod shore_replay;
 #[path = "vertical.rs"]
 mod vertical;
 #[path = "detour.rs"]
@@ -2900,7 +2903,24 @@ impl Brain {
                 .as_ref()
                 .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
                 .map(|(_, p)| *p);
-            if seek_bank
+            // A vertical descent consumes the floor of its own mouth.
+            // Surfacing on a lower riverbank does not cross the saved Y.
+            // Retire that marker only for a verified dry surface walk,
+            // never on missing chunk data or a merely higher landing.
+            if seek_bank && fresh_scout && c.stationary_surveys >= 2
+                && stage.b("explore") != Some(false)
+                && exit.is_none_or(|mouth| w.block(mouth.down()).is_some_and(|b| b.is_air())
+                    && (2..=7).all(|y| w.block(origin.offset(0,y,0)).is_some_and(|b| b.is_air())))
+                && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
+                && let Some(last) = moves.last()
+            {
+                if exit.is_some() { c.stair_exit = None; }
+                c.remember_surface(origin, s.tick);
+                c.remember_surface(last.to, s.tick);
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "leave_bank_pocket";
+            } else if seek_bank
                 && c.stationary_surveys < 2
                 && let Some(p) = crate::speedcast::Speedcast::mining_bank_for(s,w,
                     fresh_scout && stage.s("goal") == Some("credits") && stage.b("fastStart") == Some(true)
@@ -3033,9 +3053,8 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "surface_forage";
-            } else if (food_search && c.stationary_surveys >= 1
-                || seek_bank && fresh_scout && c.stationary_surveys >= 2)
-                && exit.is_none() && stage.b("explore") != Some(false)
+            } else if food_search && exit.is_none() && c.stationary_surveys >= 1
+                && stage.b("explore") != Some(false)
                 && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
                 && let Some(last) = moves.last()
             {
@@ -3045,7 +3064,7 @@ impl Brain {
                 c.remember_surface(last.to, s.tick);
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
-                strategy = if food_search { "leave_forage_pocket" } else { "leave_bank_pocket" };
+                strategy = "leave_forage_pocket";
             } else if let Some(p) = (food_search || barren || bank_search || seek_bank)
                 .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
