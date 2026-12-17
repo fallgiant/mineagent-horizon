@@ -29,7 +29,8 @@ from rest_lab import audit, emit
 from retreat_meal_lab import ORIGIN, PEN, run
 
 END = [X+26, Y, Z]
-SPAWN = [X+6.5, Y, Z+9.5]
+# The walker must intercept the route within the seven-block defense radius.
+SPAWN = [X+9.5, Y, Z+6.5]
 WEAPON = {"chest": "stone_axe", "full": "iron_sword"}
 POLICY = dict(stages=[dict(goal="route", waypoints=[dict(zip("xyz", END))],
                            allowBreak=False, allowPlace=False, explore=False)],

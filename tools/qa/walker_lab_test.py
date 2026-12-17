@@ -16,7 +16,7 @@ def fixture(case="chest"):
         mob = i <= 10
         rows.append(dict(tick=50+i*10, cursor=40+(i>=4)+(i>=7)+dead+(i==19),
                          pos=[w.X+.5+x,w.Y,w.Z+.5+z], hp=20, held=weapon,
-                         mob=7 if mob else None, mobPos=[w.X+6.5,w.Y,w.Z+9.5-min(i,4)] if mob else None,
+                         mob=7 if mob else None, mobPos=[w.SPAWN[0],w.Y,w.SPAWN[2]-min(i,4)] if mob else None,
                          mobHP=(20 if i<4 else 11 if i<7 else 2 if i<9 else 0) if mob else None,
                          navigation="moving", combat="attack" if fighting else "idle",
                          active=0<i<19, complete=i==19, phase="completed" if i==19 else "travel",
