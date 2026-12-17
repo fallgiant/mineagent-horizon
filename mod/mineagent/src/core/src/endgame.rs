@@ -4,6 +4,7 @@ mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
+mod gallery;
 pub(crate) use fortress::outbound_leg;
 mod food_return;
 pub(crate) mod ocean;
@@ -913,6 +914,7 @@ pub struct Endgame {
     sight_survey: bool,
     sight_corridor: bool,
     room_branches: Vec<BlockPos>,
+    gallery: gallery::Trail,
     roof_edge: Option<(u64, crate::path::Move)>,
     roof_steps: u8,
     room_steps: Vec<BlockPos>,
@@ -2041,6 +2043,11 @@ impl Endgame {
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         self.cycle.observe(s, w);
+        if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") {
+            self.gallery = Default::default();
+        } else if self.sight_corridor {
+            self.gallery.observe(s, w);
+        }
         if self.rearm.observe(s,w) {
             // Never carry a partially executed cut or its spent latch across dimensions.
             self.clearance = Default::default();
@@ -3154,6 +3161,10 @@ impl Endgame {
                 return Some(step);
             }
         }
+        if self.sight_corridor && let Some(step) = self.gallery.back(s, w) {
+            self.visit(f);
+            return Some(step);
+        }
         let anchor = anchor?;
         // Never resume blind descent through a discovered structure.
         if self.sight_corridor
@@ -3452,6 +3463,7 @@ impl Endgame {
             self.sight_survey = true;
             self.sight_corridor = false;
             self.doors = Default::default();
+            self.gallery = Default::default();
             self.room_target = None;
             self.room_steps.clear();
             self.room_branches.clear();
