@@ -5,6 +5,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Watch {
     window: Option<(u64, u64)>,
+    focus: Option<i32>,
+    overloaded_until: u64,
 }
 
 fn rim(s: &Snapshot, w: &dyn BlockView) -> bool {
@@ -90,6 +92,49 @@ fn approach(s: &Snapshot, w: &dyn BlockView) -> bool {
     masonry >= 4
 }
 
+// Match the pinned client's sweep_damage box and three-block player
+// radius. This ranks targets only; the normal charged, grounded sword
+// swing still needs an unobstructed ray inside the actual melee reach.
+fn sweep_neighbors(s: &Snapshot, target: &EntityInfo) -> Option<usize> {
+    let box_ = target.aabb();
+    let pad = Vec3::new(1., 0.25, 1.);
+    let area = crate::geom::Aabb::new(box_.min.sub(pad), box_.max.add(pad));
+    let mut count = 0;
+    for other in &s.entities {
+        if other.id == target.id
+            || !other.alive
+            || other.health.is_some_and(|hp| hp <= 0.)
+            || other.pos.distance_sqr(s.pos) >= 9.
+            || !area.intersects(&other.aabb())
+            || matches!(other.short_kind(), "item" | "experience_orb")
+        {
+            continue;
+        }
+        if other.short_kind() != "silverfish" || !s.automatic_threat(other) {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+fn swarm_ready(s: &Snapshot, w: &dyn BlockView) -> bool {
+    inventory::armor_total(s) >= 15
+        && s.food >= 15
+        && (36..=39).all(|slot| {
+            s.item(slot).is_some_and(|item| {
+                inventory::armor_slot(&item.id) == Some(slot)
+                    && item.durability_left().is_none_or(|d| d > 4)
+            })
+        })
+        && best_weapon_for(s, |id| {
+            id.ends_with("_sword") && inventory::attack_damage(id) >= 6.
+        })
+        .and_then(|i| s.item(i))
+        .is_some_and(|item| item.durability_left().is_none_or(|d| d >= 10))
+        && approach(s, w)
+}
+
 impl Watch {
     pub(super) fn guard(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
         if !s.integrated
@@ -116,8 +161,7 @@ impl Watch {
             return None;
         }
         let mut group = 0;
-        let mut nearest = None;
-        let mut distance = 5.5 * 5.5;
+        let mut options = Vec::with_capacity(4);
         for e in &s.entities {
             if e.is_player || e.short_kind() == "player" {
                 return None;
@@ -139,18 +183,54 @@ impl Watch {
                 continue;
             }
             group += 1;
-            if group > 2 || !s.automatic_threat(e) || !d.is_finite() || e.fuse_lit {
+            if group > 4 {
+                // A fifth threat drifting around the boundary must not
+                // switch between a chase and a stand every other tick.
+                self.overloaded_until = s.tick.saturating_add(40);
+                self.focus = None;
                 return None;
             }
-            if d < distance
+            if !s.automatic_threat(e) || !d.is_finite() || e.fuse_lit {
+                return None;
+            }
+            if d < 5.5 * 5.5
                 && (s.pos.y - e.pos.y).abs() <= 2.
                 && line_of_sight(w, s.eye(), e.aabb().center())
             {
-                distance = d;
-                nearest = Some(e.id);
+                options.push((e, d));
             }
         }
-        let id = nearest?;
+        if s.tick < self.overloaded_until || group > 2 && !swarm_ready(s, w) {
+            return None;
+        }
+        let reach = if s.entity_reach > 0. {
+            s.entity_reach
+        } else {
+            3.
+        };
+        let focus = self
+            .window
+            .filter(|&(_, last)| s.tick.checked_sub(last).is_some_and(|dt| dt <= 10))
+            .and(self.focus);
+        let (_, _, _, _, _, id) = options
+            .into_iter()
+            .filter_map(|(e, d)| {
+                let others = sweep_neighbors(s, e)?;
+                let contact = e.aabb().distance_sqr(s.eye()) <= reach * reach
+                    && clear_entity_ray(s, e.id, e.aabb().center());
+                // Finish a wounded attacker, then hold a reachable focus.
+                // Select a clustered primary when acquiring a fresh target.
+                Some((
+                    !contact,
+                    !(contact && e.health.is_some_and(|hp| hp <= 5.5)),
+                    !(contact && focus == Some(e.id)),
+                    std::cmp::Reverse(if contact { others } else { 0 }),
+                    (d * 100.) as u32,
+                    e.id,
+                ))
+            })
+            .min()?;
+        self.focus = Some(id);
         // Swapping nearest targets does not restart a stalled exchange.
         // Require a quiet interval before engaging another wave.
         let now = s.tick;
@@ -313,6 +393,111 @@ mod tests {
     }
 
     #[test]
+    fn crowded_handoff_stays_on_dry_floor_and_prefers_a_sweep() {
+        let (mut c, mut s, w) = aisle();
+        s.entities.push(EntityInfo {
+            id: 19,
+            ..s.entities[0].clone()
+        });
+        for (e, z) in s.entities.iter_mut().zip([3.49, 4.8, 5.2]) {
+            e.pos = s.pos.add(Vec3::new(0., 0., z));
+        }
+        assert!(c.prepare_defense(&s, &w, 9.));
+        let swap = c.tick(&s, &w, &Solo).unwrap();
+        assert_eq!(swap.select, Some(4));
+        assert!(swap.sneak && !swap.moving() && !swap.use_hold);
+        s.selected = 4;
+        // The fresh cluster is farther than the isolated attacker.
+        // Neither can be reached through another mob.
+        s.entities[0].pos = s.pos.add(Vec3::new(0., 0., -1.2));
+        s.entities[0].alive = false;
+        s.entities[1].pos = s.pos.add(Vec3::new(0., 0., 1.55));
+        s.entities[2].pos = s.pos.add(Vec3::new(0.85, 0., 1.55));
+        s.entities.push(EntityInfo {
+            id: 20,
+            alive: true,
+            ..s.entities[0].clone()
+        });
+        let mut struck = false;
+        for _ in 0..20 {
+            s.tick += 1;
+            s.millis += 50;
+            assert!(c.prepare_defense(&s, &w, 9.));
+            let input = c.tick(&s, &w, &Solo).unwrap();
+            assert_eq!(c.target_id, Some(18));
+            assert!(!input.moving() && !input.jump && !input.sprint && input.sneak);
+            if input.attack_click {
+                struck = true;
+                break;
+            }
+        }
+        assert!(struck);
+        // A shifting nearest and a reordered observation don't take the
+        // focus away while the charged strike is still possible.
+        s.entities[2].pos = s.pos.add(Vec3::new(0.85, 0., 1.1));
+        s.entities.swap(1, 2);
+        s.tick += 1;
+        assert!(c.prepare_defense(&s, &w, 9.));
+        assert_eq!(c.survival.walker_this_tick(&s), Some(18));
+        s.entities[1].health = Some(2.);
+        s.tick += 1;
+        assert!(c.prepare_defense(&s, &w, 9.));
+        assert_eq!(c.survival.walker_this_tick(&s), Some(19));
+    }
+
+    #[test]
+    fn overload_needs_a_quiet_interval_and_swarm_requires_a_strong_sword() {
+        for case in ["four", "five", "axe", "worn", "food", "friendly"] {
+            let (mut c, mut s, w) = aisle();
+            for id in [19, 20] {
+                s.entities.push(EntityInfo {
+                    id,
+                    pos: s.pos.add(Vec3::new(0., 0., 4.)),
+                    ..s.entities[0].clone()
+                });
+            }
+            match case {
+                "five" => s.entities.push(EntityInfo {
+                    id: 21,
+                    ..s.entities[3].clone()
+                }),
+                "axe" => s.inventory[4] = Some(Item::new("diamond_axe", 1)),
+                "worn" => {
+                    let sword = s.inventory[4].as_mut().unwrap();
+                    sword.max_damage = 250;
+                    sword.damage = 246;
+                }
+                "food" => s.food = 13,
+                "friendly" => s.entities.push(EntityInfo {
+                    id: 21,
+                    kind: "minecraft:cow".into(),
+                    hostile: false,
+                    pos: s.pos.add(Vec3::new(0., 0., 0.5)),
+                    height: 1.4,
+                    width: 0.9,
+                    alive: true,
+                    ..Default::default()
+                }),
+                _ => {}
+            }
+            if case == "friendly" {
+                assert!(sweep_neighbors(&s, &s.entities[0]).is_none());
+                continue;
+            }
+            assert_eq!(c.prepare_defense(&s, &w, 9.), case == "four", "{case}");
+            if case == "five" {
+                s.tick += 39;
+                assert!(!c.prepare_defense(&s, &w, 9.));
+                s.entities.pop();
+                s.tick += 1;
+                assert!(!c.prepare_defense(&s, &w, 9.));
+                s.tick += 40;
+                assert!(c.prepare_defense(&s, &w, 9.));
+            }
+        }
+    }
+
+    #[test]
     fn weak_kit_or_unsafe_approach_keeps_normal_escape_priority() {
         for case in [
             "floor", "wet", "edge", "burn", "airborne", "moving", "crowd", "armor", "named",
@@ -327,10 +512,14 @@ mod tests {
                 "burn" => w.set(p.offset(1, -1, 0), "lava"),
                 "airborne" => s.on_ground = false,
                 "moving" => s.vel.x = 0.3,
-                "crowd" => s.entities.push(EntityInfo {
-                    id: 19,
-                    ..s.entities[0].clone()
-                }),
+                "crowd" => {
+                    for id in 19..=21 {
+                        s.entities.push(EntityInfo {
+                            id,
+                            ..s.entities[0].clone()
+                        })
+                    }
+                }
                 "armor" => s.inventory[38] = None,
                 "named" => s.entities[0].custom_named = true,
                 _ => s.entities[1].kind = "minecraft:creeper".into(),
