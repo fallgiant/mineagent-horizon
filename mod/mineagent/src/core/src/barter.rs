@@ -250,17 +250,28 @@ fn pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<BlockPos> {
     {
         return None;
     }
+    let reachable = |x, z| {
+        let p = at.offset(x, 0, z);
+        let d = p.bottom_center().sub(drop);
+        (p != s.feet() && d.x.abs() <= 1.15 && d.z.abs() <= 1.15 && lane(s, w, p.bottom_center()))
+            .then_some(p)
+    };
+    // Pickup reach is an expanded box. Only try its corners if all
+    // direct stances failed and the drop itself is on a stable floor.
     [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
         .into_iter()
-        .map(|(x, z)| at.offset(x, 0, z))
-        .filter(|p| {
-            let d = p.bottom_center().sub(drop);
-            *p != s.feet()
-                && d.x.abs() <= 1.15
-                && d.z.abs() <= 1.15
-                && lane(s, w, p.bottom_center())
-        })
+        .filter_map(|(x, z)| reachable(x, z))
         .min_by_key(|p| (p.dist_sqr(at), p.dist_sqr(s.feet())))
+        .or_else(|| {
+            let floor = w.block(at.down())?;
+            if floor.fluid != Fluid::None || floor.falls || !floor.full() || !floor.standable() {
+                return None;
+            }
+            [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+                .into_iter()
+                .filter_map(|(x, z)| reachable(x, z))
+                .min_by_key(|p| p.dist_sqr(s.feet()))
+        })
 }
 
 // A clear center ray can skim the corner of a buttress. Check the
@@ -715,6 +726,29 @@ mod tests {
         assert_eq!(pickup(&s, &w, edge), None);
         w.set(BlockPos::new(3, 64, 0), "lava");
         assert_eq!(pickup(&s, &w, edge), None);
+    }
+
+    #[test]
+    fn diagonal_recovery_keeps_a_dry_lane_and_requires_box_overlap() {
+        for x in [-1, 1] {
+            for z in [-1, 1] {
+                let (s, mut w, _) = scene();
+                let at = BlockPos::new(3 * x, 64, 3 * z);
+                let item = at.bottom_center();
+                let corner = at.offset(-x, 0, -z);
+                for (dx, dz) in [(1, 0), (0, 1), (1, -1), (-1, 1)] {
+                    w.set(at.offset(dx * x, -1, dz * z), "lava");
+                }
+                assert_eq!(pickup(&s, &w, item), Some(corner));
+                let far = item.add(Vec3::new(0.3 * x as f64, 0., 0.));
+                assert_eq!(pickup(&s, &w, far), None);
+                w.set(at.down(), "lava");
+                assert_eq!(pickup(&s, &w, item), None);
+                w.set(at.down(), "stone");
+                w.set(corner.up(), "stone");
+                assert_eq!(pickup(&s, &w, item), None);
+            }
+        }
     }
 
     #[test]
