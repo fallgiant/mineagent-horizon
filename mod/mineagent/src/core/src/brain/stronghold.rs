@@ -7,6 +7,8 @@ pub(super) struct Travel {
     target: Option<(f64, f64)>,
     active: Option<Leg>,
     blocked: VecDeque<BlockPos>,
+    ravine: Option<(BlockPos, u64)>,
+    next_probe: u64,
 }
 struct Leg {
     waypoint: BlockPos,
@@ -56,6 +58,52 @@ fn opening(w: &dyn BlockView, pos: Vec3, dir: Vec3, length: f64) -> Option<i32> 
 }
 
 impl Travel {
+    // Long XZ legs can be planned before the far terrain is loaded. The
+    // navigator can also approach a ravine outside the original bearing.
+    // Inspect its actual upcoming treads, never the entire loaded world.
+    pub(super) fn avoid_drop(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        moves: &[crate::path::Move],
+    ) -> bool {
+        let (Some((x, z)), Some(_)) = (self.target, &self.active) else {
+            return false;
+        };
+        if s.tick < self.next_probe
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.vehicle.is_some()
+            || s.dead
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+        {
+            return false;
+        }
+        let start = s.feet();
+        let Some(drop) = moves.iter().take(8).find(|m| {
+            m.kind == crate::path::MoveKind::Fall && m.from.y - m.to.y >= 3 && m.to.y <= start.y - 3
+        }) else {
+            return false;
+        };
+        let delta = Vec3::new(x - s.pos.x, 0., z - s.pos.z);
+        let len = delta.length();
+        // Leave water crossings to the boat and swimming controllers.
+        if len <= 24. || !footing(w, drop.to) || !footing(w, start) {
+            return false;
+        }
+        self.next_probe = s.tick.saturating_add(24);
+        if self.detour(s, w, delta.normalize(), len, Some(8)).is_none() {
+            return false;
+        }
+        // Keep the observation for one handoff. The actual dry path must be
+        // checked again after any residual movement and the new observation.
+        self.ravine = Some((start, s.tick));
+        true
+    }
+
     pub(super) fn prepare(
         &mut self,
         s: &Snapshot,
@@ -96,9 +144,17 @@ impl Travel {
         let mut waypoint = expected.block();
         let blocked = self.blocked.iter().any(|&p| distance(s, p) < 4.);
         let dir = delta.normalize();
-        let gap = (!blocked && s.on_ground && !s.in_water && len > 16. && footing(w, s.feet()))
-            .then(|| opening(w, s.pos, dir, len))
-            .flatten();
+        let local = self
+            .ravine
+            .take()
+            .is_some_and(|(p, t)| s.tick.saturating_sub(t) < 24 && s.feet().dist_sqr(p) <= 9);
+        let gap = if local {
+            Some(8)
+        } else {
+            (!blocked && s.on_ground && !s.in_water && len > 16. && footing(w, s.feet()))
+                .then(|| opening(w, s.pos, dir, len))
+                .flatten()
+        };
         // A gap on the bearing does not prove the navigator would enter it.
         // Only redirect with a verified alternate. Otherwise leave its normal
         // water, parkour and terrain policy intact.
@@ -282,6 +338,83 @@ mod tests {
             Some(44)
         );
         assert_eq!(pos_arg(&launch(&sim)), Some(BlockPos::new(12, 64, 0)));
+    }
+
+    #[test]
+    fn solved_leg_rechecks_freshly_loaded_fall_with_dry_shoulder() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = trench(0, false);
+            let s = sim.snapshot();
+            let start = s.feet();
+            let point = |n: i32| start.offset(dx * n, 0, dz * n);
+            let dest = point(300).center();
+            let report = Json::obj().with("target", vec![dest.x, dest.z]);
+            let mut args = Json::obj()
+                .with("x", point(128).center().x)
+                .with("z", point(128).center().z);
+            let mut travel = Travel::default();
+            sim.world.limit = 3;
+            assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+            assert!(args.get("y").is_none());
+            sim.world.limit = 160;
+            // The last four blocks of this stair are outside the old
+            // terrain cache. Three-block drops are individually survivable.
+            for n in 4..=8 {
+                for d in 1..=3 * (n - 3) {
+                    sim.world.set(point(n).offset(0, -d, 0), "air");
+                }
+            }
+            let drop = crate::path::Move {
+                from: point(3),
+                to: point(4).offset(0, -3, 0),
+                kind: crate::path::MoveKind::Fall,
+                cost: 1.,
+                breaks: vec![],
+                place: None,
+                sprint: false,
+            };
+            assert!(travel.avoid_drop(&s, &sim.world, &[drop]));
+            assert!(travel.finish(&s, false));
+            assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+            let q = pos_arg(&args).unwrap();
+            assert_eq!(q.y, start.y);
+            assert!(dx * (q.x - start.x) + dz * (q.z - start.z) > 0);
+            assert!((dx * (q.z - start.z) - dz * (q.x - start.x)).abs() >= 3);
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert_eq!(args.i("maxFall"), Some(1));
+        }
+    }
+
+    #[test]
+    fn no_interruption_without_dry_landings_or_fresh_solution() {
+        let mut sim = trench(0, false);
+        let s = sim.snapshot();
+        let mut travel = Travel::default();
+        let report = Json::obj().with("target", vec![300.5, 0.5]);
+        let mut args = Json::obj().with("x", 128.5).with("z", 0.5);
+        let mut drop = crate::path::Move {
+            from: s.feet(),
+            to: s.feet().offset(1, -3, 0),
+            kind: crate::path::MoveKind::Fall,
+            cost: 1.,
+            breaks: vec![],
+            place: None,
+            sprint: false,
+        };
+        for dy in 1..=3 {
+            sim.world.set(s.feet().offset(1, -dy, 0), "air");
+        }
+        assert!(!travel.avoid_drop(&s, &sim.world, std::slice::from_ref(&drop)));
+        assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+        sim.world.set(drop.to, "water");
+        assert!(!travel.avoid_drop(&s, &sim.world, std::slice::from_ref(&drop)));
+        sim.world.set(drop.to, "air");
+        drop.to = drop.to.up();
+        assert!(!travel.avoid_drop(&s, &sim.world, std::slice::from_ref(&drop)));
+        sim.world.limit = 3;
+        drop.to = drop.to.down();
+        assert!(!travel.avoid_drop(&s, &sim.world, &[drop]));
     }
 
     #[test]

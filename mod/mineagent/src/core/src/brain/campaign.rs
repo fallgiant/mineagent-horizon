@@ -1306,6 +1306,12 @@ impl Brain {
                 c.travel.finish(s,false);
                 c.phase = "shoreline";
                 c.next = s.millis;
+            } else if c.travel.avoid_drop(s,w,self.nav.moves.get(self.nav.index..).unwrap_or_default()) {
+                self.nav.stop();
+                self.nav_task = None;
+                c.travel.finish(s,false);
+                c.phase = "replanning";
+                c.next = s.millis;
             }
         }
         // A rejected pinned tree must never turn into an area search.
