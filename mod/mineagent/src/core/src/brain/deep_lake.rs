@@ -13,6 +13,9 @@ const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 // Twelve distinct conventional surveys cover at least a dozen different
 // banks. Do not charge retries from one cell or the optional speedcast legs.
 const MISSES: usize = 12;
+// Prove that a proposed surface stair can continue beyond its first
+// handoff. Commit only the first flight, then recheck live terrain.
+const OPENING_DEPTH: i32 = 2 * FLIGHT;
 const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
 
 #[derive(Default)]
@@ -228,6 +231,7 @@ impl Probe {
         } else {
             FLIGHT
         };
+        let preview = if opening { OPENING_DEPTH } else { length };
         let mut best = Vec::new();
         // Keep a successful heading across campaign handoffs. Turning on
         // every four-step segment soon runs the probe into its own stair.
@@ -245,7 +249,7 @@ impl Probe {
             let (dx, dz) = AXES[(bearing + k) % 4];
             let mut moves = Vec::new();
             let mut from = start;
-            for _ in 0..length {
+            for _ in 0..preview {
                 let to = from.offset(dx, if descending { -1 } else { 0 }, dz);
                 if self.columns.iter().any(|p| p.x == to.x && p.z == to.z)
                     || !w.block(to.down()).is_some_and(|b| {
@@ -286,12 +290,12 @@ impl Probe {
             if moves.len() > best.len() {
                 best = moves;
             }
-            if best.len() == length as usize {
+            if best.len() == preview as usize {
                 break;
             }
         }
-        if opening && best.len() < FLIGHT as usize {
-            // No safe first flight. Spend no cuts here and try a different
+        if opening && best.len() < preview as usize {
+            // No safe continuation. Spend no cuts here and try a different
             // area instead of retrying this mouth after every handoff.
             self.mouth = None;
             self.columns.clear();
@@ -299,6 +303,7 @@ impl Probe {
             self.done = self.rejected.len() >= 8;
             return None;
         }
+        best.truncate(length as usize);
         self.end = Some(best.last()?.to);
         self.columns.extend(best.iter().map(|m| m.to));
         self.legs += 1;
@@ -339,7 +344,22 @@ fn cuts(
             continue;
         }
         let collar = mouth.is_some_and(|m| p.y >= m.y - 4 && p.y <= m.y && m.dist_sqr(p) <= 32);
-        let soil = collar && matches!(b.id.as_str(), "grass_block" | "dirt" | "coarse_dirt");
+        // Hills can carry a deeper soil layer. Keep the original exposed
+        // collar narrow; below it only accept buried, solid ordinary dirt.
+        let soil = collar && matches!(b.id.as_str(), "grass_block" | "dirt" | "coarse_dirt")
+            || matches!(b.id.as_str(), "dirt" | "coarse_dirt")
+                && mouth.is_some_and(|m| {
+                    p.y >= m.y - OPENING_DEPTH
+                        && p.y < m.y
+                        && m.dist_sqr(p) <= 2 * OPENING_DEPTH * OPENING_DEPTH
+                })
+                && w.block(p.up()).is_some_and(|roof| {
+                    roof.full()
+                        && roof.standable()
+                        && !roof.falls
+                        && !roof.avoid_break
+                        && roof.fluid == Fluid::None
+                });
         let exposed = w.block(p.up())?.is_air() && w.block(p.up().up())?.is_air();
         if b.avoid_break
             || (!soil
@@ -472,6 +492,78 @@ mod tests {
         }
         assert_eq!(s.feet().y, BANK_Y);
         assert_eq!(p.legs, 30);
+    }
+
+    #[test]
+    fn partial_obsidian_skips_a_shallow_dead_end_without_spending_a_probe() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        s.inventory[4] = Some(crate::snapshot::Item::new("obsidian", 3));
+        let trail = ReturnPath::default();
+        let start = s.feet();
+        for (x, z) in AXES {
+            w.set(start.offset(6 * x, -6, 6 * z), "lava");
+        }
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!((p.legs, p.misses(), p.rejected.len()), (0, MISSES, 1));
+        assert!(p.untried() && p.columns.is_empty() && p.mouth.is_none());
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(p.rejected.len(), 1);
+        s.pos = start.offset(24, 0, 0).bottom_center();
+        let moves = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_eq!(moves.len(), FLIGHT as usize);
+        assert_eq!(p.columns.len(), 1 + FLIGHT as usize);
+        assert_eq!(s.count("obsidian"), 3);
+    }
+
+    #[test]
+    fn surface_probe_uses_a_covered_soil_seam_to_avoid_a_shallow_dead_end() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        let start = s.feet();
+        // First bearing looks fine for five steps but runs into a void.
+        w.set(start.offset(6, -7, 0), "air");
+        for z in 1..=8 {
+            for y in -6..0 {
+                w.set(start.offset(0, y, z), "dirt");
+            }
+        }
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        let first = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_eq!(first.last().unwrap().to, start.offset(0, -4, 4));
+        for m in first {
+            for block in m.breaks {
+                w.set(block, "air");
+            }
+            s.pos = m.to.bottom_center();
+            s.tick += 8;
+            trail.observe(&s, &w, true);
+        }
+        let second = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_eq!(second.last().unwrap().to, start.offset(0, -8, 8));
+        assert!(second[0].breaks.contains(&start.offset(0, -5, 5)));
+    }
+
+    #[test]
+    fn surface_probe_rechecks_the_second_flight_when_ground_changes() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        let first = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        for m in first {
+            for block in m.breaks {
+                w.set(block, "air");
+            }
+            s.pos = m.to.bottom_center();
+            s.tick += 8;
+            trail.observe(&s, &w, true);
+        }
+        for (x, z) in AXES {
+            if x != -1 {
+                w.set(s.feet().offset(x, -2, z), "lava");
+            }
+        }
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(p.legs, 1);
     }
 
     #[test]
