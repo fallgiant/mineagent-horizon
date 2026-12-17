@@ -116,6 +116,7 @@ pub struct Boat {
     // A one-shot extension after surface arrival, never a replacement for the solution.
     dock: Option<(Vec3, u64)>,
     dock_checked: bool,
+    wade: Option<(BlockPos, BlockPos)>,
     phase: Phase,
     coast: Option<(BlockPos, Vec3, u64)>,
     lookout: Option<(BlockPos, Vec3, u64)>,
@@ -249,6 +250,58 @@ fn clear_pool(s: &Snapshot, w: &dyn BlockView, pos: Vec3, y: i32) -> bool {
                 swim_surface(w, q) && swimmable(w, q.down())
             })
         })
+}
+
+// A rider standing on the hull above a shallow shelf has no dry
+// pathfinding origin. Cross only a short apron of still water over
+// supported footing, with dry space to continue inland. Recheck the
+// entire swept player width, including any fractional dismount offset.
+fn wade_lane(s: &Snapshot, w: &dyn BlockView, from: BlockPos, bank: BlockPos) -> bool {
+    let at = bank.bottom_center();
+    let dx = (bank.x - from.x).signum();
+    let dz = (bank.z - from.z).signum();
+    if s.eye_in_water || s.in_lava || s.on_fire || s.air < 180 || s.health < 12.
+        || s.hurt_time > 0 || s.damage_taken > 0. || hazard(s, s.pos) || hazard(s, at)
+        || (s.pos.y - at.y).abs() > 1.1 || s.pos.sub(at).horizontal_length() > 4.
+        || !pickup_support(w, at) || !dry(w, bank.offset(dx, 0, dz))
+    {
+        return false;
+    }
+    for x in (s.pos.x.min(at.x) - 0.31).floor() as i32..=(s.pos.x.max(at.x) + 0.31).floor() as i32 {
+        for z in (s.pos.z.min(at.z) - 0.31).floor() as i32..=(s.pos.z.max(at.z) + 0.31).floor() as i32 {
+            let p = BlockPos::new(x, bank.y, z);
+            let start_row = (x - from.x) * dx + (z - from.z) * dz <= 0;
+            if w.block(p.up().up()).is_none_or(|b| !b.is_air())
+                || !(dry(w, p) || swim_surface(w, p.down())
+                    && (supported(w, p.down().down())
+                        || start_row && swimmable(w, p.down().down())))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn shallow_bank(s: &Snapshot, w: &dyn BlockView, y: i32, target: Vec3) -> Option<(BlockPos, BlockPos)> {
+    let from = BlockPos::new(s.feet().x, y + 1, s.feet().z);
+    if !s.on_ground || s.in_water || !swim_surface(w, from.down()) {
+        return None;
+    }
+    let mut stops = Vec::new();
+    for (dx, dz) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+        for n in 1..=3 {
+            let bank = from.offset(n * dx, 0, n * dz);
+            if dry(w, bank) {
+                if wade_lane(s, w, from, bank) {
+                    stops.push(bank);
+                }
+                break;
+            }
+        }
+    }
+    stops.into_iter().min_by_key(|b| (b.dist_sqr(from), b.dist_sqr(target.block())))
+        .map(|bank| (from, bank))
 }
 
 // Preparation from above never authorizes a jump or a remote placement.
@@ -1030,6 +1083,7 @@ impl Boat {
         self.started = s.tick;
         self.dock = None;
         self.dock_checked = false;
+        self.wade = None;
         self.voyage = Voyage {
             destination: Some(target),
             ..Default::default()
@@ -1276,6 +1330,34 @@ impl Boat {
             Phase::Mount | Phase::Sail | Phase::Land => {
                 if s.vehicle_id.is_none() && s.vehicle.is_none() {
                     if self.phase == Phase::Land {
+                        if self.wade.is_none() && age <= 20
+                            && matches!(self.outcome, "column_dismount" | "swim_dismount")
+                        {
+                            self.wade = shallow_bank(s, w, self.launch.block().y, self.target);
+                        }
+                        if let Some((from, bank)) = self.wade {
+                            if age > 60 || !wade_lane(s, w, from, bank) {
+                                return Some(self.finish(s, "wade_interrupted"));
+                            }
+                            self.voyage.steering = Some("wade_to_bank");
+                            if s.on_ground && !s.in_water && pickup_support(w, s.pos) {
+                                if s.vel.horizontal_length() > 0.08 {
+                                    return Some(c);
+                                }
+                                if self.recovery.deployed.is_some() && self.recovery.deployed == self.id
+                                    && self.recovery.permitted && !self.returning
+                                {
+                                    self.recovery.anchor = s.pos;
+                                    self.transition(s, Phase::Recover);
+                                    return Some(self.recover(s, w));
+                                }
+                                return Some(self.finish(s, "landed"));
+                            }
+                            c.yaw = Some(yaw_of(bank.bottom_center().sub(s.pos)));
+                            c.forward = 1.;
+                            c.jump = s.in_water;
+                            return Some(c);
+                        }
                         if self.outcome == "swim_dismount"
                             || (self.outcome == "column_dismount"
                                 && s.pos.sub(self.target).horizontal_length() <= 6.)
@@ -4184,6 +4266,91 @@ mod tests {
         assert!(!b.tick(&s, &w).unwrap().sneak);
         ride(&mut s, pos, 0.);
         (b, s, w, pos)
+    }
+
+    // A floating dismount on top of a hull, then one source block
+    // over dirt before a grassy bank. The old deep-pool test rejects it.
+    fn shallow_dismount(dx: i32, dz: i32) -> (Boat, Snapshot, GridWorld) {
+        let (mut s, _, _) = shore(20);
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        for side in -4..=4 {
+            for n in -4..=1 {
+                let p = f.offset(dx * n + dz * side, -1, dz * n - dx * side);
+                w.set(p, "water");
+                w.set(p.down(), if n == 1 { "dirt" } else { "water" });
+            }
+        }
+        let bank = f.offset(2 * dx, 0, 2 * dz);
+        w.set(f.down().down(), "seagrass");
+        w.set(bank.down(), "grass_block");
+        w.set(bank, "short_grass");
+        s.pos = Vec3::new(0.5, 64.3, 0.5);
+        s.air = 300;
+        s.tick = 6;
+        let b = Boat {
+            id: Some(17),
+            phase: Phase::Land,
+            target: f.offset(4 * dx, 0, 4 * dz).bottom_center(),
+            launch: f.down().center(),
+            outcome: "column_dismount",
+            ..Default::default()
+        };
+        (b, s, w)
+    }
+
+    #[test]
+    fn grounded_floating_dismount_wades_to_real_dry_footing() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut b, mut s, w) = shallow_dismount(dx, dz);
+            assert!(!clear_pool(&s, &w, s.pos, 63));
+            let step = b.tick(&s, &w).unwrap();
+            assert_eq!(step.forward, 1.);
+            assert!(!step.jump && !step.attack_click && !step.use_click);
+            let ray = view_vector(step.yaw.unwrap(), 0.);
+            assert!(ray.x * dx as f64 + ray.z * dz as f64 > 0.99);
+            s.tick += 12;
+            s.pos = BlockPos::new(dx, 63, dz).bottom_center();
+            s.in_water = true;
+            let climb = b.tick(&s, &w).unwrap();
+            assert!(climb.jump && climb.forward == 1.);
+            assert_eq!(b.phase, Phase::Land);
+            s.tick += 12;
+            s.in_water = false;
+            s.pos = BlockPos::new(2 * dx, 64, 2 * dz).bottom_center();
+            b.tick(&s, &w).unwrap();
+            assert_eq!(b.outcome, "landed");
+            assert_eq!(b.phase, Phase::Idle);
+        }
+    }
+
+    #[test]
+    fn wading_rechecks_dry_exit_water_depth_and_threats_each_tick() {
+        for case in 0..7 {
+            let (mut b, mut s, mut w) = shallow_dismount(0, 1);
+            assert_eq!(b.tick(&s, &w).unwrap().forward, 1.);
+            s.tick += 1;
+            let shelf = BlockPos::new(0, 63, 1);
+            match case {
+                0 => w.set(shelf.down(), "water"),
+                1 => w.set(shelf, "bubble_column"),
+                2 => w.set(shelf.up().up(), "stone"),
+                3 => w.set(shelf.offset(0, 0, 1), "lava"),
+                4 => s.tick += 60,
+                5 => s.air = 90,
+                _ => s.entities.push(EntityInfo {
+                    kind: "minecraft:drowned".into(),
+                    pos: shelf.center(),
+                    alive: true,
+                    hostile: true,
+                    ..Default::default()
+                }),
+            }
+            let stop = b.tick(&s, &w).unwrap();
+            assert_eq!(stop.forward, 0., "{case}");
+            assert!(!stop.attack_click && !stop.jump && !stop.use_click);
+            assert_eq!(b.outcome, "wade_interrupted", "{case}");
+        }
     }
 
     #[test]
