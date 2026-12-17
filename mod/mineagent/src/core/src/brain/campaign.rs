@@ -326,6 +326,12 @@ pub(super) struct Campaign {
     dimension: String,
 }
 impl Campaign {
+    pub(super) fn retrying_fresh_credits(&self) -> bool {
+        self.phase == "retrying" && !self.awaiting
+            && self.stages.get(self.index).is_some_and(|stage|
+                stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true))
+    }
+
     pub(super) fn pause_for_bed(&mut self, s: &Snapshot) -> bool {
         self.awaiting && self.shelter && self.entry.is_none() && !self.reclaim.active()
             && self.bed_supply.pause(s, &self.stages[self.index])
@@ -5134,6 +5140,32 @@ mod tests {
             w.set(at(3).down(),"lava");
             assert!(b.campaign_escape(&s,&w).is_none());
             assert!(!b.campaign.as_ref().unwrap().evade.active());
+        }
+    }
+
+    #[test]
+    fn idle_own_inventory_recovers_only_after_an_uninterrupted_quiet_window() {
+        use crate::snapshot::{Action, MenuView};
+        for case in ["idle","other","pending","carried","ingredient","paused","manual","remote","busy"] {
+            let (mut b,mut s,w)=fixture();
+            s.integrated=true;
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",case!="manual"));
+            b.campaign.as_mut().unwrap().phase=if case=="busy" {"mission"} else {"retrying"};
+            s.screen_open=true;
+            s.screen=Some("inventory".into());
+            s.menu=Some(MenuView {kind:"inventory".into(),container:9,slots:vec![None;46],carried:None});
+            if case=="other" { s.menu.as_mut().unwrap().kind="minecraft:furnace".into(); }
+            if case=="carried" { s.menu.as_mut().unwrap().carried=Some(Item::new("stone",1)); }
+            if case=="ingredient" { s.menu.as_mut().unwrap().slots[1]=Some(Item::new("stone",1)); }
+            if case=="paused" { b.extra.paused=true; }
+            if case=="remote" { s.integrated=false; }
+            for i in 0..=40 {
+                s.tick+=1;
+                s.millis+=50;
+                s.inventory_pending=i==9 || case=="pending";
+                let controls=b.tick(&s,&w);
+                assert_eq!(controls.actions.contains(&Action::CloseScreen),case=="idle" && i==40,"{case} {i}");
+            }
         }
     }
 

@@ -89,6 +89,7 @@ pub struct Brain {
     clear: Option<(String, ClearArea)>,
     trace: VecDeque<Json>,
     pending_inventory: VecDeque<InvOp>,
+    idle_grid_since: Option<u64>,
     pending_chat: VecDeque<String>,
     last: Option<Snapshot>,
     watch_seq: u64,
@@ -240,6 +241,7 @@ impl Brain {
             clear: None,
             trace: VecDeque::new(),
             pending_inventory: VecDeque::new(),
+            idle_grid_since: None,
             packing: Default::default(),
             pending_chat: VecDeque::new(),
             last: None,
@@ -928,12 +930,40 @@ impl Brain {
 
     // ---------------------------------------------------------------- tick
 
+    fn idle_inventory(&self, s: &Snapshot) -> bool {
+        s.in_world && s.integrated && !s.dead && !s.creative && s.sleeping_head.is_none()
+            && s.screen_open && s.screen.as_deref() == Some("inventory") && !s.inventory_pending
+            && s.menu.as_ref().is_some_and(|m| m.kind == "inventory" && m.carried.is_none()
+                && m.slots.get(..5).is_some_and(|slots| slots.iter().all(Option::is_none)))
+            && self.campaign.as_ref().is_some_and(|c| c.retrying_fresh_credits())
+            && !self.extra.paused && !self.extra.busy() && self.nav_task.is_none()
+            && self.mission.is_none() && !self.workshop.busy() && self.jobs.running().is_none()
+            && self.pending_inventory.is_empty() && self.pending_select.is_none()
+            && self.pending_look.is_none() && self.combat.order.is_none() && self.eating.is_none()
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+    }
+
     /// One client tick. The adapter applies the returned controls (an inactive result means
     /// "leave the player's inputs alone").
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView) -> Controls {
         self.combat.observe_exposure(s);
         self.last = Some(s.clone());
         self.campaign_tick(s,world);
+        // An unattended survival client can be left in its own inventory
+        // after the last queued click. Normal campaign replans wait for a
+        // closed screen, so recover here before ordinary control arbitration.
+        if self.idle_inventory(s) {
+            let since = *self.idle_grid_since.get_or_insert(s.tick);
+            if s.tick.saturating_sub(since) >= 30 {
+                self.idle_grid_since = None;
+                self.event("campaign_idle_inventory_closed", Json::obj().with("tick",s.tick));
+                return Controls { actions: vec![crate::snapshot::Action::CloseScreen],
+                    active: true, ..Controls::idle() };
+            }
+        } else {
+            self.idle_grid_since = None;
+        }
         let now = s.millis;
         if self.mission.as_ref().is_some_and(|m|m.expired(s)) { self.end_mission("timeout",s); }
         if s.in_world != self.was_in_world {

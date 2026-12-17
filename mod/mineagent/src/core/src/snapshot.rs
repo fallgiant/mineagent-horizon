@@ -213,6 +213,8 @@ pub struct Snapshot {
     pub crosshair: Option<Crosshair>,
     /// The open container menu, if any (not the player's own inventory while playing).
     pub menu: Option<MenuView>,
+    /// Adapter still owns an open inventory or a click awaiting synchronization.
+    pub inventory_pending: bool,
     /// Crafting recipes in force (crafting type only), cached by the adapter per world.
     pub recipes: std::sync::Arc<Vec<RecipeInfo>>,
     /// Refusals of last tick's `Controls::actions`, as the adapter saw them.

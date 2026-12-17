@@ -657,6 +657,8 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     s.in_world = true;
     if st.recipe_epoch != Some(me.epoch()) { st.frame_serial = feed::serial(); }
     s.menu = menu_view(host, current.and_then(|sc| sc.menu));
+    s.inventory_pending = st.opened_inventory || !st.inv_queue.is_empty()
+        || feed::serial() < st.inv_settle_serial;
     s.recipes = st.last.as_ref().filter(|l| st.recipe_epoch == Some(me.epoch()) && !l.recipes.is_empty())
         .map(|l| Arc::clone(&l.recipes)).unwrap_or_else(|| crafting_recipes(host));
     st.recipe_epoch = Some(me.epoch());
