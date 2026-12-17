@@ -1192,7 +1192,12 @@ mod tests {
         s.food=20;
         w.0.set(BlockPos::new(1,62,18),"lava");
         assert_eq!(Speedcast::mining_bank_for(&s,&w,true),None);
-        w.0.set(BlockPos::new(16,63,0),"lava");
+        // Expose the backed source across a short deep channel. A single
+        // flush source is hidden by the near bank at this grazing angle.
+        for x in 14..=16 {
+            w.0.set(BlockPos::new(x,63,0),"lava");
+            if x < 16 { w.0.set(BlockPos::new(x,62,0),"lava"); }
+        }
         let ordinary = Speedcast::mining_bank(&s,&w).unwrap();
         assert_eq!(Speedcast::mining_bank_for(&s,&w,true),Some(ordinary));
     }
