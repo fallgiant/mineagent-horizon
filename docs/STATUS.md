@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-74c2fbb933d2` with bridge SHA-256 `ca70b27265e65875a5a442cc511cc13fdac1409fa677a4d49d415a0ce8c31776`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-e20bf12b11b6` with bridge SHA-256 `ffa3b86c7451f10b825d7b16bbca6bfdca46c73095622cc2a093afc216ab1253`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `e20bf12b11b6`, the bot [jumped a shallow gap in 35 ticks](results/dec17/surface_parkour1.jsonl), [walked the same course in 47](results/dec17/surface_parkour2.jsonl) with jumping disabled and [routed around a deeper trench](results/dec17/surface_parkour3.jsonl). The [chestplate and axe](results/dec17/walker5.jsonl) and [full iron and sword](results/dec17/walker2.jsonl) intercepts recorded a server kill, zero damage and completed travel. The sword trial used `c37eb6aa3754`. The axe kit also had a zero-damage kill that missed the required lateral approach by 0.10 blocks. It remains a failed trial.
 
 On `fba3487cc084`, a [supplied lake trial](results/dec17/portal78.jsonl) with water, three empty buckets, 20 cobblestone, food, an iron pickaxe and ignition supplies lit the portal in 67.895 seconds and entered the Nether in 79.432 seconds. A [rotated low gallery](results/dec17/portal_recovery78.jsonl) confirmed reuse of an existing unlit frame. Neither measures natural lava discovery. On `664720e1a670`, [the flooded gravel fixture](results/dec17/shallow_gravel3.jsonl) left the wet seam intact and collected the dry gravel in 162 ticks after the landing fix.
 
