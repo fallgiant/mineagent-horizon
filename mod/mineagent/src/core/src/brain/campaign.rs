@@ -33,6 +33,8 @@ mod revisit;
 mod rest;
 #[path = "retreat_meal.rs"]
 mod retreat_meal;
+#[path = "nether_meal.rs"]
+mod nether_meal;
 #[path = "pack_escape.rs"]
 mod pack_escape;
 #[path = "refuge.rs"]
@@ -271,6 +273,7 @@ pub(super) struct Campaign {
     cover_after: u64,
     pack: pack_escape::Pack,
     refuge: refuge::Refuge,
+    nether_meal: nether_meal::Window,
     melee_runner: Option<(i32, u64)>,
     work_after: u64,
     exit_observed: Option<u64>,
@@ -963,6 +966,7 @@ impl Brain {
             cover_after: 0,
             pack: Default::default(),
             refuge: Default::default(),
+            nether_meal: Default::default(),
             melee_runner: None,
             work_after: 0,
             exit_observed: None,
@@ -1198,6 +1202,26 @@ impl Brain {
             c.lava_survey.finish(arrived.then(|| s.feet()));
         }
         c.endgame.observe(s, w);
+        // A dry burn escape took control of movement on the previous
+        // tick. Never resume the old supply walk straight back into the
+        // volley. Leave the hunt, its drop receipts and gate trail intact.
+        if s.on_fire && self.combat.state == "burn_retreat"
+            && c.phase == "endgame" && !c.awaiting && !c.barter.active()
+            && c.last.s("action") == Some("baritone.goto") && c.last.s("strategy").is_none()
+            && matches!(c.last.get("next").and_then(|n| n.s("kind")), Some("fortress" | "pearls"))
+            && matches!(c.stages[c.index].s("goal"), Some("credits" | "eyes" | "dragon"))
+            && c.stages[c.index].b("freshWorld") == Some(true)
+            && s.integrated && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+            && matches!(self.nav_task, Some(NavTask::Goto)) && self.mission.is_none()
+            && !self.extra.paused && self.combat.order.is_none() && self.combat.guard.is_none()
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.phase = "replanning";
+            c.last.set("interrupted", "burn_retreat");
+            c.next = s.millis.saturating_add(250);
+        }
+        self.nether_wait_meal(&mut c, s, w);
         if c.phase == "endgame" && c.last.s("action") == Some("combat.start_entity")
             && self.combat.guard.is_none() && !self.combat.paused
             && let Some(order) = self.combat.order.as_ref()

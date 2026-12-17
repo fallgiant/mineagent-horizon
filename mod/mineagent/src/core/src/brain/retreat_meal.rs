@@ -18,7 +18,7 @@ pub(super) fn pack_gap(s: &Snapshot) -> bool {
 // A pending resource survey can continue while menus and stationary work
 // remain unsafe. Prefer a long dry sprint away from the pack. At the end of
 // a clearing, compare both flanks instead of braking against the boundary.
-fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
+pub(super) fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
     footing(w, p)
         && w.block(p.down()).is_some_and(|b| {
             b.full()
@@ -389,7 +389,7 @@ impl Brain {
         self.stage_gap_meal(s, slot, "retreat_meal")
     }
 
-    fn stage_gap_meal(&mut self, s: &Snapshot, slot: usize, kind: &str) -> Option<Controls> {
+    pub(super) fn stage_gap_meal(&mut self, s: &Snapshot, slot: usize, kind: &str) -> Option<Controls> {
         let staging = if slot < 9 {
             slot as u8
         } else {
