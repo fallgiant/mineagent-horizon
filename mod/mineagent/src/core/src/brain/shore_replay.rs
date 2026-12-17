@@ -88,6 +88,16 @@ fn shore() -> Sim {
 }
 
 fn replay(sim: &Sim, history: bool, mouth: Option<BlockPos>, exhausted: bool) -> (Brain, Campaign) {
+    replay_at(sim, history, mouth, exhausted, 76)
+}
+
+fn replay_at(
+    sim: &Sim,
+    history: bool,
+    mouth: Option<BlockPos>,
+    exhausted: bool,
+    lake_legs: u32,
+) -> (Brain, Campaign) {
     let mut s = sim.snapshot();
     s.integrated = true;
     let w = &sim.world;
@@ -104,7 +114,7 @@ fn replay(sim: &Sim, history: bool, mouth: Option<BlockPos>, exhausted: bool) ->
     let result = b.call("agent.campaign_start", &stage, &s, w);
     assert_eq!(result.b("active"), Some(true), "{result}");
     let mut c = b.campaign.take().unwrap();
-    c.lake_legs = 76;
+    c.lake_legs = lake_legs;
     c.lake_recovery.retries = 1;
     assert!(!c.survey_lakes(&stage));
     let hint = Json::obj()
@@ -288,6 +298,100 @@ fn worn_out_bank_search_leaves_a_grassy_cliff_without_a_second_cut() {
             assert_eq!(sim.world.blocks, w.blocks);
             assert_eq!(sim.health, 20.);
         }
+    }
+}
+
+// S19, second stalled survey after fleeing under a poplar. This is the
+// six-step search envelope plus one shoulder, from two below the player
+// to the top of the capture. Leaf colours and litter remain distinct.
+// Sim uses a centered start and the shared exhausted-survey history.
+#[test]
+fn bank_survey_leaves_poplar_litter_after_combat_in_all_four_rotations() {
+    const TYPES: [&str; 10] = [
+        "coarse_dirt",
+        "dirt",
+        "grass_block",
+        "leaf_litter",
+        "orange_poplar_leaves",
+        "poplar_log",
+        "red_poplar_leaves",
+        "shelf_mushroom",
+        "short_grass",
+        "yellow_poplar_leaves",
+    ];
+    const POPLAR: [&str; 8] = [
+        ".....BBBBBBBBBB.....BBBBBBBBBB.....BBBBBBBBBB.....BBBBBBBBBB......BBBBBBBBB......BBBBBBBBB.......BBBBBBBB........BBBBBBB.........BBBBBB..........BBBBB............BBBC.............BBC............BBBC............BBBD...........",
+        "....CBBBBBBBCCC....CBBBBBBBCCC.....CBBBBBBCAA.....CBBBBBBCAA.....CBBBBBBCAA......CCCBBBCAA......CCCCBCCAA.......CCBCCCAA........CCCCCAA.........CCCCCA...........CCCC.............CCC.............CCCD...........CBCC............",
+        ".....CBBCCCC..D....DCBCCCCCD.I.....DCCCCBCD........CCCCCC..D......CCCCCCD.........D.CCCI.........DD.CD..........D.F.D...........D.DD.D..........DDD................................................DD.............C..............",
+        ".....DCF.DDD........DC.DD.D.........DDDDF..........DDDD.D...........DDDD............DDD..........................HF..............................................................................................................",
+        ".......F................................F.........................................................................F..............................................................................................................",
+        ".......F......E.........................F...........................................GG............HFGG..........GFFFG..........GGFG............GG................................................................................",
+        ".......F................................F............................GG............GGGG..........GGGGG.........GGGFGGG........GGGGG...........GGGG............GG.................................................................",
+        ".......F................................F..............G............GGGG..........GGGGGG........GGGGGGGG......GGGGFGGG.......GGGGGGGG........GGGGGG..........GGGG............GG......................J............JFJJ...........",
+    ];
+    let origin = BlockPos::new(0, 65, 0);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let mut w = GridWorld::flat();
+        w.ground = 59;
+        for (layer, row) in POPLAR.iter().enumerate() {
+            assert_eq!(row.len(), 15 * 15);
+            for (i, label) in row.bytes().enumerate().filter(|(_, v)| *v != b'.') {
+                let x = (i % 15) as i32 - 7;
+                let z = (i / 15) as i32 - 7;
+                let p = origin.offset(dx * x - dz * z, layer as i32 - 2, dx * z + dz * x);
+                w.set(p, TYPES[(label - b'A') as usize]);
+            }
+        }
+        assert_eq!(w.block(origin).unwrap().id, "leaf_litter");
+        assert_eq!(
+            w.block(origin.offset(0, 3, 0)).unwrap().id,
+            "red_poplar_leaves"
+        );
+        let mut sim = Sim::new(w.clone(), origin.bottom_center());
+        sim.health = 18.08;
+        sim.food = 17;
+        sim.tick = 73872;
+        sim.give(0, "diamond_pickaxe", 1);
+        sim.give(1, "water_bucket", 1);
+        sim.give(2, "bucket", 1);
+        sim.give(3, "cooked_chicken", 2);
+        let (mut b, c) = replay_at(&sim, true, None, true, 55);
+        assert_eq!(
+            c.last.s("strategy"),
+            Some("leave_bank_pocket"),
+            "{}",
+            c.last
+        );
+        assert_eq!(c.lake_legs, 55);
+        assert!(
+            !b.nav.settings.allow_place
+                && !b.nav.settings.allow_break
+                && !b.nav.settings.allow_water
+        );
+        assert!((2..=6).contains(&b.nav.moves.len()));
+        let dest = b.nav.moves.last().unwrap().to;
+        assert!(horizontal_dist_sqr(dest, origin) >= 4);
+        assert!(
+            b.nav
+                .moves
+                .iter()
+                .all(|m| m.place.is_none() && m.breaks.is_empty())
+        );
+        for _ in 0..180 {
+            let input = b.nav.tick(&sim.snapshot(), &sim.world);
+            sim.apply(&input);
+            if !b.nav.active() {
+                break;
+            }
+        }
+        assert_eq!(
+            sim.snapshot().feet(),
+            dest,
+            "rotation {dx}/{dz} {}",
+            b.nav.status()
+        );
+        assert_eq!(sim.world.blocks, w.blocks);
+        assert!(sim.health >= 18.08);
     }
 }
 
