@@ -148,3 +148,133 @@ fn inset_mirror_keeps_all_angles_covered_and_the_bedrock_pick_clear() {
         }
     }
 }
+
+fn west_mirror() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut s, _, stage) = fixture();
+    let mut w = podium();
+    let old = Site {
+        stand: BlockPos::new(1, 62, 0),
+        foot: BlockPos::new(-2, 63, 2),
+        head: BlockPos::new(-3, 63, 2),
+        facing: "west",
+    };
+    w.set(old.foot, "fire");
+    w.set(old.stand.offset(1, 0, 0), "fire");
+    s.pos = Vec3::new(1.89463648, 62., 0.27257699);
+    s.tick = 3186;
+    s.entities[0].pos = Vec3::new(4.083, 69.347, 2.812);
+    s.entities[1].pos = s.entities[0].pos.add(Vec3::new(1., 0., 0.));
+    for part in &mut s.entities {
+        part.health = Some(164.);
+    }
+    let mut c = Cycle {
+        site: Some(old),
+        spent: Some(old),
+        uses: 1,
+        confirmed: 1,
+        placed: 1,
+        pre: 1,
+        start: Some(2042),
+        descent: Some(2784),
+        use_tick: 3169,
+        phase: Some(3),
+        boss: Some(100),
+        late_opening: Some(100),
+        after: Some(164.),
+        lab: true,
+        ..Default::default()
+    };
+    c.site = Some(c.alternate(&s, &w, old).unwrap());
+    c.shifts = 1;
+    (c, s, w, stage)
+}
+
+#[test]
+fn late_inbound_mirror_only_aligns_until_actual_landing() {
+    let (mut c, mut s, mut w, stage) = west_mirror();
+    let site = c.site.unwrap();
+    assert!(!site.clear_shift(&w, s.pos, site.inset_target()));
+    assert!(c.inset_after_blast(&s, &w, site));
+    let prime = c.tick(&s, &w, &stage).unwrap();
+    assert!(prime.sneak && !prime.moving() && !prime.use_click);
+    s.sneaking = true;
+    s.tick += 1;
+    let pulse = c.tick(&s, &w, &stage).unwrap();
+    assert!(pulse.sneak && pulse.forward > 0. && !pulse.use_click);
+    assert!(crate::geom::view_vector(pulse.yaw.unwrap(), 0.).dot(site.outward()) > 0.5);
+
+    // Even an ideal close pass cannot authorize a second placement yet.
+    s.sneaking = false;
+    s.pos = site.inset_target();
+    s.tick = 3207;
+    s.entities[0].pos = site.head.center().add(Vec3::new(0., 2., 0.));
+    s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+    c.observe(&s, &w);
+    assert!(c.within_window(&s, s.tick));
+    assert!(!c.within_window(&s, s.tick + 4));
+    let align = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, align);
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    s.tick = 3233;
+    s.dragon_phase = Some(6);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    s.inventory[0] = None;
+    w.set(site.foot, "red_bed[facing=west,part=foot]");
+    w.set(site.head, "red_bed[facing=west,part=head]");
+    s.tick += 1;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 3;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.uses, c.confirmed), (2, 1));
+}
+
+#[test]
+fn mirrored_rear_escape_rechecks_each_swept_neighbor_and_receipt() {
+    for veto in [
+        "side",
+        "diagonal",
+        "ground",
+        "ceiling",
+        "lost",
+        "old",
+        "different",
+        "occupied",
+    ] {
+        let (mut c, mut s, mut w, _) = west_mirror();
+        let p = BlockPos::new(2, 62, -1);
+        match veto {
+            "side" => w.set(p.offset(-1, 0, 0), "fire"),
+            "diagonal" => w.set(p, "lava"),
+            "ground" => w.set(p.down(), "air"),
+            "ceiling" => w.set(p.up(), "stone"),
+            "lost" => c.confirmed = 0,
+            "old" => s.tick = 3230,
+            "different" => c.spent.as_mut().unwrap().head.z = 1,
+            _ => s.entities.push(EntityInfo {
+                alive: true,
+                pos: p.bottom_center(),
+                width: 1.,
+                height: 1.8,
+                ..Default::default()
+            }),
+        }
+        assert!(!c.inset_after_blast(&s, &w, c.site.unwrap()), "{veto}");
+    }
+}
+
+#[test]
+fn inbound_alignment_expires_without_a_matching_boss_or_timely_landing() {
+    let (mut c, mut s, w, _) = west_mirror();
+    s.tick = 3264;
+    assert!(c.within_window(&s, s.tick));
+    s.tick += 1;
+    assert!(!c.within_window(&s, s.tick));
+    s.tick = 3188;
+    s.entities[0].id = 200;
+    c.observe(&s, &w);
+    s.entities[0].id = 100;
+    assert!(!c.within_window(&s, s.tick));
+}

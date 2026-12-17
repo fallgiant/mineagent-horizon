@@ -74,6 +74,10 @@ impl Site {
     }
 
     fn clear_shift(self, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
+        self.sweep(w, from, to, None)
+    }
+
+    fn sweep(self, w: &dyn BlockView, from: Vec3, to: Vec3, occupied_fire: Option<BlockPos>) -> bool {
         let lo = Vec3::new(
             from.x.min(to.x) - 0.3,
             self.stand.y as f64,
@@ -89,7 +93,8 @@ impl Site {
         (lo.x..=hi.x).all(|x| {
             (lo.z..=hi.z).all(|z| {
                 let p = BlockPos::new(x, self.stand.y, z);
-                dry(w, p) && w.block(p.down()).is_some_and(|b| b.id == "bedrock")
+                (dry(w, p) || occupied_fire == Some(p))
+                    && w.block(p.down()).is_some_and(|b| b.id == "bedrock")
             })
         })
     }
@@ -643,7 +648,7 @@ impl Cycle {
             self.first_perch = None;
         }
         if let Some(id) = self.late_opening
-            && self.uses == 0
+            && (self.uses == 0 || self.uses == 1 && !self.perched)
             && (!matches!(s.dragon_phase, Some(3 | 6 | 7)) || self.window_ended
                 || parts(s).is_none_or(|(h,n)| h.id != id || h.health != n.health))
         {
@@ -753,6 +758,33 @@ impl Cycle {
                     || matches!(s.dragon_phase, Some(6 | 7))
                         && self.first_perch.is_some_and(|(_, boss)| boss == id))
                 && parts(s).is_some_and(|(h,n)| h.id == id && h.health == n.health);
+        }
+        // A late opening can detonate just before +400 while the dragon
+        // is still descending. Keep only the current alignment frame until
+        // the same boss lands. A placement must also pass the +4 preview,
+        // which this bridge deliberately rejects.
+        if let Some(id) = self.late_opening
+            && !self.perched
+            && tick == s.tick
+            && tick.saturating_sub(start) <= 480
+            && s.dragon_phase == Some(3)
+            && self.boss == Some(id)
+            && self.phase == Some(3)
+            && self.confirmed == 1
+            && self.pre == 1
+            && self.uses == 1
+            && self.placed == 1
+            && self.placing.is_none()
+            && !self.waiting
+            && !self.window_ended
+            && self.after.is_some_and(|hp| hp > 0.)
+            && self.bed_hazard.is_none()
+            && self
+                .site
+                .is_some_and(|site| site.corner() && site.stand == s.feet())
+            && parts(s).is_some_and(|(h, n)| h.id == id && h.health == n.health)
+        {
+            return true;
         }
         let Some((landed, boss)) = self.first_perch else {
             return false;
@@ -895,23 +927,69 @@ impl Cycle {
     // rear edge, motion may only reduce overlap on the same bedrock tile.
     // Both clicks still require the entire swept box to be dry again.
     fn inset_after_blast(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
-        if self.uses == 0 || self.uses != self.confirmed
-            || !self.spent.is_some_and(|p| p.foot == site.foot && p.stand == site.stand)
-            || !s.tick.checked_sub(self.use_tick).is_some_and(|t| t <= 60)
-            || !parts(s).is_some_and(|(head,_)| Some(head.id) == self.boss)
+        let Some(old) = self.spent else {
+            return false;
+        };
+        let paired = old.foot != site.foot;
+        let next_placed = self.placing.as_ref().is_some_and(|p| p.confirmed.is_some());
+        let target = site.inset_target();
+        let tangent = site.tangent();
+        let flip = |p: BlockPos| p.offset(-4 * tangent.x as i32, 0, -4 * tangent.z as i32);
+        // The previous pair may still be on fire after switching sides.
+        // Accept only its exact reflection around this same pillar, and
+        // only following a real hit, never an inferred replacement.
+        if old.stand != site.stand
+            || paired
+                && (old.foot != flip(site.foot)
+                    || old.head != flip(site.head)
+                    || old.facing != site.facing
+                    || self.placed != self.confirmed + if next_placed { 1 } else { 0 }
+                    || self.shifts == 0)
+        {
+            return false;
+        }
+        let settled =
+            paired && s.pos.distance(target) <= 0.022 && site.clear_shift(w, s.pos, target);
+        if self.uses == 0
+            || self.uses != self.confirmed
+            || !settled && !s.tick.checked_sub(self.use_tick).is_some_and(|t| t <= 60)
+            || !parts(s).is_some_and(|(head, _)| Some(head.id) == self.boss)
             || !matches!(s.dragon_phase, Some(3 | 5..=7))
-            || s.feet() != site.stand || !s.on_ground || s.on_fire
+            || s.feet() != site.stand
+            || !s.on_ground
+            || s.on_fire
             || !site.clear_shift(w, site.inset_target(), site.inset_target())
-        { return false; }
+        {
+            return false;
+        }
         let offset = s.pos.sub(site.stand.bottom_center());
-        let rear = site.stand.offset(-site.outward().x as i32,0,-site.outward().z as i32);
-        offset.dot(site.tangent()).abs() <= 0.2
+        let rear = site
+            .stand
+            .offset(-site.outward().x as i32, 0, -site.outward().z as i32);
+        let lateral = offset.dot(tangent);
+        let swept = Aabb::new(
+            Vec3::new(
+                s.pos.x.min(target.x) - 0.3,
+                s.pos.y,
+                s.pos.z.min(target.z) - 0.3,
+            ),
+            Vec3::new(
+                s.pos.x.max(target.x) + 0.3,
+                s.pos.y + 1.8,
+                s.pos.z.max(target.z) + 0.3,
+            ),
+        );
+        (lateral.abs() <= 0.2 || paired && (0.2..=0.27).contains(&lateral))
             && (-0.4..=0.).contains(&offset.dot(site.outward()))
+            && (s.pos.y - target.y).abs() <= 0.01
+            && site.sweep(w, s.pos, target, Some(rear))
             && w.block(rear).is_some_and(|b| b.id == "fire")
             && w.block(rear.up()).is_some_and(|b| b.is_air())
             && w.block(rear.down()).is_some_and(|b| b.id == "bedrock")
-            && !s.entities.iter().any(|e| e.alive &&
-                e.aabb().intersects(&Aabb::entity(site.inset_target(),0.6,1.8)))
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.alive && e.aabb().intersects(&swept))
     }
 
     // A confirmed blast may leave fire at either end of the bed. Horizon's
@@ -1660,7 +1738,7 @@ impl Cycle {
                 // A first simultaneous sneak + forward input can still
                 // coast a full walking step. Establish sneak on a separate
                 // tick before a fine pulse, then coast to rest and recheck.
-                if offset.length() < 0.22 && !primed {
+                if (escaping_rear || offset.length() < 0.22) && !primed {
                     self.fine_prep = Some(s.tick);
                     return Some(Controls {
                         yaw: Some(yaw),
