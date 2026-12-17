@@ -88,15 +88,26 @@ impl Survey {
         }
         // On small islands the only dry strip may be shorter than eight
         // blocks. Require three complete repeats of the same pair of empty
-        // survey cells, and only reject another request for the same strip.
+        // survey ends. A shore may have two usable stances a couple blocks
+        // apart. Never veto an unvisited target just because it is close.
         if self.empty_banks.len() >= 7 {
             let mut history = self.empty_banks.iter().rev().map(|&(_, p)| p);
             if let (Some(a), Some(b)) = (history.next(), history.next()) {
+                let near = |p: BlockPos, q: BlockPos| p.y == q.y && horizontal_dist_sqr(p, q) <= 4;
                 if origin == a
-                    && goal == b
+                    && near(goal, b)
+                    && self
+                        .empty_banks
+                        .iter()
+                        .rev()
+                        .take(7)
+                        .any(|&(_, p)| p == goal)
                     && (16..64).contains(&horizontal_dist_sqr(a, b))
                     && a.y.abs_diff(b.y) <= 3
-                    && history.take(5).eq([a, b, a, b, a])
+                    && history
+                        .take(5)
+                        .zip([a, b, a, b, a])
+                        .all(|(p, q)| near(p, q))
                 {
                     return true;
                 }
@@ -348,6 +359,23 @@ mod tests {
             survey.sample(355, b, false);
             assert!(!survey.boxed(a, b));
         }
+    }
+
+    #[test]
+    fn two_same_height_stances_at_one_end_still_form_an_island_loop() {
+        let mut survey = Survey::default();
+        let a = at(0, 0);
+        let b = at(0, 5);
+        let c = at(-2, 5);
+        for (i, p) in [a, b, a, c, a, b, a].into_iter().enumerate() {
+            survey.sample(50 * i as u64, p, true);
+        }
+        assert!(survey.boxed(a, b));
+        assert!(survey.boxed(a, c));
+        assert!(!survey.boxed(a, at(-1, 5)));
+        assert!(!survey.boxed(a, c.up()));
+        survey.sample(350, at(-3, 5), true);
+        assert!(!survey.boxed(at(-3, 5), a));
     }
 
     #[test]
