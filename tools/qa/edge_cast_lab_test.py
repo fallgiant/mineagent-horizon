@@ -166,9 +166,40 @@ class EdgeCast(unittest.TestCase):
                     dict(b,lava=rows[15]["lava"]),dict(b,items={"lava_bucket":1})):
             with self.assertRaises(RuntimeError):
                 lab.fan_proof(0,[a,bad],clicks)
+        # Fan 23 began a poll before the first pickup but both independent
+        # observations started after it. Only the second scoop is witnessed.
+        middle = dict(rows[15],tick=626,bucketReadTick=637,shoreReadTick=640,
+                      items={"lava_bucket":1,"bucket":1})
+        last = dict(b,tick=642,bucketReadTick=645,shoreReadTick=648)
+        proof = lab.fan_proof(0,[middle,last],clicks)
+        self.assertEqual(proof["observedOblique"],[tuple(clicks[641]["lostSources"][0])])
+        for bad in (dict(middle,bucketReadTick=626),dict(middle,bucketReadTick=625),
+                    dict(middle,bucketReadTick=641),dict(middle,items={"bucket":2})):
+            with self.assertRaises(RuntimeError):
+                lab.fan_proof(0,[bad,last],clicks)
+        with self.assertRaises(RuntimeError):
+            lab.fan_proof(0,[middle,dict(last,shoreReadTick=678)],clicks)
         clicks[641]["lavaBefore"] = 0
         with self.assertRaises(RuntimeError):
             lab.fan_proof(0,[a,b],clicks)
+
+    def test_fan_reads_are_bracketed_before_and_after_both_snapshots(self):
+        start = dict(world=lab.lab.WORLD,gamemode="survival",dimension=lab.stair.OVER,ticks=100)
+        row = dict(tick=90)
+        with patch.object(lab.mq,"ctl",return_value=start), patch.object(lab,"observe",return_value={}), \
+                patch.object(lab.field,"counts",return_value={"bucket":2}), \
+                patch.object(lab,"read_scene",return_value={}):
+            paired = lab.fan_observe(0,row)
+            self.assertEqual(row["items"],{"bucket":2})
+            start["ticks"] = 105
+            lab.shore_read(0,"fan",row,{},{},[],paired)
+            self.assertEqual((row["bucketReadTick"],row["shoreReadTick"]),(100,105))
+            start["ticks"] = 99
+            with self.assertRaisesRegex(RuntimeError,"Changed shoreline"):
+                lab.shore_read(0,"fan",row,{},{},[],paired)
+            start["ticks"] = 85
+            with self.assertRaisesRegex(RuntimeError,"Changed fan"):
+                lab.fan_observe(0,row)
 
     def irregular(self, turn, case):
         cells = fixture(turn)

@@ -8,6 +8,7 @@ Use --case grade to require two rear soil cuts before the first pour.
 Use --turn all for four sequential fresh worlds (increase the outer deadline to 1680s).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 from pathlib import Path
@@ -248,6 +249,11 @@ def fan_proof(turn, frames, clicks):
     # anchors are excluded. A tenth scoop must reach beyond the obstructions.
     rear = {at(turn,x,-1,z) for x in range(4) for z in range(3,6)}
     bank = {at(turn,x,0,z) for x in (-1,4) for z in range(-1,3)}
+    for row in frames:
+        if "bucketReadTick" in row:
+            check(type(row["bucketReadTick"]) is int and type(row.get("shoreReadTick")) is int
+                  and row["tick"] <= row["bucketReadTick"] <= row["shoreReadTick"],
+                  "Invalid fan evidence clock")
     angled = []
     observed = []
     for tick,c in sorted(clicks.items()):
@@ -262,11 +268,12 @@ def fan_proof(turn, frames, clicks):
         # poll boundaries and require an unbroken native bucket sequence
         # matching both independent inventory totals AND every lost cell.
         for i,a in enumerate(frames):
-            if not 0<=tick-a["tick"]<=40:
+            start = a.get("bucketReadTick",a["tick"])
+            if not 0<=tick-start<=40:
                 continue
             for b in frames[i+1:i+4]:
                 through = b.get("shoreReadTick",b["tick"])
-                if not b["tick"]<=through<=a["tick"]+40 or through<c["observedTick"]:
+                if not b["tick"]<=through<=start+40 or through<c["observedTick"]:
                     continue
                 lost = set(map(tuple,a["lava"])) - set(map(tuple,b["lava"]))
                 if q not in lost or len(lost)>2:
@@ -274,7 +281,7 @@ def fan_proof(turn, frames, clicks):
                 lava,empty = a["items"].get("lava_bucket",0),a["items"].get("bucket",0)
                 matched = set()
                 for t,step in sorted(clicks.items()):
-                    if not a["tick"]<=t<=through:
+                    if not start<=t<=through:
                         continue
                     cell = tuple(step["lostSources"][0])
                     if (step["observedTick"]>through or cell not in lost
@@ -474,15 +481,31 @@ def opening_context(turn, row, previous, result):
                 buckets={k:row["items"].get(k,0) for k in ("bucket","water_bucket","lava_bucket")})
 
 
-def shore_read(turn,case,row,previous,cursors,changes):
-    cells = observe(turn)
+def fan_observe(turn,row):
+    # The campaign and input audits can take longer than two scoops. Start
+    # the evidence clock after those audits, before either independent read.
+    start = mq.ctl("state")
+    check(start["world"]==lab.WORLD and start["gamemode"]=="survival"
+          and start["dimension"] in (stair.OVER,stair.NETHER)
+          and start["ticks"]>=row["tick"], "Changed fan session")
+    row["bucketReadTick"] = start["ticks"]
+    with ThreadPoolExecutor(max_workers=1) as reads:
+        inventory = reads.submit(field.counts)
+        cells = observe(turn)
+        row["items"] = inventory.result()
+    return cells,start["dimension"]
+
+
+def shore_read(turn,case,row,previous,cursors,changes,paired=None):
+    cells,dimension = paired if paired is not None else (observe(turn),stair.OVER)
     if case in ("grade","fan"):
         # The initial player sample can precede the dimension change while
         # the terrain read already refers to the Nether. Never interpret
         # that read as a missing Overworld obstruction or evidence of entry.
         end = mq.ctl("state")
         check(end["world"]==lab.WORLD and end["gamemode"]=="survival"
-              and end["ticks"]>=row["tick"], "Changed shoreline session")
+              and end["ticks"]>=row.get("bucketReadTick",row["tick"])
+              and (dimension==stair.OVER or end["dimension"]==dimension), "Changed shoreline session")
         if end["dimension"]==stair.NETHER:
             stair.audit(cursors,changes)
             check(row["hp"]==20 and row["screen"]=="playing" and row["obsidian"]==0
@@ -527,12 +550,15 @@ def trial(proc, epoch, turn, case="standard"):
             stair.audit(cursors, changes)
             if row is None:
                 continue
-            row.update(seconds=round(time.monotonic()-began, 3), items=field.counts())
+            row["seconds"] = round(time.monotonic()-began, 3)
+            if case!="fan" or row["dim"]!=stair.OVER:
+                row["items"] = field.counts()
             if row["dim"] == stair.OVER:
                 status = mq.call("agent.campaign_status")
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
-                scene = shore_read(turn,case,row,rows[-1],cursors,changes)
+                paired = fan_observe(turn,row) if case=="fan" else None
+                scene = shore_read(turn,case,row,rows[-1],cursors,changes,paired)
                 if scene is None:
                     continue
                 row.update(scene, phase=status["phase"], plan=result.get("next") or {})
