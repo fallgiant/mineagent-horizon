@@ -21,7 +21,7 @@ pub(super) struct Memory {
     tick: u64,
     scan: Option<(u64, BlockPos)>,
     sites: VecDeque<Site>,
-    quarry: Option<Site>,
+    quarry: Option<(Site, QuarryFace)>,
     quarry_scan: Option<u64>,
 }
 
@@ -66,6 +66,10 @@ fn visible(s: &Snapshot, w: &dyn BlockView, eye: Vec3, site: Site) -> bool {
         return crate::speedcast::Speedcast::mining_source(w, p, true)
             && line_of_sight(w, eye, p.center());
     }
+    dry_gravel(w, p) && interact::exposed_hit(w, eye, p).is_some()
+}
+
+fn dry_gravel(w: &dyn BlockView, p: BlockPos) -> bool {
     if !w
         .block(p)
         .is_some_and(|b| b.id == "gravel" && b.breakable() && b.fluid == Fluid::None)
@@ -88,7 +92,7 @@ fn visible(s: &Snapshot, w: &dyn BlockView, eye: Vec3, site: Site) -> bool {
         }
         floor = floor.down();
     }
-    supported(w, floor) && interact::exposed_hit(w, eye, p).is_some()
+    supported(w, floor)
 }
 
 fn quarry_ready(s: &Snapshot, w: &dyn BlockView) -> bool {
@@ -108,19 +112,57 @@ fn quarry_ready(s: &Snapshot, w: &dyn BlockView) -> bool {
             .all(|id| s.count(id) == 0)
 }
 
-fn quarry_face(s: &Snapshot, w: &dyn BlockView, site: Site, eye: Vec3) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum QuarryFace {
+    Open,
+    Side,
+}
+
+fn quarry_face(s: &Snapshot, w: &dyn BlockView, site: Site, eye: Vec3) -> Option<QuarryFace> {
     let p = site.target;
     let q = site.stand;
-    w.block(p).is_some_and(|b| b.id == "gravel")
-        && visible(s, w, eye, site)
-        && safe(w, q)
-        && !near_threat(s, q.center())
-        && w.block(q.down()).is_some_and(|b| b.full() && !b.falls)
-        && (p.y == q.y
-            || [q.up().up(), p.up().up()]
+    if !w
+        .block(p)
+        .is_some_and(|b| b.id == "gravel" && !b.avoid_break)
+        || near_threat(s, p.center())
+        || !safe(w, q)
+        || near_threat(s, q.center())
+        || !w.block(q.down()).is_some_and(|b| b.full() && !b.falls)
+        || p.y != q.y
+            && [q.up().up(), p.up().up()]
                 .into_iter()
-                .all(|at| w.block(at).is_some_and(|b| b.is_air())))
-        && interact::exposed_hit(w, eye, p).is_some_and(|hit| eye.distance(hit) <= s.block_reach)
+                .any(|at| !w.block(at).is_some_and(|b| b.is_air()))
+    {
+        return None;
+    }
+    // A level seam can be seen and mined from the side even in a
+    // two-high gallery. Match the funded ignition planner's side pin:
+    // a solid non-falling cap, never an overhead cut or an open pit.
+    let cap = w.block(p.up())?;
+    let face = if cap.is_air() {
+        QuarryFace::Open
+    } else if p.y == q.y
+        && cap.full()
+        && !cap.falls
+        && !cap.dangerous
+        && !cap.unsafe_floor
+        && cap.fluid == Fluid::None
+        && w.block(p.down()).is_some_and(|b| {
+            b.full()
+                && b.standable()
+                && !b.unsafe_floor
+                && !b.dangerous
+                && !b.falls
+                && b.fluid == Fluid::None
+        })
+    {
+        QuarryFace::Side
+    } else {
+        return None;
+    };
+    (dry_gravel(w, p)
+        && interact::exposed_hit(w, eye, p).is_some_and(|hit| eye.distance(hit) <= s.block_reach))
+    .then_some(face)
 }
 
 impl Forage {
@@ -147,8 +189,8 @@ impl Forage {
                     water: false,
                     tick: s.tick,
                 };
-                if quarry_face(s, w, site, s.eye()) {
-                    self.banks.quarry = Some(site);
+                if let Some(face) = quarry_face(s, w, site, s.eye()) {
+                    self.banks.quarry = Some((site, face));
                     return;
                 }
             }
@@ -157,19 +199,19 @@ impl Forage {
 
     pub(crate) fn quarry_gravel(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
         self.banks.refresh(s);
-        let site = self.banks.quarry?;
+        let (site, face) = self.banks.quarry?;
         let origin = s.feet();
         if !quarry_ready(s, w)
             || s.tick.saturating_sub(site.tick) > 3600
             || !(4..=16 * 16).contains(&origin.dist_sqr(site.stand))
             || site.stand.y < origin.y
             || self.avoided(site.stand)
-            || !quarry_face(
+            || quarry_face(
                 s,
                 w,
                 site,
                 site.stand.bottom_center().add(s.eye().sub(s.pos)),
-            )
+            ) != Some(face)
         {
             return None;
         }
@@ -419,6 +461,69 @@ mod tests {
                 );
                 assert!(f.quarry_gravel(&s, &w).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn iron_gallery_remembers_only_reachable_side_gravel_beneath_a_stable_roof() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 60., 0.5));
+            let stand = sim.pos.block();
+            let target = stand.offset(x, 0, z);
+            for i in 0..=9 {
+                let p = stand.offset(z * i, 0, -x * i);
+                sim.world.set(p, "air");
+                sim.world.set(p.up(), "air");
+            }
+            sim.world.set(target, "gravel");
+            let mut miner = sim.snapshot();
+            miner.block_reach = 4.5;
+            let mut ready = miner.clone();
+            ready.pos = stand.offset(z * 9, 0, -x * 9).bottom_center();
+            ready.tick += 1200;
+            ready.inventory[0] = Some(crate::snapshot::Item::new("bucket", 2));
+            ready.inventory[1] = Some(crate::snapshot::Item::new("iron_ingot", 1));
+            let mut scout = Forage::default();
+            assert!(scout.quarry_gravel(&ready, &sim.world).is_none());
+            scout.observe_quarry_gravel(&miner, &sim.world);
+            let walk = scout
+                .quarry_gravel(&ready, &sim.world)
+                .expect("dry gallery");
+            assert_eq!(walk.last().unwrap().to, stand);
+            assert!(
+                walk.iter()
+                    .all(|m| m.breaks.is_empty() && m.place.is_none() && m.to.down() != target)
+            );
+            assert!(scout.quarry_gravel(&ready, &sim.world).is_none());
+
+            for (at, id) in [
+                (target.up(), "sand"),
+                (target.up(), "gravel"),
+                (target.down(), "air"),
+                (target.offset(x, 0, z), "water"),
+                (target.offset(-z, 0, x), "lava"),
+            ] {
+                let mut altered = sim.world.clone();
+                altered.set(at, id);
+                let mut scout = Forage::default();
+                scout.observe_quarry_gravel(&miner, &altered);
+                assert!(scout.banks.quarry.is_none(), "{at:?} {id}");
+                let mut scout = Forage::default();
+                scout.observe_quarry_gravel(&miner, &sim.world);
+                assert!(
+                    scout.quarry_gravel(&ready, &altered).is_none(),
+                    "{at:?} {id}"
+                );
+            }
+            let mut scout = Forage::default();
+            scout.observe_quarry_gravel(&miner, &sim.world);
+            ready.entities.push(crate::snapshot::EntityInfo {
+                alive: true,
+                hostile: true,
+                pos: stand.center(),
+                ..Default::default()
+            });
+            assert!(scout.quarry_gravel(&ready, &sim.world).is_none());
         }
     }
 
