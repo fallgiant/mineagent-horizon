@@ -212,6 +212,12 @@ impl Forage {
         let snow = high && [start,start.down()].into_iter().any(|q| w.block(q)
             .is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block")));
         let lower = if high { self.lower_pasture(s,w) } else { None };
+        // Six separate unsuccessful arrivals on a ridge, no useful herd.
+        // With a five-block depth limit and a seven-step minimum, a
+        // continuous downhill staircase otherwise never has an endpoint.
+        let leave_ridge = high && lower.is_none() && boundary.is_some()
+            && self.empty_ground.iter().rev().take(6).all(|(_,p)|p.y>=96);
+        let mut ridge_exit = None;
         let toward = pasture.map(|at| at.sub(s.pos).horizontal().normalize());
         let direction = toward.or(self.bearing).or_else(|| self.surveys.iter().rev()
             .map(|p| start.bottom_center().sub(p.bottom_center()).horizontal())
@@ -234,6 +240,23 @@ impl Forage {
                         let Some(m) = step(s,w,from,p,kind) else { continue; };
                         if step(s,w,p,from,back).is_none() { continue; }
                         seen.insert(p);
+                        // Only commit the prefix: the next verified reversible
+                        // tread is proof that the endpoint isn't a dead end.
+                        // Don't gain elevation or turn back on that last step.
+                        if leave_ridge && start.y-from.y >= 4 && dy<=0
+                            && p.bottom_center().sub(start.bottom_center()).horizontal_length()
+                                > from.bottom_center().sub(start.bottom_center()).horizontal_length()
+                            && from.bottom_center().sub(start.bottom_center()).horizontal_length() >= 4.
+                            && !self.avoided(from)
+                            && self.surveys.iter().rev().take(16).all(|q|
+                                from.bottom_center().sub(q.bottom_center()).horizontal_length()>=4.)
+                            && !rock_above(w,from,2..=22) && !rock_above(w,p,2..=22)
+                        {
+                            let rank = (start.y-from.y, std::cmp::Reverse(rises), from.dist_sqr(start));
+                            if ridge_exit.as_ref().is_none_or(|(old,_,_)| rank>*old) {
+                                ridge_exit = Some((rank,from,path.clone()));
+                            }
+                        }
                         let mut walk = path.clone();
                         walk.push(m);
                         let up = rises + u32::from(dy>0);
@@ -273,10 +296,20 @@ impl Forage {
             }
             if next.is_empty() { break; }
             next.sort_by(|a,b| b.0.total_cmp(&a.0));
+            // Keep one lower branch in the same four-prefix search, even
+            // when an old bearing and the empty-area edge favour a contour.
+            if leave_ridge && next.len()>4
+                && let Some((i, (_,p,_,_)))=next.iter().enumerate().min_by_key(|(_,(_,q,_,_))|q.y)
+                && i>=4 && p.y<start.y
+            {
+                next.swap(3,i);
+            }
             next.truncate(4);
             layer = next;
         }
-        let (_,p,walk) = best?;
+        let (p,walk) = if let Some((_,p,walk))=ridge_exit {
+            (p,walk)
+        } else { let (_,p,walk)=best?; (p,walk) };
         if toward.is_none() {
             self.bearing = Some(p.bottom_center().sub(start.bottom_center()).horizontal().normalize());
         }
@@ -455,6 +488,58 @@ mod tests {
                 let mut bad=w.clone();
                 bad.set(q,id);
                 assert_eq!(choose(&bad).last().unwrap().to,p(0,0,10));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_ridge_takes_a_short_proven_descent_before_a_flat_sweep() {
+        use crate::path::{Move, MoveKind};
+        fn step(_: &Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+            (safe(w,from) && safe(w,to) && from.y.abs_diff(to.y)<=1
+                && w.block(if to.y < from.y {to.up().up()} else {from.up().up()})
+                    .is_some_and(|b| b.passable() && b.fluid==Fluid::None))
+                .then_some(Move{from,to,kind,cost:1.,sprint:false,breaks:Vec::new(),place:None})
+        }
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for case in ["open","early","dead_end","cave","wet","unsupported","threat"] {
+                let mut w=GridWorld::flat();
+                let mut s=Sim::new(w.clone(),Vec3::new(0.5,138.,0.5)).snapshot();
+                s.integrated=true;
+                s.food=13;
+                s.health=14.;
+                let start=s.feet();
+                let p=|x:i32| start.offset(dx*x,x.min(0),dz*x);
+                for i in -5..=15 {w.set(p(i).down(),"snow_block");}
+                match case {
+                    "dead_end"=>w.set(p(-5).down(),"air"),
+                    "cave"=>w.set(p(-5).offset(0,9,0),"stone"),
+                    "wet"=>w.set(p(-3),"lava"),
+                    "unsupported"=>w.set(p(-3).down(),"air"),
+                    "threat"=>s.entities.push(EntityInfo{alive:true,hostile:true,
+                        pos:p(-9).bottom_center(),..Default::default()}),
+                    _=>{}
+                }
+                let mut f=Forage {allow_kitchen:true,..Default::default()};
+                if case!="early" {
+                    for i in (2..=6).rev() {
+                        s.pos=p(i*10).bottom_center();
+                        s.tick+=50;
+                        f.record_survey(&s);
+                        f.missed_food(&s);
+                    }
+                }
+                s.pos=start.bottom_center();
+                s.tick+=50;
+                f.record_survey(&s);
+                f.bearing=Some(Vec3::new(dx as f64,0.,dz as f64));
+                f.food_miss=Some(s.tick);
+                let route=f.food_walk(&s,&w,16.,true,step).unwrap();
+                let end=route.last().unwrap().to;
+                if case=="open" {assert_eq!(end,p(-4));}
+                else {assert_eq!(end.y,start.y,"{case}");}
+                assert!(route.iter().all(|m|m.breaks.is_empty() && m.place.is_none()
+                    && !m.sprint && m.from.y.abs_diff(m.to.y)<=1));
             }
         }
     }
