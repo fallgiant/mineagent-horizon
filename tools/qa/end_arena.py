@@ -86,14 +86,18 @@ def verify_iron_stock(stock):
 PERCH = (5, 6, 7)
 
 
-def observed_parts(response, root):
+def observed_parts(response, root, *, contacts=False):
     # The adapter marks root+1 as the sole hostile dragon part and removes
     # the unpickable root. Never substitute the root or a nearby wing.
+    # Keep contact diagnostics separate from the scoring head/neck pair.
+    # Pinned Horizon part_box indices 2,6,7 start at network root + 1.
+    names = ({root+3:'body', root+7:'wing1', root+8:'wing2'} if contacts
+             else {root+1:'head', root+2:'neck'})
     parts = {}
     for item in response.get('entities', []):
         if item.get('type') != 'minecraft:ender_dragon' or item.get('player') is not False:
             continue
-        part = {root+1:'head', root+2:'neck'}.get(item.get('id'))
+        part = names.get(item.get('id'))
         if not part:
             continue
         if part in parts:
@@ -140,6 +144,7 @@ class OpportunityRecorder:
             if 'entities' not in response:
                 raise ValueError('No entity observation')
             row['parts'] = observed_parts(response, row['boss'])
+            row['contactParts'] = observed_parts(response, row['boss'], contacts=True)
             stock = inventory.result()
             row['bedCount'] = stock['count']
             row['hotbarBeds'] = [s['inventorySlot'] for s in stock['slots'] if 0<=s['inventorySlot']<9]

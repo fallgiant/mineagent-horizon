@@ -251,7 +251,7 @@ class Capture(unittest.TestCase):
         def submit(fn,tool,**kwargs):
             f=Future()
             if tool=='world.get_nearby_entities':
-                f.set_result(dict(entities=[observed_entity(k) for k in range(20,25)]))
+                f.set_result(dict(entities=[observed_entity(k) for k in range(21,29)]))
             elif tool=='inventory.find':
                 f.set_result(dict(count=8,slots=[dict(inventorySlot=i) for i in range(8,16)]))
             else:
@@ -276,6 +276,9 @@ class Capture(unittest.TestCase):
         self.assertNotIn('private',str(info))
         row=info['samples'][0]
         self.assertEqual((row['requestTick'],row['observedByTick']),(2,3))
+        self.assertEqual({k:v['id'] for k,v in row['contactParts'].items()},
+                         dict(body=23,wing1=27,wing2=28))
+        self.assertEqual(set(row['parts']), {'head','neck','separation'})
         self.assertEqual(row['parts']['head']['id'],21)
         self.assertEqual(row['parts']['neck']['id'],22)
         self.assertEqual(row['parts']['separation'],1.)
@@ -285,6 +288,14 @@ class Capture(unittest.TestCase):
         self.assertEqual(row['bedCount'],8)
         self.assertEqual(row['aimedBlock'],[0,62,3])
         self.assertTrue(row['heldBed'] and row['grounded'])
+
+    def test_missing_wing_not_replaced_by_tail_or_another_dragon(self):
+        reply=dict(entities=[observed_entity(i) for i in [20,21,22,23,26,27,29]])
+        result=arena.observed_parts(reply,20,contacts=True)
+        self.assertEqual(set(result),{'body','wing1'})
+        reply['entities'].append(observed_entity(27))
+        self.assertEqual(arena.observed_parts(reply,20,contacts=True),{})
+        self.assertEqual(arena.observed_parts(reply,20)['head']['id'],21)
 
     def test_missing_head_not_replaced(self):
         result=arena.observed_parts(dict(entities=[observed_entity(i) for i in [20,22,23]]),20)
