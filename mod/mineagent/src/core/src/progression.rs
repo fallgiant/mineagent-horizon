@@ -2201,6 +2201,7 @@ impl<'a> Survey<'a> {
         }
         let mut due = if lake { self.lake_iron() } else { 0 };
         let mut first = None;
+        let mut missing = Vec::with_capacity(8);
         for (piece, cost) in [("iron_chestplate", 8), ("iron_leggings", 7), ("iron_helmet", 5), ("iron_boots", 4)] {
             if lean && piece != "iron_chestplate" {
                 continue;
@@ -2213,6 +2214,7 @@ impl<'a> Survey<'a> {
             }) {
                 due += cost;
                 first.get_or_insert(("armor", piece, cost));
+                missing.push(piece);
             }
         }
         if !s.inventory.iter().take(36).flatten().any(|it| {
@@ -2223,6 +2225,7 @@ impl<'a> Survey<'a> {
         }) {
             due += 2;
             first.get_or_insert(("combat", "iron_sword", 2));
+            missing.push("iron_sword");
         }
         let defended = s.inventory.iter().flatten().any(|it| {
             it.short() == "shield" && it.count > 0 && it.durability_left().is_none_or(|n| n > 10)
@@ -2230,6 +2233,7 @@ impl<'a> Survey<'a> {
         if !defended {
             due += 1;
             first.get_or_insert(("combat", "shield", 1));
+            missing.push("shield");
         }
         // On the first descent, small veins often pay for a shield long
         // before they pay for a chestplate. Use only carried supplies. Once
@@ -2280,7 +2284,15 @@ impl<'a> Survey<'a> {
         {
             return Some((stage, self.need("iron_ingot", due)));
         }
-        Some((stage, self.need(item, s.count(item) + 1)))
+        let mut step = self.need(item, s.count(item) + 1);
+        if self.pinned && step.s("tool") == Some("crafting.craft") {
+            if lake {
+                let carried = s.count("bucket") + s.count("water_bucket").min(1);
+                missing.extend(std::iter::repeat_n("bucket", 2u32.saturating_sub(carried) as usize));
+            }
+            workshop::batch_gear(s, &mut step, &missing);
+        }
+        Some((stage, step))
     }
 
     // A blocked aperture, a missing igniter or a player standing in the
@@ -5390,6 +5402,32 @@ mod tests {
         }
         assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("locate"));
         assert_eq!(s.count("flint"), 0);
+    }
+
+    #[test]
+    fn gear_uses_one_table_for_the_affordable_prefix_and_verifies_each_gain() {
+        let w = GridWorld::flat();
+        let mut s = snapshot(&[("iron_pickaxe",1), ("iron_ingot",24), ("crafting_table",1),
+            ("stick",1), ("oak_planks",6)]);
+        s.recipes = vec![
+            recipe("iron_chestplate",1,&["iron_ingot";8],3,3),
+            recipe("iron_leggings",1,&["iron_ingot";7],3,3),
+            recipe("iron_helmet",1,&["iron_ingot";5],3,2),
+            recipe("iron_boots",1,&["iron_ingot";4],3,2),
+            recipe("iron_sword",1,&["iron_ingot","iron_ingot","stick"],1,3),
+            recipe("shield",1,&["iron_ingot","oak_planks","oak_planks","oak_planks","oak_planks","oak_planks","oak_planks"],3,3),
+        ].into();
+        for (iron, expected) in [(24,4), (27,6), (15,2), (14,1)] {
+            s.inventory[1] = Some(Item::new("iron_ingot",iron));
+            let mut survey = Survey::new(&s,&w);
+            survey.pinned = true;
+            let (_, step) = survey.gear().unwrap();
+            let args = step.get("arguments").unwrap();
+            assert_eq!(args.s("item"),Some("minecraft:iron_chestplate"));
+            assert_eq!(args.get("items").and_then(Json::as_array).map_or(1,|v|v.len()),expected,"{step}");
+            assert_eq!(step.get("verify").unwrap().as_array().unwrap().len(),expected);
+            assert!(workshop::CraftJob::start(&s,&w,args).is_ok());
+        }
     }
 
     #[test]

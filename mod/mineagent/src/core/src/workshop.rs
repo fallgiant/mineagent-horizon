@@ -223,7 +223,10 @@ fn available(s: &Snapshot) -> BTreeMap<String, u32> {
 /// Whether one craft of the recipe can be filled (greedy: each ingredient takes the option
 /// with the most items left).
 pub fn can_craft(recipe: &RecipeInfo, have: &BTreeMap<String, u32>) -> bool {
-    let mut left = have.clone();
+    spend(recipe, &mut have.clone())
+}
+
+fn spend(recipe: &RecipeInfo, left: &mut BTreeMap<String, u32>) -> bool {
     for options in &recipe.ingredients {
         let pick = options.iter().map(|o| normalize(o)).filter(|o| left.get(o).copied().unwrap_or(0) > 0).max_by_key(|o| left[o]);
         match pick {
@@ -232,6 +235,32 @@ pub fn can_craft(recipe: &RecipeInfo, have: &BTreeMap<String, u32>) -> bool {
         }
     }
     true
+}
+
+/// One table, one cleanup. Preserve the planner's order and stop before
+/// an unaffordable recipe, an ingredient subgoal, or a full backpack.
+/// CraftJob still waits for each actual inventory gain before proceeding.
+pub(crate) fn batch_gear(s: &Snapshot, step: &mut Json, missing: &[&str]) {
+    let Some(args) = step.get("arguments") else { return; };
+    if missing.len() < 2 || s.menu.is_some() || args.s("recipeId").is_some()
+        || args.s("item") != Some(normalize(missing[0]).as_str()) || args.i("count") != Some(1)
+    { return; }
+    let free = s.inventory.iter().take(36).filter(|v|v.is_none()).count();
+    let mut budget = available(s);
+    let mut items = Vec::new();
+    let mut verify = Vec::new();
+    for &id in missing.iter().take(free) {
+        let Some(recipe) = find_recipe(s,id) else { break; };
+        if recipe.ingredients.is_empty() || recipe.result_count != 1 || !spend(recipe,&mut budget) { break; }
+        items.push(Json::obj().with("item",normalize(id)).with("count",1));
+        let target = s.count(id) + missing[..items.len()].iter().filter(|&&it|it==id).count() as u32;
+        verify.push(Json::obj().with("kind","inventory").with("item",normalize(id)).with("count",target));
+    }
+    if items.len() > 1 {
+        step.get_mut("arguments").unwrap().set("items",items);
+        step.set("verify",verify);
+        step.set("reason","Craft funded gear in priority order before recovering the table.");
+    }
 }
 
 /// Prefer craftable recipes, then the 2x2 grid. Preserve edible honey
