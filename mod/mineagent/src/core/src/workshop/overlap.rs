@@ -7,6 +7,7 @@ const INGOT: &str = "minecraft:iron_ingot";
 
 pub(super) enum PlankLoad {
     Ready,
+    Settling { tick: u64 },
     Pending { left: u32, amount: u32, tick: u64 },
     Confirmed,
 }
@@ -206,7 +207,10 @@ impl StationJob {
             || m.kind != "minecraft:furnace"
             || m.container != 3
             || m.slots.len() != 39
-            || !matches!(self.plank_load, Some(PlankLoad::Ready))
+            || !matches!(
+                self.plank_load,
+                Some(PlankLoad::Ready | PlankLoad::Settling { .. })
+            )
             || !funded(s, id, self.count)
             || !m
                 .slot(0)
@@ -214,6 +218,17 @@ impl StationJob {
             || m.slot(2).is_some()
         {
             return self.abandon_mixed("overlap_plank_load_changed");
+        }
+        // The menu can reflect the iron input on the first feed after the
+        // click. The adapter still suppresses single clicks for two feeds.
+        // In particular an exact fuel stack uses one quick move, and Pending
+        // must never wait for acknowledgement of a discarded request.
+        if matches!(self.plank_load, Some(PlankLoad::Ready)) {
+            self.plank_load = Some(PlankLoad::Settling { tick: self.ticks });
+            return Step::Wait;
+        }
+        if matches!(self.plank_load, Some(PlankLoad::Settling { tick }) if self.ticks - tick < 2) {
+            return Step::Wait;
         }
         let amount = boards_needed(self.count);
         let Some(c) = transfer(m, id, amount, 1) else {
@@ -238,7 +253,10 @@ impl StationJob {
         l: &Ledger,
     ) -> Option<Step> {
         let Some(PlankLoad::Pending { left, amount, tick }) = self.plank_load else {
-            return if matches!(self.plank_load, Some(PlankLoad::Ready)) {
+            return if matches!(
+                self.plank_load,
+                Some(PlankLoad::Ready | PlankLoad::Settling { .. })
+            ) {
                 Some(self.abandon_mixed("overlap_plank_load_interrupted"))
             } else {
                 None
@@ -456,21 +474,29 @@ mod tests {
 
     #[test]
     fn finish_private_load_with_confirmed_pickup_or_abort_on_live_flood() {
-        finish_load(false, false, 1);
-        finish_load(false, true, 1);
+        finish_load(0, false, 1);
+        finish_load(0, true, 1);
     }
 
     #[test]
     fn planks_are_capped_even_with_surplus_wood_or_extra_ore() {
-        finish_load(true, false, 1);
-        finish_load(true, true, 1);
-        finish_load(true, false, 3);
+        finish_load(12, false, 1);
+        finish_load(12, true, 1);
+        finish_load(12, false, 3);
     }
 
-    fn finish_load(planks: bool, flood: bool, drop_count: u32) {
+    #[test]
+    fn exact_plank_quick_move_survives_native_input_settle_window() {
+        finish_load(2, false, 1);
+    }
+
+    fn finish_load(planks: u32, flood: bool, drop_count: u32) {
         let (mut b, p) = bench();
-        if planks {
-            b.sim.give(2, OAK, 12);
+        if planks > 0 {
+            b.sim.give(2, OAK, planks);
+            if planks == 2 {
+                b.sim.give(4, "minecraft:stick", 2);
+            }
         }
         let mut ws = Workshop::default();
         let s = b.snapshot();
@@ -488,14 +514,15 @@ mod tests {
         let mut added = false;
         let mut receipt = false;
         let mut completed = false;
-        for _ in 0..1400 {
+        let mut settle_until = 0;
+        for tick in 0..1400 {
             let s = b.snapshot();
             let result = ws.tick(&s, &b.sim.world);
             for (event, _) in result.events {
                 if event == "iron_overlap_started" {
                     started = true;
-                    if planks {
-                        assert_eq!(s.count(OAK), 10);
+                    if planks > 0 {
+                        assert_eq!(s.count(OAK), planks - 2);
                     }
                     if flood {
                         b.sim.world.set(p.offset(1, 0, 0), "water");
@@ -505,7 +532,17 @@ mod tests {
                     receipt = true;
                 }
             }
-            b.step(&result.controls.unwrap_or_default());
+            let mut controls = result.controls.unwrap_or_default();
+            if planks == 2 && controls.inventory.len() == 1 {
+                // Model the native adapter declining a single operation
+                // until it has seen two more feeds since the last click.
+                if tick < settle_until {
+                    controls.inventory.clear();
+                } else {
+                    settle_until = tick + 2;
+                }
+            }
+            b.step(&controls);
             if !added && b.sim.world.block(p).unwrap().is_air() {
                 assert!(started && !flood);
                 // The simulator omits ordinary mining drops.
@@ -525,8 +562,8 @@ mod tests {
         assert_eq!(s.count(INGOT), if extended { 3 } else { 2 });
         assert_eq!(s.count("furnace"), 1);
         assert_eq!(s.count(RAW), if flood || extended { 0 } else { drop_count });
-        if planks {
-            assert_eq!(s.count(OAK), 10);
+        if planks > 0 {
+            assert_eq!(s.count(OAK), planks - 2);
         }
     }
 }
