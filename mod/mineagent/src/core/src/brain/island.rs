@@ -1,0 +1,596 @@
+//! Empty-handed ocean departure after repeated fruitless coastal surveys.
+//! A prefix with no visible bank is a probe, never a promised landing.
+//! Every outward edge has a dry or open-water reverse and a finite budget.
+use super::{BlockPos, BlockView, Controls, Json, Snapshot, shore};
+use crate::blocks::Fluid;
+use std::collections::VecDeque;
+
+const HEADINGS: [(i32, i32); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+];
+const FAN: usize = 32;
+const LIMIT: usize = 96;
+const TRIPS: usize = 3;
+#[derive(Default)]
+pub(super) struct Island {
+    failed: Vec<(BlockPos, usize)>,
+    next: u64,
+    route: Vec<BlockPos>,
+    index: usize,
+    heading: usize,
+    landed: bool,
+    returning: bool,
+    progress: u64,
+    deadline: u64,
+    status: &'static str,
+}
+
+fn solo(s: &Snapshot) -> bool {
+    s.in_world
+        && s.integrated
+        && !s.creative
+        && !s.dead
+        && s.pos.is_finite()
+        && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.gliding
+        && !s.in_lava
+        && !s.on_fire
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && !s.using_item
+        && s.max_air > 0
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.is_player || e.short_kind() == "player")
+}
+
+fn unsafe_near(s: &Snapshot, p: BlockPos) -> bool {
+    s.entities.iter().any(|e| {
+        e.alive
+            && (e.fuse_lit
+                || e.targeting_me
+                || e.hostile
+                || matches!(
+                    e.short_kind(),
+                    "drowned" | "guardian" | "elder_guardian" | "pufferfish" | "polar_bear"
+                ))
+            && e.pos.distance_sqr(p.center())
+                < if e.short_kind() == "pufferfish" {
+                    36.
+                } else {
+                    256.
+                }
+    })
+}
+
+fn water(w: &dyn BlockView, p: BlockPos) -> bool {
+    // Floating kelp and seagrass are passable. Waterlogged slabs, bubbles,
+    // flowing lips, magma, ice ceilings and unloaded cells are not.
+    let source = |b: &crate::blocks::BlockInfo| {
+        matches!(
+            b.id.as_str(),
+            "water" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass"
+        ) && matches!(b.fluid, Fluid::Water { source: true, .. })
+            && b.passable()
+            && !b.dangerous
+    };
+    w.block(p.down()).is_some_and(|b| source(&b))
+        && [p, p.up()]
+            .into_iter()
+            .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+        && w.block(p.down().down())
+            .is_some_and(|b| source(&b) || b.full() && b.standable() && b.fluid == Fluid::None)
+}
+
+fn edge(s: &Snapshot, w: &dyn BlockView, a: BlockPos, b: BlockPos) -> bool {
+    if unsafe_near(s, b) || !(shore::landing(s, w, b) || water(w, b)) {
+        return false;
+    }
+    if a.y != b.y {
+        // One natural dry stair down to the beach, never a drop into
+        // water off a high lip. Keep the standing jump back clear.
+        let lower = if a.y < b.y { a } else { b };
+        return (a.y - b.y).abs() == 1
+            && (a.x == b.x || a.z == b.z)
+            && shore::landing(s, w, a)
+            && shore::landing(s, w, b)
+            && w.block(lower.up().up()).is_some_and(|b| b.is_air());
+    }
+    // Both shoulders are swept when two grid planes are crossed together.
+    a.x == b.x
+        || a.z == b.z
+        || [BlockPos::new(a.x, b.y, b.z), BlockPos::new(b.x, b.y, a.z)]
+            .into_iter()
+            .all(|p| water(w, p) || shore::landing(s, w, p))
+}
+
+struct Ray {
+    path: Vec<BlockPos>,
+    dry: bool,
+    score: i32,
+    heading: usize,
+}
+
+fn ray(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    start: BlockPos,
+    heading: usize,
+    launch: bool,
+    budget: usize,
+) -> Option<Ray> {
+    let (x, z) = HEADINGS[heading];
+    let mut end = start;
+    let mut path = Vec::new();
+    let mut wet = 0;
+    let mut coast = 0;
+    for _ in 0..budget.min(FAN) {
+        let mut p = end.offset(x, 0, z);
+        if !edge(s, w, end, p) {
+            if launch && wet == 0 && p.y == start.y && edge(s, w, end, p.down()) {
+                p = p.down();
+            } else {
+                return None;
+            }
+        }
+        if water(w, p) {
+            wet += 1;
+        } else if wet == 0 && launch {
+            coast += 1;
+            if coast > 4 {
+                return None;
+            }
+        } else {
+            if launch && wet < 6 {
+                return None;
+            }
+            // Avoid beaching on single pillars. A natural landing needs
+            // two further connected dry treads and stable headroom.
+            let mut q = p;
+            let mut green = false;
+            for _ in 0..2 {
+                green |= w.block(q.down()).is_some_and(|b| {
+                    matches!(
+                        b.id.as_str(),
+                        "grass_block" | "podzol" | "dirt" | "moss_block"
+                    )
+                });
+                let next = q.offset(x, 0, z);
+                q = [next, next.up()]
+                    .into_iter()
+                    .find(|&q| shore::landing(s, w, q) && !unsafe_near(s, q))?;
+            }
+            path.push(p);
+            return Some(Ray {
+                path,
+                dry: true,
+                score: 200 + if green { 80 } else { 0 } - wet,
+                heading,
+            });
+        }
+        path.push(p);
+        end = p;
+    }
+    (wet >= 24).then_some(Ray {
+        path,
+        dry: false,
+        score: wet,
+        heading,
+    })
+}
+
+impl Island {
+    pub(super) fn report(&self) -> Json {
+        Json::obj()
+            .with("decision", self.status)
+            .with("attempts", self.failed.len())
+            .with("steps", self.index)
+            .with("length", self.route.len())
+            .with("heading", self.heading)
+            .with("returning", self.returning)
+            .with("bankVisible", self.landed)
+    }
+
+    pub(super) fn start(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        past: &VecDeque<(BlockPos, u64)>,
+    ) -> Option<BlockPos> {
+        if stage.s("goal") != Some("credits")
+            || stage.b("freshWorld") != Some(true)
+            || stage.b("explore") == Some(false)
+            || stage.b("allowWater") == Some(false)
+            || !solo(s)
+            || !s.on_ground
+            || s.in_water
+            || s.eye_in_water
+            || s.air < s.max_air
+            || s.health < 16.
+            || s.food < 12
+            || s.hurt_time != 0
+            || s.damage_taken > 0.
+            || !(62..=66).contains(&s.feet().y)
+            || self.failed.len() >= TRIPS
+            || s.tick < self.next
+            || s.inventory.iter().flatten().any(|it| it.count > 0)
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.short_kind().ends_with("_boat") || e.short_kind().ends_with("_raft"))
+                    && e.pos.distance_sqr(s.pos) < 144.
+            })
+            || unsafe_near(s, s.feet())
+            || !shore::landing(s, w, s.feet())
+        {
+            return None;
+        }
+        let mut history = Vec::new();
+        for &(p, tick) in past.iter().rev().take(16) {
+            if s.tick.checked_sub(tick).is_some_and(|n| n < 600)
+                && !history.iter().any(|&(q, _)| p.dist_sqr(q) < 9)
+            {
+                history.push((p, tick));
+            }
+        }
+        if history.len() < 5
+            || !history
+                .iter()
+                .any(|&(p, t)| s.tick - t >= 160 && p.dist_sqr(s.feet()) >= 18 * 18)
+        {
+            return None;
+        }
+        self.next = s.tick + 60;
+        self.status = "no_departure";
+        let f = s.feet();
+        let mut best = None;
+        for h in 0..8 {
+            if self.failed.iter().any(|&(p, old)| {
+                p.dist_sqr(f) < 64 * 64 && (old == h || (old + 1) % 8 == h || (old + 7) % 8 == h)
+            }) {
+                continue;
+            }
+            let Some(mut r) = ray(s, w, f, h, true, LIMIT) else {
+                continue;
+            };
+            let end = *r.path.last()?;
+            if history.iter().any(|&(p, _)| p.dist_sqr(end) < 144) {
+                continue;
+            }
+            // Favor the side facing away from the walked coastline.
+            r.score += history
+                .iter()
+                .filter(|(p, _)| p.dist_sqr(end) > p.dist_sqr(f) + end.dist_sqr(f))
+                .count() as i32;
+            if best.as_ref().is_none_or(|b: &Ray| b.score < r.score) {
+                best = Some(r);
+            }
+        }
+        let r = best?;
+        self.failed.push((f, r.heading));
+        self.heading = r.heading;
+        self.route = vec![f];
+        self.route.extend(r.path);
+        self.index = 0;
+        self.landed = r.dry;
+        self.returning = false;
+        self.progress = s.tick;
+        self.deadline = s.tick + 1800;
+        self.next = s.tick + 1200;
+        self.status = "depart";
+        self.route.last().copied()
+    }
+
+    fn finish(&mut self, reason: &'static str) -> Option<Controls> {
+        self.status = reason;
+        self.route.clear();
+        self.index = 0;
+        None
+    }
+
+    fn turn(&mut self, s: &Snapshot, reason: &'static str) -> bool {
+        if self.returning || self.index == 0 {
+            return false;
+        }
+        self.route.truncate(self.index + 1);
+        self.route.reverse();
+        self.index = 0;
+        self.landed = true;
+        self.returning = true;
+        self.progress = s.tick;
+        self.deadline = s.tick + 1800;
+        self.status = reason;
+        true
+    }
+
+    pub(super) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let end = *self.route.last()?;
+        if !solo(s)
+            || (s.pos.y - end.y as f64).abs() > 2.
+            || s.tick < self.progress
+            || s.hurt_time != 0
+            || s.damage_taken > 0.
+            || s.health < 12.
+        {
+            return self.finish("survival");
+        }
+        if s.on_ground && !s.in_water && s.feet() == end && self.landed && shore::landing(s, w, end)
+        {
+            return self.finish(if self.returning { "returned" } else { "landed" });
+        }
+        if s.eye_in_water || s.air < s.max_air * 3 / 4 {
+            if s.tick.saturating_sub(self.progress) > 40 {
+                return self.finish("breath");
+            }
+            return Some(Controls {
+                active: true,
+                jump: true,
+                pitch: Some(-12.),
+                ..Controls::idle()
+            });
+        }
+        if s.tick >= self.deadline || s.tick - self.progress > 50 || s.food < 9 || s.health < 16. {
+            if self.returning && (s.tick >= self.deadline || s.tick - self.progress > 50) {
+                return self.finish("stalled");
+            }
+            if !self.returning && !self.turn(s, "recall") {
+                return self.finish("abort");
+            }
+        }
+        let here = self.route[self.index];
+        if here.bottom_center().sub(s.pos).horizontal_length() > 1.85 {
+            return self.finish("drift");
+        }
+        if let Some(&next) = self.route.get(self.index + 1)
+            && next.bottom_center().sub(s.pos).horizontal_length() < 0.55
+        {
+            self.index += 1;
+            self.progress = s.tick;
+        }
+        let from = self.route[self.index];
+        if !self.landed && self.index + 2 >= self.route.len() {
+            // Probe the new horizon only at a handoff. A diagonal bank
+            // beats continuing straight. Never leave the observed trail
+            // without a checked connection for the return swim.
+            let left = LIMIT - self.index;
+            let best = [self.heading, (self.heading + 1) % 8, (self.heading + 7) % 8]
+                .into_iter()
+                .filter_map(|h| ray(s, w, from, h, false, left))
+                .filter(|r| r.dry || r.heading == self.heading)
+                .max_by_key(|r| r.score);
+            if let Some(r) = best {
+                self.route.truncate(self.index + 1);
+                self.route.extend(r.path);
+                self.landed = r.dry;
+                self.heading = r.heading;
+                self.status = if self.landed { "approach" } else { "extend" };
+            } else if !self.turn(s, "no_bank") {
+                return self.finish("no_bank");
+            }
+        }
+        let next = *self.route.get(self.index + 1).unwrap_or(&from);
+        if !edge(s, w, from, next)
+            || (next == *self.route.last()? && self.landed && !shore::landing(s, w, next))
+        {
+            if !self.turn(s, "blocked") {
+                return self.finish("blocked");
+            }
+            return self.tick(s, w);
+        }
+        let delta = next.bottom_center().sub(s.pos);
+        Some(Controls {
+            active: true,
+            yaw: Some(crate::geom::yaw_of(delta)),
+            pitch: Some(0.),
+            forward: if delta.horizontal_length() > 0.15 {
+                1.
+            } else {
+                0.
+            },
+            jump: s.in_water || next.y > s.feet().y && s.on_ground,
+            ..Controls::idle()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geom::Vec3,
+        sim::{GridWorld, Sim},
+        snapshot::{EntityInfo, Item},
+    };
+
+    fn coast(h: usize, width: i32) -> (Snapshot, GridWorld, Json, VecDeque<(BlockPos, u64)>) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.tick = 800;
+        let mut w = sim.world;
+        let f = s.feet();
+        let (x, z) = HEADINGS[h];
+        let history = (0..6)
+            .map(|i| (f.offset(-i * x * 5, 0, -i * z * 5), s.tick - i as u64 * 55))
+            .collect();
+        for i in 1..=width {
+            let p = f.offset(i * x, -1, i * z);
+            w.set(p, if i % 3 == 0 { "kelp" } else { "water" });
+            w.set(p.down(), "water");
+            if x * z != 0 {
+                for q in [p.offset(-x, 0, 0), p.offset(0, 0, -z)] {
+                    w.set(q, "water");
+                }
+            }
+        }
+        for i in width + 1..=width + 3 {
+            w.set(f.offset(i * x, -1, i * z), "grass_block");
+        }
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        (s, w, stage, history)
+    }
+
+    fn swim_to(s: &mut Snapshot, pos: BlockPos) {
+        s.tick += 8;
+        s.in_water = true;
+        s.on_ground = false;
+        s.pos = pos.bottom_center().add(Vec3::new(0., -0.85, 0.));
+    }
+
+    #[test]
+    fn every_heading_reaches_verified_land_without_sprint_or_edits() {
+        for h in 0..8 {
+            let (mut s, w, stage, hist) = coast(h, 16);
+            let mut pilot = Island::default();
+            let f = s.feet();
+            let (x, z) = HEADINGS[h];
+            let end = pilot.start(&s, &w, &stage, &hist).unwrap();
+            assert_eq!(end, f.offset(x * 17, 0, z * 17));
+            assert!(pilot.landed);
+            for i in 0..=16 {
+                if i > 0 {
+                    swim_to(&mut s, f.offset(i * x, 0, i * z));
+                }
+                let c = pilot.tick(&s, &w).unwrap();
+                assert!(c.forward > 0. && !c.sprint && !c.use_click && !c.attack_click);
+                assert_eq!(c.jump, i > 0);
+            }
+            s.pos = end.bottom_center();
+            s.on_ground = true;
+            s.in_water = false;
+            assert!(pilot.tick(&s, &w).is_none());
+            assert_eq!(pilot.status, "landed");
+        }
+    }
+
+    #[test]
+    fn raised_beach_requires_a_real_dry_tread_back() {
+        let (mut s, mut w, stage, hist) = coast(0, 20);
+        let f = s.feet();
+        w.set(f, "sand");
+        s.pos = f.up().bottom_center();
+        assert!(Island::default().start(&s, &w, &stage, &hist).is_none());
+        w.set(f.offset(1, -1, 0), "stone");
+        assert!(Island::default().start(&s, &w, &stage, &hist).is_some());
+        w.set(f.offset(1, 2, 0), "stone");
+        assert!(Island::default().start(&s, &w, &stage, &hist).is_none());
+    }
+
+    #[test]
+    fn probes_reveal_beyond_initial_horizon_and_recall_in_open_water() {
+        for width in [49, 180] {
+            let (mut s, mut w, stage, hist) = coast(0, width);
+            let f = s.feet();
+            // Open sea on the flanks as well. A one-block-wide strip
+            // would correctly let the swimmer step sideways onto land.
+            for x in 20..=width {
+                for z in -33..=33 {
+                    w.set(f.offset(x, -1, z), "water");
+                }
+            }
+            let mut pilot = Island::default();
+            assert_eq!(
+                pilot.start(&s, &w, &stage, &hist),
+                Some(f.offset(FAN as i32, 0, 0))
+            );
+            assert!(!pilot.landed);
+            for i in 1..=LIMIT as i32 {
+                swim_to(&mut s, f.offset(i, 0, 0));
+                let c = pilot.tick(&s, &w).unwrap();
+                assert!(c.jump && !c.sprint);
+                if pilot.landed {
+                    break;
+                }
+            }
+            if width == 49 {
+                assert!(!pilot.returning);
+                assert_eq!(pilot.route.last().copied(), Some(f.offset(50, 0, 0)));
+            } else {
+                assert!(pilot.returning);
+                assert_eq!(pilot.route.last().copied(), Some(f));
+                assert!(pilot.route.len() <= LIMIT + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn draws_breath_then_retraces_when_route_changes() {
+        for hazard in ["magma_block", "stone", "drowned", "flow", "hunger"] {
+            let (mut s, mut w, stage, hist) = coast(0, 30);
+            let f = s.feet();
+            let mut pilot = Island::default();
+            pilot.start(&s, &w, &stage, &hist).unwrap();
+            for i in 1..=5 {
+                swim_to(&mut s, f.offset(i, 0, 0));
+                assert!(pilot.tick(&s, &w).is_some());
+            }
+            s.eye_in_water = true;
+            s.air = 30;
+            let breath = pilot.tick(&s, &w).unwrap();
+            assert!(breath.jump && breath.forward == 0. && !breath.sprint);
+            s.eye_in_water = false;
+            s.air = s.max_air;
+            match hazard {
+                "drowned" => s.entities.push(EntityInfo {
+                    kind: "drowned".into(),
+                    alive: true,
+                    pos: f.offset(21, 0, 0).center(),
+                    ..Default::default()
+                }),
+                "magma_block" => w.set(f.offset(6, -2, 0), hazard),
+                "flow" => w.set(f.offset(6, -1, 0), "water[level=4]"),
+                "hunger" => s.food = 8,
+                _ => w.set(f.offset(6, 1, 0), hazard),
+            }
+            let back = pilot.tick(&s, &w).unwrap();
+            assert!(
+                pilot.returning && back.forward > 0. && !back.sprint,
+                "{hazard}"
+            );
+            assert_eq!(pilot.route.last().copied(), Some(f));
+        }
+    }
+
+    #[test]
+    fn refuses_unproven_or_repeated_departures() {
+        for fault in [
+            "short", "owned", "nearby", "air", "blocked", "hidden", "disabled", "solo", "same",
+        ] {
+            let (mut s, mut w, mut stage, mut hist) = coast(1, 30);
+            let mut pilot = Island::default();
+            match fault {
+                "short" => hist.truncate(4),
+                "owned" => s.inventory[0] = Some(Item::new("oak_boat", 1)),
+                "nearby" => s.entities.push(EntityInfo {
+                    alive: true,
+                    kind: "oak_boat".into(),
+                    pos: s.pos,
+                    ..Default::default()
+                }),
+                "air" => s.air -= 1,
+                "blocked" => w.set(s.feet().offset(8, 0, 7), "stone"),
+                "hidden" => w.limit = 10,
+                "disabled" => stage.set("allowWater", false),
+                "solo" => s.entities.push(EntityInfo {
+                    is_player: true,
+                    ..Default::default()
+                }),
+                _ => pilot.failed.push((s.feet(), 1)),
+            }
+            assert!(pilot.start(&s, &w, &stage, &hist).is_none(), "{fault}");
+        }
+    }
+}
