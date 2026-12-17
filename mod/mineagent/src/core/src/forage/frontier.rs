@@ -386,6 +386,57 @@ mod tests {
     }
 
     #[test]
+    fn depleted_ice_shelf_keeps_the_verified_crown_bearing_across_food_legs() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut w=GridWorld::flat();
+            w.ground=71;
+            let mut s=Sim::new(w.clone(),Vec3::new(0.5,71.,0.5)).snapshot();
+            s.food=6;
+            s.health=2.;
+            s.tick=1400;
+            let origin=s.feet();
+            let p=|r,y| origin.offset(dx*r,y,dz*r);
+            w.set(p(0,-1),"snow_block");
+            w.set(p(0,-2),"packed_ice");
+            w.set(p(16,-1),"packed_ice");
+            w.set(p(46,8),"spruce_leaves");
+            let mut f=Forage::default();
+            f.record_survey(&s);
+            f.bearing=Some(Vec3::new(-f64::from(dx),0.,-f64::from(dz)));
+            for n in 1..=6 {
+                f.empty_ground.push_back((100*n as u64,p(94-10*n,0)));
+            }
+            for r in [16,32] {
+                f.food_miss=Some(s.tick);
+                let goal=f.frontier(&s,&w,0,16.,None).unwrap();
+                assert_eq!(goal,p(r,0));
+                assert!(f.bearing.unwrap().dot(Vec3::new(dx as f64,0.,dz as f64))>0.99);
+                s.tick+=100;
+                s.pos=goal.bottom_center();
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_survey_ignores_concealed_crowns_and_unrelated_coverage_searches() {
+        for coverage in [false,true] {
+            let mut w=GridWorld::flat();
+            w.ground=67;
+            let s=Sim::new(w.clone(),Vec3::new(0.5,67.,0.5)).snapshot();
+            w.set(s.feet().down(),"packed_ice");
+            w.set(s.feet().offset(46,8,0),"spruce_leaves");
+            if !coverage {
+                for y in 0..=9 { w.set(s.feet().offset(25,y,0),"packed_ice"); }
+            }
+            let mut f=Forage::default();
+            f.bearing=Some(Vec3::new(-1.,0.,0.));
+            let penalty:CoveragePenalty<'_>=&|_,_,_|0.;
+            let goal=f.scored_frontier(&s,&w,0,16.,None,coverage.then_some(penalty)).unwrap();
+            assert!(goal.x < 0,"{goal:?}");
+        }
+    }
+
+    #[test]
     fn compare_complete_routes_across_rotated_obstacles() {
         for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
             for distance in [5, 9, 16] {

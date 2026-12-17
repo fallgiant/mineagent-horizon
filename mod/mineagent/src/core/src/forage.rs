@@ -1018,8 +1018,13 @@ impl Forage {
         // A frozen ocean has excellent walking scores but no logs or
         // forage. Look past the next leg for a visible forest or pasture.
         // Keep real livestock, coverage surveys and ice peaks independent.
-        let crossing = coverage.is_none() && herd.is_none() && (60..=66).contains(&origin.y)
-            && w.block(origin.down()).is_some_and(|b| matches!(b.id.as_str(), "ice" | "packed_ice" | "blue_ice"));
+        // A low iceberg can lift the survey above sea level for several
+        // legs. Count snow only with ice directly under that cap.
+        let ice = |p| w.block(p).is_some_and(|b| matches!(b.id.as_str(), "ice" | "packed_ice" | "blue_ice"));
+        let crossing = coverage.is_none() && herd.is_none() && (60..=76).contains(&origin.y)
+            && (ice(origin.down()) || (w.block(origin.down()).is_some_and(|b| b.id == "snow_block")
+                && ice(origin.down().down())));
+        let mut shore_legs = Vec::new();
         let mut candidates = Vec::new();
         for i in 0..16 {
             let angle = heading_angle + i as f64 * std::f64::consts::TAU / 16.;
@@ -1028,7 +1033,10 @@ impl Forage {
             let green_ahead = (desert || crossing) && coverage.is_none()
                 && [22., 30., 46.].into_iter().take(if crossing { 3 } else { 2 }).any(|r| {
                     let q = origin.offset((angle.cos() * r).round() as i32, 0, (angle.sin() * r).round() as i32);
-                    (-4..=5).any(|dy| {
+                    // A spruce crown may be the only visible part above
+                    // the bank. Stay within the shared frontier read limit.
+                    let top = if crossing { 10 } else { 5 };
+                    (-4..=top).any(|dy| {
                         let p = q.offset(0, dy, 0);
                         w.block(p).is_some_and(|b| {
                             if matches!(b.id.as_str(), "grass_block" | "podzol") {
@@ -1088,9 +1096,11 @@ impl Forage {
                             cost -= 100.;
                         }
                     }
+                    let shore = crossing && (green_ahead
+                        || matches!(floor.id.as_str(), "grass_block" | "podzol"));
                     if let Some(animal) = herd {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
-                    } else if let Some(edges) = &boundary {
+                    } else if !shore && let Some(edges) = &boundary {
                         let step = d.sub(origin.bottom_center());
                         let gain = edges.iter().map(|(axis, limit)| axis.dot(step) - limit)
                             .fold(f64::NEG_INFINITY, f64::max);
@@ -1100,7 +1110,7 @@ impl Forage {
                         if surface_edge.is_none() && origin.y >= 96 && !snowy { cost += 9. * step.y; }
                     }
                     let coverage_cost = coverage.map(|penalty| penalty(origin,p,&self.surveys));
-                    if let Some(dir) = direction {
+                    if !shore && let Some(dir) = direction {
                         let forward = dir.dot(d.sub(origin.bottom_center()));
                         // A recovered direction can discourage reversal, but
                         // must not buy back the penalty for an already surveyed
@@ -1115,12 +1125,18 @@ impl Forage {
                     }
                     if let Some(penalty) = coverage_cost {
                         cost += penalty;
+                    } else if shore {
+                        // A visible landmark beats a blind 16-block outward
+                        // gain (10 per block) plus heading (3 per block).
+                        // Recent visits and route risks still count in full.
+                        cost -= 220.;
                     } else if matches!(floor.id.as_str(), "grass_block" | "podzol") {
-                        cost -= if desert || crossing { 155. } else { 28. };
+                        cost -= if desert { 155. } else { 28. };
                     } else if green_ahead {
-                        cost -= if crossing { 220. } else { 115. };
+                        cost -= 115.;
                     }
                     if !candidates.iter().any(|&(_, q)| q == p) {
+                        if shore { shore_legs.push(p); }
                         candidates.push((cost, p));
                     }
                     break;
@@ -1137,7 +1153,7 @@ impl Forage {
             self.local_leg(s, &view, span, false)
         })?;
         // The verified new route, not a stale heading, guides later legs.
-        if resume.is_some() || surface_edge.is_some() { self.bearing = None; }
+        if resume.is_some() || surface_edge.is_some() || shore_legs.contains(&p) { self.bearing = None; }
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
