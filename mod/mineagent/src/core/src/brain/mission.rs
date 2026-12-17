@@ -721,6 +721,19 @@ impl Brain {
             {
                 return Some("needs_assistance");
             }
+            // The last pinned ore of a funded load can be mined during
+            // the first cook. Never send a mining flag through public RPC.
+            let mut overlap = None;
+            if self.campaign.is_some() && m.args.s("goal") == Some("dragon")
+                && m.args.b("freshWorld") == Some(true) && m.args.b("pinnedGather") == Some(true)
+                && m.args.b("allowBreak") == Some(true) && m.args.b("allowPlace") == Some(true)
+                && m.next.b("finishIronLoad") == Some(true) && m.next.s("tool") == Some("baritone.mine")
+                && let Some(p) = m.observed
+                && let Some(smelt) = crate::workshop::iron_overlap(s, w, p)
+            {
+                m.next = smelt;
+                overlap = Some(p);
+            }
             let Some(tool) = m.next.s("tool") else {
                 if m.next.s("kind") == Some("escape") {
                     m.phase = "waiting_for_safety";
@@ -813,6 +826,9 @@ impl Brain {
                         return Some("job_rejected");
                     }
                     m.job = r.s("id").map(str::to_owned);
+                    if let Some(p) = overlap {
+                        self.workshop.mine_while_lit(p);
+                    }
                     if tool == "crafting.craft" && m.next.b("secondFurnace") == Some(true) {
                         m.split_origin = Some(s.feet());
                     }

@@ -1,0 +1,359 @@
+//! Finish a pinned iron load during the first cook. No roaming or
+//! opportunistic retargeting. A one-cell pickup keeps the furnace in sight.
+use super::*;
+
+const RAW: &str = "minecraft:raw_iron";
+const INGOT: &str = "minecraft:iron_ingot";
+
+pub(super) struct Vein {
+    target: BlockPos,
+    origin: Option<BlockPos>,
+    fuel_left: u32,
+    sent: Option<(u32, u64)>,
+    returning: bool,
+}
+
+fn quiet(s: &Snapshot) -> bool {
+    Interrupted::solo(s)
+        && s.on_ground
+        && !s.in_lava
+        && !s.in_water
+        && !s.on_fire
+        && s.vehicle.is_none()
+        && !s.using_item
+        && s.health >= 16.
+        && s.food >= 16
+        && s.hurt_time == 0
+        && s.damage_taken <= 0.
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && (e.hostile || e.targeting_me || e.fuse_lit)
+                && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) < 256.)
+        })
+}
+
+fn safe_face(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let f = s.feet();
+    if !(f.y..=f.y + 1).contains(&p.y)
+        || (p.x - f.x).abs() + (p.z - f.z).abs() != 1
+        || !dry_stance(w, f)
+        || !stable_floor(w, p.down())
+        || [
+            p.up(),
+            p.offset(1, 0, 0),
+            p.offset(-1, 0, 0),
+            p.offset(0, 0, 1),
+            p.offset(0, 0, -1),
+        ]
+        .into_iter()
+        .any(|q| {
+            w.block(q).is_none_or(|b| {
+                b.fluid != crate::blocks::Fluid::None || b.dangerous || q == p.up() && b.falls
+            })
+        })
+        || interact::exposed_hit(w, s.eye(), p).is_none()
+    {
+        return false;
+    }
+    let Some(b) = w.block(p) else { return false };
+    matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore")
+        && b.breakable()
+        && !b.dangerous
+        && crate::inventory::best_tool_for(s, &b)
+            .and_then(|slot| s.item(slot))
+            .is_some_and(|i| {
+                matches!(
+                    i.short(),
+                    "stone_pickaxe"
+                        | "copper_pickaxe"
+                        | "iron_pickaxe"
+                        | "diamond_pickaxe"
+                        | "netherite_pickaxe"
+                ) && i.durability_left().is_none_or(|d| d >= 3)
+            })
+}
+
+pub(crate) fn iron_overlap(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Json> {
+    let n = s.count(RAW);
+    if !(2..8).contains(&n)
+        || !quiet(s)
+        || s.menu.is_some()
+        || s.screen_open
+        || s.count("furnace") == 0
+        || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
+        || !safe_face(s, w, p)
+        || station_site(s, w, &[]).is_none()
+    {
+        return None;
+    }
+    let fuel = ["minecraft:coal", "minecraft:charcoal"]
+        .into_iter()
+        .find(|id| s.count(id) > 0)?;
+    let args = Json::obj()
+        .with("input", RAW)
+        .with("output", INGOT)
+        .with("count", n)
+        .with("privateFurnace", true)
+        .with("cleanupAfter", true)
+        .with("fuel", fuel);
+    let verify = Json::obj()
+        .with("kind", "inventory")
+        .with("item", INGOT)
+        .with("count", s.count(INGOT) + n);
+    Some(
+        Json::obj()
+            .with("kind", "smelt")
+            .with("tool", "furnace.smelt")
+            .with("arguments", args)
+            .with("verify", vec![verify])
+            .with("mineWhileLit", p.arr()),
+    )
+}
+
+impl Workshop {
+    pub(crate) fn mine_while_lit(&mut self, target: BlockPos) {
+        if let Some((_, Work::Station(st))) = &mut self.active
+            && st.op == Operation::Smelt
+            && st.private_furnace
+            && st.extract
+            && st.mixed.is_none()
+            && st.input.as_deref() == Some(RAW)
+            && st.output.as_deref() == Some(INGOT)
+            && matches!(
+                st.fuel.as_deref(),
+                Some("minecraft:coal" | "minecraft:charcoal")
+            )
+            && (2..8).contains(&st.count)
+        {
+            st.vein = Some(Vein {
+                target,
+                origin: None,
+                fuel_left: 0,
+                sent: None,
+                returning: false,
+            });
+        }
+    }
+}
+
+impl StationJob {
+    fn owned_here(&self, s: &Snapshot, w: &dyn BlockView, l: &Ledger) -> bool {
+        self.placed_here
+            && self.pos.is_some_and(|p| {
+                l.owns_station(&s.dimension, p, "furnace")
+                    && block_is(w, p, "furnace")
+                    && interact::reachable(s, p)
+            })
+    }
+
+    pub(super) fn overlap_tick(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        l: &Ledger,
+        m: &MenuView,
+    ) -> Option<Step> {
+        let mut v = self.vein.take()?;
+        let stored = m.slot(0).map_or(0, |i| i.count) + m.slot(2).map_or(0, |i| i.count);
+        let fuel = m.slot(1).map_or(0, |i| i.count);
+        let valid = self.owned_here(s, w, l)
+            && Interrupted::solo(s)
+            && m.kind == "minecraft:furnace"
+            && m.container == 3
+            && m.slots.len() == 39
+            && m.carried.is_none()
+            && m.slot(0).is_none_or(|i| i.id == RAW)
+            && m.slot(2).is_none_or(|i| i.id == INGOT)
+            && m.slot(1).is_none_or(|i| Some(&i.id) == self.fuel.as_ref());
+        if v.origin.is_none() {
+            if !valid
+                || !quiet(s)
+                || stored != self.count
+                || s.count(RAW) != 0
+                || !safe_face(s, w, v.target)
+                || !furnace_lit(w, self.pos?)
+            {
+                return None;
+            }
+            v.origin = Some(s.feet());
+            v.fuel_left = fuel;
+            self.events
+                .push(("iron_overlap_started".into(), v.target.arr().into()));
+            self.vein = Some(v);
+            self.enter("mining_while_lit");
+            return Some(Step::Run(Controls {
+                actions: vec![Action::CloseScreen],
+                active: true,
+                ..Controls::idle()
+            }));
+        }
+        if !valid || fuel > v.fuel_left {
+            return Some(self.abandon_mixed("overlap_station_changed"));
+        }
+        if let Some((n, t)) = v.sent {
+            if stored == self.count + n && s.count(RAW) == 0 {
+                self.count += n;
+                self.events
+                    .push(("iron_overlap_loaded".into(), Json::obj().with("extra", n)));
+                return None;
+            }
+            if self.ticks - t > 30 {
+                return Some(self.abandon_mixed("overlap_transfer_unconfirmed"));
+            }
+            self.vein = Some(v);
+            return Some(Step::Wait);
+        }
+        if stored != self.count {
+            return Some(self.abandon_mixed("overlap_contents_changed"));
+        }
+        let n = s.count(RAW);
+        if n == 0
+            || self.count + n > 8
+            || !quiet(s)
+            || !furnace_lit(w, self.pos?)
+            || m.slot(m.player_slot_with(RAW)?)?.count != n
+        {
+            return None;
+        }
+        let c = self.quick_move_player(m, RAW)?;
+        v.sent = Some((n, self.ticks));
+        self.vein = Some(v);
+        self.last_load = self.ticks;
+        Some(Step::Run(c))
+    }
+
+    pub(super) fn mine_ore(&mut self, s: &Snapshot, w: &dyn BlockView, l: &Ledger) -> Step {
+        if !self.owned_here(s, w, l) || !Interrupted::solo(s) {
+            return self.finish_abandoned(s, l);
+        }
+        let age = self.since();
+        let v = self.vein.as_mut().unwrap();
+        let p = v.target;
+        let base = v.origin.unwrap();
+        if s.menu.is_some() {
+            if age < 6 {
+                return Step::Wait;
+            }
+            self.enter("smelting");
+            return Step::Wait;
+        }
+        if age < 110 && quiet(s) && !s.screen_open && dry_stance(w, s.feet()) {
+            if s.feet() != base {
+                v.returning = true;
+                if s.feet().dist_sqr(base) == 1 && pickup_path(w, s.feet(), base, false) {
+                    return Step::Run(interact::walk_to(s, base.bottom_center()));
+                }
+            } else if !v.returning && s.count(RAW) == 0 && age < 90 {
+                if safe_face(s, w, p) {
+                    return self.equip_or_act(interact::break_block(s, w, p));
+                }
+                if w.block(p).is_some_and(|b| b.is_air())
+                    && age < 75
+                    && p.y == base.y
+                    && pickup_path(w, base, p, false)
+                {
+                    return Step::Run(interact::walk_to(s, p.bottom_center()));
+                }
+            }
+        }
+        self.enter("opening");
+        Step::Wait
+    }
+
+    fn finish_abandoned(&mut self, s: &Snapshot, l: &Ledger) -> Step {
+        self.failure = Some("overlap_ownership_lost".into());
+        self.finish(s, l, "failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workshop::tests::Bench;
+
+    fn bench() -> (Bench, BlockPos) {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:furnace", 1);
+        b.sim.give(1, RAW, 2);
+        b.sim.give(2, "minecraft:coal", 1);
+        b.sim.give(3, "minecraft:stone_pickaxe", 1);
+        let p = BlockPos::new(1, 64, 0);
+        b.sim.world.set(p, "minecraft:iron_ore");
+        (b, p)
+    }
+
+    #[test]
+    fn reject_hazardous_ore_and_full_load() {
+        let (mut b, p) = bench();
+        let mut s = b.snapshot();
+        assert!(iron_overlap(&s, &b.sim.world, p).is_some());
+        s.inventory[1] = Some(Item::new(RAW, 8));
+        assert!(iron_overlap(&s, &b.sim.world, p).is_none());
+        for (q, id) in [
+            (p.up(), "gravel"),
+            (p.down(), "air"),
+            (p.offset(0, 0, 1), "lava"),
+        ] {
+            let (mut b, p) = bench();
+            b.sim.world.set(q, id);
+            let s = b.snapshot();
+            assert!(iron_overlap(&s, &b.sim.world, p).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn finish_private_load_with_confirmed_pickup_or_abort_on_live_flood() {
+        for flood in [false, true] {
+            let (mut b, p) = bench();
+            let mut ws = Workshop::default();
+            let s = b.snapshot();
+            let plan = iron_overlap(&s, &b.sim.world, p).unwrap();
+            ws.start(
+                "ore",
+                "furnace.smelt",
+                plan.get("arguments").unwrap(),
+                &s,
+                &b.sim.world,
+            )
+            .unwrap();
+            ws.mine_while_lit(p);
+            let mut started = false;
+            let mut added = false;
+            let mut receipt = false;
+            let mut completed = false;
+            for _ in 0..1400 {
+                let s = b.snapshot();
+                let result = ws.tick(&s, &b.sim.world);
+                for (event, _) in result.events {
+                    if event == "iron_overlap_started" {
+                        started = true;
+                        if flood {
+                            b.sim.world.set(p.offset(1, 0, 0), "water");
+                        }
+                    }
+                    if event == "iron_overlap_loaded" {
+                        receipt = true;
+                    }
+                }
+                b.step(&result.controls.unwrap_or_default());
+                if !added && b.sim.world.block(p).unwrap().is_air() {
+                    assert!(started && !flood);
+                    // The simulator omits ordinary mining drops.
+                    b.add(Item::new(RAW, 1));
+                    added = true;
+                }
+                if let Some((_, ok, r)) = result.finished {
+                    assert!(ok, "{r}");
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(started && completed);
+            assert_eq!(receipt, !flood);
+            let s = b.snapshot();
+            assert_eq!(s.count(INGOT), if flood { 2 } else { 3 });
+            assert_eq!(s.count("furnace"), 1);
+            assert_eq!(s.count(RAW), 0);
+        }
+    }
+}

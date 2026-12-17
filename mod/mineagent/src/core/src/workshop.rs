@@ -635,6 +635,7 @@ pub struct StationJob {
     fuel: Option<String>,
     explicit_fuel: bool,
     mixed: Option<MixedBatch>,
+    vein: Option<overlap::Vein>,
     count: u32,
     starting_output: u32,
     loaded: bool,
@@ -676,6 +677,7 @@ impl StationJob {
             fuel: None,
             explicit_fuel: false,
             mixed: None,
+            vein: None,
             count: 0,
             starting_output: 0,
             loaded: false,
@@ -994,6 +996,7 @@ impl StationJob {
                 }
             },
             "loading" => self.load(s, world, ledger),
+            "mining_while_lit" => self.mine_ore(s, world, ledger),
             "smelting" => self.smelt_tick(s, world, ledger),
             "extracting" => self.extract_tick(s, world, ledger),
             "closing" => {
@@ -1302,6 +1305,9 @@ impl StationJob {
             return Step::Wait;
         };
         if self.mixed.is_some() { return self.mixed_tick(s, menu); }
+        if self.vein.is_some() && let Some(step) = self.overlap_tick(s, world, ledger, menu) {
+            return step;
+        }
         let output = self.output.clone().unwrap();
         let input = self.input.clone().unwrap();
         if let Some(out) = menu.slot(2) {
@@ -1726,6 +1732,8 @@ impl CraftJob {
 // ------------------------------------------------------------------ the lane
 
 mod split;
+mod overlap;
+pub(crate) use overlap::iron_overlap;
 pub(crate) use split::split_sites;
 
 // A private table pickup can end on one of the planned furnace cells.

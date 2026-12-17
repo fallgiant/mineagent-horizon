@@ -1067,7 +1067,7 @@ impl<'a> Survey<'a> {
                 if self.pinned && self.tier >= 2 && s.count("raw_iron") < missing.min(8) {
                     let ore = self.gather(&["iron_ore", "deepslate_iron_ore"], "raw_iron");
                     if ore.s("tool").is_some() {
-                        return ore;
+                        return ore.with("finishIronLoad", s.count("raw_iron") + 1 == missing.min(8));
                     }
                 }
                 self.smelt("raw_iron", item, missing)
@@ -1084,7 +1084,8 @@ impl<'a> Survey<'a> {
             }
             "cobblestone" => self.gather(&["stone", "cobblestone"], item),
             "coal" => self.gather(&["coal_ore", "deepslate_coal_ore"], item),
-            "raw_iron" => self.gather(&["iron_ore", "deepslate_iron_ore"], item),
+            "raw_iron" => self.gather(&["iron_ore", "deepslate_iron_ore"], item)
+                .with("finishIronLoad", missing == 1),
             "diamond" => self.gather(&["diamond_ore", "deepslate_diamond_ore"], item),
             "obsidian" => self.gather(&["obsidian"], item),
             "flint" => self.gather(&["gravel"], item).with("forFlint", true),
