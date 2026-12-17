@@ -525,7 +525,11 @@ impl Lanes {
         if p.y < 48 || self.points.len() < 64 {
             return Vec::new();
         }
-        self.points.iter().rev().skip(24).filter_map(|&(t, q)| {
+        // Only widely separated new departures append a point. A mine
+        // trip or a loop on familiar ground can leave the last 24 points
+        // unchanged for minutes. Age protects a fresh track even then,
+        // without making those lanes invisible until we break the loop.
+        self.points.iter().filter_map(|&(t, q)| {
             (tick.saturating_sub(t) >= 2400 && (p.y-q.y).abs() <= 16
                 && p.dist_sqr(q) <= 112 * 112).then_some(q)
         }).collect()
@@ -1901,7 +1905,10 @@ mod tests {
         history.record(3000,old);
         assert!(history.nearby(3001,old).contains(&old));
         assert!(history.nearby(3001,old.offset(0,17,0)).is_empty());
-        assert!(history.nearby(3001,BlockPos::new(299*16,64,0)).is_empty());
+        let latest = BlockPos::new(299*16,64,0);
+        assert!(history.nearby(2600, latest).is_empty());
+        assert!(!history.nearby(2698, latest).contains(&latest));
+        assert!(history.nearby(2699, latest).contains(&latest));
         assert!(history.nearby(1,old).is_empty() && history.points.is_empty());
     }
 
@@ -1946,6 +1953,32 @@ mod tests {
         assert_eq!(outlook(&sim.world,s.feet(),p),0.,"{p:?}");
         assert!(p.x < 16 && p.dist_sqr(s.feet()) > 12*12,"{p:?}");
         assert!(!counted.denied.get() && counted.seen.borrow().len()<=LIMIT);
+    }
+
+    #[test]
+    fn stale_short_loop_after_a_mine_trip_steers_to_fresh_ground() {
+        for (dx,dz) in DIR {
+            let mut sim = prep();
+            let mut policy = Speedcast::default();
+            let origin = sim.snapshot().feet();
+            let old = origin.offset(dx*22,0,dz*22);
+            let lanes = &mut policy.survey.old_lanes;
+            // The last departure is close to this stance. Food
+            // detours and mining have not added 24 new distant stations.
+            for i in (0..64).rev() {
+                lanes.record((63-i) as u64 * 60,old.offset(dx*i*16,0,dz*i*16));
+            }
+            let last = 63*60;
+            assert!(lanes.nearby(last+1,origin).is_empty());
+            for i in 1..=30 {
+                lanes.record(last+100*i,old.offset(dz*3,0,dx*3));
+            }
+            assert_eq!(lanes.points.len(),64);
+            sim.tick = last+3001;
+            assert!(lanes.nearby(sim.tick,origin).contains(&old));
+            let target = policy.mining_frontier(&sim.snapshot(),&sim.world,0,16.,None).unwrap();
+            assert!(target.dist_sqr(old)>33*33,"{target:?} headed back to {old:?}");
+        }
     }
 
     #[test]
