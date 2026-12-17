@@ -2285,8 +2285,21 @@ mod tests {
             sim.world.set(far, "lava[level=3]");
             assert_eq!(run.scoop(&s, &sim.world).unwrap().0, lip);
             sim.world.set(far, "lava");
-            sim.world.set(shared, "stone");
+            // Missing footing invalidates the shared stance but leaves
+            // the ray from the lip unobstructed. A raised block there
+            // also occludes that ray, requiring the original station.
+            sim.world.set(shared.down(), "air");
             assert_eq!(run.scoop(&s, &sim.world).unwrap().0, lip);
+            sim.world.set(shared.down(), "stone");
+            sim.world.set(shared, "stone");
+            let mut from_lip = s.clone();
+            from_lip.pos = lip.bottom_center();
+            assert!(!can_collect(&from_lip, &sim.world, near));
+            let direct = r.p(4, 1, 2);
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, direct);
+            let mut from_direct = s.clone();
+            from_direct.pos = direct.bottom_center();
+            assert!(can_collect(&from_direct, &sim.world, near));
             sim.world.set(shared, "air");
             sim.pos = shared.bottom_center();
             assert!(can_collect(&snapshot(&sim), &sim.world, near));
