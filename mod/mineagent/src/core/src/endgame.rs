@@ -898,6 +898,7 @@ pub struct Endgame {
     off_gate_since: Option<u64>,
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
+    sea_return: std::sync::Arc<std::collections::BTreeSet<BlockPos>>,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
     alley_attempt: Option<(BlockPos, BlockPos, u64)>,
@@ -2418,6 +2419,16 @@ impl Endgame {
         None
     }
 
+    pub(crate) fn remember_crossing(&mut self, w: &dyn BlockView, route: &[BlockPos]) {
+        if !self.sea_return.is_empty() || route.len() < 4 { return; }
+        // The final two treads are a protected natural landing. The inbound
+        // spiral and narrow span can still be used by return_home().
+        self.sea_return = std::sync::Arc::new(route[..route.len() - 2].iter().copied().collect());
+        if self.return_portal.is_none() {
+            self.return_portal = portal_near_cell(route[0], w, "nether_portal", 2);
+        }
+    }
+
     fn acquire(&mut self, s: &Snapshot, w: &dyn BlockView, kind: &'static str) -> Option<Step> {
         if let Some(h) = self.hunt.as_mut().filter(|h| h.kind == kind)
             && let Some(step) = h.pickup(s, w)
@@ -2514,6 +2525,24 @@ impl Endgame {
                 return Some(step);
             }
         }
+        // The spiral was built by a separate controller, so visits and the
+        // ordinary travel trail do not cover it. Exclude it from generic
+        // outward exploration only, after direct sightings and combat.
+        struct SurveyView<'a>(&'a dyn BlockView, &'a std::collections::BTreeSet<BlockPos>);
+        impl BlockView for SurveyView<'_> {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                if self.1.contains(&p) { None } else { self.0.block(p) }
+            }
+            fn min_y(&self) -> i32 { self.0.min_y() }
+            fn max_y(&self) -> i32 { self.0.max_y() }
+        }
+        let excluded = self.sea_return.clone();
+        let view = SurveyView(w, &excluded);
+        let w: &dyn BlockView = if self.sea_return.is_empty() || self.sea_return.contains(&s.feet()) {
+            w
+        } else {
+            &view
+        };
         // Offset each scan after a missed cue to cover thin stairs and bridges
         // between grid samples, and look several storeys above/below our level.
         let feet = s.feet();
@@ -3701,6 +3730,7 @@ impl Endgame {
                 self.alley_attempt = None;
                 self.returning = false;
                 self.fortress_hint = None;
+                self.sea_return = Default::default();
                 self.last_survey = None;
                 self.survey_origin = None;
                 let gate = position(plan.get("observedAt")?)?;
@@ -3749,6 +3779,37 @@ mod tests {
 
     fn hint(kind: &str) -> Json {
         Json::obj().with("kind", kind)
+    }
+
+    #[test]
+    fn fortress_and_pearl_surveys_leave_the_gate_bridge_for_the_return_trip() {
+        let mut s = player("the_nether");
+        let f = s.feet();
+        s.pos = f.bottom_center();
+        let mut w = GridWorld::flat();
+        w.ground = 32;
+        let route: Vec<_> = (0..=16).rev().map(|i| f.offset(-i, 0, 0)).collect();
+        for p in &route { w.set(p.down(), "cobblestone"); }
+        for x in -1..=1 {
+            for z in -1..=1 { w.set(f.offset(x, -1, z), "basalt"); }
+        }
+        w.set(route[0].offset(0, 0, 1), "nether_portal");
+        for kind in ["blaze", "enderman"] {
+            let mut policy = Endgame::default();
+            // The only open heading leads backwards, and would otherwise win.
+            assert!(policy.surface_leg(&s, &w, None).is_some());
+            policy.remember_crossing(&w, &route);
+            assert!(policy.return_portal.is_some());
+            assert_eq!(policy.acquire(&s, &w, kind).unwrap().0, "game.get_state");
+            assert!(policy.surface_leg(&s, &w, policy.return_portal).is_some());
+            // An actual mainland option becomes visible after the next load.
+            for i in 2..=18 {
+                for dz in -2..=2 { w.set(f.offset(i, -1, dz), "basalt"); }
+            }
+            policy.nether_bearing = 0;
+            let (_, target) = policy.acquire(&s, &w, kind).unwrap();
+            assert!(target.i("x").is_some_and(|x| x > i64::from(f.x)));
+        }
     }
 
     #[test]

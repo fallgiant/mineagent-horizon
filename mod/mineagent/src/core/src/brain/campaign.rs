@@ -2051,6 +2051,9 @@ impl Brain {
                             && next.b("allowPlace")==Some(true) && stage.b("explore")!=Some(false)
                             && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether")
                             && c.sea.underway(s,w,back);
+                        if (protect || trading) && let Some(route) = c.sea.landed_route() {
+                            c.endgame.remember_crossing(w,route);
+                        }
                         if crossing && let Some(input) = c.sea.edge(s,w) {
                             c.campaign_input=Some(input);
                             c.phase="recovering_bridge_edge";

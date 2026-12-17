@@ -273,10 +273,75 @@ impl Crossing {
         None
     }
 
+    // A save reloaded at the last corner has no campaign memory. Recover
+    // only an existing stair leading to a live apron and a dry, fully built
+    // bridge. Never infer a click, a support or a portal from cobble alone.
+    fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        let at = s.feet();
+        if !s.on_ground || !w.block(at.down()).is_some_and(|b| {
+            matches!(b.id.as_str(), "cobblestone" | "cobbled_deepslate")
+        }) || !ready(s) || !safe(w, at) {
+            return;
+        }
+        for (x, z) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let top = at.offset(x, 0, z);
+            for rise in 1..=48 {
+                let axis = top.offset(0, -rise, 0);
+                if !w.block(axis).is_some_and(|b| b.id == "basalt") {
+                    break;
+                }
+                if rise < 3 { continue; }
+                for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                    let base = axis.offset(dx, 0, dz);
+                    if apron(w, base) != Some(axis) { continue; }
+                    for cw in [true, false] {
+                        let Some(climb) = spiral::route(w, base, axis, cw, rise) else {
+                            continue;
+                        };
+                        if !climb.iter().all(|&q| stable(w, q)) { continue; }
+                        let summit = *climb.last().unwrap();
+                        for offset in [1, 4, 9] {
+                            for sideways in [false, true] {
+                                let Some((spur, dir)) = spiral::spur(summit, axis, cw, sideways, offset)
+                                else { continue; };
+                                if spur.first() != Some(&at) || spiral::spur_cost(w, &spur) != Some(0) {
+                                    continue;
+                                }
+                                let Some(span) = shore::span(w, *spur.last().unwrap(), dir, 0)
+                                else { continue; };
+                                if span.iter().chain(&spur).any(|p| s.entities.iter()
+                                    .any(|e| e.alive && e.hostile && e.pos.distance_sqr(p.center()) < 144.))
+                                {
+                                    continue;
+                                }
+                                self.route.push(base);
+                                self.route.extend(climb);
+                                self.route.extend(spur);
+                                self.route.extend(span);
+                                self.apron = true;
+                                self.height = rise;
+                                self.offset = offset;
+                                self.reason = "recovered";
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn landed_route(&self) -> Option<&[BlockPos]> {
+        self.reached.then_some(&self.route)
+    }
+
     // As soon as the first supports appear the generic fortress survey can
     // see a route back to the gate. Keep ownership until the verified shelf.
     pub(crate) fn underway(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> bool {
         let f = s.feet();
+        if self.route.is_empty() && !back {
+            self.recover(s, w);
+        }
         if !self.route.contains(&f) {
             return false;
         }
@@ -713,6 +778,33 @@ mod tests {
             if let Some(at) = m.place {
                 w.set(at, "cobblestone");
             }
+            s.pos = q.bottom_center();
+            s.tick += 20;
+        }
+        assert!(!c.underway(&s, &w, false));
+        // Resume at the diagonal apex without inventory or route history.
+        let apex = path.iter().position(|&p| p == BlockPos::new(-1, 40, -1)).unwrap();
+        s.pos = path[apex].bottom_center();
+        s.inventory.clear();
+        for obstruction in ["missing", "portal", "hot", "stair"] {
+            let mut damaged = w.clone();
+            match obstruction {
+                "missing" => damaged.set(path[apex + 2].down(), "air"),
+                "portal" => {
+                    for x in [-1, 0] { damaged.set(BlockPos::new(x, 32, 0), "air"); }
+                }
+                "hot" => damaged.set(path[apex + 5].up(), "lava"),
+                _ => damaged.set(path[apex - 2].down(), "air"),
+            }
+            assert!(!Crossing::default().underway(&s, &damaged, false), "{obstruction}");
+        }
+        let mut c = Crossing::default();
+        assert!(c.underway(&s, &w, false));
+        assert_eq!(c.route, path);
+        for &q in &path[apex + 1..] {
+            let m = c.next(&s, &w, false).unwrap();
+            assert_eq!(m.to, q);
+            assert!(m.place.is_none() && m.breaks.is_empty());
             s.pos = q.bottom_center();
             s.tick += 20;
         }
