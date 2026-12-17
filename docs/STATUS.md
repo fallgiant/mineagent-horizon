@@ -1,8 +1,10 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-3e75b082c4d0` with bridge SHA-256 `0eaa2f509af0d0de2d64ed78241fd5df542a925619504916319b8e943d260887`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-a9f6c56b5a5f` with bridge SHA-256 `3afd1140d079d0547dad9f1d66251c59db237f70982dd5ab969e6eece5f85645`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
-Build 203 comes from `131a7a5`. The integrated suite passed 2,044 Rust and 1,080 Python tests. Changes include gate recovery within 192 blocks, emergency food and phantom defense, shield warmup, alternate bed angles and limited extra attempts at the last healing crystal.
+Build 206 comes from `b27aa3c`. The integrated suite passed 2,053 Rust and 1,080 Python tests. Changes include sulfur escape checks, recovery after a lost portal approach, shielded movement under blaze crossfire and additional shots at the final healing crystal.
+
+The [sulfur recovery replay](results/dec18/sulfur-recovery-v205.jsonl) on build 205 climbed from Y −12 to Y 65 at full health in 163.13 seconds. The original run failed after 229 retries without movement. The replay reached its time limit while scouting. Neither counts toward the streak.
 
 The [low-ceiling lava trial](results/dec18/shelf-v201.jsonl) passed in 285.849 seconds on build 201. The server recorded ten obsidian mined and zero damage. MineAgent lit the portal and entered the Nether without mining the roof or floor. This supplied test is ineligible for the streak.
 

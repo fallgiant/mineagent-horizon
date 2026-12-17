@@ -1,0 +1,6 @@
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"campaign","seconds":3.02,"position":[319,-12,-576],"health":20.0,"phase":"mission","strategy":null}
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"campaign","seconds":31.13,"position":[327,-3,-575],"health":20.0,"phase":"exploring","strategy":"cut_return_step"}
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"campaign","seconds":163.13,"position":[342,65,-568],"health":20.0,"phase":"exploring","strategy":"survey_bank"}
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"campaign","seconds":192.17,"position":[440,69,-575],"health":20.0,"phase":"exploring","strategy":"survey_bank"}
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"shutdown","seconds":194.35,"exitCode":0}
+{"version":"native-7ec3f5b-7f009250ef5d","resumed":true,"creditsEligible":false,"event":"failed","seconds":194.35,"reason":"RuntimeError: Timeout in exploring"}
