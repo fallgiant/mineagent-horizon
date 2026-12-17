@@ -56,8 +56,24 @@ fn tread(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 pub(super) fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
-    tread(w, p)
-        && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+    tread(w, p) && dry_surroundings(s, w, p)
+}
+
+// A reversible, edit-free surface walk cannot undermine its own floor.
+// Use the same bounded load-path proof as the long-range survey. Never
+// authorize a dig, underground return or emergency retreat on this basis.
+pub(super) fn surface_safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let Some(floor) = w.block(p.down()) else { return false; };
+    if !floor.falls {
+        return safe(s, w, p);
+    }
+    p.y >= 48 && matches!(floor.id.as_str(), "sand" | "red_sand")
+        && crate::forage::safe(w, p) && clear(w, p) && clear(w, p.up())
+        && dry_surroundings(s, w, p)
+}
+
+fn dry_surroundings(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
             && e.pos.distance_sqr(p.center()) < 36.)
         && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|(x, z)| {
             [0, 1].into_iter().all(|y| w.block(p.offset(x, y, z))
@@ -391,7 +407,16 @@ pub(super) fn still_safe(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
 }
 
 pub(super) fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
-    if !safe(s,w,to) {return None;}
+    safe(s,w,to).then(|| checked_step(s,w,from,to,kind)).flatten()
+}
+
+pub(super) fn surface_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+    if !matches!(kind, MoveKind::Traverse | MoveKind::Ascend | MoveKind::Descend)
+        || !surface_safe(s,w,to) { return None; }
+    checked_step(s,w,from,to,kind)
+}
+
+fn checked_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
     let cost=match kind {
         MoveKind::Ascend if clear(w,from.up().up()) => cost::WALK_ONE_BLOCK+cost::jump_one_block(),
         MoveKind::Descend if clear(w,to.up().up()) => cost::WALK_ONE_BLOCK+cost::fall_ticks(1.),

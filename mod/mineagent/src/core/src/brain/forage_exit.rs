@@ -81,7 +81,7 @@ fn search(
     let start = s.feet();
     let descending = wood && start.y >= 96;
     let dry = |p: BlockPos| {
-        return_path::safe(s, w, p)
+        return_path::surface_safe(s, w, p)
             && w.block(p.down())
                 .is_some_and(|b| !b.id.ends_with("_leaves"))
             && !s.entities.iter().any(|e| {
@@ -133,10 +133,10 @@ fn search(
                 {
                     continue;
                 }
-                let Some(m) = return_path::dry_step(s, w, from, to, kind) else {
+                let Some(m) = return_path::surface_step(s, w, from, to, kind) else {
                     continue;
                 };
-                if return_path::dry_step(s, w, to, from, back).is_none() {
+                if return_path::surface_step(s, w, to, from, back).is_none() {
                     continue;
                 }
                 seen.insert(to);
@@ -177,6 +177,43 @@ mod tests {
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::EntityInfo;
+
+    #[test]
+    fn littered_beach_exits_on_supported_sand_but_not_a_suspended_cap() {
+        // Series 21. Five layers at the leaf litter start, sandstone
+        // underneath, low oak canopy behind and an open dry shore ahead.
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let start = BlockPos::new(0, 64, 0);
+            let at = |x, y, z| start.offset(dx * x - dz * z, y, dz * x + dx * z);
+            for x in -3..=7 {
+                for z in -3..=3 {
+                    for y in -5..=-1 {
+                        w.set(at(x, y, z), "sand");
+                    }
+                    w.set(at(x, -6, z), "sandstone");
+                    if x < 0 {
+                        w.set(at(x, 1, z), "oak_leaves");
+                    }
+                }
+            }
+            w.set(start, "leaf_litter[facing=north,segment_amount=2]");
+            let s = Sim::new(w.clone(), start.bottom_center()).snapshot();
+            assert!(!return_path::safe(&s, &w, start));
+            let walk = route(&s, &w, 16., &VecDeque::new()).unwrap();
+            assert!(walk.len() >= 3 && walk.iter().all(|m| {
+                m.kind == Traverse && m.breaks.is_empty() && m.place.is_none()
+                    && return_path::surface_step(&s, &w, m.to, m.from, Traverse).is_some()
+            }));
+            for block in ["air", "water", "lava", "oak_leaves", "gravel"] {
+                w.set(at(0, -6, 0), block);
+                assert!(route(&s, &w, 16., &VecDeque::new()).is_none(), "{block}");
+            }
+            w.set(at(0, -6, 0), "sandstone");
+            w.set(walk[0].to.offset(0, -6, 0), "water");
+            assert!(return_path::surface_step(&s, &w, start, walk[0].to, Traverse).is_none());
+        }
+    }
 
     // Surface slices from the two series-17 summit stalls, translated
     // around player feet. Digits encode snow-layer elevation + 5. Letters

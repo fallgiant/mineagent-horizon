@@ -122,10 +122,17 @@ impl Forage {
             // A solitary exit must become eligible again when the cooldown
             // expires, even if we never found an alternate leg.
             self.last_choice = None;
-            self.stalled.push_back((goal, s.tick));
-            if self.stalled.len() > 8 {
-                self.stalled.pop_front();
-            }
+            self.avoid_stall(goal, s.tick);
+        }
+    }
+
+    // An escape can succeed even after every ordinary frontier probe
+    // failed here. Do not immediately choose that same empty pocket again.
+    pub(crate) fn avoid_stall(&mut self, goal: BlockPos, tick: u64) {
+        self.stalled.retain(|&(p, _)| p != goal);
+        self.stalled.push_back((goal, tick));
+        if self.stalled.len() > 8 {
+            self.stalled.pop_front();
         }
     }
 
@@ -600,6 +607,26 @@ mod tests {
             }
             assert!(f.resume_expedition(&s).is_none(),"{case}");
         }
+    }
+
+    #[test]
+    fn repeated_pocket_exit_avoids_immediate_return_without_eviction() {
+        let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        let mut f = Forage::default();
+        let start = s.feet();
+        let other = start.offset(14, 0, 0);
+        f.avoid_stall(other, s.tick);
+        for _ in 0..16 {
+            s.tick += 1;
+            f.avoid_stall(start, s.tick);
+        }
+        s.pos = start.offset(0, 0, 5).bottom_center();
+        f.observe_leg(&s);
+        assert!(f.avoided(start) && f.avoided(other));
+        assert!(!f.avoided(s.feet()));
+        s.tick += 600;
+        f.observe_leg(&s);
+        assert!(!f.avoided(start) && !f.avoided(other));
     }
 
     #[test]

@@ -1118,7 +1118,11 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "rejoin_lake_probe"))
+                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "surface_forage"))
+                    && c.last.b("surfaceWalk") == Some(true) {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if c.last.s("strategy") == Some("rejoin_lake_probe")
                     || (c.last.s("strategy") == Some("leave_stone_stair") && c.trail.from_surface_probe()) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::dry_step(s,w,m.from,m.to,m.kind).is_none())
@@ -3139,7 +3143,7 @@ impl Brain {
                 surface_walk = Some(moves);
                 strategy = "survey_gravel_valley";
             } else if food_search && exit.is_none() && stage.b("explore") != Some(false)
-                && let Some(moves) = c.forage.food_walk(s,w,span,c.stationary_surveys >= 1,return_path::dry_step)
+                && let Some(moves) = c.forage.food_walk(s,w,span,c.stationary_surveys >= 1,return_path::surface_step)
                 && let Some(last) = moves.last()
             {
                 c.remember_surface(origin,s.tick);
@@ -3153,6 +3157,7 @@ impl Brain {
             {
                 // Pin a short reversible exit before spending another tick's
                 // search budget on the same distant survey candidates.
+                c.forage.avoid_stall(origin, s.tick);
                 c.remember_surface(origin, s.tick);
                 c.remember_surface(last.to, s.tick);
                 goal = Goal::Block(last.to);
