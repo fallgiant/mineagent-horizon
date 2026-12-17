@@ -918,6 +918,29 @@ impl Run {
                 return Some(walk(stand));
             }
             let bank = self.site.bank;
+            // A single bucket need not visit the exact lip. The adjacent
+            // dry tread is reversible via the already verified bank. Never
+            // shorten a multi-bucket run at the cost of another round trip.
+            let (a, b) = self.site.rear;
+            let near = bank.offset(a, 0, b);
+            let reserve = u32::from(self.water.is_some());
+            if s.count("bucket") == 1 + reserve
+                && s.feet().dist_sqr(bank) > 1
+                && s.feet().dist_sqr(near) < s.feet().dist_sqr(bank)
+                && [near, bank].into_iter().all(|q| {
+                    solid(w, q.down()) && air(w, q) && air(w, q.up()) && !occupied(s, q)
+                })
+            {
+                let mut preview = s.clone();
+                preview.pos = near.bottom_center();
+                if self.site.pool.iter().any(|&q| {
+                    source(w, q, false) && can_collect(&preview, w, q)
+                }) {
+                    // Arrival runs the live ray test again. Off-centre
+                    // misses fall through to the original rim selection.
+                    return Some(walk(near));
+                }
+            }
             for side in [0, -1, 1, -2, 2] {
                 let (a, b) = self.site.rear;
                 let at = bank.offset(b * side, 0, -a * side);
@@ -1351,6 +1374,40 @@ mod tests {
     }
 
     #[test]
+    fn one_bucket_stops_inland_and_rechecks_the_live_source() {
+        for dir in DIR {
+            let mut sim = fixture(dir);
+            sim.give(0, "cobblestone", 20);
+            let s = sim.snapshot();
+            let mut policy = Speedcast::default();
+            policy.start(&s, &sim.world, &hint(&s, &sim.world).unwrap()).unwrap();
+            let site = policy.run.as_ref().unwrap().site.clone();
+            for p in site.mould() {
+                sim.world.set(p, "cobblestone");
+            }
+            sim.pos = site.p(1, 2, -2).bottom_center();
+            let (a, b) = site.rear;
+            let near = site.bank.offset(a, 0, b);
+            let step = policy.resume(&sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(step, walk(near), "{dir:?}");
+            sim.pos = near.bottom_center();
+            let s = sim.snapshot();
+            assert_eq!(policy.resume(&s, &sim.world).unwrap(), ready("bucket"));
+            for &q in &site.pool {
+                if can_collect(&s, &sim.world, q) {
+                    sim.world.set(q, "stone");
+                }
+            }
+            // The new obstruction can block the second row too. Either
+            // approach a different safe rim cell or stop, never blind use.
+            if let Some((tool, args)) = policy.resume(&s, &sim.world) {
+                assert_eq!(tool, "baritone.goto");
+                assert_ne!(args, walk(near).1);
+            }
+        }
+    }
+
+    #[test]
     fn ten_distinct_sources_reachable_without_stepping_into_lava() {
         for dir in DIR {
             let mut sim = fixture(dir);
@@ -1415,7 +1472,9 @@ mod tests {
             match tool.as_str() {
                 "baritone.goto" => {
                     assert!(water.is_none() || site.compact && site.dry_access(&sim.world));
-                    if pos() == site.bank {
+                    // Count every bank approach, including shorter stops
+                    // and any retries, so a missed ray costs a real trip.
+                    if pos().dist_sqr(site.bank) <= 4 {
                         trips += 1
                     }
                     sim.pos = pos().bottom_center()
