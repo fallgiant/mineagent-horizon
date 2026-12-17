@@ -1670,6 +1670,91 @@ impl Endgame {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_survey_for_test(&mut self) {
+        for id in 0..10 {
+            self.shots.insert(id.to_string(), 1);
+        }
+    }
+
+    // A survey leg can outlast an entire close flyby. Only intercept an
+    // ordinary tagged survey after the tower pass. The normal volley still
+    // owns ammunition, visibility, cooldown and the two-second draw order.
+    pub(crate) fn survey_pass(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        plan: &Json,
+    ) -> Option<Step> {
+        if s.tick % 4 != 0
+            || s.tick < self.next_volley
+            || self.shots.len() < 10
+            || !matches!(s.dragon_phase, Some(0..=2))
+            || plan.s("kind") != Some("dragon")
+            || !s.in_world
+            || s.dead
+            || !s.on_ground
+            || s.on_fire
+            || s.in_water
+            || s.in_lava
+            || s.dimension.trim_start_matches("minecraft:") != "the_end"
+            || s.health < 18.
+            || s.food < 16
+            || s.using_item
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || self
+                .arena_hurt
+                .is_some_and(|(at, _)| s.tick.saturating_sub(at) < 100)
+            || self.recovery_until.is_some_and(|until| s.tick < until)
+            || self.cycle.staging(s)
+            || !(7.0..=22.).contains(&s.pos.horizontal_length())
+        {
+            return None;
+        }
+        let h = s.entity_by_uuid(plan.s("uuid")?)?;
+        if !h.hostile
+            || !h.alive
+            || h.short_kind() != "ender_dragon"
+            || !(0.9..=1.1).contains(&h.width)
+            || !h.pos.is_finite()
+            || !h.vel.is_finite()
+            || h.vel.length() > 1.2
+            || h.pos.horizontal_length() > 36.
+            || !self.flight_surplus(s, h.health, s.count("arrow"))
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.is_player
+                        || e.tamed
+                        || e.custom_named
+                        || e.short_kind() == "end_crystal"
+                        || Self::incoming_fireball(s, e)
+                        || e.id != h.id
+                            && (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && e.pos.distance_sqr(s.pos) < 144.)
+            })
+            || !dry(w, s.feet())
+            || !w
+                .block(s.feet().down())
+                .is_some_and(|b| b.id == "end_stone")
+        {
+            return None;
+        }
+        // Test projected clearance before stopping the walk. Never turn
+        // a last glimpse of an outgoing head into a ground chase.
+        for dt in [0., 12., 22.] {
+            let p = h.pos.add(h.vel.scale(dt));
+            if p.y < s.pos.y + 11.
+                || p.distance(s.pos) > 40.
+                || dt > 0.
+                    && !crate::combat::line_of_sight(w, s.eye(), p.add(Vec3::new(0., 0.5, 0.)))
+            {
+                return None;
+            }
+        }
+        self.volley(s, w, plan)
+    }
+
     // Allow one short tracking draw against a close, passing dragon.
     // Back off before it can drag a ground pursuit toward the void.
     fn volley(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -2479,7 +2564,12 @@ impl Endgame {
                     {
                         args.set("allowSprint", false);
                     }
-                    return Some((tool,if staging {args.with("cycleOrbit",true)} else {args}));
+                    if staging {
+                        args.set("cycleOrbit", true);
+                    } else if survey && plan.s("kind") == Some("dragon") && self.shots.len() >= 10 {
+                        args.set("dragonSurvey", true);
+                    }
+                    return Some((tool, args));
                 }
             }
         }
@@ -6146,6 +6236,75 @@ mod tests {
                 assert!(policy.volley(&s, &w, &plan).is_none());
             } else {
                 assert!(step.is_none(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn sector_walk_can_take_an_incoming_pass_before_the_next_waypoint() {
+        for case in [
+            "clear", "leaving", "low", "hurt", "hungry", "crystal", "tower", "short", "pending",
+            "perch", "cloud", "recovery", "lost", "wall", "water", "fireball",
+        ] {
+            let (mut s, mut w, plan) = ordinary_perch();
+            s.tick = 18000;
+            s.pos = Vec3::new(8.5, 64., -7.5);
+            s.dragon_phase = Some(2);
+            s.entities[0].pos = Vec3::new(14.719, 82.745, 6.285);
+            s.entities[0].vel = Vec3::new(-0.75, 0., 0.4);
+            s.entities[0].health = Some(72.);
+            s.inventory[4] = Some(Item::new("arrow", 158));
+            let mut policy = Endgame::default();
+            for id in 0..10 {
+                policy.shots.insert(id.to_string(), 1);
+            }
+            match case {
+                "leaving" => s.entities[0].vel = Vec3::new(0., 0., 1.1),
+                "low" => s.entities[0].vel = Vec3::new(0., -0.5, 0.),
+                "hurt" => s.hurt_time = 1,
+                "hungry" => s.food = 15,
+                "crystal" => s.entities.push(mob("end_crystal", 432)),
+                "tower" => {
+                    policy.shots.remove("9");
+                }
+                "short" => s.inventory[4] = Some(Item::new("arrow", 63)),
+                "pending" => policy.wait_for_arrow = s.tick + 1,
+                "perch" => s.dragon_phase = Some(6),
+                "cloud" | "fireball" => {
+                    let mut e = mob(
+                        if case == "cloud" {
+                            "area_effect_cloud"
+                        } else {
+                            "dragon_fireball"
+                        },
+                        400,
+                    );
+                    e.pos = s.pos.add(Vec3::new(0., 1., 4.));
+                    s.entities.push(e);
+                }
+                "recovery" => policy.recovery_until = Some(s.tick + 100),
+                "lost" => s.entities[0].uuid = "other".into(),
+                "wall" => {
+                    for x in -18..=8 {
+                        for y in 64..=90 {
+                            w.set(BlockPos::new(x, y, 0), "obsidian");
+                        }
+                    }
+                }
+                "water" => s.in_water = true,
+                _ => {}
+            }
+            let step = policy.survey_pass(&s, &w, &plan);
+            if case == "clear" {
+                let (tool, args) = step.unwrap();
+                assert_eq!(tool, "combat.start_entity");
+                assert_eq!(args.i("seconds"), Some(2));
+                assert_eq!(args.s("uuid"), Some("227"));
+                s.tick += 4;
+                assert!(policy.survey_pass(&s, &w, &plan).is_none());
+            } else {
+                assert!(step.is_none(), "{case}");
+                assert_eq!(policy.next_volley, 0, "{case}");
             }
         }
     }

@@ -1458,13 +1458,24 @@ impl Brain {
         }
         // The jaw can rotate through reach before the last flank step.
         // Give breath escape priority and bind contact to the original leg.
-        if in_end && c.phase == "endgame" && c.last.s("strategy") == Some("perch_approach")
+        let survey_pass = c.last.s("strategy") == Some("dragon_survey");
+        if in_end && c.phase == "endgame" && (survey_pass || c.last.s("strategy") == Some("perch_approach"))
             && !self.extra.paused && !s.screen_open && s.menu.is_none()
             && self.mission.is_none() && self.combat.order.is_none()
             && self.reflexes.active.is_none() && self.eating.is_none()
             && matches!(self.nav_task, Some(NavTask::Goto))
             && let Some(Goal::Block(to)) = self.nav.goal
-            && let Some((tool, args)) = c.endgame.perch_contact(s, w, to)
+            && let Some((tool, args)) = (if survey_pass {
+                // A head can pass through bow range mid-sector. Match the
+                // exact live leg, never a replacement escape or recovery.
+                c.last.get("reply").and_then(|r| r.get("goal")).and_then(pos_arg)
+                    .filter(|p| *p == to && !self.extra.busy() && !self.workshop.busy()
+                        && self.combat.guard.is_none() && !c.evade.active())
+                    .and_then(|_| c.last.get("next"))
+                    .and_then(|plan| c.endgame.survey_pass(s, w, plan))
+            } else {
+                c.endgame.perch_contact(s, w, to)
+            })
             && tool == "combat.start_entity"
         {
             self.nav.stop();
@@ -1475,7 +1486,7 @@ impl Brain {
                 c.next = s.millis;
             }
             c.last = Json::obj().with("action", tool).with("reply", reply)
-                .with("strategy", "perch_contact");
+                .with("strategy", if survey_pass { "flight_intercept" } else { "perch_contact" });
         }
         // Only interrupt an ordinary staging orbit. Never preempt a
         // breath escape, recovery destination, or an active approach.
@@ -2378,6 +2389,8 @@ impl Brain {
                             c.last.set("strategy", "breath_escape");
                         } else if args.b("perchApproach") == Some(true) {
                             c.last.set("strategy", "perch_approach");
+                        } else if args.b("dragonSurvey") == Some(true) {
+                            c.last.set("strategy", "dragon_survey");
                         } else if args.b("cycleOrbit") == Some(true) {
                             c.last.set("strategy", "cycle_orbit");
                         } else if args.b("cycleApproach") == Some(true) {
@@ -5726,6 +5739,77 @@ mod tests {
             if toward {
                 assert_eq!(b.campaign.as_ref().unwrap().last.s("strategy"), Some("breath_escape"));
             }
+        }
+    }
+
+    #[test]
+    fn only_an_active_dragon_survey_can_release_a_mid_leg_volley() {
+        for strategy in [
+            "dragon_survey",
+            "stale",
+            "breath_escape",
+            "cycle_approach",
+            "other",
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            s.dimension = "minecraft:the_end".into();
+            s.pos = Vec3::new(8.5, 64., -7.5);
+            s.tick = 18000;
+            s.dragon_phase = Some(2);
+            s.inventory[0] = Some(Item::new("bow", 1));
+            s.inventory[1] = Some(Item::new("arrow", 158));
+            w.set(s.feet().down(), "end_stone");
+            s.entities.push(EntityInfo {
+                id: 227,
+                uuid: "227".into(),
+                kind: "minecraft:ender_dragon".into(),
+                pos: Vec3::new(14.719, 82.745, 6.285),
+                width: 1.,
+                height: 1.,
+                hostile: true,
+                alive: true,
+                health: Some(72.),
+                ..Default::default()
+            });
+            start(&mut b, &s, &w, goal("credits"));
+            let target = s.feet().offset(2, 0, 1);
+            let c = b.campaign.as_mut().unwrap();
+            c.entered = true;
+            c.phase = "endgame";
+            c.next = s.millis + 2000;
+            c.endgame.arm_survey_for_test();
+            c.last = Json::obj()
+                .with(
+                    "strategy",
+                    if strategy == "stale" {
+                        "dragon_survey"
+                    } else {
+                        strategy
+                    },
+                )
+                .with(
+                    "reply",
+                    Json::obj().with("goal", Goal::Block(target).to_json()),
+                )
+                .with(
+                    "next",
+                    Json::obj().with("kind", "dragon").with("uuid", "227"),
+                );
+            let active = if strategy == "stale" {
+                target.up()
+            } else {
+                target
+            };
+            b.nav.start(Goal::Block(active), NavSettings::default());
+            b.nav_task = Some(NavTask::Goto);
+            b.campaign_tick(&s, &w);
+            assert_eq!(
+                b.combat.order.is_some(),
+                strategy == "dragon_survey",
+                "{strategy}: {}",
+                b.campaign.as_ref().unwrap().last
+            );
+            assert_eq!(b.nav_task.is_none(), strategy == "dragon_survey");
         }
     }
 
