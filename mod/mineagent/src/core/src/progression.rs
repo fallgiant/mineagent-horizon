@@ -972,13 +972,28 @@ impl<'a> Survey<'a> {
             .with("reason","Take a reachable branch for shield boards and fuel before leaving the tree."))
     }
 
+    // A full-health first hunt can already fund ordinary iron travel with
+    // uncooked meat. With fewer than six boards there is no shield to rush,
+    // and a cold furnace for two ingots can use up the only handles.
+    fn first_hunt_shortage(&self) -> bool {
+        let s = self.s;
+        self.fast_credits && self.survey_lakes && self.tier == 2 && s.health >= 20. && s.food == 20
+            && self.pickup_safe() && s.damage_taken == 0. && !s.gliding
+            && s.count("shield") + s.count("iron_chestplate") + s.count("coal") + s.count("charcoal") == 0
+            && s.count("stone_axe") > 0 && s.count("crafting_table") > 0
+            && self.count("planks") + 4 * self.count("log") < 6
+            && ["porkchop", "beef"].into_iter().map(|id| {
+                s.count(id) * food_value(id).map_or(0, |v| v.0)
+            }).sum::<u32>() >= TRAVEL_MINIMUM
+    }
+
     // A cooked sheep and a second raw mutton fund the ordinary iron
     // scout. In that narrow window prefer one reversible timber stop to
     // descending without boards and burning the last handles for one ore.
     // nutrition counts raw food at its edible value and excludes chicken.
     fn timber_meal_ready(&self) -> bool {
         let ready = self.prepared_food();
-        ready >= TRAVEL_MINIMUM || (ready >= 6 && self.nutrition >= TRAVEL_MINIMUM
+        ready >= TRAVEL_MINIMUM || self.first_hunt_shortage() || (ready >= 6 && self.nutrition >= TRAVEL_MINIMUM
             && self.s.health >= 20. && self.s.food == 20 && self.tier == 2
             && self.count("log") + self.count("planks") == 0
             && self.s.count("stick") <= 2 && self.s.count("coal") + self.s.count("charcoal") == 0
@@ -1003,9 +1018,13 @@ impl<'a> Survey<'a> {
         let mut trees = Vec::new();
         // Sample one horizontal slice and trace a matching trunk down up
         // to two levels. No buried targets or guesses below a canopy.
-        for x in -9..=9 {
-            for z in -9..=9 {
-                if !(4..=81).contains(&(x*x + z*z)) { continue; }
+        // In the unfunded first-hunt case, check up to one chunk before
+        // leaving the surface. Even a round trip costs less than climbing
+        // back from the iron target at Y16. Keep the same three path probes.
+        let radius = if !before_stone && self.first_hunt_shortage() { 16 } else { 9 };
+        for x in -radius..=radius {
+            for z in -radius..=radius {
+                if !(4..=radius * radius).contains(&(x*x + z*z)) { continue; }
                 let at = f.offset(x,0,z);
                 let Some(block) = w.block(at) else { continue };
                 if !block.id.ends_with("_log") || !LOGS.contains(&block.id.as_str()) { continue; }
@@ -1030,7 +1049,7 @@ impl<'a> Survey<'a> {
         ctx.allow_parkour = false;
         ctx.allow_sprint = false;
         ctx.max_fall = 1;
-        let safe = |r:&path::PlanResult| r.complete && r.moves.len() <= 10 && r.moves.iter().all(|m|
+        let safe = |r:&path::PlanResult| r.complete && r.moves.len() <= radius as usize + 1 && r.moves.iter().all(|m|
             matches!(m.kind,path::MoveKind::Traverse | path::MoveKind::Ascend | path::MoveKind::Descend | path::MoveKind::Diagonal)
             && m.breaks.is_empty() && m.place.is_none() && dry(m.to.down()) && (m.to.y - f.y).abs() <= 2
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
@@ -1067,13 +1086,23 @@ impl<'a> Survey<'a> {
             && s.count("iron_chestplate") > 0
             && self.lake_iron().saturating_sub(s.count("iron_ingot") + s.count("raw_iron")) <= 3;
         if depth < 12 || tier == 2 && feet.y >= 120 || uses == 0 || finishing_lake
-            || next.i("nearbyMatches").unwrap_or(0) > 0
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.screen_open
             || s.menu.is_some() || s.vehicle.is_some() || s.using_item || s.health < 16.
             || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 2
             || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) < 100.)
         { return None; }
+        if next.i("nearbyMatches").unwrap_or(0) > 0 {
+            // A scout can report ore behind rock without any executable
+            // gathering action. Only take a visible, reversible wood stop
+            // before the first excavation. A live gather never enters here.
+            if tier == 2 && self.first_hunt_shortage() && self.lake_route()
+                && s.count("raw_iron") + s.count("iron_ingot") == 0
+            {
+                return self.departure_trunk(false).map(|step| step.with("optionalTimber", true));
+            }
+            return None;
+        }
         let depth = depth as u32;
         if s.food < 18 && self.nutrition > 0 {
             return Some(self.provision());
@@ -6695,6 +6724,73 @@ mod tests {
             let p = go(&t,&world,flags);
             assert_ne!(next(&p).b("optionalTimber"),Some(true),"{reason}: {p}");
         }
+    }
+
+    #[test]
+    fn first_hunt_takes_a_visible_trunk_before_an_unfunded_iron_descent() {
+        let (mut s, mut w, a) = underfunded_lake_departure();
+        s.integrated = true;
+        s.inventory[2] = Some(Item::new("porkchop", 3));
+        s.inventory[5] = None;
+        s.inventory[6] = None;
+        s.inventory[8] = Some(Item::new("acacia_planks", 1));
+        let a = a.with("creditsRun", true);
+        let root = s.feet().offset(-3, 0, -13);
+        w.set(root.down(), "grass_block");
+        w.set(root, "acacia_log");
+        w.set(root.up(), "acacia_log");
+        let p = go(&s, &w, a.clone());
+        assert_eq!(next(&p).b("departureSupply"), Some(true), "{p}");
+        assert_eq!(next(&p).get("observedAt"), Some(&Json::from(root.arr())));
+        assert_eq!(next(&p).b("noTerrainEdits"), Some(true));
+        // A buried match that produced no executable route should not
+        // suppress this stop. A directly harvestable vein still wins.
+        let scout = Json::obj().with("kind", "scout").with("nearbyMatches", 2)
+            .with("lookFor", vec!["iron_ore", "deepslate_iron_ore"]);
+        let check = |s: &Snapshot, w: &GridWorld| {
+            let mut survey = Survey::new(s, w);
+            survey.pinned = true;
+            survey.fast_start = true;
+            survey.fast_credits = true;
+            survey.dig = true;
+            survey.can_cast = true;
+            survey.survey_lakes = true;
+            survey.departure(&scout)
+        };
+        assert_eq!(check(&s, &w).unwrap().b("optionalTimber"), Some(true));
+        for reason in ["blocked", "water", "coal", "hungry", "chicken", "funded", "hit"] {
+            let mut t = s.clone();
+            let mut world = w.clone();
+            match reason {
+                "blocked" => world.set(s.feet().offset(-1, 1, -5), "stone"),
+                "water" => world.set(root.offset(1, 0, 0), "water"),
+                "coal" => t.inventory[9] = Some(Item::new("coal", 1)),
+                "hungry" => t.food = 18,
+                "chicken" => t.inventory[2] = Some(Item::new("chicken", 5)),
+                "funded" => t.inventory[7] = Some(Item::new("acacia_log", 4)),
+                "hit" => t.hurt_time = 3,
+                _ => unreachable!(),
+            }
+            assert!(check(&t, &world).is_none(), "{reason}");
+        }
+        w.set(s.feet().offset(1, 0, 0), "iron_ore");
+        let ore = go(&s, &w, a);
+        assert_eq!(next(&ore).get("observedAt"), Some(&Json::from(s.feet().offset(1, 0, 0).arr())), "{ore}");
+    }
+
+    #[test]
+    fn uncooked_pork_reserve_holds_two_ore_until_an_armor_load() {
+        let (mut s, w, a) = underfunded_lake_departure();
+        s.integrated = true;
+        s.inventory[2] = Some(Item::new("porkchop", 3));
+        s.inventory[6] = Some(Item::new("raw_iron", 2));
+        s.inventory[8] = Some(Item::new("acacia_planks", 1));
+        let a = a.with("creditsRun", true);
+        let p = go(&s, &w, a.clone());
+        assert_eq!(next(&p).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])), "{p}");
+        s.inventory[6] = Some(Item::new("raw_iron", 8));
+        let p = go(&s, &w, a);
+        assert_ne!(next(&p).get("lookFor"), Some(&Json::from(vec!["iron_ore", "deepslate_iron_ore"])), "{p}");
     }
 
     #[test]
