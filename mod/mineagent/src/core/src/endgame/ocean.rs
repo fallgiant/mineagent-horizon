@@ -820,6 +820,27 @@ impl Endgame {
         let point = |y| BlockPos::new(anchor.x, y, anchor.z);
         let mut step = if depth < 32 {
             self.room_cut(s, w, point(f.y - 1))
+        } else if depth < 44 && remaining >= 16 {
+            // A distant dry crossing already budgets a third cut per
+            // step to depth 44. Combine that descent with forward progress
+            // instead of adding the same treads to the later room survey.
+            // Keep a sideways descent only if the level route is blocked.
+            let lower = self.room_cut(s, w, point(f.y - 1));
+            if lower.is_some() && self.ocean.as_ref()?.checked.as_ref()
+                .is_some_and(|m| horizontal_work(m.to, anchor) >= remaining)
+            {
+                // room_cut registered a candidate, not a dispatched edge.
+                // Remove just its provisional origin before testing level.
+                self.room_steps.pop();
+                let checked = self.ocean.as_mut()?.checked.take();
+                self.room_cut(s, w, point(f.y)).or_else(|| {
+                    self.room_steps.push(f);
+                    self.ocean.as_mut()?.checked = checked;
+                    lower
+                })
+            } else {
+                lower.or_else(|| self.room_cut(s, w, point(f.y)))
+            }
         } else {
             self.room_cut(s, w, point(f.y)).or_else(|| {
                 (depth < 44)
@@ -1136,6 +1157,43 @@ mod tests {
             }
         }
         panic!("no bounded handoff to the room search");
+    }
+
+    #[test]
+    fn long_crossing_combines_descent_with_progress_without_spending_extra_treads() {
+        for (depth, remaining, fault, delta) in [
+            (32, 25, "none", (1, -1)),
+            (43, 16, "none", (1, -1)),
+            (44, 18, "none", (1, 0)),
+            (32, 10, "none", (1, 0)),
+            (33, 18, "underfoot_void", (1, 0)),
+            (33, 18, "blocked", (0, -1)),
+        ] {
+            let (mut s, mut w, mut policy, plan) = beach();
+            let dest = policy.destination.unwrap();
+            policy.locate(&s, &w, &plan).unwrap();
+            let f = BlockPos::new(dest.block().x - remaining, 64 - depth, 0);
+            let back = f.offset(-1, 0, 0);
+            s.pos = f.bottom_center();
+            for p in [f, back] {
+                w.set(p, "air");
+                w.set(p.up(), "air");
+            }
+            match fault {
+                "underfoot_void" => w.set(f.offset(1, -2, 0), "air"),
+                "blocked" => w.set(f.offset(1, 0, 0), "obsidian"),
+                _ => {}
+            }
+            policy.room_steps = vec![back];
+            policy.ocean_cuts = 1;
+            policy.ocean.as_mut().unwrap().pending_cut = None;
+            let (_, args) = policy.sea_step(&s, &w, dest).unwrap();
+            let to = destination(&args);
+            assert_eq!((to.x - f.x, to.y - f.y), delta, "{fault}");
+            assert_eq!(policy.room_steps, vec![back, f]);
+            assert_eq!(policy.ocean_cuts, 2);
+            assert_eq!(policy.ocean.as_ref().unwrap().checked.as_ref().unwrap().to, to);
+        }
     }
 
     #[test]
