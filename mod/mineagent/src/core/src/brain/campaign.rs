@@ -395,6 +395,30 @@ impl Campaign {
         }
     }
 
+    // A downhill goal can register when the feet enter its block, several
+    // ticks before landing. The compact controller requires ground contact.
+    // Wait only on a dry final step, never while falling into unknown terrain.
+    fn settling_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if self.awaiting || self.phase != "exploring" || self.last.s("strategy") != Some("approach_bank")
+            || s.on_ground || s.vel.y > 0. || s.gliding || s.vehicle.is_some()
+            || s.in_water || s.in_lava || s.on_fire || s.damage_taken > 0. || s.hurt_time > 0
+            || s.health < 16. || s.food < 16
+            || !w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
+                && !b.falls && !b.unsafe_floor && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+        {
+            return false;
+        }
+        // last is replaced at the next mission receipt, so the deadline
+        // cannot be extended by replanning the same arrival every tick.
+        if let Some(start) = self.last.i("bankLandingAt") {
+            return s.millis.saturating_sub(start as u64) < 350;
+        }
+        self.last.set("bankLandingAt", s.millis);
+        true
+    }
+
     fn survey_budget_available(&self, args: &Json) -> bool {
         // An explicit limit is always an aggregate stage cap, including 0.
         let budget = args.i("lakeSearchLegs").map(|n| n as u32)
@@ -1494,6 +1518,10 @@ impl Brain {
     }
 
     fn campaign_plan(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) -> Option<&'static str> {
+        if c.settling_bank(s,w) {
+            c.next = s.millis + 50;
+            return None;
+        }
         c.next = s.millis + 300;
         let stage = c.stages[c.index].clone();
         let credits = stage.s("goal") == Some("credits");
@@ -5571,6 +5599,37 @@ mod tests {
         assert!(!c.survey_lakes(&stage));
         s.food = 15;
         assert_ne!(plan(&c, &s).get("next").unwrap().b("seekLake"), Some(true));
+    }
+
+    #[test]
+    fn downhill_bank_handoff_waits_only_for_a_safe_bounded_landing() {
+        let (mut b, mut s, mut w) = fixture();
+        start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+        let mut c = b.campaign.take().unwrap();
+        c.phase = "exploring";
+        c.last = Json::obj().with("strategy","approach_bank");
+        s.on_ground = false;
+        s.pos.y = 64.28;
+        s.vel.y = -0.21;
+        let attempts = c.attempts;
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert!(!c.awaiting && c.attempts == attempts);
+        s.millis += 100;
+        assert!(c.settling_bank(&s,&w));
+        s.hurt_time = 5;
+        assert!(!c.settling_bank(&s,&w));
+        s.hurt_time = 0;
+        w.set(s.feet().down(),"lava");
+        assert!(!c.settling_bank(&s,&w));
+        w.set(s.feet().down(),"stone");
+        s.millis += 250;
+        assert!(!c.settling_bank(&s,&w));
+        c.last = Json::obj().with("strategy","approach_bank");
+        assert!(c.settling_bank(&s,&w));
+        s.pos.y = 64.;
+        s.on_ground = true;
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert!(c.awaiting && c.attempts == attempts + 1);
     }
 
     #[test]

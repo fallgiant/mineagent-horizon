@@ -191,11 +191,13 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
         let mut from = s.feet();
         let dx = (p.x - from.x).abs();
         let dz = (p.z - from.z).abs();
-        if !(28..=72).contains(&dx.max(dz)) || dx.min(dz) > 4 || from.y <= p.y {
+        if !(12..=72).contains(&dx.max(dz)) || dx.min(dz) > 4 || from.y <= p.y {
             return None;
         }
         let mut moves = Vec::new();
         let mut leg = p;
+        let mut level_steps = 0;
+        let mut flat = None;
         for i in 1..=dx + dz {
             let x_first = if dx < dz { from.x != p.x } else { from.z == p.z };
             let (x, z) = if x_first {
@@ -204,14 +206,19 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
                 (0, (p.z - from.z).signum())
             };
             ctx.neighbours(from, &mut moves);
+            let prev = from;
             from = moves.iter().find(|m| {
                 m.to.x == from.x + x && m.to.z == from.z + z
                     && matches!(m.kind, MoveKind::Traverse | MoveKind::Descend)
                     && m.breaks.is_empty() && m.place.is_none() && safe(m.to)
             })?.to;
+            level_steps = if prev.y == from.y { level_steps + 1 } else { 0 };
+            // A goal on the first cell after a drop can register before
+            // ground contact. Prefer a tread with level entry and runout.
+            if (25..=33).contains(&i) && level_steps >= 3 { flat = Some(prev); }
             if i == 32 { leg = from; }
         }
-        (from == p).then_some(leg)
+        (from == p).then_some(if dx + dz > 32 { flat.unwrap_or(leg) } else { p })
     };
     if rear_row && let Some(q) = direct() {
         return Some(q);
@@ -1474,7 +1481,7 @@ mod tests {
         let mut loaded = sim.snapshot();
         loaded.integrated = true;
         loaded.tick += 300;
-        loaded.pos = Vec3::new(2.5,70.,-40.5);
+        loaded.pos = Vec3::new(1.5,70.,-40.5);
         assert!(sight.current(&loaded, &sim.world));
         assert!(approach_bank(&loaded, &sim.world).is_none());
         let rear = BlockPos::new(0,64,8);
@@ -1485,6 +1492,18 @@ mod tests {
         assert!(checked_leg(&loaded,&sim.world,rear,true).is_some());
         let leg = policy.approach_bank(&loaded, &sim.world).expect("direct recall");
         assert!(leg.z >= -17 && leg.y < 70, "{leg:?}");
+        for dz in -1..=1 {
+            assert!(solid(&sim.world,leg.offset(0,-1,dz)) && air(&sim.world,leg.offset(0,0,dz)),
+                "handoff must allow a grounded approach and runout: {leg:?}");
+        }
+        let mut landing = loaded.clone();
+        landing.tick += 150;
+        landing.pos = leg.bottom_center();
+        // The remaining downhill segment also has a direct proof, even
+        // when a separate lookup has spent this tick's A* allowance.
+        let finish = crate::path::with_tick_budget(std::time::Duration::ZERO, ||
+            policy.approach_bank(&landing,&sim.world));
+        assert_eq!(finish,Some(rear));
         // An impassable cut after the first waypoint must reject the leg.
         for x in -100..=100 {
             for y in 60..=63 {
