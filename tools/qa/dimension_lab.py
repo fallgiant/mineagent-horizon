@@ -327,7 +327,11 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
         course.NAME, mq.RUN = name, runtime/"horizon-mineagent"
         try:
             mq.RUN.mkdir(mode=0o700)
-            proc = course.launch(game, folder, runtime)
+            # Horizon lan/entity/cells.rs caps tracking at view_distance*16.
+            # During v140 the dragon left the 80-block radius for 35 ticks
+            # in a strafe. Keep strict 8-tick verification unchanged.
+            distance = 7 if suite == "cycle" else 5
+            proc = course.launch(game, folder, runtime, render_distance=distance)
             try:
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
@@ -341,7 +345,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 emit(dict(event=audit, **saved_cycle(game, True)), suite, epoch)
             if suite == "cycle":
                 save = saved_cycle(game, True)
-                emit(dict(event="cycle_audit", outcome=outcome, **save), suite, epoch)
+                emit(dict(event="cycle_audit", outcome=outcome, renderDistance=distance, **save), suite, epoch)
                 check(outcome in ("zero_cycle", "one_cycle"), f"Failed cycle: {outcome}")
         finally:
             course.NAME, mq.RUN = previous

@@ -62,7 +62,8 @@ def copy_world(game):
           and data["allowCommands"] == 1, "Expected command-enabled 26.3 FleetLab")
 
 
-def launch(game, folder, runtime):
+def launch(game, folder, runtime, *, render_distance=5):
+    check(render_distance in (5, 7), "Unexpected lab render distance")
     control = mq.RUN/f"{NAME}.control.sock"
     check(mq.RUN == runtime/"horizon-mineagent" and not any(mq.RUN.iterdir())
           and len(os.fsencode(control)) < 108, "Expected fresh local control directory")
@@ -73,7 +74,7 @@ def launch(game, folder, runtime):
         return subprocess.Popen(
             [folder/"horizon-client", "--developer-single-player", "--no-pause",
              "--width", "854", "--height", "480", "--game-dir", game, "--resources", RESOURCES,
-             "--name", "CourseQA2", "--render-distance", "5", "--control-socket", control,
+             "--name", "CourseQA2", "--render-distance", str(render_distance), "--control-socket", control,
              "--quickPlaySingleplayer", WORLD],
             cwd=game, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 

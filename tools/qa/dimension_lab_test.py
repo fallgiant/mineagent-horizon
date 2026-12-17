@@ -301,7 +301,8 @@ class DimensionTests(unittest.TestCase):
         name = lab.END if suite in ("end", "cycle") else lab.NETHER
         paths = []
 
-        def launch(game, folder, runtime):
+        def launch(game, folder, runtime, *, render_distance):
+            self.assertEqual(render_distance, 7 if suite == "cycle" else 5)
             paths.extend([game, runtime])
             self.assertEqual((lab.course.NAME, lab.mq.RUN), (name, runtime/"horizon-mineagent"))
             return client
