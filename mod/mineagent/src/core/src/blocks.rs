@@ -126,7 +126,7 @@ const NO_COLLISION_SUFFIX: &[&str] = &[
 const NO_COLLISION: &[&str] = &[
     "air", "cave_air", "void_air", "short_grass", "tall_grass", "grass", "fern", "large_fern", "dead_bush",
     "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
-    "lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony", "torch", "wall_torch", "redstone_wire",
+    "lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony", "torch", "wall_torch", "redstone_wire", "rail",
     "redstone_torch", "lever", "tripwire", "tripwire_hook", "snow", "string", "seagrass", "tall_seagrass",
     "kelp", "kelp_plant", "sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "nether_wart",
     "vine", "ladder", "glow_lichen", "sculk_vein", "hanging_roots", "spore_blossom", "light", "structure_void",

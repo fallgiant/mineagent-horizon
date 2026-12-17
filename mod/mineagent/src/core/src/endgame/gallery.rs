@@ -845,6 +845,24 @@ mod tests {
     use super::*;
     use crate::sim::GridWorld;
     #[test]
+    fn a_mineshaft_rail_is_walkable_but_is_not_a_support_or_a_dry_waterlogged_exit() {
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        let s = Snapshot { pos: f.bottom_center(), on_ground: true, ..Default::default() };
+        for x in 0..=5 {
+            w.set(f.offset(x, -1, 0), "stone_bricks");
+        }
+        for id in ["rail", "powered_rail", "detector_rail", "activator_rail"] {
+            w.set(f, &format!("minecraft:{id}[shape=north_south,waterlogged=false]"));
+            assert!(dry(&w, f), "{id}");
+            assert!(!dry(&w, f.up()));
+            assert!(branch_leg(&s, &w, f.offset(5, 0, 0)).is_some());
+            w.set(f, &format!("minecraft:{id}[shape=east_west,waterlogged=true]"));
+            assert!(!dry(&w, f));
+        }
+    }
+
+    #[test]
     fn survey_budget_only_rewards_distinct_observed_regions_and_stays_bounded() {
         let mut trail = Trail::default();
         let f = BlockPos::new(0, 64, 0);
