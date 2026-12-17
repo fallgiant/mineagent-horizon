@@ -606,7 +606,10 @@ fn route(
                         || !solid(w, at.offset(-a, -2, -b))
                     { continue; }
                     faces.insert((a,b));
-                    rims.push((cost, at, back));
+                    // Rank the first viable orientation of every connected
+                    // lake before any second face. Two cheap faces of one
+                    // blocked pool must not spend both compact previews.
+                    rims.push(((faces.len(), cost), at, back));
                 }
             }
             // Do not leak an edge-only stance into the ordinary mould
@@ -1091,6 +1094,35 @@ mod tests {
             }
         }
         sim
+    }
+
+    #[test]
+    fn blocked_near_lake_cannot_starve_the_next_visible_compact_rim() {
+        let mut sim = compact_pool((0, 1), 18);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        // The ceiling clears the four-cell survey but blocks the fifth
+        // cell required by the caster. Both nearby faces pass the survey.
+        for x in -12..=-9 {
+            for z in -1..=2 {
+                sim.world.set(BlockPos::new(x, 63, z), "lava");
+                sim.world.set(BlockPos::new(x, 68, z), "stone");
+            }
+        }
+        let near = BlockPos::new(-10, 63, 0);
+        let far = BlockPos::new(0, 63, 20);
+        let rear = BlockPos::new(0, 64, 16);
+        let probe = |seeds| {
+            let mut remaining = 2;
+            let route = route(&s, &sim.world, Purpose::CastFrame, seeds, &VecDeque::new(), &mut remaining);
+            (route, remaining)
+        };
+        assert_eq!(probe(vec![near]).1, 0, "a lone lake can still try its alternate face");
+        assert_eq!(probe(vec![far]), (Some((rear, rear)), 1));
+        for seeds in [vec![near, far], vec![far, near]] {
+            assert_eq!(probe(seeds), (Some((rear, rear)), 0));
+        }
+        assert_eq!(approach_bank(&s, &sim.world), Some(rear));
     }
 
     #[test]
