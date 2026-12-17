@@ -354,7 +354,7 @@ impl Packing {
         // unchanged. Don't keep dropping into the same wall. Apply the
         // same guard to healthy solo credits runs down to the last slot.
         // Emergency food packing retains its original stricter slot gate.
-        if (free > 2 || early_room(args, s) || nether || late)
+        if (free > 2 || early_room(args, s) || free < 2 && surface_margin(args, s) || nether || late)
             && self.nearby_spoil(s)
             && !(self.retry_spoil(args,s,free) && self.last_spoil.as_ref().is_some_and(|(id,expected,_)|
                 s.item(slot).is_some_and(|it| it.id == *id && s.count(id) == *expected + it.count)))
@@ -411,13 +411,23 @@ impl Packing {
     }
 }
 
+// At 15 hunger the mission is still gathering, and the first new
+// substrate can use the last slot before the next meal or workstation.
+// Limit this extra allowance to redundant stone on healthy solo starts.
+fn surface_margin(args: &Json, s: &Snapshot) -> bool {
+    s.food > 14 && s.health >= 16. && args.b("discardSurplus") == Some(true)
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        && solo_identity(args, s)
+        && ["ender_eye", "ender_pearl", "blaze_rod", "blaze_powder"].iter().all(|id| s.count(id)==0)
+}
+
 // After returning to the surface, a single free slot is often spent on
 // the first animal drop before the second can be collected. Keep room for
 // both while quiet. Prefer a tail already backed by a full matching stack.
 // Dirt, gravel, fuel, crops and food (including emergency food) stay put.
 fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
-    if free >= 2 || s.feet().y < 48 || !early_room(args,s) || s.eye_in_water
-        || s.vehicle_id.is_some() || late_supplies(args,s)
+    if free >= 2 || s.feet().y < 48 || !surface_margin(args,s) || s.eye_in_water
+        || s.vehicle_id.is_some()
         || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
     { return None; }
     let stock = |id: &str| s.inventory.iter().take(36).flatten()
@@ -428,7 +438,9 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         if !regular(it) || it.count == 64
             || !matches!(it.short(), "andesite" | "granite" | "diorite" | "tuff")
         { return None; }
-        Some((stock(it.short()) == 0, it.count, slot))
+        let unique = stock(it.short()) == 0;
+        if s.food < 16 && unique {return None;}
+        Some((unique, it.count, slot))
     }).min().map(|(_,_,slot)| slot)
 }
 
@@ -597,8 +609,7 @@ impl Brain {
         {
             return false;
         }
-        if free < 2 && s.feet().y >= 48 && early_room(args,s)
-            && surface_tail(args,s,free).is_some()
+        if free < 2 && surface_tail(args,s,free).is_some()
             && (!w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
                 && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
         { return false; }
@@ -1290,6 +1301,61 @@ mod tests {
         assert_eq!(surface_tail(&args,&s,1),Some(16));
         s.inventory[16].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
         assert_eq!(surface_tail(&args,&s,1),None);
+    }
+
+    // S41: the third dirt stack filled the final slot immediately below
+    // the last quiet planning handoff. Match the observed kit and totals;
+    // the raw inventory log did not record slot order.
+    fn highland_load() -> (Snapshot, Json) {
+        let (mut s, args)=credits_spoil();
+        for (slot,(id,n)) in [
+            ("diamond_pickaxe",1),("stone_axe",1),("bucket",1),("water_bucket",1),
+            ("iron_pickaxe",1),("flint_and_steel",1),("stone_pickaxe",1),("dirt",64),
+            ("cherry_planks",3),("cobblestone",64),("cobblestone",64),("cobblestone",64),
+            ("cobblestone",62),("andesite",53),("diorite",64),("diorite",18),("granite",64),
+            ("granite",50),("dirt",55),("crafting_table",1),("furnace",1),("cobbled_deepslate",64),
+            ("cobbled_deepslate",64),("cobbled_deepslate",64),("white_wool",2),("light_gray_wool",1),
+            ("wooden_pickaxe",1),("stone_pickaxe",1),("gravel",13),("leather",6),("leaf_litter",1),
+            ("wheat_seeds",2),("rotten_flesh",2),("beef",3),("raw_copper",12),("dirt",1),
+            ("iron_boots",1),("iron_leggings",1),("iron_chestplate",1),("iron_helmet",1),("shield",1),
+        ].into_iter().enumerate() { s.inventory[slot]=Some(Item::new(id,n)); }
+        s.inventory[35]=None;
+        s.food=15;
+        s.health=19.82;
+        (s,args)
+    }
+
+    #[test]
+    fn quiet_highland_handoff_saves_space_before_another_substrate() {
+        let (mut s,args)=highland_load();
+        let mut w=GridWorld::flat();
+        let mut b=Brain::new("test","epoch".into());
+        for flag in ["creditsRun","pinnedGather","freshWorld","discardSurplus"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false),&s,&w));
+        }
+        w.set(s.feet().down(),"gravel");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet().down(),"stone");
+        s.food=14;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.food=15;
+        s.inventory[14]=Some(Item::new("raw_iron",1));
+        s.inventory[16]=Some(Item::new("coal",1));
+        assert!(!b.pack_supplies(&args,&s,&w),"do not release a unique stone");
+        s.inventory[14]=Some(Item::new("diorite",64));
+        s.inventory[16]=Some(Item::new("granite",64));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:15,all:true}));
+        s.millis+=5100;
+        assert!(!b.pack_supplies(&args,&s,&w),"a refused discard must not loop");
+        s.inventory[15]=None;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.inventory[18]=Some(Item::new("dirt",64));
+        s.inventory[35]=Some(Item::new("dirt",1));
+        assert_eq!(s.count("dirt"),129);
+        assert_eq!(s.count("diorite"),64);
+        assert_eq!(s.count("cobblestone"),254);
+        assert_eq!((0..36).filter(|&i|s.item(i).is_none()).count(),1);
     }
 
     #[test]
