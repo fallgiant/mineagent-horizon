@@ -22,6 +22,10 @@ fn prepared(id: &str) -> bool {
             | "baked_potato"
             | "apple"
             | "golden_carrot"
+            | "carrot"
+            | "sweet_berries"
+            | "glow_berries"
+            | "melon_slice"
     )
 }
 
@@ -35,8 +39,8 @@ pub(crate) fn reserve(s: &Snapshot) -> u32 {
         .sum()
 }
 
-// Choose a single meal that fills the entire bar and leaves the eight
-// prepared points needed for a probe. Do not trade away combat healing.
+// Prefer a filling meal, but accept one snack that reaches the same
+// departure threshold as a naturally fed player. Keep eight points in reserve.
 pub(crate) fn travel_bite(s: &Snapshot) -> Option<usize> {
     if !(14..18).contains(&s.food)
         || s.health < 20.
@@ -57,7 +61,7 @@ pub(crate) fn travel_bite(s: &Snapshot) -> Option<usize> {
             (prepared(it.short())
                 && it.count > 0
                 && n == it.nutrition
-                && n + s.food >= 20
+                && n + s.food >= 18
                 && carried >= 8 + n)
                 .then_some(((saturation * 10.) as u32, slot))
         })

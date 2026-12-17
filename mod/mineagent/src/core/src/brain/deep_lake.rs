@@ -241,7 +241,11 @@ impl Probe {
         }
         let slot = deep_meal::travel_bite(s)?;
         let mut fed = s.clone();
-        fed.food = 20;
+        let meal = fed.inventory.get_mut(slot)?;
+        let item = meal.as_mut()?;
+        fed.food = (fed.food + item.nutrition).min(20);
+        item.count = item.count.checked_sub(1)?;
+        if item.count == 0 { *meal = None; }
         if !self.surface_ready(&fed, stage) || deep_meal::mine_cover(w, s.feet()) {
             return None;
         }
@@ -1083,6 +1087,28 @@ mod tests {
         s.inventory[2] = None;
         assert_eq!(deep_meal::reserve(&s), 8);
         assert!(probe.leg(&s, &w, &stage, &trail, 0).is_some());
+    }
+
+    #[test]
+    fn berry_bank_requires_a_real_meal_and_enough_food_after_departure() {
+        for (id,count,food,ready) in [
+            ("sweet_berries",6,16,true), ("sweet_berries",4,16,false),
+            ("melon_slice",5,16,true), ("sweet_berries",6,15,false),
+            ("carrot",4,15,true), ("spider_eye",6,16,false), ("chicken",6,16,false),
+        ] {
+            let (mut s,w,mut probe,stage) = surface(64);
+            s.food = food;
+            s.inventory[2] = Some(crate::snapshot::Item::new(id,count));
+            s.inventory[3] = None;
+            assert_eq!(probe.opening_meal(&s,&w,&stage,0).is_some(),ready,"{id} {count} {food}");
+            assert!(!probe.surface_ready(&s,&stage));
+            if ready {
+                let meal = s.inventory[2].as_mut().unwrap();
+                meal.count -= 1;
+                s.food += meal.nutrition;
+                assert!(probe.surface_ready(&s,&stage));
+            }
+        }
     }
 
     #[test]
