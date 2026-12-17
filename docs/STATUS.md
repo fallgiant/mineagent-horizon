@@ -31,6 +31,8 @@ All three were stopped by the test coordinator and recorded as failures. Trial 2
 
 ## December 17 replay evidence
 
+The [linked portal replay](results/dec17/portal_barter9.jsonl) on `83e04889a35b` ran three supplied starts without ingots or nuggets. After crossing and mining, the west and east traders yielded leather and a fire charge in 39.86 and 41.66 seconds respectively. With no trader the agent kept its ingot. These cases check recovery of payment and loot. Neither trade produced pearls.
+
 The [healthy desert replay](results/dec17/dune-v131-healthy-1.jsonl) on `83e04889a35b` reached stone beneath four layers of sand and twelve of sandstone. Starting with a wooden pick, it made the first descent in 42 ticks and completed the stone pickaxe and table recovery in 1,566 ticks without damage.
 
 The [mountain gravel replay](results/dec17/litter_gravel3.jsonl) on `9234cdefeff9` confirmed an order on the original natural seam, 28 verified gravel recycling breaks, server-confirmed flint pickup and one verified flint-and-steel craft in 2,743 ticks. The terrain and kit were supplied.
