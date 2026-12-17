@@ -2808,6 +2808,7 @@ impl Endgame {
                 Goal::Block(p)
             };
             let route = path::plan(&ctx, f, &goal, 640);
+            self.gallery.limited |= route.reason == "time_budget";
             if route.complete && !route.moves.is_empty() && route.moves.iter().all(|m| dry(w, m.to))
             {
                 let mut step = travel(p);
@@ -3110,11 +3111,23 @@ impl Endgame {
             }
         }
         seen.sort_unstable();
+        self.gallery.limited = false;
         if self.sight_corridor && self.roof_edge.is_none()
             && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
-            && let Some(step) = self.doors.approach(s,w)
         {
-            return Some(step);
+            // Six distant visible floors across a chasm can exhaust the
+            // shared search slice before even a four-step return. On the
+            // next observation spend that slice on the nearest actual tread.
+            let retries = self.gallery.retries(s);
+            if retries > 0 && let Some(step) = self.gallery.retrace(s,w,true) {
+                self.visit(f);
+                return Some(step);
+            }
+            if retries > 0 && !seen.is_empty() {
+                let shift = retries % seen.len();
+                seen.rotate_left(shift);
+            }
+            if let Some(step) = self.doors.approach(s,w) { return Some(step); }
         }
         // Keep a few distinct, witnessed floor patches at a fork. Walking
         // around a corner hides the other exits from the next sight scan.
@@ -3171,9 +3184,12 @@ impl Endgame {
                 return Some(step);
             }
         }
-        if self.sight_corridor && self.roof_edge.is_none() && let Some(step) = self.gallery.back(s, w) {
-            self.visit(f);
-            return Some(step);
+        if self.sight_corridor && self.roof_edge.is_none() {
+            if let Some(step) = self.gallery.back(s, w) {
+                self.visit(f);
+                return Some(step);
+            }
+            self.gallery.exhausted(s);
         }
         let anchor = anchor?;
         // Never resume blind descent through a discovered structure.

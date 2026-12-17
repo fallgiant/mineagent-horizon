@@ -6,6 +6,8 @@ pub(super) struct Trail {
     floors: Vec<BlockPos>,
     surveyed: Vec<BlockPos>,
     returning: Option<(BlockPos, u64)>,
+    failed: Option<(BlockPos, u64, usize)>,
+    pub(super) limited: bool,
 }
 
 impl Trail {
@@ -27,6 +29,8 @@ impl Trail {
         Json::obj()
             .with("treads", self.floors.len())
             .with("surveyed", self.surveyed.len())
+            .with("failedSurveys", self.failed.map_or(0, |(_, _, n)| n))
+            .with("searchLimited", self.limited)
             .with("returning", self.returning.map(|(p, _)| p.arr()))
             .with("previous", self.floors.iter().rev().nth(1).map(|p| p.arr()))
     }
@@ -36,6 +40,9 @@ impl Trail {
             return;
         }
         let f = s.feet();
+        if self.retries(s) == 0 {
+            self.failed = None;
+        }
         if self.returning.is_none() && self.floors.last() == Some(&f) {
             return;
         }
@@ -61,7 +68,28 @@ impl Trail {
         }
     }
 
+    pub(super) fn retries(&self, s: &Snapshot) -> usize {
+        self.failed
+            .filter(|&(f, t, _)| f == s.feet() && s.tick >= t && s.tick - t <= 100)
+            .map_or(0, |(_, _, n)| n)
+    }
+
+    pub(super) fn exhausted(&mut self, s: &Snapshot) {
+        if self.returning.is_none() {
+            self.failed = Some((s.feet(), s.tick, self.retries(s) + 1));
+        }
+    }
+
     pub(super) fn back(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.retrace(s, w, false)
+    }
+
+    pub(super) fn retrace(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        nearest: bool,
+    ) -> Option<Step> {
         let f = s.feet();
         if let Some((_, tick)) = self.returning {
             if s.tick >= tick && s.tick - tick < 140 {
@@ -72,7 +100,12 @@ impl Trail {
         // Try an older tile first. A closed door or changed terrain can
         // make the near-side threshold the farthest safe stop.
         let end = self.floors.len() - usize::from(self.floors.last() == Some(&f));
-        for i in [12, 8, 5, 3, 2, 1] {
+        let order = if nearest {
+            [1, 2, 3, 5, 8, 12]
+        } else {
+            [12, 8, 5, 3, 2, 1]
+        };
+        for i in order {
             if i >= end && i != 12 {
                 continue;
             }
@@ -92,6 +125,7 @@ impl Trail {
                         })
                     })
             }) {
+                self.failed = None;
                 self.returning = Some((to, s.tick));
                 return Some((tool, args.with("galleryReturn", true)));
             }
@@ -209,5 +243,100 @@ mod tests {
         s.pos = start.offset(3, 0, 0).bottom_center();
         w.set(start, "water");
         assert!(trail.back(&s, &w).is_none());
+    }
+
+    #[test]
+    fn exhausted_chasm_scan_preserves_next_slice_for_the_dry_mineshaft_return() {
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(5, 64, -4);
+            let at = |x, y, z| f.offset(dx * x - dz * z, y, dz * x + dx * z);
+            // Three unsupported rows separate visible masonry. The back
+            // corridor narrows to a single clear tile under a wooden beam.
+            for x in -10..=10 {
+                for z in -3..=-1 {
+                    for y in -4..=-1 {
+                        w.set(at(x, y, z), "air");
+                    }
+                }
+                w.set(at(x, -1, -4), "stone_bricks");
+            }
+            for x in -1..=1 {
+                w.set(at(x, -1, 0), "stone_bricks");
+                w.set(at(x, 2, 2), "oak_planks");
+            }
+            for y in 0..=1 {
+                w.set(at(-1, y, 2), "oak_fence");
+                w.set(at(1, y, 2), "stone_bricks");
+            }
+            let near = at(1, 0, 4);
+            let far = at(1, 0, 6);
+            let mut s = Snapshot {
+                on_ground: true,
+                tick: 50,
+                health: 20.,
+                food: 19,
+                ..Default::default()
+            };
+            let mut policy = Endgame {
+                sight_corridor: true,
+                ..Default::default()
+            };
+            for tile in [far, near, f] {
+                w.set(tile.down(), "mossy_stone_bricks");
+                s.pos = tile.bottom_center();
+                policy.gallery.observe(&s, &w);
+            }
+            assert_eq!(policy.gallery.floors, vec![far, near, f]);
+            let missed = crate::path::with_tick_budget(std::time::Duration::ZERO, || {
+                policy.sight_room(&s, &w, false)
+            });
+            assert!(missed.is_none());
+            assert!(policy.gallery.limited);
+            s.tick += 10;
+            assert_eq!(policy.gallery.retries(&s), 1);
+            let (_, a) = policy.sight_room(&s, &w, false).unwrap();
+            assert_eq!(a.b("galleryReturn"), Some(true));
+            assert_eq!(
+                (a.i("x"), a.i("z")),
+                (Some(near.x.into()), Some(near.z.into()))
+            );
+            assert_eq!(a.i("maxFall"), Some(1));
+            for k in [
+                "allowWater",
+                "allowBreak",
+                "allowPlace",
+                "allowParkour",
+                "allowSprint",
+            ] {
+                assert_eq!(a.b(k), Some(false));
+            }
+            assert_eq!(policy.gallery.retries(&s), 0);
+        }
+    }
+
+    #[test]
+    fn failed_survey_does_not_license_flooded_treads_or_follow_the_player() {
+        let mut w = GridWorld::flat();
+        let mut trail = Trail::default();
+        let mut s = Snapshot {
+            on_ground: true,
+            tick: 27,
+            ..Default::default()
+        };
+        let tile = BlockPos::new(0, 64, 0);
+        w.set(tile.down(), "stone_bricks");
+        s.pos = tile.bottom_center();
+        trail.observe(&s, &w);
+        s.pos = tile.offset(0, 0, 4).bottom_center();
+        trail.exhausted(&s);
+        w.set(tile, "water");
+        assert!(trail.retrace(&s, &w, true).is_none());
+        s.tick += 101;
+        assert_eq!(trail.retries(&s), 0);
+        trail.exhausted(&s);
+        s.pos = tile.offset(0, 0, 3).bottom_center();
+        trail.observe(&s, &w);
+        assert!(trail.failed.is_none());
     }
 }
