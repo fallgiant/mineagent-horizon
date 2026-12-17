@@ -18,9 +18,12 @@ fn solid(w: &dyn BlockView, p: BlockPos) -> bool {
 fn landing(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     solid(w, p.down())
         && !near_threat(s, p.center())
-        && [p, p.up()]
-            .into_iter()
-            .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+        // A dry leaf layer can cover the entire approach to a seam.
+        // Walking across it never authorizes clearing it or digging its
+        // support. Keep overhead clearance and each actual cut strict.
+        && w.block(p).is_some_and(|b| b.is_air() || b.id == "leaf_litter"
+            && b.passable() && !b.unsafe_floor && !b.dangerous && b.fluid == Fluid::None)
+        && w.block(p.up()).is_some_and(|b| b.is_air())
 }
 
 fn seam(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
@@ -413,6 +416,70 @@ mod tests {
         let mut s = sim.snapshot();
         s.integrated = true;
         (s, sim.world)
+    }
+
+    #[test]
+    fn leaf_litter_on_a_hillside_does_not_hide_a_covered_gravel_seam() {
+        for (dx,dz) in SIDES {
+            let (mut s,mut w) = fixture();
+            let f = s.feet();
+            let at = |x:i32,y:i32,z:i32| f.offset(x*dx-z*dz,y,x*dz+z*dx);
+            // Relative section of the wooded S25 slope. Exposed leaf
+            // litter covers both the origin and the next level tread.
+            let p = at(-2,-1,1);
+            for z in [0,1] {
+                w.set(at(0,-1,z),"grass_block");
+                w.set(at(0,0,z),"leaf_litter[facing=north,segment_amount=3]");
+                w.set(at(-1,-1,z),"dirt");
+                w.set(at(-2,0,z),"dirt");
+                w.set(at(-2,1,z),"dirt");
+                w.set(at(-2,2,z),"grass_block");
+            }
+            w.set(at(-1,0,0),"dirt");
+            w.set(at(-1,1,0),"grass_block");
+            w.set(at(-1,0,1),"grass_block");
+            w.set(at(0,0,-1),"short_grass");
+            w.set(at(0,-1,2),"air");
+            w.set(at(1,-1,0),"air");
+            w.set(at(1,0,1),"oak_leaves");
+            w.set(p,"gravel");
+            w.set(p.down(),"gravel");
+            let mut forage = Forage::default();
+            let mut cuts = 0;
+            for _ in 0..2 {
+                let (target,moves) = forage.shallow_gravel(&s,&w).expect("dry approach");
+                assert_eq!(target,p);
+                for m in moves {
+                    assert_eq!(m.from,s.feet());
+                    if !m.breaks.is_empty() {
+                        assert!(Forage::gravel_step_valid(&s,&w,&m,p));
+                        let mut wet = w.clone();
+                        wet.set(at(-3,-1,1),"water");
+                        assert!(!Forage::gravel_step_valid(&s,&wet,&m,p));
+                        for q in m.breaks {
+                            assert_ne!(q,m.from.down());
+                            assert_ne!(q,m.to.down());
+                            assert!(matches!(w.block(q).unwrap().id.as_str(),"grass_block" | "dirt"));
+                            w.set(q,"air");
+                            cuts += 1;
+                        }
+                    }
+                    s.pos = m.to.bottom_center();
+                    s.tick += 10;
+                }
+                if cuts > 0 { break; }
+            }
+            assert!((2..=3).contains(&cuts));
+            assert!(w.block(f).is_some_and(|b| b.id=="leaf_litter"));
+            let args = Json::obj().with("goal","resource").with("item","flint")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let plan = progression::plan(&s,&w,&EventStore::new("shore".into()),&args);
+            assert_eq!(plan.get("next").unwrap().get("observedAt"),Some(&Json::from(p.arr())), "{plan}");
+            for id in ["water","powder_snow","sweet_berry_bush","oak_leaves"] {
+                w.set(f,id);
+                assert!(!landing(&s,&w,f), "{id}");
+            }
+        }
     }
 
     #[test]
