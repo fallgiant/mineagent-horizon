@@ -1,0 +1,22 @@
+{
+  "description": "Current world: iron gear, night, four zombies nearby; the bot defends itself",
+  "world": "current",
+  "setup": [
+    "give @s minecraft:iron_sword",
+    "give @s minecraft:shield",
+    "item replace entity @s armor.head with minecraft:iron_helmet",
+    "item replace entity @s armor.chest with minecraft:iron_chestplate",
+    "time set 14000",
+    "execute at @s run summon minecraft:zombie ~6 ~ ~",
+    "execute at @s run summon minecraft:zombie ~-6 ~ ~",
+    "execute at @s run summon minecraft:zombie ~ ~ ~6",
+    "execute at @s run summon minecraft:zombie ~ ~ ~-6"
+  ],
+  "objective": "Survive the zombies",
+  "goal": {
+    "tool": "combat.self_defense",
+    "arguments": {
+      "enabled": true
+    }
+  }
+}

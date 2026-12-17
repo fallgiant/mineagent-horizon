@@ -1,0 +1,29 @@
+{
+  "description": "Fresh world: punch trees, craft a table and a set of tools",
+  "world": "new",
+  "setup": [
+    "difficulty normal"
+  ],
+  "objective": "Gather wood and craft tools",
+  "goal": {
+    "tool": "agent.campaign_start",
+    "arguments": {
+      "stages": [
+        {
+          "goal": "resource",
+          "item": "oak_log",
+          "count": 8,
+          "allowBreak": true,
+          "allowPlace": true
+        },
+        {
+          "goal": "tools",
+          "allowBreak": true,
+          "allowPlace": true
+        }
+      ],
+      "autoShelter": true,
+      "autoRespawn": true
+    }
+  }
+}

@@ -5,3 +5,6 @@ horizon-7ec3f5b/
 .horizon/
 
 __pycache__/
+
+packaging/dist/
+packaging/.build/

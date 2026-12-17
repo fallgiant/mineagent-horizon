@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+"""mineagent: start, steer and watch MineAgent bots running in Horizon (Minecraft 26.3).
+
+Run `mineagent help` or `mineagent <command> --help`. Full docs: docs/ next to this file in the
+package, or ~/.local/share/mineagent-horizon/package/docs after install.
+
+Every game started with `mineagent play` serves two local sockets in
+$XDG_RUNTIME_DIR/horizon-mineagent/:
+  <instance>.sock          MineAgent's own tools (JSON lines: {"id","tool","arguments"})
+  <instance>.control.sock  Horizon's control socket (horizon-ctl commands)
+Only the user who started the game can open them.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/mineagent-horizon"
+CONFIG = STATE / "config.json"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "horizon-mineagent"
+SHARE = HOME / ".local/share/mineagent-horizon"
+PACKAGE = Path(__file__).resolve().parent if (Path(__file__).resolve().parent / "scenarios").is_dir() else SHARE / "package"
+SCENARIOS = PACKAGE / "scenarios"
+LAUNCHER = os.environ.get("HORIZON_LAUNCHER", "horizon-launcher")
+
+
+# ------------------------------------------------------------------ helpers
+
+def die(msg, code=1):
+    print(f"mineagent: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        die(f"not installed yet ({CONFIG} missing). Run install.sh from the package first.")
+
+
+def save_config(cfg):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    tmp.replace(CONFIG)
+
+
+def running():
+    """Instances whose MineAgent socket answers, from the registry files the mod writes."""
+    out = []
+    if not RUN.is_dir():
+        return out
+    for reg in sorted(RUN.glob("*.json")):
+        try:
+            info = json.loads(reg.read_text())
+        except (OSError, ValueError):
+            continue
+        sock = Path(info.get("socket", ""))
+        if not sock.exists():
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(1)
+                s.connect(str(sock))
+        except OSError:
+            continue
+        out.append(info)
+    return out
+
+
+def pick(args, need_running=True):
+    """The instance a command targets: -i, else the only running bot, else the first bot."""
+    if getattr(args, "instance", None):
+        return args.instance
+    live = [i["instance"] for i in running()]
+    if len(live) == 1:
+        return live[0]
+    if len(live) > 1:
+        die("several games are running; pick one with -i (" + ", ".join(live) + ")")
+    if need_running:
+        die("no MineAgent game is running. Start one with `mineagent play`.")
+    return config()["instances"][0]
+
+
+def call(instance, tool, arguments=None, timeout=20):
+    sock = RUN / f"{instance}.sock"
+    if not sock.exists():
+        die(f"{instance} is not running (no {sock})")
+    req = json.dumps({"id": 1, "tool": tool, "arguments": arguments or {}}) + "\n"
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(timeout)
+        try:
+            s.connect(str(sock))
+        except OSError as e:
+            die(f"cannot reach {instance}: {e}")
+        s.sendall(req.encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    reply = json.loads(buf or b"{}")
+    return reply.get("result", reply)
+
+
+def ctl(instance, line, timeout=20):
+    """One horizon-ctl command over the game's control socket."""
+    sock = RUN / f"{instance}.control.sock"
+    if not sock.exists():
+        die(f"{instance} has no control socket; start it with `mineagent play`")
+    cmd = ["horizon-ctl", "--socket", str(sock), "--timeout", str(timeout)] + shlex.split(line)
+    exe = ctl_binary()
+    if exe:
+        cmd[0] = exe
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    text = (p.stdout or p.stderr).strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {"ok": p.returncode == 0, "output": text}
+
+
+def detached(cmd, name):
+    """Run the game in its own systemd scope when possible.
+
+    Agent harnesses (and some terminals) kill their whole cgroup when a session ends. A game started
+    from there would die with it, mid-run, without any error in its log."""
+    from shutil import which
+    if os.environ.get("MINEAGENT_NO_SCOPE") or not which("systemd-run"):
+        return cmd
+    ok = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
+    if ok.stdout.strip() not in ("running", "degraded"):
+        return cmd
+    unit = f"mineagent-{name}-{int(time.time())}"
+    return ["systemd-run", "--user", "--scope", "--collect", "--quiet", f"--unit={unit}", "--"] + cmd
+
+
+def ctl_binary():
+    from shutil import which
+    if which("horizon-ctl"):
+        return "horizon-ctl"
+    versions = HOME / ".local/share/horizon-launcher/versions"
+    try:
+        exe = versions / json.loads(CONFIG.read_text())["horizonVersion"] / "horizon-ctl"
+        if exe.exists():
+            return str(exe)
+    except (OSError, ValueError, KeyError):
+        pass
+    found = sorted(versions.glob("*/horizon-ctl"), key=lambda p: p.stat().st_mtime)
+    return str(found[-1]) if found else None
+
+
+def kv_args(items):
+    """`key=value` pairs (values parsed as JSON when they look like it) or one JSON object."""
+    if len(items) == 1 and items[0].lstrip().startswith("{"):
+        return json.loads(items[0])
+    out = {}
+    for item in items:
+        if "=" not in item:
+            die(f"expected key=value, got {item!r}")
+        k, v = item.split("=", 1)
+        try:
+            val = json.loads(v)
+        except ValueError:
+            val = v
+        cur = out
+        parts = k.split(".")
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = val
+    return out
+
+
+def fmt_pos(p):
+    if isinstance(p, (list, tuple)) and len(p) >= 3:
+        return " ".join(f"{float(v):.1f}" for v in p[:3])
+    if isinstance(p, dict):
+        return " ".join(f"{float(p.get(k, 0)):.1f}" for k in "xyz")
+    return "-"
+
+
+def show(obj):
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def native_version(cfg, instance):
+    v = cfg.get("nativeVersions", {}).get(instance) or cfg.get("nativeVersion")
+    if not v:
+        die(f"no MineAgent build recorded for {instance}; rerun install.sh")
+    return v
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_play(a):
+    cfg = config()
+    inst = a.instance or cfg["instances"][0]
+    if inst not in cfg["instances"]:
+        die(f"{inst} is not a MineAgent instance ({', '.join(cfg['instances'])}); add more with install.sh --bots N")
+    if (RUN / f"{inst}.sock").exists() and any(i["instance"] == inst for i in running()):
+        die(f"{inst} is already running")
+    RUN.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN, 0o700)
+    world = a.world
+    if a.new_world:
+        world = time.strftime("MineAgent-%Y%m%d-%H%M%S")
+    cmd = [LAUNCHER, "play", "--instance", inst, "--version", native_version(cfg, inst),
+           "--arg", "--control-socket", "--arg", str(RUN / f"{inst}.control.sock")]
+    if world:
+        cmd += ["--world", world]
+    if a.creative:
+        cmd += ["--creative"]
+    if a.server:
+        cmd += ["--server", a.server]
+    if a.account:
+        cmd += ["--account", a.account]
+    logs = STATE / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f"{inst}.log"
+    with open(log, "w") as out:
+        p = subprocess.Popen(detached(cmd, inst), stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    print(f"Starting {inst}" + (f" in world {world}" if world else "") + (f" on server {a.server}" if a.server else "") + f"  (log: {log})")
+    if a.no_wait:
+        return
+    deadline = time.time() + a.timeout
+    in_world_wanted = bool(world or a.server)
+    last = ""
+    while time.time() < deadline:
+        time.sleep(2)
+        if p.poll() not in (None, 0):
+            die(f"the launcher exited with {p.returncode}; see {log}")
+        if not any(i["instance"] == inst for i in running()):
+            continue
+        st = call(inst, "mineagent.bridge_status", timeout=10)
+        if not in_world_wanted or st.get("inWorld"):
+            print(f"{inst} is up" + (" and in the world" if st.get("inWorld") else " (title screen)") + ".")
+            print("Tip: click inside the game window once before using its keys (F8 toggles the debug overlay).")
+            return
+        msg = "waiting for the world to load..."
+        if msg != last:
+            print(msg)
+            last = msg
+    die(f"{inst} did not come up within {a.timeout}s; see {log}")
+
+
+def cmd_quit(a):
+    inst = pick(a)
+    try:
+        call(inst, "agent.stop", {"reason": "quit"}, timeout=5)
+    except SystemExit:
+        pass
+    show(ctl(inst, "quit"))
+
+
+def cmd_instances(a):
+    cfg = config()
+    live = {i["instance"]: i for i in running()}
+    for inst in cfg["instances"]:
+        state = "running" if inst in live else "stopped"
+        extra = ""
+        if inst in live:
+            try:
+                s = call(inst, "game.get_state", {"entities": False}, timeout=5)
+                if s.get("inWorld"):
+                    extra = f"  player={s.get('player')} hp={s.get('health')} dim={s.get('dimension')} pos={fmt_pos(s.get('position'))}"
+                else:
+                    extra = "  (title screen)"
+            except SystemExit:
+                pass
+        print(f"{inst:24} {state}{extra}")
+    for inst in live:
+        if inst not in cfg["instances"]:
+            print(f"{inst:24} running (not created by this package)")
+
+
+def summary(inst):
+    st = call(inst, "game.get_state", {"entities": False})
+    camp = call(inst, "agent.campaign_status")
+    nav = call(inst, "baritone.get_status")
+    goal = call(inst, "agent.goal_get")
+    combat = call(inst, "combat.get_status")
+    pos = fmt_pos(st.get("position"))
+    lines = [
+        f"instance   {inst}  player {st.get('player')}  in world: {st.get('inWorld')}",
+        f"vitals     hp {st.get('health')}/{st.get('maxHealth')}  food {st.get('food')}  dim {st.get('dimension')}  pos {pos}",
+        f"campaign   {camp.get('phase')}  active={camp.get('active')}  stage={camp.get('stage')}/{camp.get('stageCount')}  steps={camp.get('steps')}",
+        f"goal       {((goal.get('goal') or {}).get('objective')) or '-'}",
+        f"nav        {nav.get('state')}  goal={nav.get('goal')}  path {nav.get('index')}/{nav.get('pathLength')}",
+        f"combat     {combat.get('attackState')} / {combat.get('movementState')}  active={combat.get('active')}",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_status(a):
+    inst = pick(a)
+    if a.json:
+        show({"state": call(inst, "game.get_state", {"entities": False}),
+              "campaign": call(inst, "agent.campaign_status"),
+              "navigation": call(inst, "baritone.get_status"),
+              "combat": call(inst, "combat.get_status"),
+              "goal": call(inst, "agent.goal_get")})
+    else:
+        print(summary(inst))
+
+
+PRESETS = {
+    # name: (help, builder(args) -> (tool, arguments))
+    "credits": "Beat the game from where the bot stands: gather, iron, Nether, eyes, stronghold, dragon",
+    "iron": "Stone tools, then iron (smelted) [count=N]",
+    "tools": "Craft a set of tools",
+    "food": "Gather food",
+    "portal": "Build and light a Nether portal",
+    "eyes": "Blaze rods + ender pearls -> eyes of ender [count=N]",
+    "dragon": "Fight the ender dragon (be in the End with a kit; see scenario end-fight)",
+    "resource": "resource ITEM [COUNT]  e.g. resource oak_log 16",
+    "route": "route X,Z X,Z ...  walk waypoints (or X,Y,Z)",
+    "goto": "goto X Y Z | goto X Z | goto Y",
+    "follow": "follow PLAYER [DISTANCE]",
+    "guard": "guard PLAYER  (fight what threatens them)",
+    "mine": "mine BLOCK [COUNT]  e.g. mine iron_ore 8",
+    "shelter": "Build a quick shelter where it stands",
+}
+
+
+def build_goal(a):
+    p, rest = a.preset, a.rest
+    common = {"allowBreak": True, "allowPlace": True}
+    secs = {"seconds": a.seconds} if a.seconds else {}
+    if p == "credits":
+        return "agent.campaign_start", {"goal": "credits", "freshWorld": a.fresh, "discardSurplus": True,
+                                         "autoShelter": True, "autoRespawn": True, "maxRespawns": 3, **common, **secs}
+    if p in ("iron", "tools", "food", "portal", "eyes", "dragon"):
+        if rest and rest[0].isdigit():  # `iron 5` == `iron count=5`
+            rest = ["count=" + rest[0], *rest[1:]]
+        stage = {"goal": p, **common, **kv_args(rest)} if rest else {"goal": p, **common}
+        return "agent.campaign_start", {"stages": [stage], "autoShelter": True, "autoRespawn": a.respawn, **secs}
+    if p == "resource":
+        if not rest:
+            die("usage: mineagent goal resource ITEM [COUNT]")
+        item = rest[0] if ":" not in rest[0] else rest[0].split(":", 1)[1]
+        count = int(rest[1]) if len(rest) > 1 else 8
+        return "agent.campaign_start", {"stages": [{"goal": "resource", "item": item, "count": count, **common}], "autoShelter": True, **secs}
+    if p == "route":
+        pts = []
+        for r in rest:
+            n = [float(x) for x in r.split(",")]
+            pts.append({"x": n[0], "z": n[-1], **({"y": n[1]} if len(n) == 3 else {})})
+        if not pts:
+            die("usage: mineagent goal route X,Z X,Z ...")
+        return "agent.campaign_start", {"goal": "route", "waypoints": pts, **secs}
+    if p == "goto":
+        n = [float(x) for x in rest]
+        keys = {1: "y", 2: "xz", 3: "xyz"}.get(len(n))
+        if not keys:
+            die("usage: mineagent goal goto X Y Z | X Z | Y")
+        args = dict(zip("y" if keys == "y" else keys, n))
+        return "baritone.goto", {**args, **common}
+    if p == "follow":
+        if not rest:
+            die("usage: mineagent goal follow PLAYER [DISTANCE]")
+        return "baritone.follow", {"player": rest[0], "distance": float(rest[1]) if len(rest) > 1 else 3}
+    if p == "guard":
+        if not rest:
+            die("usage: mineagent goal guard PLAYER")
+        return "combat.guard", {"player": rest[0]}
+    if p == "mine":
+        if not rest:
+            die("usage: mineagent goal mine BLOCK [COUNT]")
+        block = rest[0] if ":" in rest[0] else "minecraft:" + rest[0]
+        return "baritone.mine", {"blocks": [block], "quantity": int(rest[1]) if len(rest) > 1 else 8, "allowBreak": True}
+    if p == "shelter":
+        return "baritone.shelter", {}
+    die(f"unknown preset {p!r}; see `mineagent goal --list`")
+
+
+def cmd_goal(a):
+    if a.list or not a.preset:
+        for k, v in PRESETS.items():
+            print(f"  {k:10} {v}")
+        print("\nOr: mineagent campaign FILE.json   /   mineagent call TOOL key=value ...")
+        return
+    inst = pick(a)
+    tool, args = build_goal(a)
+    if a.dry_run:
+        show({"tool": tool, "arguments": args})
+        return
+    # The objective is what the overlay's "goal" line and agent.goal_get show.
+    objective = a.note or " ".join([a.preset, *a.rest]).strip()
+    call(inst, "agent.goal_set", {"objective": objective, "source": "mineagent-cli"})
+    if a.replace:
+        busy = call(inst, "agent.campaign_status")
+        if busy.get("active"):
+            call(inst, "agent.campaign_cancel")
+        call(inst, "baritone.cancel")
+    r = call(inst, tool, args)
+    show(r)
+    if isinstance(r, dict) and r.get("code") in ("campaign_busy", "busy", "mission_busy"):
+        print("\nThe bot is busy. Add --replace to cancel the current work first, or `mineagent stop`.")
+
+
+def cmd_campaign(a):
+    inst = pick(a)
+    src = a.spec
+    text = Path(src).read_text() if Path(src).is_file() else src
+    spec = json.loads(text)
+    if "goal" in spec and "tool" in spec and isinstance(spec["goal"], dict):
+        spec = spec["goal"]
+    tool = spec.pop("tool", "agent.campaign_start") if "tool" in spec else "agent.campaign_start"
+    args = spec.get("arguments", spec)
+    show(call(inst, tool, args))
+
+
+def cmd_call(a):
+    inst = pick(a)
+    show(call(inst, a.tool, kv_args(a.args), timeout=a.timeout))
+
+
+def cmd_stop(a):
+    inst = pick(a)
+    show(call(inst, "agent.stop", {"reason": "mineagent stop"}))
+
+
+def cmd_overlay(a):
+    inst = pick(a)
+    args = {} if a.state == "toggle" else {"enabled": a.state == "on"}
+    show(call(inst, "mineagent.debug_overlay", args))
+
+
+def cmd_cmd(a):
+    inst = pick(a)
+    line = " ".join(a.command).lstrip("/")
+    show(ctl(inst, "command " + shlex.quote(line)))
+
+
+def cmd_say(a):
+    inst = pick(a)
+    show(call(inst, "chat.send", {"message": " ".join(a.message)}))
+
+
+def cmd_watch(a):
+    inst = pick(a)
+    cursor = None
+    last_status = 0.0
+    print(f"Watching {inst}. Ctrl-C to stop.")
+    try:
+        while True:
+            args = {"all": True}
+            if cursor is not None:
+                args["after"] = cursor
+            r = call(inst, "agent.wait", args)
+            for ev in r.get("events", []):
+                data = json.dumps(ev.get("data", {}), ensure_ascii=False)
+                if len(data) > 200:
+                    data = data[:199] + "…"
+                print(f"{time.strftime('%H:%M:%S')}  {ev.get('type', ev.get('kind', '?')):28} {data}")
+            cursor = r.get("cursor", cursor)
+            if time.time() - last_status >= a.every:
+                last_status = time.time()
+                print("-" * 72)
+                print(summary(inst))
+                print("-" * 72)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_trace(a):
+    inst = pick(a)
+    r = call(inst, "agent.trace_tail", {"limit": a.limit})
+    for t in r.get("entries", r.get("trace", [])) if isinstance(r, dict) else r:
+        print(f"{t.get('at', '')[11:19]}  {t.get('kind', ''):24} {json.dumps(t.get('data', {}), ensure_ascii=False)[:220]}")
+
+
+# ---------------------------------------------------------------- recorder
+RECORDINGS = STATE / "recordings"
+SNAPSHOT_TOOLS = ["game.get_state", "agent.campaign_status", "agent.goal_get", "baritone.get_status",
+                  "combat.get_status", "agent.survival_status", "inventory.get"]
+
+
+def quiet_call(instance, tool, arguments=None, timeout=10):
+    """call() without exiting: None when the game is gone or busy."""
+    try:
+        return call(instance, tool, arguments, timeout=timeout)
+    except BaseException as e:  # die() raises SystemExit
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        return None
+
+
+def quiet_ctl(instance, args, timeout=15):
+    sock = RUN / f"{instance}.control.sock"
+    exe = ctl_binary()
+    if not exe or not sock.exists():
+        return None
+    try:
+        out = subprocess.run([exe, "--socket", str(sock), "--timeout", str(timeout)] + args,
+                             capture_output=True, text=True, timeout=timeout + 5)
+        return json.loads(out.stdout) if out.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+class Recording:
+    """Everything observable about one game session, appended as JSON lines.
+
+    events.jsonl       every MineAgent event (agent.wait, lossless unless `truncated` is logged)
+    trace.jsonl        every controller decision (agent.trace_tail, de-duplicated)
+    game-events.jsonl  Horizon's own events: damage, deaths, items, screens, dimensions
+    snapshots.jsonl    full state every --status-every seconds (state, campaign, goal, nav, combat, inventory)
+    game.log           the game's log, copied as it grows
+    screenshots/       a JPEG every --screenshot-every seconds
+    meta.json          instance, build, port commit, epoch, start and end
+    """
+
+    def __init__(self, info, args):
+        self.inst = info["instance"]
+        self.args = args
+        first = quiet_call(self.inst, "agent.wait", {"all": True}) or {}
+        self.epoch = first.get("epoch", "unknown")
+        self.cursor = first.get("cursor")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.dir = RECORDINGS / self.inst / f"{stamp}-{self.epoch}"
+        (self.dir / "screenshots").mkdir(parents=True, exist_ok=True)
+        self.files = {}
+        self.seen = []
+        self.ctl_seq = 0
+        self.log_src = Path(info.get("gameDir", "")) / "logs" / "latest.log"
+        self.log_off = 0
+        self.next_snap = 0.0
+        self.next_shot = 0.0
+        try:
+            cfg = json.loads(CONFIG.read_text())
+        except (OSError, ValueError):
+            cfg = {}
+        self.meta = {"instance": self.inst, "epoch": self.epoch, "pid": info.get("pid"),
+                     "gameDir": info.get("gameDir"), "modVersion": info.get("version"),
+                     "nativeBuild": cfg.get("nativeVersions", {}).get(self.inst) or cfg.get("nativeVersion"),
+                     "horizonVersion": cfg.get("horizonVersion"), "portCommit": cfg.get("portCommit"),
+                     "package": (PACKAGE / "VERSION.env").read_text() if (PACKAGE / "VERSION.env").exists() else None,
+                     "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ended": None}
+        if self.log_src.exists():
+            # Copy the log from the start of this game session.
+            self.log_off = 0
+        self.write_meta()
+        print(f"recording {self.inst} -> {self.dir}", flush=True)
+
+    def write_meta(self):
+        (self.dir / "meta.json").write_text(json.dumps(self.meta, indent=2) + "\n")
+
+    def out(self, name, obj):
+        f = self.files.get(name)
+        if f is None:
+            f = self.files[name] = open(self.dir / name, "a", buffering=1)
+        f.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+
+    def poll(self):
+        """One pass. False when the game session ended."""
+        now = time.time()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        args = {"all": True}
+        if self.cursor is not None:
+            args["after"] = self.cursor
+        r = quiet_call(self.inst, "agent.wait", args)
+        if r is None:
+            return False
+        if r.get("epoch") and r["epoch"] != self.epoch:
+            return False  # the game restarted: a new session folder takes over
+        if r.get("truncated"):
+            self.out("events.jsonl", {"recordedAt": stamp, "type": "recorder_gap", "data": {"after": self.cursor}})
+        for ev in r.get("events", []):
+            self.out("events.jsonl", {"recordedAt": stamp, **ev})
+        self.cursor = r.get("cursor", self.cursor)
+
+        t = quiet_call(self.inst, "agent.trace_tail", {"limit": 200}) or {}
+        for e in t.get("entries", []):
+            key = (e.get("at"), e.get("kind"), hash(json.dumps(e.get("data"), sort_keys=True)))
+            if key in self.seen:
+                continue
+            self.seen.append(key)
+            self.out("trace.jsonl", e)
+        del self.seen[:-600]
+
+        g = quiet_ctl(self.inst, ["events", "--since", str(self.ctl_seq), "--limit", "500"])
+        if g:
+            if g.get("skipped") and self.ctl_seq and g.get("events") and g["events"][0].get("seq", 0) > self.ctl_seq + 1:
+                self.out("game-events.jsonl", {"recordedAt": stamp, "event": "recorder_gap", "from": self.ctl_seq})
+            for ev in g.get("events", []):
+                self.out("game-events.jsonl", {"recordedAt": stamp, **ev})
+            self.ctl_seq = g.get("last", self.ctl_seq)
+
+        if now >= self.next_snap:
+            self.next_snap = now + self.args.status_every
+            snap = {"recordedAt": stamp}
+            for tool in SNAPSHOT_TOOLS:
+                snap[tool] = quiet_call(self.inst, tool)
+            self.out("snapshots.jsonl", snap)
+
+        if self.args.screenshot_every > 0 and now >= self.next_shot:
+            self.next_shot = now + self.args.screenshot_every
+            png = self.dir / "screenshots" / (time.strftime("%Y%m%d-%H%M%S") + ".png")
+            if quiet_ctl(self.inst, ["screenshot", str(png)]) and png.exists():
+                from shutil import which
+                if which("magick"):
+                    jpg = png.with_suffix(".jpg")
+                    if subprocess.run(["magick", str(png), "-resize", "50%", "-quality", "70", str(jpg)],
+                                      capture_output=True).returncode == 0:
+                        png.unlink()
+
+        try:
+            size = self.log_src.stat().st_size
+            if size < self.log_off:
+                self.log_off = 0
+            if size > self.log_off:
+                with open(self.log_src, "rb") as src, open(self.dir / "game.log", "ab") as dst:
+                    src.seek(self.log_off)
+                    dst.write(src.read())
+                    self.log_off = src.tell()
+        except OSError:
+            pass
+        return True
+
+    def close(self, reason):
+        self.meta["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.meta["endReason"] = reason
+        self.write_meta()
+        for f in self.files.values():
+            f.close()
+        print(f"stopped recording {self.inst} ({reason})", flush=True)
+
+
+def cmd_record(a):
+    if a.background:
+        from shutil import which
+        if not which("systemd-run"):
+            die("--background needs systemd; run `mineagent record` in a terminal (or tmux) instead")
+        cmd = [sys.executable, str(Path(__file__).resolve()), "record",
+               "--status-every", str(a.status_every), "--screenshot-every", str(a.screenshot_every)]
+        for i in a.only or []:
+            cmd += ["--only", i]
+        subprocess.run(["systemctl", "--user", "stop", "mineagent-recorder.service"], capture_output=True)
+        subprocess.run(["systemctl", "--user", "reset-failed", "mineagent-recorder.service"], capture_output=True)
+        r = subprocess.run(["systemd-run", "--user", "--unit=mineagent-recorder", "--collect", "--quiet",
+                            "-p", "Restart=on-failure"] + cmd)
+        if r.returncode == 0:
+            print(f"Recorder running as the user service mineagent-recorder. Data: {RECORDINGS}")
+            print("Logs: journalctl --user -u mineagent-recorder -f    Stop: systemctl --user stop mineagent-recorder")
+        return
+    print(f"Recording every running MineAgent game to {RECORDINGS} (Ctrl-C to stop)", flush=True)
+    import signal
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)  # systemctl stop
+    live = {}
+    try:
+        while True:
+            infos = {i["instance"]: i for i in running() if not a.only or i["instance"] in a.only}
+            for inst, info in infos.items():
+                if inst not in live:
+                    try:
+                        live[inst] = Recording(info, a)
+                    except OSError as e:
+                        print(f"cannot record {inst}: {e}", flush=True)
+            for inst in list(live):
+                ok = inst in infos and live[inst].poll()
+                if not ok:
+                    live.pop(inst).close("game closed or restarted")
+            time.sleep(a.poll)
+    except KeyboardInterrupt:
+        for rec in live.values():
+            rec.close("recorder stopped")
+
+def game_dir(inst):
+    out = subprocess.run([LAUNCHER, "instance", "list", "--json"], capture_output=True, text=True)
+    for i in json.loads(out.stdout or "[]"):
+        if i.get("id") == inst:
+            return Path(i["home"])
+    die(f"no launcher instance {inst}")
+
+
+def cmd_trust(a):
+    cfg = config()
+    targets = [a.instance] if a.instance else cfg["instances"]
+    for inst in targets:
+        path = game_dir(inst) / "config/mineagent.json"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = {"trustedUsernames": [], "trustedUuids": [], "trustedChatOnly": True, "directChatCommandsEnabled": True}
+        names = data.setdefault("trustedUsernames", [])
+        if a.action == "add":
+            for n in a.names:
+                if n.lower() not in (x.lower() for x in names):
+                    names.append(n)
+        elif a.action == "remove":
+            data["trustedUsernames"] = [x for x in names if x.lower() not in {n.lower() for n in a.names}]
+        if a.action != "list":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n")
+        print(f"{inst}: trusted = {', '.join(data.get('trustedUsernames', [])) or '(nobody)'}")
+    if a.action != "list":
+        print("Restart running bots for the change to apply (the mod reads trust at start).")
+
+
+def load_scenario(name):
+    p = Path(name)
+    if not p.is_file():
+        p = SCENARIOS / f"{name}.json"
+    if not p.is_file():
+        die(f"no scenario {name!r}; see `mineagent scenario --list`")
+    return json.loads(p.read_text())
+
+
+def cmd_scenario(a):
+    if a.list or not a.name:
+        for p in sorted(SCENARIOS.glob("*.json")):
+            s = json.loads(p.read_text())
+            print(f"  {p.stem:16} {s.get('description', '')}")
+        return
+    s = load_scenario(a.name)
+    inst = a.instance
+    if s.get("world") == "new" and not a.here:
+        inst = inst or config()["instances"][0]
+        if any(i["instance"] == inst for i in running()):
+            die(f"{inst} is running; quit it first (`mineagent quit -i {inst}`) or pass --here to use the current world")
+        play = argparse.Namespace(instance=inst, world=None, new_world=True, creative=False, server=None,
+                                  account=a.account, no_wait=False, timeout=240)
+        cmd_play(play)
+        time.sleep(3)
+    else:
+        inst = pick(a)
+    print(f"Scenario {a.name}: {s.get('description', '')}")
+    for c in s.get("setup", []):
+        r = ctl(inst, "command " + shlex.quote(c.lstrip("/")))
+        chat = r.get("chat") or [r.get("output", "")]
+        print(f"  /{c}  ->  {chat[-1] if chat else r}")
+        if r.get("ok") is False or r.get("error"):
+            print("  (command failed: the bot needs cheats in single player or operator rights on a server)")
+        time.sleep(0.15)
+    if s.get("wait"):
+        time.sleep(float(s["wait"]))
+    if s.get("overlay", True):
+        call(inst, "mineagent.debug_overlay", {"enabled": True})
+    goal = s.get("goal")
+    if goal and not a.no_goal:
+        if s.get("objective"):
+            call(inst, "agent.goal_set", {"objective": s["objective"], "source": "scenario:" + a.name})
+        r = call(inst, goal["tool"], goal.get("arguments", {}))
+        print(f"Started {goal['tool']}:")
+        show(r)
+    print(f"\nWatch it: look at the game window, or run `mineagent watch -i {inst}`.")
+
+
+def cmd_viewer(a):
+    """A plain Horizon client (no MineAgent) for a human to join and spectate."""
+    cfg = config()
+    inst = cfg.get("viewerInstance", "mineagent-viewer")
+    cmd = [LAUNCHER, "play", "--instance", inst, "--version", cfg["horizonVersion"]]
+    if a.server:
+        cmd += ["--server", a.server]
+    if a.account:
+        cmd += ["--account", a.account]
+    logs = STATE / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    with open(logs / "viewer.log", "w") as out:
+        subprocess.Popen(detached(cmd, inst), stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    print("Viewer starting. Once in, type:  /gamemode spectator   then   /spectate <BotName>")
+    print("(Needs operator rights: on a `mineagent server` server, run `mineagent server cmd op <YourName>`.)")
+
+
+def cmd_server(a):
+    cfg = config()
+    name = a.name or cfg.get("serverName", "MineAgent Test")
+    if a.action == "create":
+        cmd = [LAUNCHER, "servers", "create", "--name", name, "--version", cfg["horizonVersion"], "--accept-eula",
+               "--difficulty", a.difficulty]
+        for p in a.player or []:
+            cmd += ["--player", p]
+        if a.open:
+            cmd += ["--open"]
+        if a.offline:
+            cmd += ["--offline"]
+        subprocess.run(cmd, check=False)
+        cfg["serverName"] = name
+        save_config(cfg)
+        print(f"\nStart it with: mineagent server start   (players join localhost, or this PC's LAN IP, port 25565)")
+        return
+    sub = {"start": ["start"], "stop": ["stop"], "status": ["status"], "console": ["console"], "logs": ["logs", "-n", "60"],
+           "cmd": ["cmd"] + (a.rest or [])}[a.action]
+    os.execvp(LAUNCHER, [LAUNCHER, "servers", "run", name, "--", *sub])
+
+
+def cmd_mcp(a):
+    exe = shutil_which("mineagent-horizon-mcp") or str(HOME / ".local/bin/mineagent-horizon-mcp")
+    print("Register MineAgent's MCP server with an AI agent, for example Claude Code:\n")
+    print(f"  claude mcp add -s user mineagent-horizon -- {exe}\n")
+    print(f"Agent instructions (skill): {PACKAGE / 'source/skills/minecraft-agent-horizon/SKILL.md'}")
+
+
+def shutil_which(x):
+    from shutil import which
+    return which(x)
+
+
+# ------------------------------------------------------------------ main
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)  # so `mineagent watch | tee log` streams
+    ap = argparse.ArgumentParser(prog="mineagent", description="Start, steer and watch MineAgent bots in Horizon.")
+    sp = ap.add_subparsers(dest="cmd")
+
+    def sub(name, fn, help_, inst=True):
+        p = sp.add_parser(name, help=help_, description=help_)
+        if inst:
+            p.add_argument("-i", "--instance", help="bot instance (default: the running one / the first bot)")
+        p.set_defaults(fn=fn)
+        return p
+
+    p = sub("play", cmd_play, "Start a bot's game (title screen, a world, or a server)")
+    p.add_argument("--world", help="open or create this single-player world")
+    p.add_argument("--new-world", action="store_true", help="create a fresh, uniquely named world")
+    p.add_argument("--creative", action="store_true", help="creative mode for a new world")
+    p.add_argument("--server", help="join this server (host:port)")
+    p.add_argument("--account", help="play as this signed-in account (one per simultaneous bot on a server)")
+    p.add_argument("--no-wait", action="store_true")
+    p.add_argument("--timeout", type=int, default=240)
+
+    sub("quit", cmd_quit, "Stop the bot's work and close its game")
+    sub("instances", cmd_instances, "List bot instances and whether they run", inst=False)
+    p = sub("status", cmd_status, "What the bot is doing now")
+    p.add_argument("--json", action="store_true")
+
+    p = sub("goal", cmd_goal, "Give the bot a goal from a preset (see --list)")
+    p.add_argument("preset", nargs="?")
+    p.add_argument("rest", nargs="*")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--seconds", type=int, help="time limit for campaigns")
+    p.add_argument("--fresh", action="store_true", help="credits: the world is fresh (enables fresh-world strategies)")
+    p.add_argument("--respawn", action="store_true", default=True)
+    p.add_argument("--replace", action="store_true", help="cancel current work first")
+    p.add_argument("--note", help="also record this as the bot's goal text (shown on the overlay)")
+    p.add_argument("--dry-run", action="store_true", help="print the tool call instead of sending it")
+
+    p = sub("campaign", cmd_campaign, "Start a campaign from a JSON file or string (see docs/03-goals.md)")
+    p.add_argument("spec")
+
+    p = sub("call", cmd_call, "Call any MineAgent tool: mineagent call baritone.goto x=10 y=64 z=-5")
+    p.add_argument("tool")
+    p.add_argument("args", nargs="*")
+    p.add_argument("--timeout", type=int, default=20)
+
+    sub("stop", cmd_stop, "Stop everything the bot is doing (navigation, combat, campaigns, jobs)")
+    p = sub("overlay", cmd_overlay, "Show/hide the in-game debug overlay (also F8 in game)")
+    p.add_argument("state", nargs="?", default="toggle", choices=["on", "off", "toggle"])
+    p = sub("cmd", cmd_cmd, "Run a game command as the bot, e.g. mineagent cmd time set day")
+    p.add_argument("command", nargs="+")
+    p = sub("say", cmd_say, "Send a chat message as the bot")
+    p.add_argument("message", nargs="+")
+    p = sub("watch", cmd_watch, "Stream the bot's events, with a status summary every few seconds")
+    p.add_argument("--every", type=float, default=15)
+    p = sub("trace", cmd_trace, "Recent controller decisions")
+    p.add_argument("--limit", type=int, default=30)
+
+    p = sub("record", cmd_record, "Record everything about every running bot (events, decisions, state, screenshots, logs) for later analysis", inst=False)
+    p.add_argument("--background", action="store_true", help="run as a systemd user service that outlives this terminal")
+    p.add_argument("--only", action="append", help="record just this instance (repeatable)")
+    p.add_argument("--poll", type=float, default=2.0, help="seconds between event/decision polls")
+    p.add_argument("--status-every", type=float, default=10.0, help="seconds between full state snapshots")
+    p.add_argument("--screenshot-every", type=float, default=120.0, help="seconds between screenshots (0 = none)")
+
+    p = sub("trust", cmd_trust, "Who may command the bot from in-game chat (!mineagent <bot> ...)")
+    p.add_argument("action", choices=["add", "remove", "list"])
+    p.add_argument("names", nargs="*")
+
+    p = sub("scenario", cmd_scenario, "Set up a scenario (kit, place, dimension) and start its goal")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--here", action="store_true", help="use the bot's current world instead of a fresh one")
+    p.add_argument("--no-goal", action="store_true", help="only set up; don't start the goal")
+    p.add_argument("--account")
+
+    p = sub("viewer", cmd_viewer, "Start a plain Horizon client for you to spectate the bot", inst=False)
+    p.add_argument("--server")
+    p.add_argument("--account", help="your account (must differ from the bot's on an online server)")
+
+    p = sub("server", cmd_server, "Host a local Horizon 26.3 server for the bot (create/start/stop/status/console/logs/cmd)", inst=False)
+    p.add_argument("action", choices=["create", "start", "stop", "status", "console", "logs", "cmd"])
+    p.add_argument("rest", nargs="*", help="for cmd: the console command, e.g. op YourName")
+    p.add_argument("--name")
+    p.add_argument("--player", action="append", help="create: allowed player (repeat); the first becomes operator")
+    p.add_argument("--open", action="store_true", help="create: no whitelist")
+    p.add_argument("--offline", action="store_true", help="create: don't verify accounts")
+    p.add_argument("--difficulty", default="normal", choices=["peaceful", "easy", "normal", "hard"])
+
+    sub("mcp", cmd_mcp, "How to connect an AI agent (MCP) to the bots", inst=False)
+    sp.add_parser("help", help="Show this help")
+
+    a = ap.parse_args()
+    if not a.cmd or a.cmd == "help":
+        ap.print_help()
+        return
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

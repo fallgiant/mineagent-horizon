@@ -1,0 +1,21 @@
+{
+  "description": "Fresh survival world, empty inventory: beat the game (dragon + credits) unassisted",
+  "world": "new",
+  "setup": [
+    "difficulty normal"
+  ],
+  "objective": "Beat the game from a fresh world",
+  "goal": {
+    "tool": "agent.campaign_start",
+    "arguments": {
+      "goal": "credits",
+      "freshWorld": true,
+      "discardSurplus": true,
+      "autoShelter": true,
+      "autoRespawn": true,
+      "maxRespawns": 3,
+      "allowBreak": true,
+      "allowPlace": true
+    }
+  }
+}

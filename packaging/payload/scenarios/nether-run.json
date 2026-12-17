@@ -1,0 +1,47 @@
+{
+  "description": "Iron kit + 10 obsidian + flint and steel: build a portal, go to the Nether and collect eyes of ender",
+  "world": "new",
+  "setup": [
+    "difficulty normal",
+    "clear @s",
+    "give @s minecraft:iron_sword",
+    "give @s minecraft:iron_pickaxe",
+    "give @s minecraft:iron_axe",
+    "give @s minecraft:iron_shovel",
+    "give @s minecraft:shield",
+    "give @s minecraft:bread 32",
+    "give @s minecraft:cobblestone 128",
+    "give @s minecraft:water_bucket",
+    "item replace entity @s armor.head with minecraft:iron_helmet",
+    "item replace entity @s armor.chest with minecraft:iron_chestplate",
+    "item replace entity @s armor.legs with minecraft:iron_leggings",
+    "item replace entity @s armor.feet with minecraft:iron_boots",
+    "give @s minecraft:obsidian 10",
+    "give @s minecraft:flint_and_steel",
+    "effect clear @s",
+    "effect give @s minecraft:instant_health 1 10 true",
+    "effect give @s minecraft:saturation 1 20 true"
+  ],
+  "objective": "Nether: blaze rods and pearls into eyes",
+  "goal": {
+    "tool": "agent.campaign_start",
+    "arguments": {
+      "stages": [
+        {
+          "goal": "portal",
+          "allowBreak": true,
+          "allowPlace": true
+        },
+        {
+          "goal": "eyes",
+          "count": 12,
+          "allowBreak": true,
+          "allowPlace": true
+        }
+      ],
+      "autoShelter": true,
+      "autoRespawn": true,
+      "maxRespawns": 3
+    }
+  }
+}

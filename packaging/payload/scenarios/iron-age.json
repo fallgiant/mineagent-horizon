@@ -1,0 +1,28 @@
+{
+  "description": "Fresh world with stone tools and food: mine and smelt iron",
+  "world": "new",
+  "setup": [
+    "difficulty normal",
+    "clear @s",
+    "give @s minecraft:stone_pickaxe",
+    "give @s minecraft:stone_axe",
+    "give @s minecraft:stone_sword",
+    "give @s minecraft:bread 16"
+  ],
+  "objective": "Get iron",
+  "goal": {
+    "tool": "agent.campaign_start",
+    "arguments": {
+      "stages": [
+        {
+          "goal": "iron",
+          "count": 3,
+          "allowBreak": true,
+          "allowPlace": true
+        }
+      ],
+      "autoShelter": true,
+      "autoRespawn": true
+    }
+  }
+}
