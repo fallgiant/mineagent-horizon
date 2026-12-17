@@ -271,7 +271,7 @@ pub(crate) fn ready_after_fill(s: &Snapshot, w: &dyn BlockView, allow_break: boo
         && s.inventory.iter().take(36).any(Option::is_none)
         && igniter(s).is_some()
         && throwaway_count(s) >= MIN_BLOCKS - 8
-        && choose_bank(s, w, allow_break).is_some()
+        && (allow_break && edge::ready_after_fill(s, w) || choose_bank(s, w, allow_break).is_some())
 }
 
 fn choose_bank(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Site> {
