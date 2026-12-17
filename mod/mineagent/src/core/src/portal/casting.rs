@@ -195,6 +195,43 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                         }
                         continue;
                     }
+                    // Standing on the only pour lip invalidates an
+                    // immediate pour, not a single dry step back. Verify
+                    // that the player alone occupies the lip, the source
+                    // is visible, and a real approach is possible below.
+                    // Run::next checks the live, vacated lip before use.
+                    if bank == feet && grounded && feet.y < 48 {
+                        let stand = bank.offset(x, 0, z);
+                        if dry(w, stand)
+                            && !occupied(s, stand)
+                            && crate::combat::line_of_sight(
+                                w,
+                                s.eye(),
+                                p.bottom_center().add(Vec3::new(0., 0.88, 0.)),
+                            )
+                            && SIDES.into_iter().all(|(a, b)| {
+                                let side = stand.offset(a, 0, b);
+                                safe_floor(w, side.down())
+                                    && w.block(side).is_some_and(|v| {
+                                        !v.dangerous && !v.falls && v.fluid == Fluid::None
+                                    })
+                            })
+                        {
+                            let mut back = s.clone();
+                            back.pos = stand.bottom_center();
+                            if pour_site(&back, w, p, bank) && pour_aim(&back, w, bank).is_some() {
+                                approaches.push((
+                                    cost + 101,
+                                    Site {
+                                        source: p,
+                                        bank: Some(bank),
+                                        stand,
+                                    },
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     if !pour_site(s, w, p, bank) {
                         continue;
                     }
@@ -830,6 +867,36 @@ mod tests {
             sim.world.set(lava.down(), "deepslate");
             sim.world.set(side.up(), "deepslate");
             assert!(hint(&start, &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn leave_the_only_pour_lip_and_revalidate_it_before_the_click() {
+        for (x, z) in SIDES {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, -54., 0.5));
+            sim.give(0, "water_bucket", 1);
+            sim.give(1, "diamond_pickaxe", 1);
+            let lip = sim.snapshot().feet();
+            let stand = lip.offset(-x, 0, -z);
+            let lava = lip.offset(x, -1, z);
+            for p in [stand, lip, lava.up()] {
+                sim.world.set(p, "air");
+                sim.world.set(p.up(), "air");
+            }
+            sim.world.set(lava, "lava");
+            let s = sim.snapshot();
+            let plan = hint(&s, &sim.world).unwrap();
+            assert_eq!(plan.get("stand"), Some(&Json::from(stand.arr())));
+            let mut cast = Casting::default();
+            let (tool, args) = cast.start(&s, &sim.world, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            sim.pos = stand.bottom_center();
+            sim.world.set(lip, "deepslate");
+            assert!(cast.resume(&sim.snapshot(), &sim.world).is_none());
+            sim.world.set(lip, "air");
+            sim.world.set(stand.down(), "lava");
+            assert!(hint(&s, &sim.world).is_none());
         }
     }
 

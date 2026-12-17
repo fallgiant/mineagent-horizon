@@ -112,6 +112,49 @@ fn visible(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
 enum Cover {
     Clear,
     EdgeOnly,
+    CoolingOnly,
+}
+
+// A two-high gallery can support a verified water pour even though
+// there is no room for a frame. Keep both standing cells and lateral
+// footing dry. Solid cave walls may replace the usual open shoulders.
+fn cooling_shelf(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    lip: BlockPos,
+    (a, b): (i32, i32),
+) -> Option<Cover> {
+    if lip.y >= 48 || s.feet().y >= 48 || lip.y != s.feet().y {
+        return None;
+    }
+    for p in [lip, lip.offset(a, 0, b)] {
+        if !solid(w, p.down())
+            || !air(w, p)
+            || !air(w, p.up())
+            || p != s.feet() && occupied(s, p)
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(p.bottom_center()) < 49.
+            })
+        {
+            return None;
+        }
+        for side in [-1, 1] {
+            let q = p.offset(side * b, 0, -side * a);
+            if !solid(w, q.down())
+                || !w.block(q).is_some_and(|block| {
+                    block.fluid == Fluid::None
+                        && !block.dangerous
+                        && !block.falls
+                        && (block.is_air() || block.full() && !block.unsafe_floor)
+                })
+            {
+                return None;
+            }
+        }
+    }
+    Some(Cover::CoolingOnly)
 }
 
 fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> Option<Cover> {
@@ -515,6 +558,10 @@ fn water_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>)
 }
 
 impl Speedcast {
+    pub(crate) fn visible_lava(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+        source(w, p, false) && air(w, p.up()) && visible(s, w, p)
+    }
+
     // Share the same bounded dune proof with the live bucket controller.
     // Never admit gravel, sand above a void, or a lava working platform.
     pub(crate) fn supported_beach(w: &dyn BlockView, at: BlockPos) -> bool {
@@ -1281,7 +1328,8 @@ fn route(
                         (at, Cover::Clear)
                     }
                     Purpose::CoolEdge | Purpose::CastOrCool if solid(w, p.down()) => {
-                        let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };
+                        let Some(cover) = clean_bank(s, w, bank, (a, b))
+                            .or_else(|| cooling_shelf(s, w, bank, (a,b))) else { continue };
                         if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
                         (bank.offset(a, 0, b), cover)
                     }
@@ -1311,7 +1359,8 @@ fn route(
             // center can be salvaged. edge::hint proves the actual rays.
             if *compact_probes > 0 && size >= 15 {
                 let mut faces = HashSet::new();
-                for &(cost, stance, (a, b), _) in &candidates {
+                for &(cost, stance, (a, b), cover) in &candidates {
+                    if cover == Cover::CoolingOnly { continue; }
                     if faces.len() == 2 { break; }
                     // Cooling candidates already stand on the rear row.
                     let at = if purpose.cooling() { stance.offset(-a, 0, -b) } else { stance };
@@ -1330,7 +1379,7 @@ fn route(
             }
             // Do not leak an edge-only stance into the ordinary mould
             // fallback when the controller rejects a trim or runs out of probes.
-            candidates.retain(|v| v.3 == Cover::Clear);
+            candidates.retain(|v| v.3 == Cover::Clear || purpose.cooling() && v.3 == Cover::CoolingOnly);
             // The nearest six cells can all lie on one unusable slope.
             // Try another side before repeating a failed orientation.
             if !water {
@@ -1585,6 +1634,44 @@ mod tests {
         assert_eq!(trace.b("horizonBudgetStop"),Some(true));
         assert_eq!(trace.b("readDenied"),Some(false));
         assert!(trace.i("reads").unwrap() < LIMIT as i64);
+    }
+
+    #[test]
+    fn visible_source_across_a_two_high_walled_gallery_has_a_dry_cooling_stance() {
+        for (x, z) in DIR {
+            let mut sim = prep();
+            sim.pos.y = -54.;
+            sim.give(4, "diamond_pickaxe", 1);
+            let f = sim.snapshot().feet();
+            for n in -2..=15 {
+                let at = f.offset(n * x, 0, n * z);
+                sim.world.set(at, "air");
+                sim.world.set(at.up(), "air");
+                if n >= 12 {
+                    sim.world.set(at.down(), "lava");
+                }
+            }
+            let s = sim.snapshot();
+            let stand = f.offset(10 * x, 0, 10 * z);
+            for compact in [false, true] {
+                assert_eq!(
+                    Speedcast::mining_bank_for(&s, &sim.world, compact),
+                    Some(stand)
+                );
+            }
+            assert!(Speedcast::default().approach_bank(&s, &sim.world).is_none());
+            for (p, id) in [
+                (stand.up(), "deepslate"),
+                (stand.down(), "water"),
+                (stand.offset(z, -1, -x), "lava"),
+                (f.offset(4 * x, 1, 4 * z), "stone"),
+                (f.offset(12 * x, -2, 12 * z), "lava"),
+            ] {
+                let mut w = sim.world.clone();
+                w.set(p, id);
+                assert_eq!(Speedcast::mining_bank(&s, &w), None, "{p:?}: {id}");
+            }
+        }
     }
 
     #[test]

@@ -3637,6 +3637,13 @@ impl<'a> Survey<'a> {
                     return hint;
                 }
                 step.set("lookFor", vec!["obsidian", if full { "lava" } else { "water" }]);
+                // nearbyMatches still counts only mineable obsidian. A
+                // visible lava sample need not be shallow or pourable.
+                if full && self.pinned {
+                    let seen = self.sources.get("lava").into_iter().flatten().take(12)
+                        .any(|&p| crate::speedcast::Speedcast::visible_lava(s, self.world, p));
+                    step.set("sampledVisibleLava", seen);
+                }
             }
             return step;
         }
@@ -8065,6 +8072,30 @@ mod tests {
         assert_eq!(next(&r).get("observedAt"), Some(&Json::from(hidden.arr())), "{r}");
         w.set(hidden.up(), "gravel");
         assert_eq!(next(&go(&s, &w, mining("portal"))).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn distinguish_visible_deep_lava_from_mineable_obsidian_and_hidden_sources() {
+        let mut s = snapshot(&[("diamond_pickaxe", 1), ("water_bucket", 1)]);
+        s.pos.y = -54.;
+        let mut w = GridWorld::flat();
+        w.ground = -54;
+        let p = s.feet().offset(3, -1, 0);
+        w.set(p, "lava");
+        w.set(p.down(), "lava");
+        let check = |w: &GridWorld| go(&s, w, mining("portal").with("allowPlace", true));
+        let plan = check(&w);
+        assert_eq!(next(&plan).s("kind"), Some("scout"));
+        assert_eq!(next(&plan).i("nearbyMatches"), Some(0));
+        assert_eq!(next(&plan).b("sampledVisibleLava"), Some(true));
+        let wall = s.feet().offset(1, 0, 0);
+        w.set(wall, "stone");
+        w.set(wall.up(), "stone");
+        assert_eq!(next(&check(&w)).b("sampledVisibleLava"), Some(false));
+        w.set(wall, "air");
+        w.set(wall.up(), "air");
+        w.set(p.down(), "stone");
+        assert_eq!(next(&check(&w)).s("operation"), Some("cool_pool"));
     }
 
     #[test]
