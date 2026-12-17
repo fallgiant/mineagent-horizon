@@ -1026,7 +1026,10 @@ impl Probe {
             .columns
             .windows(2)
             .last()
-            .filter(|pair| (surface || self.shaft || self.flat > 0) && pair[1] == start)
+            // The initial columns may describe the existing exit stair.
+            // Only reuse the bearing of a flight we actually completed.
+            // This also covers underground probes with a stair return.
+            .filter(|pair| self.legs > 0 && pair[1] == start)
             .and_then(|pair| {
                 AXES.iter()
                     .position(|&(x, z)| pair[0].x + x == start.x && pair[0].z + z == start.z)
@@ -2046,6 +2049,57 @@ mod tests {
             assert_eq!(probe.flat, FLAT_LEGS);
             assert_eq!(cuts, (level - BANK_Y) * 3 + 20 * 2);
             assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn rotating_scout_headings_do_not_wind_an_underground_stair_into_itself() {
+        // A normal campaign increments its heading on every handoff.
+        // A four-way spiral shrank to flights 4,4,3,3,2,2,1,1 before
+        // rejecting its own columns, still 30 blocks above the bank.
+        for initial in 0..4 {
+            let (mut s, mut w, mut trail, stage) = mine_at(-4);
+            let mut probe = Probe::default();
+            let mut direction = None;
+            let mut depth = 0;
+            while s.feet().y > BANK_Y {
+                let heading = initial + probe.legs;
+                let moves = probe.leg(&s, &w, &stage, &trail, heading).unwrap();
+                assert_eq!(moves.len() as i32, FLIGHT.min(s.feet().y - BANK_Y));
+                for m in moves {
+                    let axis = (m.to.x - m.from.x, m.to.z - m.from.z);
+                    assert_eq!(axis, *direction.get_or_insert(axis));
+                    assert_eq!(m.to.y, m.from.y - 1);
+                    s.inventory[0].as_mut().unwrap().damage += m.breaks.len() as u32;
+                    land(&mut s, &mut w, &mut trail, &m);
+                    depth += 1;
+                }
+                assert!(trail.route(&s, &w).is_some());
+            }
+            assert_eq!(depth, -4 - BANK_Y);
+            assert_eq!(probe.rejoins, 0);
+            assert!(!probe.shaft && probe.mouth.is_none());
+        }
+    }
+
+    #[test]
+    fn underground_stair_turns_away_from_a_new_hazard_then_keeps_the_safe_bearing() {
+        let (mut s, mut w, mut trail, stage) = mine();
+        let mut probe = Probe::default();
+        for m in probe.leg(&s, &w, &stage, &trail, 0).unwrap() {
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        let lava = s.feet().offset(3, -3, 0);
+        w.set(lava, "lava");
+        for heading in [0, 3] {
+            let moves = probe.leg(&s, &w, &stage, &trail, heading).unwrap();
+            assert_eq!(moves.len(), 4);
+            for m in moves {
+                assert_eq!(m.to, m.from.offset(0, -1, 1));
+                assert!(!m.breaks.contains(&lava));
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert!(trail.route(&s, &w).is_some());
         }
     }
 
