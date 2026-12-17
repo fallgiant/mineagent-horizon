@@ -278,6 +278,15 @@ impl Packing {
         None
     }
 
+    // A loose drop can fill the slot before the next plan. Wait only
+    // for a confirmed discard, never for a refused click or a repickup.
+    pub(super) fn refill_deadline(&self, s: &Snapshot) -> Option<u64> {
+        let (id, remaining, _) = self.last_spoil.as_ref()?;
+        (s.millis < self.discard_after && self.discard_after - s.millis <= 5000
+            && s.count(id) == *remaining && (0..36).all(|i| s.item(i).is_some()))
+            .then_some(self.discard_after)
+    }
+
     fn nearby_spoil(&self, s: &Snapshot) -> bool {
         self.last_spoil.as_ref().is_some_and(|(id, expected, at)|
             s.count(id) > *expected && at.dist_sqr(s.feet()) < 36)

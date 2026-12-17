@@ -2173,6 +2173,12 @@ impl Brain {
                             }
                             return None;
                         }
+                        if let Some(deadline) = self.packing.refill_deadline(s) {
+                            c.phase = "replanning";
+                            c.last.set("strategy", "pickup_during_packing");
+                            c.next = deadline;
+                            return None;
+                        }
                     }
                     return Some("inventory_full");
                 }
@@ -8935,6 +8941,37 @@ mod tests {
             assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
             assert!(b.nav_task.is_some());
         }
+    }
+
+    #[test]
+    fn pickup_during_discard_cooldown_replans_once_and_keeps_the_drop() {
+        let (mut b,mut s,w)=fixture();
+        s.integrated=true;
+        s.health=20.;
+        s.food=20;
+        for i in 0..36 { s.inventory[i]=Some(Item::new("cobblestone",64)); }
+        let args=goal("credits").with("freshWorld",true).with("discardSurplus",true);
+        start(&mut b,&s,&w,args.clone());
+        let mut c=b.campaign.take().unwrap();
+        let m=args.with("goal","dragon").with("pinnedGather",true).with("creditsRun",true);
+        assert!(b.pack_supplies(&m,&s,&w));
+        let Some(InvOp::Throw{index,..})=b.pending_inventory.pop_front() else {panic!()};
+        let deadline=s.millis+5000;
+        s.millis+=1500;
+        assert_eq!(b.packing.refill_deadline(&s),None);
+        s.inventory[index]=None;
+        assert_eq!(b.packing.refill_deadline(&s),None);
+        s.inventory[index]=Some(Item::new("white_wool",1));
+        c.awaiting=true;
+        b.mission_result=Json::obj().with("phase","needs_assistance")
+            .with("next",Json::obj().with("kind","make_room"));
+        assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+        assert_eq!(c.next,deadline);
+        assert!(b.pending_inventory.is_empty());
+        s.millis=deadline;
+        assert_eq!(b.packing.refill_deadline(&s),None);
+        assert!(b.pack_supplies(&m,&s,&w));
+        assert!(matches!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:i,..}) if i!=index));
     }
 
     #[test]
