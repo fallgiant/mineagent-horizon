@@ -126,6 +126,21 @@ def verify_profile_retry(game, info, folder, after, config, events):
         check(before == current, f"Pre-campaign failure changed {filename}")
 
 
+def passive_trace(row):
+    # These are the extra native receipts emitted by credits.run between
+    # campaign samples. Never let them stand in for a campaign observation.
+    if set(row) != {"event", "instance", "seconds", "trace"}:
+        return False
+    trace = row["trace"]
+    if not isinstance(trace, dict) or not trace:
+        return False
+    if row["event"] == "compact_cast":
+        return any(k != "tick" for k in trace)
+    return (row["event"] in ("water_survey", "lava_survey")
+            and type(trace.get("sequence")) is int and trace["sequence"] > 0
+            and isinstance(trace.get("outcome"), str) and bool(trace["outcome"]))
+
+
 def history(game, instance):
     managed(game, instance)
     resumes = game/"resumes"
@@ -182,7 +197,7 @@ def history(game, instance):
                                                 "RuntimeError: Campaign stopped before confirmed credits:")),
               "Only cleanly interrupted or unsuccessful campaigns are resumable")
         middle = events[pos+1:-2]
-        check(all(e["event"] in ("dimension", "death", "campaign") and not e.get("complete")
+        check(all((e["event"] in ("dimension", "death", "campaign") or passive_trace(e)) and not e.get("complete")
                   and e.get("screen") not in ("creative", "gamemode-switcher", "win") for e in middle)
               and any(e["event"] == "campaign" for e in middle), "Invalid prior campaign evidence")
         if not index:

@@ -77,6 +77,24 @@ class ResumeTests(unittest.TestCase):
             return dict(data=self.gen)
         return self.data[p.name]
 
+    def test_passive_surveys_preserve_history_but_cannot_replace_or_hide_gameplay(self):
+        trace = dict(event="lava_survey", seconds=8, trace=dict(sequence=1, outcome="no_sampled_source"))
+        self.events[4:4] = [trace, dict(trace,event="water_survey"),
+                            dict(trace,event="compact_cast",trace={"phase":"cooling"})]
+        self.write()
+        self.assertEqual(resume.history(self.game,self.name)["used"],2)
+        for bad in (dict(trace,event="rejected_input"), dict(trace,screen="creative"),
+                    dict(trace,trace={}), dict(trace,trace={"sequence":0,"outcome":"missing"})):
+            self.events[4] = bad
+            self.write()
+            with self.assertRaises(RuntimeError):
+                resume.history(self.game,self.name)
+        self.events[4] = trace
+        del self.events[3]
+        self.write()
+        with self.assertRaises(RuntimeError):
+            resume.history(self.game,self.name)
+
     def test_privacy_symlinks_nested_lock_and_cross_instance(self):
         for p in (self.base, self.game/"..", self.game/"nested", self.game.parent/"run-../x"):
             with self.assertRaises(RuntimeError):
