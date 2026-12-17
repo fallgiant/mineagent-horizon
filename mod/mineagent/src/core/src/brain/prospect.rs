@@ -212,8 +212,9 @@ fn iron_corner(
 ) -> Option<BlockPos> {
     let f = s.feet();
     let last = *recent.iter().rev().find(|&&p|p != f)?;
-    if last.y != f.y || !(4..=25).contains(&last.dist_sqr(f))
-        || (last.x != f.x && last.z != f.z)
+    let descended = last.y > f.y;
+    if !descended && (last.y != f.y || !(4..=25).contains(&last.dist_sqr(f))
+        || (last.x != f.x && last.z != f.z))
     { return None; }
     let w = ctx.world;
     let safe = |q: BlockPos| dry_sides(w,q) && ctx.clear_cost(q) < INF
@@ -237,6 +238,32 @@ fn iron_corner(
     let mut best = None;
     for (dx,dz) in AXES {
         if return_riser(w,f,dx,dz,recent) || return_hall(w,f,dx,dz,recent) { continue; }
+        // A stair or shaft can pass through the survey radius of a rich seam
+        // before reaching its elevation. Try a short straight gallery to an
+        // adjacent face. Only forgive overlap with the immediately preceding
+        // higher survey, and only if descending actually brought us closer.
+        if descended {
+            for i in 2..=5 {
+                if remaining < (2*i+4) as u32 { break; }
+                let end = f.offset(dx*i,0,dz*i);
+                if recent.iter().any(|&p| p != f && p.dist_sqr(end) <= 4) { continue; }
+                for (x,z) in [(dx,dz),(dz,-dx),(-dz,dx)] {
+                    let ore = end.offset(x,0,z);
+                    let d = f.dist_sqr(ore);
+                    if d > 36 || last.dist_sqr(ore) <= d
+                        || recent.iter().any(|&p| p != f && p != last && p.dist_sqr(ore) <= 36)
+                        || !mineable(ore)
+                        || !(1..=i).all(|n| {
+                            let q = f.offset(dx*n,0,dz*n);
+                            tread(q) && !cave_exposure(s,w,q)
+                        })
+                    { continue; }
+                    let rank = (i,0,end);
+                    if best.is_none_or(|old| rank < old) { best=Some(rank); }
+                }
+            }
+            continue;
+        }
         // A three-cell buried approach can still exceed the gatherer's
         // search budget after the first turn. Only finish a fresh corner,
         // never an older rejected vein. Stop beside, not on top of, the ore.
@@ -301,11 +328,14 @@ fn iron_at_landing(
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(p.center()) < 36.)
     };
+    let short_leg = origin.y - to.y == 2;
+    let iron = |p: BlockPos| w.block(p).is_some_and(|b| ids.contains(&b.id.as_str())
+        && matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore"));
     let fresh_ore = |p: BlockPos| {
         origin.dist_sqr(p) <= 36
             && recent.iter().all(|&v| v == origin || v.dist_sqr(p) > 36)
-            && w.block(p).is_some_and(|b| ids.contains(&b.id.as_str())
-                && matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore"))
+            && iron(p)
+            && (!short_leg || AXES.into_iter().any(|(x,z)| iron(p.offset(x,0,z))))
             && safe(p)
     };
     // Never inspect the axis behind us: the last stair rests there.
@@ -318,7 +348,7 @@ fn iron_at_landing(
         if fresh_ore(side) {
             return Some(0);
         }
-        if ![-1, 1].into_iter().any(|i| fresh_ore(side.offset(i * dx, 0, i * dz))) {
+        if short_leg || ![-1, 1].into_iter().any(|i| fresh_ore(side.offset(i * dx, 0, i * dz))) {
             continue;
         }
         if !safe(side) || !dry_sides(w, side.up()) {
@@ -507,7 +537,7 @@ pub(super) fn survey(
                 // supporting this flight. Only a fresh lower layer qualifies.
                 preserve_ore = preserve_ore && w.block(to.down())
                     .is_some_and(|b| !b.id.ends_with("_ore"));
-                if preserve_ore && i >= 3 && recent.iter().all(|p| p.x != to.x || p.z != to.z)
+                if preserve_ore && i >= 2 && recent.iter().all(|p| p.x != to.x || p.z != to.z)
                     && let Some(extra) = iron_at_landing(s, &ctx, to, (dx,dz), ids, recent)
                     && remaining >= (cuts + extra + 4) as u32
                 {
@@ -938,6 +968,83 @@ mod tests {
             let mut bad=sim.world.clone();
             bad.set(q,id);
             assert!(check(&bad,&[last,f],17).is_none(),"{q:?} {id}");
+        }
+    }
+
+    #[test]
+    fn stair_can_recover_a_buried_vein_overlapping_the_previous_survey() {
+        for (dx,dz) in AXES {
+            let mut sim = stair_foot(-dx,-dz);
+            let mut s = sim.snapshot();
+            let f = s.feet();
+            let old = f.offset(-dx,1,-dz);
+            let end = f.offset(4*dx,0,4*dz);
+            let ore = end.offset(dz,0,-dx);
+            assert!(old.dist_sqr(ore) <= 36);
+            sim.world.set(ore,"iron_ore");
+            sim.world.set(ore.offset(dx,0,dz),"deepslate_iron_ore");
+            let mut blind = true;
+            let Some((Goal::Block(p),"prospect_level")) =
+                survey(&s,&sim.world,IRON,true,0,&[old,f],&mut blind)
+                else { panic!("missed adjacent vein") };
+            assert_eq!(p,end);
+            assert!(!blind);
+            for i in 1..=4 {
+                let q = f.offset(dx*i,0,dz*i);
+                sim.world.set(q,"air");
+                sim.world.set(q.up(),"air");
+            }
+            s.pos = end.bottom_center();
+            let args = Json::obj().with("goal","resource").with("item","raw_iron")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let plan = crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+            assert_eq!(plan.get("next").unwrap().s("tool"),Some("baritone.mine"),"{plan}");
+        }
+    }
+
+    #[test]
+    fn short_stair_stops_beside_a_cluster_before_cutting_past_it() {
+        for (dx,dz) in AXES {
+            let mut sim = stair_foot(-dx,-dz);
+            let s = sim.snapshot();
+            let f = s.feet();
+            let end = f.offset(2*dx,-2,2*dz);
+            let ore = end.offset(dz,0,-dx);
+            let history = [f.offset(-4*dx,4,-4*dz), f];
+            sim.world.set(ore,"iron_ore");
+            sim.world.set(ore.offset(dz,0,-dx),"iron_ore");
+            let mut blind = true;
+            let Some((Goal::Block(p),"stone_stair")) =
+                survey(&s,&sim.world,IRON,true,0,&history,&mut blind)
+                else { panic!("missing stair") };
+            assert_eq!(p,end);
+            assert!(!blind);
+        }
+    }
+
+    #[test]
+    fn stair_gallery_rejects_spent_faces_bad_clearance_and_low_wear() {
+        let mut sim = stair_foot(-1,0);
+        let s = sim.snapshot();
+        let f = s.feet();
+        let old = f.offset(-1,1,0);
+        let end = f.offset(4,0,0);
+        let ore = end.offset(0,0,1);
+        sim.world.set(ore,"iron_ore");
+        sim.world.set(ore.offset(1,0,0),"iron_ore");
+        let check = |w:&GridWorld, recent:&[BlockPos],uses| {
+            let cost=|b:&crate::blocks::BlockInfo|inventory::best_break_ticks(&s,b);
+            let ctx=PathContext::new(w,&cost);
+            iron_corner(&s,&ctx,IRON,recent,uses)
+        };
+        assert_eq!(check(&sim.world,&[old,f],12),Some(end));
+        assert!(check(&sim.world,&[old,f],11).is_none());
+        assert!(check(&sim.world,&[end,old,f],131).is_none());
+        for (p,id) in [(ore.up(),"water"),(ore.down(),"sand"),(end.up(),"chest"),
+            (end.down(),"iron_ore"),(f.offset(2,1,0),"bedrock"),(ore.offset(0,0,1),"lava")] {
+            let mut w = sim.world.clone();
+            w.set(p,id);
+            assert!(check(&w,&[old,f],131).is_none(),"{p:?} {id}");
         }
     }
 
