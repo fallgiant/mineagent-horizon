@@ -3354,6 +3354,22 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next = fill;
     }
+    // Once the last armor craft completes, spare picks may cover the
+    // entire descent but cannot supply the diamond pick's two handles.
+    // Ask for timber before a blind search, keeping all local pickups,
+    // recovery, iron and workshop actions above this handoff.
+    if stage == "eyes" && survey.fast_credits && !survey.survey_lakes
+        && survey.tier == 3 && args.b("explore") != Some(false)
+        && next.i("nearbyMatches") == Some(0)
+        && matches!(survey.ore_trip(&next), Some((3, _)))
+        && s.count("stick") < 2 && survey.count("planks") < 2
+        && survey.plank_source(LOGS).is_none()
+        && survey.pickup_safe() && !s.gliding && !s.dead && s.damage_taken == 0.
+    {
+        stage = "tools";
+        next = survey.gather(LOGS, "log").with("returnForHandles", true)
+            .with("reason", "Get wood for the diamond pick before descending to search for diamonds.");
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -5111,6 +5127,48 @@ mod tests {
         }
         w.set(s.feet().offset(1,0,0),"nether_portal");
         assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("enter_portal"));
+    }
+
+    #[test]
+    fn finished_armor_requires_handles_before_blind_diamond_descent() {
+        let (mut s, mut w, a) = deep_armor_kit();
+        s.inventory[36] = Some(Item::new("iron_boots", 1));
+        s.inventory[39] = Some(Item::new("iron_helmet", 1));
+        s.inventory[8] = None;
+        s.inventory[11] = Some(Item::new("wooden_pickaxe", 1));
+        s.inventory[5] = Some(Item::new("cooked_chicken", 2));
+        s.food = 19;
+        s.pos.y = 36.;
+        w.ground = 36;
+        for (slot, left) in [(0,196), (9,90), (11,56)] {
+            let pick = s.inventory[slot].as_mut().unwrap();
+            pick.damage = pick.max_damage - left;
+        }
+        let step = |s: &Snapshot, w: &GridWorld, a: Json| next(&go(s,w,a)).clone();
+        for (id, count, need) in [("stick",1,true), ("oak_planks",1,true),
+            ("stick",2,false), ("birch_planks",2,false), ("birch_log",1,false)] {
+            s.inventory[8] = Some(Item::new(id,count));
+            let n = step(&s,&w,a.clone());
+            assert_eq!(n.b("returnForHandles") == Some(true), need, "{id}: {n}");
+            let first = n.get("lookFor").and_then(Json::as_array)
+                .and_then(|ids| ids.first()).and_then(Json::as_str);
+            assert_eq!(first, Some(if need {"oak_log"} else {"diamond_ore"}), "{n}");
+        }
+        s.inventory[8] = None;
+        let n = step(&s,&w,a.clone());
+        assert_eq!(n.b("returnForHandles"), Some(true), "{n}");
+        assert_eq!(n.get("lookFor"), Some(&Json::from(LOGS.to_vec())));
+        for flag in ["freshWorld","creditsRun","fastStart","allowBreak","allowPlace","explore"] {
+            let n = step(&s,&w,a.clone().with(flag,false));
+            assert_ne!(n.b("returnForHandles"), Some(true), "{flag}: {n}");
+        }
+        let p = s.feet().offset(1,0,0);
+        w.set(p,"diamond_ore");
+        let ore = step(&s,&w,a.clone());
+        assert_eq!(ore.get("observedAt"), Some(&Json::from(p.arr())), "{ore}");
+        w.set(p,"air");
+        s.on_fire = true;
+        assert_eq!(step(&s,&w,a).s("kind"), Some("escape"));
     }
 
     #[test]
