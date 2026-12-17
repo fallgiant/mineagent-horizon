@@ -14,6 +14,7 @@ struct Attempt {
 #[derive(Default)]
 pub(super) struct Doors {
     attempt: Option<Attempt>,
+    alignment: Option<(BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
@@ -262,6 +263,46 @@ impl Doors {
                 return Some(("world.use_block".into(), args));
             }
         }
+        self.align_threshold(s,w)
+    }
+
+    // A walk to the last visible piece of a stair often finishes beside
+    // the jamb. Step one tile sideways onto a witnessed threshold, then
+    // let the ordinary controller validate the door again before use.
+    fn align_threshold(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for side in [-1,1] {
+                let approach = f.offset(z*side,0,-x*side);
+                for distance in [1,2] {
+                    let door = approach.offset(x*distance,0,z*distance);
+                    if !w.block(door).is_some_and(|b| b.id=="oak_door")
+                        || self.recent.iter().any(|(q,_)| *q == door)
+                        || self.alignment.is_some_and(|(p,t)| p==door && s.tick.saturating_sub(t)<120)
+                        || !masonry(w,door.down())
+                        || !w.block(door.up()).is_some_and(|b| b.id=="oak_door")
+                        || !(stronghold_visible(s,w,door.up())
+                            || crate::interact::exposed_hit(w,s.eye(),door.up()).is_some())
+                    { continue; }
+                    let Some((lo,hi)) = w.state_string(door).zip(w.state_string(door.up()))
+                        else {continue;};
+                    let facing = property(&lo,"facing");
+                    if property(&lo,"half")!=Some("lower") || property(&hi,"half")!=Some("upper")
+                        || facing!=property(&hi,"facing")
+                        || !(facing==Some(face(x,z)) || facing==Some(face(-x,-z)))
+                        || property(&lo,"open")!=Some("false") || property(&hi,"open")!=Some("false")
+                        || ![approach,door.offset(-x,0,-z),door.offset(x,0,z)].iter().all(|&q|
+                            dry(w,q) && masonry(w,q.down())
+                            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                                && e.pos.distance_sqr(q.center())<49.))
+                    { continue; }
+                    let Some(step) = checked_leg(s,w,approach,false,|route| route.moves.len()==1)
+                        else {continue;};
+                    self.alignment = Some((door,s.tick));
+                    return Some(step);
+                }
+            }
+        }
         None
     }
 }
@@ -290,6 +331,37 @@ mod tests {
         let p = s.feet().offset(2, 0, 0);
         door(&mut w, p, kind, false);
         (s, w, p)
+    }
+
+    #[test]
+    fn diagonal_gallery_landing_aligns_once_and_requires_a_fresh_door_receipt() {
+        for side in [-1,1] {
+            for distance in [1,2] {
+                let (mut s,mut w,p) = corridor("oak");
+                let at = p.offset(-distance,0,side);
+                w.set(at.down(),"stone_bricks");
+                w.set(p.offset(0,1,side),"stone_bricks");
+                s.pos = at.bottom_center();
+                s.inventory[0] = Some(Item::new("ender_eye",12));
+                s.inventory[1] = Some(Item::new("diamond_pickaxe",1));
+                let mut doors = Doors::default();
+                let exit = p.offset(1,0,0);
+                w.set(exit,"water");
+                assert!(doors.next(&s,&w).is_none());
+                w.set(exit,"air");
+                let (tool,args) = doors.next(&s,&w).unwrap();
+                assert_eq!(tool,"baritone.goto");
+                assert_eq!(args.i("x"),Some((p.x-distance) as i64));
+                assert_eq!(args.i("z"),Some(0));
+                assert_eq!(args.b("allowBreak"),Some(false));
+                assert!(doors.next(&s,&w).is_none());
+                s.pos = p.offset(-distance,0,0).bottom_center();
+                w.set(p.up(),"stone_bricks");
+                assert!(doors.next(&s,&w).is_none());
+                door(&mut w,p,"oak",false);
+                assert_eq!(doors.next(&s,&w).unwrap().0,"inventory.ensure_hotbar");
+            }
+        }
     }
 
     #[test]
