@@ -1336,8 +1336,14 @@ impl Brain {
                 && let Some(p) = pos_arg(args)
                 && p != s.feet().down()
                 && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos, .. }) if pos == p)
-                && s.held().is_some_and(|i| i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"))
-                && w.block(p).is_some_and(|b| b.id == "dirt")
+                && let Some(expected) = args.s("expected")
+                && w.block(p).is_some_and(|b| b.id == expected)
+                && s.held().is_some_and(|i| match expected {
+                    "dirt" => i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"),
+                    "cobblestone" => matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+                        && i.durability_left().is_some_and(|n| n > 0),
+                    _ => false,
+                })
             {
                 c.campaign_input = Some(Controls { active: true, attack_hold: true, sneak: true, ..Controls::idle() });
                 Json::obj().with("swing", p.arr())
