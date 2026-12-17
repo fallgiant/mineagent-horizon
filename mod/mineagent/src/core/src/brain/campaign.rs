@@ -1311,7 +1311,9 @@ impl Brain {
                 c.travel.finish(s,false);
                 c.phase = "shoreline";
                 c.next = s.millis;
-            } else if c.travel.avoid_drop(s,w,self.nav.moves.get(self.nav.index..).unwrap_or_default()) {
+            } else if c.travel.avoid_drop(s,w,self.nav.moves.get(self.nav.index..).unwrap_or_default())
+                || c.travel.leave_tunnel(s,w,&c.stages[c.index],self.nav.moves.get(self.nav.index..).unwrap_or_default())
+            {
                 self.nav.stop();
                 self.nav_task = None;
                 c.travel.finish(s,false);

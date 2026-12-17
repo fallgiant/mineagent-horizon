@@ -155,6 +155,74 @@ impl Travel {
         true
     }
 
+    // A stream can lead directly into a hill, with no dry stance to
+    // detour from. Once ashore, compare a short, verified surface return
+    // with at least 24 future breaks. Recheck every pillar via climb_out.
+    pub(super) fn leave_tunnel(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        moves: &[crate::path::Move],
+    ) -> bool {
+        let Some((x, z)) = self.target else {
+            return false;
+        };
+        let credits = stage.s("goal") == Some("credits");
+        if self.active.is_none()
+            || s.tick < self.next_probe
+            || moves.len() < 13
+            || !s.on_ground
+            || s.in_water
+            || !s.integrated
+            || s.health < 14.
+            || s.food < 12
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || !(credits || stage.s("goal") == Some("dragon"))
+            || stage.b("freshWorld") != Some(true)
+            || !stage.b("allowPlace").unwrap_or(credits)
+            || !stage.b("allowBreak").unwrap_or(credits)
+            || stage.b("explore") == Some(false)
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+            || Vec3::new(x - s.pos.x, 0., z - s.pos.z).length() <= 96.
+            || !moves[1..13].iter().all(|m| {
+                m.kind == crate::path::MoveKind::Traverse
+                    && m.from.y == m.to.y
+                    && m.breaks.contains(&m.to)
+                    && m.breaks.contains(&m.to.up())
+            })
+        {
+            return false;
+        }
+        let p = s.feet();
+        self.next_probe = s.tick.saturating_add(24);
+        let Some(h) = (2..=12).find(|&dy| w.block(p.offset(0, dy, 0)).is_none_or(|b| !b.full()))
+        else {
+            return false;
+        };
+        if h + p.y < 60
+            || !(h..=h + 6).all(|dy| w.block(p.offset(0, dy, 0)).is_some_and(|b| b.is_air()))
+            || ![(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(dx, dz)| footing(w, p.offset(dx, h, dz)))
+            || vertical::travel_up(s, w).is_none()
+        {
+            return false;
+        }
+        if self.blocked.len() == 12 {
+            self.blocked.pop_front();
+        }
+        self.blocked.push_back(p);
+        true
+    }
+
     pub(super) fn prepare(
         &mut self,
         s: &Snapshot,
@@ -547,6 +615,77 @@ mod tests {
         sim.world.limit = 3;
         drop.to = drop.to.down();
         assert!(!travel.avoid_drop(&s, &sim.world, &[drop]));
+    }
+
+    #[test]
+    fn dry_exit_before_a_long_bore_requires_real_surface_stock_and_permission() {
+        let mut sim = trench(0, false);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.dimension = "overworld".into();
+        s.pos.y = 55.;
+        let p = s.feet();
+        sim.world.set(p, "air");
+        sim.world.set(p.up(), "air");
+        s.inventory[0] = Some(crate::snapshot::Item::new("diamond_pickaxe", 1));
+        s.inventory[1] = Some(crate::snapshot::Item::new("cobblestone", 9));
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        let report = Json::obj().with("target", vec![300.5, 0.5]);
+        let moves = (1..=13)
+            .map(|x| {
+                let to = p.offset(x, 0, 0);
+                crate::path::Move {
+                    from: to.offset(-1, 0, 0),
+                    to,
+                    kind: crate::path::MoveKind::Traverse,
+                    cost: 1.,
+                    breaks: vec![to.up(), to],
+                    place: None,
+                    sprint: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        for fault in ["none", "water", "short", "denied", "shortage", "roof"] {
+            let mut travel = Travel::default();
+            let mut args = Json::obj().with("x", 128.5).with("z", 0.5);
+            assert!(travel.prepare(&s, &sim.world, &report, &mut args));
+            let mut sample = s.clone();
+            if fault == "shortage" {
+                sample.inventory[1] = None;
+            }
+            sim.world.set(
+                p.offset(1, 4, 0),
+                if fault == "water" { "water" } else { "stone" },
+            );
+            sim.world.set(
+                p.offset(0, 13, 0),
+                if fault == "roof" { "stone" } else { "air" },
+            );
+            let leg = if fault == "short" {
+                &moves[..12]
+            } else {
+                &moves[..]
+            };
+            let plan = stage.clone().with("allowPlace", fault != "denied");
+            assert_eq!(
+                travel.leave_tunnel(&sample, &sim.world, &plan, leg),
+                fault == "none",
+                "{fault}"
+            );
+            if fault == "none" {
+                assert!(travel.finish(&s, false));
+                assert!(!travel.prepare(&s, &sim.world, &report, &mut args));
+                assert!(
+                    travel
+                        .climb_out(
+                            &s,
+                            &sim.world,
+                            &plan.with("kind", "locate").with("allowBreak", true)
+                        )
+                        .is_some()
+                );
+            }
+        }
     }
 
     #[test]
