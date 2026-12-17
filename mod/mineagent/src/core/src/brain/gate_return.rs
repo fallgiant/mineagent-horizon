@@ -241,6 +241,9 @@ mod tests {
         let hint = Json::obj()
             .with("kind", "scout")
             .with("lookFor", vec!["obsidian", "lava"]);
+        // Production dispatch has replaced the initial null status with
+        // the completed mission report before handing off its scout hint.
+        c.last = Json::obj().with("next", hint.clone());
         b.scout(&mut c, &s, &w, &stage, &hint);
         assert_eq!(c.last.s("strategy"), Some("return_lit_gate"));
         assert_eq!(c.last.b("surfaceWalk"), Some(true));
