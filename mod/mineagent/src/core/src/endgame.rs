@@ -3795,6 +3795,7 @@ mod tests {
         }
         w.set(route[0].offset(0, 0, 1), "nether_portal");
         for kind in ["blaze", "enderman"] {
+            let mut w = w.clone();
             let mut policy = Endgame::default();
             // The only open heading leads backwards, and would otherwise win.
             assert!(policy.surface_leg(&s, &w, None).is_some());
