@@ -49,6 +49,15 @@ class Tests(TestCase):
         for extra in [[0,3,-6,"stone"],[1,2,-6,"lava"]]:
             self.assertRaises(RuntimeError,g.room_landing,ring(0)+floor+[extra])
 
+    def test_live_arrival_before_json_roundtrip(self):
+        rows = evidence()
+        state = dict(gamemode="survival", screen="playing",
+                     player=dict(health=18, flying=False, position=[100.5,49,.5]))
+        rows[5]["player"] = g.arrival_position(state)
+        self.assertEqual(g.audit(rows)["eyesUsed"], 10)
+        state["player"]["position"][1] = float("nan")
+        self.assertRaises(RuntimeError, g.arrival_position, state)
+
     def test_necessary_receipts(self):
         self.assertEqual(g.audit(evidence())["eyesUsed"],10)
         for i,change in [(0,dict(creditsEligible=True)),(1,dict(slots={})),(2,dict(eyes=11)),

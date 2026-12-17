@@ -109,6 +109,11 @@ class Exhaustion:
                 and row["failures"] - self.first[1] >= 10)
 
 
+def arrival_position(state):
+    # Keep the in-process receipt identical to its JSON representation.
+    return list(eye.verified_player(state))
+
+
 class Proof:
     def __init__(self):
         self.center = self.initial = None
@@ -273,7 +278,7 @@ class Gallery(ocean.ArmoredOcean):
               and server["address"]=="local" and server["players"]==[server["name"]]==[bridge["player"]]
               and bridge["instance"]==eye.NAME and bridge["epoch"]==self.epoch and bridge["inWorld"]
               and not self.native("agent.campaign_status")["active"], "Wrong final session")
-        end = dict(elapsed=time.monotonic()-start,player=eye.verified_player(state),
+        end = dict(elapsed=time.monotonic()-start,player=arrival_position(state),
                    health=state["player"]["health"],eyes=self.count(),trace=cursors,
                    transitions=self.crossings,fromDimension=GROUND,dimension=END)
         self.trace(cursors)
