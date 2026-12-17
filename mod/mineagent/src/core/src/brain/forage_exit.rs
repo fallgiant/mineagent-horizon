@@ -149,10 +149,31 @@ fn wood_tread(w: &dyn BlockView, p: BlockPos, sand: bool) -> bool {
                 )
         })
     };
+    // A gravel shoulder beside stone is not a walking surface. Verify
+    // the whole shoulder column, never step onto it or dig below it.
+    let shoulder = |q: BlockPos| {
+        if !sand
+            || !w.block(p.down()).is_some_and(|b| !b.falls)
+            || !w.block(q).is_some_and(|b| b.id == "gravel")
+        {
+            return false;
+        }
+        for depth in 1..=4 {
+            let below = q.offset(0, -depth, 0);
+            let Some(b) = w.block(below) else {
+                return false;
+            };
+            if b.id != "gravel" {
+                return !b.falls && firm(below);
+            }
+        }
+        false
+    };
     firm(p.down())
         && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(x, z)| {
             let q = p.offset(x, -1, z);
             firm(q)
+                || shoulder(q)
                 || w.block(q)
                     .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
                     && firm(q.down())
@@ -821,6 +842,37 @@ mod tests {
             }
         }
         Sim::new(w, start.bottom_center())
+    }
+
+    #[test]
+    fn timber_scout_can_leave_rock_beside_a_supported_gravel_bank() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let p = BlockPos::new(0, 85, 0);
+            let mut w = GridWorld::flat();
+            w.ground = 85;
+            let bank = p.offset(dx, 0, dz);
+            for i in -2..=2 {
+                let q = bank.offset(-i * dz, 0, i * dx);
+                for y in -1..=0 {
+                    w.set(q.offset(0, y, 0), "gravel");
+                }
+                w.set(q.offset(0, -2, 0), "stone");
+            }
+            w.set(p.down(), "stone");
+            let s = Sim::new(w.clone(), p.bottom_center()).snapshot();
+            let recent = VecDeque::from([(p, s.tick)]);
+            assert!(!wood_tread(&w, p, false));
+            let route = ridge_route(&s, &w, 6., &recent).unwrap();
+            assert!(route.iter().all(|m| retain_timber_step(&s, &w, m)
+                && !w.block(m.to.down()).unwrap().falls
+                && m.breaks.is_empty()
+                && m.place.is_none()));
+            for id in ["air", "water", "lava", "ice", "oak_leaves"] {
+                let mut changed = w.clone();
+                changed.set(bank.offset(0, -2, 0), id);
+                assert!(!retain_timber_step(&s, &changed, &route[0]));
+            }
+        }
     }
 
     #[test]
