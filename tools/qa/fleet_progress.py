@@ -31,7 +31,7 @@ reach_return_step recover_footing approach_bank no_dry_forage_route tree_waypoin
 leave_sand_shelf relocate_portal leave_canopy lake_exit_blocked lava_survey_overlap deep_lake_probe
 descend_bank_valley survey_bank rejoin_lake_probe leave_bank_pocket lake_search_exhausted leave_wet_bank
 gather craft scout smelt clear_worksite eat forage cast_obsidian escape build_portal enter_portal
-enter_end end_portal find_fountain hunt_enderman prepare_rest approach_field
+speedcast speedcasting water_search lava_search obsidian_search enter_end end_portal find_fountain hunt_enderman prepare_rest approach_field
 """.split())
 ITEMS = dict(stone="stone_pickaxe", shield="shield", iron="iron_ingot",
              water="water_bucket", ignition="flint_and_steel", diamond="diamond_pickaxe",
@@ -154,10 +154,20 @@ class Attempt:
         if stock.get("obsidian", 0) >= 10:
             marks.setdefault("frameStock", dt)
         plan = r.get("planSnapshot") or r.get("previousPlanSnapshot") or {}
-        action = (r.get("next") or r.get("lastNext") or {}).get("kind")
+        goal = r.get("next") or r.get("lastNext") or {}
+        action = goal.get("kind")
         stage = plan.get("stage")
         if action in {"fortress", "barter", "enter_portal", "build_portal", "stronghold", "enter_end"}:
             stage = action
+        elif action == "speedcast":
+            stage = action
+            marks.setdefault("castAttempt", dt)
+        elif action == "scout" and stage == "eyes" and isinstance(goal.get("lookFor"), list):
+            # The eyes planner also prepares portal materials in the Overworld.
+            for resource in ("obsidian", "lava", "water"):
+                if resource in goal["lookFor"]:
+                    stage = resource + "_search"
+                    break
         if stage == "stronghold":
             marks.setdefault("strongholdSearch", dt)
         if stage or action:

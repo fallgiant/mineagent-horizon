@@ -65,6 +65,16 @@ class Progress(unittest.TestCase):
                          obsidian=5, frameStock=5, nether=7, rods=9, pearls=9, strongholdSearch=11, end=15))
         self.assertEqual(r["peak"],dict(rods=7,pearls=12,obsidian=10))
 
+    def test_portal_preparation_does_not_imply_nether_entry(self):
+        for resources, stage in [(["obsidian","lava"], "obsidian_search"), (["lava"], "lava_search"),
+                                 (["water"], "water_search"), (["private"], "eyes")]:
+            r, = self.read(*START, campaign(9, 1, 1, previousPlanSnapshot={"stage":"eyes"},
+                                           lastNext=dict(kind="scout", lookFor=resources)))
+            self.assertEqual(r["stage"], stage)
+        r, = self.read(*START, campaign(11, 1, 1, phase="speedcasting", lastNext={"kind":"speedcast"}))
+        self.assertEqual((r["stage"], r["phase"]), ("speedcast", "speedcasting"))
+        self.assertEqual(r["milestones"], {"castAttempt":6})
+
     def test_death_and_new_step_reset_only_current_plateau(self):
         d, = self.read(*START, campaign(6,1,1,phase="retrying",strategy="no_dry_survey_route"),
                        campaign(46,1,14),event("death",47),campaign(53,1,17),
