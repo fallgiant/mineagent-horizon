@@ -797,6 +797,7 @@ mod tests {
                 old_drops: vec![],
                 stock: 0,
                 pickup_attempts: 0,
+                confirmed_death: false,
             };
             let (tool, a) = h.pickup(&s, &w).expect("adjacent pickup");
             assert_eq!(tool, "baritone.goto");
@@ -834,6 +835,7 @@ mod tests {
             old_drops: vec![77],
             stock: 0,
             pickup_attempts: 0,
+            confirmed_death: false,
         };
         s.tick += 21;
         assert!(h.pickup(&s, &w).is_none());

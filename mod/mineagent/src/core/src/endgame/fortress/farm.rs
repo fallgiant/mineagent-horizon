@@ -75,8 +75,24 @@ impl Endgame {
             || s.count("blaze_rod") != old.stock
             || !old.at.is_finite()
             || old.at.distance_sqr(s.pos) > 12. * 12.
-            || !deck(w, s.feet())
         {
+            return;
+        }
+        // The pursuit can outlive both watch timers and finish on dry
+        // natural footing just beyond the deck. A confirmed death ends
+        // that pursuit. Spend this consumed hunt once on a new spawn
+        // interval, only after independently verifying the cage again.
+        // stage() still requires a checked, edit-free walk back to masonry.
+        if old.confirmed_death
+            && s.entity_by_uuid(&old.uuid).is_none_or(|e| !e.alive)
+            && dry(w, s.feet()) && protected_deck(w, s.feet())
+            && !piglin_exposure(s, s.feet())
+            && let Some(fresh) = Farm::scan(s, w, old.at.block(), &old.uuid, true, old.seen)
+        {
+            self.blaze_farm = Some(fresh);
+            return;
+        }
+        if !deck(w, s.feet()) {
             return;
         }
         if let Some(farm) = self.blaze_farm.as_mut().filter(|f| f.uuid == old.uuid) {
@@ -627,6 +643,78 @@ mod tests {
         assert_eq!((farm.engaged, farm.waiting), (10, Some(10)));
         s.tick = 1071;
         assert!(farm.stage(&s, &w, None).is_none());
+    }
+
+    #[test]
+    fn witnessed_empty_kill_after_long_chase_returns_from_adjacent_natural_ground() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w, cage) = deck_hunt(x, z);
+            s.integrated = true;
+            let mut bot = Endgame::default();
+            bot.acquire(&s, &w, "blaze").unwrap();
+            let farm = bot.blaze_farm.as_mut().unwrap();
+            farm.walks = 4;
+            farm.waiting = Some(s.tick);
+            s.tick += 2100;
+            s.pos = cage.offset(5*x-4*z, -1, 5*z+4*x).bottom_center();
+            for i in 3..=6 {
+                for j in -5..=5 {
+                    w.set(cage.offset(i*x-j*z, -2, i*z+j*x), "netherrack");
+                }
+            }
+            assert!(!deck(&w, s.feet()));
+            s.entities[0].pos = cage.offset(x-2*z, -1, z+2*x).bottom_center();
+            bot.observe(&s, &w);
+            let last = s.tick;
+            s.tick += 1;
+            s.entities[0].alive = false;
+            s.entities[0].health = Some(0.);
+            bot.observe(&s, &w);
+            s.entities.clear();
+            s.tick += 20;
+            let (action, args) = bot.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(action, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let end = BlockPos::new(args.i("x").unwrap() as i32, args.i("y").unwrap() as i32,
+                                    args.i("z").unwrap() as i32);
+            assert!(deck(&w, end) && end.dist_sqr(cage) <= 100);
+            let farm = bot.blaze_farm.as_mut().unwrap();
+            assert_eq!((farm.engaged, farm.walks), (last, 1));
+            s.pos = end.bottom_center();
+            s.tick += 50;
+            assert_eq!(farm.stage(&s, &w, None).unwrap().0, "game.get_state");
+            s.tick += 1061;
+            assert!(farm.stage(&s, &w, None).is_none());
+        }
+    }
+
+    #[test]
+    fn disappearance_or_unverified_death_cannot_reopen_an_expired_watch() {
+        for case in ["gone", "stale", "paid", "occluded", "other"] {
+            let (mut s, mut w, cage) = deck_hunt(1, 0);
+            s.integrated = true;
+            let mut bot = Endgame::default();
+            bot.acquire(&s, &w, "blaze").unwrap();
+            let origin = s.tick;
+            s.tick += 2000;
+            bot.observe(&s, &w);
+            s.tick += if case == "stale" { 21 } else { 1 };
+            s.entities[0].alive = false;
+            s.entities[0].health = Some(0.);
+            match case {
+                "gone" => s.entities.clear(),
+                "paid" => s.inventory[2] = Some(Item::new("blaze_rod", 1)),
+                "occluded" => w.set(cage.offset(-1, 0, 0), "nether_bricks"),
+                "other" => s.entities[0].uuid = "another".into(),
+                _ => {}
+            }
+            bot.observe(&s, &w);
+            s.entities.clear();
+            let old = bot.hunt.take().unwrap();
+            bot.finish_blaze(&s, &w, &old);
+            assert_eq!(bot.blaze_farm.unwrap().engaged, origin, "{case}");
+        }
     }
 
     #[test]

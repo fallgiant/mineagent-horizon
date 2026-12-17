@@ -421,6 +421,7 @@ struct Hunt {
     old_drops: Vec<i32>,
     stock: u32,
     pickup_attempts: u8,
+    confirmed_death: bool,
 }
 
 fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -2642,11 +2643,19 @@ impl Endgame {
                 e.uuid == hunt.uuid
                     && e.short_kind() == hunt.kind
                     && e.pos.is_finite()
-                    && e.alive
-                    && e.health != Some(0.)
             }) {
-                hunt.at = target.pos;
-                hunt.seen = s.tick;
+                if target.alive && target.health != Some(0.) {
+                    hunt.at = target.pos;
+                    hunt.seen = s.tick;
+                    hunt.confirmed_death = false;
+                } else if hunt.kind == "blaze" && !hunt.confirmed_death
+                    && !target.alive && target.health.is_some_and(|hp| hp <= 0.)
+                    && s.tick - hunt.seen <= 20 && target.pos.distance_sqr(hunt.at) <= 16.
+                {
+                    // The client feed reports the death animation before
+                    // removal. Keep the last live position and pickup clock.
+                    hunt.confirmed_death = true;
+                }
             }
         }
         let in_nether = s.dimension.trim_start_matches("minecraft:") == "the_nether";
@@ -2709,6 +2718,7 @@ impl Endgame {
             at: target.pos,
             stock: s.count(ingredient(kind)),
             pickup_attempts: 0,
+            confirmed_death: false,
             old_drops: s
                 .entities
                 .iter()
