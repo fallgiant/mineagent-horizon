@@ -35,6 +35,7 @@ struct Session {
     required: u32,
     started: u64,
     prepare_until: u64,
+    staged_last: Option<usize>,
     moves: u8,
     spent: u8,
     limit: u8,
@@ -133,6 +134,16 @@ fn room(s: &Snapshot) -> bool {
     MAIN.into_iter().any(|i| s.item(i).is_none())
         || (s.count(GOLD) == 1
             && s.held().is_some_and(|it| it.short() == GOLD && it.count == 1))
+}
+
+// Crafting a final ingot can fill the pack with a sword still selected.
+// Swapping it to the hotbar needs no spare slot. This authorizes staging
+// only; the payment itself still requires room() on a new observation.
+fn last_slot(s: &Snapshot) -> Option<usize> {
+    if s.count(GOLD) != 1 || s.selected >= 9 {
+        return None;
+    }
+    MAIN.into_iter().find(|&i| s.item(i).is_some_and(|it| it.short() == GOLD && it.count == 1))
 }
 
 // Keep a grounded retreat lane. Refuse blind corners, edge cells and adjacent
@@ -468,7 +479,7 @@ impl Barter {
                 }
                 return None;
             }
-            if s.tick < self.retry_after || !room(s) {
+            if s.tick < self.retry_after || (!room(s) && last_slot(s).is_none()) {
                 return None;
             }
             let required = u32::try_from(plan.i("required").unwrap_or(14)).ok()?;
@@ -487,6 +498,7 @@ impl Barter {
                 required,
                 started: s.tick,
                 prepare_until: s.tick + 120,
+                staged_last: None,
                 moves: 0,
                 spent: 0,
                 // A full set of eyes often takes more than 32 offers. Only an
@@ -598,7 +610,7 @@ impl Session {
             if gold == 0 && self.spent < self.limit {
                 return Some(("game.get_state".into(), Json::obj().with("restockGold", true)));
             }
-            if gold > 0 && !room(s) {
+            if gold > 0 && !room(s) && last_slot(s).is_none() {
                 // Give the campaign a single maintenance window between
                 // verified receipts. Revalidate inventory before any payment.
                 return Some(("game.get_state".into(), Json::obj().with("barterPack", true)));
@@ -612,12 +624,27 @@ impl Session {
         }
         if self.spent >= self.limit
             || gold == 0
-            || !room(s)
             || s.tick >= self.prepare_until
             || !trade_lane(s, w, e.pos)
             || !crate::combat::line_of_sight(w, s.eye(), e.eye())
         {
             return None;
+        }
+        if !room(s) {
+            // Allow one swap and then one selection as their respective
+            // source slots become visible. Do not repeat an unacknowledged
+            // swap: a delayed response could put the ingot straight back.
+            let slot = last_slot(s)?;
+            if let Some(prior) = self.staged_last {
+                if prior == slot {
+                    return Some(observe());
+                }
+                if prior < 9 || slot >= 9 {
+                    return None;
+                }
+            }
+            self.staged_last = Some(slot);
+            return Some(("inventory.ensure_hotbar".into(), Json::obj().with("item", GOLD)));
         }
         if !MAIN.into_iter().any(|i| {
             s.item(i)
@@ -858,6 +885,64 @@ mod tests {
         assert!(!room(&s));
         s.inventory[35] = None;
         assert!(room(&s));
+    }
+
+    #[test]
+    fn final_ingot_stages_without_discard_and_leaves_room_for_a_real_roll() {
+        for source in [2, 17, 35] {
+            let (mut s,w,plan) = scene();
+            s.inventory[..36].fill(Some(Item::new("stone",64)));
+            s.inventory[source] = Some(Item::new(GOLD,1));
+            let mut b = Barter::default();
+            let mut sim = Sim::new(w.clone(),s.pos);
+            sim.inventory.clone_from(&s.inventory);
+            while !room(&s) {
+                let (tool,args) = b.next(&s,&w,&plan).unwrap();
+                assert_eq!(tool,"inventory.ensure_hotbar");
+                s.tick += 1;
+                assert_eq!(b.next(&s,&w,&plan).unwrap().0,"game.get_state");
+                let (_,controls) = crate::utility::command(&tool,&args,&s,&w).unwrap();
+                sim.apply(&controls);
+                s.inventory.clone_from(&sim.inventory);
+                s.selected = sim.selected;
+                s.tick += 2;
+                assert!(s.tick < 10);
+                assert_eq!(s.count("stone"),35*64);
+            }
+            assert_eq!(b.next(&s,&w,&plan).unwrap().0,"player.interact_crosshair");
+            s.tick += 2;
+            s.inventory[s.selected as usize] = None;
+            assert_eq!(b.next(&s,&w,&plan).unwrap().0,"game.get_state");
+            s.tick += 130;
+            s.inventory[s.selected as usize] = Some(Item::new("potion",1));
+            assert!(b.next(&s,&w,&plan).is_none());
+            assert!(!b.active());
+            assert_eq!(b.retry_after,s.tick);
+        }
+    }
+
+    #[test]
+    fn packed_final_ingot_rechecks_stock_and_contact_before_any_payment() {
+        for fault in ["offhand","quantity","threat","timeout"] {
+            let (mut s,w,plan) = scene();
+            s.inventory[..36].fill(Some(Item::new("stone",64)));
+            s.inventory[2] = Some(Item::new(GOLD,1));
+            let mut b = Barter::default();
+            assert_eq!(b.next(&s,&w,&plan).unwrap().0,"inventory.ensure_hotbar");
+            s.tick += 1;
+            match fault {
+                "offhand" => {
+                    s.inventory[40] = s.inventory[2].clone();
+                    s.inventory[2] = Some(Item::new("stone",64));
+                }
+                "quantity" => s.inventory[2] = Some(Item::new(GOLD,2)),
+                "threat" => s.entities[0].targeting_me = true,
+                _ => s.tick += 120,
+            }
+            s.selected = 2;
+            assert!(b.next(&s,&w,&plan).is_none(),"{fault}");
+            assert!(!b.active());
+        }
     }
 
     #[test]
