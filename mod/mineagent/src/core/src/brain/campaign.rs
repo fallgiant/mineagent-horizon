@@ -14,6 +14,8 @@ mod detour;
 mod forage_exit;
 #[path = "return_path.rs"]
 mod return_path;
+#[path = "lava_survey.rs"]
+mod lava_survey;
 #[path = "deep_lake.rs"]
 mod deep_lake;
 #[path = "departure_bank.rs"]
@@ -283,6 +285,7 @@ pub(super) struct Campaign {
     lost_lake_kit: Option<BlockPos>,
     rebuilt_lake_limit: Option<u32>,
     lake_recovery: LakeRecovery,
+    lava_survey: lava_survey::Survey,
     lake_rearmed: bool,
     ignition_recycled: bool,
     ignition_crafted: bool,
@@ -400,6 +403,30 @@ impl Campaign {
 
     fn survey_lakes(&self, args: &Json) -> bool {
         self.survey_budget_available(args) && self.lake_recovery.retries < LakeRecovery::LIMIT
+            && !self.lava_survey.exhausted
+    }
+
+    // The ordinary aggregate cap and stall checks run before any scout.
+    // A visible or revalidated remembered bank always gets first refusal.
+    fn charge_lake_leg(&mut self, s: &Snapshot, stage: &Json, lava: bool, strategy: &str, goal: &Goal) -> bool {
+        if self.lake_recovery.charged
+            || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley")
+        {
+            return true;
+        }
+        if lava && strategy == "surface_forage" && self.lava_start.is_some()
+            && lava_survey::Survey::automatic(stage)
+            && s.on_ground && s.feet().y >= 48 && !s.in_water && !s.in_lava
+            && s.count("water_bucket") > 0 && s.count("bucket") > 0
+            && crate::speedcast::igniter(s).is_some()
+            && let Goal::Block(p) = goal
+            && !self.lava_survey.begin(*p)
+        {
+            return false;
+        }
+        self.lake_recovery.charged = true;
+        self.lake_legs = self.lake_legs.saturating_add(1);
+        true
     }
 
     // Once the local stall limit is hit no new lake scout can run revisit().
@@ -459,6 +486,7 @@ impl Campaign {
         self.search_origin = None;
         self.survey_pending = None;
         self.lake_recovery = Default::default();
+        self.lava_survey = Default::default();
         self.detour = Default::default();
         self.trail = Default::default();
         self.revisit = Default::default();
@@ -561,6 +589,7 @@ impl Campaign {
             .with("conventionalBankMisses", self.deep_lake.misses())
             .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
             .with("lakeStalls", self.lake_recovery.retries)
+            .with("lavaOverlapStop", self.lava_survey.exhausted)
             .with("lakeRearmed", self.lake_rearmed)
             .with("reclaim", self.reclaim.report())
             .with("rest", self.rest.report())
@@ -790,6 +819,7 @@ impl Brain {
             lost_lake_kit: None,
             rebuilt_lake_limit: None,
             lake_recovery: Default::default(),
+            lava_survey: Default::default(),
             lake_rearmed: false,
             ignition_recycled: false,
             ignition_crafted: false,
@@ -927,6 +957,14 @@ impl Brain {
             self.nav_task = None;
             c.next = s.millis + 250;
             c.phase = "in_portal";
+        }
+        // Only a completed paid walk counts. A replanned ore face, a
+        // retreat or an interrupted walk must not mark an unseen endpoint.
+        if self.nav_task.is_none() || c.phase != "exploring" {
+            let arrived = c.phase == "exploring" && matches!(self.nav.state, NavState::Arrived)
+                && c.last.s("strategy") == Some("surface_forage")
+                && s.on_ground && s.in_world && !s.dead && !s.in_water && !s.in_lava;
+            c.lava_survey.finish(arrived.then(|| s.feet()));
         }
         c.endgame.observe(s, w);
         let stage = &c.stages[c.index];
@@ -2817,7 +2855,7 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = "revisit_iron";
         } else if fresh_scout && s.millis >= c.cast_after && !c.survey_lakes(stage) && c.stationary_surveys < 2
-            && (s.count("water_bucket") == 0 || !c.survey_budget_available(stage))
+            && (s.count("water_bucket") == 0 || !c.survey_budget_available(stage) || c.lava_survey.exhausted)
             && let Some(moves) = c.departure.route(s, w, stage, next, &self.events)
             && let Some(last) = moves.last()
         {
@@ -3233,11 +3271,10 @@ impl Brain {
             c.deep_lake.missed_bank(origin);
         }
         // Digging back to daylight isn't a failed survey of a lake.
-        if seek_lake && !c.lake_recovery.charged
-            && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley")
-        {
-            c.lake_recovery.charged = true;
-            c.lake_legs = c.lake_legs.saturating_add(1);
+        if seek_lake && !c.charge_lake_leg(s, stage, ids.as_slice() == ["lava"], strategy, &goal) {
+            c.last.set("strategy", "lava_survey_overlap");
+            c.phase = "replanning";
+            return;
         }
         if strategy == "change_bearing" {
             c.search_origin = Some(origin);
@@ -5511,6 +5548,44 @@ mod tests {
         assert!(!c.survey_lakes(&stage));
         s.food = 15;
         assert_ne!(plan(&c, &s).get("next").unwrap().b("seekLake"), Some(true));
+    }
+
+    #[test]
+    fn repeated_funded_walks_yield_without_billing_another_leg_or_vetoing_a_bank() {
+        let (mut b, mut s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true);
+        for (slot, id) in ["bucket", "water_bucket", "flint_and_steel"].into_iter().enumerate() {
+            s.inventory[slot] = Some(Item::new(id, 1));
+        }
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 12;
+        c.observe_lava_supplies(&s, &stage);
+        for p in (1..=10).map(|i| BlockPos::new(i*16, 64, 0))
+            .chain((3..=5).rev().map(|i| BlockPos::new(i*16, 64, 18)))
+        {
+            c.lake_recovery.revisit(s.feet(), &s);
+            assert!(c.charge_lake_leg(&s, &stage, true, "surface_forage", &Goal::Block(p)));
+            s.pos = p.bottom_center();
+            c.lava_survey.finish(Some(p));
+        }
+        let candidate = Goal::Block(BlockPos::new(32, 64, 18));
+        c.lake_recovery.revisit(s.feet(), &s);
+        assert!(c.charge_lake_leg(&s, &stage, true, "approach_bank", &candidate));
+        assert!(c.survey_lakes(&stage));
+        // Failed approach, then another stance. The next *blind* leg
+        // over spent terrain should fall through to normal progression.
+        s.pos.x -= 4.;
+        c.lake_recovery.revisit(s.feet(), &s);
+        assert!(!c.charge_lake_leg(&s, &stage, true, "surface_forage", &candidate));
+        assert!(!c.survey_lakes(&stage));
+        assert!(c.survey_budget_available(&stage));
+        assert_eq!((c.lava_start, c.lake_legs), (Some(12), 26));
+        c.observe_lava_supplies(&s, &stage);
+        assert!(!c.survey_lakes(&stage));
+        c.reset_stage_routes();
+        assert!(c.survey_lakes(&stage));
+        assert_eq!((c.lava_start, c.lake_legs), (Some(12), 26));
     }
 
     #[test]
