@@ -1231,15 +1231,8 @@ impl<'a> Survey<'a> {
             || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
             || !self.reserve_ready(events, "bankMealBoards")
         { return None; }
-        let usable = |log: &str| {
-            let boards = planks(log);
-            log.ends_with("_log") && workshop::burn_ticks(&boards) == Some(300)
-                && workshop::find_recipe(s, &boards).is_some_and(|r| r.fits_2x2()
-                    && r.result_count == 4 && r.ingredients.len() == 1
-                    && r.ingredients[0].iter().any(|id| short(id) == log))
-        };
         for &log in LOGS {
-            if s.count(log) > 0 && usable(log) {
+            if s.count(log) > 0 && self.usable_meal_log(log) {
                 let step = self.craft(&planks(log), false);
                 return (step.s("tool") == Some("crafting.craft")).then(||
                     step.with("bankMealBoards", true)
@@ -1249,6 +1242,44 @@ impl<'a> Survey<'a> {
         if f.y < 48 || !self.reserve_ready(events, "bankMealLog") || self.count("log") > 0 {
             return None;
         }
+        self.adjacent_meal_log().map(|step| step.with("bankMealLog", true))
+    }
+
+    // Take at most one extra reachable log before table placement and
+    // cleanup move us away from the trunk. Three boards buy the wooden
+    // pick. The wooden pick, stone pick and axe together cost six sticks.
+    // A two-item meal needs 400 ticks, or two boards in a private furnace.
+    fn starter_timber(&self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if self.tier != 0 || !self.fast_start || !s.integrated || s.creative || s.gliding
+            || s.feet().y < 48 || s.health < 20. || s.food < 20 || s.count("crafting_table") == 0
+            || self.count("log") > 0 || s.count("stone_axe") > 0
+            || next.s("tool") != Some("crafting.craft")
+            || next.get("arguments")?.s("item") != Some("minecraft:wooden_pickaxe")
+            || !self.reserve_ready(events, "starterTimber")
+        { return None; }
+        let handles = 2 * 6u32.saturating_sub(s.count("stick")).div_ceil(4);
+        let fuel = self.stock.iter().any(|(id, &count)| {
+            short(id) != "stick" && !id.ends_with("_planks") && workshop::automatic_fuel(id, "minecraft:mutton")
+                && workshop::burn_ticks(id).is_some_and(|ticks| ticks.saturating_mul(count) >= 400)
+        });
+        let cooking = if fuel || self.prepared_food() >= TRAVEL_MINIMUM { 0 } else { 2 };
+        if self.count("planks") >= 3 + handles + cooking { return None; }
+        self.adjacent_meal_log().map(|step| step.with("starterTimber", true).with("optionalTimber", true)
+            .with("reason", "Keep enough wood for the first picks, axe handles and cooking before leaving the tree."))
+    }
+
+    fn usable_meal_log(&self, log: &str) -> bool {
+        let boards = planks(log);
+        log.ends_with("_log") && workshop::burn_ticks(&boards) == Some(300)
+            && workshop::find_recipe(self.s, &boards).is_some_and(|r| r.fits_2x2()
+                && r.result_count == 4 && r.ingredients.len() == 1
+                && r.ingredients[0].iter().any(|id| short(id) == log))
+    }
+
+    fn adjacent_meal_log(&self) -> Option<Json> {
+        let s = self.s;
+        let f = s.feet();
         let w = self.world;
         let dry = |p| w.block(p).is_some_and(|b| b.full() && b.standable()
             && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
@@ -1261,7 +1292,7 @@ impl<'a> Survey<'a> {
                 let Some(block) = w.block(p) else { break };
                 if block.is_air() { continue; }
                 let id = block.id.as_str();
-                if !LOGS.contains(&id) || !block.breakable() || block.avoid_break || !usable(id)
+                if !LOGS.contains(&id) || !block.breakable() || block.avoid_break || !self.usable_meal_log(id)
                     || interact::exposed_hit(w, s.eye(), p).is_none()
                     || [p.up(),p.offset(1,0,0),p.offset(-1,0,0),p.offset(0,0,1),p.offset(0,0,-1)]
                         .into_iter().any(|q| w.block(q).is_none_or(|b|
@@ -1270,7 +1301,7 @@ impl<'a> Survey<'a> {
                 return Some(gain("gather", "Take one exposed log for cooking before searching the bank.",
                     "baritone.mine", Json::obj().with("blocks", vec![normalize(id)]).with("quantity",1),
                     id, 1).with("observedAt", p.arr()).with("dimension", s.dimension.as_str())
-                    .with("noTerrainEdits", true).with("bankMealLog", true));
+                    .with("noTerrainEdits", true));
             }
         }
         None
@@ -2937,6 +2968,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player);
     let fresh_miner = solo_miner && matches!(survey.tier, 2 | 3);
+    if solo_miner && let Some(step) = survey.starter_timber(&next, events) {
+        next = step;
+    }
     // Carry fuel, replacement handles and a shield's worth of timber before
     // leaving a tree. Only take already reachable logs, never start a second
     // wood survey in place of an active search for food or a needed tool.
@@ -5942,6 +5976,77 @@ mod tests {
         assert_eq!(pick(&s), "return");
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
+    }
+
+    #[test]
+    fn first_pick_reserves_one_adjacent_log_for_two_meals_and_axe_handles() {
+        let mut s = snapshot(&[("jungle_planks", 6), ("stick", 4), ("crafting_table", 1)]);
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.recipes = vec![
+            recipe("wooden_pickaxe", 1, &["jungle_planks","jungle_planks","jungle_planks","stick","stick"], 3, 3),
+            recipe("jungle_planks", 4, &["jungle_log"], 1, 1),
+        ].into();
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true).with("surveyLakes", true);
+        let mut w = GridWorld::flat();
+        let p = s.feet().offset(0,3,-1);
+        w.set(p, "jungle_log");
+        let result = go(&s, &w, args.clone());
+        let step = next(&result);
+        assert_eq!(step.b("starterTimber"), Some(true), "{result}");
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        assert_eq!(step.get("observedAt"), Some(&Json::from(p.arr())));
+        assert_eq!(step.get("arguments").unwrap().i("quantity"), Some(1));
+        let mut events = EventStore::new("starter".into());
+        events.push("mission_step_started", 0, step.clone());
+        assert_eq!(next(&plan(&s, &w, &events, &args)).s("kind"), Some("craft"));
+        for id in ["jungle_log", "jungle_planks", "coal", "charcoal", "cooked_beef"] {
+            s.inventory[3] = Some(Item::new(id, 1));
+            assert_eq!(next(&go(&s, &w, args.clone())).s("kind"), Some("craft"), "{id}");
+        }
+        s.inventory[3] = None;
+        for flag in ["freshWorld", "fastStart", "allowBreak", "allowPlace", "surveyLakes"] {
+            assert_eq!(next(&go(&s, &w, args.clone().with(flag, false))).s("kind"), Some("craft"), "{flag}");
+        }
+        for hazard in ["sand", "lava", "water"] {
+            w.set(p.up(), hazard);
+            assert_eq!(next(&go(&s, &w, args.clone())).s("kind"), Some("craft"), "{hazard}");
+        }
+        w.set(p.up(), "air");
+        w.set(p, "air");
+        w.set(p.offset(0, 0, -2), "jungle_log");
+        assert_eq!(next(&go(&s, &w, args)).s("kind"), Some("craft"));
+    }
+
+    #[test]
+    fn starter_log_funds_the_axe_after_private_mutton_batch_without_a_new_survey() {
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("wooden_pickaxe", 1), ("crafting_table", 1),
+            ("furnace", 1), ("cobblestone", 3), ("jungle_planks", 1), ("cooked_mutton", 2)]);
+        s.integrated = true;
+        s.pos.y = 60.;
+        s.recipes = vec![
+            recipe("stone_axe", 1, &["cobblestone","cobblestone","cobblestone","stick","stick"], 3, 3),
+            recipe("stick", 4, &["jungle_planks","jungle_planks"], 1, 2),
+            recipe("jungle_planks", 4, &["jungle_log"], 1, 1),
+        ].into();
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true).with("surveyLakes", true);
+        let mut w = GridWorld::flat();
+        w.ground = 60;
+        assert_eq!(next(&go(&s, &w, args.clone())).s("kind"), Some("scout"));
+        s.inventory[7] = Some(Item::new("jungle_log", 1));
+        for item in ["jungle_planks", "stick", "stone_axe"] {
+            let result = go(&s, &w, args.clone());
+            let step = next(&result);
+            assert_eq!(step.s("tool"), Some("crafting.craft"), "{result}");
+            assert_eq!(step.get("arguments").unwrap().s("item"), Some(normalize(item).as_str()));
+            if item == "jungle_planks" {
+                s.inventory[7] = None;
+                s.inventory[5] = Some(Item::new("jungle_planks", 5));
+            } else if item == "stick" {
+                s.inventory[7] = Some(Item::new("stick", 4));
+                s.inventory[5] = Some(Item::new("jungle_planks", 3));
+            }
+        }
     }
 
     #[test]
