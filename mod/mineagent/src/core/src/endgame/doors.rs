@@ -35,6 +35,15 @@ fn masonry(w: &dyn BlockView, p: BlockPos) -> bool {
     })
 }
 
+// These variants have the same solid top. Walking and pressing a button
+// do not mine the block. The jamb itself still needs ordinary masonry.
+fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| matches!(
+        b.id.strip_prefix("infested_").unwrap_or(&b.id),
+        "stone_bricks" | "mossy_stone_bricks" | "cracked_stone_bricks"
+    ))
+}
+
 fn face(x: i32, z: i32) -> &'static str {
     match (x, z) {
         (1, 0) => "east",
@@ -88,7 +97,7 @@ impl Doors {
             || s.menu.is_some()
             || s.using_item
             || !dry(w, f)
-            || !masonry(w, f.down())
+            || !footing(w, f.down())
             || s.entities.iter().any(|e| {
                 e.alive
                     && (e.hostile || e.targeting_me || e.fuse_lit)
@@ -110,9 +119,9 @@ impl Doors {
                 }
                 let exit = p.offset(x, 0, z);
                 if self.recent.iter().any(|&(q, _)| q == p)
-                    || !masonry(w, p.down())
+                    || !footing(w, p.down())
                     || !dry(w, exit)
-                    || !masonry(w, exit.down())
+                    || !footing(w, exit.down())
                     || !stronghold_visible(s, w, p.up())
                 {
                     continue;
@@ -168,7 +177,7 @@ impl Doors {
                     // to its outer face. Take one dry step back for the click.
                     if distance == 1 {
                         let back = f.offset(-x, 0, -z);
-                        if !dry(w, back) || !masonry(w, back.down()) {
+                        if !dry(w, back) || !footing(w, back.down()) {
                             continue;
                         }
                         // One completed navigation handoff must leave us on
@@ -281,11 +290,13 @@ impl Doors {
                 let approach = f.offset(z*side,0,-x*side);
                 for distance in [1,2] {
                     let door = approach.offset(x*distance,0,z*distance);
-                    if !w.block(door).is_some_and(|b| b.id=="oak_door")
+                    let Some(lower) = w.block(door) else { continue; };
+                    let iron = lower.id == "iron_door";
+                    if !(iron || lower.id == "oak_door")
                         || self.recent.iter().any(|(q,_)| *q == door)
                         || self.alignment.is_some_and(|(p,t)| p==door && s.tick.saturating_sub(t)<120)
-                        || !masonry(w,door.down())
-                        || !w.block(door.up()).is_some_and(|b| b.id=="oak_door")
+                        || !footing(w, door.down())
+                        || !w.block(door.up()).is_some_and(|b| b.id==lower.id)
                         || !(stronghold_visible(s,w,door.up())
                             || crate::interact::exposed_hit(w,s.eye(),door.up()).is_some())
                     { continue; }
@@ -297,10 +308,21 @@ impl Doors {
                         || !(facing==Some(face(x,z)) || facing==Some(face(-x,-z)))
                         || property(&lo,"open")!=Some("false") || property(&hi,"open")!=Some("false")
                         || ![approach,door.offset(-x,0,-z),door.offset(x,0,z)].iter().all(|&q|
-                            dry(w,q) && masonry(w,q.down())
+                            dry(w,q) && footing(w, q.down())
                             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                                 && e.pos.distance_sqr(q.center())<49.))
                     { continue; }
+                    if iron {
+                        // A hand-operated iron door needs a usable button
+                        // from two blocks away and a reciprocal way back.
+                        let click = door.offset(-2*x, 0, -2*z);
+                        if buttons(w,door,x,z).is_none()
+                            || !dry(w,click) || !footing(w,click.down())
+                            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                                && e.pos.distance_sqr(click.center())<49.) {
+                            continue;
+                        }
+                    }
                     let Some(step) = checked_leg(s,w,approach,false,|route| route.moves.len()==1)
                         else {continue;};
                     self.alignment = Some((door,s.tick));
@@ -326,7 +348,7 @@ impl Endgame {
             || s.damage_taken>0. || s.hurt_time>0 || s.using_item || s.health<12.
             || !matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
             || !(-2..=1).any(|k| f==p.offset(dx*k,0,dz*k))
-            || ![f,p,exit,p.offset(-dx,0,-dz)].into_iter().all(|q|masonry(w,q.down()))
+            || ![f,p,exit,p.offset(-dx,0,-dz)].into_iter().all(|q|footing(w, q.down()))
             || !dry(w,exit) || !dry(w,p.offset(-dx,0,-dz))
             || s.entities.iter().any(|e|e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
                 && (e.pos.distance_sqr(s.pos)<49. || e.pos.distance_sqr(exit.center())<49.))
@@ -410,6 +432,38 @@ mod tests {
                 assert_eq!(doors.next(&s,&w).unwrap().0,"inventory.ensure_hotbar");
             }
         }
+    }
+
+    #[test]
+    fn diagonal_iron_approach_uses_a_dry_infested_tread_only_with_return_switch() {
+        let (mut s, mut w, p) = corridor("iron");
+        let stance = p.offset(-2,0,0);
+        let side = p.offset(-1,0,-1);
+        let jamb = p.offset(0,1,1);
+        w.set(side.down(), "stone_bricks");
+        w.set(stance.down(), "infested_stone_bricks");
+        w.set(jamb, "stone_bricks");
+        w.set(jamb.offset(-1,0,0), "stone_button[face=wall,facing=west,powered=false]");
+        s.pos = side.bottom_center();
+        let mut doors = Doors::default();
+        assert!(doors.next(&s,&w).is_none());
+        w.set(jamb.offset(1,0,0),"stone_button[face=wall,facing=east,powered=false]");
+        w.set(stance, "water");
+        assert!(doors.next(&s,&w).is_none());
+        w.set(stance, "air");
+        let (tool,align)=doors.next(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(align.i("z"), Some(0));
+        assert_eq!(align.b("allowBreak"), Some(false));
+        s.pos=p.offset(-1,0,0).bottom_center();
+        let (tool,back)=doors.next(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(back.i("x"),Some(0));
+        assert_eq!(back.b("allowBreak"),Some(false));
+        s.pos=stance.bottom_center();
+        s.inventory[0]=Some(Item::new("ender_eye",12));
+        s.inventory[1]=Some(Item::new("iron_pickaxe",1));
+        assert_eq!(doors.next(&s,&w).unwrap().0,"inventory.ensure_hotbar");
     }
 
     #[test]
