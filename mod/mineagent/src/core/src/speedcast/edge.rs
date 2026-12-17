@@ -376,6 +376,92 @@ enum Act {
     Ignite(BlockPos),
 }
 
+impl Act {
+    fn describe(self) -> Json {
+        let (kind, q, support) = match self {
+            Self::Place(q, anchor, item) => (item, q, Some(anchor)),
+            Self::Cast(q, anchor, _) => ("cast", q, Some(anchor)),
+            Self::Ignite(q) => ("ignite", q, Some(q.down())),
+            Self::Scoop(q, true) => ("recoverWater", q, None),
+            Self::Scoop(q, false) => ("collectLava", q, None),
+            Self::Remove(q) => ("removePlug", q, None),
+        };
+        Json::obj()
+            .with("kind", kind)
+            .with("target", q.arr())
+            .with("support", support.map(|p| p.arr()))
+            .with("face", support.and_then(|p| face(p, q)))
+    }
+}
+
+// Diagnostics do not participate in click authorization. Keep the last
+// three commands so a paired pickup survives the next placement and a
+// relatively slow external observer can still distinguish the two losses.
+#[derive(Default)]
+struct Trace {
+    tick: u64,
+    stage: &'static str,
+    selected: Option<Act>,
+    clicks: Vec<Json>,
+    pool: Vec<BlockPos>,
+}
+impl Trace {
+    fn click(&mut self, s: &Snapshot, w: &dyn BlockView, r: Rim, act: Act) {
+        let mut record = act
+            .describe()
+            .with("tick", s.tick)
+            .with("feet", s.pos.arr())
+            .with("yaw", s.yaw)
+            .with("pitch", s.pitch)
+            .with("emptyBefore", s.count("bucket"))
+            .with("lavaBefore", s.count("lava_bucket"));
+        if let Some(Crosshair::Block { pos, face }) = s.crosshair {
+            record.set("crosshair", pos.arr());
+            record.set("normal", face);
+        }
+        self.pool.clear();
+        if matches!(act, Act::Scoop(_, false)) {
+            for x in 0..4 {
+                for z in 1..=8 {
+                    let p = r.p(x, 0, z);
+                    if source(w, p, false) {
+                        self.pool.push(p);
+                    }
+                }
+            }
+            record.set("sourcesBefore", self.pool.len());
+        }
+        if self.clicks.len() == 3 {
+            self.clicks.remove(0);
+        }
+        self.clicks.push(record);
+    }
+    fn observe(&mut self, s: &Snapshot, w: &dyn BlockView, confirmed: bool) {
+        let Some(record) = self.clicks.last_mut() else {
+            return;
+        };
+        record.set("observedTick", s.tick);
+        record.set("confirmed", confirmed);
+        record.set("emptyAfter", s.count("bucket"));
+        record.set("lavaAfter", s.count("lava_bucket"));
+        if !self.pool.is_empty() {
+            let mut lost = Json::arr();
+            let mut unknown = 0;
+            for &p in &self.pool {
+                match w.block(p) {
+                    None => unknown += 1,
+                    Some(b) if !matches!(b.fluid, Fluid::Lava { source: true }) => {
+                        lost.push(p.arr())
+                    }
+                    _ => {}
+                }
+            }
+            record.set("lostSources", lost);
+            record.set("unloadedSources", unknown);
+        }
+    }
+}
+
 type Job = (BlockPos, Act);
 fn program(r: Rim, material: &'static str) -> Vec<Job> {
     let p = |x, y, z| r.p(x, y, z);
@@ -509,6 +595,7 @@ impl Receipt {
     }
 }
 pub(super) struct Run {
+    trace: Trace,
     plan: Plan,
     jobs: Vec<Job>,
     i: usize,
@@ -522,6 +609,20 @@ pub(super) struct Run {
     trim_sent: Option<u64>,
 }
 impl Run {
+    pub(super) fn report(&self, status: &str) -> Json {
+        let complete =
+            self.i == self.jobs.len() && matches!(self.jobs.last(), Some((_, Act::Ignite(_))));
+        Json::obj()
+            .with("status", if complete { "completed" } else { status })
+            .with("tick", self.trace.tick)
+            .with("stage", self.trace.stage)
+            .with("index", self.i)
+            .with("started", self.started)
+            .with("job", self.jobs.get(self.i).map(|(_, act)| act.describe()))
+            .with("selected", self.trace.selected.map(Act::describe))
+            .with("clicks", self.trace.clicks.clone())
+    }
+
     pub(super) fn start(s: &Snapshot, w: &dyn BlockView, j: &Json) -> Option<Self> {
         if j.s("kind") != Some("speedcast")
             || j.b("compactEdge") != Some(true)
@@ -542,6 +643,7 @@ impl Run {
         }
         Some(Self {
             plan,
+            trace: Trace::default(),
             jobs: program(r, plug),
             plug,
             owned: None,
@@ -687,6 +789,9 @@ impl Run {
     }
 
     pub(super) fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.trace.tick = s.tick;
+        self.trace.selected = None;
+        self.trace.stage = "safetyOrDeadline";
         if !safe(s)
             || !s.integrated
             || s.tick.checked_sub(self.started)? > 2400
@@ -706,6 +811,7 @@ impl Run {
         {
             return None;
         }
+        self.trace.stage = "settling";
         let reclaim = self.water.is_some_and(|src| can_collect(s, w, src))
             && matches!(self.jobs.get(self.i), Some((_, Act::Scoop(_, true))));
         if s.screen_open
@@ -715,11 +821,19 @@ impl Run {
             return Some(pause());
         }
         if self.i == 0 && !self.plan.trim.is_empty() {
+            self.trace.stage = "trim";
             return self.prepare_bank(s, w);
         }
         if let Some(receipt) = &self.receipt {
             let age = s.tick.checked_sub(receipt.clicked)?;
-            if !receipt.done(s, w) {
+            self.trace.stage = "receipt";
+            self.trace.selected = Some(receipt.act);
+            let confirmed = receipt.done(s, w);
+            self.trace.observe(s, w, confirmed);
+            if !confirmed {
+                if age >= 26 {
+                    self.trace.stage = "receiptTimeout";
+                }
                 return (age < 26).then(pause);
             }
             if age < 4 {
@@ -743,6 +857,7 @@ impl Run {
             }
             self.receipt = None;
         }
+        self.trace.stage = "waterSource";
         if self.water.is_some_and(|q| !source(w, q, true)) {
             return None;
         }
@@ -760,7 +875,10 @@ impl Run {
             self.jobs.truncate(3);
             self.jobs[2] = (p(2, 1, -1), Act::Scoop(p(2, 0, 0), true));
         }
+        self.trace.stage = "programEnd";
         let (mut stand, mut act) = *self.jobs.get(self.i)?;
+        self.trace.selected = Some(act);
+        self.trace.stage = "drain";
         // A source pickup does not immediately clear falling columns.
         // Wait through the actual runoff before requesting a dry route,
         // starting an overhead cut, or walking down to light the frame.
@@ -773,6 +891,7 @@ impl Run {
         }
         // A changed guard or unexpected lateral flow invalidates the lake
         // route. Keep only retrieval of this run's observed source.
+        self.trace.stage = "containment";
         if let Some(src) = self.water
             && src.y == r.origin.y + 4
             && !matches!(act, Act::Scoop(_, true))
@@ -796,6 +915,7 @@ impl Run {
         if matches!(act, Act::Scoop(_, true)) && reclaim {
             stand = s.feet();
         }
+        self.trace.stage = "footings";
         if self.i >= 4
             && !matches!(act, Act::Scoop(_, true))
             && ![(0, 0), (3, 0), (1, 1), (2, 1)]
@@ -813,6 +933,7 @@ impl Run {
             Act::Place(q, _, "water_bucket") if q == p(1, 4, -1) => 1,
             _ => 0,
         };
+        self.trace.stage = "supply";
         if s.count("lava_bucket") < want {
             if s.count("bucket") == 0 {
                 return None;
@@ -821,14 +942,18 @@ impl Run {
         } else if let Some(extra) = self.pair(s, w, act) {
             (stand, act) = extra;
         }
+        self.trace.selected = Some(act);
+        self.trace.stage = "approach";
         if s.feet() != stand {
             if !solid(w, stand.down()) || !transit(w, stand) || !air(w, stand.up()) {
                 return Some(pause());
             }
             return Some(walk(stand));
         }
+        self.trace.stage = "validateAction";
         let (id, step) = match act {
             Act::Remove(q) => {
+                self.trace.stage = "removePlug";
                 if !w.block(q).is_some_and(|b| b.id == self.plug) {
                     self.owned = None;
                     if self.cut.is_none() {
@@ -878,6 +1003,7 @@ impl Run {
                 return Some(("edge.break".into(), xyz(q).with("expected", self.plug)));
             }
             Act::Scoop(q, water) => {
+                self.trace.stage = "scoopRay";
                 if s.count("bucket") == 0 || !source(w, q, water) || water && self.water != Some(q)
                 {
                     return None;
@@ -896,6 +1022,7 @@ impl Run {
             _ => {
                 let (q, support, id) = match act {
                     Act::Place(q, support, id) => {
+                        self.trace.stage = "placeTarget";
                         if id == "water_bucket"
                             && q.y == r.origin.y + 4
                             && !r.collar(w, q, self.plug)
@@ -916,6 +1043,7 @@ impl Run {
                         // second from the side, even after its cap sets.
                         // A flowing chute is safe above a supported pour,
                         // provided the low backstop still protects the pool.
+                        self.trace.stage = "castTarget";
                         if q == p(2, 0, 0)
                             && (!obs(w, p(2, 4, 0))
                                 || !(1..=2).all(|x| {
@@ -937,12 +1065,14 @@ impl Run {
                         {
                             return None;
                         }
+                        self.trace.stage = "coolant";
                         if !w.block(coolant).is_some_and(|b| b.id == "water") {
                             return (s.tick - self.progress < 90).then(pause);
                         }
                         (q, support, "lava_bucket")
                     }
                     Act::Ignite(q) => {
+                        self.trace.stage = "ignite";
                         if self.water.is_some()
                             || s.count("water_bucket") == 0
                             || !CAST.iter().all(|&(x, y, _)| obs(w, p(x, y, 0)))
@@ -956,12 +1086,14 @@ impl Run {
                     }
                     _ => unreachable!(),
                 };
+                self.trace.stage = "supportOrStock";
                 if occupied(s, q) || !bank(w, support) || s.count(id) == 0 {
                     return None;
                 }
                 if !held(s, id) {
                     return Some(ready(id));
                 }
+                self.trace.stage = "supportRay";
                 let args = xyz(support).with("face", face(support, q)?);
                 let (reply, c) = crate::utility::command("world.use_block", &args, s, w)?;
                 if reply.get("error").is_some() {
@@ -986,6 +1118,8 @@ impl Run {
             }
             self.plan = actual;
         }
+        self.trace.stage = "click";
+        self.trace.click(s, w, r, act);
         self.receipt = Some(Receipt {
             nearby: match act {
                 Act::Scoop(q, false) => scoop_neighbours(r, s, w, q),
@@ -1051,6 +1185,76 @@ mod tests {
             .with("allowPlace", true);
         Run::start(&s, &sim.world, &j).unwrap()
     }
+    #[test]
+    fn diagnostics_keep_both_pickups_and_label_unloaded_cells_separately() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut trace = Trace::default();
+        let q = r.p(2, 0, 2);
+        let adjacent = r.p(1, 0, 3);
+        trace.click(&snapshot(&sim), &sim.world, r, Act::Scoop(q, false));
+        sim.world.set(adjacent, "air");
+        sim.world.limit = 4;
+        trace.observe(&snapshot(&sim), &sim.world, false);
+        assert_eq!(trace.clicks[0].i("unloadedSources"), Some(4));
+        sim.world.limit = 10000;
+        trace.click(&snapshot(&sim), &sim.world, r, Act::Scoop(q, false));
+        sim.world.set(q, "air");
+        trace.observe(&snapshot(&sim), &sim.world, true);
+        let mut s = snapshot(&sim);
+        let support = r.p(0, 0, 0);
+        s.crosshair = Some(Crosshair::Block {
+            pos: support,
+            face: [0, 1, 0],
+        });
+        trace.click(&s, &sim.world, r, Act::Cast(support.up(), support, q));
+        for (i, p) in [adjacent, q].into_iter().enumerate() {
+            assert_eq!(trace.clicks[i].get("target"), Some(&Json::from(q.arr())));
+            assert_eq!(
+                trace.clicks[i].get("lostSources"),
+                Some(&Json::from(vec![p.arr()]))
+            );
+        }
+        assert_eq!(trace.clicks[2].s("face"), Some("up"));
+        assert_eq!(trace.clicks[2].get("normal"), Some(&Json::from([0, 1, 0])));
+        trace.click(&s, &sim.world, r, Act::Ignite(support.up()));
+        assert_eq!(trace.clicks.len(), 3);
+        assert_eq!(trace.clicks[0].b("confirmed"), Some(true));
+    }
+
+    #[test]
+    fn failed_receipt_stays_visible_after_replan() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut run = launch(&sim);
+        let act = Act::Scoop(r.p(2, 0, 2), false);
+        run.trace.click(&snapshot(&sim), &sim.world, r, act);
+        run.receipt = Some(Receipt {
+            act,
+            nearby: Vec::new(),
+            clicked: sim.tick,
+            before: 0,
+            empty: 1,
+        });
+        let mut controller = Speedcast::default();
+        assert!(controller.edge_report().is_null());
+        controller.edge = Some(run);
+        sim.tick += 26;
+        assert!(controller.resume(&snapshot(&sim), &sim.world).is_none());
+        assert!(!controller.active());
+        let report = controller.edge_report();
+        assert_eq!(report.s("status"), Some("stopped"));
+        assert_eq!(report.s("stage"), Some("receiptTimeout"));
+        assert_eq!(
+            report.get("selected").unwrap().s("kind"),
+            Some("collectLava")
+        );
+        assert_eq!(
+            report.get("clicks").unwrap().as_array().unwrap()[0].b("confirmed"),
+            Some(false)
+        );
+        controller.abort();
+        assert_eq!(controller.edge_report(), report);
+    }
+
     #[test]
     fn trims_only_named_work_plants_once_and_rechecks_each_change() {
         let (r, mut sim) = fixture((0, 1));

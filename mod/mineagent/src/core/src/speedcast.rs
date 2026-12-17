@@ -407,6 +407,7 @@ pub(crate) struct Speedcast {
     survey: search::Memory,
     run: Option<Run>,
     edge: Option<edge::Run>,
+    last_edge: Json,
     // Keep an ambiguous click latched even if the run is abandoned.
     charge: Option<(u64, u32)>,
 }
@@ -431,9 +432,14 @@ impl Speedcast {
         igniter(s).is_some_and(|id| id == "flint_and_steel" || self.charge.is_none())
     }
 
+    pub(crate) fn edge_report(&self) -> Json {
+        self.edge.as_ref().map_or_else(|| self.last_edge.clone(), |run| run.report("active"))
+    }
     pub(crate) fn abort(&mut self) {
         self.run = None;
-        self.edge = None;
+        if let Some(run) = self.edge.take() {
+            self.last_edge = run.report("actionRejected");
+        }
     }
 
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -444,6 +450,7 @@ impl Speedcast {
             {
                 return None;
             }
+            self.last_edge = Json::obj().with("tick",s.tick).with("status","startRejected");
             self.edge = Some(edge::Run::start(s, w, plan)?);
             return self.resume(s, w);
         }
@@ -471,8 +478,12 @@ impl Speedcast {
     }
     pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if let Some(mut run) = self.edge.take() {
-            if !safe(s) { return None; }
-            let step = run.next(s, w)?;
+            // Run::next applies safe(s) itself. Preserve the exact terminal
+            // stage for observers even after campaign replanning starts.
+            let Some(step) = run.next(s, w) else {
+                self.last_edge = run.report("stopped");
+                return None;
+            };
             self.edge = Some(run);
             return Some(step);
         }
