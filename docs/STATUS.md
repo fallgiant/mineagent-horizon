@@ -2,6 +2,8 @@
 
 The December 18 fleet selector was updated to `native-7ec3f5b-ac81cbaaeeb2` with bridge SHA-256 `b372edec5dcbd39faa05ef5773bcedbb768ea2fc4b5e8232732f42a6240303a1`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
+The [packed inventory trial](results/dec18/full-pack-v184.jsonl) on build 184 started with every slot occupied. The bot crossed a supplied bastion bridge and moved the sole ingot from storage to its selected hand before payment. The trade returned two leather in 13.091 seconds. This verifies collection with a full pack, without establishing pearl supply or a natural bastion route.
+
 Build 183 comes from `d39c831`. All 1,895 Rust and 1,044 Python tests passed. A fresh run on build 181 failed after 232 unchanged retries over 630 seconds. The [gravel replay](results/dec18/gravel-v183.jsonl) reached a solid foothold within 30 observed ticks and moved 83 blocks horizontally by 43.59 seconds with full health. The replay began with a water survey. Iron acquisition and an unaided win remain unverified by this test.
 
 The [Nether emergency meal trial](results/dec18/nether-meal-v182.jsonl) on build 182 started with 1.78 health and 10 hunger. In 540 ticks the bot cooked and ate two chickens, recovered its furnace, reached 20 hunger and healed to 2.78 health. This supplied scenario is ineligible for the fresh streak.
