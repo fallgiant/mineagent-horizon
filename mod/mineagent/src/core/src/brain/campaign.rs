@@ -2410,6 +2410,7 @@ impl Brain {
         }
         c.portal_memory.hint(s, &mut args);
         c.gateway.hint(s, w, &mut args);
+        c.endgame.frame_hint(s, &mut args);
         let r = self.mission_start(&args, s, w);
         if r.get("error").is_some() {
             c.last = r;

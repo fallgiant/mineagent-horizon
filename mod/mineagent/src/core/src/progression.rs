@@ -110,7 +110,7 @@ fn property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
 
 // Horizon 7ec3f5b's client accepts a uniformly inward or outward ring.
 // Unloaded, incomplete and mixed-facing rings never lower the eye budget.
-fn frame_ring(
+pub(crate) fn frame_ring(
     world: &dyn BlockView,
     anchor: BlockPos,
     visible: impl Fn(BlockPos) -> bool,
@@ -3755,6 +3755,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                     .with("observedAt", frame.arr()),
             ),
         }
+    } else if dim == "overworld" && goal == "dragon" && args.b("returnFrames") == Some(true) {
+        // A retreat can take us outside the six-block survey after spending
+        // eyes. Inspect the same ring again before assuming a shortage.
+        ("stronghold", advice("return_frames", "Return to the last verified portal viewpoint and recount empty sockets.", &[]))
     } else if eyes >= target {
         (
             "stronghold",

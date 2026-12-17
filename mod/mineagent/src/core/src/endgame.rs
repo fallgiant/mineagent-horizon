@@ -944,6 +944,23 @@ impl Hunt {
     }
 }
 
+struct FrameView {
+    perch: BlockPos,
+    seen: u64,
+    retry_at: u64,
+    attempts: u8,
+}
+
+impl FrameView {
+    fn nearby(&self, s: &Snapshot) -> bool {
+        s.in_world && !s.dead && s.pos.is_finite()
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && s.tick.checked_sub(self.seen).is_some_and(|age| age <= 60 * 20)
+            && s.feet().dist_sqr(self.perch) <= 24 * 24
+            && self.attempts < 12
+    }
+}
+
 #[derive(Default)]
 pub struct Endgame {
     cycle: cycle::Cycle,
@@ -993,6 +1010,7 @@ pub struct Endgame {
     retry_after: u64,
     eye_aim: Option<(BlockPos, u8)>,
     frame_views: Vec<BlockPos>,
+    frame_return: Option<FrameView>,
     old_eye_drops: std::collections::BTreeSet<i32>,
     destination: Option<Vec3>,
     triangulated: bool,
@@ -2367,6 +2385,8 @@ impl Endgame {
         if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") {
             self.gallery = Default::default();
             self.doors = Default::default();
+            self.frame_return = None;
+            self.frame_views.clear();
         } else if self.sight_corridor && self.roof_edge.is_none() {
             self.gallery.observe(s, w);
         }
@@ -3685,6 +3705,39 @@ impl Endgame {
         (self.room_search < depth * 9).then(observe)
     }
 
+    // Remember only where we actually stood with a clear view. Neither a
+    // remembered socket list nor a caller-supplied destination permits a use.
+    fn remember_frames(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) {
+        let Some(perch) = portal_feet(s, w) else { return };
+        let Some(center) = plan.get("frameCenter").and_then(position) else { return };
+        let Some((observed, empty)) = crate::progression::frame_ring(
+            w, center.offset(-1, 0, -2), |p| stronghold_visible(s, w, p),
+        ) else { return };
+        if observed == center && !empty.is_empty() && empty.len() <= s.count("ender_eye") as usize {
+            self.frame_return = Some(FrameView { perch, seen: s.tick, retry_at: 0, attempts: 0 });
+        }
+    }
+
+    pub(crate) fn frame_hint(&self, s: &Snapshot, args: &mut Json) {
+        if args.s("goal") == Some("dragon") {
+            args.set("returnFrames", self.frame_return.as_ref().is_some_and(|v| {
+                v.nearby(s) && v.perch != s.feet()
+            }));
+        }
+    }
+
+    fn revisit_frames(&mut self, s: &Snapshot, w: &dyn BlockView) -> Step {
+        let Some(view) = self.frame_return.as_mut() else { return observe() };
+        if !view.nearby(s) || s.tick < view.retry_at || portal_feet(s, w).is_none() {
+            return observe();
+        }
+        // Silverfish may still be on the stairs. Bound replans and let the
+        // normal danger checks run again between attempts.
+        view.retry_at = s.tick + 20;
+        view.attempts += 1;
+        portal_walk(s, w, vec![view.perch]).unwrap_or_else(observe)
+    }
+
     fn inspect_frames(
         &mut self,
         s: &Snapshot,
@@ -3973,7 +4026,9 @@ impl Endgame {
             ("overworld", "enter_end") => {
                 portal_entry(s, w, position(plan.get("observedAt")?)?, self.sight_survey)
             }
+            ("overworld", "return_frames") => Some(self.revisit_frames(s, w)),
             ("overworld", "activate_portal") => {
+                self.remember_frames(s, w, plan);
                 self.frame_views.clear();
                 fill(
                     s,
@@ -6589,6 +6644,88 @@ mod tests {
             "game.get_state"
         );
         assert!(policy.return_portal.is_none());
+    }
+
+    #[test]
+    fn retreat_after_two_eyes_returns_to_a_witnessed_perch_and_recounts() {
+        let mut s = player("overworld");
+        s.inventory[0] = Some(Item::new("ender_eye", 12));
+        let mut w = GridWorld::flat();
+        w.ground = 64;
+        let center = BlockPos::new(4, 63, -6);
+        let perch = center.offset(-1, 1, -3);
+        s.pos = perch.bottom_center();
+        for i in -1..=1 {
+            for (x, z, facing) in [
+                (i, -2, "south"),
+                (i, 2, "north"),
+                (-2, i, "east"),
+                (2, i, "west"),
+            ] {
+                w.set(
+                    center.offset(x, 0, z),
+                    &format!("minecraft:end_portal_frame[facing={facing},eye=false]"),
+                );
+            }
+            for j in -1..=1 {
+                w.set(center.offset(i, 0, j), "lava");
+            }
+        }
+        let mut policy = sight_policy(&s);
+        let plan = |s: &Snapshot, w: &GridWorld, policy: &Endgame| {
+            let mut args = Json::obj().with("goal", "dragon").with("sightLimitedStronghold", true);
+            policy.frame_hint(s, &mut args);
+            crate::progression::plan(s, w, &crate::agent::EventStore::new("qa".into()), &args)
+                .get("next").unwrap().clone()
+        };
+        let first = plan(&s, &w, &policy);
+        assert_eq!(first.s("kind"), Some("activate_portal"), "{first}");
+        assert_eq!(policy.next(&s, &w, &first).unwrap().0, "world.use_block");
+        for i in [-1, 0] {
+            w.set(center.offset(i, 0, -2), "minecraft:end_portal_frame[facing=south,eye=true]");
+        }
+        s.inventory[0] = Some(Item::new("ender_eye", 10));
+        s.pos = perch.offset(0, -3, -9).bottom_center();
+        // Three stair treads and a straight corridor leading back up.
+        for dz in 1..=10 {
+            for dy in 1..=dz.min(3) {
+                w.set(perch.offset(0, -dy, -dz), "air");
+            }
+        }
+        let back = plan(&s, &w, &policy);
+        assert_eq!(back.s("kind"), Some("return_frames"), "{back}");
+        let (tool, args) = policy.next(&s, &w, &back).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(checked_destination(&args), perch);
+        s.pos = perch.bottom_center();
+        let again = plan(&s, &w, &policy);
+        assert_eq!(again.s("kind"), Some("activate_portal"), "{again}");
+        assert_eq!(again.get("emptySockets").unwrap().as_array().unwrap().len(), 10);
+        assert_eq!(policy.next(&s, &w, &again).unwrap().0, "world.use_block");
+    }
+
+    #[test]
+    fn portal_retreat_never_uses_a_blocked_or_stale_perch() {
+        let mut s = player("overworld");
+        let mut w = GridWorld::flat();
+        w.ground = 64;
+        let perch = s.feet().offset(0, 0, 9);
+        let mut policy = sight_policy(&s);
+        policy.frame_return = Some(FrameView { perch, seen: 0, retry_at: 0, attempts: 0 });
+        w.set(perch, "lava");
+        for _ in 0..5 {
+            assert_eq!(policy.revisit_frames(&s, &w).0, "game.get_state");
+        }
+        assert_eq!(policy.frame_return.as_ref().unwrap().attempts, 1);
+        s.tick = 1201;
+        w.set(perch, "air");
+        let mut args = Json::obj().with("goal", "dragon");
+        policy.frame_hint(&s, &mut args);
+        assert_eq!(args.b("returnFrames"), Some(false));
+        assert_eq!(policy.revisit_frames(&s, &w).0, "game.get_state");
+        s.dead = true;
+        policy.observe(&s, &w);
+        assert!(policy.frame_return.is_none());
     }
 
     #[test]
