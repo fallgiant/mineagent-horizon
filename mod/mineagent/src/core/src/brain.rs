@@ -892,8 +892,11 @@ impl Brain {
             .with("player", s.player_name.as_str())
             .with("position", s.pos.arr())
             .with("block", s.feet().arr())
+            .with("tick", s.tick)
             .with("yaw", s.yaw as f64)
             .with("pitch", s.pitch as f64)
+            .with("usingItem", s.using_item)
+            .with("blocking", s.blocking)
             .with("onGround", s.on_ground)
             .with("inWater", s.in_water)
             .with("eyeInWater", s.eye_in_water)
@@ -1293,6 +1296,21 @@ mod tests {
         let mut b = Brain::new("test", "epoch-1".into());
         b.trust.trusted_usernames = vec!["Owner".into()];
         b
+    }
+
+    #[test]
+    fn game_state_distinguishes_shield_warmup_from_observed_blocking() {
+        let b = brain();
+        let mut s = Snapshot::default();
+        for (tick,using,blocking) in [(1,false,false),(2,true,false),(7,true,true)] {
+            s.tick = tick;
+            s.using_item = using;
+            s.blocking = blocking;
+            let row = b.state_json(&s, false);
+            assert_eq!(row.i("tick"), Some(tick as i64));
+            assert_eq!(row.b("usingItem"), Some(using));
+            assert_eq!(row.b("blocking"), Some(blocking));
+        }
     }
 
     #[test]
