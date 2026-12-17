@@ -10,11 +10,27 @@ pub(crate) const FLAT_LEGS: u32 = 5;
 // Beyond the ordinary survey, fund every remaining cut before starting
 // another flight. The caller must independently prove a dry stair return.
 pub(crate) const LONG_GALLERY: u32 = 12;
+pub(super) const GALLERY_RESERVE: u32 = 12;
+
+// Only grow a furnace load already planned for a buried diamond departure.
+// This checks gear and provisions, never grants a heading or a longer dig.
+// At depth the probe independently verifies the recorded dry stair and all
+// remaining wear, pack and food requirements on each flight.
+pub(super) fn can_batch_gallery(s: &Snapshot, args: &Json) -> bool {
+    (BANK_Y + 1..=0).contains(&s.feet().y)
+        && args.get("lakeSearchLegs").is_none()
+        && args.b("prepareSurfaceProbe") != Some(true)
+        && s.damage_taken == 0.
+        && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 3
+        && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+            && e.pos.distance_sqr(s.pos) <= 256.)
+        && equipped_with_return(s, 0, 2 * FLIGHT as u32 * (LONG_GALLERY - FLAT_LEGS))
+}
 
 pub(crate) fn gallery_ready(s: &Snapshot, flat: u32) -> bool {
     (FLAT_LEGS..LONG_GALLERY).contains(&flat)
         && s.feet().y == BANK_Y
-        && reserve(s) >= 12
+        && reserve(s) >= GALLERY_RESERVE
         && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 2
         && equipped_with_return(s, FLAT_LEGS, 2 * FLIGHT as u32 * (LONG_GALLERY - flat))
 }
@@ -441,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn conventional_scout_cooks_one_pork_then_requires_a_receipt() {
+    fn conventional_scout_batches_a_gallery_reserve_then_requires_a_receipt() {
         let (mut s, w, a) = setup();
         let mut history = EventStore::new("qa".into());
         let run =
@@ -453,18 +469,59 @@ mod tests {
         assert_eq!(meal.b("portalMeal"), Some(true), "{meal}");
         let job = meal.get("arguments").unwrap();
         assert_eq!(job.s("output"), Some("minecraft:cooked_porkchop"));
-        assert_eq!(job.i("count"), Some(1));
+        assert_eq!(job.i("count"), Some(2));
         assert_eq!(job.b("cleanupAfter"), Some(true));
         history.push("mission_ended", 0, Json::obj().with("next", meal));
         assert_eq!(run(&s, &a, &history), old);
-        s.inventory[9] = Some(Item::new("porkchop", 2));
-        s.inventory[15] = Some(Item::new("cooked_porkchop", 1));
-        assert_eq!(reserve(&s), 8);
+        s.inventory[9] = Some(Item::new("porkchop", 1));
+        s.inventory[15] = Some(Item::new("cooked_porkchop", 2));
+        assert_eq!(reserve(&s), 16);
+        s.pos.y = BANK_Y as f64;
+        assert!(gallery_ready(&s, FLAT_LEGS));
+        s.pos.y = -17.;
         assert_eq!(
             run(&s, &a, &EventStore::new("qa".into())).s("kind"),
             Some("scout")
         );
     }
+    #[test]
+    fn optional_gallery_batch_never_loses_the_funded_short_probe() {
+        let (s, w, a) = setup();
+        for guard in ["cap", "fuel", "split", "short", "slots", "wear", "threat", "enough"] {
+            let (mut t, mut args) = (s.clone(), a.clone());
+            match guard {
+                "cap" => args.set("lakeSearchLegs", 48),
+                "fuel" => t.inventory[10] = Some(Item::new("dark_oak_planks", 1)),
+                "split" => {
+                    t.inventory[10] = Some(Item::new("dark_oak_planks", 1));
+                    t.inventory[15] = t.inventory[10].clone();
+                }
+                "short" => {
+                    // Eight points raw qualify for travel, but no pair of
+                    // identical ingredients can be loaded in this furnace.
+                    t.inventory[9] = Some(Item::new("porkchop", 1));
+                    t.inventory[15] = Some(Item::new("beef", 1));
+                    t.inventory[16] = Some(Item::new("mutton", 1));
+                }
+                "slots" => {
+                    for slot in 15..34 { t.inventory[slot] = Some(Item::new("dirt", 64)); }
+                }
+                "wear" => {
+                    let pick = t.inventory[0].as_mut().unwrap();
+                    pick.damage = pick.max_damage - 260;
+                }
+                "threat" => t.entities.push(EntityInfo {
+                    hostile: true, alive: true, pos: t.pos.add(Vec3::new(14.,0.,0.)), ..Default::default()
+                }),
+                _ => t.inventory[15] = Some(Item::new("cooked_chicken", 1)),
+            }
+            let result = plan(&t, &w, &EventStore::new("qa".into()), &args);
+            let job = result.get("next").unwrap().get("arguments").unwrap();
+            assert_eq!(job.i("count"), Some(1), "{guard}: {result}");
+            assert_eq!(job.s("fuel"), Some("minecraft:dark_oak_planks"));
+        }
+    }
+
     #[test]
     fn deep_meal_preserves_handles_and_refuses_unsafe_or_incomplete_batches() {
         let (s, w, a) = setup();

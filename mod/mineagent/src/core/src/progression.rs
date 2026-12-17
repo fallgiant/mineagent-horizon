@@ -1705,6 +1705,19 @@ impl<'a> Survey<'a> {
         {
             return None;
         }
+        // A single steak funds the short probe but stops the later gallery.
+        // Add at most one item to this same load, only if that reaches the
+        // full reserve from existing stacks and already budgeted fuel.
+        if deep && !descending && count < capacity
+            && ready + count * value < deep_meal::GALLERY_RESERVE
+            && ready + (count + 1) * value >= deep_meal::GALLERY_RESERVE
+            && deep_meal::can_batch_gallery(s, args)
+            && s.inventory.iter().take(36).flatten().any(|it| it.short() == raw && it.count > count)
+            && workshop::burn_ticks(&fuel).is_some_and(|ticks| s.inventory.iter().take(36).flatten()
+                .any(|it| it.id == fuel && it.count.saturating_mul(ticks) >= (count + 1) * 200))
+        {
+            count += 1;
+        }
         // A pair of six-point meals clears departure but loses the probe
         // reserve after just one bite. Finish one extra in this same load
         // when a bite of the new food would otherwise strand us. Never
