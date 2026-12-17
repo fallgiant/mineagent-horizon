@@ -1496,7 +1496,15 @@ impl<'a> Survey<'a> {
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) <= 144.);
         let deep = descending || self.can_cast && deep_meal::before_probe(s,self.world,next,args);
-        if !(deep || next.s("kind") == Some("enter_portal")
+        // End crystals can erase an entire first pass. Two steaks were
+        // exhausted recovering from the landing alone. Use one private
+        // furnace batch for up to four substantial meals at the last safe
+        // Overworld stop, never a fuel, station or animal detour.
+        let final_meal = next.s("kind") == Some("enter_end") && self.pickup_safe()
+            && s.integrated && !s.creative && !s.dead && !s.gliding && s.vehicle_id.is_none()
+            && s.damage_taken == 0. && args.b("creditsRun") == Some(true)
+            && !s.entities.iter().any(|e| e.short_kind() == "player");
+        if !(deep || final_meal || next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
             || s.using_item || s.health < 16. || s.food <= 14
@@ -1505,9 +1513,12 @@ impl<'a> Survey<'a> {
         {
             return None;
         }
-        let ready = if deep { deep_meal::reserve(s) } else { self.prepared_food() };
-        let target = if deep { TRAVEL_MINIMUM } else { FOOD_RESERVE };
-        if s.food < 18 && ready >= FOOD_RESERVE {
+        let ready = if final_meal {
+            self.stock.iter().filter(|(id, _)| food_value(id).is_some_and(|(n, _)| n >= 5))
+                .map(|(_, n)| *n).sum()
+        } else if deep { deep_meal::reserve(s) } else { self.prepared_food() };
+        let target = if final_meal { 4 } else if deep { TRAVEL_MINIMUM } else { FOOD_RESERVE };
+        if !final_meal && s.food < 18 && ready >= FOOD_RESERVE {
             // Even the largest meal leaves the eight-point travel minimum.
             return Some(self.provision());
         }
@@ -1541,7 +1552,8 @@ impl<'a> Survey<'a> {
         }).max_by_key(|(id, n)| (matches!(short(id), "coal" | "charcoal"), *n));
         let batch = |capacity: u32| COOK.iter().copied().filter_map(|(raw, cooked)| {
             let value = food_value(cooked)?.0;
-            let count = stock(raw).min(capacity).min((target - ready).div_ceil(value));
+            let missing = if final_meal { target - ready } else { (target - ready).div_ceil(value) };
+            let count = stock(raw).min(capacity).min(missing);
             (count > 0 && (!deep || ready + count * value >= target))
                 .then_some((raw, cooked, count, value))
         }).max_by_key(|&(_, _, n, value)| (n * value, value));
@@ -1594,7 +1606,8 @@ impl<'a> Survey<'a> {
         let (raw, cooked, count, _) = batch(capacity)?;
         workshop::station_site(s, self.world, &[])?;
         Some(self.smelt_job(raw, cooked, count, Some(fuel))
-            .with("reason", if deep { "Cook a carried ration for the deep mining route." }
+            .with("reason", if final_meal { "Cook carried food for recovery after entering the End." }
+                else if deep { "Cook a carried ration for the deep mining route." }
                 else { "Cook carried food before the bank survey or Nether crossing." }))
     }
 
@@ -3573,7 +3586,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step;
     }
     if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
-        && (stage == "eyes" || stage == "armor" && next.b("beforeOptionalArmor") == Some(true))
+        && (stage == "eyes" || stage == "armor" && next.b("beforeOptionalArmor") == Some(true)
+            || solo_miner && stage == "stronghold" && next.s("kind") == Some("enter_end"))
         && !events.events.iter().rev()
             .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
                 && s.millis.saturating_sub(e.at_ms) < 90_000)
@@ -3594,6 +3608,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     // first furnace handoff, but never preempt gathering edible food or a
     // verified meal. Two handoffs cover a short approach and an engagement.
     if fresh_miner && stage == "food" && survey.fast_start && survey.can_cast
+        && next.b("portalMeal") != Some(true)
         && args.b("creditsRun") == Some(true) && (1..=2).contains(&s.count("chicken"))
         && (next.s("tool") == Some("furnace.smelt")
                 && next.get("arguments").and_then(|a| a.s("input")) == Some("minecraft:chicken")
@@ -6885,6 +6900,35 @@ mod tests {
         w.set(c, "end_portal");
         assert_eq!(next(&go(&s, &w, args("dragon"))).s("kind"), Some("enter_end"));
     }
+    #[test]
+    fn end_arrival_cooks_one_batch_from_carried_stock_without_detouring_or_retrying() {
+        let mut w = GridWorld::flat();
+        let mut s = snapshot(&[("cooked_beef", 2), ("beef", 6), ("coal", 1), ("furnace", 1)]);
+        s.integrated = true;
+        s.block_reach = 4.5;
+        w.set(s.feet().offset(3, 0, 0), "end_portal");
+        let a = mining("dragon").with("freshWorld", true).with("creditsRun", true);
+        let report = go(&s, &w, a.clone());
+        let meal = next(&report);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{report}");
+        assert_eq!(meal.s("tool"), Some("furnace.smelt"));
+        assert_eq!(meal.get("arguments").unwrap().i("count"), Some(2));
+        assert_eq!(meal.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(4));
+        let mut events = EventStore::new("qa".into());
+        events.push("mission_ended", 0, Json::obj().with("next", meal.clone()));
+        assert_eq!(next(&plan(&s, &w, &events, &a)).s("kind"), Some("enter_end"));
+        for key in ["allowPlace", "allowBreak", "freshWorld", "creditsRun"] {
+            assert_eq!(next(&go(&s, &w, a.clone().with(key, false))).s("kind"), Some("enter_end"));
+        }
+        for slot in [1, 2, 3] {
+            let mut missing = s.clone();
+            missing.inventory[slot] = None;
+            assert_eq!(next(&go(&missing, &w, a.clone())).s("kind"), Some("enter_end"));
+        }
+        s.inventory[4] = Some(Item::new("bread", 2));
+        assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("enter_end"));
+    }
+
     #[test]
     fn low_food_end_contact_still_yields_to_injury_and_a_second_threat() {
         let mut s = snapshot(&[("stone_axe", 1)]);
