@@ -246,6 +246,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
 #[derive(Default)]
 pub(super) struct Memory {
     lava: Totals,
+    old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
     glanced: Option<(BlockPos, u64)>,
     last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
@@ -382,6 +383,54 @@ fn lava_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) 
     local + 18. * (span + remaining - margin).clamp(0., 32.)
 }
 
+// A long surface loop can return after the local 64-step trail has
+// expired. Retain sparse, actual departure positions, never proposed
+// destinations. Nothing here can authorize a move or suppress a real bank.
+#[derive(Default)]
+struct Lanes {
+    points: VecDeque<(u64, BlockPos)>,
+}
+
+impl Lanes {
+    fn record(&mut self, tick: u64, p: BlockPos) {
+        if p.y < 48 || self.points.iter().any(|&(_, q)| p.dist_sqr(q) < 12 * 12) {
+            return;
+        }
+        if self.points.len() == 256 {
+            self.points.pop_front();
+        }
+        self.points.push_back((tick, p));
+    }
+
+    fn nearby(&mut self, tick: u64, p: BlockPos) -> Vec<BlockPos> {
+        if self.points.back().is_some_and(|&(t, _)| t > tick) {
+            self.points.clear();
+        }
+        if p.y < 48 || self.points.len() < 64 {
+            return Vec::new();
+        }
+        self.points.iter().rev().skip(24).filter_map(|&(t, q)| {
+            (tick.saturating_sub(t) >= 2400 && (p.y-q.y).abs() <= 16
+                && p.dist_sqr(q) <= 112 * 112).then_some(q)
+        }).collect()
+    }
+}
+
+// Penalize the next endpoint and a short projection along the same
+// bearing. A glancing departure can miss a stale track that a continued
+// straight run would cross. Use only the nearest old survey at each
+// distance so dense regions cannot accumulate an unbounded penalty.
+fn old_lane_cost(origin: BlockPos, end: BlockPos, old: &[BlockPos]) -> f64 {
+    if old.is_empty() { return 0.; }
+    let ahead = end.offset(2*(end.x-origin.x),0,2*(end.z-origin.z));
+    let (mut now,mut later) = (72*72,52*52);
+    for &p in old {
+        now = now.min(end.dist_sqr(p));
+        later = later.min(ahead.dist_sqr(p));
+    }
+    18. * (72. - (now as f64).sqrt()) + 8. * (52. - (later as f64).sqrt())
+}
+
 // Above the valleys, a safe descent brings more of the waterline into
 // survey range. Do not reward descending into a depression below it. This
 // only ranks frontier legs after direct observations and saved banks fail.
@@ -424,9 +473,15 @@ impl Speedcast {
             .retain(|e| e.hostile || e.targeting_me || e.fuse_lit || e.is_player);
         let planner = &mut self.survey.mining_frontier;
         if s.count("water_bucket") > 0 {
-            planner.scored_frontier(&terrain, w, heading, span, exit, Some(lava_coverage))
+            let old = self.survey.old_lanes.nearby(s.tick, s.feet());
+            let result = planner.scored_frontier(&terrain, w, heading, span, exit, Some(&|from,p,trail|
+                lava_coverage(from,p,trail) + old_lane_cost(from,p,&old)));
+            if result.is_some() {
+                self.survey.old_lanes.record(s.tick, s.feet());
+            }
+            result
         } else {
-            planner.scored_frontier(&terrain, w, heading, span, exit, Some(water_coverage))
+            planner.scored_frontier(&terrain, w, heading, span, exit, Some(&water_coverage))
         }
     }
 
@@ -1243,6 +1298,68 @@ mod tests {
             lava_coverage(origin, along, &trail),
             overlap(origin, along, &trail)
         );
+    }
+
+    #[test]
+    fn old_lava_tracks_are_thinned_bounded_and_never_renewed_by_circling() {
+        let mut history = Lanes::default();
+        for i in 0..300 {
+            let p = BlockPos::new(i*16,64,0);
+            history.record(i as u64, p);
+            history.record(i as u64, p.offset(5,0,3));
+            history.record(i as u64, p.offset(0,-34,0));
+        }
+        assert_eq!(history.points.len(),256);
+        let old = BlockPos::new(44*16,64,0);
+        assert_eq!(history.points.front().unwrap().1,old);
+        history.record(3000,old);
+        assert!(history.nearby(3001,old).contains(&old));
+        assert!(history.nearby(3001,old.offset(0,17,0)).is_empty());
+        assert!(history.nearby(3001,BlockPos::new(299*16,64,0)).is_empty());
+        assert!(history.nearby(1,old).is_empty() && history.points.is_empty());
+    }
+
+    #[test]
+    fn conventional_survey_leaves_a_long_loop_without_overriding_a_real_bank() {
+        for (dx,dz) in DIR {
+            let mut sim = prep();
+            let mut policy = Speedcast::default();
+            let origin = sim.snapshot().feet();
+            // The start of an old sweep is now 27 blocks away. Its next
+            // 130 stations pushed it far outside the short survey buffer.
+            let start = origin.offset(dx*27,0,dz*27);
+            for i in 0..=130 {
+                policy.survey.old_lanes.record(i as u64*60,start.offset(dx*i*16,0,dz*i*16));
+            }
+            sim.tick = 10_000;
+            let s = sim.snapshot();
+            let target = policy.mining_frontier(&s,&sim.world,0,16.,None).unwrap();
+            assert!(target.dist_sqr(start) > 38*38, "{target:?}");
+            assert!(policy.mining_frontier(&s,&sim.world,0,16.,Some(origin.up())).is_none());
+            pond(&mut sim.world,(dx,dz),22,"lava");
+            assert_eq!(policy.approach_bank(&s,&sim.world),Some(origin.offset(dx*21,0,dz*21)));
+        }
+    }
+
+    #[test]
+    fn preferred_fresh_region_never_authorizes_a_cliff_crossing() {
+        let mut sim = prep();
+        let mut policy = Speedcast::default();
+        for i in 0..100 {
+            policy.survey.old_lanes.record(i as u64,BlockPos::new(24+16*i,64,0));
+        }
+        sim.tick = 6000;
+        // The most attractive direction is west. Every approach across
+        // that trench requires a forbidden drop, bridge or long detour.
+        for z in -40..=40 {
+            for y in 55..64 {
+                for x in -8..=-2 {
+                    sim.world.set(BlockPos::new(x,y,z),"air");
+                }
+            }
+        }
+        let target = policy.mining_frontier(&sim.snapshot(),&sim.world,0,16.,None).unwrap();
+        assert!(target.x > -2, "{target:?}");
     }
 
     #[test]

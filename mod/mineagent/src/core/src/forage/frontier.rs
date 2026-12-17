@@ -543,7 +543,7 @@ mod tests {
                         for depth in 1..=5 {w.set(at(34,side).offset(0,-depth,0),"air");}
                     }
                 }
-                let target = f.scored_frontier(&s,&w,27,16.,None,Some(|_,_,_|0.)).unwrap();
+                let target = f.scored_frontier(&s,&w,27,16.,None,Some(&|_,_,_|0.)).unwrap();
                 let gain = (target.x-s.feet().x)*dx + (target.z-s.feet().z)*dz;
                 if cliff { assert!(gain < 2, "{target:?}"); }
                 else { assert!(gain >= 12, "{target:?}"); }
@@ -568,7 +568,7 @@ mod tests {
             s.pos=BlockPos::new(0,64,48).bottom_center();
             // Even a small positive coverage penalty must survive the
             // direction bonus. Fully fresh alternatives remain available.
-            let q=f.scored_frontier(&s,&w,0,16.,None,Some(|from,p,_|
+            let q=f.scored_frontier(&s,&w,0,16.,None,Some(&|from,p,_|
                 if (p.z-from.z).abs()<8 { 1. } else { 0. })).unwrap();
             assert!((q.z-48).abs()>=8 && sign*q.x>0,"{q:?}");
         }

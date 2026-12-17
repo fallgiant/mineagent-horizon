@@ -19,7 +19,7 @@ mod trees;
 pub(crate) use trees::canopy_matches;
 
 type Action = (String, Json);
-type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;
+type CoveragePenalty<'a> = &'a dyn Fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;
 
 #[derive(Default)]
 pub struct Forage {
@@ -843,7 +843,7 @@ impl Forage {
         heading: u32,
         span: f64,
         exit: Option<BlockPos>,
-        coverage: Option<CoveragePenalty>,
+        coverage: Option<CoveragePenalty<'_>>,
     ) -> Option<BlockPos> {
         let origin = s.feet();
         if !can_survey(s, w, exit) {
