@@ -215,26 +215,51 @@ pub(crate) fn danger(s: &Snapshot, w: &dyn BlockView) -> bool {
 }
 
 pub(crate) fn retreat_safe(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    if !m.breaks.is_empty()
+        || m.place.is_some()
+        || !edges(w, m.from).any(|step| step.to == m.to && step.kind == m.kind)
+    {
+        return false;
+    }
+    spacing(s, m, false)
+        || spacing(s, m, true)
+            && s.entities
+                .iter()
+                .any(|e| e.pos.distance_sqr(m.from.bottom_center()) < 36. && exposed(s, w, e))
+}
+
+fn spacing(s: &Snapshot, m: &Move, flank: bool) -> bool {
     let from = m.from.bottom_center();
     let to = m.to.bottom_center();
-    m.breaks.is_empty()
-        && m.place.is_none()
-        && edges(w, m.from).any(|step| step.to == m.to && step.kind == m.kind)
-        && s.entities
-            .iter()
-            .filter(|e| {
-                e.alive
-                    && e.pos.is_finite()
-                    && (e.hostile
-                        || e.fuse_lit
-                        || e.targeting_me
-                        || matches!(e.short_kind(), "piglin" | "piglin_brute"))
-            })
-            .all(|e| {
-                let d = to.distance_sqr(e.pos);
-                (d >= 16. * 16. || d >= from.distance_sqr(e.pos))
-                    && (d >= 36. || d > from.distance_sqr(e.pos))
-            })
+    s.entities
+        .iter()
+        .filter(|e| {
+            e.alive
+                && e.pos.is_finite()
+                && (e.hostile
+                    || e.fuse_lit
+                    || e.targeting_me
+                    || matches!(e.short_kind(), "piglin" | "piglin_brute"))
+        })
+        .all(|e| {
+            let d = to.distance_sqr(e.pos);
+            let old = from.distance_sqr(e.pos);
+            // Keep closing threats, brutes and other mobs under the usual
+            // rule. A flanking step can concede at most one block to an
+            // ordinary piglin outside the six-block danger zone.
+            if flank
+                && old >= 36.
+                && d >= 36.
+                && e.short_kind() == "piglin"
+                && !e.targeting_me
+                && s.attacker != Some(e.id)
+                && !e.fuse_lit
+                && m.to.y == m.from.y
+            {
+                return true;
+            }
+            (d >= 16. * 16. || d >= old) && (d >= 36. || d > old)
+        })
 }
 
 pub(crate) fn retreat(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
@@ -266,7 +291,7 @@ pub(crate) fn retreat(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
         }
         for step in edges(w, p) {
             let q = step.to;
-            if seen.contains(&q) || !retreat_safe(s, w, &step) {
+            if seen.contains(&q) || !spacing(s, &step, false) {
                 continue;
             }
             seen.insert(q);
@@ -285,5 +310,102 @@ pub(crate) fn retreat(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
             }
         }
     }
+    // Several piglins can surround a portal or a crimson forest clearing.
+    // Prefer the full strict retreat. If every direction loses distance to
+    // one of the outer ring, open space from the nearest piglin for one
+    // flat step and reconsider the live pack before moving any farther.
+    if result.is_none() && best < 36. {
+        for step in edges(w, s.feet()) {
+            let d = distance(step.to);
+            if d > best && spacing(s, &step, true) {
+                best = d;
+                result = Some(vec![step]);
+            }
+        }
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geom::Vec3,
+        sim::{GridWorld, Sim},
+        snapshot::EntityInfo,
+    };
+
+    fn surrounded() -> (Snapshot, GridWorld) {
+        let w = GridWorld::flat();
+        let mut s = Sim::new(w.clone(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.integrated = true;
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+        s.inventory[1] = Some(Item::new("bucket", 1));
+        s.inventory[2] = Some(Item::new("cooked_porkchop", 1));
+        s.inventory[38] = Some(Item::new("iron_chestplate", 1));
+        s.inventory[40] = Some(Item::new("shield", 1));
+        // Rounded relative bearings of the six piglins in a crimson forest.
+        for (id, (x, y, z)) in [
+            (0., 1., 5.),
+            (3.7, 3.28, -5.1),
+            (-4.6, 2., 6.2),
+            (-2.1, 4., -7.1),
+            (-10.4, 3., -3.3),
+            (-12.7, 3., 4.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.entities.push(EntityInfo {
+                id: id as i32 + 1,
+                kind: "piglin".into(),
+                hostile: true,
+                pos: s.pos.add(Vec3::new(x, y, z)),
+                alive: true,
+                height: 1.9,
+                width: 0.6,
+                ..Default::default()
+            });
+        }
+        (s, w)
+    }
+
+    #[test]
+    fn surrounded_scout_flanks_once_then_rechecks_live_piglins() {
+        let (mut s, mut w) = surrounded();
+        // Three sides of the pocket rise by one. Only the east step is level.
+        for (x, z) in [(-1, 0), (0, -1), (0, 1)] {
+            w.set(s.feet().offset(x, 0, z), "crimson_nylium");
+        }
+        assert!(edges(&w, s.feet()).all(|m| !spacing(&s, &m, false)));
+        let path = retreat(&s, &w).unwrap();
+        assert_eq!(path.len(), 1);
+        let m = &path[0];
+        assert_eq!(m.to, s.feet().offset(1, 0, 0));
+        assert!(retreat_safe(&s, &w, m));
+        s.entities[1].targeting_me = true;
+        assert!(!retreat_safe(&s, &w, m));
+        s.entities[1].targeting_me = false;
+        s.entities[1].kind = "piglin_brute".into();
+        assert!(!retreat_safe(&s, &w, m));
+        s.entities[1].kind = "piglin".into();
+        let old = s.entities[1].pos;
+        s.entities[1].pos = s.pos.add(Vec3::new(5., 0., -4.));
+        assert!(!retreat_safe(&s, &w, m));
+        s.entities[1].pos = old;
+        w.set(m.to.down(), "lava");
+        assert!(!retreat_safe(&s, &w, m));
+    }
+
+    #[test]
+    fn keep_direct_retreat_when_it_is_available() {
+        let (mut s, w) = surrounded();
+        s.entities.truncate(1);
+        let path = retreat(&s, &w).unwrap();
+        assert!(path.len() > 1);
+        assert!(path.iter().all(|m| spacing(&s, m, false)));
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        assert!(retreat(&s, &w).is_none());
+    }
 }
