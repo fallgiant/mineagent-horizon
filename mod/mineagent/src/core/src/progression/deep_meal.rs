@@ -179,6 +179,19 @@ fn equipped_except_hunger(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
     }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
 }
 
+// Cooking while searching for a replacement probe does not authorize
+// digging. Check the same gear, danger, inventory and return-wear budget
+// without requiring the full stomach this batch is intended to restore.
+pub(super) fn hungry_bank(s: &Snapshot, w: &dyn BlockView) -> bool {
+    (15..18).contains(&s.food)
+        && s.health >= 20.
+        && s.damage_taken == 0.
+        && s.feet().y >= 48
+        && equipped_except_hunger(s, 0, 0)
+        && reserve(s) == 0
+        && !mine_cover(w, s.feet())
+}
+
 pub(super) fn before_probe(s: &Snapshot, w: &dyn BlockView, next: &Json, args: &Json) -> bool {
     args.b("creditsRun") == Some(true)
         && args.b("prepareDeepMeal") == Some(true)

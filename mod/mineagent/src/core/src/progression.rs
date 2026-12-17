@@ -1562,7 +1562,16 @@ impl<'a> Survey<'a> {
         // the private furnace or its fuel inside the same threat radius
         // that would prevent us recovering an interrupted meal.
         let surface_probe = deep && !descending && args.b("prepareSurfaceProbe") == Some(true);
-        if surface_probe && s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+        // During relocation, raw food can clear the travel threshold but
+        // eating it one at a time never funds the next descent. Cook a full
+        // two-steak load here, with an existing furnace and carried fuel.
+        let relocating = self.fast_credits && !self.survey_lakes && self.tier >= 4
+            && args.b("conventionalSurvey") == Some(true) && args.get("lakeSearchLegs").is_none()
+            && args.b("explore") != Some(false) && next.s("kind") == Some("scout")
+            && next.get("lookFor") == Some(&Json::from(vec!["obsidian", "lava"]))
+            && s.count("shield") > 0 && (s.count("beef") >= 2 || s.count("porkchop") >= 2)
+            && deep_meal::hungry_bank(s, self.world);
+        if (surface_probe || relocating) && s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
             && e.pos.distance_sqr(s.pos) <= 256.)
         {
             return None;
@@ -1575,7 +1584,7 @@ impl<'a> Survey<'a> {
             && s.integrated && !s.creative && !s.dead && !s.gliding && s.vehicle_id.is_none()
             && s.damage_taken == 0. && args.b("creditsRun") == Some(true)
             && !s.entities.iter().any(|e| e.short_kind() == "player");
-        if !(deep || final_meal || next.s("kind") == Some("enter_portal")
+        if !(deep || relocating || final_meal || next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
             || s.using_item || s.health < 16. || s.food <= 14
@@ -1615,7 +1624,7 @@ impl<'a> Survey<'a> {
         // The loaded diamond pick already covers the entire shaft and
         // return. An independent iron pick can cover incidental surface
         // work instead of reserving the last two planks for handles.
-        let spare_pick = surface_probe && ore == 0 && s.count("crafting_table") > 0
+        let spare_pick = (surface_probe || relocating) && ore == 0 && s.count("crafting_table") > 0
             && s.inventory.iter().take(36).flatten().any(|it| it.short()=="iron_pickaxe"
                 && it.count==1 && it.durability_left().is_some_and(|left|left>=96));
         let fuel = self.stock.iter().filter_map(|(id, &n)| {
@@ -1639,7 +1648,8 @@ impl<'a> Survey<'a> {
             let value = food_value(cooked)?.0;
             let missing = if final_meal { target - ready } else { (target - ready).div_ceil(value) };
             let count = stock(raw).min(capacity).min(missing);
-            (count > 0 && (!deep || ready + count * value >= target))
+            (count > 0 && (!deep || ready + count * value >= target)
+                && (!relocating || count == 2 && value == 8))
                 .then_some((raw, cooked, count, value))
         }).max_by_key(|&(_, _, n, value)| (n * value, value));
         // A long survey can reach the next meal stop under mob pressure.
@@ -1689,6 +1699,12 @@ impl<'a> Survey<'a> {
             return self.bank_meal_timber(events);
         };
         let (raw, cooked, mut count, value) = batch(capacity)?;
+        if relocating && (!s.inventory.iter().take(36).flatten().any(|it| it.short() == raw && it.count >= count)
+            || !workshop::burn_ticks(&fuel).is_some_and(|ticks| s.inventory.iter().take(36).flatten()
+                .any(|it| it.id == fuel && it.count.saturating_mul(ticks) >= count * 200)))
+        {
+            return None;
+        }
         // A pair of six-point meals clears departure but loses the probe
         // reserve after just one bite. Finish one extra in this same load
         // when a bite of the new food would otherwise strand us. Never
@@ -5758,6 +5774,60 @@ mod tests {
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
             .with("creditsRun",true).with("surveyLakes",false);
         (s,GridWorld::flat(),a)
+    }
+
+    #[test]
+    fn relocation_cooks_two_steaks_before_eating_raw_and_never_chases_fuel() {
+        let (mut s, w, args) = deep_armor_kit();
+        s.inventory[5] = Some(Item::new("beef", 2));
+        s.inventory[11] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[12] = Some(Item::new("mutton", 2));
+        s.inventory[13] = Some(Item::new("cherry_log", 2));
+        s.inventory[8] = Some(Item::new("cherry_planks", 2));
+        s.inventory[36] = Some(Item::new("iron_boots", 1));
+        s.inventory[39] = Some(Item::new("iron_helmet", 1));
+        for slot in 14..34 { s.inventory[slot] = Some(Item::new("cobblestone", 64)); }
+        let a = args.with("conventionalSurvey", true);
+        for hunger in [15,16,17] {
+            s.food = hunger;
+            let result = go(&s, &w, a.clone());
+            let meal = next(&result);
+            assert_eq!(meal.b("portalMeal"), Some(true), "{result}");
+            let job = meal.get("arguments").unwrap();
+            assert_eq!(job.s("fuel"), Some("minecraft:cherry_planks"));
+            assert_eq!(job.s("output"), Some("minecraft:cooked_beef"));
+            assert_eq!(job.i("count"), Some(2));
+            assert_eq!(job.b("cleanupAfter"), Some(true));
+            let mut events = EventStore::new("qa".into());
+            events.push("mission_ended", 0, Json::obj().with("next", meal.clone()));
+            let retry = plan(&s, &w, &events, &a);
+            assert_eq!(next(&retry).s("kind"), Some("scout"), "{retry}");
+        }
+        for case in ["full", "low_fuel", "wear", "threat", "emergency", "site", "fuel_split", "disabled"] {
+            let (mut player, mut world, mut options) = (s.clone(), w.clone(), a.clone());
+            match case {
+                "full" => player.inventory[34] = Some(Item::new("dirt", 1)),
+                "low_fuel" => player.inventory[8] = Some(Item::new("cherry_planks", 1)),
+                "wear" => player.inventory[0] = None,
+                "threat" => player.entities.push(EntityInfo {
+                    hostile:true, alive:true, pos:Vec3::new(15.5,64.,0.5), ..Default::default()
+                }),
+                "emergency" => player.food = 14,
+                "site" => world.limit = 0,
+                "fuel_split" => {
+                    player.inventory[8] = Some(Item::new("cherry_planks", 1));
+                    player.inventory[15] = player.inventory[8].clone();
+                }
+                _ => options.set("conventionalSurvey", false),
+            }
+            let refused = go(&player, &world, options);
+            assert_ne!(next(&refused).b("portalMeal"), Some(true), "{case}: {refused}");
+            if matches!(case, "emergency" | "site" | "threat") {
+                player.food = 14;
+                let emergency = go(&player, &world, a.clone());
+                assert_eq!(next(&emergency).s("kind"), Some("eat"), "{case}: {emergency}");
+            }
+        }
     }
 
     #[test]
