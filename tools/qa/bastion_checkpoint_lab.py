@@ -35,6 +35,10 @@ def report(event, **values):
     emit(event, supplied=True, creditsEligible=False, **values)
 
 
+class GoldExhausted(RuntimeError):
+    """Only raised when every supplied ingot bought a confirmed reward."""
+
+
 def score(case, gold, seconds, rows, target=1):
     """Independently reconcile all observed rewards including converted pearls."""
     check(rows and rows[0]["event"] == "start" and rows[-1]["event"] == "result",
@@ -78,8 +82,8 @@ def score(case, gold, seconds, rows, target=1):
           and all(sample.get(k, 0) + (eye if k == "ender_pearl" else 0) == loot[k] for k in REWARDS)
           and result["completed"] == bool(eye) and result["outcome"] == ("eye" if eye else "rng_miss"),
           "Unverified loot, unspent gold, or incomplete crafting")
-    if target > 1:
-        check(eye == target, ("Insufficient pearls", loot["ender_pearl"], len(offers)))
+    if target > 1 and eye != target:
+        raise GoldExhausted(("Insufficient pearls", loot["ender_pearl"], len(offers)))
     return dict(case=case, firstOfferSeconds=offers[0], seconds=result["seconds"],
                 spent=len(offers), pickups=dict(loot), eye=bool(eye), crafted=eye)
 
@@ -145,6 +149,28 @@ class Arrival(BastionVariant):
 
 class PearlStock(Arrival):
     eye_target = 12
+
+    def fight(self, seconds):
+        try:
+            super().fight(seconds)
+        except Exception as error:
+            sample = next((r for r in reversed(self.rows) if r["event"] == "sample"), {})
+            receipts = [r["loot"] for r in self.rows if r["event"] == "receipt"]
+            paid = sum(r["event"] == "offer" for r in self.rows)
+            if isinstance(error, GoldExhausted):
+                reason = "rng_miss"
+            elif self.result == "route_failed" or not paid:
+                reason = "approach_unverified"
+            elif paid != len(receipts):
+                reason = "missing_receipt"
+            elif sample.get("freeSlots") == 0:
+                reason = "full_inventory"
+            else:
+                reason = "controller_or_verification"
+            report("stock_failure", case=self.case, reason=reason, paid=paid,
+                   receipts=len(receipts), pearls=sum(r.get("ender_pearl", 0) for r in receipts),
+                   freeSlots=sample.get("freeSlots"), error=str(error))
+            raise
 
 
 def run(version, cases, gold, seconds, require_eye, cancelled):

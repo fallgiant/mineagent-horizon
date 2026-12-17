@@ -68,6 +68,23 @@ class StockTests(unittest.TestCase):
                 command.assert_called_with("execute if score @s eyeproof matches 12",lab.NETHER,"Test passed")
                 log.assert_called_once_with("verified_eyes",case="bridge",crafted=12,pearls=12,goldSpent=3)
 
+    def test_exhausted_gold_is_distinct_from_unfinished_controller(self):
+        rolls=[{"ender_pearl":3}]*3
+        with self.assertRaises(lab.GoldExhausted):
+            lab.score("bridge",3,1500,stock_trace(rolls,3),12)
+        with self.assertRaises(RuntimeError) as ctx:
+            lab.score("bridge",128,1500,stock_trace(rolls),12)
+        self.assertNotIsInstance(ctx.exception,lab.GoldExhausted)
+        with patch("nether_field.INSTANCE", lab.LAB), patch.object(lab,"report") as log:
+            for error,reason in [(lab.GoldExhausted(),"rng_miss"),(RuntimeError(),"full_inventory")]:
+                trial=lab.PearlStock("test","bridge",3,None,lambda:False)
+                trial.rows=stock_trace(rolls,3)
+                trial.rows[-2]["freeSlots"]=0
+                with patch.object(lab.Arrival,"fight",side_effect=error), self.assertRaises(RuntimeError):
+                    trial.fight(1500)
+                self.assertEqual(log.call_args.kwargs["reason"],reason)
+                self.assertEqual(log.call_args.kwargs["pearls"],9)
+
     def test_bounds_before_launch(self):
         with patch.object(lab.mq,"INSTANCE",lab.LAB), patch.object(lab.course,"private_display") as display:
             for gold,seconds,strict,trial in [(129,600,True,lab.PearlStock),(128,1501,True,lab.PearlStock),
