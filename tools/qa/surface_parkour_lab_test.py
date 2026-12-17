@@ -9,7 +9,7 @@ def trace(case):
     frames = []
     for i in range(49):
         x = .5+i*.25
-        z = max(0., min(x*1.1, 6., (13-x)*1.1)) if case == "deep" else 0.
+        z = max(0., min((x-.5)*1.1, 6., (14-x)*1.1)) if case == "deep" else 0.
         h = 0.
         if case == "shallow":
             h = max(0., 1.-((x-7.)/1.65)**2)
