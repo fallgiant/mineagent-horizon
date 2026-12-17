@@ -1,0 +1,14 @@
+{"seconds":4.56,"health":20.0,"observedTick":63,"strategy":"recover_footing","steps":0,"offset":[0,0,0],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":5.97,"health":20.0,"observedTick":93,"strategy":"no_dry_forage_route","steps":0,"offset":[-1,0,0],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":7.43,"health":20.0,"observedTick":122,"strategy":"cut_return_step","steps":0,"offset":[-1,0,0],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":10.22,"health":20.0,"observedTick":177,"strategy":"no_dry_forage_route","steps":0,"offset":[-1,1,1],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":13.32,"health":20.0,"observedTick":238,"strategy":"no_dry_forage_route","steps":0,"offset":[-1,1,1],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":14.99,"health":20.0,"observedTick":272,"strategy":"no_dry_forage_route","steps":0,"offset":[-1,1,1],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":16.52,"health":20.0,"observedTick":303,"strategy":"cut_return_step","steps":0,"offset":[-1,1,1],"replans":0,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":18.16,"health":20.0,"observedTick":336,"strategy":"surface_forage","steps":0,"offset":[-1,2,2],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":22.73,"health":20.0,"observedTick":428,"strategy":"surface_forage","steps":0,"offset":[14,1,11],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":25.74,"health":20.0,"observedTick":487,"strategy":"surface_forage","steps":0,"offset":[28,0,10],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":31.14,"health":20.0,"observedTick":596,"strategy":"surface_forage","steps":0,"offset":[39,2,-2],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":35.32,"health":20.0,"observedTick":679,"strategy":"surface_forage","steps":0,"offset":[51,-2,7],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":39.45,"health":20.0,"observedTick":761,"strategy":"surface_forage","steps":0,"offset":[68,-4,4],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
+{"seconds":43.59,"health":20.0,"observedTick":845,"strategy":"surface_forage","steps":0,"offset":[83,-11,3],"replans":1,"version":"native-7ec3f5b-ac81cbaaeeb2","resumed":true,"creditsEligible":false}
