@@ -173,6 +173,9 @@ impl Rim {
         if direct < 9 {
             self.donor_fan(s, w, shores, &mut supply);
         }
+        if supply.len() < 9 {
+            self.wide_donors(s, w, &mut supply);
+        }
         let fan_donors = supply.len() - direct;
         trim.sort_by_key(|(q, _)| q.dist_sqr(start));
         // A narrow pool can still fund all ten pours. After the plug is
@@ -192,6 +195,63 @@ impl Rim {
             fan_donors,
             trim,
         }).ok_or("supplyRays")
+    }
+
+    // On a widening lake the normal side paths enter lava immediately.
+    // Travel along the dry front row before turning onto a parallel shore.
+    // Never detour around an unknown cell or a blocked walk on a narrow lake.
+    fn wide_donors(self, s: &Snapshot, w: &dyn BlockView, supply: &mut Vec<(BlockPos, BlockPos)>) {
+        let mut preview = s.clone();
+        for (edge, sign) in [(4, 1), (-1, -1)] {
+            if !source(w, self.p(edge, 0, 1), false) || !self.dry(w, edge, -1) {
+                continue;
+            }
+            for shift in 1..=2 {
+                let x = edge + shift * sign;
+                if !self.dry(w, x, -1) {
+                    break;
+                }
+                for z in 0..=4 {
+                    if !self.dry(w, x, z) {
+                        break;
+                    }
+                    if z == 0 {
+                        continue;
+                    }
+                    let stand = self.p(x, 1, z);
+                    preview.pos = stand.bottom_center();
+                    // The two central cells on row 1 become water stops.
+                    // Keep rays parallel there. Farther out a diagonal
+                    // scoop may reach the next row before the shore turns.
+                    for (depth, advance) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+                        if z == 1 && advance != 0 {
+                            continue;
+                        }
+                        let q = self.p(x - sign * depth, 0, z + advance);
+                        if !supply.iter().any(|&(_, p)| p == q)
+                            && source(w, q, false) && air(w, q.up()) && can_collect(&preview, w, q)
+                        {
+                            supply.push((stand, q));
+                            if supply.len() >= 12 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn bank_xz(self, q: BlockPos) -> (i32, i32) {
+        let (a, b) = self.inward;
+        let (dx, dz) = (q.x - self.origin.x, q.z - self.origin.z);
+        (b * dx - a * dz, a * dx + b * dz)
+    }
+
+    fn connected(self, w: &dyn BlockView, x: i32, z: i32) -> bool {
+        let turn = if x < 0 { x..=-1 } else { 4..=x };
+        turn.into_iter().all(|a| self.dry(w, a, -1))
+            && (0..=z).all(|row| self.dry(w, x, row))
     }
 
     // A bend or boulder can end a walkable shore before its last reachable
@@ -245,6 +305,7 @@ fn plant(w: &dyn BlockView, p: BlockPos) -> Option<&'static str> {
     match b.id.as_str() {
         "short_grass" => Some("short_grass"),
         "fern" => Some("fern"),
+        "leaf_litter" => Some("leaf_litter"),
         _ => None,
     }
 }
@@ -365,8 +426,10 @@ impl Plan {
 
     fn donors_intact(&self, w: &dyn BlockView) -> bool {
         self.supply.iter().all(|&(stand, q)| {
+            let (x, z) = self.rim.bank_xz(stand);
             source(w, q, false) && air(w, q.up()) && bank(w, stand.down())
                 && transit(w, stand) && air(w, stand.up())
+                && (matches!(x, -1 | 4) || self.rim.connected(w, x, z))
         })
     }
 
@@ -423,9 +486,32 @@ fn inspect_bank(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Result<Pl
     kit(s, before_fill).ok_or(if !eligible(s) { "ineligible" } else { "supplies" })?;
     let f = s.feet();
     let mut candidates = Vec::new();
+    collect_rims(w, f, -1, &mut candidates);
+    // A bucket fill can leave the player one step above the lake. Only
+    // rescan on a real downhill lip and only if no level rim was found.
+    // inspect() proves an edit-free walk from the original player position.
+    if candidates.is_empty() && DIR.into_iter().any(|(x, z)| {
+        let p = f.offset(x, -1, z);
+        transit(w, p) && air(w, p.up()) && bank(w, p.down())
+    }) {
+        collect_rims(w, f, -2, &mut candidates);
+    }
+    candidates.sort_by_key(|k| k.0);
+    let mut rejection = "noRim";
+    for (_, r) in candidates.into_iter().take(12) {
+        match r.inspect(s, w) {
+            Ok(p) => return Ok(p),
+            Err(reason) if rejection == "noRim" => rejection = reason,
+            Err(_) => {}
+        }
+    }
+    Err(rejection)
+}
+
+fn collect_rims(w: &dyn BlockView, f: BlockPos, dy: i32, candidates: &mut Vec<(i64, Rim)>) {
     for dx in -5..=5 {
         for dz in -5..=5 {
-            let water = f.offset(dx, -1, dz);
+            let water = f.offset(dx, dy, dz);
             if !source(w, water, false) {
                 continue;
             }
@@ -444,16 +530,6 @@ fn inspect_bank(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Result<Pl
             }
         }
     }
-    candidates.sort_by_key(|k| k.0);
-    let mut rejection = "noRim";
-    for (_, r) in candidates.into_iter().take(12) {
-        match r.inspect(s, w) {
-            Ok(p) => return Ok(p),
-            Err(reason) if rejection == "noRim" => rejection = reason,
-            Err(_) => {}
-        }
-    }
-    Err(rejection)
 }
 pub(super) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     preview(s, w).ok()
@@ -944,7 +1020,18 @@ impl Run {
             if s.tick - self.progress > 100 {
                 return None;
             }
-            let aim = q.bottom_center().add(Vec3::new(0., 0.35, 0.));
+            // Litter can occupy a single rotated quadrant, only one pixel
+            // tall. The actual crosshair must still confirm this exact cell.
+            let aim = if id == "leaf_litter" {
+                let i = s.tick / 2;
+                q.bottom_center().add(Vec3::new(
+                    if i & 1 == 0 { -0.25 } else { 0.25 },
+                    0.03,
+                    if i & 2 == 0 { -0.25 } else { 0.25 },
+                ))
+            } else {
+                q.bottom_center().add(Vec3::new(0., 0.35, 0.))
+            };
             return Some((
                 "player.look".into(),
                 Json::obj()
@@ -978,10 +1065,7 @@ impl Run {
     // Local coordinates relative to the chosen rim. A shorter approach can
     // only use the already inspected flat bank on this same side.
     fn bank_xz(&self, q: BlockPos) -> (i32, i32) {
-        let r = self.plan.rim;
-        let (a, b) = r.inward;
-        let (dx, dz) = (q.x - r.origin.x, q.z - r.origin.z);
-        (b * dx - a * dz, a * dx + b * dz)
+        self.plan.rim.bank_xz(q)
     }
 
     // The last floor needs two filled buckets before taking the water
@@ -1025,7 +1109,7 @@ impl Run {
             for &(original, q) in &self.plan.supply {
                 let (a, b) = self.bank_xz(original);
                 if !source(w, q, false) || !air(w, q.up())
-                    || !(-1..=b).all(|n| r.dry(w, a, n))
+                    || !r.connected(w, a, b)
                     || !can_collect(&preview, w, q)
                 {
                     continue;
@@ -1058,7 +1142,7 @@ impl Run {
         let (here_x, here_z) = self.bank_xz(s.feet());
         for &(stand, q) in &self.plan.supply {
             let (x, z) = self.bank_xz(stand);
-            if self.plan.fan_donors > 0 && !(-1..=z).all(|row| self.plan.rim.dry(w, x, row)) {
+            if self.plan.fan_donors > 0 && !self.plan.rim.connected(w, x, z) {
                 continue;
             }
             if !source(w, q, false)
@@ -1288,7 +1372,7 @@ impl Run {
             return None;
         }
         let (x, z) = self.bank_xz(s.feet());
-        if !matches!(x, -1 | 4) || z < 0 {
+        if !matches!(x, -3..=-1 | 4..=6) || z < 0 {
             return None;
         }
         let (stand, extra) = self.scoop(s, w)?;
@@ -1880,6 +1964,69 @@ mod tests {
         }
         sim.world.set(r.p(3, 0, 3), "stone");
         (r, sim)
+    }
+
+    #[test]
+    fn raised_fill_step_reaches_a_widening_lake_on_rotated_dry_banks() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            // One step above a wooded shore. Both usual banks become
+            // sources at row one and widen again at different depths.
+            sim.world.set(r.p(6, 1, -3), "grass_block");
+            sim.pos = r.p(6, 2, -3).bottom_center();
+            for (z, lo, hi) in [(1, -1, 4), (2, -1, 5), (3, -2, 7), (4, -2, 8)] {
+                for x in lo..=hi {
+                    sim.world.set(r.p(x, 0, z), "lava");
+                }
+            }
+            for (x, z) in [(-1, -1), (-2, -1), (-2, 1)] {
+                sim.world.set(r.p(x, 1, z), "leaf_litter");
+            }
+            sim.world.set(r.p(-3, 1, 2), "short_grass");
+            let mut run = launch(&sim);
+            assert_eq!(run.plan.rim.origin, r.origin);
+            assert!(run.plan.supply.len() >= 9);
+            assert!(run.plan.trim.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            for &(stand, q) in &run.plan.supply {
+                let (x, z) = run.bank_xz(stand);
+                assert!(matches!(x, -3..=-2 | 5..=6) && r.connected(&sim.world, x, z));
+                assert!(seen.insert(q));
+                assert!(![r.p(1, 0, 1), r.p(2, 0, 1)].contains(&q));
+                sim.pos = stand.bottom_center();
+                assert!(can_collect(&snapshot(&sim), &sim.world, q));
+            }
+            // Lava has consumed the outside turn. A distant dry
+            // destination and a currently valid ray no longer suffice.
+            let (stand, q) = run.plan.supply[0];
+            sim.pos = stand.bottom_center();
+            run.plan.supply = vec![(stand, q)];
+            let edge = if run.bank_xz(stand).0 < 0 { -1 } else { 4 };
+            sim.world.set(r.p(edge, 0, -1), "lava");
+            assert!(!run.plan.donors_intact(&sim.world));
+            assert!(run.scoop(&snapshot(&sim), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn low_litter_needs_an_exact_pick_and_a_receipt_before_casting() {
+        let (r, mut sim) = fixture((0, 1));
+        let q = r.p(1, 1, -1);
+        sim.world.set(q, "leaf_litter");
+        let mut run = launch(&sim);
+        assert_eq!(run.plan.trim, [(q, "leaf_litter")]);
+        let mut s = snapshot(&sim);
+        s.selected = 1;
+        s.crosshair = Some(Crosshair::Block { pos: q.down(), face: [0, 1, 0] });
+        let (cmd, aim) = run.next(&s, &sim.world).unwrap();
+        assert_eq!(cmd, "player.look");
+        assert!(aim.f("y").unwrap() < q.y as f64 + 0.0625);
+        s.crosshair = Some(Crosshair::Block { pos: q, face: [0, 1, 0] });
+        assert_eq!(run.next(&s, &sim.world), Some(("edge.trim".into(), xyz(q).with("expected", "leaf_litter"))));
+        s.tick += 1;
+        assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+        sim.world.set(q, "sweet_berry_bush");
+        assert!(run.next(&s, &sim.world).is_none());
     }
 
     #[test]

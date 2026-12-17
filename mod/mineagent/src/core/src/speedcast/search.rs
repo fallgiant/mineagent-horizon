@@ -126,7 +126,7 @@ fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> Op
         if !b.is_air() {
             // The edge planner alone can validate a tiny vegetation trim.
             // The walk itself must remain safe without any terrain edits.
-            if !matches!(b.id.as_str(), "short_grass" | "fern")
+            if !matches!(b.id.as_str(), "short_grass" | "fern" | "leaf_litter")
                 || !b.passable() || b.unsafe_floor || b.fluid != Fluid::None
             {
                 return None;
@@ -2556,7 +2556,7 @@ mod tests {
         let cover = |w: &GridWorld| clean_bank(&s, w, at, (0, -1));
         assert_eq!(cover(&sim.world), Some(Cover::Clear));
         for p in [at, rear] {
-            for id in ["fern", "short_grass"] {
+            for id in ["fern", "short_grass", "leaf_litter"] {
                 sim.world.set(p, id);
                 assert_eq!(cover(&sim.world), Some(Cover::EdgeOnly));
                 assert_eq!(checked_leg(&s, &sim.world, rear, Shore::Rear), Some(rear));

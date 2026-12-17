@@ -1682,7 +1682,7 @@ impl Brain {
                 && (if tool == "edge.grade" { c.speedcast.grading(p, expected) } else { c.speedcast.compact_active() })
                 && s.held().is_some_and(|i| match (tool, expected) {
                     ("edge.grade", "dirt" | "grass_block" | "coarse_dirt") => i.short() == "cobblestone",
-                    ("edge.trim", "short_grass" | "fern") => i.short() == "cobblestone",
+                    ("edge.trim", "short_grass" | "fern" | "leaf_litter") => i.short() == "cobblestone",
                     ("edge.break", "dirt") => i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"),
                     ("edge.break", "cobblestone") => matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
                         && i.durability_left().is_some_and(|n| n > 0),
