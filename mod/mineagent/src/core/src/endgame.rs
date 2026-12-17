@@ -3497,7 +3497,10 @@ impl Endgame {
                 }
             }
         }
-        seen.sort_unstable();
+        // A farther patch on a hall just walked is a fallback, even when
+        // no explicit survey ran there. Portal cues still outrank all floors.
+        seen.sort_by_cached_key(|&(priority,d,q)|
+            (priority,priority!=0 && self.gallery.walked_near(q),d,q));
         self.gallery.limited = false;
         if self.sight_corridor && self.roof_edge.is_none()
             && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
@@ -3560,7 +3563,9 @@ impl Endgame {
         let mut deferred = Vec::new();
         for _ in 0..6 {
             if self.gallery.limited { break; }
-            let Some(i)=self.room_branches.iter().rposition(|p|p.dist_sqr(f)<=18*18) else {break;};
+            let Some((i,_))=self.room_branches.iter().enumerate().rev()
+                .filter(|(_,p)|p.dist_sqr(f)<=18*18)
+                .min_by_key(|&(_,p)|self.gallery.walked_near(*p)) else {break;};
             let q=self.room_branches.remove(i);
             if Self::room_cue(w, q) != Some(1) {
                 continue;

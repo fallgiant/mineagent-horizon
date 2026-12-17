@@ -87,6 +87,7 @@ const HISTORY_LIMIT: usize = BASE_SEARCH + REGION_LIMIT * REGION_CREDIT;
 #[derive(Default)]
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
+    walked: std::collections::VecDeque<BlockPos>,
     surveyed: Vec<BlockPos>,
     regions: Vec<BlockPos>,
     returning: Option<(BlockPos, u64)>,
@@ -132,6 +133,17 @@ impl Trail {
             .any(|q| p.y == q.y && p.dist_sqr(*q) < 9)
     }
 
+    // A ten-block walk through a hall usually produces a survey only at
+    // its ends. The middle remains a legal return path, but it is a poor
+    // first choice when a visibly fresh branch is also reachable. Never
+    // let one floor discredit a gallery directly above or below it.
+    pub(super) fn walked_near(&self, p: BlockPos) -> bool {
+        self.walked
+            .iter()
+            .rev()
+            .any(|q| q.y == p.y && q.dist_sqr(p) <= 4)
+    }
+
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("treads", self.floors.len())
@@ -175,6 +187,13 @@ impl Trail {
         {
             return;
         }
+        // Retain actual contacts independently of the loop-erased return
+        // path. This memory ranks choices only. It cannot authorize a walk,
+        // suppress a portal cue, or grant more exploration budget.
+        if self.walked.len() >= HISTORY_LIMIT {
+            self.walked.pop_front();
+        }
+        self.walked.push_back(f);
         // Erase loops only on a confirmed arrival. A route request may be
         // cut short by a closing door, a moving mob or a combat interruption.
         if let Some(i) = self.floors.iter().position(|&p| p == f) {
@@ -827,6 +846,61 @@ mod tests {
     }
 
     #[test]
+    fn walk_through_a_hall_prefers_an_unseen_turn_even_after_loop_erasure() {
+        let f = BlockPos::new(0, 64, 0);
+        for (x, z) in [(1, 0), (-1, 0), (0, -1), (0, 1)] {
+            for outcome in ["fresh", "blocked", "portal"] {
+                let mut policy = Endgame {
+                    sight_corridor: true,
+                    ..Default::default()
+                };
+                let mut s = Snapshot {
+                    on_ground: true,
+                    ..Default::default()
+                };
+                let mut w = GridWorld::flat();
+                let hall = |i| f.offset(i * x, 0, i * z);
+                let turn = f.offset(-5 * z, 0, 5 * x);
+                for i in 0..=10 {
+                    w.set(hall(i).down(), "stone_bricks");
+                }
+                w.set(turn.down(), "stone_bricks");
+                for i in (0..=10).chain((0..10).rev()) {
+                    s.pos = hall(i).bottom_center();
+                    policy.gallery.observe(&s, &w);
+                }
+                assert_eq!(policy.gallery.floors, vec![f]);
+                assert!(policy.gallery.walked_near(hall(9)));
+                assert!(!policy.gallery.walked_near(hall(9).down()));
+                assert!(!policy.gallery.known(hall(9)));
+                if outcome == "blocked" {
+                    w.set(turn.down(), "lava");
+                } else if outcome == "portal" {
+                    w.set(hall(9).down(), "end_portal_frame");
+                }
+                let (tool, args) = policy.sight_room(&s, &w, false).unwrap();
+                assert_eq!(tool, "baritone.goto");
+                let target = BlockPos::new(
+                    args.i("x").unwrap() as i32,
+                    args.i("y").unwrap() as i32,
+                    args.i("z").unwrap() as i32,
+                );
+                assert_eq!(
+                    target,
+                    match outcome {
+                        "fresh" => turn,
+                        "blocked" => hall(10),
+                        _ => hall(9),
+                    },
+                    "{outcome}"
+                );
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+            }
+        }
+    }
+
+    #[test]
     fn survey_memory_outlives_the_shared_queue_but_not_on_other_floors() {
         let mut trail = Trail::default();
         let first = BlockPos::new(0, 64, 0);
@@ -884,6 +958,8 @@ mod tests {
         }
         assert_eq!(trail.surveyed.len(), HISTORY_LIMIT);
         assert_eq!(trail.floors.len(), HISTORY_LIMIT);
+        assert_eq!(trail.walked.len(), HISTORY_LIMIT);
+        assert!(!trail.walked_near(BlockPos::new(0, 64, 0)));
         assert_eq!(trail.floors[0], BlockPos::new(5, 64, 0));
     }
 
