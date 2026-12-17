@@ -614,7 +614,8 @@ impl Campaign {
             .with("steps", self.steps)
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
-            .with("deepLakeLegs", self.deep_lake.legs)
+            .with("deepLakeLegs", self.deep_lake.total_legs())
+            .with("deepLakeRelocated", self.deep_lake.relocated())
             .with("conventionalBankMisses", self.deep_lake.misses())
             .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
             .with("lakeStalls", self.lake_recovery.retries)
@@ -1955,7 +1956,7 @@ impl Brain {
         let returning = c.reserve_return(s, &stage);
         // Preserve explicit survey limits before the surface search budget
         // is folded into surveyLakes. A full surface pass can expire while
-        // the single conventional deep route remains available.
+        // a conventional deep route remains available.
         let prepare = credits && c.deep_lake.untried() && stage.b("surveyLakes") != Some(false)
             && stage.b("explore") != Some(false)
             && (stage.i("lakeSearchLegs").is_none() || c.survey_budget_available(&stage));
@@ -3329,7 +3330,7 @@ impl Brain {
         if strategy == "survey_bank" && fresh_scout && ids.contains(&"lava") && !seek_lake
             && s.count("water_bucket") > 0 && !buried(w, origin)
         {
-            c.deep_lake.missed_bank(origin);
+            c.deep_lake.survey(s, w, stage);
         }
         // Digging back to daylight isn't a failed survey of a lake.
         if seek_lake && !c.charge_lake_leg(s, stage, ids.as_slice() == ["lava"], strategy, &goal) {

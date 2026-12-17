@@ -1,4 +1,4 @@
-//! One bounded probe from an existing mine or a spent surface search. Try the deep aquifer
+//! Bounded probes from an existing mine or a spent surface search. Try the deep aquifer
 //! horizon if we already have the tool and water for conventional cooling.
 use super::{BlockPos, BlockView, Json, Snapshot, return_path::ReturnPath};
 use crate::{
@@ -13,6 +13,11 @@ const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 // Twelve distinct conventional surveys cover at least a dozen different
 // banks. Do not charge retries from one cell or the optional speedcast legs.
 const MISSES: usize = 12;
+// At most one replacement per stage. Require both distance and activity:
+// a long idle pause at the mouth must never buy another descent.
+const RELOCATE_TICKS: u64 = 60 * 20;
+const NEW_MOUTH: i64 = 48 * 48;
+const OLD_TUNNEL: i64 = 16 * 16;
 // Prove that a proposed surface stair can continue beyond its first
 // handoff. Commit only the first flight, then recheck live terrain.
 const OPENING_DEPTH: i32 = 2 * FLIGHT;
@@ -26,6 +31,10 @@ const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
 pub(super) struct Probe {
     pub(super) legs: u32,
     misses: Vec<BlockPos>,
+    fresh_banks: Vec<BlockPos>,
+    first_fresh: Option<u64>,
+    retired_legs: u32,
+    retired_columns: Vec<BlockPos>,
     rejected: Vec<BlockPos>,
     last_valley: Option<BlockPos>,
     mouth: Option<BlockPos>,
@@ -50,6 +59,52 @@ fn authorized(stage: &Json) -> bool {
 }
 
 impl Probe {
+    pub(super) fn total_legs(&self) -> u32 {
+        self.retired_legs + self.legs
+    }
+
+    pub(super) fn relocated(&self) -> bool {
+        self.retired_legs > 0
+    }
+
+    // Called only on an actual conventional survey handoff after local
+    // casting, mining and bank approaches yielded nothing. No status reads,
+    // return walks, optional speedcast legs or repeated origins count.
+    pub(super) fn survey(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) {
+        let p = s.feet();
+        if !self.done {
+            self.missed_bank(p);
+            return;
+        }
+        if self.legs == 0 || self.relocated() || self.columns.is_empty()
+            || p.y < 48 || !authorized(stage) || stage.get("lakeSearchLegs").is_some()
+            || !deep_meal::equipped(s, 0) || s.using_item || s.damage_taken > 0.
+            || self.columns.iter().any(|&q| super::horizontal_dist_sqr(p, q) < NEW_MOUTH)
+            || self.fresh_banks.iter().chain(&self.misses).chain(&self.rejected)
+                .any(|&q| super::horizontal_dist_sqr(p, q) <= 36)
+            || !super::return_path::safe(s, w, p)
+            || !(2..=6).all(|y| w.block(p.offset(0, y, 0)).is_some_and(|b| b.is_air()))
+        {
+            return;
+        }
+        let first = *self.first_fresh.get_or_insert(s.tick);
+        if self.fresh_banks.len() + 1 == MISSES && s.tick.saturating_sub(first) < RELOCATE_TICKS {
+            return;
+        }
+        self.fresh_banks.push(p);
+        if self.fresh_banks.len() == MISSES {
+            // Retire every old column, including the planned suffix. The
+            // original return trail remains intact until a real departure
+            // gets its own witnessed mouth. No stage counters are refunded.
+            *self = Self {
+                retired_legs: self.legs,
+                retired_columns: std::mem::take(&mut self.columns),
+                misses: std::mem::take(&mut self.fresh_banks),
+                ..Self::default()
+            };
+        }
+    }
+
     pub(super) fn missed_bank(&mut self, p: BlockPos) {
         if self.untried()
             && p.y >= 48
@@ -74,6 +129,9 @@ impl Probe {
     fn surface_candidate(&self, s: &Snapshot, stage: &Json) -> bool {
         self.untried()
             && self.misses.len() == MISSES
+            && self.retired_columns.iter().all(|&q| {
+                super::horizontal_dist_sqr(s.feet(), q) >= NEW_MOUTH
+            })
             && authorized(stage)
             && stage.i("lakeSearchLegs").is_none()
             && deep_meal::equipped(s, 0)
@@ -270,7 +328,9 @@ impl Probe {
             return None;
         }
         let start = s.feet();
-        let opening = self.legs == 0 && !deep_meal::mine_cover(w, start);
+        // A replacement is surface-only. Passing under an overhang after
+        // the last survey must not bypass its new-mouth and meal checks.
+        let opening = self.legs == 0 && (self.relocated() || !deep_meal::mine_cover(w, start));
         if opening {
             if !(48..=MAX_MOUTH).contains(&start.y)
                 || !self.surface_ready(s, stage)
@@ -392,6 +452,9 @@ impl Probe {
             for _ in 0..preview {
                 let to = from.offset(dx, if descending { -1 } else { 0 }, dz);
                 if self.columns.iter().any(|p| p.x == to.x && p.z == to.z)
+                    || self.retired_columns.iter().any(|&p| {
+                        super::horizontal_dist_sqr(p, to) < OLD_TUNNEL
+                    })
                     || !w.block(to.down()).is_some_and(|b| {
                         b.full()
                             && b.standable()
@@ -632,6 +695,97 @@ mod tests {
         assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
         s.inventory[0].as_mut().unwrap().damage = 0;
         assert!(p.leg(&s, &w, &stage, &trail, 0).is_some());
+    }
+
+    #[test]
+    fn one_replacement_requires_fresh_surface_surveys_away_from_the_whole_spent_stair() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        for _ in 0..29 {
+            for m in p.leg(&s, &w, &stage, &trail, 0).unwrap() {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+        }
+        assert_eq!(p.total_legs(), 29);
+        let saved = s.inventory.clone();
+        for slot in 4..36 {
+            s.inventory[slot] = saved[0].clone();
+        }
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert!(p.done);
+        s.inventory = saved;
+        // Even a surface landing far from the old mouth can sit right
+        // above a spent gallery. Polling here never authorizes a new probe.
+        for x in (0..120).step_by(8) {
+            s.pos = BlockPos::new(x, 64, 10).bottom_center();
+            s.tick += 120;
+            p.survey(&s, &w, &stage);
+        }
+        assert!(p.fresh_banks.is_empty());
+        s.pos = BlockPos::new(100, 64, 60).bottom_center();
+        for _ in 0..24 {
+            p.survey(&s, &w, &stage);
+        }
+        assert_eq!(p.fresh_banks.len(), 1);
+        for i in 1..=MISSES {
+            s.pos = BlockPos::new(100 - 8 * i as i32, 64, 60).bottom_center();
+            s.tick += 50;
+            p.survey(&s, &w, &stage);
+        }
+        assert_eq!(p.fresh_banks.len(), MISSES - 1);
+        assert!(!p.relocated());
+        s.tick += RELOCATE_TICKS;
+        for blocked in ["allowBreak", "allowPlace", "explore", "freshWorld", "surveyLakes"] {
+            p.survey(&s, &w, &stage.clone().with(blocked, false));
+        }
+        p.survey(&s, &w, &stage.clone().with("lakeSearchLegs", 100));
+        assert!(!p.relocated());
+        p.survey(&s, &w, &stage);
+        assert!(p.relocated() && p.untried());
+        assert_eq!(p.total_legs(), 29);
+        let fresh = s.pos;
+        // Nor can a cave, the old lip or a hungry handoff spend this ticket.
+        for pos in [BlockPos::new(0, 64, 0), BlockPos::new(0, -10, 60)] {
+            s.pos = pos.bottom_center();
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+        s.pos = fresh;
+        s.inventory[3] = None;
+        assert!(p.needs_surface_meal(&s, &stage));
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        s.inventory[3] = s.inventory[2].clone();
+        let start = s.feet();
+        let moves = p.leg(&s, &w, &stage, &trail, 3).unwrap();
+        assert!(p.opening_at(start));
+        trail.observe(&s, &w, true);
+        trail.reserve_probe(start);
+        for m in moves {
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        assert!(trail.from_surface_probe());
+        assert_eq!(trail.route(&s, &w).unwrap().last().unwrap().to, start);
+        // Head straight toward the retired tunnel. Turn before re-entering
+        // its exclusion zone and keep a verified reverse route on every leg.
+        while let Some(moves) = p.leg(&s, &w, &stage, &trail, 3) {
+            for m in moves {
+                assert!(p.retired_columns.iter().all(|&q| {
+                    super::super::horizontal_dist_sqr(q, m.to) >= OLD_TUNNEL
+                }));
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert!(trail.route(&s, &w).is_some());
+        }
+        assert_eq!(s.feet().y, BANK_Y);
+        let spent = p.total_legs();
+        assert!(spent > 29);
+        for i in 0..40 {
+            s.pos = BlockPos::new(i * 10, 64, 200).bottom_center();
+            s.tick += 150;
+            p.survey(&s, &w, &stage);
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+        assert_eq!(p.total_legs(), spent);
     }
 
     #[test]
