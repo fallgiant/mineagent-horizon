@@ -45,6 +45,25 @@ class Stall(unittest.TestCase):
                             row["navigation"]["planning"] = True
                 self.assertEqual(plateau.observe(row), fault == "normal" and n >= 61)
 
+    def test_stranded_fortress_requires_inactive_crossing(self):
+        goal = dict(kind="fortress", required=7)
+        island = dict(attempts=0, bankVisible=False, decision="", heading=0,
+                      length=0, returning=False, steps=0)
+        for fault in ({}, dict(island=dict(island, steps=1)), dict(island=None),
+                      dict(action="walk"), dict(threats=["ghast"]), dict(dimension="overworld"),
+                      dict(island=dict(island, bankVisible=True)), dict(position=[1,61,2])):
+            plateau = o.Plateau()
+            for n in range(62):
+                row = retry(n, phase="endgame", action="game.get_state", strategy=None,
+                            dimension="minecraft:the_nether", lastNext=goal, island=island)
+                plan = row["previousPlanSnapshot"]
+                plan["stage"] = "eyes"
+                if n % 2:
+                    row.update(phase="mission", next=goal, planSnapshot=dict(plan, tick=plan["tick"]+1))
+                if n == 30:
+                    row.update(fault)
+                self.assertEqual(plateau.observe(row), not fault and n == 60)
+
     def test_duration_attempts_simulation_ticks_and_sampling(self):
         for stride, tick, interval in ((1,200,10),(2,200,10),(1,50,10),(1,200,16)):
             p = o.Plateau()

@@ -28,7 +28,7 @@ def parse(line):
 
 
 class Plateau:
-    """Only stationary failed dry-route retries can be retired early."""
+    """Retire stationary dry-route and fruitless fortress surveys only."""
     def __init__(self):
         self.key = self.first = self.last = None
 
@@ -47,16 +47,31 @@ class Plateau:
                    and isinstance(offered, dict)
                    and {k:v for k,v in offered.items() if k != "tick"}
                        == {k:v for k,v in plan.items() if k != "tick"})
-        if not (row["event"] == "campaign" and (retry or handoff)
-                and row["strategy"] in ("no_dry_survey_route", "no_dry_forage_route")
+        # A stranded Nether arrival alternates between a fortress offer
+        # and observation. Never retire while scouting a bank or crossing.
+        fortress = (goal.get("kind") == "fortress" and plan.get("stage") == "eyes"
+                    and row.get("dimension") == "minecraft:the_nether"
+                    and row.get("lastPhase") == "needs_assistance"
+                    and row.get("strategy") is None and row.get("action") == "game.get_state"
+                    and row.get("island") == dict(attempts=0, bankVisible=False, decision="",
+                                                  heading=0, length=0, returning=False, steps=0))
+        if fortress:
+            retry = row.get("phase") == "endgame"
+            handoff = (row.get("phase") == "mission" and row.get("next") == goal
+                       and isinstance(offered, dict)
+                       and {k:v for k,v in offered.items() if k != "tick"}
+                           == {k:v for k,v in plan.items() if k != "tick"})
+        dry = (row.get("strategy") in ("no_dry_survey_route", "no_dry_forage_route")
+               and goal.get("kind") in ("scout", "forage") and row.get("action") is None)
+        if not (row["event"] == "campaign" and (retry or handoff) and (dry or fortress)
                 and row["active"] is True and row["complete"] is False
                 and row["screen"] == "playing" and row["onGround"] is True
                 and (handoff or (row["planSnapshot"] is None and row["next"] is None)) and not row.get("deepLakeProbe")
                 and row["combat"] == "idle" and row["threats"] == []
                 and all(row[k] is False for k in ("inWater", "eyeInWater", "usingItem", "blocking"))
-                and all(row[k] is None for k in ("destination", "action", "jobFailure"))
+                and all(row[k] is None for k in ("destination", "jobFailure"))
                 and nav.get("state") == "idle" and nav["task"] is None and nav["planning"] is False
-                and nav["pathLength"] == 0 and goal.get("kind") in ("scout", "forage")
+                and nav["pathLength"] == 0 and "action" in row and "strategy" in row
                 and plan.get("stage") and plan.get("block") == row["position"]
                 and len(row["position"]) == 3 and isinstance(row["inventory"], dict)
                 and all(type(row[k]) is int for k in ("steps", "attempts", "observedTick"))):
@@ -228,7 +243,7 @@ def run_one(policy, folder, index, prior, stopped):
                         game = row["directory"]
                     ready = plateau.observe(row)
                 if ready and not line and child.poll() is None:
-                    emit(retirement=(game, row["observedTick"]), reason="stationary dry-route retries")
+                    emit(retirement=(game, row["observedTick"]), reason="stationary route retries")
                     child.terminate()
                     retirement = (game, row["observedTick"])
                     break
