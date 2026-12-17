@@ -3410,10 +3410,16 @@ impl Endgame {
             {
                 arena_exit(s, w)
             }
-            ("the_end", "observe") if self.witnessed_death => {
-                // Do not manufacture a combat receipt or victory here. We can
-                // follow an actual open exit and let the screen prove credits.
-                arena_exit(s, w).or_else(|| self.arena(s, w, plan))
+            ("the_end", "dragon" | "observe") if self.witnessed_death
+                || s.dragon_phase == Some(9) =>
+            {
+                // A lethal airborne hit leaves a phase-9 dragon at 1 HP
+                // before the death animation. Never re-arm the bow against
+                // surviving crystals in that interval. Phase alone is not
+                // defeat evidence, and the exit must actually be observed.
+                self.breath_dodge(s, w)
+                    .or_else(|| self.witnessed_death.then(|| arena_exit(s, w)).flatten())
+                    .or_else(|| Some(observe()))
             }
             ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
@@ -4981,6 +4987,36 @@ mod tests {
             Endgame::dragon_attack(&s, "288").unwrap().1.s("uuid"),
             Some("288")
         );
+    }
+
+    #[test]
+    fn airborne_kill_does_not_rearm_the_bow_while_the_fountain_is_closed() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.inventory.push(Some(Item::new("bow", 1)));
+        s.inventory.push(Some(Item::new("arrow", 192)));
+        let mut crystal = mob("end_crystal", 11);
+        crystal.pos = Vec3::new(37.5, 83., 0.5);
+        let mut head = mob("ender_dragon", 234);
+        head.health = Some(22.);
+        s.entities = vec![head, crystal];
+        let mut policy = Endgame::default();
+        policy.observe(&s, &w);
+        s.dragon_phase = Some(9);
+        s.entities[0].health = Some(1.);
+        let plan = hint("dragon").with("uuid", "234");
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        assert!(!policy.witnessed_death);
+        s.entities[0].health = Some(0.);
+        s.entities[0].alive = false;
+        assert_eq!(policy.next(&s, &w, &hint("observe")).unwrap().0, "game.get_state");
+        assert!(policy.witnessed_death);
+        s.entities.remove(0);
+        s.dragon_phase = None;
+        assert_eq!(policy.next(&s, &w, &hint("observe")).unwrap().0, "game.get_state");
+        assert!(policy.shots.is_empty());
+        w.set(s.feet().offset(1, 0, 0), "end_portal");
+        assert_eq!(policy.next(&s, &w, &hint("observe")).unwrap().0, "walk");
     }
 
     #[test]
