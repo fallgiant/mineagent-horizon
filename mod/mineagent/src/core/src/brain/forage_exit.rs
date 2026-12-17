@@ -97,7 +97,21 @@ impl Timber {
             == 4
     }
 
-    pub(super) fn outlet(&self, s: &Snapshot, w: &dyn BlockView, span: f64) -> Option<Vec<Move>> {
+    // Only the previous actual empty survey can define our incoming
+    // direction, not a proposed destination or a remote old expedition.
+    pub(super) fn short_arrival(&self, p: BlockPos) -> Option<BlockPos> {
+        let mut iter = self.empty.iter().rev();
+        if iter.next()?.0 != p {
+            return None;
+        }
+        let prior = iter.next()?.0;
+        ((5..=81).contains(&horizontal_dist_sqr(p, prior)) && p.y.abs_diff(prior.y) <= 3)
+            .then_some(prior)
+    }
+
+    pub(super) fn outlet(
+        &self, s: &Snapshot, w: &dyn BlockView, span: f64, incoming: Option<BlockPos>,
+    ) -> Option<Vec<Move>> {
         if !s.integrated
             || s.creative
             || s.vehicle_id.is_some()
@@ -108,7 +122,9 @@ impl Timber {
         {
             return None;
         }
-        search(s, w, span, &self.empty, true, true, None)
+        // Before a cluster has formed, a failed long-range search on the
+        // first lower tread used to send us right back up the hillside.
+        search(s, w, span, &self.empty, true, true, incoming)
     }
 }
 
@@ -956,7 +972,7 @@ mod tests {
             }
             s.tick = 900;
             assert!(history.clustered(&s, p));
-            let moves = history.outlet(&s, &w, 16.).unwrap();
+            let moves = history.outlet(&s, &w, 16., None).unwrap();
             let end = moves.last().unwrap().to;
             assert!(
                 end.y <= p.y - 2 && horizontal_dist_sqr(end, p) >= 25,

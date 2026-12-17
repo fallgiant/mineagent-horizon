@@ -4283,10 +4283,12 @@ impl Brain {
             sprint &= !conserve;
             let downhill = wood_only && strategy == "change_bearing"
                 && highland_timber(w, origin, &c.surface_surveys);
-            let pocket = wood_only && strategy == "change_bearing"
+            let empty_timber = wood_only && strategy == "change_bearing"
                 && stage.s("goal")==Some("credits") && s.integrated && s.on_ground
-                && next.i("nearbyMatches")==Some(0) && origin.y>=48 && !buried(w,origin)
-                && c.timber_history.clustered(s,origin);
+                && next.i("nearbyMatches")==Some(0) && origin.y>=48 && !buried(w,origin);
+            let pocket = empty_timber && c.timber_history.clustered(s,origin);
+            let incoming = if empty_timber && !pocket { c.timber_history.short_arrival(origin) } else { None };
+            let outlet = pocket || incoming.is_some();
             if wood_only && strategy == "change_bearing" && !downhill && !pocket
                 && stage.s("goal") == Some("credits") && s.integrated && s.on_ground
                 && next.i("nearbyMatches") == Some(0) && origin.y >= 48 && !buried(w, origin)
@@ -4295,7 +4297,7 @@ impl Brain {
             }
             let recent = if pocket { &c.timber_history.empty } else { &c.surface_surveys };
             if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
-                && let Some(moves) = (if pocket { c.timber_history.outlet(s, w, span) }
+                && let Some(moves) = (if outlet { c.timber_history.outlet(s, w, span, incoming) }
                     else { forage_exit::ridge_route(s, w, span, recent) })
                 && let Some(last) = moves.last()
             {
@@ -4336,7 +4338,7 @@ impl Brain {
                 surface_walk = Some(moves);
                 strategy = "leave_timber_pocket";
                 sprint = false;
-            } else if pocket && c.stationary_surveys == 0 && let Some(moves) = c.timber_history.outlet(s,w,span)
+            } else if outlet && c.stationary_surveys == 0 && let Some(moves) = c.timber_history.outlet(s,w,span,incoming)
                 && let Some(last) = moves.last()
             {
                 // The ordinary long walk failed. Try a reversible outlet
@@ -9530,6 +9532,47 @@ mod tests {
             assert_eq!(kept.last().unwrap().to, p);
             assert!(kept.iter().all(|m| m.breaks.is_empty() && m.place.is_none()
                 && crate::forage::safe(&w,m.to) && m.kind != crate::path::MoveKind::Parkour));
+        }
+    }
+
+    #[test]
+    fn first_empty_timber_landing_does_not_retrace_a_short_downhill_leg() {
+        // A dry six-block leg from a higher shelf, then no A* slice
+        // left after the timber scan. A rising step exists behind us.
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 80.;
+            w.ground = 80;
+            let here = s.feet();
+            let at = |x,y,z| here.offset(x*dx-z*dz,y,x*dz+z*dx);
+            for x in -10..0 {
+                for z in -10..=10 { w.set(at(x,0,z),"grass_block"); }
+            }
+            let prior = at(-6,1,0);
+            let stage = goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            assert!(!c.timber_history.clustered(&s,prior));
+            c.last_survey = Some(prior);
+            s.tick += 100;
+            let hint = Json::obj().with("kind","scout").with("rangedSupply",true)
+                .with("nearbyMatches",0).with("lookFor",vec!["oak_log","birch_log","warped_stem"]);
+            for _ in 0..3 {
+                let from = s.feet();
+                c.last = Json::obj().with("next",hint.clone());
+                crate::path::with_tick_budget(std::time::Duration::ZERO, ||
+                    b.scout(&mut c,&s,&w,&stage,&hint));
+                assert_eq!(c.last.s("strategy"),Some("leave_timber_pocket"),"{}",c.last);
+                assert!(b.nav.moves.iter().all(|m|forage_exit::retain_timber_step(&s,&w,m)));
+                assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+                let end = b.nav.moves.last().unwrap().to;
+                assert!(horizontal_dist_sqr(end,prior)>horizontal_dist_sqr(from,prior));
+                s.pos=end.bottom_center();
+                s.tick+=100;
+                b.nav_task=None;
+            }
+            assert!(horizontal_dist_sqr(s.feet(),here)>=144);
         }
     }
 
