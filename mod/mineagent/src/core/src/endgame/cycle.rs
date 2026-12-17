@@ -465,6 +465,7 @@ pub(super) struct Cycle {
     turn_opening: Option<(u64, i32, BlockPos)>,
     window_ended: bool,
     growl_since: Option<u64>,
+    drained_at: Option<u64>,
     scan: [Option<Scan>; 4],
     scan_vetoes: u32,
     turn_step: Option<(u64, Site, Step)>,
@@ -846,6 +847,7 @@ impl Cycle {
                 && (cell.is_water() || cell.is_air())
                 && (s.count("bucket") > 0 || s.count("water_bucket") > 0)
             {
+                self.drained_at = Some(s.tick);
                 self.status = Some("draining");
                 return Some(hold);
             }
@@ -1150,13 +1152,51 @@ impl Cycle {
         ))
     }
 
+    // A clean blast can leave a perfectly clear bed footprint facing away
+    // from the now stationary jaw. Prefer re-aiming across the same covered
+    // tile to a walk. No inference from the last explosion about the new
+    // target: require the observed part to stay in use range through alignment.
+    fn growl_mirror(&self, s: &Snapshot, w: &dyn BlockView, old: Site) -> Option<Site> {
+        if s.dragon_phase != Some(7) || self.confirmed == 0 || self.uses != self.confirmed
+            || !old.corner() || self.shifts >= 2 || !self.can_approach(s)
+            || s.tick.checked_sub(self.growl_since?)? > 18
+            || !self.within_window(s, s.tick.saturating_add(20))
+            || s.health < 16. || s.hurt_time != 0 || s.damage_taken != 0.
+            || s.vel.horizontal_length() > 0.055 || !old.clear(w)
+            || opportunity(s, old, false) || hazard(s, s.pos, 20.).is_some()
+        { return None; }
+        let (h,n) = parts(s)?;
+        if self.boss != Some(h.id) || h.health != n.health
+            || h.vel.length() > 0.1 || n.vel.length() > 0.1
+        { return None; }
+        let other = self.alternate(s, w, old)?;
+        let target = other.mirror_target();
+        (other.clear_shift(w, s.pos, target)
+            && hazard(s, target, 20.).is_none()
+            && [h,n].into_iter().any(|e| e.pos.distance(other.head.center()) <= 4.2
+                && e.pos.add(e.vel.scale(20.)).distance(other.head.center()) <= 4.2)
+            && !s.entities.iter().any(|e| e.alive && [other.foot,other.head].into_iter()
+                .any(|p| e.aabb().intersects(&Aabb::block(p)))))
+            .then_some(other)
+    }
+
     // During a scan the jaw turns towards us. The following growl has
     // fixed facing for 41 ticks. Once per window, use its first few ticks
     // for a two-step turn around the pillar if the spent lane cannot hit.
     fn growl_turn(&self, s: &Snapshot, w: &dyn BlockView, old: Site) -> Option<(Site, Step)> {
+        // A water recovery can consume the opening of the growl. Allow at
+        // most six ticks of delay after verified drainage, never a fresh
+        // walk at the end of a growl or in an approaching breath cloud.
+        let age = s.tick.checked_sub(self.growl_since?)?;
+        if age > 10 && (age > 16 || self.confirmed == 0 || self.boss.is_none()
+            || !self.drained_at.is_some_and(|t| t >= self.use_tick
+                && s.tick.checked_sub(t).is_some_and(|d| d <= 6))
+            || !self.within_window(s, s.tick.saturating_add(24))
+            || hazard(s, s.pos, 24.).is_some())
+        { return None; }
         if self.turns != 0 || self.walks >= 4 || self.confirmed != self.uses
             || !old.corner() || !self.can_approach(s) || s.dragon_phase != Some(7)
-            || s.tick.checked_sub(self.growl_since?)? > 10 || s.health < 16. || s.hurt_time > 0
+            || s.health < 16. || s.hurt_time > 0
             || s.damage_taken > 0. || s.vel.horizontal_length() > 0.055 || opportunity(s,old,true)
         { return None; }
         let (h, n) = parts(s)?;
@@ -1567,6 +1607,14 @@ impl Cycle {
         {
             self.turn_step = Some((s.tick, other, step));
             return None;
+        }
+        if let Some(other) = self.growl_mirror(s, w, site) {
+            self.site = Some(other);
+            self.shifts += 1;
+            self.centers = 0;
+            self.fine_prep = None;
+            self.status = Some("mirroring_jaw");
+            return Some(hold());
         }
         if let Some((new_site, step)) = self.growl_turn(s, w, site) {
             self.turn_step = Some((s.tick, new_site, step));
@@ -2855,7 +2903,13 @@ mod tests {
         w.set(BlockPos::new(1,62,1),"air");
         s.tick += 11;
         assert!(c.growl_turn(&s,&w,old).is_none());
-        s.tick -= 11;
+        c.drained_at = Some(s.tick - 2);
+        assert!(c.growl_turn(&s,&w,old).is_some());
+        s.tick += 6;
+        c.drained_at = Some(s.tick - 1);
+        assert!(c.growl_turn(&s,&w,old).is_none());
+        c.drained_at = None;
+        s.tick -= 17;
         assert!(c.tick(&s,&w,&stage).is_none());
         let (tool,args) = c.approach(&s,&w).unwrap();
         assert_eq!(tool,"baritone.goto");
@@ -2873,6 +2927,62 @@ mod tests {
         s.tick += 1;
         assert!(c.tick(&s,&w,&stage).unwrap().use_click);
         assert_eq!(c.uses,1); // Placement still requires a new receipt.
+    }
+
+    #[test]
+    fn clear_spent_lane_can_mirror_a_settled_jaw_without_a_blind_click() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let old = Site {
+            stand: BlockPos::new(0,62,-1), foot: BlockPos::new(2,63,2),
+            head: BlockPos::new(2,63,3), facing: "south",
+        };
+        s.pos = old.target();
+        s.tick = 5381;
+        s.dragon_phase = Some(7);
+        s.entities[0].pos = Vec3::new(-4.4,65.2,5.1);
+        s.entities[1].pos = Vec3::new(-3.7,65.2,4.4);
+        let mut c = Cycle {
+            lab:true, site:Some(old), spent:Some(old), uses:2, placed:2, confirmed:2,
+            boss:Some(100), use_tick:5331, staging_since:Some(881),
+            start:Some(5016), descent:Some(5093), growl_since:Some(5366),
+            perched:true, first_perch:Some((5329,100)), ..Default::default()
+        };
+        assert!(!opportunity(&s,old,false));
+        let other = c.growl_mirror(&s,&w,old).unwrap();
+        assert_eq!(other.stand, old.stand);
+        assert!(opportunity(&s,other,false));
+        w.set(other.foot,"fire");
+        assert!(c.growl_mirror(&s,&w,old).is_none());
+        w.set(other.foot,"air");
+        w.set(old.stand.offset(0,0,-1),"fire");
+        assert!(c.growl_mirror(&s,&w,old).is_none());
+        w.set(old.stand.offset(0,0,-1),"air");
+        s.entities[0].vel.x = 0.2;
+        assert!(c.growl_mirror(&s,&w,old).is_none());
+        s.entities[0].vel.x = 0.;
+        s.entities.push(EntityInfo {
+            alive:true, kind:"minecraft:area_effect_cloud".into(),
+            pos:s.pos, ..Default::default()
+        });
+        assert!(c.growl_mirror(&s,&w,old).is_none());
+        s.entities.pop();
+        s.tick += 4;
+        assert!(c.growl_mirror(&s,&w,old).is_none());
+        s.tick -= 4;
+        let hold = c.tick(&s,&w,&stage).unwrap();
+        assert!(!hold.use_click && !hold.moving());
+        assert_eq!(c.site.unwrap().head,other.head);
+        assert_eq!((c.uses,c.shifts,c.walks),(2,1,0));
+        s.pos = other.mirror_target();
+        s.tick += 10;
+        s.crosshair = None;
+        let aim = c.tick(&s,&w,&stage).unwrap();
+        assert!(!aim.use_click);
+        pick(&mut s,&w,aim);
+        s.tick += 1;
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!((c.uses,c.confirmed,c.placed),(2,2,2));
     }
 
     #[test]
