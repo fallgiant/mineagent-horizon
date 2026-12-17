@@ -9,6 +9,7 @@ use crate::{
     workshop,
 };
 use std::collections::BTreeMap;
+mod forage;
 
 type Step = (String, Json);
 const WOOD: &[&str] = &[
@@ -107,6 +108,7 @@ struct Recovery {
 
 #[derive(Default)]
 pub struct Boat {
+    food_coast: forage::Coast,
     recovery: Recovery,
     last_recovery: Option<Json>,
     voyage: Voyage,
