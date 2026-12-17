@@ -902,7 +902,16 @@ impl Combat {
             // Stop closing into the mob's reach while the client settles
             // the swing. Shield use during recharge remains available.
             self.nav.stop();
-            self.movement = "hold_range";
+            if held.ends_with("_axe") && c.use_hold && !c.attack_click
+                && self.last_swing_tick.is_none_or(|at| s.tick.saturating_sub(at) >= 2)
+                && survival::guarded_spacing(s, &target, world, c.yaw.unwrap_or(s.yaw))
+            {
+                c.forward = -1.;
+                c.sprint = false;
+                self.movement = "guarded_spacing";
+            } else {
+                self.movement = "hold_range";
+            }
             self.w_tap = 0;
             return Some(c);
         }
@@ -1693,6 +1702,52 @@ mod tests {
                 sim.entities[0].pos.z -= step;
             }
             assert_eq!(sim.attacks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn shielded_axe_recharge_creates_room_only_on_an_open_level_lane() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, "stone_axe", 1);
+            sim.give(38, "iron_chestplate", 1);
+            sim.give(40, "shield", 1);
+            sim.tick = 300;
+            sim.entities.push(zombie(
+                46,
+                sim.pos.add(Vec3::new(1.8 * dx as f64, 0., 1.8 * dz as f64)),
+            ));
+            let mut s = sim.snapshot();
+            s.attack_strength = 0.43;
+            s.blocking = true;
+            s.using_item = true;
+            s.yaw = crate::geom::look_angles(s.eye(), s.entities[0].eye()).0;
+            let defend = |s: &Snapshot, w: &GridWorld| {
+                let mut combat = Combat::default();
+                assert!(combat.prepare_defense(s, w, 9.));
+                let input = combat.tick(s, w, &NoTrust).unwrap();
+                assert!(input.use_hold && !input.attack_click && !input.jump && !input.sprint);
+                input.forward
+            };
+            assert_eq!(defend(&s, &sim.world), -1.);
+            let behind = s.feet().offset(-dx, 0, -dz);
+            for (cell, id) in [
+                (behind.down(), "air"),
+                (behind.down(), "ice"),
+                (behind, "lava"),
+                (behind, "water"),
+                (behind.up(), "stone"),
+                (behind, "cobweb"),
+            ] {
+                let mut w = sim.world.clone();
+                w.set(cell, id);
+                assert_eq!(defend(&s, &w), 0., "{id}");
+            }
+            s.attack_strength = 0.88;
+            assert_eq!(defend(&s, &sim.world), 0.);
+            s.attack_strength = 0.43;
+            s.entities[0].pos = sim.pos.add(Vec3::new(2.6 * dx as f64, 0., 2.6 * dz as f64));
+            assert_eq!(defend(&s, &sim.world), 0.);
         }
     }
 

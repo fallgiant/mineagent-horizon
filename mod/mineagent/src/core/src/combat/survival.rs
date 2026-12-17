@@ -13,6 +13,57 @@ fn walker(e: &EntityInfo) -> bool {
         .is_some_and(|item| item.ends_with("trident"))
 }
 
+// Keep the shield facing an isolated walker while recovering a little
+// room for the next axe swing. Check the whole swept player box, including
+// coasting margin. Never trade a mob hit for a drop or a step into fluid.
+pub(super) fn guarded_spacing(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, yaw: f32) -> bool {
+    let offset = t.pos.sub(s.pos);
+    let facing = view_vector(yaw, 0.);
+    if !s.blocking
+        || !s.on_ground
+        || s.attack_strength >= 0.84
+        || s.vel.horizontal_length() > 0.16
+        || (s.pos.y - s.feet().y as f64).abs() > 0.01
+        || offset.y.abs() > 0.65
+        || offset.horizontal_length() > 2.25
+        || offset.dot(facing) < 0.55
+        || t.vel.dot(facing) > 0.04
+    {
+        return false;
+    }
+    let end = s.pos.sub(facing.scale(1.1));
+    let min = Vec3::new(
+        end.x.min(s.pos.x) - 0.31,
+        s.pos.y,
+        end.z.min(s.pos.z) - 0.31,
+    )
+    .block();
+    let max = Vec3::new(
+        end.x.max(s.pos.x) + 0.31,
+        s.pos.y,
+        end.z.max(s.pos.z) + 0.31,
+    )
+    .block();
+    (min.x..=max.x).all(|x| {
+        (min.z..=max.z).all(|z| {
+            let p = BlockPos::new(x, min.y, z);
+            w.block(p.down()).is_some_and(|b| {
+                b.full()
+                    && b.standable()
+                    && !b.falls
+                    && b.fluid == crate::blocks::Fluid::None
+                    && !b.id.ends_with("_leaves")
+                    && !matches!(
+                        b.id.as_str(),
+                        "ice" | "packed_ice" | "blue_ice" | "frosted_ice" | "slime_block"
+                    )
+            }) && [p, p.up()]
+                .into_iter()
+                .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+        })
+    })
+}
+
 pub(crate) fn incoming(s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
     detect(s, w, 5.5).or_else(|| incoming_arrow(s, w))
 }
