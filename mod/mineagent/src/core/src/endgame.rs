@@ -949,6 +949,7 @@ pub struct Endgame {
     next_flank: u64,
     flank_leg: Option<(BlockPos, String, u64)>,
     flank_miss: Option<(BlockPos, BlockPos, u64)>,
+    next_perch_sweep: u64,
     outer_turn: Option<(i32, f64, u64)>,
     cage_visits: Vec<(i32, BlockPos)>,
     crystal_stances: Vec<(i32, BlockPos)>,
@@ -1717,23 +1718,51 @@ impl Endgame {
         let side=if turn<0. {-1.} else {1.};
         let angle=here+(turn-side*0.48).clamp(-0.58,0.58);
         let radius=(s.pos.horizontal_length()-8.).clamp(11.,18.);
-        let column=Vec3::new(radius*angle.cos(),s.pos.y,radius*angle.sin()).block();
-        for y in [0,1,-1,2,-2,3,-3] {
-            let q=column.offset(0,y,0);
-            if !w.block(q.down()).is_some_and(|b|b.id=="end_stone") || !dry(w,q) { continue; }
-            if !(4..=225).contains(&q.dist_sqr(s.feet())) { return None; }
-            return checked_leg(s,w,q,false,|route| {
-                route.moves.len()<=15 && route.moves.iter().all(|m|{
-                    let at=m.to.bottom_center();
-                    at.horizontal_length()>=9. && at.distance(h.pos)>=4.
-                        && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
-                        && !self.interrupt_for_breath(s,m.to)
-                        && !s.entities.iter().any(|e| e.alive && e.id!=h.id
-                            && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
-                })
-            });
+        // The first iron trial twice returned from the exact same shoulder
+        // to a distant survey sector. When already on that shoulder during
+        // flame, step sideways out of the line of fire instead. One short
+        // sweep buys a fresh scan without chasing the head through a cloud.
+        let column = |angle: f64| {
+            let col = Vec3::new(radius*angle.cos(),s.pos.y,radius*angle.sin()).block();
+            [0,1,-1,2,-2,3,-3].into_iter().map(|y| col.offset(0,y,0))
+                .find(|&q| w.block(q.down()).is_some_and(|b| b.id=="end_stone") && dry(w,q))
+        };
+        let mut q = column(angle)?;
+        let sweep = q.dist_sqr(s.feet()) < 4;
+        if sweep {
+            if s.tick < self.next_perch_sweep || s.dragon_phase != Some(5)
+                || s.food < 16 || s.health < 20. || s.pos.horizontal_length() < 10.
+                || !h.vel.is_finite() || h.vel.length() > 0.18
+                || !dry(w,s.feet()) || self.interrupt_for_breath(s,s.feet())
+            { return None; }
+            q = column(here - side*0.34)?;
         }
-        None
+        let limit = if sweep { 5 } else { 15 };
+        if !(4..=limit*limit).contains(&q.dist_sqr(s.feet())) { return None; }
+        let (tool,args) = checked_leg(s,w,q,false,|route| {
+            route.moves.len()<=limit as usize && route.moves.iter().all(|m|{
+                let at=m.to.bottom_center();
+                at.horizontal_length()>=9. && at.distance(h.pos)>=4.
+                    && (!sweep || at.distance(h.pos) >= s.pos.distance(h.pos)-0.5)
+                    && w.block(m.to.down()).is_some_and(|b|b.id=="end_stone")
+                    && !self.interrupt_for_breath(s,m.to)
+                    && !s.entities.iter().any(|e| e.alive && e.id!=h.id
+                        && (e.hostile || e.short_kind()=="area_effect_cloud") && at.distance_sqr(e.pos)<49.)
+            })
+        })?;
+        Some((tool,args.with("perchSweep",sweep)))
+    }
+
+    // As on a final flank leg, a rotating jaw may cross the player before
+    // the destination. Reuse the exact destination and contact revalidation.
+    fn approach_chord(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        let (tool, args) = self.perch_chord(s,w,plan)?;
+        let q = BlockPos::new(args.i("x")? as i32,args.i("y")? as i32,args.i("z")? as i32);
+        if args.b("perchSweep") == Some(true) {
+            self.next_perch_sweep = s.tick.saturating_add(180);
+        }
+        self.flank_leg = Some((q, plan.s("uuid")?.to_owned(), s.tick.saturating_add(80)));
+        Some((tool,args.with("perchApproach",true)))
     }
 
     #[cfg(test)]
@@ -2008,7 +2037,7 @@ impl Endgame {
             && (ranged || melee)
             && let Some(step) = self.flank(s, w, plan)
                 .or_else(|| self.outer_perch_leg(s,w,plan))
-                .or_else(|| self.perch_chord(s,w,plan))
+                .or_else(|| self.approach_chord(s,w,plan))
         {
             return Some(step);
         }
@@ -4724,6 +4753,57 @@ mod tests {
             s.tick+=48;
         }
         panic!("never reached the jaw");
+    }
+
+    #[test]
+    fn reached_shoulder_sweeps_once_and_rechecks_real_contact_during_the_leg() {
+        for side in [-1., 1.] {
+            let (mut s, w, plan) = ordinary_perch();
+            s.pos = Vec3::new(9.5, 64., side * 5.5);
+            s.entities[0].pos.z *= side;
+            let mut policy = Endgame { next_flank: 40, ..Default::default() };
+            let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("perchSweep"), Some(true));
+            assert_eq!(args.b("perchApproach"), Some(true));
+            let dest = checked_destination(&args);
+            assert!(dest.bottom_center().horizontal_length() < 12.);
+            assert!(dest.bottom_center().z * side > 5.5);
+            assert!(policy.perch_chord(&s, &w, &plan).is_none());
+            assert!(policy.perch_contact(&s, &w, dest).is_none());
+            s.tick += 5;
+            s.dragon_phase = Some(6);
+            s.entities[0].pos = Vec3::new(7., 66.2, side * 4.);
+            let (tool, attack) = policy.perch_contact(&s, &w, dest).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(attack.s("uuid"), Some("227"));
+            assert_eq!(attack.i("seconds"), Some(1));
+        }
+    }
+
+    #[test]
+    fn shoulder_sweep_never_substitutes_for_recovery_or_an_unverified_crossing() {
+        for veto in ["recent", "hurt", "moving", "scan", "cloud", "gap", "crystal"] {
+            let (mut s, mut w, plan) = ordinary_perch();
+            s.pos = Vec3::new(9.5, 64., 5.5);
+            let mut policy = Endgame::default();
+            match veto {
+                "recent" => policy.arena_hurt = Some((s.tick, s.feet())),
+                "hurt" => s.health = 19.,
+                "moving" => s.entities[0].vel.x = 0.3,
+                "scan" => s.dragon_phase = Some(6),
+                "cloud" => {
+                    let mut cloud = mob("area_effect_cloud", 299);
+                    cloud.pos = Vec3::new(7.5, 64., 10.5);
+                    s.entities.push(cloud);
+                }
+                "gap" => for x in -20..=20 { w.set(BlockPos::new(x,63,7),"air"); },
+                _ => s.entities.push(mob("end_crystal", 299)),
+            }
+            assert!(policy.approach_chord(&s, &w, &plan).is_none(), "{veto}");
+            assert!(policy.flank_leg.is_none());
+            assert_eq!(policy.next_perch_sweep, 0);
+        }
     }
 
     #[test]
