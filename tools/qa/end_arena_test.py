@@ -337,6 +337,16 @@ class FailedCycle(unittest.TestCase):
             self.assertTrue(gate.update(13, set(), None))
             self.assertTrue(arena.CycleStop(Mock(closed=True)).update(3, set(), report))
 
+    def test_pure_cycle_rejects_a_missed_release_or_ammo_loss(self):
+        for report in (dict(hybrid=dict(releaseRequests=1)), dict(arrowsSpent=1)):
+            self.assertEqual(arena.classify([], dict(dragonCycle=report), 6, set()), 'bow_fallback')
+            gate = arena.CycleStop(Mock(closed=False))
+            self.assertFalse(gate.update(150, set(), report))
+            self.assertEqual(gate.reason, 'bow_fallback')
+            self.assertTrue(gate.update(180, set(), dict(failures=1, status="landing_timeout"))
+                            or gate.update(191, set(), {}))
+        self.assertFalse(arena.bow_used(dict(hybrid=dict(cancelled=1, releaseRequests=0))))
+
     def test_failed_cycle_returns_nonzero_even_on_win(self):
         state = dict(screen='win', dimension=arena.END, gamemode='survival',
                      player=dict(block_pos=[25,65,0], health=20, on_ground=True))

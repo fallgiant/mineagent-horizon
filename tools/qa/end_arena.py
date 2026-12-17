@@ -203,11 +203,18 @@ def witness(stop, recorder=None):
     return trace
 
 
+def bow_used(report):
+    """A requested release or a measured stock loss precludes a pure bed cycle."""
+    return bool((report.get('hybrid') or {}).get('releaseRequests') or report.get('arrowsSpent'))
+
+
 def classify(trace, campaign, remaining, cleared, *, iron_kit=False):
     """Only observed bed damage finishing the first window can earn a cycle."""
     if cleared:
         return 'crystal_clearance'
     report = campaign.get('dragonCycle') or {}
+    if bow_used(report):
+        return 'bow_fallback'
     if not report.get('confirmed'):
         return 'normal_fallback'
     alive = [r for r in trace if r['hp'] is not None]
@@ -574,6 +581,8 @@ class CycleStop:
                          hits > 0 and type(damage) in (int, float) and damage + hits < 199))
         if cleared:
             self.reason = self.reason or 'crystal_clearance'
+        if bow_used(report):
+            self.reason = self.reason or 'bow_fallback'
         if terminal and self.terminal_at is None:
             self.terminal_at = elapsed
             self.reason = self.reason or report.get('status') or 'terminal_failure'
@@ -592,6 +601,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
     win_screen = False
     settling = None
     previous = counts()
+    spent = 0
     began = time.monotonic()
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
                  allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle else {}),
@@ -659,6 +669,15 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
             check(event['seq'] == inputs and event['origin'] == 'game' and event['kind'] != 'command', 'External input')
         check(inputs == log['last'], 'Input log gap')
         stock = counts()
+        if cycle:
+            # Keep the observer independent from native release requests.
+            # An arrow can miss, be spent during fallback or later be recovered.
+            loss = previous.get('arrow', 0) - stock.get('arrow', 0)
+            if loss > 0:
+                spent += loss
+                emit('cycle_ammo_loss', seconds=elapsed, lost=loss, arrowsSpent=spent)
+            if spent:
+                c['dragonCycle'] = dict(c.get('dragonCycle') or {}, arrowsSpent=spent)
         gained = {k: n - previous.get(k, 0) for k, n in stock.items() if n > previous.get(k, 0)}
         if gained:
             emit('inventory_gain', seconds=elapsed, items=gained)

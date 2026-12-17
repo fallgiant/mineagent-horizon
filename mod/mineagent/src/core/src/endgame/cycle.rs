@@ -1,6 +1,7 @@
 //! One bounded window at the sealed End podium. No guessed beds, phase
 //! timers or scripted hits: every click still goes through the client pick.
 mod elevated;
+mod hybrid;
 
 use super::*;
 use crate::{
@@ -242,11 +243,14 @@ fn solo(s: &Snapshot, lab: bool) -> bool {
 }
 
 fn kit(s: &Snapshot) -> bool {
+    !s.using_item && armored(s)
+}
+
+fn armored(s: &Snapshot) -> bool {
     s.health >= 11.
         && s.food >= 12
         && !s.screen_open
         && s.menu.is_none()
-        && !s.using_item
         && !s.in_lava
         && !s.gliding
         && s.vehicle_id.is_none()
@@ -390,6 +394,7 @@ struct Placed {
 pub(super) struct Cycle {
     lab: bool,
     lift: elevated::Lift,
+    hybrid: hybrid::Hybrid,
     armed: Option<u64>,
     site: Option<Site>,
     spent: Option<Site>,
@@ -447,6 +452,7 @@ impl Cycle {
             .with("firstBedHazard", self.bed_hazard.map(|(reason, _)| reason))
             .with("firstBedHazardTick", self.bed_hazard.map(|(_, tick)| tick))
             .with("elevated", self.lift.report())
+            .with("hybrid", self.hybrid.report())
             .with("alignmentPulses", self.centers as u32)
             .with("approachWalks", self.walks)
             .with("hazardInterrupts", self.interrupted)
@@ -994,6 +1000,14 @@ impl Cycle {
         None
     }
 
+    fn hybrid_window(&self, s: &Snapshot) -> bool {
+        self.extended && self.arrived.is_some_and(|at|
+            s.tick.checked_sub(at).is_some_and(|age| (2401..=4760).contains(&age)))
+            && self.start.is_none() && self.descent.is_none() && !self.perched
+            && !self.waiting && self.placing.is_none() && !self.lift.active()
+            && s.dragon_phase == Some(0)
+    }
+
     pub(super) fn tick(
         &mut self,
         s: &Snapshot,
@@ -1002,7 +1016,7 @@ impl Cycle {
     ) -> Option<Controls> {
         self.armed = None;
         if self.done {
-            return None;
+            return self.hybrid.cancel(s);
         }
         let credits = stage.s("goal") == Some("credits");
         let supplied = stage.b("suppliedBedCycle") == Some(true);
@@ -1016,9 +1030,17 @@ impl Cycle {
             if self.start.is_some() {
                 self.stop("permission_lost");
             }
-            return None;
+            return self.hybrid.cancel(s);
         }
         self.lab = supplied;
+        // A live draw owns only the next input frame. Never wait out an
+        // approach, a changed boss observation or the hard landing budget.
+        if self.hybrid.drawing() {
+            if !self.hybrid_window(s) {
+                return self.hybrid.cancel(s);
+            }
+            return self.hybrid.tick(s, w);
+        }
         let hold = || Controls {
             active: true,
             ..Controls::idle()
@@ -1112,9 +1134,7 @@ impl Cycle {
             self.stop("budget");
             return None;
         }
-        // Evading a transient hazard is part of staging. Keep the bow
-        // idle until the same bounded window closes. Placement, approach
-        // and use still require the complete safety check.
+        // A transient hazard takes priority over any staging action.
         if let Some(kind) = hazard(s, s.pos, 0.) {
             if self.placing.is_some() {
                 self.bed_hazard.get_or_insert((kind, s.tick));
@@ -1125,6 +1145,10 @@ impl Cycle {
         }
         if !matches!(s.dragon_phase, Some(2 | 3 | 5..=7)) {
             self.status = Some("staging");
+            if self.hybrid_window(s) && let Some(input) = self.hybrid.tick(s, w) {
+                self.status = Some("hybrid_crystal");
+                return Some(input);
+            }
             return None;
         }
         self.start.get_or_insert(s.tick);
@@ -1363,6 +1387,7 @@ impl Cycle {
 #[cfg(test)]
 mod tests {
     mod timing;
+    mod hybrid_trials;
     use super::*;
     use crate::sim::GridWorld;
 
