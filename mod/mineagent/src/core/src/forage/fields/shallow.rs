@@ -125,7 +125,54 @@ fn descent(s: &Snapshot, w: &dyn BlockView, from: BlockPos, dx: i32, dz: i32) ->
     })
 }
 
+// A seam below four soil layers is still in the six-block survey,
+// but the entrance of every straight five-step stair lies outside it.
+// Prove a compact, non-crossing descent from the current stance. Only
+// the first step is issued. The next decision gets fresh observations.
+fn turning_stair(
+    forage: &Forage, s: &Snapshot, w: &dyn BlockView, target: BlockPos, path: &mut Vec<BlockPos>,
+    remaining: &mut usize, cost: f64,
+) -> Option<Move> {
+    let from = *path.last()?;
+    let depth = from.y - target.y;
+    if !(1..=5).contains(&depth) || *remaining == 0 {
+        return None;
+    }
+    let mut sides = SIDES;
+    sides.sort_by_key(|&(x,z)| from.offset(x,-1,z).dist_sqr(target));
+    for (x,z) in sides {
+        let to = from.offset(x,-1,z);
+        let horizontal = (to.x-target.x).abs() + (to.z-target.z).abs();
+        // Finish at an adjacent face. Never stand above the seam,
+        // undermine a prior stair, or move out of the gather radius.
+        if horizontal == 0 || horizontal > depth || (depth-horizontal)%2 != 0
+            || to.dist_sqr(target) > 36
+            || path.iter().any(|p| p.x == to.x && p.z == to.z)
+        { continue; }
+        *remaining = remaining.checked_sub(1)?;
+        let Some(m) = descent(s,w,from,x,z) else { continue };
+        // At most 15 natural cuts, including headroom for the climb
+        // back up. No air jumps, placements or exposed drop shafts.
+        if m.breaks.is_empty() || cost + m.cost > 300.
+            || forage.cuts_return(s,&m)
+        { continue; }
+        if depth == 1 {
+            return Some(m);
+        }
+        path.push(to);
+        let proved = turning_stair(forage,s,w,target,path,remaining,cost+m.cost).is_some();
+        path.pop();
+        if proved { return Some(m); }
+    }
+    None
+}
+
 impl Forage {
+    fn cuts_return(&self, s: &Snapshot, m: &Move) -> bool {
+        self.surveys.iter().rev().take(6)
+            .any(|q| q.y > s.feet().y && m.breaks.contains(&q.down()))
+    }
+
     pub(crate) fn gravel_step_valid(
         s: &Snapshot,
         w: &dyn BlockView,
@@ -270,7 +317,7 @@ impl Forage {
             return None;
         }
         let mut sources = Vec::new();
-        for depth in 1..=4 {
+        for depth in 1..=5 {
             for x in -5..=5 {
                 for z in -5..=5 {
                     let p = f.offset(x, -depth, z);
@@ -284,6 +331,12 @@ impl Forage {
             return None;
         }
         self.record_survey(s);
+        // Ordinary survey memory coalesces adjacent arrivals. Keep each
+        // actual stair landing so replanning cannot cut an earlier riser.
+        if self.surveys.back() != Some(&f) {
+            self.surveys.push_back(f);
+            if self.surveys.len() > 64 { self.surveys.pop_front(); }
+        }
         self.observe_leg(s);
         // A bounded level flood gives an exact retreat from every possible
         // stair entrance without running a path search for every gravel tile.
@@ -347,7 +400,8 @@ impl Forage {
             return Some((target, moves));
         }
         let mut best = None;
-        for (depth, p) in sources {
+        for &(depth, p) in &sources {
+            if depth > 4 { continue; }
             for (dx, dz) in SIDES {
                 for (ax, az) in SIDES {
                     // Approaching from the target would mine the return riser.
@@ -372,6 +426,7 @@ impl Forage {
                         let Some(m) = descent(s, w, from, dx, dz) else {
                             break;
                         };
+                        if self.cuts_return(s,&m) { break; }
                         from = m.to;
                         score += m.cost;
                         first.get_or_insert(m);
@@ -392,6 +447,26 @@ impl Forage {
                         walk.clone()
                     };
                     best = Some((score, p, moves));
+                }
+            }
+        }
+        if best.is_none() && s.health >= 16. && s.food >= 14
+            && s.damage_taken == 0. && s.inventory.iter().take(36).flatten().any(|it|
+                it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n > 16)
+            )
+            && w.block(f.up().up()).is_some_and(|b| b.is_air())
+        {
+            let mut budget = 96;
+            sources.sort_by_key(|&(_,p)| f.dist_sqr(p));
+            for (_,p) in sources.into_iter().take(16) {
+                if !solid(w,p.down()) || ![p.up(),p.up().up()].into_iter().all(|q|
+                    w.block(q).is_some_and(|b| !b.falls && b.fluid == Fluid::None && !b.dangerous))
+                { continue; }
+                if let Some(m) = turning_stair(self,s,w,p,&mut vec![f],&mut budget,0.)
+                    && !self.avoided(m.to)
+                {
+                    self.issue_leg(f,m.to)?;
+                    return Some((p,vec![m]));
                 }
             }
         }
@@ -671,6 +746,81 @@ mod tests {
         assert!(moves[0].breaks.is_empty() && landing(&s, &w, moves[0].to));
         w.set(p.down().down(), "air");
         assert!(Forage::default().shallow_gravel(&s, &w).is_none());
+    }
+
+    #[test]
+    fn four_layers_of_soil_allow_a_short_reversible_turn_to_gravel() {
+        for (x,z) in SIDES {
+            let (mut s,mut w) = fixture();
+            let f = s.feet();
+            let p = f.offset(3*x-z,-5,3*z+x);
+            for dx in -5..=5 {
+                for dz in -5..=5 {
+                    for dy in -4..= -1 {
+                        w.set(f.offset(dx,dy,dz),if dy == -1 {"grass_block"} else {"dirt"});
+                    }
+                }
+            }
+            // The S43 bank includes short grass one column before the
+            // seam and a hard upper stone layer underneath the soil.
+            for side in [0,1] {
+                w.set(f.offset(2*x-side*z,0,2*z+side*x),"short_grass");
+                w.set(f.offset(2*x-side*z,-5,2*z+side*x),"diorite");
+            }
+            w.set(p,"gravel");
+            s.block_reach=4.5;
+            let mut scout = Forage::default();
+            let mut trail = vec![f];
+            for _ in 0..5 {
+                let (pin,moves) = scout.shallow_gravel(&s,&w).expect("supported stair");
+                assert_eq!(pin,p);
+                assert_eq!(moves.len(),1);
+                let m=&moves[0];
+                assert_eq!(m.kind,MoveKind::Descend);
+                assert!(Forage::gravel_step_valid(&s,&w,m,p));
+                for q in &m.breaks {
+                    assert!(!trail.iter().any(|at| at.down() == *q));
+                    w.set(*q,"air");
+                    assert!(Forage::gravel_step_valid(&s,&w,m,p));
+                }
+                s.pos=m.to.bottom_center();
+                s.tick+=40;
+                trail.push(m.to);
+            }
+            assert_eq!(s.feet().dist_sqr(p),1);
+            let args=Json::obj().with("goal","resource").with("item","flint")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let plan=progression::plan(&s,&w,&EventStore::new("spur".into()),&args);
+            assert_eq!(plan.get("next").unwrap().get("observedAt"),Some(&Json::from(p.arr())), "{plan}");
+            w.set(p,"air");
+            for pair in trail.windows(2).rev() {
+                assert!(landing(&s,&w,pair[0]) && landing(&s,&w,pair[1]));
+                assert!(w.block(pair[1].up().up()).unwrap().is_air());
+                assert_eq!(pair[1].y+1,pair[0].y);
+                assert_eq!(pair[1].dist_sqr(pair[0]),2);
+            }
+        }
+    }
+
+    #[test]
+    fn deep_turn_requires_a_dry_exit_pick_and_stable_drop() {
+        let (s,mut w) = fixture();
+        let f=s.feet();
+        let p=f.offset(3,-5,1);
+        w.set(p,"gravel");
+        for (q,id) in [(p.down(),"air"),(p.down(),"gravel"),(p.up(),"sand"),
+            (p.offset(1,0,0),"lava"),(p.up().up(),"water"),(f.up().up(),"stone")] {
+            let mut bad=w.clone();
+            bad.set(q,id);
+            assert!(Forage::default().shallow_gravel(&s,&bad).is_none(),"{q:?} {id}");
+        }
+        let mut weak=s.clone();
+        weak.inventory[0]=None;
+        assert!(Forage::default().shallow_gravel(&weak,&w).is_none());
+        for (dx,dz) in SIDES {
+            w.set(f.offset(dx,-1,dz),"water");
+        }
+        assert!(Forage::default().shallow_gravel(&s,&w).is_none());
     }
 
     #[test]
