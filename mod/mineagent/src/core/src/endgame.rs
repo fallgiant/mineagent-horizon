@@ -885,6 +885,7 @@ impl Hunt {
 pub struct Endgame {
     cycle: cycle::Cycle,
     clearance: clearance::Clearance,
+    rearm: clearance::Rearm,
     orbit_reverse_until: u64,
     return_portal: Option<BlockPos>,
     trail: std::collections::VecDeque<BlockPos>,
@@ -2035,6 +2036,10 @@ impl Endgame {
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         self.cycle.observe(s, w);
+        if self.rearm.observe(s,w) {
+            // Never carry a partially executed cut or its spent latch across dimensions.
+            self.clearance = Default::default();
+        }
         if self.off_gate_since.is_some()
             && (!s.in_world || s.dead || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
                 || !s.pos.is_finite() || self.off_gate_since.is_some_and(|t| t > s.tick)
@@ -3463,7 +3468,8 @@ impl Endgame {
                 self.fortress_hint = None;
                 self.last_survey = None;
                 self.survey_origin = None;
-                enter(s, w, position(plan.get("observedAt")?)?, "nether_portal")
+                let gate = position(plan.get("observedAt")?)?;
+                self.rearm.exit(s,w,gate).or_else(|| enter(s,w,gate,"nether_portal"))
             }
             ("overworld" | "the_nether", "pearls") => self.acquire(s, w, "enderman"),
             _ => None,

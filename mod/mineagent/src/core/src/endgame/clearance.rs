@@ -5,6 +5,114 @@ use crate::snapshot::{Controls, Crosshair};
 
 const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
+// On a portal rebound the player's 10-tick delay is refreshed by every
+// contact. Normal Overworld entry still needs an uninterrupted charging
+// interval. Only re-arm on a confirmed return or overdue contact.
+#[derive(Default)]
+pub(super) struct Rearm {
+    nether: bool,
+    contact: Option<u64>,
+    ready_after: Option<u64>,
+    attempts: u8,
+    retry: u64,
+}
+
+impl Rearm {
+    pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if !s.in_world || !s.pos.is_finite() || s.dimension.is_empty() {
+            return false;
+        }
+        let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether");
+        let changed = self.nether != nether;
+        if changed || s.dead {
+            *self = Self {
+                nether,
+                ready_after: (!nether && !s.dead).then_some(s.tick + 12),
+                ..Default::default()
+            };
+        }
+        if nether
+            || s.dead
+            || !s.integrated
+            || s.creative
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        {
+            return changed;
+        }
+        if self.ready_after.is_none()
+            && self.contact.is_none()
+            && !w.block(s.feet()).is_some_and(|b| b.id == "nether_portal")
+        {
+            return changed;
+        }
+        if super::food_return::touching_gate(s, w) {
+            let first = *self.contact.get_or_insert(s.tick);
+            if self.ready_after.is_some()
+                || s.tick.saturating_sub(first) >= 130 && self.attempts < 2
+            {
+                self.ready_after = Some(s.tick + 12);
+            }
+        } else {
+            self.contact = None;
+            if self.ready_after.is_some_and(|until| s.tick >= until) {
+                self.ready_after = None;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn exit(&mut self, s: &Snapshot, w: &dyn BlockView, gate: BlockPos) -> Option<Step> {
+        self.ready_after?;
+        if self.nether
+            || !s.integrated
+            || s.creative
+            || !s.in_world
+            || s.dead
+            || gate.dist_sqr(s.feet()) > 25
+            || !w.block(gate).is_some_and(|b| b.id == "nether_portal")
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        {
+            return None;
+        }
+        let tag = |(tool, args): Step| (tool, args.with("gateExit", true).with("gateReuse", true));
+        if self.attempts < 2
+            && s.tick >= self.retry
+            && s.on_ground
+            && !s.in_water
+            && !s.in_lava
+            && !s.on_fire
+            && s.hurt_time == 0
+            && !s.using_item
+            && s.vehicle.is_none()
+            && super::food_return::touching_gate(s, w)
+        {
+            self.retry = s.tick + 25;
+            for n in [2, 1] {
+                for (dx, dz) in DIRS {
+                    let p = s.feet().offset(dx * n, 0, dz * n);
+                    if (1..=n).all(|i| {
+                        let q = s.feet().offset(dx * i, 0, dz * i);
+                        safe(w, q)
+                            && dry(w, q)
+                            && s.entities.iter().all(|e| {
+                                !e.alive
+                                    || !(e.targeting_me || e.hostile)
+                                    || e.pos.distance_sqr(q.center()) > 64.
+                            })
+                    }) && let Some(step) = nether_leg(s, w, p, false)
+                    {
+                        self.attempts += 1;
+                        return Some(tag(step));
+                    }
+                }
+            }
+        }
+        Some(tag(super::observe()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Clearance {
     probe: Option<(u64, BlockPos)>,
@@ -497,6 +605,70 @@ mod tests {
                 .with("allowBreak", true),
             wall,
         )
+    }
+
+    #[test]
+    fn rebound_releases_the_gate_then_waits_twelve_full_ticks_without_contact() {
+        let (mut e, mut s, mut w, _, _) = pocket();
+        let gate = s.feet();
+        for dy in 0..3 {
+            w.set(gate.offset(1, dy, 0), "air");
+        }
+        e.observe(&s, &w);
+        e.clearance.spent = true;
+        s.dimension = "minecraft:overworld".into();
+        s.tick = 15;
+        e.observe(&s, &w);
+        assert!(!e.clearance.spent);
+        let (t, a) = e.rearm.exit(&s, &w, gate).unwrap();
+        assert_eq!(t, "baritone.goto");
+        assert_eq!(a.b("gateExit"), Some(true));
+        assert_eq!(a.b("gateReuse"), Some(true));
+        assert_eq!(a.b("allowBreak"), Some(false));
+        assert_eq!(a.b("allowPlace"), Some(false));
+        s.pos = gate.offset(1, 0, 0).bottom_center();
+        s.pos.x -= 0.35; // feet clear but body still in contact
+        s.tick = 25;
+        e.observe(&s, &w);
+        s.pos = gate.offset(2, 0, 0).bottom_center();
+        for tick in 26..37 {
+            s.tick = tick;
+            e.observe(&s, &w);
+            assert_eq!(e.rearm.exit(&s, &w, gate).unwrap().0, "game.get_state");
+        }
+        s.tick = 37;
+        e.observe(&s, &w);
+        assert!(e.rearm.exit(&s, &w, gate).is_none());
+    }
+
+    #[test]
+    fn initial_charge_is_uninterrupted_and_bad_landings_are_never_used() {
+        let (mut e, mut s, mut w, _, _) = pocket();
+        let gate = s.feet();
+        s.dimension = "minecraft:overworld".into();
+        for tick in 0..130 {
+            s.tick = tick;
+            e.observe(&s, &w);
+            assert!(e.rearm.exit(&s, &w, gate).is_none());
+        }
+        s.tick = 130;
+        e.observe(&s, &w);
+        assert_eq!(e.rearm.exit(&s, &w, gate).unwrap().0, "game.get_state");
+        for dy in 0..3 {
+            w.set(gate.offset(1, dy, 0), "air");
+        }
+        for tick in [155, 180, 205] {
+            s.tick = tick;
+            e.observe(&s, &w);
+            assert_eq!(
+                e.rearm.exit(&s, &w, gate).unwrap().0,
+                if tick == 205 {
+                    "game.get_state"
+                } else {
+                    "baritone.goto"
+                }
+            );
+        }
     }
 
     fn overhang(
