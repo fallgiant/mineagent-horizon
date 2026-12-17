@@ -40,7 +40,7 @@ pub(crate) fn ready(s: &Snapshot) -> bool {
         })
 }
 
-fn stable(b: &BlockInfo) -> bool {
+pub(super) fn stable(b: &BlockInfo) -> bool {
     b.standable()
         && b.collision == 1.
         && b.fluid == Fluid::None
@@ -52,7 +52,7 @@ fn stable(b: &BlockInfo) -> bool {
         )
 }
 
-fn open(b: &BlockInfo) -> bool {
+pub(super) fn open(b: &BlockInfo) -> bool {
     b.passable()
         && b.fluid == Fluid::None
         && !b.unsafe_floor

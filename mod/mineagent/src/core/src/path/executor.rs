@@ -519,7 +519,20 @@ impl Navigator {
             }
             Phase::Break(b) => self.mine(s, world, b, &mut c),
             Phase::Place(p) => self.place(s, world, &m, p, &mut c),
-            Phase::Walk => walk(s, world, &m, &mut c, escape),
+            Phase::Walk => {
+                walk(s, world, &m, &mut c, escape);
+                // A pinned surface walk can have been priced before the
+                // campaign's sprint preference was applied.
+                if matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal) && !self.settings.allow_sprint {
+                    c.sprint = false;
+                } else if !escape && m.kind == MoveKind::Traverse && m.sprint
+                    && !c.sprint && !c.sneak && !c.jump && c.forward > 0.
+                    && !goal.is_in_goal(m.to)
+                    && let Some(next) = self.moves.get(self.index + 1)
+                {
+                    c.sprint = straight_run(s, world, &m, next);
+                }
+            }
         }
         c
     }
@@ -774,6 +787,38 @@ pub fn standing_pos(s: &Snapshot, world: &dyn BlockView) -> BlockPos {
     f
 }
 
+// walk() normally releases sprint within a block of each move's center.
+// On an unbroken straight run that is still a full stride from the actual
+// braking point. Check both treads and shoulders again before carrying speed.
+fn straight_run(s: &Snapshot, world: &dyn BlockView, m: &Move, next: &Move) -> bool {
+    let dx = m.to.x - m.from.x;
+    let dz = m.to.z - m.from.z;
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.food < 16 || s.using_item
+        || s.hurt_time > 0 || s.gliding || s.vehicle.is_some() || s.vehicle_id.is_some()
+        || s.feet() != m.from || (s.pos.y - m.from.y as f64).abs() > 0.01
+        || m.from.y != m.to.y || dx.abs() + dz.abs() != 1 || !m.breaks.is_empty() || m.place.is_some()
+        || next.from != m.to || next.to != m.to.offset(dx, 0, dz) || !next.sprint
+        || next.kind != MoveKind::Traverse || !next.breaks.is_empty() || next.place.is_some()
+    {
+        return false;
+    }
+    let axis = Vec3::new(dx as f64, 0., dz as f64);
+    let side = Vec3::new(dz as f64, 0., -axis.x);
+    if crate::geom::wrap_degrees(s.yaw - yaw_of(axis)).abs() > 10.
+        || s.vel.dot(side).abs() > 0.045 || s.vel.horizontal_length() > 0.32
+        || s.pos.sub(m.from.bottom_center()).dot(side).abs() > 0.12
+    {
+        return false;
+    }
+    [m.from, m.to, next.to].into_iter().all(|p| {
+        [-1, 0, 1].into_iter().all(|offset| {
+            let q = p.offset(dz * offset, 0, -dx * offset);
+            world.block(q.down()).is_some_and(|b| super::surface::stable(&b))
+                && [q, q.up()].into_iter().all(|b| world.block(b).is_some_and(|v| super::surface::open(&v)))
+        })
+    })
+}
+
 fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls, escape: bool) {
     let target = m.to.bottom_center();
     let to = target.sub(s.pos);
@@ -978,6 +1023,85 @@ mod tests {
         s.integrated=true;
         nav.start(Goal::Block(to), NavSettings::default());
         assert_eq!(nav.last_return_pick(&s,p,&rock),None);
+    }
+
+    fn straight_lane(dx: i32, dz: i32, length: i32) -> (Sim, Navigator) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.yaw = yaw_of(Vec3::new(dx as f64, 0., dz as f64));
+        let start = sim.pos.block();
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(start.offset(dx * length, 0, dz * length)), NavSettings::default());
+        nav.moves = (0..length).map(|i| {
+            let from = start.offset(dx * i, 0, dz * i);
+            Move { from, to: from.offset(dx, 0, dz), kind: MoveKind::Traverse, cost: 1.,
+                sprint: true, breaks: vec![], place: None }
+        }).collect();
+        nav.segment_complete = true;
+        (sim, nav)
+    }
+
+    #[test]
+    fn flat_run_saves_ticks_over_per_cell_braking_in_all_directions() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut sim, mut nav) = straight_lane(dx, dz, 16);
+            let (mut reference, baseline) = straight_lane(dx, dz, 16);
+            for m in &baseline.moves {
+                for _ in 0..10 {
+                    if reference.pos.block() == m.to { break; }
+                    let mut c = Controls::idle();
+                    walk(&reference.snapshot(), &reference.world, m, &mut c, false);
+                    reference.apply(&c);
+                }
+                assert_eq!(reference.pos.block(), m.to);
+            }
+            let end = reference.pos.block();
+            while sim.pos.block() != end && sim.tick < 100 {
+                let s = sim.snapshot();
+                let c = nav.tick(&s, &sim.world);
+                assert!(!c.jump && !c.sneak && !c.use_click && !c.attack_hold);
+                if s.feet() == baseline.moves.last().unwrap().from
+                    && s.pos.distance(end.bottom_center()) <= 1.
+                {
+                    assert!(!c.sprint);
+                }
+                sim.apply(&c);
+            }
+            assert_eq!(sim.pos.block(), end);
+            assert_eq!(nav.replans, 0);
+            assert!(sim.tick + 4 <= reference.tick, "{} vs {}", sim.tick, reference.tick);
+        }
+    }
+
+    #[test]
+    fn sprint_carry_respects_live_tread_turns_and_opt_outs() {
+        for case in ["straight", "grass", "gap", "water", "lava", "ceiling", "shoulder",
+            "ice", "turn", "jump", "bridge", "edit", "hungry", "drift", "opt_out", "slow", "end"]
+        {
+            let (mut sim, mut nav) = straight_lane(1, 0, 3);
+            let p = nav.moves[1].to;
+            match case {
+                "grass" => sim.world.set(p, "short_grass"),
+                "gap" => sim.world.set(p.down(), "air"),
+                "water" => sim.world.set(p, "water"),
+                "lava" => sim.world.set(p.offset(0, 0, 1), "lava"),
+                "ceiling" => sim.world.set(p.up(), "stone"),
+                "shoulder" => sim.world.set(p.offset(0, -1, -1), "air"),
+                "ice" => sim.world.set(p.down(), "ice"),
+                "turn" => nav.moves[1].to = p.offset(-1, 0, 1),
+                "jump" => nav.moves[1].kind = MoveKind::Parkour,
+                "bridge" => nav.moves[1].kind = MoveKind::Bridge,
+                "edit" => nav.moves[1].breaks.push(p),
+                "hungry" => sim.food = 15,
+                "drift" => sim.vel.z = 0.09,
+                "opt_out" => { nav.settings.allow_sprint = false; sim.pos.x = 0.1; }
+                "slow" => nav.moves[1].sprint = false,
+                "end" => nav.goal = Some(Goal::Block(nav.moves[0].to)),
+                _ => {}
+            }
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            assert_eq!(c.sprint, matches!(case, "straight" | "grass"), "{case}");
+            assert!(!c.jump && c.forward > 0., "{case}");
+        }
     }
 
     #[test]
