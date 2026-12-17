@@ -19,6 +19,7 @@ pub(super) struct Lift {
     fire_picks: u32,
     wing_holds: u32,
     early_sweep_use: bool,
+    overhead_use: bool,
     sweep_tick: Option<u64>,
     impact_tick: Option<u64>,
     blocked_directions: Option<u32>,
@@ -63,6 +64,7 @@ impl Lift {
             .with("fireTopPicks", self.fire_picks)
             .with("wingHoldFrames", self.wing_holds)
             .with("earlySweepUse", self.early_sweep_use)
+            .with("overheadUse", self.overhead_use)
             .with("blockedCapDirections", self.blocked_directions)
             .with("lastBlockingKind", self.blocking_kind.as_deref())
             .with("wingBraceFrames", self.braces)
@@ -243,6 +245,31 @@ impl Cycle {
         threatened && Self::open_head_path(w,site,h)
     }
 
+    // A shallow vertical pass can miss the ordinary 3.55 projected
+    // radius by a fraction of a block even as both parts descend over
+    // the head of the bed. Require the full air prism, a coherent pair
+    // and continuous horizontal overlap with a narrow column. No lead
+    // beyond the click and no follow-up uses under this exception.
+    fn overhead_pass(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        if s.dragon_phase != Some(3) || s.hurt_time != 0 || s.damage_taken != 0. {
+            return false;
+        }
+        let Some((h,n)) = parts(s) else { return false; };
+        if h.health != n.health || !(0.9..=1.1).contains(&h.height)
+            || h.vel.dot(n.vel) < 0.95 * h.vel.length() * n.vel.length()
+        { return false; }
+        let closing = |e:&EntityInfo, now:f64, next:f64| {
+            let offset = e.pos.sub(site.head.center());
+            let future = offset.add(e.vel);
+            (-0.25..=-0.05).contains(&e.vel.y) && e.vel.length() < 0.9
+                && future.y >= 3. && offset.horizontal_length() <= 1.
+                && future.horizontal_length() <= 1.
+                && offset.length() <= now && future.length() <= next
+                && future.length() < offset.length()
+        };
+        closing(h,3.85,3.75) && closing(n,4.,3.8) && Self::open_head_path(w,site,h)
+    }
+
     fn open_head_path(w: &dyn BlockView, site: Site, h: &EntityInfo) -> bool {
         let a = h.pos;
         let b = a.add(h.vel);
@@ -371,9 +398,14 @@ impl Cycle {
         if !self.lift_requested || !self.lift.active() || p.confirmed.is_none() || self.waiting
             || self.window_ended || self.lift.blocks != 2
         { return false; }
-        if self.lift.displaced.is_none()
-            && site.stand.bottom_center().sub(s.pos).horizontal_length() <= 0.49
-        { return false; }
+        // A first knockback frame can still overlap the support while
+        // exceeding the stable-click limits. Send that frame to the same
+        // read-only recovery as a full displacement before lift_tick can
+        // terminate. In v153 the dragon destroyed the cap nine ticks later.
+        let offset = site.stand.bottom_center().sub(s.pos).horizontal_length();
+        let struck = s.dragon_phase == Some(3) && s.hurt_time > 0 && s.damage_taken > 0.
+            && (offset > 0.16 || s.vel.horizontal_length() > 0.06);
+        if self.lift.displaced.is_none() && offset <= 0.49 && !struck { return false; }
         let start = *self.lift.displaced.get_or_insert(s.tick);
         if s.tick.checked_sub(start).is_none_or(|age| age > 24)
             || s.count(&p.id) + 1 != p.count
@@ -648,8 +680,14 @@ impl Cycle {
                 && let Some((h, _)) = parts(s)
             {
                 if !close_pass(s, site) && !self.finishing_pass(s,w,site) {
-                    if self.uses != 0 || !Self::sweep_pass(s,w,site) { return Some(c); }
-                    self.lift.early_sweep_use = true;
+                    if self.uses != 0 { return Some(c); }
+                    if Self::sweep_pass(s,w,site) {
+                        self.lift.early_sweep_use = true;
+                    } else if Self::overhead_pass(s,w,site) {
+                        self.lift.overhead_use = true;
+                    } else {
+                        return Some(c);
+                    }
                 }
                 self.uses += 1;
                 self.waiting = true;

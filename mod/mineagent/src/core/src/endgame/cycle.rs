@@ -3372,6 +3372,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_wing_knockback_checks_two_empty_receipts_before_corner_recovery() {
+        for offset in [0.12,0.47] {
+            let (mut c,mut s,mut w,stage)=raised_placed();
+            let site=c.site.unwrap();
+            s.tick+=1;
+            s.pos.x+=offset;
+            s.damage_taken=2.5;
+            s.hurt_time=10;
+            s.vel=Vec3::new(0.18,-0.12,0.);
+            c.observe(&s,&w);
+            assert!(c.awaiting_cap_loss());
+            let action=c.tick(&s,&w,&stage).unwrap();
+            assert!(!action.use_click && !action.jump && action.forward==0.);
+            assert!(c.approach(&s,&w).is_none());
+            s.tick+=8;
+            s.pos=Vec3::new(2.68,62.,0.52);
+            s.damage_taken=0.;
+            s.hurt_time=2;
+            s.vel=Vec3::ZERO;
+            c.observe(&s,&w);
+            assert!(c.awaiting_cap_loss());
+            for cell in [site.foot,site.head] { w.set(cell,"air"); }
+            s.tick+=1;
+            c.observe(&s,&w);
+            c.observe(&s,&w);
+            assert!(c.awaiting_cap_loss());
+            s.tick+=1;
+            c.observe(&s,&w);
+            assert!(c.lift.lost_cap() && !c.done && c.placing.is_none());
+            assert_eq!((c.placed,c.uses,c.confirmed,c.damage),(1,0,0,0.));
+        }
+    }
+
+    #[test]
     fn a_displaced_live_cap_times_out_and_yields_to_breath() {
         let (mut c, mut s, w, stage) = raised_placed();
         s.pos = Vec3::new(-1.5,62.,0.5);
@@ -3423,6 +3457,39 @@ mod tests {
             let action = c.tick(&s,&w,&stage).unwrap();
             assert_eq!(action.use_click,case=="sweep","{case}");
             assert_eq!(c.lift.report().b("earlySweepUse"),Some(case=="sweep"));
+        }
+    }
+
+    #[test]
+    fn verified_overhead_opening_requires_both_parts_and_clear_covered_click() {
+        for case in ["clear","hurt","ascending","fast","diverging","off_axis","late",
+                     "changed_hp","blocked","no_pick","sneaking","followup","airborne"] {
+            let (mut c,mut s,mut w,stage)=raised_placed();
+            // v153 tick 5133 rotated from the south to the east stand.
+            let center=c.site.unwrap().head.center();
+            s.entities[0].pos=center.add(Vec3::new(-0.21374,3.67149,0.87948));
+            s.entities[0].vel=Vec3::new(-0.57464,-0.10403,-0.52818);
+            s.entities[1].pos=center.add(Vec3::new(0.72081,3.79304,0.54518));
+            s.entities[1].vel=Vec3::new(-0.52258,-0.10808,-0.41950);
+            match case {
+                "hurt"=>s.hurt_time=1,
+                "ascending"=>s.entities[1].vel.y=0.1,
+                "fast"=>s.entities[0].vel.x=-1.2,
+                "diverging"=>s.entities[1].vel.x=0.4,
+                "off_axis"=>for e in &mut s.entities {e.pos.z+=0.25;},
+                "late"=>s.dragon_phase=Some(6),
+                "changed_hp"=>s.entities[1].health=Some(199.),
+                "blocked"=>w.set(c.site.unwrap().head.up(),"end_stone"),
+                "no_pick"=>s.crosshair=None,
+                "sneaking"=>s.sneaking=true,
+                "followup"=>{c.uses=1;c.confirmed=1;}
+                "airborne"=>s.on_ground=false,
+                _=>{}
+            }
+            let action=c.tick(&s,&w,&stage).unwrap();
+            assert_eq!(action.use_click,case=="clear","{case}");
+            assert_eq!(c.lift.report().b("overheadUse"),Some(case=="clear"));
+            assert_eq!(c.lift.report().b("earlySweepUse"),Some(false));
         }
     }
 
