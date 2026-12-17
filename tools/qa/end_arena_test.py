@@ -214,6 +214,14 @@ class ClientEvidence(unittest.TestCase):
         self.assertNotIn('private',str(info))
         self.assertIsNone(arena.diagnostics({}, {}, {}, None))
 
+    def test_fire_evidence_includes_corner_blast_without_classifying_a_hit(self):
+        cells = [[0,62+y,0,'minecraft:bedrock'] for y in range(4)]
+        pos = [0.25,62.,-.9]
+        self.assertEqual(arena.podium_sites(cells, pos, None)['fire'], [])
+        cells += [[2,63,2,'minecraft:fire[age=1]'], [-2,63,3,'minecraft:fire'],
+                  [2,63,3,'minecraft:white_bed[part=head]'], [-1,62,2,'minecraft:soul_fire']]
+        self.assertEqual(arena.podium_sites(cells, pos, None)['fire'], [[-2,63,3],[2,63,2]])
+
     def test_podium_geometry_vs_reach(self):
         rock='minecraft:bedrock'
         cells=[[0,64+y,0,rock] for y in range(4)]+[[2,63,0,rock],[3,64,0,rock]]

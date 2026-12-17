@@ -185,6 +185,12 @@ class OpportunityRecorder:
         return dict(samples=self.samples,readFailures=self.failures,firstWindowClosed=self.closed)
 
 
+def podium_fire(cells):
+    # Preserve the distinction between an observed empty footprint and a
+    # missing scan. No extra block or entity polls during a short landing.
+    return sorted(b[:3] for b in cells if b[3].split('[')[0] == 'minecraft:fire')
+
+
 def witness(stop, recorder=None):
     """Observe the game independently of campaign counters. No control writes."""
     trace = []
@@ -196,13 +202,14 @@ def witness(stop, recorder=None):
         phase = boss.get('phase')
         x, y, z = map(math.floor, status['player']['position'])
         # Collect only in the podium area. An unloaded region cannot prove disappearance.
-        beds = None
+        beds = fire = None
         if max(abs(x), abs(z)) <= 9 and (phase in (3, *PERCH, 9) or trace and trace[-1]['beds']):
             cells = ctl('blocks', -5, y-5, -5, 5, y+5, 5, timeout=5)['blocks']
             if any(b[3] == 'minecraft:bedrock' for b in cells):
+                fire = podium_fire(cells)
                 beds = sorted(b[:3] for b in cells if b[3].split('[')[0] == 'minecraft:white_bed')
         row = dict(tick=status['ticks'], phase=phase, boss=boss.get('id'), hp=boss.get('health'),
-                   dying=boss.get('death_time', 0), beds=beds, y=y)
+                   dying=boss.get('death_time', 0), beds=beds, fire=fire, y=y)
         if trace and row['tick'] < trace[-1]['tick']:
             raise RuntimeError('Clock reset during cycle')
         if not trace or row != trace[-1]:
@@ -489,7 +496,7 @@ def podium_sites(cells, pos, pick):
                 sites[name] = 'clear_out_of_reach'
             elif pick == list(support):
                 sites[name] = 'clear_aimed_at_support'
-    return dict(standY=y, orientations=sites)
+    return dict(standY=y, orientations=sites, fire=podium_fire(cells))
 
 
 def diagnostics(status, player, last, cells):
