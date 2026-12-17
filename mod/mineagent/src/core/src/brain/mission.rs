@@ -93,8 +93,18 @@ impl Mission {
 
 // Rotten flesh can inflict Hunger. Keep it outside the normal food table.
 // Below sprint range, use the minimum needed for escape and hunting.
-// Above that, only a critical player with enough for regeneration may
-// take another bite. Recheck actual food and threats throughout use.
+// Above sprint range a wounded night runner may need two bites before
+// the next pursuit. Never spend the last portion short of regeneration.
+fn night_ration(s: &Snapshot) -> bool {
+    s.health > 4. && s.health <= 12. && (10..18).contains(&s.food)
+        && matches!(s.day_time, Some(12000..23000)) && s.can_sleep_now == Some(true)
+        && s.vehicle_id.is_none() && !s.eye_in_water && s.sleeping_head.is_none()
+        && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit
+            || matches!(e.short_kind(),"arrow"|"spectral_arrow"|"trident"|"small_fireball"|"fireball"))
+            && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) <= 24.*24.))
+}
+
+
 fn emergency_ration(s: &Snapshot, args: &Json) -> Option<usize> {
     if args.s("goal") != Some("dragon") || args.b("freshWorld") != Some(true)
         || args.b("creditsRun") != Some(true) || !s.integrated || !s.in_world
@@ -102,7 +112,7 @@ fn emergency_ration(s: &Snapshot, args: &Json) -> Option<usize> {
         || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
         || s.gliding || s.vehicle.is_some() || s.screen_open || s.menu.is_some()
         || s.hurt_time > 0 || s.damage_taken > 0. || !s.health.is_finite() || s.health <= 0.
-        || s.food >= 18 || (s.food > 6 && (s.health > 4. || s.food + 4 * s.count("rotten_flesh").min(5) < 18))
+        || s.food >= 18 || (s.food > 6 && ((s.health > 4. && !night_ration(s)) || s.food + 4 * s.count("rotten_flesh").min(5) < 18))
         || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
         || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
             || e.alive && (e.hostile || e.fuse_lit || e.targeting_me || matches!(e.short_kind(),"arrow"|"trident"))
@@ -157,6 +167,23 @@ fn recovery_roast(s: &Snapshot, w: &dyn BlockView, args: &Json) -> Option<Json> 
 }
 
 impl Brain {
+    // One fresh attempt per Hunger window. Only the actual receipt of a
+    // first bite permits a second, within six seconds and at higher hunger.
+    fn ration_window(&self, s: &Snapshot) -> bool {
+        if s.health <= 4. { return true; }
+        let mut recent = self.events.events.iter().rev()
+            .take_while(|e| s.millis.saturating_sub(e.at_ms) < 36_000)
+            .filter(|e| matches!(e.kind.as_str(), "sprint_ration"|"night_ration"|"ate"));
+        let Some(last) = recent.next() else { return true; };
+        if last.kind != "ate" { return false; }
+        let mut orders = recent.filter(|e| matches!(e.kind.as_str(), "sprint_ration"|"night_ration"));
+        let Some(first) = orders.next() else { return true; };
+        first.kind == "night_ration" && orders.next().is_none() && night_ration(s)
+            && s.millis.saturating_sub(first.at_ms) <= 6000
+            && last.data.f("food") == Some(s.food as f64)
+            && first.data.f("food").is_some_and(|n| n < s.food as f64)
+    }
+
     pub(super) fn holding_emergency_ration(&self, s: &Snapshot) -> bool {
         self.mission.as_ref().is_some_and(|m| m.phase=="emergency_ration"
             && emergency_ration(s,&m.args).is_some() && s.held().is_some_and(|i| i.short()=="rotten_flesh"))
@@ -815,8 +842,10 @@ impl Brain {
             && self.pending_inventory.is_empty() && self.eating.is_none()
             && let Some(slot)=emergency_ration(s,&m.args)
             && !self.events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms) < 60_000)
-                .any(|e| e.kind == "eat_failed" || s.health > 4. && e.kind == "sprint_ration"
-                    && s.millis.saturating_sub(e.at_ms) < 36_000)
+                .any(|e| e.kind == "eat_failed")
+            && self.ration_window(s)
+            && (s.health <= 4. || s.food <= 6 || w.block(s.feet().down()).is_some_and(|b|
+                b.full() && b.standable() && !b.dangerous && !b.unsafe_floor && !b.falls))
             && !Combat::exposed_to_bow(s,w)
             // Do not displace a close hunt, crop harvest or funded kitchen
             // action for a sprint refill. The old critical-health exception
@@ -828,7 +857,7 @@ impl Brain {
             if s.health > 4. {
                 // Cover the entire six-second use timeout plus Hunger's
                 // thirty seconds, even if the player spent sprint immediately.
-                self.event("sprint_ration",Json::obj().with("food",s.food));
+                self.event(if night_ration(s) { "night_ration" } else { "sprint_ration" },Json::obj().with("food",s.food));
             }
             self.begin_meal(s,slot);
             m.phase="emergency_ration";
@@ -1471,6 +1500,48 @@ mod tests {
             s.food=food;
             assert_eq!(emergency_ration(&s,&args),(food<=6).then_some(13),"{food}");
         }
+    }
+
+    #[test]
+    fn wounded_night_forager_requires_a_clear_gap_and_one_real_receipt_per_bite() {
+        let mut sim = Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
+        sim.give(2,"rotten_flesh",5);
+        let mut s = sim.snapshot();
+        s.integrated=true;
+        s.day_time=Some(20075);
+        s.can_sleep_now=Some(true);
+        s.health=11.5;
+        s.food=13;
+        s.millis=10000;
+        let args=Json::obj().with("goal","dragon").with("freshWorld",true).with("creditsRun",true);
+        for mode in ["day","unknown","short","phantom","fed","well"] {
+            let mut r=s.clone();
+            match mode {
+                "day"=>r.day_time=Some(1000),
+                "unknown"=>r.can_sleep_now=None,
+                "short"=>r.inventory[2].as_mut().unwrap().count=1,
+                "phantom"=>r.entities.push(crate::snapshot::EntityInfo {
+                    alive:true,hostile:true,kind:"phantom".into(),pos:r.pos.add(Vec3::new(0.,19.,0.)),
+                    ..Default::default()}),
+                "fed"=>r.food=18,
+                _=>r.health=13.,
+            }
+            assert_eq!(emergency_ration(&r,&args),None,"{mode}");
+        }
+        let mut b=Brain::new("trial","epoch".into());
+        b.call("agent.campaign_start",&Json::obj().with("goal","credits").with("freshWorld",true),&s,&sim.world);
+        b.mission_start(&args,&s,&sim.world);
+        b.mission_tick(&s,&sim.world);
+        assert!(b.eating.is_some() && !b.ration_window(&s));
+        s.food=17;
+        s.millis+=1700;
+        assert!(!b.ration_window(&s));
+        b.events.push("ate",s.millis,Json::obj().with("food",17));
+        assert!(b.ration_window(&s));
+        b.events.push("night_ration",s.millis,Json::obj().with("food",17));
+        b.events.push("ate",s.millis+1700,Json::obj().with("food",17));
+        s.millis+=1700;
+        assert!(!b.ration_window(&s));
     }
 
     #[test]
