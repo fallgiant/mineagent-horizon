@@ -109,14 +109,16 @@ pub(super) fn clear(w: &dyn BlockView, m: &Move, max_fall: i32) -> bool {
             }
         }
     }
-    // Flood back from the landing, never relying on diagonal corner cuts,
+    // Flood back from either bank, never relying on diagonal corner cuts,
     // digging a stair or any cells outside the inspected strip.
     let len = ((width + 2) * 3) as usize;
     let mut queue = [0usize; 15];
     let start = (3 * width + 1) as usize;
     queue[0] = start;
-    let mut seen = 1u16 << start;
-    let (mut head, mut tail) = (0, 1);
+    // A slip may return to takeoff even if the two banks are disconnected.
+    queue[1] = 1;
+    let mut seen = (1u16 << start) | (1u16 << 1);
+    let (mut head, mut tail) = (0, 2);
     while head < tail {
         let i = queue[head];
         head += 1;
