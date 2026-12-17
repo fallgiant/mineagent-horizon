@@ -182,6 +182,7 @@ impl Brain {
         // mission retreats or longer campaign escapes can claim the input.
         if (self.mission.is_some() || self.campaign.is_some())
             && !self.workshop.busy() && !self.extra.paused && !self.extra.busy() && self.eating.is_none()
+            && !self.escaping_pack(s)
             && self.combat.prepare_defense(s, w, self.mission.as_ref()
                 .and_then(|m| m.args.f("retreatHealth")).unwrap_or(9.) as f32)
         {

@@ -20,6 +20,8 @@ mod revisit;
 mod rest;
 #[path = "retreat_meal.rs"]
 mod retreat_meal;
+#[path = "pack_escape.rs"]
+mod pack_escape;
 #[path = "bed_supply.rs"]
 mod bed_supply;
 #[path = "portal_camp.rs"]
@@ -234,6 +236,7 @@ pub(super) struct Campaign {
     pursuers: Vec<(i32, u64)>,
     pillager_gap: Option<(i32,u64)>,
     cover_after: u64,
+    pack: pack_escape::Pack,
     melee_runner: Option<(i32, u64)>,
     work_after: u64,
     exit_observed: Option<u64>,
@@ -444,6 +447,7 @@ impl Campaign {
     }
 
     fn reset_stage_routes(&mut self) {
+        self.pack = Default::default();
         self.return_for_handles = false;
         self.surface_surveys.clear();
         self.search_origin = None;
@@ -725,6 +729,7 @@ impl Brain {
             pursuers: Vec::new(),
             pillager_gap: None,
             cover_after: 0,
+            pack: Default::default(),
             melee_runner: None,
             work_after: 0,
             exit_observed: None,
@@ -2230,6 +2235,15 @@ impl Brain {
         if ranged && c.melee_runner.is_none() && let Some(id) = fast_contact {
             c.melee_runner = Some((id, s.millis.saturating_add(14_000)));
         }
+        // Mixed melee pressure used to drop the escape at eight blocks
+        // whenever hunger was too high to qualify for a retreat meal.
+        let pack = c.pack.observe(s,w,solo,self.eating.is_some());
+        let emergency = !pack.is_empty() && !ranged && !shooter_present;
+        if emergency {
+            for &(_,p) in &pack {
+                if !threats.contains(&p) { threats.push(p); }
+            }
+        }
         let pursuit = if (wounded || meal_gap || fast_contact.is_some())
             && s.food > 6 && !ranged && !shooter_present
             && let Some((id,p,tracked)) = runner
@@ -2241,7 +2255,7 @@ impl Brain {
             }
             if !threats.contains(&p) { threats.push(p); }
             true
-        } else { false };
+        } else { emergency };
         // Resume an actual pending resource survey on a checked flank. The
         // workshop cooldown remains in effect while the pack follows.
         if solo && stage.b("explore") != Some(false) && !ranged && !shooter_present
@@ -2267,13 +2281,13 @@ impl Brain {
             let quiet = if s.health < 5. { 6000 } else { 2500 };
             // Keep the meal handoff available throughout a long sprint,
             // even after the pursuer drops outside ordinary melee range.
-            if ranged || close || (pursuit && meal_gap) {
+            if ranged || close || emergency || (pursuit && meal_gap) {
                 c.work_after = c.work_after.max(s.millis.saturating_add(quiet));
             }
             // A scouting destination is expendable. Reassess from cover
             // instead of walking back across the line of fire after evasion.
             // Preserve explicit missions and solved endgame destinations.
-            let interrupted_forage = (hungry_chase && meal_gap || injured_scout) && c.phase == "foraging"
+            let interrupted_forage = (emergency || hungry_chase && meal_gap || injured_scout) && c.phase == "foraging"
                 && c.last.s("action") == Some("baritone.goto")
                 && c.last.get("next").and_then(|n| n.s("kind")) == Some("forage");
             if (c.phase == "exploring" || interrupted_forage) && !c.awaiting && self.mission.is_none()
@@ -2376,7 +2390,9 @@ impl Brain {
         }
         // Brief occlusion may be a single tree. Finish the existing dry
         // retreat during the quiet interval without tracking through walls.
-        let coast = recovering && shooter_present && matches!(&c.evade.goal,
+        let coast = recovering && self.eating.is_none() && c.pack.coast(s)
+            && matches!(&c.evade.goal,Some(Goal::RunAway {distance:16.,..}))
+            || recovering && shooter_present && matches!(&c.evade.goal,
             Some(Goal::RunAway { distance, .. }) if *distance > 16.);
         if !ranged && !pursuit && !(recovering && close) && !coast && !keep_cover && s.on_ground {
             if c.evade.active() {
@@ -2397,7 +2413,9 @@ impl Brain {
             && c.evade.goal.as_ref().is_some_and(|goal| goal.is_in_goal(s.feet()));
         // A newly visible archer must not wait out a melee route's
         // refresh timer, even if the runner was visible last tick.
-        let upgrade = ranged && c.evade.active() && matches!(&c.evade.goal,
+        let upgrade = emergency && c.evade.active()
+            && matches!(&c.evade.goal, Some(Goal::RunAway {distance:9.,..}))
+            || ranged && c.evade.active() && matches!(&c.evade.goal,
             Some(Goal::RunAway { distance: 16., .. }));
         if pressure && s.on_ground
             && (upgrade || reached_old || s.millis >= c.retry_evade && (!c.evade.active() || stale)) {
@@ -2418,12 +2436,15 @@ impl Brain {
         }
         if !c.evade.active() { return None; }
         let f = s.feet();
+        // Keep the route outside the newly opened gap even when the
+        // A* endpoint on the other side of the pack looks cheaper.
+        if emergency { visible_shooters = pack; }
         visible_shooters.sort_unstable_by_key(|(_, a)| f.offset(0, a.y - f.y, 0).dist_sqr(*a));
         visible_shooters.truncate(12);
         let range = visible_shooters.first().map_or(0., |&(_, a)| {
             (f.offset(0, a.y - f.y, 0).dist_sqr(a) as f64).sqrt()
         });
-        let controls = if range >= 12. {
+        let controls = if range >= 12. || emergency && range >= 5. {
             // Allow a small lateral adjustment on angled approaches. At
             // long range preserve space to turn around terrain obstacles.
             let margin = (range - 0.75).min(21.);
@@ -4294,6 +4315,95 @@ mod tests {
         assert!(b.campaign_work_unsafe(&s));
         s.millis += 2500;
         assert!(!b.campaign_work_unsafe(&s));
+    }
+
+    #[test]
+    fn hit_by_pack_with_full_food_does_not_reverse_into_trailing_mobs() {
+        for second in ["spider","zombie"] {
+            let (mut b,mut s,w)=fixture();
+            s.integrated=true;
+            s.food=20;
+            s.health=17.;
+            s.damage_taken=2.;
+            s.inventory[0]=Some(Item::new("stone_axe",1));
+            s.inventory[38]=Some(Item::new("iron_chestplate",1));
+            s.inventory[40]=Some(Item::new("shield",1));
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            s.entities.push(pressure_mob(41,"zombie",3.25,0.5));
+            s.entities.push(pressure_mob(42,second,4.,1.5));
+            assert!(b.mission_escape(&s,&w).is_some());
+            assert!(b.escaping_pack(&s));
+            s.damage_taken=0.;
+            s.millis+=1500;
+            s.pos.x=-7.5;
+            s.entities.reverse();
+            assert!(b.mission_escape(&s,&w).is_some());
+            let route=&b.campaign.as_ref().unwrap().evade;
+            assert!(matches!(&route.goal,Some(Goal::RunAway{from,distance:16.}) if from.len()==2));
+            assert!(!route.settings.allow_break && !route.settings.allow_place);
+            s.entities.pop();
+            s.millis+=1500;
+            assert!(b.mission_escape(&s,&w).is_some());
+            s.pos.x=-16.5;
+            s.millis+=1500;
+            assert!(b.mission_escape(&s,&w).is_none());
+            assert!(!b.escaping_pack(&s) && b.campaign_work_unsafe(&s));
+            s.millis+=3000;
+            assert!(!b.campaign_work_unsafe(&s));
+        }
+    }
+
+    #[test]
+    fn escape_to_meal_requires_the_trailing_spider_to_clear_too() {
+        let (mut b,mut s,w)=fixture();
+        s.integrated=true;
+        s.food=16;
+        s.health=11.;
+        s.damage_taken=2.;
+        s.inventory[0]=Some(Item::new("cooked_beef",1));
+        start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+        s.entities.push(pressure_mob(41,"zombie",3.,0.5));
+        s.entities.push(pressure_mob(42,"spider",4.,0.5));
+        assert!(b.campaign_escape(&s,&w).is_some());
+        s.damage_taken=0.;
+        s.millis+=1500;
+        s.entities[0].pos.x=19.;
+        s.entities[1].pos.x=11.;
+        b.campaign_escape(&s,&w);
+        assert!(b.eating.is_none() && b.escaping_pack(&s));
+        s.millis+=1500;
+        s.entities[1].pos.x=17.;
+        b.campaign_escape(&s,&w);
+        assert!(b.eating.is_some() && !b.escaping_pack(&s));
+        s.millis+=500;
+        s.entities[1].pos.x=14.;
+        assert!(b.campaign_escape(&s,&w).is_none());
+        assert!(!b.campaign.as_ref().unwrap().evade.active());
+    }
+
+    #[test]
+    fn pack_commitment_expires_and_does_not_replace_normal_duels() {
+        let (mut b,mut s,w)=fixture();
+        s.integrated=true;
+        s.damage_taken=2.;
+        s.health=18.;
+        start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+        s.entities.push(pressure_mob(41,"zombie",3.25,0.5));
+        b.campaign_escape(&s,&w);
+        assert!(!b.escaping_pack(&s));
+        s.health=8.;
+        b.campaign_escape(&s,&w);
+        assert!(b.escaping_pack(&s));
+        s.damage_taken=0.;
+        s.food=20;
+        s.health=18.;
+        s.entities[0].pos.x=11.;
+        s.millis+=14_000;
+        b.campaign_escape(&s,&w);
+        assert!(b.escaping_pack(&s));
+        s.millis+=1500;
+        assert!(b.campaign_escape(&s,&w).is_none());
+        assert!(!b.escaping_pack(&s));
     }
 
     #[test]
