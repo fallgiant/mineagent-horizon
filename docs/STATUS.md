@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-0c333a098ba3` with bridge SHA-256 `90a24ec4572adc0709c51d4282e734e9706cf37cd7f6924d0ce8e0ec2e9f4441`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-dd69abbe952f` with bridge SHA-256 `e24c2919b67f12b7698d789afa109b37c8d992d4f86fc3b9bf73d964451374fe`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [deep vein replay](results/dec17/deep_lake3.jsonl) on `ab406154def8` cooled and collected ten obsidian at Y −55 with zero damage. The [first full inventory trial](results/dec17/diamond_pack1.jsonl) passed the gallery but exceeded 240 ticks in the shaft despite a diamond pickup after 44 ticks. The controller kept pursuing discarded cobblestone. On `dd69abbe952f` the [repeat](results/dec17/diamond_pack2.jsonl) passed both gallery and shaft in 51 and 59 ticks respectively. Both retained 192 cobblestone with one diamond and no damage. Only counts and pick wear reproduce the failed fresh run. Terrain and remaining slot assignments are synthetic. Integrated checks passed 1,565 Rust tests and 898 Python tests.
 
 Fresh run 23 on `fec74e88ebf4` ended after 2,003 seconds with a full pack at Y −17. Fresh run 24 on `0c333a098ba3` failed its cursor audit at 325.5 seconds with a container open. The other client closed in the same second. Causation is unknown. Both clients exited cleanly and neither world earned credits. The [isolated launcher](../tools/qa/isolated_lane.py) assigns a separate visible desktop per run and preserves the input checks.
 
