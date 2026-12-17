@@ -507,9 +507,19 @@ pub(crate) fn reserve_log(s: &Snapshot, w: &dyn BlockView) -> Option<(String, Js
     adjacent_log(s, w)
 }
 
+// Two single-species four-board stacks can pay for a table, but a
+// third unrelated log would leave us at the twelve-board reserve ceiling
+// with no craftable hull. Apply the same constraint to detours and to
+// fresh sightings after arrival. Keep the old caps on walks and cuts.
+fn need_matching_log(s: &Snapshot) -> bool {
+    let stock = WOOD.iter().map(|wood| board_supply(s, wood));
+    stock.clone().sum::<u32>() >= 8 && stock.max().unwrap_or(0) < 5
+}
+
 fn adjacent_log(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
     // Inspect one local volume regardless of how many species are supported.
     // Detached stumps do not hide a still-attached upper log after two cuts.
+    let matching_only = need_matching_log(s);
     let mut candidates = Vec::new();
     for y in 0..=3 {
         for x in -3..=3 {
@@ -521,6 +531,7 @@ fn adjacent_log(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
                 };
                 if !WOOD.contains(&wood)
                     || wood == "bamboo"
+                    || (matching_only && board_supply(s, wood) == 0)
                     || !block.breakable()
                     || block.dangerous
                     || !crate::interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 4.2)
@@ -864,9 +875,10 @@ impl Boat {
         if self.detours >= 2 && !final_walk {
             return None;
         }
+        let matching_only = need_matching_log(s);
         let logs: Vec<_> = WOOD
             .iter()
-            .filter(|wood| **wood != "bamboo")
+            .filter(|wood| **wood != "bamboo" && (!matching_only || board_supply(s, wood) > 0))
             .map(|wood| format!("{wood}_log"))
             .collect();
         let ids: Vec<_> = logs.iter().map(String::as_str).collect();
@@ -2937,6 +2949,40 @@ mod tests {
         b.preparation = 10;
         assert!(b.request(&s, ("crafting.craft".into(), Json::obj())).is_some());
         assert!(b.request(&s, ("baritone.mine".into(), Json::obj())).is_none());
+    }
+
+    #[test]
+    fn final_timber_trip_cannot_strand_three_unmatched_board_stacks() {
+        let (mut s, mut w, _) = shore(66);
+        s.pos.z = -5.5;
+        let origin = s.feet();
+        s.inventory = vec![Some(Item::new("oak_planks", 4)), Some(Item::new("birch_planks", 4))];
+        let mut b = Boat::default();
+        b.detours = 2;
+        b.gathered = 2;
+        let wrong = origin.offset(-2, 0, 0);
+        w.set(wrong, "acacia_log");
+        w.set(wrong.up(), "acacia_leaves");
+        assert!(reserve_log(&s, &w).is_none());
+        assert!(prepare(&s, &w, true).is_none());
+        assert!(b.timber_step(&s, &w, origin).is_none());
+        assert_eq!(b.detours, 2);
+        let oak = origin.offset(8, 0, 0);
+        for dy in 0..4 {
+            w.set(oak.offset(0, dy, 0), "oak_log");
+        }
+        w.set(oak.offset(0, 4, 0), "oak_leaves");
+        let (tool, args) = b.timber_step(&s, &w, origin).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert!(args.i("x").is_some_and(|x| x >= 6));
+        assert_eq!(b.detours, 3);
+        s.pos = oak.offset(-2, 0, 0).bottom_center();
+        let (tool, args) = reserve_log(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.get("blocks"), Some(&Json::from(vec!["minecraft:oak_log"])));
+        s.inventory.push(Some(Item::new("oak_log", 1)));
+        assert!(enough_wood(&s));
+        assert!(reserve_log(&s, &w).is_none());
     }
 
     #[test]
