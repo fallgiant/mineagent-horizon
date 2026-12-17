@@ -6467,7 +6467,6 @@ mod tests {
         }
     }
 
-mod tests {
     #[test]
     fn surface_shortcuts_obey_campaign_and_navigation_opt_outs() {
         for key in [
