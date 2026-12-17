@@ -1,0 +1,15 @@
+{"event":"supplied_observation","revision":"d65ad8e","version":"native-7ec3f5b-b1eb37654ac1","sourceSHA256":"a490c575e5d5b1dbc9c1f6a5d5b3be07738d36f558090debca4a0085eb91cf7e","inventory":{"arrow":192,"bow":1,"cobblestone":128,"cooked_beef":48,"iron_boots":1,"iron_chestplate":1,"iron_helmet":1,"iron_leggings":1,"iron_pickaxe":1,"iron_sword":1,"shield":1,"water_bucket":1,"white_bed":6},"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":108.96,"crystal":275,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":140.08,"crystal":277,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":143.01,"crystal":262,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":156.91,"crystal":260,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":169.88,"crystal":250,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":175.91,"crystal":276,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":183.08,"crystal":252,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":184.18,"crystal":251,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":208.41,"crystal":253,"supplied":true,"creditsEligible":false}
+{"event":"cleared_cap","seconds":229.38,"crystal":261,"supplied":true,"creditsEligible":false}
+{"event":"sample","seconds":1117.31,"hp":20.0,"arrows":127,"beds":6,"screen":"win","exitSeen":true,"supplied":true,"creditsEligible":false}
+{"event":"result","inputSeq":36,"initialInputSeq":36,"seconds":1117.31,"dragonHpRange":[0.0,200.0],"clearedCaps":[250,251,252,253,260,261,262,275,276,277],"supplied":true,"creditsEligible":false}
+{"event":"server_check","absent":["Test passed"],"spectatorProbe":true,"beds":6,"supplied":true,"creditsEligible":false}
+{"event":"failed","verifier":"require-mixed","reason":"Missing mixed fight evidence","bedHits":0,"arrowsSpent":67,"persistedWinAudited":false,"supplied":true,"creditsEligible":false}
