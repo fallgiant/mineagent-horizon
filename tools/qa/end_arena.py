@@ -194,6 +194,7 @@ def podium_fire(cells):
 def witness(stop, recorder=None):
     """Observe the game independently of campaign counters. No control writes."""
     trace = []
+    last_tracked = None
     while not stop.is_set():
         precompleted = recorder is not None and recorder.ready()
         status = ctl('status', timeout=5)
@@ -217,7 +218,14 @@ def witness(stop, recorder=None):
         check(len(trace) <= 50000, 'Oversized cycle trace')
         if recorder is not None:
             recorder.observe(status,beds,precompleted)
-        stop.wait(.025 if phase in (3, *PERCH) else .12)
+        # On approach the dragon can briefly leave the tracking radius.
+        # Resolve the two edges of that gap at tick cadence, keeping every
+        # missing observation and the same eight-tick evidence requirement.
+        if row['hp'] is not None:
+            last_tracked = row['tick']
+        tracking_edge = (last_tracked is not None and row['tick'] - last_tracked <= 8
+                         and (row['hp'] is None or math.hypot(x, z) >= 40))
+        stop.wait(.025 if phase in (3, *PERCH) or tracking_edge else .12)
     return trace
 
 

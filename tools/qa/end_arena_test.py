@@ -305,6 +305,21 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.pool.submit.call_count,6)
         self.assertEqual(self.rec.report()['readFailures'],3)
 
+    def test_tracking_edge_keeps_null_rows_and_never_bridges_a_long_absence(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False] * 5 + [True]
+        frames = [self.frame(tick, 0) for tick in (584, 585, 591, 593, 594)]
+        for frame in frames:
+            frame['player']['position'] = [76., 60., 1.]
+        for frame in frames[1:4]:
+            frame['fight'] = {}
+        with patch.object(arena, 'ctl', side_effect=frames):
+            trace = arena.witness(stop)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [.025,.025,.025,.12,.025])
+        self.assertEqual([r['hp'] for r in trace], [200,None,None,None,200])
+        self.assertEqual(arena.classify(trace, {'dragonCycle': {'confirmed': 1}}, 5, []),
+                         'observation_gap')
+
     def test_preserves_witness_and_caps(self):
         with patch.object(arena.time,'monotonic',side_effect=range(2000)):
             for tick in range(500):
