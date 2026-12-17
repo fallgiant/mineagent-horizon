@@ -461,6 +461,7 @@ pub(super) struct Cycle {
     descent: Option<u64>,
     perched: bool,
     first_perch: Option<(u64, i32)>,
+    late_opening: Option<i32>,
     window_ended: bool,
     growl_since: Option<u64>,
     scan: [Option<Scan>; 4],
@@ -509,6 +510,7 @@ impl Cycle {
             .with("lateWatch", self.late_watch.is_some())
             .with("lateApproach", self.late_started)
             .with("perchSeen", self.perched)
+            .with("lateOpening", self.late_opening.is_some())
             .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
             .with("scanVetoes", self.scan_vetoes)
@@ -637,6 +639,13 @@ impl Cycle {
         } else if self.perched {
             self.first_perch = None;
         }
+        if let Some(id) = self.late_opening
+            && self.uses == 0
+            && (!matches!(s.dragon_phase, Some(3 | 6 | 7)) || self.window_ended
+                || parts(s).is_none_or(|(h,n)| h.id != id || h.health != n.health))
+        {
+            self.late_opening = None;
+        }
         if self.observe_displaced_cap(s, w) { return; }
         if self.waiting && s.tick.checked_sub(self.use_tick).is_none_or(|age| age > 8) {
             self.stop("no_verified_hit");
@@ -676,6 +685,16 @@ impl Cycle {
                 let matches = site.matches(w, &p.id) && s.count(&p.id) + 1 == p.count;
                 if p.confirmed.is_none() && matches {
                     p.confirmed = Some(s.tick);
+                    // The dragon can still be descending as the original
+                    // deadline passes. Only a late, already receipted corner
+                    // bed may bridge that gap, never a fresh placement.
+                    if self.placed == 0 && self.uses == 0 && !self.perched && site.corner()
+                        && s.dragon_phase == Some(3) && !self.window_ended
+                        && self.descent.is_some_and(|start| (320..=400).contains(&s.tick.saturating_sub(start)))
+                        && let Some((h,n)) = parts(s) && h.health == n.health
+                    {
+                        self.late_opening = Some(h.id);
+                    }
                     self.placed += 1;
                     self.status = Some("placed");
                 } else if !matches && (p.confirmed.is_some() || s.tick.saturating_sub(p.tick) > 12)
@@ -700,15 +719,28 @@ impl Cycle {
         if tick.saturating_sub(start) <= 400 {
             return true;
         }
+        // Four seconds at most to finish that opening, ending at the
+        // first breath. Both bed halves, stock, aim, cover and range are
+        // rechecked in tick(); a timeout cannot buy another bed.
+        if let Some(id) = self.late_opening && self.uses == 0 {
+            return self.placed == 1 && self.confirmed == 0 && !self.window_ended
+                && self.placing.as_ref().is_some_and(|p| p.confirmed.is_some())
+                && self.bed_hazard.is_none() && tick.saturating_sub(start) <= 480
+                && (s.dragon_phase == Some(3) && !self.perched
+                    || matches!(s.dragon_phase, Some(6 | 7))
+                        && self.first_perch.is_some_and(|(_, boss)| boss == id))
+                && parts(s).is_some_and(|(h,n)| h.id == id && h.health == n.health);
+        }
         let Some((landed, boss)) = self.first_perch else {
             return false;
         };
+        let landing_limit = if self.late_opening == Some(boss) { 480 } else { 400 };
         !self.window_ended
             && self.confirmed > 0
             && self.confirmed == self.uses
             && self.after.is_some_and(|hp| hp > 0.)
             && matches!(s.dragon_phase, Some(5..=7))
-            && (start..=start.saturating_add(400)).contains(&landed)
+            && (start..=start.saturating_add(landing_limit)).contains(&landed)
             && tick.saturating_sub(start) <= 640
             && tick.saturating_sub(landed) <= 400
             && self.boss == Some(boss)
@@ -723,7 +755,7 @@ impl Cycle {
         // Check the same hitbox now and one tick ahead at both clicks.
         let center = site.head.center();
         parts(s).is_some_and(|(head, neck)| {
-            Some(head.id) == self.boss
+            Some(head.id) == self.boss.or(self.late_opening)
                 && [head, neck].into_iter().any(|e| {
                     e.pos.distance(center) <= 4.2 && e.pos.add(e.vel).distance(center) <= 4.2
                 })

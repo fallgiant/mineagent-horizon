@@ -297,3 +297,102 @@ fn dimension_scan_timings_fit_first_perch_only_and_have_a_fixed_deadline() {
         assert_eq!(c.status, Some("budget"));
     }
 }
+
+// D9 observed a receipted ground bed by descent+379 and phase 6 only
+// at +411. The part poses below are synthetic positive/negative controls.
+// The transcript contains the boss root, not the individual jaw boxes.
+fn late_ground_bed() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut s, _, stage) = fixture();
+    let mut w = podium();
+    let site = Site {
+        stand: BlockPos::new(1, 62, 0),
+        foot: BlockPos::new(-2, 63, 2),
+        head: BlockPos::new(-3, 63, 2),
+        facing: "west",
+    };
+    for (i, kind) in ["boots", "leggings", "chestplate", "helmet"].iter().enumerate() {
+        s.inventory[36 + i] = Some(Item::new(&format!("iron_{kind}"), 1));
+    }
+    s.pos = site.target();
+    s.tick = 1825;
+    let mut c = Cycle {
+        lab: true,
+        site: Some(site),
+        staging_since: Some(220),
+        start: Some(808),
+        descent: Some(1446),
+        placing: Some(Placed {
+            tick: s.tick - 2,
+            id: "minecraft:red_bed".into(),
+            count: 2,
+            confirmed: None,
+        }),
+        ..Default::default()
+    };
+    w.set(site.foot, "red_bed[facing=west,part=foot]");
+    w.set(site.head, "red_bed[facing=west,part=head]");
+    s.inventory[0] = None;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    assert!(!aim.use_click);
+    pick(&mut s, &w, aim);
+    assert!(matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot));
+    (c, s, w, stage)
+}
+
+#[test]
+fn a_late_receipted_corner_can_land_the_opening_on_the_first_scan() {
+    let (mut c, mut s, mut w, stage) = late_ground_bed();
+    let site = c.site.unwrap();
+    s.tick = 1847;
+    c.observe(&s, &w);
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click); // still too far
+    s.tick = 1857;
+    s.dragon_phase = Some(6);
+    s.entities[0].pos = site.head.center().add(Vec3::new(-2., 2., 1.));
+    s.entities[1].pos = s.entities[0].pos.add(Vec3::new(1., 0., 0.));
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.uses, c.confirmed), (1, 0));
+    for part in &mut s.entities {
+        part.health = Some(165.);
+    }
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert_eq!((c.pre, c.first), (0, 1));
+    assert!(c.within_window(&s, 1446 + 640));
+    assert!(!c.within_window(&s, 1446 + 641));
+}
+
+#[test]
+fn late_opening_needs_same_boss_clear_phase_intact_receipt_and_live_pick() {
+    for reason in ["breath", "phase_gap", "changed", "late", "cloud", "bed", "pick", "moving_away"] {
+        let (mut c, mut s, mut w, stage) = late_ground_bed();
+        let site = c.site.unwrap();
+        s.tick = 1857;
+        s.dragon_phase = Some(6);
+        s.entities[0].pos = site.head.center().add(Vec3::new(0., 4.1, 0.));
+        s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+        match reason {
+            "breath" => s.dragon_phase = Some(5),
+            "phase_gap" => s.dragon_phase = None,
+            "changed" => {
+                s.entities[0].id += 4;
+                s.entities[1].id += 4;
+            }
+            "late" => s.tick = 1446 + 481,
+            "cloud" => s.entities.push(EntityInfo {
+                id: 999, kind: "minecraft:area_effect_cloud".into(), alive: true, pos: s.pos,
+                ..Default::default()
+            }),
+            "bed" => w.set(site.head, "air"),
+            "pick" => s.crosshair = None,
+            _ => s.entities[0].vel.y = 0.2,
+        }
+        c.observe(&s, &w);
+        assert!(!c.tick(&s, &w, &stage).is_some_and(|i| i.use_click), "{reason}");
+        assert_eq!((c.uses, c.confirmed), (0, 0));
+    }
+}
