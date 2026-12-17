@@ -76,6 +76,14 @@ pub(super) fn stair_center(w: &dyn BlockView, p: BlockPos) -> bool {
         })
 }
 
+// A long branch can cross many more tiles than the recent-visit queue
+// can hold. Keep one confirmed tread and survey per potential handoff;
+// route validation still considers at most the last twelve treads.
+const BASE_SEARCH: usize = 192;
+const REGION_LIMIT: usize = 48;
+const REGION_CREDIT: usize = 4;
+const HISTORY_LIMIT: usize = BASE_SEARCH + REGION_LIMIT * REGION_CREDIT;
+
 #[derive(Default)]
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
@@ -96,11 +104,13 @@ impl Trail {
     // Keep actual survey origins separately: a goal that was never reached
     // is not evidence, and a retraced floor is still a known floor.
     pub(super) fn mark(&mut self, at: BlockPos) {
-        if self.surveyed.len() < 192 && !self.surveyed.contains(&at) {
+        if self.surveyed.len() < HISTORY_LIMIT && !self.surveyed.contains(&at) {
             self.surveyed.push(at);
             // Credit a region only on physical survey. Neither button
             // retries nor walking the same corridor can renew the budget.
-            if self.regions.len() < 48 && !self.regions.iter().any(|p| p.dist_sqr(at) < 36) {
+            if self.regions.len() < REGION_LIMIT
+                && !self.regions.iter().any(|p| p.dist_sqr(at) < 36)
+            {
                 self.regions.push(at);
             }
         }
@@ -110,9 +120,9 @@ impl Trail {
     // region, with no extension for blind roof or column searches.
     pub(super) fn search_budget(&self, corridor: bool) -> usize {
         if corridor {
-            192 + 4 * self.regions.len()
+            BASE_SEARCH + REGION_CREDIT * self.regions.len()
         } else {
-            192
+            BASE_SEARCH
         }
     }
 
@@ -170,7 +180,7 @@ impl Trail {
         if let Some(i) = self.floors.iter().position(|&p| p == f) {
             self.floors.truncate(i + 1);
         } else {
-            if self.floors.len() == 64 {
+            if self.floors.len() == HISTORY_LIMIT {
                 self.floors.remove(0);
             }
             self.floors.push(f);
@@ -826,6 +836,55 @@ mod tests {
         assert!(trail.known(first.offset(1, 0, 1)));
         assert!(!trail.known(first.offset(0, 2, 0)));
         assert!(!trail.known(first.offset(0, 0, 4)));
+    }
+
+    #[test]
+    fn long_lower_branch_keeps_the_route_before_the_stair_landing() {
+        for (x, z) in [(1, 0), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let mut trail = Trail::default();
+            let mut s = Snapshot {
+                on_ground: true,
+                ..Default::default()
+            };
+            let landing = BlockPos::new(0, 70, 0);
+            let at = |i: i32| landing.offset(i * x, -i.clamp(0, 6), i * z);
+            for i in -46..=72 {
+                w.set(at(i).down(), "stone_bricks");
+                s.pos = at(i).bottom_center();
+                trail.observe(&s, &w);
+            }
+            for i in (0..72).rev() {
+                s.pos = at(i).bottom_center();
+                trail.observe(&s, &w);
+            }
+            assert_eq!(trail.floors.len(), 47);
+            assert_eq!(trail.floors.last(), Some(&landing));
+            let (_, step) = trail.back(&s, &w).unwrap();
+            assert_eq!(step.b("galleryReturn"), Some(true));
+            assert_eq!(step.b("allowBreak"), Some(false));
+            assert_eq!(trail.returning, Some((at(-12), s.tick)));
+        }
+    }
+
+    #[test]
+    fn trail_memory_is_bounded_even_during_long_uninterrupted_walks() {
+        let mut w = GridWorld::flat();
+        let mut trail = Trail::default();
+        let mut s = Snapshot {
+            on_ground: true,
+            ..Default::default()
+        };
+        for i in 0..HISTORY_LIMIT + 5 {
+            let p = BlockPos::new(i as i32, 64, 0);
+            w.set(p.down(), "stone_bricks");
+            s.pos = p.bottom_center();
+            trail.observe(&s, &w);
+            trail.mark(p);
+        }
+        assert_eq!(trail.surveyed.len(), HISTORY_LIMIT);
+        assert_eq!(trail.floors.len(), HISTORY_LIMIT);
+        assert_eq!(trail.floors[0], BlockPos::new(5, 64, 0));
     }
 
     #[test]
