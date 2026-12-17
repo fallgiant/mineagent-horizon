@@ -41,6 +41,23 @@ In supplied trial `edge_cast3`, the two chutes stayed inside the frame through s
 
 In supplied trial `edge_cast4`, the first nine frame cells set. The runner recovered water at tick 891, but residual flow still covered the bank at tick 906 and interrupted the second plug cut. It cleared at tick 985. The controller now waits for observed drainage before both the final cut and ignition, with a 180-tick limit.
 
+## Measured baseline and trip reduction
+
+Four supplied trials on `native-7ec3f5b-67f851dc467a` reached the Nether after confirmed lighting and water recovery. Each started with equipment beside a flat four-by-six pool. Times include the portal transition.
+
+| Trial | Rotation | Ignition ticks | Entry ticks | Entry seconds | Lake cobblestone generated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| edge_cast5 | 0° | 982 | 1,085 | 54.261 | 4 |
+| edge_cast6 | 90° | 1,021 | 1,126 | 56.256 | 5 |
+| edge_cast7 | 180° | 972 | 1,083 | 54.137 | 0 |
+| edge_cast8 | 270° | 1,033 | 1,139 | 56.982 | 0 |
+
+In `edge_cast5`, the first lintel set at tick 741. The runner then returned to the same shore for one bucket before the first floor block set by tick 807. The 66-tick interval includes the pickup and pour, so eliminating that trip cannot be credited with the entire interval. Rotations 90° and 180° showed the same sequence. The revised controller pairs those loads when a second source is reachable from the same stance or within two blocks. It also checks whether an earlier position on the same dry shore has a clear pickup ray. If the actual arrival ray misses, the original perpendicular stance remains available. Neither change permits walking on cooled lake cells as a collection stance.
+
+The four generated cobblestone cells in `edge_cast5` were at local x = 0 and 3, z = 1 and 2, in the original pool. They first appeared between ticks 925 and 982, after the principal water pickup at tick 904. The frame had already received all but its last lintel cell, and the final lava was carried. This is residual flow over spent sources. The guard still waits for a dry working area, even when the inventory already confirms water recovery.
+
+The table predates the paired lintel trip and shortened approaches. It measures this fixture only. Comparing the new timings requires rerunning the same rotations.
+
 ## Why each click needs confirmation
 
 The pinned Horizon revision is `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`. The relevant source locations are under `crates/`.
@@ -50,4 +67,4 @@ The pinned Horizon revision is `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`. The r
 * `horizon-world/src/level/fluids.rs` at `fluid_tick_delay`, `spread` and `should_spread_liquid` gives water a five-tick delay and ordinary Overworld lava a thirty-tick delay. Downward spread takes priority. Contact with water beside or above a lava source makes obsidian. Flowing lava can yield cobblestone. The controller never uses a timer as evidence of conversion.
 * A confirmed plug and inventory loss authorize breaking only that exact dirt or cobblestone cell. A changed source, missing bucket delta, missing coolant, failed conversion or unsafe work area stops advancement. A lost click times out without blind recasting. If interrupted, placed supports or a water source can remain. No general cleanup dig is authorized.
 
-The Rust tests exercise rotated face geometry, permission changes, wetting evidence and inventory receipts. They do not simulate liquid ticks. The supplied lake trial is needed to measure flow, aiming and traversal under live physics. A supplied run does not count toward unaided credits.
+The Rust tests exercise rotated face geometry, permission changes, wetting evidence and inventory receipts. They do not simulate liquid ticks. Live trials measure flow, aiming and traversal under game physics. A supplied run does not count toward unaided credits.

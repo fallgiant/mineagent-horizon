@@ -341,8 +341,10 @@ fn program(r: Rim, material: &'static str) -> Vec<Job> {
         (edge(2), Act::Scoop(p(2, 0, 0), true)),
     ];
     for (stand, x, y, z) in [
+        // Set the low rear stop from the same stance before raising
+        // the post. The top face stays visible across the open drain.
+        (edge(1), 2, 1, 1),
         (edge(1), 1, 1, 1),
-        (edge(2), 2, 1, 1),
         (edge(1), 1, 2, 1),
         (edge(1), 1, 1, -2),
         (edge(1), 1, 2, -2),
@@ -468,9 +470,20 @@ impl Run {
         })
     }
 
+    // Local coordinates relative to the chosen rim. A shorter approach can
+    // only use the already inspected flat bank on this same side.
+    fn bank_xz(&self, q: BlockPos) -> (i32, i32) {
+        let r = self.plan.rim;
+        let (a, b) = r.inward;
+        let (dx, dz) = (q.x - r.origin.x, q.z - r.origin.z);
+        (b * dx - a * dz, a * dx + b * dz)
+    }
+
     fn scoop(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Job> {
         let mut best = None;
         let mut score = i64::MAX;
+        let mut preview = s.clone();
+        let (_, here_z) = self.bank_xz(s.feet());
         for &(stand, q) in &self.plan.supply {
             if !source(w, q, false)
                 || !air(w, q.up())
@@ -483,17 +496,43 @@ impl Run {
             if can_collect(s, w, q) {
                 return Some((s.feet(), Act::Scoop(q, false)));
             }
-            let cost = stand.dist_sqr(s.feet());
-            if cost < score {
-                let mut preview = s.clone();
-                preview.pos = stand.bottom_center();
+            let (x, z) = self.bank_xz(stand);
+            // A preview never authorizes pickup. When already on the
+            // lateral bank use the original stance if the real ray missed.
+            let skip = if here_z < 0 { z.min(2) } else { 0 };
+            for back in (0..=skip).rev() {
+                let at = self.plan.rim.p(x, 1, z - back);
+                let cost = at.dist_sqr(s.feet());
+                if cost == 0 || cost >= score || !self.plan.rim.dry(w, x, z - back) {
+                    continue;
+                }
+                preview.pos = at.bottom_center();
                 if can_collect(&preview, w, q) {
-                    best = Some((stand, Act::Scoop(q, false)));
+                    best = Some((at, Act::Scoop(q, false)));
                     score = cost;
+                    break;
                 }
             }
         }
         best
+    }
+
+    fn pair(&self, s: &Snapshot, w: &dyn BlockView, act: Act) -> Option<Job> {
+        if s.count("lava_bucket") != 1
+            || s.count("bucket") == 0
+            || !matches!(act, Act::Cast(q,_,_) if q.y>self.plan.rim.origin.y)
+            || !matches!(self.jobs.get(self.i + 1), Some((_, Act::Cast(..))))
+        {
+            return None;
+        }
+        let (x, z) = self.bank_xz(s.feet());
+        if !matches!(x, -1 | 4) || z < 0 {
+            return None;
+        }
+        let (stand, extra) = self.scoop(s, w)?;
+        // Prefer one trip for the lintel and first drain too. Never send
+        // the second bucket around the pool, or delay the last water pickup.
+        (stand.dist_sqr(s.feet()) <= 4).then_some((stand, extra))
     }
 
     fn advance(&mut self, s: &Snapshot) {
@@ -622,16 +661,6 @@ impl Run {
         // the corner, which cannot be left running while walking to the bank.
         let want = match act {
             Act::Cast(q, _, _) if q == p(1, 0, 0) => 2,
-            // Pair adjacent pours while already collecting at the lake.
-            // Never carry the spare load across a water recovery.
-            Act::Cast(q, _, _)
-                if q.y > r.origin.y
-                    && s.count("bucket") > 0
-                    && self.plan.supply.iter().any(|(at, _)| *at == s.feet())
-                    && matches!(self.jobs.get(self.i+1),Some((_,Act::Cast(next,_,_))) if next.y>r.origin.y) =>
-            {
-                2
-            }
             Act::Cast(_, _, _) => 1,
             Act::Place(q, _, "water_bucket") if q == p(1, 4, -1) => 1,
             _ => 0,
@@ -641,6 +670,8 @@ impl Run {
                 return None;
             }
             (stand, act) = self.scoop(s, w)?;
+        } else if let Some(extra) = self.pair(s, w, act) {
+            (stand, act) = extra;
         }
         if s.feet() != stand {
             if !solid(w, stand.down()) || !air(w, stand) || !air(w, stand.up()) {
@@ -1000,6 +1031,54 @@ mod tests {
         assert_eq!(tool, "inventory.ensure_hotbar");
         assert_eq!(args.s("item"), Some("bucket"));
         assert_eq!(run.i + 1, run.jobs.len());
+    }
+
+    #[test]
+    fn rotated_bank_shortcuts_preserve_real_source_rays_and_original_fallback() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let direct = r.p(4, 1, 3);
+            let q = r.p(3, 0, 3);
+            run.plan.supply = vec![(direct, q)];
+            sim.pos = r.p(2, 2, -2).bottom_center();
+            let (early, _) = run.scoop(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(early, r.p(4, 1, 1));
+            assert!(early.dist_sqr(sim.pos.block()) < direct.dist_sqr(sim.pos.block()));
+            sim.pos = early.bottom_center();
+            assert!(can_collect(&snapshot(&sim), &sim.world, q));
+            sim.world.set(r.p(4, 2, 2), "stone");
+            sim.world.set(r.p(3, 1, 2), "stone");
+            assert!(!can_collect(&snapshot(&sim), &sim.world, q));
+            assert_eq!(run.scoop(&snapshot(&sim), &sim.world).unwrap().0, direct);
+            sim.world.set(q, "lava[level=3]");
+            assert!(run.scoop(&snapshot(&sim), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn lintel_and_first_floor_share_a_short_supply_trip_but_never_cross_a_scoop() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut run = launch(&sim);
+        sim.give(2, "lava_bucket", 1);
+        sim.pos = r.p(4, 1, 2).bottom_center();
+        run.i = run
+            .jobs
+            .iter()
+            .position(|(_, act)| matches!(act,Act::Cast(q,_,_) if *q==r.p(2,4,0)))
+            .unwrap();
+        let s = snapshot(&sim);
+        let extra = run.pair(&s, &sim.world, run.jobs[run.i].1).unwrap();
+        assert_eq!(extra.0, s.feet());
+        assert!(matches!(extra.1, Act::Scoop(_, false)));
+        run.plan.supply = vec![(r.p(-1, 1, 5), r.p(0, 0, 5))];
+        assert!(run.pair(&s, &sim.world, run.jobs[run.i].1).is_none());
+        run.i = run
+            .jobs
+            .iter()
+            .rposition(|(_, act)| matches!(act, Act::Cast(..)))
+            .unwrap();
+        assert!(run.pair(&s, &sim.world, run.jobs[run.i].1).is_none());
     }
 
     #[test]
