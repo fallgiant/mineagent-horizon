@@ -3922,6 +3922,13 @@ impl Brain {
                     goal = Goal::Block(m.to);
                     return_step = Some(m);
                     strategy = "cut_return_step";
+                } else if stalled_cast_bank && exit.is_none()
+                    && c.survey_crossing(s, w, stage, true)
+                {
+                    // No dry destination means there was no pair of goals
+                    // for the overlap detector. Use the same proven landing
+                    // after two local misses, before spending all retries.
+                    return;
                 } else {
                     // Unknown, enclosed or swimming: do not chase a random XZ
                     // bearing. Reassess after the normal campaign backoff.
@@ -6948,6 +6955,42 @@ mod tests {
             w.set(first.to.down(),"water");
             assert!(return_path::surface_step(&s,&w,first.from,first.to,first.kind).is_none());
         }
+    }
+
+    #[test]
+    fn stalled_lake_can_leave_after_an_isolated_shore_threat_clears() {
+        let (mut b, mut s, mut w) = fixture();
+        s.integrated = true;
+        s.food = 18;
+        for (slot, id) in ["water_bucket", "bucket", "flint_and_steel"].into_iter().enumerate() {
+            s.inventory[slot] = Some(Item::new(id, 1));
+        }
+        let f = s.feet();
+        for x in -10..=10 {
+            for z in -10..=10 {
+                let floor = if (x,z) == (0,0) { "sand" }
+                    else if (7..=9).contains(&x) && z == 0 { "grass_block" }
+                    else { "water" };
+                w.set(f.offset(x, -1, z), floor);
+            }
+        }
+        let stage = goal("credits").with("freshWorld", true);
+        let next = Json::obj().with("kind", "scout").with("seekLake", true).with("lookFor", vec!["lava"]);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
+        s.entities.push(EntityInfo { id: 91, kind: "minecraft:drowned".into(),
+            pos: f.offset(-2,-1,0).bottom_center(), alive: true, hostile: true, ..Default::default() });
+        for _ in 0..3 {
+            b.scout(&mut c, &s, &w, &stage, &next);
+            assert_ne!(c.phase, "island_departure");
+            s.tick += 45;
+        }
+        s.entities.clear();
+        b.scout(&mut c, &s, &w, &stage, &next);
+        assert_eq!(c.phase, "island_departure", "{}", c.last);
+        assert!(c.survey_lakes(&stage));
+        assert_eq!(c.lake_legs, 1);
     }
 
     #[test]
