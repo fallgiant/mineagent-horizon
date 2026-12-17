@@ -46,9 +46,10 @@ impl Rim {
     }
     fn dry(self, w: &dyn BlockView, x: i32, z: i32) -> bool {
         let p = self.p(x, 0, z);
-        bank(w, p) && air(w, p.up()) && air(w, p.up().up())
+        bank(w, p) && transit(w, p.up()) && air(w, p.up().up())
     }
     fn plan(self, s: &Snapshot, w: &dyn BlockView) -> Option<Plan> {
+        let mut trim = Vec::new();
         for x in 0..4 {
             if !source(w, self.p(x, 0, 0), false) || !self.dry(w, x, -1) {
                 return None;
@@ -64,8 +65,22 @@ impl Rim {
                 }
                 for y in 1..=5 {
                     let p = self.p(x, y, z);
-                    if !air(w, p) || occupied(s, p) && p != s.feet() && p != s.feet().up() && z >= 0
-                    {
+                    if !air(w, p) {
+                        if z >= 0 || y != 1 {
+                            return None;
+                        }
+                        let id = plant(w, p)?;
+                        // The two step bases are building cells. The front
+                        // row supplies our close-range block and bucket rays.
+                        // Leave outer transit cells untouched.
+                        if z == -1 || (1..=2).contains(&x) {
+                            if trim.len() == 2 {
+                                return None;
+                            }
+                            trim.push((p, id));
+                        }
+                    }
+                    if z >= 0 && occupied(s, p) && p != s.feet() && p != s.feet().up() {
                         return None;
                     }
                 }
@@ -118,8 +133,29 @@ impl Rim {
                 break;
             }
         }
-        (supply.len() >= 10).then_some(Plan { rim: self, supply })
+        trim.sort_by_key(|(q, _)| q.dist_sqr(start));
+        (supply.len() >= 10).then_some(Plan {
+            rim: self,
+            supply,
+            trim,
+        })
     }
+}
+
+fn plant(w: &dyn BlockView, p: BlockPos) -> Option<&'static str> {
+    let b = w.block(p)?;
+    if !b.passable() || b.fluid != Fluid::None || b.unsafe_floor {
+        return None;
+    }
+    match b.id.as_str() {
+        "short_grass" => Some("short_grass"),
+        "fern" => Some("fern"),
+        _ => None,
+    }
+}
+
+fn transit(w: &dyn BlockView, p: BlockPos) -> bool {
+    air(w, p) || plant(w, p).is_some()
 }
 
 fn bank(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -223,6 +259,17 @@ fn material(s: &Snapshot) -> Option<&'static str> {
 struct Plan {
     rim: Rim,
     supply: Vec<(BlockPos, BlockPos)>,
+    trim: Vec<(BlockPos, &'static str)>,
+}
+impl Plan {
+    fn trim_json(&self) -> Json {
+        Json::from(
+            self.trim
+                .iter()
+                .map(|&(q, id)| xyz(q).with("expected", id))
+                .collect::<Vec<_>>(),
+        )
+    }
 }
 pub(super) fn ready_after_fill(s: &Snapshot, w: &dyn BlockView) -> bool {
     s.count("water_bucket") == 0 && choose_for(s, w, true).is_some()
@@ -274,7 +321,7 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan
             for inward in DIR {
                 let (a, b) = inward;
                 let stand = water.offset(-a, 1, -b);
-                if bank(w, stand.down()) && air(w, stand) {
+                if bank(w, stand.down()) && transit(w, stand) {
                     candidates.push((
                         stand.dist_sqr(f),
                         Rim {
@@ -302,6 +349,7 @@ pub(super) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
             .with("observedAt", plan.rim.p(1, 1, -1).arr())
             .with("base", plan.rim.origin.arr())
             .with("blocksNeeded", 14)
+            .with("trim", plan.trim_json())
             .with("sources", plan.supply.len()),
     )
 }
@@ -397,13 +445,47 @@ fn program(r: Rim, material: &'static str) -> Vec<Job> {
     v
 }
 
+// A diagonal bucket ray can cross a second source at a cell boundary.
+// Capture only still-exposed neighbours within the same usable lake before
+// the click. A changed fluid level alone cannot authorize another action.
+fn scoop_neighbours(r: Rim, s: &Snapshot, w: &dyn BlockView, q: BlockPos) -> Vec<BlockPos> {
+    let mut out = Vec::new();
+    for x in 0..4 {
+        for z in 1..=8 {
+            let p = r.p(x, 0, z);
+            if p != q
+                && p.dist_sqr(q) <= 2
+                && !(z == 1 && (1..=2).contains(&x))
+                && Aabb::block(p).distance_sqr(s.eye()) <= 4.5 * 4.5
+                && source(w, p, false)
+                && air(w, p.up())
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
 struct Receipt {
+    nearby: Vec<BlockPos>,
     act: Act,
     clicked: u64,
     before: u32,
     empty: u32,
 }
 impl Receipt {
+    fn one_adjacent_pickup(&self, w: &dyn BlockView) -> bool {
+        let mut changed = 0;
+        for &p in &self.nearby {
+            let Some(b) = w.block(p) else { return false };
+            if b.is_air() || matches!(b.fluid, Fluid::Lava { source: false }) {
+                changed += 1;
+            } else if !source(w, p, false) {
+                return false;
+            }
+        }
+        changed == 1
+    }
     fn done(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
         let used = |id: &str| s.count(id) + 1 == self.before;
         match self.act {
@@ -419,7 +501,7 @@ impl Receipt {
                     && s.count(if water { "water_bucket" } else { "lava_bucket" })
                         == self.before + 1
                     && w.block(p).is_some()
-                    && !source(w, p, water)
+                    && (!source(w, p, water) || !water && self.one_adjacent_pickup(w))
             }
             Act::Ignite(p) => w.block(p).is_some_and(|b| b.id == "nether_portal"),
             Act::Remove(_) => false,
@@ -437,6 +519,7 @@ pub(super) struct Run {
     plug: &'static str,
     owned: Option<BlockPos>,
     cut: Option<u64>,
+    trim_sent: Option<u64>,
 }
 impl Run {
     pub(super) fn start(s: &Snapshot, w: &dyn BlockView, j: &Json) -> Option<Self> {
@@ -451,6 +534,7 @@ impl Run {
         let r = plan.rim;
         let plug = material(s)?;
         if j.s("plug") != Some(plug)
+            || j.get("trim") != Some(&plan.trim_json())
             || j.get("base") != Some(&Json::from(r.origin.arr()))
             || j.get("observedAt") != Some(&Json::from(r.p(1, 1, -1).arr()))
         {
@@ -467,7 +551,68 @@ impl Run {
             receipt: None,
             water: None,
             cut: None,
+            trim_sent: None,
         })
+    }
+
+    // No plug or liquid is authorized while the named working cells
+    // are occupied. A missing plant is a receipt only after our own
+    // targeted swing. New obstructions never extend the original plan.
+    fn prepare_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let &(q, id) = self.plan.trim.first()?;
+        let r = self.plan.rim;
+        let at = r.p(1, 1, -1);
+        if !eligible(s) || s.eye_in_water {
+            return None;
+        }
+        if let Some(sent) = self.trim_sent {
+            if air(w, q) {
+                self.plan.trim.remove(0);
+                self.trim_sent = None;
+                self.progress = s.tick;
+                let checked = r.plan(s, w)?;
+                if checked.trim != self.plan.trim {
+                    return None;
+                }
+                self.plan = checked;
+                return Some(pause());
+            }
+            return (plant(w, q) == Some(id) && s.tick.checked_sub(sent)? < 12).then(pause);
+        }
+        if plant(w, q) != Some(id) || !bank(w, q.down()) || !r.dry(w, 1, -1) {
+            return None;
+        }
+        if s.feet() != at {
+            return Some(walk(at));
+        }
+        if !held(s, "cobblestone") {
+            return Some(ready("cobblestone"));
+        }
+        if !crate::interact::reachable(s, q)
+            || s.entities.iter().any(|e| {
+                e.alive && e.short_kind() != "item" && e.aabb().intersects(&Aabb::block(q))
+            })
+        {
+            return None;
+        }
+        if !matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==q) {
+            if s.tick - self.progress > 100 {
+                return None;
+            }
+            let aim = q.bottom_center().add(Vec3::new(0., 0.35, 0.));
+            return Some((
+                "player.look".into(),
+                Json::obj()
+                    .with("x", aim.x)
+                    .with("y", aim.y)
+                    .with("z", aim.z),
+            ));
+        }
+        if r.plan(s, w)?.trim != self.plan.trim {
+            return None;
+        }
+        self.trim_sent = Some(s.tick);
+        Some(("edge.trim".into(), xyz(q).with("expected", id)))
     }
 
     // Local coordinates relative to the chosen rim. A shorter approach can
@@ -488,7 +633,7 @@ impl Run {
             if !source(w, q, false)
                 || !air(w, q.up())
                 || !bank(w, stand.down())
-                || !air(w, stand)
+                || !transit(w, stand)
                 || !air(w, stand.up())
             {
                 continue;
@@ -568,6 +713,9 @@ impl Run {
             || !reclaim && (!s.on_ground || s.vel.horizontal_length() > 0.08)
         {
             return Some(pause());
+        }
+        if self.i == 0 && !self.plan.trim.is_empty() {
+            return self.prepare_bank(s, w);
         }
         if let Some(receipt) = &self.receipt {
             let age = s.tick.checked_sub(receipt.clicked)?;
@@ -674,7 +822,7 @@ impl Run {
             (stand, act) = extra;
         }
         if s.feet() != stand {
-            if !solid(w, stand.down()) || !air(w, stand) || !air(w, stand.up()) {
+            if !solid(w, stand.down()) || !transit(w, stand) || !air(w, stand.up()) {
                 return Some(pause());
             }
             return Some(walk(stand));
@@ -828,7 +976,21 @@ impl Run {
                 (id, ("world.use_block".into(), args))
             }
         };
+        if self.i == 0 {
+            // Recheck after movement, inventory swaps and vegetation
+            // removal. Never use an air projection for the real plug.
+            kit(s, false)?;
+            let actual = r.plan(s, w)?;
+            if !actual.trim.is_empty() || material(s) != Some(self.plug) {
+                return None;
+            }
+            self.plan = actual;
+        }
         self.receipt = Some(Receipt {
+            nearby: match act {
+                Act::Scoop(q, false) => scoop_neighbours(r, s, w, q),
+                _ => Vec::new(),
+            },
             act,
             clicked: s.tick,
             before: s.count(id),
@@ -890,6 +1052,104 @@ mod tests {
         Run::start(&s, &sim.world, &j).unwrap()
     }
     #[test]
+    fn trims_only_named_work_plants_once_and_rechecks_each_change() {
+        let (r, mut sim) = fixture((0, 1));
+        let work = [(r.p(1, 1, -1), "short_grass"), (r.p(2, 1, -2), "fern")];
+        sim.pos = work[0].0.bottom_center();
+        let transit_only = r.p(0, 1, -2);
+        sim.world.set(transit_only, "fern");
+        sim.world.set(r.p(4, 1, 0), "short_grass");
+        for (q, id) in work {
+            sim.world.set(q, id);
+        }
+        let mut run = launch(&sim);
+        assert_eq!(run.plan.trim, work);
+        for (q, id) in work {
+            let mut s = snapshot(&sim);
+            s.selected = 1;
+            s.crosshair = None;
+            assert_eq!(run.next(&s, &sim.world).unwrap().0, "player.look");
+            s.crosshair = Some(Crosshair::Block {
+                pos: q,
+                face: [0, 1, 0],
+            });
+            let (cmd, args) = run.next(&s, &sim.world).unwrap();
+            assert_eq!(cmd, "edge.trim");
+            assert_eq!(args, xyz(q).with("expected", id));
+            s.tick += 1;
+            assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+            sim.world.set(q, "air");
+            sim.tick = s.tick + 1;
+            assert!(run.next(&snapshot(&sim), &sim.world).is_some());
+            assert_eq!(run.i, 0);
+        }
+        assert!(run.plan.trim.is_empty());
+        assert_eq!(plant(&sim.world, transit_only), Some("fern"));
+        assert!(run.next(&snapshot(&sim), &sim.world).is_some());
+    }
+
+    #[test]
+    fn rejects_stale_or_unapproved_trims_and_excessive_or_unsafe_growth() {
+        let (r, mut sim) = fixture((0, 1));
+        let q = r.p(1, 1, -1);
+        sim.pos = q.bottom_center();
+        sim.world.set(q, "fern");
+        let s = snapshot(&sim);
+        let plan = hint(&s, &sim.world)
+            .unwrap()
+            .with("allowPlace", true)
+            .with("allowBreak", false);
+        assert!(Run::start(&s, &sim.world, &plan).is_none());
+        let mut run = launch(&sim);
+        sim.world.set(q, "short_grass");
+        assert!(Run::start(&s, &sim.world, &plan.with("allowBreak", true)).is_none());
+        assert!(run.next(&s, &sim.world).is_none());
+        sim.world.set(r.p(2, 1, -1), "fern");
+        sim.world.set(r.p(1, 1, -2), "fern");
+        assert!(r.plan(&s, &sim.world).is_none());
+        sim.world.set(r.p(2, 1, -1), "air");
+        sim.world.set(r.p(1, 1, -2), "air");
+        for id in [
+            "tall_grass",
+            "wheat",
+            "sweet_berry_bush",
+            "water",
+            "dead_bush",
+        ] {
+            sim.world.set(q, id);
+            assert!(r.plan(&s, &sim.world).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn diagonal_pickup_requires_one_observed_lake_change_and_both_bucket_deltas() {
+        let (r, mut sim) = fixture((0, 1));
+        sim.pos = r.p(4, 1, 0).bottom_center();
+        let q = r.p(2, 0, 3);
+        let actual = r.p(1, 0, 3);
+        let receipt = Receipt {
+            nearby: scoop_neighbours(r, &snapshot(&sim), &sim.world, q),
+            act: Act::Scoop(q, false),
+            clicked: 0,
+            before: 1,
+            empty: 1,
+        };
+        assert!(receipt.nearby.contains(&actual));
+        sim.give(2, "lava_bucket", 2);
+        sim.world.set(actual, "air");
+        assert!(!receipt.done(&snapshot(&sim), &sim.world));
+        sim.inventory[3] = None;
+        assert!(receipt.done(&snapshot(&sim), &sim.world));
+        sim.world.set(r.p(3, 0, 3), "air");
+        assert!(!receipt.done(&snapshot(&sim), &sim.world));
+        sim.world.set(r.p(3, 0, 3), "lava");
+        sim.world.set(actual, "obsidian");
+        assert!(!receipt.done(&snapshot(&sim), &sim.world));
+        sim.world.set(actual, "lava");
+        assert!(!receipt.done(&snapshot(&sim), &sim.world));
+    }
+
+    #[test]
     fn preview_requires_two_empty_buckets_three_slots_and_an_intact_rim() {
         let (r, mut sim) = fixture((0, 1));
         assert!(!ready_after_fill(&snapshot(&sim), &sim.world));
@@ -932,6 +1192,7 @@ mod tests {
         sim.pos = r.p(1, 1, -1).bottom_center();
         let p = r.p(1, 0, 0);
         run.receipt = Some(Receipt {
+            nearby: Vec::new(),
             act: run.jobs[0].1,
             clicked: 0,
             before: 1,
@@ -949,6 +1210,7 @@ mod tests {
         assert!(run.next(&snapshot(&sim), &sim.world).is_none());
         assert_eq!(run.i, 0);
         let receipt = Receipt {
+            nearby: Vec::new(),
             act: Act::Cast(p, p.down(), p.up()),
             clicked: 0,
             before: 1,
@@ -1211,6 +1473,7 @@ mod tests {
         sim.pos = r.p(1, 1, -1).bottom_center();
         sim.tick = 5;
         run.receipt = Some(Receipt {
+            nearby: Vec::new(),
             act: run.jobs[0].1,
             clicked: 0,
             before: 14,
