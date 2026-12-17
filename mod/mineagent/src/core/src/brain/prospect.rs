@@ -287,6 +287,30 @@ fn iron_corner(
             if recent.iter().any(|&p|p!=f && p.dist_sqr(end)<=4) { continue; }
             for side in [-1,1] {
                 let at = |j| end.offset(side*dz*j,0,-side*dx*j);
+                // A level survey can reveal a cluster two blocks around a
+                // turn. An earlier gather may have seen it from above,
+                // but a dry level approach has no underfoot cut. Only accept
+                // a new face outside the last level survey. Every earlier
+                // same/lower survey still vetoes it, as do return treads.
+                // Stop at the corner and let pinned gathering validate the
+                // final one-cell side step against the actual new terrain.
+                let face = at(2);
+                if remaining >= (2 * (i + 1) + 4) as u32
+                    && last.dist_sqr(face) > 36
+                    && recent.iter().all(|&p| p == f || p.y > f.y || p.dist_sqr(face) > 36)
+                    && !recent.contains(&face.up()) && mineable(face)
+                    && !cave_exposure(s, w, face)
+                    && (1..=i).all(|n| {
+                        let q = f.offset(dx*n, 0, dz*n);
+                        tread(q) && !cave_exposure(s, w, q)
+                            && recent.iter().all(|&p| p.down() != q && p.down() != q.up())
+                    })
+                    && tread(at(1)) && !cave_exposure(s, w, at(1))
+                    && recent.iter().all(|&p| p.down() != at(1) && p.down() != at(1).up())
+                {
+                    let rank = (i + 1, 1, end);
+                    if best.is_none_or(|old| rank < old) { best = Some(rank); }
+                }
                 for j in 2..=3 {
                     let ore = at(j).down();
                     // Two blocks per level step, one landing cut, one ore,
@@ -885,6 +909,79 @@ mod tests {
         }
         let previous = f.offset(8, 0, 0);
         assert_eq!(unvisited_route(&s, &sim.world, IRON, true, 10, &[previous,f]).unwrap().1, "stone_stair");
+    }
+
+    // A two-step approach moved a seven-block cluster into the local
+    // sphere while an earlier stance two layers higher already overlapped it.
+    #[test]
+    fn level_iron_turn_hands_off_to_pinned_gathering_before_a_blind_descent() {
+        for (dx,dz) in AXES {
+            for side in [-1, 1] {
+                let mut sim = miner();
+                sim.pos.y = 36.;
+                sim.give(1, "raw_iron", 6);
+                let mut s = sim.snapshot();
+                let f = s.feet();
+                let at = |i: i32, y, j: i32| f.offset(dx*i+dz*j*side,y,dz*i-dx*j*side);
+                let last = at(-2,0,0);
+                let prior = [f.up().up(),last,f];
+                for i in -2..=0 {
+                    for h in 0..2 { sim.world.set(at(i,h,0),"air"); }
+                }
+                for (i,y,j) in [(4,0,2),(4,-1,2),(4,0,3),(4,1,3),(5,0,2),(5,0,3),(5,1,3)] {
+                    sim.world.set(at(i,y,j),"iron_ore");
+                }
+                // The remote vein used to pull us down a new flight.
+                sim.world.set(at(-7,-5,1),"iron_ore");
+                let mut blind = true;
+                let (goal,mode)=survey(&s,&sim.world,IRON,true,0,&prior,&mut blind).unwrap();
+                assert_eq!(mode,"prospect_level");
+                assert!(!blind && goal.is_in_goal(at(4,0,0)),"{goal:?}");
+                for i in 1..=4 {
+                    for h in 0..2 { sim.world.set(at(i,h,0),"air"); }
+                }
+                s.pos = at(4,0,0).bottom_center();
+                let args=Json::obj().with("goal","resource").with("item","raw_iron")
+                    .with("count",8).with("pinnedGather",true).with("allowBreak",true);
+                let plan = crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+                let next = plan.get("next").unwrap();
+                assert_eq!(next.s("tool"),Some("baritone.mine"),"{plan}");
+                assert_eq!(next.get("observedAt"),Some(&Json::from(at(4,0,2).arr())),"{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn level_iron_turn_requires_clear_treads_fresh_face_and_budget() {
+        let mut sim = miner();
+        sim.pos.y = 36.;
+        let s = sim.snapshot();
+        let f = s.feet();
+        let last = f.offset(0,0,-2);
+        let end = f.offset(0,0,4);
+        let face = end.offset(2,0,0);
+        sim.world.set(f,"air");
+        sim.world.set(f.up(),"air");
+        sim.world.set(face,"iron_ore");
+        sim.world.set(face.offset(1,0,0),"iron_ore");
+        let check = |w:&GridWorld,old,uses| {
+            let cost=|b:&crate::blocks::BlockInfo|inventory::best_break_ticks(&s,b);
+            let mut ctx=PathContext::new(w,&cost);
+            ctx.allow_water=false;
+            iron_corner(&s,&ctx,IRON,&[old,last,f],uses)
+        };
+        assert_eq!(check(&sim.world,f.up().up(),14),Some(end));
+        assert!(check(&sim.world,f.up().up(),13).is_none());
+        assert!(check(&sim.world,face.offset(-2,0,0),14).is_none());
+        assert!(check(&sim.world,face.up(),14).is_none());
+        assert!(check(&sim.world,end.offset(1,2,0),14).is_none());
+        for (p,id) in [(end.up(),"gravel"),(face.up(),"water"),(face.down(),"lava"),
+            (end.offset(1,0,0),"chest"),(end.down(),"iron_ore"),(end.offset(-1,0,0),"lava"),
+            (face.offset(1,0,0),"stone")] {
+            let mut w = sim.world.clone();
+            w.set(p,id);
+            assert!(check(&w,f.up().up(),14).is_none(),"{p:?} {id}");
+        }
     }
 
     #[test]
