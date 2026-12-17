@@ -3140,6 +3140,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_recent_observed_sweep_extends_the_landing_brace() {
+        for delay in [3, 6] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            s.entities[0].health = Some(147.68);
+            s.selected = 1;
+            s.tick += 2;
+            c.observe(&s,&w);
+            s.tick += 30;
+            // North stand rotated to the east stand used by this fixture.
+            s.entities.push(EntityInfo {
+                id: s.entities[0].id + 7, kind:"minecraft:ender_dragon".into(),
+                pos:Vec3::new(-0.737,69.985,-1.91), alive:true, width:4., height:2.,
+                ..Default::default()
+            });
+            assert!(!c.tick(&s,&w,&stage).unwrap().jump);
+            assert_eq!(c.lift.report().i("wingHoldFrames"),Some(1));
+            s.entities.pop();
+            s.tick += delay;
+            s.on_ground = false;
+            s.pos = Vec3::new(2.03706,64.00233,0.38739);
+            s.vel = Vec3::new(0.17217,-0.11607,-0.02023);
+            let input = c.tick(&s,&w,&stage);
+            if delay == 3 {
+                let input = input.unwrap();
+                assert!(input.sneak && input.forward > 0. && !input.jump && !input.use_click);
+                assert!(c.lift.active());
+            } else {
+                assert!(input.is_none() && !c.lift.active());
+            }
+        }
+    }
+
+    #[test]
     fn receipt_jump_waits_for_clearance_above_the_grounded_player() {
         for offset in [6, 7] {
             let (mut c, mut s, mut w, stage) = raised_first_use();

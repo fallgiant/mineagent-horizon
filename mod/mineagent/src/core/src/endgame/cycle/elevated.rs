@@ -17,6 +17,7 @@ pub(super) struct Lift {
     fire_replacements: u32,
     fire_picks: u32,
     wing_holds: u32,
+    sweep_tick: Option<u64>,
     blocked_directions: Option<u32>,
     braces: u32,
     preload_for: Option<u64>,
@@ -349,7 +350,12 @@ impl Cycle {
             && self.placing.is_none() && !self.waiting
             && self.confirmed > 0 && self.confirmed == self.uses
             && self.spent.is_some_and(|old| old.foot == site.foot)
-            && age <= 24 && s.dragon_phase == Some(3)
+            // A delayed descending wing can arrive after the usual
+            // blast window. Require a very recent blocked jump for this
+            // extension. Never carry that observation to another blast.
+            && (age <= 24 || age <= 40 && self.lift.sweep_tick.is_some_and(|t|
+                t > self.use_tick && s.tick.checked_sub(t).is_some_and(|d| d <= 5)))
+            && s.dragon_phase == Some(3)
             && (0.14..=0.77).contains(&radial) && lateral.length() < 0.15
             && (0.0..=0.20).contains(&(s.pos.y - site.stand.y as f64))
             && (s.on_ground || s.vel.y <= 0.)
@@ -609,6 +615,7 @@ impl Cycle {
             if self.confirmed > 0 && wing_over_jump(s, head.id) {
                 self.lift.last_rejection = Some("wing_sweep");
                 self.lift.wing_holds += 1;
+                self.lift.sweep_tick = Some(s.tick);
                 return Some(c);
             }
             if returning {
