@@ -5,6 +5,7 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 900 -- python3 -B -u tools/q
 
 Watch only. Barter and bastion score verified trades, including non-pearl rolls.
 Use --suite blaze-waves --seconds 120 for three staggered, unmodified blazes.
+Use --suite fortress-stairs for a four-block ascent to a stationary blaze.
 Nether cases allow 15..180 seconds (30 minimum for waves), cycle 15..1200 and ordinary End 15..1800.
 The default remains 90 seconds. To compare longer supplied no-bed runs, use
 --suite end --seconds 1800 and pass --seconds 2400 to the outer bounded.py.
@@ -34,6 +35,7 @@ import tempfile
 import time
 
 import blaze_waves
+import fortress_stairs
 from barter_lab import REWARDS
 import course_lab as course
 from credits import OVERWORLD
@@ -47,6 +49,7 @@ from nether_field import rod_failure
 NETHER = "mineagent-lab-4"
 END = "mineagent-lab-3"
 SUITES = {
+    "fortress-stairs": (NETHER, "fortress_stairs.py", ()),
     "blaze-waves": (NETHER, "blaze_waves.py", ()),
     "blaze": (NETHER, "nether_field.py", ("--blaze-only",)),
     "barter": (NETHER, "barter_lab.py", ("--case", "trade")),
@@ -180,6 +183,8 @@ def verify(rows, suite, epoch):
           "Missing session or restoration evidence")
     if suite in ("barter", "bastion"):
         return verify_trade(rows, suite)
+    if suite == "fortress-stairs":
+        return fortress_stairs.verify(rows)
     if suite == "blaze-waves":
         return blaze_waves.verify(rows)
     if suite == "blaze":

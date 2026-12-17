@@ -13,6 +13,21 @@ import nether_field as nether
 
 def evidence(suite):
     restored = dict(event="restored", dimension=lab.OVERWORLD)
+    if suite == "fortress-stairs":
+        passed = ["Test passed"]
+        perch = dict(id=45, pos=[10.5,116.7,.5], health=20)
+        samples = [dict(event="stair", tick=8*i, hp=20, active=True, pos=pos, blaze=mob, ground=True,
+                        action="baritone.goto" if i < 4 else "combat.start_entity")
+                   for i,(pos,mob) in enumerate([
+                       ([.5,112,.5], perch), ([1.5,113,3], perch), ([3,114.6,3], perch),
+                       ([5,116,3], perch), ([7,116,1], perch),
+                       ([9,116,.5], dict(perch, health=8)), ([9,116,.5], None)])]
+        return [dict(event="start", epoch="session", blazeOnly=True, extraBlaze=False,
+                     openField=False, kit=dict(iron_sword=1)),
+                dict(event="armed", goal=dict(goal="eyes", count=10), tick=0,
+                     stationary=True, pos=[.5,112,.5]), *samples,
+                dict(event="stair_result", kills=passed, survivors=passed, jumps=passed,
+                     terrain=[passed]*8, audit=True), restored]
     if suite == "blaze-waves":
         passed = ["Test passed"]
         samples = [dict(event="wave", tick=t, alive=[1+t//200] if t<500 and t%200<100 else [],
@@ -295,9 +310,9 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(env["MQ_INSTANCE"], name)
             self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths[1]))
             self.assertEqual(args[4:8], ["--epoch", "session", "--seconds", "90"])
-            self.assertEqual(args[3].name, dict({"blaze-waves":"blaze_waves.py"}, blaze="nether_field.py", barter="barter_lab.py",
+            self.assertEqual(args[3].name, dict({"blaze-waves":"blaze_waves.py", "fortress-stairs":"fortress_stairs.py"}, blaze="nether_field.py", barter="barter_lab.py",
                                                bastion="barter_lab.py", end="end_arena.py", cycle="end_arena.py")[suite])
-            self.assertEqual(args[8:], dict({"blaze-waves":[]}, blaze=["--blaze-only"], barter=["--case", "trade"],
+            self.assertEqual(args[8:], dict({"blaze-waves":[], "fortress-stairs":[]}, blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
                              + (["--minimal-kit"] if minimal else [])
                              + (["--iron-kit"] if iron else [])
@@ -532,8 +547,73 @@ class DimensionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"No verified rod"):
             lab.verify(rows,suite,"session")
 
+    def test_stair_handoff_only_observes_until_cancellation(self):
+        stairs = lab.fortress_stairs
+        with patch.object(nether, "INSTANCE", lab.NETHER):
+            trial = stairs.Stairs("session")
+        trial.objectives["blaze"], trial.stats["jump"] = "kills", "jumps"
+        rows = evidence("fortress-stairs")
+        samples = iter(rows[2:-2])
+        now, events, calls = {}, [], []
+        def guard(dimension):
+            self.assertEqual(dimension, nether.NETHER)
+            if not now:
+                now.update(rows[1])
+            elif trial.playing:
+                now.update(next(samples))
+            else:
+                now.update(tick=90)
+            return dict(gamemode="survival", paused=False, ticks=now["tick"])
+        def observe(tool, **kw):
+            if tool == "game.get_state":
+                mob = now.get("blaze")
+                return dict(health=20, position=now["pos"], dead=False, onGround=True,
+                            entities=[dict(mob,type="minecraft:blaze")] if mob else [])
+            if tool == "agent.campaign_status":
+                return dict(active=True, creativeSeen=False, respawns=0, phase="endgame",
+                            lastResult=dict(action=now["action"]))
+            self.assertEqual(tool, "agent.campaign_start")
+            self.assertEqual(kw["stages"], [dict(goal="eyes", count=10)])
+            calls.append(tool)
+            return dict(active=True)
+        def stop(cursors):
+            trial.playing = False
+            calls.append("stop")
+        def command(text, dimension):
+            self.assertFalse(trial.playing)
+            self.assertEqual(calls, ["agent.campaign_start", "stop"])
+            self.assertTrue(text.startswith(("execute if ", "execute unless ")))
+            return ["Test passed"]
+        with patch.object(trial,"guard",side_effect=guard), patch.object(trial,"cancel_audited",side_effect=stop), \
+             patch.object(trial,"command",side_effect=command), patch.object(stairs.time,"sleep"), \
+             patch.object(stairs,"call",side_effect=observe), patch.object(stairs,"audit") as audit, \
+             patch.object(stairs,"ctl",return_value=dict(last=0)), \
+             patch.object(stairs,"emit",side_effect=lambda event,**kw: events.append(dict(event=event,**kw))):
+            trial.fight(90)
+        self.assertEqual(audit.call_count, 8)
+        self.assertEqual(stairs.verify([rows[0],*events,rows[-1]]), "stationary_blaze_stair_kill")
+
+    def test_stairs_require_visible_ascent_then_server_kill(self):
+        suite = "fortress-stairs"
+        for index, change in [(0,dict(kit={"iron_sword":1, "bow":1})), (1,dict(stationary=False)),
+                              (2,dict(pos=[1.5,112,2])), (3,dict(hp=0)), (4,dict(tick=90)),
+                              (4,dict(blaze=dict(id=45,health=8,pos=[10.5,116.7,.5]))),
+                              (5,dict(active=False)), (6,dict(pos=[5.5,116,2])), (6,dict(ground=False)),
+                              (7,dict(blaze=None)), (7,dict(blaze=dict(id=42,health=7,pos=[10,116,1]))),
+                              (-2,dict(kills=[])), (-2,dict(terrain=[])), (-2,dict(jumps=[])),
+                              (-2,dict(survivors=[])), (-2,dict(audit=False))]:
+            rows = evidence(suite)
+            rows[index].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                lab.verify(rows,suite,"session")
+        rows = evidence(suite)
+        for r in rows[3:5]:
+            r["pos"][2] = .5
+        with self.assertRaisesRegex(RuntimeError, "before reaching"):
+            lab.verify(rows,suite,"session")
+
     def test_disposable_runs(self):
-        for suite, outcome in dict({"blaze-waves":"three_blazes_and_rods"}, blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
+        for suite, outcome in dict({"blaze-waves":"three_blazes_and_rods", "fortress-stairs":"stationary_blaze_stair_kill"}, blaze="blaze_rod", barter="rng_miss", bastion="rng_miss",
                                    end="supplied_end_win").items():
             with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)):
                 rows = self.simulate(suite)
