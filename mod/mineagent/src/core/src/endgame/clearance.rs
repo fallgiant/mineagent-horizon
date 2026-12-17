@@ -13,6 +13,7 @@ pub(super) struct Clearance {
     opened: Option<Cut>,
     shift: Option<BlockPos>,
     shifted: bool,
+    landing: Option<(BlockPos, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -26,6 +27,7 @@ struct Cut {
     // Never recut replacements or a cell originally observed as air.
     remaining: [bool; 2],
     canopy: Option<BlockPos>,
+    approach: Option<BlockPos>,
 }
 
 fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -115,9 +117,54 @@ fn canopy(w: &dyn BlockView, gate: BlockPos, from: BlockPos, s: &Snapshot) -> Op
                 until: s.tick + 160,
                 remaining,
                 canopy: Some(ledge),
+                approach: None,
             };
             if cut.canopy_valid(w, ledge) {
                 return Some(cut);
+            }
+        }
+    }
+    None
+}
+
+// After a floating portal exit, one low bough can seal the landing.
+// Only take a head block within reach across at most two dry treads.
+// Keep the descent reversible and require a further usable landing.
+fn bough(w: &dyn BlockView, gate: BlockPos, s: &Snapshot) -> Option<Cut> {
+    let from = s.feet();
+    for (dx, dz) in DIRS {
+        for n in 0..=2 {
+            let approach = from.offset(n * dx, 0, n * dz);
+            if !dry(w, approach) || !safe(w, approach) {
+                break;
+            }
+            for (x, z) in DIRS {
+                let wall = approach.offset(x, 0, z);
+                if !w
+                    .block(wall.up())
+                    .is_some_and(|b| b.id == "nether_wart_block")
+                {
+                    continue;
+                }
+                for (u, v) in DIRS {
+                    let exit = wall.offset(u, -1, v);
+                    let cut = Cut {
+                        from,
+                        gate,
+                        wall,
+                        exit,
+                        health: s.health,
+                        until: s.tick + 80,
+                        remaining: [true, false],
+                        canopy: None,
+                        approach: Some(approach),
+                    };
+                    if cut.valid(s, w)
+                        && crate::interact::exposed_hit(w, s.eye(), wall.up()).is_some()
+                    {
+                        return Some(cut);
+                    }
+                }
             }
         }
     }
@@ -147,6 +194,31 @@ impl Cut {
     }
 
     fn valid(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if let Some(a) = self.approach {
+            let d = (a.x - self.from.x, a.z - self.from.z);
+            return s.feet() == self.from
+                && s.tick <= self.until
+                && s.health >= self.health
+                && aperture(w, self.gate)
+                && (0..=d.0.abs().max(d.1.abs())).all(|i| {
+                    let q = self.from.offset(i * d.0.signum(), 0, i * d.1.signum());
+                    dry(w, q) && safe(w, q)
+                })
+                && clear(w, self.wall)
+                && safe(w, self.wall)
+                && (clear(w, self.wall.up())
+                    || self.remaining[0]
+                        && w.block(self.wall.up())
+                            .is_some_and(|b| b.id == "nether_wart_block" && b.breakable()))
+                && dry(w, self.exit)
+                && safe(w, self.exit)
+                && clear(w, self.exit.up().up())
+                && DIRS.into_iter().any(|(x, z)| {
+                    let p = self.exit.offset(x, 0, z);
+                    (dry(w, p) && safe(w, p))
+                        || (dry(w, p.down()) && safe(w, p.down()) && clear(w, p.up()))
+                });
+        }
         if let Some(ledge) = self.canopy {
             return self.from == s.feet()
                 && s.tick <= self.until
@@ -199,7 +271,7 @@ impl Cut {
 
 impl Clearance {
     pub(super) fn probe(&mut self, s: &Snapshot) {
-        if !self.spent {
+        if !self.spent || self.landing.is_some() {
             self.probe = Some((s.tick, s.feet()));
         }
     }
@@ -214,7 +286,11 @@ impl Clearance {
         if !cut.valid(s, w) {
             return None;
         }
-        nether_leg(s, w, cut.exit, false)
+        let step = nether_leg(s, w, cut.exit, false)?;
+        if cut.canopy.is_some() {
+            self.landing = Some((cut.exit, s.tick + 240));
+        }
+        Some(step)
     }
 }
 
@@ -280,53 +356,70 @@ impl Endgame {
             c
         } else {
             let (tick, from) = probe?;
-            if state.spent || s.tick.abs_diff(tick) > 3 || from != s.feet() || !sealed(w, from) {
+            if s.tick.abs_diff(tick) > 3 || from != s.feet() {
                 return None;
             }
-            let c = DIRS
-                .into_iter()
-                .find_map(|(x, z)| {
-                    let near = from.offset(x, 0, z);
-                    let wall = if dry(w, near) {
-                        near.offset(x, 0, z)
-                    } else {
-                        near
-                    };
-                    let exit = wall.offset(x, 0, z);
-                    let remaining = [wall.up(), wall].map(|p| !clear(w, p));
-                    let cut = Cut {
-                        from,
-                        gate,
-                        wall,
-                        exit,
-                        health: s.health,
-                        until: s.tick + 60,
-                        remaining,
-                        canopy: None,
-                    };
-                    (remaining.contains(&true)
-                        && cut.valid(s, w)
-                        && dry(w, exit.offset(x, 0, z))
-                        && safe(w, exit.offset(x, 0, z)))
-                    .then_some(cut)
-                })
-                .or_else(|| canopy(w, gate, from, s));
-            let Some(c) = c else {
-                // Shift inside the same frame before cutting. Never step
-                // out over air and never repeat an unsuccessful handoff.
-                if !state.shifted && aperture(w, from) {
-                    let q = DIRS
-                        .into_iter()
-                        .map(|(x, z)| from.offset(x, 0, z))
-                        .find(|q| canopy(w, gate, *q, s).is_some())?;
-                    state.shifted = true;
-                    state.shift = Some(q);
-                    return Some(Controls::idle());
+            if state.spent {
+                let (landing, until) = state.landing?;
+                if s.tick > until {
+                    state.landing = None;
+                    return None;
                 }
-                return None;
-            };
-            state.spent = true;
-            c
+                if landing.y != from.y || landing.dist_sqr(from) > 1 {
+                    return None;
+                }
+                state.landing = None;
+                bough(w, gate, s)?
+            } else {
+                if !sealed(w, from) {
+                    return None;
+                }
+                let c = DIRS
+                    .into_iter()
+                    .find_map(|(x, z)| {
+                        let near = from.offset(x, 0, z);
+                        let wall = if dry(w, near) {
+                            near.offset(x, 0, z)
+                        } else {
+                            near
+                        };
+                        let exit = wall.offset(x, 0, z);
+                        let remaining = [wall.up(), wall].map(|p| !clear(w, p));
+                        let cut = Cut {
+                            from,
+                            gate,
+                            wall,
+                            exit,
+                            health: s.health,
+                            until: s.tick + 60,
+                            remaining,
+                            canopy: None,
+                            approach: None,
+                        };
+                        (remaining.contains(&true)
+                            && cut.valid(s, w)
+                            && dry(w, exit.offset(x, 0, z))
+                            && safe(w, exit.offset(x, 0, z)))
+                        .then_some(cut)
+                    })
+                    .or_else(|| canopy(w, gate, from, s));
+                let Some(c) = c else {
+                    // Shift inside the same frame before cutting. Never step
+                    // out over air and never repeat an unsuccessful handoff.
+                    if !state.shifted && aperture(w, from) {
+                        let q = DIRS
+                            .into_iter()
+                            .map(|(x, z)| from.offset(x, 0, z))
+                            .find(|q| canopy(w, gate, *q, s).is_some())?;
+                        state.shifted = true;
+                        state.shift = Some(q);
+                        return Some(Controls::idle());
+                    }
+                    return None;
+                };
+                state.spent = true;
+                c
+            }
         };
         let mut input = Controls {
             active: true,
@@ -344,7 +437,7 @@ impl Endgame {
             state.opened = Some(cut);
             return Some(input);
         };
-        if !sealed(w, cut.from) {
+        if cut.approach.is_none() && !sealed(w, cut.from) {
             return None;
         }
         let hit = crate::interact::exposed_hit(w, s.eye(), p)?;
@@ -485,6 +578,42 @@ mod tests {
             assert_eq!(args.b("allowBreak"), Some(false));
             assert_eq!(args.b("allowPlace"), Some(false));
             assert_eq!(w.block(wall.down()).unwrap().id, "nether_wart_block");
+        }
+    }
+
+    #[test]
+    fn single_low_bough_after_landing_requires_a_reversible_step() {
+        for (dx, dz) in DIRS {
+            let (mut e, mut s, mut w, a, _, _, landing) = overhang(dx, dz);
+            let approach = landing.offset(dx * 2, 0, dz * 2);
+            let wall = approach.offset(dz, 0, -dx);
+            let exit = wall.offset(dx, -1, dz);
+            w.set(approach.down(), "nether_wart_block");
+            w.set(wall.down(), "nether_wart_block");
+            w.set(wall.up(), "nether_wart_block");
+            w.set(exit.offset(-dz, 0, dx), "air");
+            for p in [exit, exit.offset(-dz, -1, dx)] {
+                w.set(p, "air");
+                w.set(p.down(), "netherrack");
+            }
+            s.pos = landing.bottom_center();
+            s.crosshair = Some(Crosshair::Block {
+                pos: wall.up(),
+                face: [-dz, 0, dx],
+            });
+            e.clearance.spent = true;
+            e.clearance.landing = Some((landing, s.tick + 240));
+            e.clearance.probe(&s);
+            w.set(exit.up().up(), "stone");
+            assert!(bough(&w, e.return_portal.unwrap(), &s).is_none());
+            w.set(exit.up().up(), "air");
+            assert!(e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+            w.set(wall.up(), "air");
+            assert!(!e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+            let (_, args) = e.clearance.exit(&s, &w).unwrap();
+            assert_eq!(args.i("y"), Some(exit.y as i64));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert!(e.clearance.landing.is_none());
         }
     }
 
