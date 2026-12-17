@@ -1,6 +1,6 @@
 # First landing timing in Horizon
 
-**No zero-cycle win has been verified.** Supplied trial 8 recorded one bed hit during descent and one during the first perch. Trial 9 showed that the pillar can shield an iron-equipped player during a descent hit. Neither trial establishes an unaided win.
+**A supplied trial reached credits with a verified pre-perch kill.** V158 lacks a post-shutdown save audit. The supplied End fixtures measure fight behavior only and are excluded from fresh-world results.
 
 ## What the server does
 
@@ -45,3 +45,9 @@ The ordinary supplied cycle begins immediately after platform setup. In v146, th
 For a separate **supplied** measurement, use `--warm-start` with `dimension_lab.py VERSION --suite cycle`. The player stays on the original obsidian platform until the first status sample with at least 360 loaded chunks at render distance 10. Setup times out after 45 seconds. The runner sends no commands during the wait and records elapsed time, loaded chunks, ticks and dragon readings including absences under `platform.warmStart`. It checks that the player stayed healthy at the platform, the input sequence stayed unchanged and no observed dragon took damage or entered landing. A missing dragon at handoff fails the checkpoint immediately.
 
 The first fight reading must track the same full-health dragon within eight ticks. Subsequent gaps, fallbacks, bed receipts, crystal counts, survival, input history, saved kill and saved credits use the ordinary strict rules. Compare warm and immediate-start times separately. Both are ineligible for the fresh survival streak.
+
+## V158 supplied iron checkpoint
+
+[The redacted trial](results/dragon/v158-supplied-zero-observed.jsonl) began on the loaded platform. It reached the Win screen with 20 HP at 206.77 seconds after handoff. All six elevated beds produced confirmed hits during descent for a total of 213 HP including healing. All 192 arrows remained, and the server still counted ten crystals. The input sequence stayed at 36. The independent trace followed one dragon through zero HP with no tracking gap or perch. Replaying `verify_cycle` yields `zero_cycle`.
+
+The trial required a switch to conventional combat after a failed bed attempt. The dragon was already dead by that point, so the fallback trial failed. The original runner exited before checking the saved world. This archive ends with restoration, without a save audit or passing trial verdict. Subsequent runs audit unexpected pure bed wins before rejecting them for missing fallback evidence.

@@ -73,6 +73,10 @@ def measure(rows):
     if not bed or state["placed"] < 1 or state["placed"] != rows[0]["inventory"]["white_bed"]-first["beds"]:
         return report
     report["bedTick"] = bed["tick"]
+    # A clean cycle can finish before conventional combat starts. Preserve
+    # the failed fallback measurements and let the wrapper audit that win.
+    if (first.get("dragon") or {}).get("id") == boss and first["dragon"]["health"] == 0:
+        return report
     check((first.get("dragon") or {}).get("id") == boss and first["dragon"]["health"] > 0,
           "No live boss at handoff")
     tail = tail[tail.index(first):]

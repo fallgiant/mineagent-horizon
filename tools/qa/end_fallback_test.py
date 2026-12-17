@@ -59,6 +59,25 @@ class Fallback(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify_cycle(rows,'session')
 
+    def test_unexpected_bed_win_saved_but_fails_fallback(self):
+        rows=harness.iron_rows(True)
+        rows[0].update(elevatedRequested=True, warmStart=evidence()[0]["warmStart"])
+        for r in rows[-3]["trace"]:
+            r["tick"]+=1
+        rows[-4].update(initialInputSeq=36,inputSeq=36)
+        state=dict(rows[-4]["campaign"]["dragonCycle"],terminal=True,status="window_closed")
+        rows[1].update(observations=dict(clientTick=48),dragonCycle=state,
+                       seconds=2.4,arrows=192,dragon=dict(id=51,health=0))
+        with patch.object(lab,"saved_cycle",return_value=dict(dragonKilled=True,seenCredits=True)) as save, \
+                patch.object(lab,"emit") as emit:
+            with self.assertRaisesRegex(RuntimeError,"Fallback not verified: zero_cycle"):
+                harness.DimensionTests().simulate("cycle",events=rows,iron=True,elevated=True,
+                                                  warm=True,fallback=True)
+            self.assertEqual([c.args[1] for c in save.call_args_list],[False,True])
+            self.assertEqual(emit.call_args.args[0]["event"],"fallback_audit")
+            self.assertEqual(emit.call_args.args[0]["outcome"],"zero_cycle")
+            self.assertFalse(any(c.args[0]["event"]=="verdict" for c in emit.call_args_list))
+
     def test_no_early_stop_or_wrong_kit(self):
         with patch.object(lab.course,'build') as build:
             for arg in ('warm_start','iron_kit','elevated','stop_failed_cycle','suite'):

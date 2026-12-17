@@ -332,6 +332,10 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         check(rows and rows[0].get("ironKit", False) is iron_kit, "Unexpected cycle kit")
     if require_fallback:
         check(metrics is not None, "Missing fallback trace")
+        if not metrics["arrowsSpent"]:
+            # A pure bed win still needs the post-shutdown save audit. It
+            # cannot pass --require-fallback, even if every receipt agrees.
+            return verify_cycle(rows, epoch)
         return verify_fallback(rows, epoch, metrics)
     return verify(rows, suite, epoch)
 
@@ -394,7 +398,8 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 audit = "fallback_audit" if require_fallback else "cycle_audit"
                 emit(dict(event=audit, outcome=outcome, renderDistance=distance, warmStart=warm_start, **save), suite, epoch)
                 allowed = ("supplied_fallback_win",) if require_fallback else ("zero_cycle", "one_cycle")
-                check(outcome in allowed, f"Failed cycle: {outcome}")
+                failure = "Fallback not verified" if require_fallback else "Failed cycle"
+                check(outcome in allowed, f"{failure}: {outcome}")
         finally:
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
