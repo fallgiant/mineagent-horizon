@@ -341,7 +341,8 @@ impl Packing {
                 probe && matching.filter(|other| other.count == 64).take(4).count() == 3
             };
             surplus.then_some((it.count, slot))
-        }).min().map(|(_,slot)| slot).or_else(|| surface_tail(args, s, free))?;
+        }).min().map(|(_,slot)| slot).or_else(|| surface_tail(args, s, free))
+            .or_else(|| (nether && free == 0).then(|| nether_tail(s)).flatten())?;
         // At the stone/deepslate transition a seven-item tail can be the
         // only space for the very next drop. Preserve both receiving stacks
         // by choosing a full surplus of the other material where possible.
@@ -430,15 +431,35 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         || s.vehicle_id.is_some()
         || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
     { return None; }
-    let stock = |id: &str| s.inventory.iter().take(36).flatten()
-        .filter(|it| regular(it) && it.short() == id && it.count == 64).count();
-    if stock("cobblestone") < 3 { return None; }
+    incidental_tail(s)
+}
+
+// Gold, a first rod and a barter roll can exhaust the last spare
+// stone stacks before the first pearl arrives. Reuse only the surface
+// byproduct list, keeping both complete scaffolding reserves intact.
+fn nether_tail(s: &Snapshot) -> Option<usize> {
+    let pearls = s.count("ender_pearl") > 0;
+    let blaze = s.count("blaze_rod") + s.count("blaze_powder") > 0;
+    if s.count("ender_eye") > 0 || pearls && blaze
+        || !pearls && !blaze && s.count("gold_ingot") == 0
+        || full_stacks(s, "cobbled_deepslate") < 3
+    { return None; }
+    incidental_tail(s)
+}
+
+fn full_stacks(s: &Snapshot, id: &str) -> usize {
+    s.inventory.iter().take(36).flatten()
+        .filter(|it| regular(it) && it.short() == id && it.count == 64).count()
+}
+
+fn incidental_tail(s: &Snapshot) -> Option<usize> {
+    if full_stacks(s, "cobblestone") < 3 { return None; }
     (9..36).filter_map(|slot| {
         let it = s.item(slot)?;
         if !regular(it) || it.count == 64
             || !matches!(it.short(), "andesite" | "granite" | "diorite" | "tuff")
         { return None; }
-        let unique = stock(it.short()) == 0;
+        let unique = full_stacks(s, it.short()) == 0;
         if s.food < 16 && unique {return None;}
         Some((unique, it.count, slot))
     }).min().map(|(_,_,slot)| slot)
@@ -701,7 +722,10 @@ impl Brain {
             let it = gravel(slot)?;
             (0..36).any(|j| j != slot && gravel(j).is_some_and(|i| i.count == 64))
                 .then_some((it.count,slot))
-        }).min() else { return false; };
+        }).min().or_else(|| {
+            let slot = nether_tail(s)?;
+            Some((s.item(slot)?.count,slot))
+        }) else { return false; };
         // Never turn away from the trader or depend on a future aim command.
         // A closed wall could return the pile as a spurious next receipt.
         let forward = crate::geom::view_vector(s.yaw,0.);
@@ -711,11 +735,12 @@ impl Brain {
                 && w.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
                     && !b.dangerous && !b.unsafe_floor && b.fluid==crate::blocks::Fluid::None)
         }) { return false; }
-        self.packing.last_spoil = Some(("minecraft:gravel".into(),s.count("gravel")-count,s.feet()));
+        let item = &s.item(index).unwrap().id;
+        self.packing.last_spoil = Some((item.clone(),s.count(item)-count,s.feet()));
         self.packing.discard_after = s.millis + 5000;
         self.packing.retried_spoil = false;
         self.pending_inventory.push_back(InvOp::Throw{index,all:true});
-        self.event("packing_discard_requested",Json::obj().with("item","minecraft:gravel")
+        self.event("packing_discard_requested",Json::obj().with("item",item.as_str())
             .with("slot",index).with("count",count).with("barter",true));
         true
     }
@@ -924,6 +949,85 @@ mod tests {
         assert_eq!(s.count("cobbled_deepslate"),192);
         assert!(!b.pack_supplies(&args,&s,&w));
         assert!(b.pending_inventory.is_empty());
+    }
+
+    #[test]
+    fn deep_probe_receives_obsidian_then_keeps_space_for_both_nether_drops() {
+        // Overnight 3 at 2256s: exact quantities and observed pick slots.
+        // The portal and subsequent Nether pickups below are simulated.
+        let (mut s, args) = nether_load();
+        s.dimension = "minecraft:overworld".into();
+        s.pos.y = -5.;
+        for (slot,id,left) in [(0,"stone_pickaxe",1), (2,"iron_pickaxe",162),
+            (8,"diamond_pickaxe",1099), (11,"wooden_pickaxe",56), (18,"stone_pickaxe",25)]
+        {
+            let mut pick = Item::new(id,1);
+            pick.damage = pick.max_damage - left;
+            s.inventory[slot] = Some(pick);
+        }
+        for (slot,id,n) in [(1,"stone_axe",1),(3,"water_bucket",1),(4,"flint_and_steel",1),
+            (5,"bucket",1),(6,"crafting_table",1),(7,"furnace",2),(14,"cobblestone",26),
+            (19,"cobbled_deepslate",3),(20,"tuff",4),(21,"granite",8),(22,"andesite",37),
+            (23,"diorite",37),(24,"dirt",64),(25,"dirt",41),(26,"acacia_log",1),
+            (27,"acacia_planks",3),(28,"cooked_mutton",2),(29,"brown_egg",1),
+            (30,"brown_wool",2),(31,"white_wool",1),(32,"string",1),(33,"gravel",2),(34,"stick",2)]
+        {
+            s.inventory[slot] = Some(Item::new(id,n));
+        }
+        for i in [9,10,12,13] { s.inventory[i] = Some(Item::new("cobblestone",64)); }
+        s.inventory[15..18].fill(Some(Item::new("cobbled_deepslate",64)));
+        assert_eq!(s.count("cobblestone"),282);
+        assert_eq!(s.count("cobbled_deepslate"),195);
+        assert!(crate::workshop::can_accept(&s,&Item::new("obsidian",10)));
+        s.inventory[35] = Some(Item::new("obsidian",10));
+        assert!(!crate::workshop::can_accept(&s,&Item::new("gold_nugget",1)));
+        s.dimension = "minecraft:the_nether".into();
+        s.pos.y = 64.;
+        s.inventory[35] = Some(Item::new("gold_nugget",5));
+        let mut b = Brain::new("test","epoch".into());
+        let mut w = GridWorld::flat();
+        for (slot,id,count) in [(19,"gold_ingot",5),(14,"blaze_rod",1),(9,"iron_boots",1)] {
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:slot,all:true}));
+            s.inventory[slot] = Some(Item::new(id,count));
+            s.millis += 5100;
+        }
+        s.inventory[36] = Some(Item::new("golden_boots",1));
+        assert_eq!(s.count("cobblestone"),192);
+        assert_eq!(s.count("cobbled_deepslate"),192);
+        assert!(!crate::workshop::can_accept(&s,&Item::new("ender_pearl",4)));
+        for missing in [10,15] {
+            let mut t = s.clone();
+            t.inventory[missing] = Some(Item::new("obsidian",10));
+            assert!(!b.pack_supplies(&args,&t,&w));
+        }
+        assert!(!b.pack_supplies(&args.clone().with("discardSurplus",false),&s,&w));
+        w.set(s.feet().down(),"magma_block");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet().down(),"stone");
+        // A full pack between trades uses the same choice, but only
+        // with a verified receipt and a dry release lane.
+        let mut barter = Brain::new("test","epoch".into());
+        let stage = args.clone().with("goal","credits");
+        let receipt = Json::obj().with("barterPack",true);
+        s.yaw=0.;
+        s.pitch=0.;
+        assert!(!barter.pack_after_barter(&stage,&Json::Null,&s,&w));
+        assert!(barter.pack_after_barter(&stage,&receipt,&s,&w));
+        assert_eq!(barter.pending_inventory.pop_front(),Some(InvOp::Throw{index:20,all:true}));
+        assert_eq!(barter.packing.last_spoil, Some(("minecraft:tuff".into(),0,s.feet())));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:20,all:true}));
+        s.millis += 5100;
+        assert!(!b.pack_supplies(&args,&s,&w)); // refused or immediately recovered
+        s.inventory[20] = None;
+        assert!(crate::workshop::can_accept(&s,&Item::new("ender_pearl",4)));
+        s.inventory[20] = Some(Item::new("ender_pearl",4));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        for (id,n) in [("bucket",1),("water_bucket",1),("flint_and_steel",1),("cooked_mutton",2),
+            ("blaze_rod",1),("cobblestone",192),("cobbled_deepslate",192),("dirt",105)] {
+            assert_eq!(s.count(id),n);
+        }
     }
 
     #[test]
