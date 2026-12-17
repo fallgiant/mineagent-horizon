@@ -2817,7 +2817,13 @@ impl<'a> Survey<'a> {
         }
         // Marking an existing timber request is safe during a stair
         // landing. New mining and workshop jobs still require dry footing.
-        if !s.on_ground { return None; }
+        if !s.on_ground {
+            // A survey can arrive a tick before the last stair lands.
+            // Keep the timber fallback, but give a funded iron leg one
+            // grounded recheck before walking back up the entire tunnel.
+            return (timber && uses > 12 && !s.gliding && s.fall_distance <= 2.)
+                .then(|| next.clone().with("settleIron", true));
+        }
         if uses <= 12 {
             // Craft only from the current inventory, once per successful
             // replacement. A refused station yields to the ordinary return.

@@ -977,6 +977,14 @@ impl Brain {
                 m.next = smelt;
                 overlap = Some(p);
             }
+            if !s.on_ground && m.next.b("settleIron") == Some(true) && m.phase != "settling_iron" {
+                // No movement, job or stale scout while landing. Replan
+                // once, then allow the ordinary fallback even if airborne.
+                m.phase = "settling_iron";
+                m.next = Json::Null;
+                m.next_check = s.millis.saturating_add(50);
+                return None;
+            }
             let Some(tool) = m.next.s("tool") else {
                 if m.next.s("kind") == Some("escape") {
                     m.phase = "waiting_for_safety";
@@ -1827,6 +1835,46 @@ mod tests {
         sim.entities[0].is_player = true;
         sim.world.blocks.clear();
         assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn first_iron_load_rechecks_one_landing_instead_of_reversing_the_whole_mine() {
+        for case in ["land", "airborne", "short_pick"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 38., 0.5));
+            sim.world.ground = 38;
+            for (i, (item, n)) in [("stone_pickaxe",1), ("stone_axe",1), ("cooked_mutton",2),
+                ("crafting_table",1), ("furnace",2), ("oak_planks",1), ("cobblestone",89),
+                ("wooden_pickaxe",1)].into_iter().enumerate()
+            {
+                sim.give(i, item, n);
+            }
+            sim.give(38, "iron_chestplate", 1);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.on_ground = false;
+            s.block_reach = 4.5;
+            s.inventory[0].as_mut().unwrap().damage = if case == "short_pick" { 24 } else { 6 };
+            let mut b = Brain::new("trial", "epoch".into());
+            let a = Json::obj().with("goal","dragon").with("pinnedGather",true)
+                .with("allowBreak",true).with("allowPlace",true).with("freshWorld",true)
+                .with("fastStart",true).with("surveyLakes",true).with("creditsRun",true);
+            b.mission_start(&a, &s, &sim.world);
+            b.mission_tick(&s, &sim.world);
+            if case != "short_pick" {
+                assert_eq!(b.mission_status().s("phase"), Some("settling_iron"));
+                assert!(b.nav_task.is_none() && b.jobs.running().is_none());
+                s.millis += 50;
+                s.tick += 1;
+                s.on_ground = case == "land";
+                b.mission_tick(&s, &sim.world);
+            }
+            let result = b.mission_status();
+            assert_eq!(result.s("phase"), Some("needs_assistance"), "{case} {result}");
+            let next = result.get("next").unwrap();
+            let targets = next.get("lookFor").unwrap().as_array().unwrap();
+            assert_eq!(targets[0].as_str(), Some(if case == "land" { "iron_ore" } else { "oak_log" }));
+            assert_eq!(next.b("returnForHandles") == Some(true), case == "short_pick");
+        }
     }
 
     #[test]
