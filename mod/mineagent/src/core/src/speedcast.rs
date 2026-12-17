@@ -397,6 +397,9 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
     } else {
         "breakDisabled"
     };
+    if reason == "shoreFire" && let Some(watch) = edge::fire::Watch::new(s, w) {
+        return Some(watch.hint());
+    }
     let site = choose_for(s, w, allow_break)?;
     Some(
         Json::obj()
@@ -422,6 +425,8 @@ pub(crate) struct Speedcast {
     run: Option<Run>,
     edge: Option<edge::Run>,
     last_edge: Json,
+    shore_watch: Option<edge::fire::Watch>,
+    watched_shore: bool,
     // Keep an ambiguous click latched even if the run is abandoned.
     charge: Option<(u64, u32)>,
 }
@@ -437,7 +442,7 @@ struct Run {
 }
 impl Speedcast {
     pub(crate) fn active(&self) -> bool {
-        self.run.is_some() || self.edge.is_some()
+        self.run.is_some() || self.edge.is_some() || self.shore_watch.is_some()
     }
     pub(crate) fn compact_active(&self) -> bool {
         self.edge.is_some()
@@ -447,10 +452,16 @@ impl Speedcast {
     }
 
     pub(crate) fn edge_report(&self) -> Json {
+        if let Some(watch) = &self.shore_watch {
+            return watch.report("waitingForShoreFire");
+        }
         self.edge.as_ref().map_or_else(|| self.last_edge.clone(), |run| run.report("active"))
     }
     pub(crate) fn abort(&mut self) {
         self.run = None;
+        if let Some(watch) = self.shore_watch.take() {
+            self.last_edge = watch.report("actionRejected");
+        }
         if let Some(run) = self.edge.take() {
             self.last_edge = run.report("actionRejected");
         }
@@ -458,6 +469,23 @@ impl Speedcast {
 
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if self.active() || !self.can_light(s) { return None; }
+        if plan.get("waitForShoreFire").is_some() {
+            if self.watched_shore || plan.s("kind") != Some("speedcast")
+                || plan.b("allowPlace") != Some(true) || plan.b("allowBreak") != Some(true)
+            {
+                return None;
+            }
+            let watch = edge::fire::Watch::new(s, w)?;
+            let expected = watch.hint();
+            if ["waitForShoreFire", "base", "observedAt"].iter()
+                .any(|key| plan.get(key) != expected.get(key))
+            {
+                return None;
+            }
+            self.shore_watch = Some(watch);
+            self.watched_shore = true;
+            return Some(pause());
+        }
         if plan.b("compactEdge") == Some(true) {
             if plan.s("kind") != Some("speedcast") || plan.b("allowBreak") != Some(true)
                 || plan.b("allowPlace") != Some(true) || !safe(s)
@@ -491,6 +519,19 @@ impl Speedcast {
         self.resume(s, w)
     }
     pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if let Some(watch) = self.shore_watch.take() {
+            match watch.poll(s, w) {
+                Ok(None) => {
+                    self.shore_watch = Some(watch);
+                    return Some(pause());
+                }
+                Ok(Some(run)) => self.edge = Some(run),
+                Err(status) => {
+                    self.last_edge = watch.report(status);
+                    return None;
+                }
+            }
+        }
         if let Some(mut run) = self.edge.take() {
             // Run::next applies safe(s) itself. Preserve the exact terminal
             // stage for observers even after campaign replanning starts.

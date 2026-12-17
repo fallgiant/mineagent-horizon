@@ -1,6 +1,7 @@
 //! Four-source rim pour. Local x runs along the bank, z into the lake,
 //! y=0 is the lava layer. A step is completed by its receipts, never time.
 use super::*;
+pub(super) mod fire;
 
 #[derive(Clone, Copy, Debug)]
 struct Rim {
@@ -727,7 +728,12 @@ impl Run {
         {
             return None;
         }
-        Some(Self {
+        Some(Self::from_inspection(s, plan, plug))
+    }
+
+    fn from_inspection(s: &Snapshot, plan: Plan, plug: &'static str) -> Self {
+        let r = plan.rim;
+        Self {
             plan,
             trace: Trace::default(),
             jobs: program(r, plug),
@@ -741,7 +747,7 @@ impl Run {
             cut: None,
             trim_sent: None,
             ledge_rejected: false,
-        })
+        }
     }
 
     // No plug or liquid is authorized while the named working cells
@@ -1390,9 +1396,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fire_over_intact_grass_invalidates_an_earlier_bank_preview() {
-        let (r, mut sim) = fixture((0, 1));
+    fn deep_rim(d: (i32, i32)) -> (Rim, Sim) {
+        let (r, mut sim) = fixture(d);
         let lip = r.p(1, 1, -1);
         for x in 0..4 {
             for z in 0..6 {
@@ -1403,12 +1408,86 @@ mod tests {
         }
         sim.world.set(lip, "short_grass");
         sim.world.set(r.p(2, 1, -1), "short_grass");
+        (r, sim)
+    }
+
+    #[test]
+    fn fire_over_intact_grass_invalidates_an_earlier_bank_preview() {
+        let (r, mut sim) = deep_rim((0, 1));
+        let lip = r.p(1, 1, -1);
         let s = snapshot(&sim);
         let initial = hint(&s, &sim.world).unwrap()
             .with("allowPlace", true).with("allowBreak", true);
         sim.world.set(lip.up(), "fire");
         assert_eq!(preview(&s, &sim.world).err(), Some("shoreFire"));
         assert!(Run::start(&s, &sim.world, &initial).is_none());
+    }
+
+    fn fire_plan(s: &Snapshot, w: &GridWorld) -> Json {
+        let plan = super::hint_with_break(s, w, true).unwrap();
+        assert!(plan.get("waitForShoreFire").is_some());
+        plan.with("allowPlace", true).with("allowBreak", true)
+    }
+
+    #[test]
+    fn extinguished_bank_starts_only_after_a_fresh_approved_inspection() {
+        for d in DIR {
+            let (r, mut sim) = deep_rim(d);
+            let fire = r.p(1, 2, -1);
+            sim.world.set(fire, "fire");
+            let mut s = snapshot(&sim);
+            let plan = fire_plan(&s, &sim.world);
+            let mut caster = Speedcast::default();
+            for permission in ["allowPlace", "allowBreak"] {
+                assert!(caster.start(&s, &sim.world, &plan.clone().with(permission, false)).is_none());
+            }
+            assert_eq!(caster.start(&s, &sim.world, &plan), Some(pause()));
+            assert!(caster.active() && !caster.compact_active());
+            s.tick += 38;
+            assert_eq!(caster.resume(&s, &sim.world), Some(pause()));
+            sim.world.set(fire, "air");
+            sim.world.set(fire.down(), "air");
+            s.tick += 1;
+            let step = caster.resume(&s, &sim.world).unwrap();
+            assert!(caster.compact_active());
+            assert_eq!(caster.edge.as_ref().unwrap().plan.trim.len(), 1);
+            assert_eq!(step.0, "inventory.ensure_hotbar");
+        }
+    }
+
+    #[test]
+    fn a_burning_shore_wait_has_one_deadline_and_no_stale_clicks() {
+        for fault in ["timeout", "spread", "support", "moved", "trim", "hurt", "obstructed"] {
+            let (r, mut sim) = deep_rim((0, 1));
+            let fire = r.p(1, 2, -1);
+            sim.world.set(fire, "fire");
+            let mut s = snapshot(&sim);
+            let plan = fire_plan(&s, &sim.world);
+            let mut caster = Speedcast::default();
+            assert_eq!(caster.start(&s, &sim.world, &plan), Some(pause()));
+            s.tick += 1;
+            match fault {
+                "timeout" => s.tick += 99,
+                "spread" => sim.world.set(r.p(2, 2, -1), "fire"),
+                "moved" => s.pos = r.p(0, 1, -2).bottom_center(),
+                "hurt" => s.damage_taken = 2.,
+                "support" => {
+                    sim.world.set(fire, "air");
+                    sim.world.set(r.p(1, -1, 0), "lava");
+                }
+                "trim" => {
+                    sim.world.set(fire, "air");
+                    sim.world.set(fire.down(), "fern");
+                }
+                _ => sim.world.set(fire, "stone"),
+            }
+            assert!(caster.resume(&s, &sim.world).is_none(), "{fault}");
+            assert!(!caster.active());
+            if fault == "timeout" {
+                assert_eq!(caster.edge_report().s("status"), Some("shoreFireTimeout"));
+                assert!(caster.start(&s, &sim.world, &plan).is_none());
+            }
+        }
     }
 
     #[test]

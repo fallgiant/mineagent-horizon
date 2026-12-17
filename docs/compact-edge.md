@@ -6,6 +6,14 @@ The [controller](../mod/mineagent/src/core/src/speedcast/edge.rs) uses the class
 
 The controller requires integrated solo Overworld survival, placement and breaking permission, a stable bank, flint and steel, a water bucket, an empty bucket, two spare inventory slots, two dirt and twelve cobblestone. A runner without dirt can use fourteen cobblestone and a stone or better pick with at least two confirmed uses. The runner prefers a shovel for the dirt plug. Without one it holds a spare building block or the recovered water bucket and digs at hand speed. A forty-tick limit on that cut triggers an attempt to retrieve the water. The frame needs a four-source straight edge with two more sources behind its center and a solid floor below the two central rim cells. Ten additional exposed sources must be reachable from adjacent dry shoreline. It checks all four rotations. Before a water pickup, a preview requires two empty buckets, no water bucket, three spare slots and the same site checks. A deeper central hole, slow flowing lava, blocked upper work area or inadequate stock leaves the existing mould selector available.
 
+## Fire at the bank
+
+The survey still prefers any fully verified clear compact rim. If the nearest lip catches fire above a short grass or fern block, the bot can wait once per speedcast controller for up to 100 game ticks (five seconds at 20 TPS). It needs both break and placement permission and must already stand safely on the dry rear row. The planner tests whether that single flame is the only obstruction by temporarily treating the cell as air for a read-only feasibility check.
+
+During the wait the only action is `game.get_state`. Movement away from the safe stance, nearby fire spread, damage, threats or insufficient supplies stop the wait. Once the flame disappears, the controller checks the actual rim, supports, available sources, movement and pickup rays again. Burnt vegetation may disappear, but newly required cuts cancel the attempt. The controller never uses the projected terrain to click or walk. On timeout or rejection the campaign resumes its ordinary replanning and cast cooldown.
+
+The campaign reports `waitingForShoreFire` in `compactEdgeTrace.status` with the fire cell and start tick. Terminal reasons include `shoreFireTimeout`, `shoreFireUnsafe` and `shoreFireChanged`. These cases need live trials with ordinary random ticks. The supplied late-survey regression freezes random ticks to isolate selection and casting on an intact rim.
+
 ## Geometry
 
 Local x runs along the shore. Positive z points into the lake. The surface lava layer is y = 0. Feet on the natural bank are at y = 1. The plan's `base` is x = 0, y = 0, z = 0.
