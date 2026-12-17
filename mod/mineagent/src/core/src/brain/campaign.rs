@@ -572,6 +572,7 @@ impl Campaign {
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
             .with("dragonCycle", self.endgame.cycle_report())
             .with("stronghold", self.endgame.stronghold_report())
+            .with("compactEdgeTrace", self.speedcast.edge_report())
             .with("boat", self.boat.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())

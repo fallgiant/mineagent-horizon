@@ -235,6 +235,7 @@ def trial(proc, epoch, turn):
             row.update(seconds=round(time.monotonic()-began, 3), items=field.counts())
             if row["dim"] == stair.OVER:
                 status = mq.call("agent.campaign_status")
+                row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row.update(read_scene(turn, observe(turn)), phase=status["phase"], plan=result.get("next") or {})
                 if row["phase"] == "speedcasting":
