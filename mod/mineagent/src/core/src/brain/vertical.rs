@@ -1,0 +1,418 @@
+//! Short pinned alternatives to cutting a staircase. All reads fail closed.
+//! Never count future drops as climbing stock.
+use super::{BlockPos, BlockView, Snapshot, soil_or_rock};
+use crate::{
+    blocks::BlockInfo,
+    inventory,
+    path::{Move, MoveKind, PathContext, cost},
+};
+
+const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+fn stable(b: &BlockInfo) -> bool {
+    b.full()
+        && b.standable()
+        && !b.falls
+        && !b.is_water()
+        && !b.is_lava()
+        && !b.id.ends_with("_leaves")
+        && !matches!(
+            b.id.as_str(),
+            "slime_block" | "ice" | "blue_ice" | "packed_ice"
+        )
+}
+
+fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| b.is_air())
+}
+
+fn ready(s: &Snapshot, w: &dyn BlockView) -> bool {
+    let p = s.feet();
+    s.in_world
+        && !s.creative
+        && !s.dead
+        && s.on_ground
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.in_water
+        && !s.in_lava
+        && !s.on_fire
+        && !s.gliding
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && s.health >= 8.
+        && s.pos.is_finite()
+        && (s.pos.y - p.y as f64).abs() < 0.01
+        && clear(w, p)
+        && clear(w, p.up())
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.alive && (e.hostile || e.is_player) && e.pos.distance_sqr(s.pos) < 64.)
+}
+
+fn safe_ring(w: &dyn BlockView, p: BlockPos) -> bool {
+    SIDES.into_iter().all(|(x, z)| {
+        w.block(p.offset(x, 0, z))
+            .is_some_and(|b| !b.dangerous && !b.unsafe_floor && !b.is_water() && !b.is_lava())
+    })
+}
+
+// Rechecked before every swing, including after a knockback or inventory swap.
+pub(super) fn can_cut(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let offset = s.pos.sub(s.feet().bottom_center());
+    p == s.feet().down()
+        && ready(s, w)
+        && offset.horizontal_length() < 0.19
+        && s.vel.horizontal_length() < 0.035
+        && w.block(p)
+            .is_some_and(|b| stable(&b) && soil_or_rock(&b.id) && b.breakable())
+        && w.block(p.down())
+            .is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+        && safe_ring(w, p)
+        && !super::super::prospect::cave_exposure(s, w, p)
+}
+
+pub(super) fn down(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    end: BlockPos,
+    exit: Option<BlockPos>,
+    ids: &[&str],
+) -> Option<Vec<Move>> {
+    let origin = s.feet();
+    let depth = origin.y - end.y;
+    if !(2..=4).contains(&depth)
+        || !can_cut(s, w, origin.down())
+        || s.food < 12
+        || s.health < 12.
+        || !ids
+            .iter()
+            .any(|id| matches!(*id, "iron_ore" | "diamond_ore" | "coal_ore"))
+    {
+        return None;
+    }
+    let climb = exit.map_or(0, |p| (p.y - origin.y).max(0));
+    if inventory::throwaway_count(s) < (climb + depth + 4) as u32 {
+        return None;
+    }
+    let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
+    let mut ctx = PathContext::new(w, &ticks);
+    ctx.allow_water = false;
+    let mut moves = Vec::new();
+    let dx = (end.x - origin.x).signum();
+    let dz = (end.z - origin.z).signum();
+    for i in 1..=depth {
+        let to = origin.offset(0, -i, 0);
+        let tread = to.offset(i * dx, 0, i * dz);
+        // Never replace a walkable descent or an approach to exposed ore.
+        if !w
+            .block(tread)
+            .is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+            || SIDES.into_iter().any(|(x, z)| {
+                w.block(tread.offset(x, 0, z))
+                    .is_none_or(|b| ids.contains(&b.id.as_str()))
+            })
+        {
+            return None;
+        }
+        let b = w.block(to)?;
+        let cut = ctx.clear_cost(to);
+        if !stable(&b)
+            || !soil_or_rock(&b.id)
+            || cut >= 60.
+            || !safe_ring(w, to)
+            || !w
+                .block(to.down())
+                .is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+            || super::super::prospect::cave_exposure(s, w, to)
+        {
+            return None;
+        }
+        moves.push(Move {
+            from: to.up(),
+            to,
+            kind: MoveKind::Downward,
+            cost: cut + cost::fall_ticks(1.),
+            breaks: vec![to],
+            place: None,
+            sprint: false,
+        });
+    }
+    Some(moves)
+}
+
+pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {
+    let origin = s.feet();
+    if !ready(s, w)
+        || !w
+            .block(origin.down())
+            .is_some_and(|b| stable(&b) && !b.avoid_break)
+    {
+        return None;
+    }
+    let available = inventory::throwaway_count(s).min(128) as i32;
+    let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
+    let mut ctx = PathContext::new(w, &ticks);
+    ctx.allow_water = false;
+    let mut moves = Vec::new();
+    for i in 1..=available {
+        let to = origin.offset(0, i, 0);
+        let head = to.up();
+        let b = w.block(head)?;
+        if head.y >= w.max_y()
+            || !(b.is_air() || stable(&b) && soil_or_rock(&b.id))
+            || !safe_ring(w, head)
+            || !safe_ring(w, to)
+            || super::super::prospect::cave_exposure(s, w, to)
+        {
+            return None;
+        }
+        let cut = ctx.clear_cost(head);
+        if cut >= 60. {
+            return None;
+        }
+        if i <= 4 {
+            moves.push(Move {
+                from: to.down(),
+                to,
+                kind: MoveKind::Pillar,
+                cost: cut + cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
+                breaks: if b.is_air() { vec![] } else { vec![head] },
+                place: Some(to.down()),
+                sprint: false,
+            });
+        }
+        // Prove there is a way off this column before committing even the first block.
+        if (exit.is_none_or(|p| to.y >= p.y)
+            || to.y >= 48 && (2..=7).all(|dy| clear(w, to.offset(0, dy, 0))))
+            && SIDES.into_iter().any(|(x, z)| {
+                let q = to.offset(x, 0, z);
+                clear(w, q) && clear(w, q.up()) && w.block(q.down()).is_some_and(|b| stable(&b))
+            })
+        {
+            return Some(moves);
+        }
+    }
+    None
+}
+
+// A tree spawn can have no other connected tread. Check the entire drop
+// and the ground one block beyond it, including digital movement overshoot.
+pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Move> {
+    let from = s.feet();
+    if !ready(s, w)
+        || !w
+            .block(from.down())
+            .is_some_and(|b| b.id.ends_with("_leaves") || b.id.ends_with("_log"))
+    {
+        return None;
+    }
+    let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
+    let mut ctx = PathContext::new(w, &ticks);
+    ctx.allow_water = false;
+    SIDES
+        .into_iter()
+        .filter_map(|(x, z)| {
+            let next = from.offset(x, 0, z);
+            let mut breaks = Vec::new();
+            for dy in (-3..=1).rev() {
+                let p = next.offset(0, dy, 0);
+                let b = w.block(p)?;
+                if !b.is_air() {
+                    if !allow_break
+                        || !b.id.ends_with("_leaves")
+                        || !breaks.is_empty()
+                        || ctx.clear_cost(p) >= cost::INF
+                        || crate::interact::exposed_hit(w, s.eye(), p).is_none()
+                    {
+                        return None;
+                    }
+                    breaks.push(p);
+                }
+                if dy >= 0
+                    || !w
+                        .block(p.down())
+                        .is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+                {
+                    continue;
+                }
+                let runout = p.offset(x, 0, z);
+                if !clear(w, runout)
+                    || !clear(w, runout.up())
+                    || !w.block(runout.down()).is_some_and(|b| stable(&b))
+                    || !safe_ring(w, p)
+                {
+                    return None;
+                }
+                return Some(Move {
+                    from,
+                    to: p,
+                    kind: if dy == -1 {
+                        MoveKind::Descend
+                    } else {
+                        MoveKind::Fall
+                    },
+                    cost: cost::WALK_ONE_BLOCK + cost::fall_ticks((-dy) as f64),
+                    breaks,
+                    place: None,
+                    sprint: false,
+                });
+            }
+            None
+        })
+        .min_by_key(|m| (m.breaks.len(), from.y - m.to.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::{
+        Goal,
+        executor::{NavSettings, NavState, Navigator},
+    };
+    use crate::sim::{GridWorld, Sim};
+
+    fn rig(y: i32) -> Sim {
+        let start = BlockPos::new(0, y, 0);
+        let mut sim = Sim::new(GridWorld::flat(), start.bottom_center());
+        sim.world.set(start, "air");
+        sim.world.set(start.up(), "air");
+        sim.give(0, "iron_pickaxe", 1);
+        sim.give(1, "cobblestone", 32);
+        sim
+    }
+
+    fn descent(sim: &Sim) -> Option<Vec<Move>> {
+        let s = sim.snapshot();
+        down(
+            &s,
+            &sim.world,
+            s.feet().offset(4, -4, 0),
+            None,
+            &["iron_ore"],
+        )
+    }
+
+    #[test]
+    fn rejects_traps_and_unaffordable_returns() {
+        let mut sim = rig(64);
+        let p = sim.snapshot().feet();
+        assert_eq!(descent(&sim).unwrap().len(), 4);
+        for (at, id) in [
+            (p.offset(0, -5, 0), "air"),
+            (p.offset(0, -3, 0), "gravel"),
+            (p.offset(1, -4, 0), "lava"),
+            (p.offset(0, -1, -1), "water"),
+            (p.offset(4, -4, 1), "iron_ore"),
+        ] {
+            let mut w = sim.world.clone();
+            w.set(at, id);
+            assert!(
+                down(&sim.snapshot(), &w, p.offset(4, -4, 0), None, &["iron_ore"]).is_none(),
+                "{id}"
+            );
+        }
+        sim.world.limit = 0;
+        assert!(descent(&sim).is_none());
+        sim.world.limit = 12;
+        sim.give(1, "dirt", 7);
+        assert!(descent(&sim).is_none());
+    }
+
+    #[test]
+    fn rejects_changed_support_and_knockback() {
+        let mut sim = rig(64);
+        let p = sim.snapshot().feet().down();
+        assert!(can_cut(&sim.snapshot(), &sim.world, p));
+        sim.pos.x += 0.22;
+        assert!(!can_cut(&sim.snapshot(), &sim.world, p));
+        sim.pos.x -= 0.22;
+        sim.world.set(p.down(), "magma_block");
+        assert!(!can_cut(&sim.snapshot(), &sim.world, p));
+    }
+
+    #[test]
+    fn survey_entire_climb_before_first_cut() {
+        let mut sim = rig(57);
+        let p = sim.snapshot().feet();
+        let moves = up(&sim.snapshot(), &sim.world, None).unwrap();
+        assert_eq!(moves.len(), 4);
+        assert!(
+            moves
+                .iter()
+                .all(|m| m.breaks == [m.from.up().up()] && m.place == Some(m.from))
+        );
+        for (at, id) in [
+            (p.offset(0, 6, 0), "sand"),
+            (p.offset(1, 6, 0), "water"),
+            (p.offset(0, 5, 0), "chest"),
+        ] {
+            let mut w = sim.world.clone();
+            w.set(at, id);
+            assert!(up(&sim.snapshot(), &w, None).is_none(), "{id}");
+        }
+        sim.give(1, "dirt", 6);
+        assert!(up(&sim.snapshot(), &sim.world, None).is_none());
+    }
+
+    #[test]
+    fn short_tree_drop_demands_stable_runout_and_permission() {
+        for (x, z) in SIDES {
+            let mut sim = rig(67);
+            let p = sim.snapshot().feet();
+            sim.world.set(p.down(), "oak_leaves");
+            for (a, b) in SIDES {
+                if (x, z) != (a, b) {
+                    sim.world.set(p.offset(a, 0, b), "stone")
+                }
+            }
+            let q = p.offset(x, -3, z);
+            let m = crown(&sim.snapshot(), &sim.world, false).unwrap();
+            assert_eq!(m.to, q);
+            assert_eq!(m.kind, MoveKind::Fall);
+            sim.world.set(p.offset(x, 0, z), "oak_leaves");
+            assert!(crown(&sim.snapshot(), &sim.world, false).is_none());
+            assert_eq!(
+                crown(&sim.snapshot(), &sim.world, true).unwrap().breaks,
+                [p.offset(x, 0, z)]
+            );
+            sim.world.set(q.offset(x, -1, z), "air");
+            assert!(crown(&sim.snapshot(), &sim.world, true).is_none());
+        }
+    }
+
+    fn execute(sim: &mut Sim, moves: Vec<Move>) {
+        let mut nav = Navigator::default();
+        nav.start(
+            Goal::Block(moves.last().unwrap().to),
+            NavSettings {
+                allow_water: false,
+                ..Default::default()
+            },
+        );
+        nav.moves = moves;
+        nav.segment_complete = true;
+        for _ in 0..400 {
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            sim.apply(&c);
+            if !nav.active() {
+                break;
+            }
+        }
+        assert_eq!(nav.replans, 0, "{}", nav.status());
+        assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn pinned_mine_and_climb_round_trip() {
+        let mut sim = rig(64);
+        let moves = descent(&sim).unwrap();
+        execute(&mut sim, moves);
+        assert_eq!(sim.broken, 4);
+        let moves = up(&sim.snapshot(), &sim.world, Some(BlockPos::new(0, 64, 0))).unwrap();
+        execute(&mut sim, moves);
+        assert_eq!(sim.placed, 4);
+        assert_eq!(sim.snapshot().feet(), BlockPos::new(0, 64, 0));
+    }
+}

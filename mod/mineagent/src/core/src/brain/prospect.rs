@@ -351,6 +351,7 @@ fn route(
     unvisited_route(s, w, ids, dig, heading, &[])
 }
 
+#[cfg(test)]
 pub(super) fn unvisited_route(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -359,6 +360,19 @@ pub(super) fn unvisited_route(
     heading: u32,
     recent: &[BlockPos],
 ) -> Option<(Goal, &'static str)> {
+    survey(s,w,ids,dig,heading,recent,&mut false)
+}
+
+pub(super) fn survey(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ids: &[&str],
+    dig: bool,
+    heading: u32,
+    recent: &[BlockPos],
+    blind_descent: &mut bool,
+) -> Option<(Goal, &'static str)> {
+    *blind_descent = false;
     let (tier, level) = if ids.contains(&"iron_ore") {
         (2, 16)
     } else if ids.contains(&"diamond_ore") {
@@ -573,6 +587,9 @@ pub(super) fn unvisited_route(
     {
         return Some((Goal::Block(end), "stone_stair"));
     }
+    // A shaft and a staircase reach the same layer but not the same seam.
+    // Only an untargeted search for depth may change its horizontal endpoint.
+    *blind_descent = best.is_none() && targets.is_empty() && fallback.is_some_and(|(_,_,down)| down);
     let best = best
         .map(|(_, p, down, _)| (down, p))
         .or_else(|| fallback.map(|(_, p, down)| (down, p)));
