@@ -1000,6 +1000,19 @@ impl<'a> Survey<'a> {
             && self.s.count("crafting_table") > 0 && self.s.count("furnace") > 0)
     }
 
+    // With the last two sticks earmarked for a replacement pick, no
+    // furnace load can use them without requiring another surface trip.
+    // The same shortage can recur after the first lake search expires.
+    fn unfunded_mine(&self) -> bool {
+        let s = self.s;
+        self.fast_credits && self.tier == 2 && self.pickup_safe()
+            && self.count("planks") + self.count("log") == 0
+            && s.count("coal") + s.count("charcoal") == 0 && s.count("stick") <= 2
+            && s.count("crafting_table") > 0 && s.count("furnace") > 0
+            && self.prepared_food() >= TRAVEL_MINIMUM
+            && self.iron_fuel_ticks(2, 0).is_some_and(|ticks| ticks < 200)
+    }
+
     // The first mine can be dozens of levels below its supply trees.
     // Check a small surface ring outside arm's reach before committing.
     // Aim at an exact trunk base, prove both dry walks and forbid route edits.
@@ -1018,10 +1031,11 @@ impl<'a> Survey<'a> {
         let mut trees = Vec::new();
         // Sample one horizontal slice and trace a matching trunk down up
         // to two levels. No buried targets or guesses below a canopy.
-        // In the unfunded first-hunt case, check up to one chunk before
-        // leaving the surface. Even a round trip costs less than climbing
-        // back from the iron target at Y16. Keep the same three path probes.
-        let radius = if !before_stone && self.first_hunt_shortage() { 16 } else { 9 };
+        // Before descending without fuel, check one chunk for a visible
+        // trunk. Keep the same three path probes and require a return.
+        let radius = if !before_stone && (self.first_hunt_shortage() || self.unfunded_mine()) {
+            16
+        } else { 9 };
         for x in -radius..=radius {
             for z in -radius..=radius {
                 if !(4..=radius * radius).contains(&(x*x + z*z)) { continue; }
@@ -1096,7 +1110,7 @@ impl<'a> Survey<'a> {
             // A scout can report ore behind rock without any executable
             // gathering action. Only take a visible, reversible wood stop
             // before the first excavation. A live gather never enters here.
-            if tier == 2 && self.first_hunt_shortage() && self.lake_route()
+            if tier == 2 && (self.first_hunt_shortage() || self.unfunded_mine()) && self.lake_route()
                 && s.count("raw_iron") + s.count("iron_ingot") == 0
             {
                 return self.departure_trunk(false).map(|step| step.with("optionalTimber", true));
@@ -2247,7 +2261,15 @@ impl<'a> Survey<'a> {
             || self.prepared_food() < 6
         { return None; }
         let log = self.gather(LOGS, "log");
-        let step = if self.optional_timber(&log) { log } else { self.branch_supply(&log)? };
+        let step = if self.optional_timber(&log) {
+            log
+        } else if let Some(branch) = self.branch_supply(&log) {
+            branch
+        } else if self.unfunded_mine() {
+            self.departure_trunk(false)?
+        } else {
+            return None;
+        };
         Some(step.with("optionalTimber", true).with("armorTimber", true).with("noTerrainEdits", true)
             .with("reason", "Take reachable fuel for iron equipment without burning diamond pick handles."))
     }
@@ -6348,6 +6370,42 @@ mod tests {
         s.inventory[12]=Some(Item::new("coal",1));
         let batch=go(&s,&w,a);
         assert_eq!(next(&batch).get("arguments").unwrap().i("count"),Some(8),"{batch}");
+    }
+
+    #[test]
+    fn spent_lake_takes_a_lower_dry_trunk_before_spending_the_last_handles() {
+        let (mut s, mut w, flags) = deep_armor_kit();
+        s.inventory[0] = Some(Item::new("stick", 2));
+        s.inventory[5] = Some(Item::new("cooked_porkchop", 1));
+        s.inventory[8] = Some(Item::new("porkchop", 2));
+        s.inventory[37] = None;
+        s.food = 18;
+        let f = s.feet();
+        for x in -16..=16 {
+            for z in -16..=-5 { w.set(f.offset(x, -1, z), "air"); }
+        }
+        let trunk = f.offset(-5, -1, -12);
+        w.set(trunk.down(), "grass_block");
+        w.set(trunk, "birch_log");
+        w.set(trunk.up(), "birch_log");
+        let p = go(&s, &w, flags.clone());
+        let step = next(&p);
+        assert_eq!(step.b("armorTimber"), Some(true), "{p}");
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        assert_eq!(step.get("observedAt"), Some(&Json::from(trunk.arr())));
+        for reason in ["coal", "wet", "no-break", "hurt", "stocked"] {
+            let (mut t, mut world, mut args) = (s.clone(), w.clone(), flags.clone());
+            match reason {
+                "coal" => world.set(f.offset(-1, 0, 0), "coal_ore"),
+                "wet" => world.set(trunk.offset(1, 0, 0), "water"),
+                "no-break" => args.set("allowBreak", false),
+                "hurt" => t.hurt_time = 1,
+                _ => t.inventory[11] = Some(Item::new("birch_log", 4)),
+            }
+            let p = go(&t, &world, args);
+            assert_ne!(next(&p).b("armorTimber"), Some(true), "{reason}: {p}");
+            if reason == "coal" { assert_eq!(next(&p).b("coalReserve"), Some(true), "{p}"); }
+        }
     }
 
     #[test]
