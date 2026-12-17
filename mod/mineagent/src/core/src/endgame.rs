@@ -3657,6 +3657,7 @@ impl Endgame {
             {
                 self.track(s, w, self.sight_survey)
                     .or_else(|| self.locate(s, w, plan))
+                    .or_else(|| (self.sight_survey && self.gallery.defer_retrace(s)).then(observe))
             }
             ("overworld", "enter_portal") => {
                 self.return_portal = None;

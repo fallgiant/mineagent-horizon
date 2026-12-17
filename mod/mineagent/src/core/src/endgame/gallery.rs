@@ -103,6 +103,17 @@ impl Trail {
             .map_or(0, |(_, _, n)| n)
     }
 
+    // A time slice expiring at a ledge is not yet a route failure.
+    // Only the initial miss with a witnessed way back gets a fresh
+    // handoff. The next pass tries that tread before distant floors.
+    pub(super) fn defer_retrace(&self, s: &Snapshot) -> bool {
+        self.limited
+            && self.returning.is_none()
+            && self.failed == Some((s.feet(), s.tick, 1))
+            && self.floors.len() >= 2
+            && self.floors.last() == Some(&s.feet())
+    }
+
     pub(super) fn exhausted(&mut self, s: &Snapshot) {
         if self.returning.is_none() {
             self.cut_short = self.limited;
@@ -796,7 +807,9 @@ mod tests {
             });
             assert!(missed.is_none());
             assert!(policy.gallery.limited);
+            assert!(policy.gallery.defer_retrace(&s));
             s.tick += 10;
+            assert!(!policy.gallery.defer_retrace(&s));
             assert_eq!(policy.gallery.retries(&s), 1);
             let (_, a) = policy.sight_room(&s, &w, false).unwrap();
             assert_eq!(a.b("galleryReturn"), Some(true));
@@ -816,6 +829,26 @@ mod tests {
             }
             assert_eq!(policy.gallery.retries(&s), 0);
         }
+    }
+
+    #[test]
+    fn fresh_retrace_handoff_requires_evidence_and_cannot_repeat_when_stranded() {
+        let s = Snapshot {
+            on_ground: true,
+            tick: 31,
+            ..Default::default()
+        };
+        let mut trail = Trail::default();
+        let f = s.feet();
+        trail.floors.push(f);
+        trail.exhausted(&s);
+        assert!(!trail.defer_retrace(&s));
+        trail.limited = true;
+        assert!(!trail.defer_retrace(&s));
+        trail.floors.insert(0, f.offset(1, 0, 0));
+        assert!(trail.defer_retrace(&s));
+        trail.exhausted(&s);
+        assert!(!trail.defer_retrace(&s));
     }
 
     #[test]
