@@ -1463,6 +1463,32 @@ impl Boat {
                     return;
                 }
             }
+            // At a one-cell corner neither cardinal strip need lead to
+            // the item. Commit to one observed diagonal, never chase drift.
+            let ray = e.pos.sub(r.anchor).horizontal();
+            let axis = ray.normalize();
+            if age >= 6
+                && !straight
+                && (1.5..=2.6).contains(&ray.length())
+                && axis.x.abs().min(axis.z.abs()) >= 0.30
+                && delta.x.abs().min(delta.z.abs()) >= 0.8
+                && axis.dot(delta.normalize()) >= 0.88
+                && offshore(e.pos, r.anchor, axis)
+                && previous.is_some_and(|((id, p), tick)| {
+                    id == e.id && s.tick.checked_sub(tick) == Some(1) && p.distance(e.pos) <= 0.30
+                })
+                && !hazard(s, r.anchor.add(axis.scale(2.5)))
+                && diagonal_lane(w, r.anchor, axis)
+            {
+                r.fetch = Some(Fetch {
+                    started: s.tick,
+                    axis,
+                    shift: Vec3::ZERO,
+                    returning: false,
+                });
+                c.yaw = Some(yaw_of(axis));
+                return;
+            }
         }
         c.yaw = Some(yaw);
         c.sneak = true;
@@ -1519,7 +1545,10 @@ impl Boat {
         let land = s.on_ground && !s.in_water && pickup_support(w, s.pos);
         let lateral = delta.horizontal().sub(f.axis.scale(ahead));
         let wide = f.shift.length_sqr() > 0.;
-        let off_lane = if wide {
+        let diagonal = f.axis.x.abs().min(f.axis.z.abs()) >= 0.30;
+        let off_lane = if diagonal {
+            lateral.length() > 0.10 || !diagonal_lane(w, home, f.axis)
+        } else if wide {
             !(-0.20..=1.15).contains(&lateral.dot(f.shift.normalize()))
                 || !side_lane(w, home, f.axis, f.shift)
         } else {
@@ -1547,7 +1576,7 @@ impl Boat {
             || delta.horizontal_length() > 3.
             || off_lane
             || !(-1.75..=1.5).contains(&delta.y)
-            || !fetch_lane(w, home, f.axis)
+            || (!diagonal && !fetch_lane(w, home, f.axis))
             || hazard(s, home)
             || s.health < 12.
             || s.damage_taken > 0.
@@ -2282,6 +2311,39 @@ fn side_lane(w: &dyn BlockView, home: Vec3, axis: Vec3, shift: Vec3) -> bool {
         let start = home.add(shift.scale(fraction));
         fetch_lane(w, start, axis)
     })
+}
+
+// Prove the full swept box for a diagonal across a one-cell corner.
+// Radius includes player half-width plus the permitted 0.10 lateral drift.
+// Only the original dry landing may be solid: every other touched column
+// must be calm surface water with a second water cell or a stable bed.
+fn diagonal_lane(w: &dyn BlockView, home: Vec3, axis: Vec3) -> bool {
+    if !pickup_support(w, home) || !w.block(home.block().up().up()).is_some_and(|b| b.is_air()) {
+        return false;
+    }
+    let mut last = home;
+    for i in 1..=13 {
+        let next = home.add(axis.scale(i as f64 * 0.25));
+        for x in
+            (last.x.min(next.x) - 0.41).floor() as i32..=(last.x.max(next.x) + 0.41).floor() as i32
+        {
+            for z in (last.z.min(next.z) - 0.41).floor() as i32
+                ..=(last.z.max(next.z) + 0.41).floor() as i32
+            {
+                let p = BlockPos::new(x, home.block().y, z);
+                if p == home.block() && i <= 6 {
+                    continue;
+                }
+                if !swim_surface(w, p.down())
+                    || !(swimmable(w, p.down().down()) || supported(w, p.down().down()))
+                {
+                    return false;
+                }
+            }
+        }
+        last = next;
+    }
+    true
 }
 
 // Both sides of a player-width strip must go directly from stable bank
@@ -3494,6 +3556,51 @@ mod tests {
                     assert!(side_lane(&w, home, axis, f.shift));
                     assert!(offshore(s.entities[0].pos, home.add(f.shift), axis));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_diagonal_drop_requires_a_swept_return_to_the_same_corner() {
+        for sign in [-1, 1] {
+            for fault in ["none", "current", "head", "different", "stale", "changed"] {
+                let (mut b, mut s, mut w) = offshore_fixture();
+                let d = sign as f64;
+                let home = Vec3::new(0.5 - 0.069 * d, 64., 40.449);
+                b.recovery.anchor = home;
+                b.recovery.last_hull = Some(home.add(Vec3::new(d * 1.072, -0.477, -1.272)));
+                s.pos = home;
+                for x in 1..=5 {
+                    w.set(BlockPos::new(x * sign, 63, 40), "water");
+                }
+                let corner = BlockPos::new(sign, 63, 40);
+                let drop = home.add(Vec3::new(d * 2.032, -0.598, -1.053));
+                s.entities[0].pos = drop;
+                b.recovery.item_tick = Some(s.tick - 1);
+                b.recovery.nearby_item = Some((48, drop.sub(Vec3::new(0.09 * d, 0., 0.))));
+                match fault {
+                    "current" => w.set(corner, "bubble_column"),
+                    "head" => w.set(corner.up().up(), "stone"),
+                    "different" => s.entities[0].id += 1,
+                    "stale" => b.recovery.item_tick = Some(s.tick - 4),
+                    _ => {}
+                }
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!c.attack_click && !c.use_click);
+                if !matches!(fault, "none" | "changed") {
+                    assert!(b.recovery.fetch.is_none(), "{fault}");
+                    continue;
+                }
+                let f = b.recovery.fetch.unwrap();
+                assert!(f.axis.x * d > 0.85 && f.axis.z < -0.4 && f.shift == Vec3::ZERO);
+                s.yaw = c.yaw.unwrap();
+                s.tick += 1;
+                if fault == "changed" {
+                    w.set(corner, "stone");
+                }
+                let c = b.tick(&s, &w).unwrap();
+                assert_eq!(c.forward > 0., fault == "none");
+                assert!(!c.attack_click && !c.use_click && b.last_recovery.is_none());
             }
         }
     }
