@@ -121,3 +121,78 @@ fn later_beds_require_an_independent_landing_and_a_safe_covered_route() {
         assert!(c.report().get("laterPerch").is_none(), "{veto}");
     }
 }
+
+#[test]
+fn long_descent_timeout_keeps_the_failure_and_requires_a_new_verified_orbit() {
+    for veto in [
+        "none",
+        "flight_gap",
+        "unverified",
+        "no_orbit",
+        "other_failure",
+        "cage",
+    ] {
+        let (mut s, mut w, stage) = fixture();
+        s.tick = 3900;
+        let mut c = place(&mut s, &mut w, &stage);
+        // The first bed went down near the end of a prolonged approach.
+        let start = s.tick - 350;
+        c.descent = Some(start);
+        s.dragon_phase = Some(6);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        let site = c.site.unwrap();
+        w.set(site.head, "air");
+        w.set(site.foot, "air");
+        for e in &mut s.entities {
+            e.health = Some(170.1);
+        }
+        s.tick += 2;
+        c.observe(&s, &w);
+        assert_eq!(c.confirmed, 1);
+        s.dragon_phase = Some(5);
+        s.tick = start + 641;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("budget"));
+        assert_eq!(c.failures, 1);
+        let scored = c.report();
+        match veto {
+            "flight_gap" => c.first_perch = None,
+            "unverified" => c.placed += 1,
+            "other_failure" => c.status = Some("lost_bed_receipt"),
+            "cage" => s.entities.push(EntityInfo {
+                id: 222,
+                kind: "minecraft:end_crystal".into(),
+                alive: true,
+                ..Default::default()
+            }),
+            _ => {}
+        }
+        s.tick += 50;
+        s.dragon_phase = Some(4);
+        c.observe(&s, &w);
+        assert!(!c.staging(&s));
+        if veto != "no_orbit" {
+            s.tick += 10;
+            s.dragon_phase = Some(0);
+            c.observe(&s, &w);
+            assert!(c.tick(&s, &w, &stage).is_none());
+        }
+        s.tick += 180;
+        s.dragon_phase = Some(2);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.approach(&s, &w).is_some(), veto == "none", "{veto}");
+        let report = c.report();
+        if veto == "none" {
+            assert_eq!(
+                report,
+                scored.with("laterPerch", report.get("laterPerch").unwrap().clone())
+            );
+            assert_eq!(report.i("failures"), Some(1));
+        } else {
+            assert!(report.get("laterPerch").is_none());
+        }
+    }
+}

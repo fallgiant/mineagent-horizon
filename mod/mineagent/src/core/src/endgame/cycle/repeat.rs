@@ -46,11 +46,23 @@ impl Cycle {
     }
 
     fn eligible_repeat(&self) -> bool {
-        self.window_ended
-            && self.status == Some("window_closed")
+        // A long first descent can exhaust the action deadline while the
+        // dragon is still breathing. Keep that failure in the scored report.
+        // Only the same continuously tracked perch with a verified seated
+        // hit can earn a later opportunity after a separately observed orbit.
+        let closed = match (self.status, self.failures) {
+            (Some("window_closed"), 0) => self.window_ended,
+            (Some("budget"), 1) => {
+                self.first > 0
+                    && self
+                        .first_perch
+                        .is_some_and(|(at, id)| Some(id) == self.boss && self.use_tick >= at)
+            }
+            _ => false,
+        };
+        closed
             && !self.repeat.disabled
             && self.repeat.extra < 2
-            && self.failures == 0
             && self.confirmed > 0
             && self.confirmed == self.uses
             && self.placed == self.uses
