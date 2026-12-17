@@ -1,5 +1,5 @@
 //! Local Nether approaches. Structure templates give clues, never coordinates.
-//! The caller owns bartering and extraction. Recheck after each single walking step.
+//! The caller owns bartering and extraction. Recheck at every corner, elevation change and after at most two dry steps.
 use crate::{
     Json, barter,
     blocks::{BlockView, Fluid},
@@ -12,6 +12,7 @@ use std::collections::{HashSet, VecDeque};
 pub(crate) struct Bastion {
     trail: Vec<BlockPos>,
     pending: Option<(BlockPos, BlockPos)>,
+    middle: Option<BlockPos>,
     withdrawing: bool,
     failed: u8,
 }
@@ -244,12 +245,21 @@ impl Bastion {
             return None;
         }
         let f = s.feet();
+        let mut advanced = false;
         if let Some((from, to)) = self.pending.take() {
+            let middle = self.middle.take();
             if f == to {
                 self.failed = 0;
                 if self.withdrawing {
                     self.trail.pop();
+                } else {
+                    // Record only traversed cells. Retreat still rechecks each
+                    // step separately, even if this dry straight took one job.
+                    self.trail.extend(middle);
+                    advanced = true;
                 }
+            } else if middle == Some(f) {
+                self.failed = 0;
             } else if f == from {
                 self.failed += 1;
             } else {
@@ -333,12 +343,12 @@ impl Bastion {
         }
         let layout = scene.layout(s);
         let mut stance = s.clone();
-        let mut queue = VecDeque::from([(f, f, 0)]);
+        let mut queue = VecDeque::from([(f, f, None, 0)]);
         let mut rejected = HashSet::new();
         let mut seen = HashSet::from([f]);
         // Search only dry, reversible cardinal moves. Never drop through
         // housing floors, descend into the treasure pit or enter a hoglin pen.
-        while let Some((p, hop, depth)) = queue.pop_front() {
+        while let Some((p, hop, second, depth)) = queue.pop_front() {
             stance.pos = if p == f { s.pos } else { p.bottom_center() };
             if adults.iter().any(|e| {
                 stance.pos.distance(e.pos) <= 8.
@@ -352,8 +362,26 @@ impl Bastion {
                 if self.trail.last() != Some(&f) {
                     self.trail.push(f);
                 }
-                self.pending = Some((f, hop));
-                return Some(walk(hop));
+                // The normal campaign handoff stops and rescans at each
+                // block. Coalesce only a proven flat, straight prefix after
+                // a successful step, away from patrols and exposed ledges.
+                let goal = second.filter(|&q: &BlockPos| {
+                    advanced
+                        && self.trail.len() < 23
+                        && hop.y == f.y
+                        && q.y == f.y
+                        && q == hop.offset(hop.x - f.x, 0, hop.z - f.z)
+                        && threats.iter().all(|&(pos, radius)| {
+                            [f, hop, q]
+                                .iter()
+                                .all(|p| p.bottom_center().distance(pos) > radius + 3.)
+                        })
+                        && barter::lane(s, w, q.bottom_center())
+                });
+                self.middle = goal.map(|_| hop);
+                let target = goal.unwrap_or(hop);
+                self.pending = Some((f, target));
+                return Some(walk(target));
             }
             if depth >= 14 || seen.len() >= 420 {
                 continue;
@@ -394,7 +422,12 @@ impl Bastion {
                     }
                     if dy == 0 || air(w, if dy > 0 { p.up().up() } else { q.up().up() }) {
                         seen.insert(q);
-                        queue.push_back((q, if depth == 0 { q } else { hop }, depth + 1));
+                        queue.push_back((
+                            q,
+                            if depth == 0 { q } else { hop },
+                            if depth == 1 { Some(q) } else { second },
+                            depth + 1,
+                        ));
                         break;
                     }
                 }
@@ -474,7 +507,13 @@ mod tests {
                 a.i("y").unwrap() as i32,
                 a.i("z").unwrap() as i32,
             );
-            assert_eq!(goal.manhattan(s.feet()), 1);
+            if goal.manhattan(s.feet()) == 2 {
+                assert_eq!(goal.y, s.feet().y);
+                assert!(goal.x == s.feet().x || goal.z == s.feet().z);
+                assert!(barter::lane(&s, &sim.world, goal.bottom_center()));
+            } else {
+                assert_eq!(goal.manhattan(s.feet()), 1);
+            }
             brain.call(&tool, &a, &s, &sim.world);
             for _ in 0..50 {
                 let ctrl = brain.tick(&nether(&sim), &sim.world);
@@ -582,6 +621,38 @@ mod tests {
         sim.entities[0].targeting_me = false;
         sim.inventory[36] = None;
         assert!(step(&mut Bastion::default(), &sim).is_none());
+    }
+
+    #[test]
+    fn straight_approach_retains_each_retreat_cell_and_rejects_damaged_floor() {
+        for cut in [true, false] {
+            let mut sim = ruins();
+            let mut route = Bastion::default();
+            assert_eq!(step(&mut route, &sim).unwrap().1.i("x"), Some(1));
+            sim.pos = pos(1, 0).bottom_center();
+            assert_eq!(step(&mut route, &sim).unwrap().1.i("x"), Some(3));
+            sim.pos = pos(3, 0).bottom_center();
+            sim.entities.push(mob(2, "piglin_brute", 8, 0));
+            if cut {
+                sim.world.set(pos(2, 0).down(), "lava");
+            }
+            assert_eq!(
+                step(&mut route, &sim).and_then(|(_, a)| a.i("x")),
+                (!cut).then_some(2)
+            );
+        }
+    }
+
+    #[test]
+    fn shortened_straight_does_not_record_an_unreached_cell() {
+        let mut sim = ruins();
+        let mut route = Bastion::default();
+        step(&mut route, &sim).unwrap();
+        sim.pos = pos(1, 0).bottom_center();
+        assert_eq!(step(&mut route, &sim).unwrap().1.i("x"), Some(3));
+        sim.pos = pos(2, 0).bottom_center();
+        sim.entities.push(mob(2, "piglin_brute", 8, 0));
+        assert_eq!(step(&mut route, &sim).unwrap().1.i("x"), Some(1));
     }
 
     #[test]
