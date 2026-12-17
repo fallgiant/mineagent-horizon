@@ -8,29 +8,61 @@ pub(crate) const FLIGHT: i32 = 4;
 // for a rising step. A horizontal dead end must retain a route up.
 pub(crate) const FLAT_LEGS: u32 = 5;
 
+fn prepared(id: &str) -> bool {
+    matches!(
+        id,
+        "cooked_beef"
+            | "cooked_porkchop"
+            | "cooked_chicken"
+            | "cooked_mutton"
+            | "cooked_cod"
+            | "cooked_salmon"
+            | "cooked_rabbit"
+            | "bread"
+            | "baked_potato"
+            | "apple"
+            | "golden_carrot"
+    )
+}
+
 pub(crate) fn reserve(s: &Snapshot) -> u32 {
     s.inventory
         .iter()
         .take(36)
         .flatten()
-        .filter(|it| {
-            matches!(
-                it.short(),
-                "cooked_beef"
-                    | "cooked_porkchop"
-                    | "cooked_chicken"
-                    | "cooked_mutton"
-                    | "cooked_cod"
-                    | "cooked_salmon"
-                    | "cooked_rabbit"
-                    | "bread"
-                    | "baked_potato"
-                    | "apple"
-                    | "golden_carrot"
-            )
-        })
+        .filter(|it| prepared(it.short()))
         .map(|it| it.nutrition * it.count)
         .sum()
+}
+
+// Choose a single meal that fills the entire bar and leaves the eight
+// prepared points needed for a probe. Do not trade away combat healing.
+pub(crate) fn travel_bite(s: &Snapshot) -> Option<usize> {
+    if !(14..18).contains(&s.food)
+        || s.health < 20.
+        || s.damage_taken > 0.
+        || s.using_item
+        || !equipped_except_hunger(s, 0, 0)
+    {
+        return None;
+    }
+    let carried = reserve(s);
+    s.inventory
+        .iter()
+        .take(36)
+        .enumerate()
+        .filter_map(|(slot, stack)| {
+            let it = stack.as_ref()?;
+            let (n, saturation) = food_value(&it.id)?;
+            (prepared(it.short())
+                && it.count > 0
+                && n == it.nutrition
+                && n + s.food >= 20
+                && carried >= 8 + n)
+                .then_some(((saturation * 10.) as u32, slot))
+        })
+        .max()
+        .map(|(_, slot)| slot)
 }
 
 // A low valley is not an existing mine. Look for a real rock ceiling
@@ -84,6 +116,10 @@ pub(crate) fn equipped(s: &Snapshot, flat: u32) -> bool {
 }
 
 pub(crate) fn equipped_with_return(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
+    s.food >= 18 && equipped_except_hunger(s, flat, extra_cuts)
+}
+
+fn equipped_except_hunger(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
     if !s.integrated
         || !s.in_world
         || s.dead
@@ -102,7 +138,6 @@ pub(crate) fn equipped_with_return(s: &Snapshot, flat: u32, extra_cuts: u32) -> 
         || !(BANK_Y..=320).contains(&s.feet().y)
         || flat > FLAT_LEGS
         || s.health < 18.
-        || s.food < 18
         || s.count("water_bucket") == 0
         || s.count("obsidian") >= 10
         || s.players

@@ -383,6 +383,12 @@ impl Brain {
         r
     }
 
+    fn begin_meal(&mut self, s: &Snapshot, slot: usize) {
+        let (sel, ops) = inventory::hold(s, slot, inventory::staging_slot(s));
+        self.pending_inventory.extend(ops);
+        self.eating = Some((s.millis, s.food, sel));
+    }
+
     fn call_inner(&mut self, tool: &str, a: &Json, s: &Snapshot, world: &dyn BlockView) -> Json {
         let now = s.millis;
         if let Some(result)=self.module_tool(tool,a){return result;}
@@ -718,9 +724,7 @@ impl Brain {
                 }
                 let best = (0..s.inventory.len()).filter_map(|i| s.item(i).filter(|it|it.short()!="chicken").and_then(|it| inventory::food_value(&it.id).map(|(n, _)| (i, n)))).max_by_key(|(_, n)| *n);
                 let Some((i, _)) = best else { return err("no_food", "No food in the inventory") };
-                let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
-                self.pending_inventory.extend(ops);
-                self.eating = Some((now, s.food, sel));
+                self.begin_meal(s, i);
                 Json::obj().with("eating", s.item(i).map(|it| it.id.clone()))
             }
             "player.look" => {

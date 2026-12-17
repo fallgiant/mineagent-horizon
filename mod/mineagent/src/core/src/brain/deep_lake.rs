@@ -27,7 +27,7 @@ const PILLAR: u32 = 128;
 const SHAFT_CHECKS: usize = 8;
 const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Probe {
     pub(super) legs: u32,
     misses: Vec<BlockPos>,
@@ -48,6 +48,7 @@ pub(super) struct Probe {
     columns: Vec<BlockPos>,
     shaft_checks: Vec<BlockPos>,
     approached_shaft: bool,
+    meal_attempted: bool,
     shaft: bool,
 }
 
@@ -152,6 +153,30 @@ impl Probe {
     // prevent both the first flight and the dry walk down from a ridge.
     pub(super) fn needs_surface_meal(&self, s: &Snapshot, stage: &Json) -> bool {
         s.feet().y >= 48 && self.surface_candidate(s, stage) && deep_meal::reserve(s) < 8
+    }
+
+    // After all distinct misses, preview the normal two-flight proof on
+    // a copy. Only a real hunger receipt can enable movement on the next
+    // handoff. Refused meals cannot be issued in an unbounded loop.
+    pub(super) fn opening_meal(
+        &mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json, heading: u32,
+    ) -> Option<usize> {
+        if self.meal_attempted || self.misses.len() != MISSES || !self.untried()
+            || !(48..=MAX_MOUTH).contains(&s.feet().y) || s.food <= 14
+        {
+            return None;
+        }
+        let slot = deep_meal::travel_bite(s)?;
+        let mut fed = s.clone();
+        fed.food = 20;
+        if !self.surface_ready(&fed, stage) || deep_meal::mine_cover(w, s.feet()) {
+            return None;
+        }
+        let mut preview = self.clone();
+        preview.direct(&fed, w, stage, &ReturnPath::default(), heading)?;
+        if !preview.opening_at(s.feet()) { return None; }
+        self.meal_attempted = true;
+        Some(slot)
     }
 
     // A high ridge would overrun the return trail before reaching the
@@ -738,6 +763,31 @@ mod tests {
             probe.missed_bank(s.feet().offset(-8 * (i as i32 + 1), 0, 0));
         }
         (s, w, probe, stage)
+    }
+
+    #[test]
+    fn opening_meal_requires_real_misses_safe_stair_and_fresh_hunger_receipt() {
+        let (mut s, w, mut probe, stage) = surface(64);
+        s.food = 17;
+        s.inventory[3] = Some(crate::snapshot::Item::new("cooked_beef", 1));
+        let trail = ReturnPath::default();
+        let missed = probe.misses.pop().unwrap();
+        assert_eq!(probe.opening_meal(&s, &w, &stage, 0), None);
+        probe.missed_bank(missed);
+        let mut unsafe_bank = w.clone();
+        unsafe_bank.set(s.feet().down(), "sand");
+        assert_eq!(probe.opening_meal(&s, &unsafe_bank, &stage, 0), None);
+        for flag in ["freshWorld", "allowBreak", "allowPlace", "surveyLakes", "explore"] {
+            assert_eq!(probe.opening_meal(&s, &w, &stage.clone().with(flag, false), 0), None);
+        }
+        assert_eq!(probe.opening_meal(&s, &w, &stage, 0), Some(2));
+        assert_eq!(probe.opening_meal(&s, &w, &stage, 0), None);
+        assert!(probe.untried());
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        s.food = 20;
+        s.inventory[2] = None;
+        assert_eq!(deep_meal::reserve(&s), 8);
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_some());
     }
 
     #[test]

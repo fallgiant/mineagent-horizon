@@ -64,6 +64,20 @@ impl Mission {
 }
 
 impl Brain {
+    fn urgent_meal(&mut self, s: &Snapshot, w: &dyn BlockView, args: &Json) {
+        // A full bar from chicken preserves the steak for the next descent.
+        // Keep normal emergency eating if no such complete meal is available.
+        if args.b("creditsRun") == Some(true) && args.b("freshWorld") == Some(true)
+            && args.b("prepareDeepMeal") == Some(true)
+            && let Some(slot) = crate::progression::deep_meal::travel_bite(s)
+        {
+            self.begin_meal(s, slot);
+        } else {
+            self.call_inner("player.eat", &Json::obj(), s, w);
+        }
+    }
+
+
     pub(super) fn mission_status(&self) -> Json {
         self.mission
             .as_ref()
@@ -516,7 +530,7 @@ impl Brain {
                     .flatten()
                     .any(|i| i.short() != "chicken" && inventory::food_value(&i.id).is_some())
             {
-                self.call_inner("player.eat", &Json::obj(), s, w);
+                self.urgent_meal(s, w, &m.args);
                 m.phase = "eating";
                 m.next_check = s.millis + 500;
             }
@@ -639,7 +653,7 @@ impl Brain {
                 .flatten()
                 .any(|i| i.short() != "chicken" && inventory::food_value(&i.id).is_some())
         {
-            self.call_inner("player.eat", &Json::obj(), s, w);
+            self.urgent_meal(s, w, &m.args);
             m.phase = "eating";
             m.next_check = s.millis + 500;
             return None;
@@ -1080,6 +1094,38 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn urgent_meal_preserves_the_probe_only_when_it_still_fills_the_bar() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "diamond_pickaxe", 1);
+        sim.give(1, "water_bucket", 1);
+        sim.give(2, "cooked_chicken", 1);
+        sim.give(3, "cooked_beef", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.food = 14;
+        let args = Json::obj().with("creditsRun", true).with("freshWorld", true)
+            .with("prepareDeepMeal", true);
+        let slot = |state: &Snapshot, a: &Json| {
+            let mut b = Brain::new("trial", "epoch".into());
+            b.urgent_meal(state, &sim.world, a);
+            b.eating.unwrap().2
+        };
+        assert_eq!(slot(&s, &args), Some(2));
+        assert_eq!(slot(&s, &Json::obj()), Some(3));
+        for flag in ["freshWorld", "creditsRun", "prepareDeepMeal"] {
+            assert_eq!(slot(&s, &args.clone().with(flag, false)), Some(3));
+        }
+        s.food = 13;
+        assert_eq!(slot(&s, &args), Some(3));
+        s.food = 14;
+        s.health = 17.;
+        assert_eq!(slot(&s, &args), Some(3));
+        s.health = 20.;
+        s.inventory[1] = None;
+        assert_eq!(slot(&s, &args), Some(3));
+    }
 
     #[test]
     fn campaign_archer_escape_keeps_moving_under_guard_then_releases_to_sprint() {

@@ -3032,6 +3032,15 @@ impl Brain {
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
             } else if seek_bank && fresh_scout && ids.contains(&"lava") && c.stationary_surveys < 2
+                && (15..18).contains(&s.food) && !Combat::exposed_to_bow(s, w)
+                && let Some(slot) = c.deep_lake.opening_meal(s, w, stage, c.heading)
+            {
+                self.begin_meal(s, slot);
+                c.last.set("strategy", "prepare_probe_meal");
+                c.phase = "eating";
+                c.next = s.millis + 100;
+                return;
+            } else if seek_bank && fresh_scout && ids.contains(&"lava") && c.stationary_surveys < 2
                 && (stage.i("lakeSearchLegs").is_none() || c.survey_budget_available(stage))
                 && let Some(moves) = c.deep_lake.leg(s, w, stage, &c.trail, c.heading)
                 && let Some(last) = moves.last()
