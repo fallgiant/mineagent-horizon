@@ -1,5 +1,6 @@
 //! Dodge in combat and cover stationary waits between campaign actions.
 use super::*;
+mod burn;
 
 #[derive(Default)]
 pub(super) struct Volley {
@@ -14,6 +15,7 @@ pub(super) struct Volley {
     pressure: u64,
     idle_watch: Option<(i32, u64)>,
     idle_blocks: u64,
+    burn: burn::Escape,
 }
 
 fn incoming(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
@@ -143,6 +145,10 @@ impl Combat {
         } else if age.is_some_and(|dt| dt >= 60) {
             return;
         }
+        self.cover_wait(s, w, c, aim);
+    }
+
+    fn cover_wait(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls, aim: Vec3) {
         if !Self::guard_hand(s, c) {
             c.active = c.select.is_some();
             return;
@@ -207,6 +213,7 @@ impl Volley {
 
     fn observe(&mut self, s: &Snapshot) {
         if !s.in_world {
+            self.burn = Default::default();
             self.previous = None;
             self.reset();
             return;
@@ -222,6 +229,9 @@ impl Volley {
                 hp
             }
         };
+        if !s.on_fire || s.dead || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether") {
+            self.burn = Default::default();
+        }
         self.previous = Some((s.tick, hp));
         self.ticks += 1;
         self.fire_ticks += u64::from(s.on_fire);

@@ -1,0 +1,344 @@
+//! The ordinary fire reflex has no extinguishing action on dry Nether
+//! ground. Use that idle time to leave an exposed blaze firing lane.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Escape {
+    origin: Option<(u64, Vec3)>,
+    lane: Option<(Vec3, u64)>,
+    next: u64,
+}
+
+fn footprint(w: &dyn BlockView, start: Vec3, at: Vec3) -> bool {
+    [-0.31, 0.31].into_iter().all(|x| {
+        [-0.31, 0.31].into_iter().all(|z| {
+            let p = at.add(Vec3::new(x, 0., z)).block();
+            w.block(p.down())
+                .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.id.ends_with("ice"))
+                && w.block(p.up()).is_some_and(|b| b.is_air())
+                && w.block(p).is_some_and(|b| {
+                    b.is_air()
+                        || matches!(b.id.as_str(), "fire" | "soul_fire")
+                            && (start.x - p.center().x).abs() < 0.81
+                            && (start.z - p.center().z).abs() < 0.81
+                            && (at.x - p.center().x).abs() >= (start.x - p.center().x).abs()
+                            && (at.z - p.center().z).abs() >= (start.z - p.center().z).abs()
+                })
+        })
+    })
+}
+
+fn clear(s: &Snapshot, w: &dyn BlockView, dir: Vec3, steps: i32) -> bool {
+    (1..=steps).all(|i| {
+        let p = s.pos.add(dir.scale(i as f64 * 0.25));
+        footprint(w, s.pos, p) && footprint(w, s.pos, p.add(s.vel.horizontal().scale(2.)))
+    })
+}
+
+fn lane(s: &Snapshot, w: &dyn BlockView, blaze: &EntityInfo) -> Option<Vec3> {
+    let mut best = None;
+    for dir in [
+        Vec3::new(1., 0., 0.),
+        Vec3::new(-1., 0., 0.),
+        Vec3::new(0., 0., 1.),
+        Vec3::new(0., 0., -1.),
+    ] {
+        if s.pos.sub(blaze.pos).dot(dir) < -0.1 {
+            continue;
+        }
+        // Truncate before the first unknown, void, flame or occupied cell.
+        let mut run = 0;
+        for i in 1..=24 {
+            let p = s.pos.add(dir.scale(i as f64 * 0.5));
+            if !footprint(w, s.pos, p)
+                || s.entities.iter().any(|e| {
+                    e.alive
+                        && e.id != blaze.id
+                        && (e.hostile || e.targeting_me || e.fuse_lit || e.short_kind() == "piglin")
+                        && e.pos.distance_sqr(p) < 25.
+                })
+            {
+                break;
+            }
+            run = i;
+        }
+        if run < 7 || !clear(s, w, dir, 8) {
+            continue;
+        }
+        let end = s.pos.add(dir.scale(run as f64 * 0.5 - 1.));
+        let score = end.distance(blaze.pos)
+            + if line_of_sight(w, end.add(Vec3::new(0., 1.6, 0.)), blaze.eye()) {
+                0.
+            } else {
+                12.
+            };
+        if best.is_none_or(|(value, _)| score > value) {
+            best = Some((score, dir));
+        }
+    }
+    best.map(|(_, dir)| dir)
+}
+
+impl Combat {
+    pub(crate) fn cover_dry_burn(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        if !s.on_fire
+            || !s.integrated
+            || !s.in_world
+            || s.dead
+            || s.creative
+            || !s.on_ground
+            || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            || !self.self_defense
+            || self.paused
+            || self.guard.is_some()
+            || s.vehicle.is_some()
+            || s.vehicle_id.is_some()
+            || s.gliding
+            || s.in_lava
+            || s.in_water
+            || !s.pos.is_finite()
+            || !s.vel.is_finite()
+            || s.vel.horizontal_length() > 0.35
+            || (s.pos.y - s.feet().y as f64).abs() > 0.01
+            || s.inventory_pending
+            || s.screen_open
+            || s.menu.is_some()
+            || s.using_item
+                && !s.blocking
+                && self
+                    .last_block_tick
+                    .is_none_or(|t| s.tick.checked_sub(t) != Some(1))
+            || !c.active
+            || c.moving()
+            || c.use_hold
+            || c.use_click
+            || c.attack_hold
+            || c.attack_click
+            || c.select.is_some()
+            || !c.inventory.is_empty()
+            || !c.actions.is_empty()
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+        {
+            return;
+        }
+        let Some(e) = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && e.short_kind() == "blaze"
+                    && !e.tamed
+                    && !e.custom_named
+                    && e.health.is_none_or(|hp| hp > 0.)
+                    && e.pos.is_finite()
+                    && e.pos.distance_sqr(s.pos) <= 22. * 22.
+                    && line_of_sight(w, s.eye(), e.eye())
+            })
+            .min_by_key(|e| e.pos.block().dist_sqr(s.feet()))
+        else {
+            return;
+        };
+        let escape = &mut self.volley.burn;
+        let (tick, start) = *escape.origin.get_or_insert((s.tick, s.pos));
+        let shot = incoming(s, w);
+        let guard = self.shield_enabled
+            && !s.offhand_cooldown
+            && s.offhand().is_some_and(|i| {
+                i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|d| d > 0)
+            });
+        if self.defense.is_some_and(|(id, _)| id == e.id) && self.order.is_none() {
+            self.defense = None;
+            self.nav.stop();
+        }
+        // Hold through the burst, sprint in the long reload. Revalidate the
+        // coast every tick; never steer a stale ray over a changed lip.
+        if !(guard && shot.is_some())
+            && s.tick.checked_sub(tick).is_some_and(|age| age < 120)
+            && s.pos.distance_sqr(start) < 18. * 18.
+            && e.pos.distance_sqr(s.pos) < 18. * 18.
+        {
+            if s.tick >= escape.next {
+                escape.next = s.tick + 6;
+                escape.lane = lane(s, w, e).map(|dir| (dir, s.tick));
+            }
+            if let Some((dir, at)) = escape.lane
+                && s.tick.checked_sub(at).is_some_and(|age| age < 6)
+                && s.pos.sub(e.pos).dot(dir) >= -0.1
+                && clear(s, w, dir, 8)
+                && !s.entities.iter().any(|other| {
+                    other.alive
+                        && other.id != e.id
+                        && (other.hostile
+                            || other.targeting_me
+                            || other.fuse_lit
+                            || other.short_kind() == "piglin")
+                        && other.pos.distance_sqr(s.pos.add(dir.scale(2.))) < 25.
+                })
+            {
+                self.state = "burn_retreat";
+                self.movement = "burn_retreat";
+                c.forward = 1.;
+                c.yaw = Some(crate::geom::yaw_of(dir));
+                c.pitch = Some(0.);
+                c.sprint = s.food > 6;
+                return;
+            }
+        }
+        if guard {
+            self.cover_wait(s, w, c, shot.unwrap_or_else(|| e.eye()));
+            self.state = if c.use_hold {
+                "burn_guard"
+            } else {
+                "burn_tracking"
+            };
+            self.movement = "hold_range";
+            c.active = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::Brain;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::Item;
+
+    fn fixture(dx: i32, dz: i32) -> (Snapshot, GridWorld) {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.dimension = "minecraft:the_nether".into();
+        s.on_fire = true;
+        s.on_ground = true;
+        s.pos = s
+            .pos
+            .add(Vec3::new(0.46 * dz as f64, 0., -0.46 * dx as f64));
+        s.inventory[0] = Some(Item::new("iron_sword", 1));
+        s.inventory[OFFHAND] = Some(Item::new("shield", 1));
+        s.entities.push(EntityInfo {
+            id: 51,
+            uuid: "burner".into(),
+            kind: "minecraft:blaze".into(),
+            alive: true,
+            hostile: true,
+            height: 1.8,
+            width: 0.6,
+            pos: s.pos.add(Vec3::new(
+                (-4 * dx - 6 * dz) as f64,
+                0.,
+                (-4 * dz + 6 * dx) as f64,
+            )),
+            ..Default::default()
+        });
+        let mut w = sim.world;
+        for step in -5..=20 {
+            let p = s.feet().offset(dx * step, 0, dz * step);
+            w.set(p.offset(2 * dz, 0, -2 * dx), "netherrack");
+            if (1..=4).contains(&step) {
+                w.set(p.offset(-5 * dz, -1, 5 * dx), "lava");
+            }
+            if step == 5 {
+                for i in 3..=8 {
+                    w.set(p.offset(-i * dz, 0, i * dx), "basalt");
+                }
+            }
+        }
+        (s, w)
+    }
+
+    #[test]
+    fn dry_burn_releases_a_stale_chase_and_leaves_the_exposed_tile() {
+        for (dx, dz) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            let (mut s, mut w) = fixture(dx, dz);
+            let mut b = Brain::new("trial", "burn".into());
+            b.combat.defense = Some((51, 5_000));
+            let c = b.tick(&s, &w);
+            assert_eq!(b.reflexes.active, Some(crate::reflex::Hazard::Fire));
+            assert!(c.forward > 0. && c.sprint && !c.jump && !c.attack_click && !c.use_click);
+            assert!(
+                view_vector(c.yaw.unwrap(), 0.).dot(Vec3::new(dx as f64, 0., dz as f64)) > 0.99
+            );
+            assert!(b.combat.defense.is_none());
+            // The player box overlaps two columns. Losing only the outer
+            // support interrupts the cached lane on the very next frame.
+            w.set(s.feet().offset(dx + dz, -1, dz - dx), "air");
+            s.tick += 1;
+            let stop = b.tick(&s, &w);
+            assert!(!stop.moving() && stop.use_hold);
+        }
+    }
+
+    #[test]
+    fn guard_a_burst_then_resume_escape_and_expire_the_walk() {
+        let (mut s, w) = fixture(0, 1);
+        s.entities.push(EntityInfo {
+            id: 52,
+            kind: "small_fireball".into(),
+            alive: true,
+            pos: s.pos.add(Vec3::new(-3., 1., 0.)),
+            vel: Vec3::new(0.5, 0., 0.),
+            ..Default::default()
+        });
+        let mut brain = Brain::new("trial", "fire".into());
+        let guard = brain.tick(&s, &w);
+        assert!(guard.use_hold && !guard.moving() && !guard.attack_click);
+        s.tick += 1;
+        s.entities.pop();
+        assert!(brain.tick(&s, &w).moving());
+        s.tick = 121;
+        let hold = brain.tick(&s, &w);
+        assert!(hold.use_hold && !hold.moving());
+        s.on_fire = false;
+        s.tick += 1;
+        brain.tick(&s, &w);
+        assert!(brain.combat.volley.burn.origin.is_none());
+    }
+
+    #[test]
+    fn no_replacement_for_escape_or_disabled_defense_and_no_leap_into_fire() {
+        for case in [
+            "disabled",
+            "busy",
+            "water",
+            "other",
+            "lava",
+            "fire",
+            "ledge",
+            "no_shield",
+        ] {
+            let (mut s, mut w) = fixture(0, 1);
+            let mut combat = Combat::default();
+            let mut c = Controls {
+                active: true,
+                ..Controls::idle()
+            };
+            match case {
+                "disabled" => combat.self_defense = false,
+                "busy" => c.forward = 0.75,
+                "water" => s.in_water = true,
+                "other" => s.entities[0].is_player = true,
+                "lava" => w.set(s.feet().offset(0, -1, 1), "lava"),
+                "fire" => w.set(s.feet().offset(0, 0, 1), "fire"),
+                "ledge" => w.set(s.feet().offset(0, -1, 1), "air"),
+                _ => {
+                    combat.shield_enabled = false;
+                    w.set(s.feet().offset(0, -1, 1), "air");
+                }
+            }
+            combat.cover_dry_burn(&s, &w, &mut c);
+            assert_eq!(c.forward, if case == "busy" { 0.75 } else { 0. }, "{case}");
+            assert_eq!(
+                c.use_hold,
+                matches!(case, "lava" | "fire" | "ledge"),
+                "{case}"
+            );
+            assert!(!c.attack_click && !c.use_click && !c.jump && !c.sprint);
+        }
+    }
+}

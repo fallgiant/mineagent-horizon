@@ -1083,7 +1083,14 @@ impl Brain {
                 }
             }
         }
-        if let Some(c) = reflex {
+        if let Some(mut c) = reflex {
+            // Dry burning in the Nether can otherwise own every tick until
+            // the next volley. Do not override an actual extinguish or exit.
+            if self.reflexes.active == Some(crate::reflex::Hazard::Fire)
+                && !self.extra.paused && self.pending_select.is_none()
+            {
+                self.combat.cover_dry_burn(s, world, &mut c);
+            }
             return c;
         }
         if s.dead {
