@@ -462,6 +462,7 @@ pub(super) struct Cycle {
     perched: bool,
     first_perch: Option<(u64, i32)>,
     late_opening: Option<i32>,
+    turn_opening: Option<(u64, i32, BlockPos)>,
     window_ended: bool,
     growl_since: Option<u64>,
     scan: [Option<Scan>; 4],
@@ -511,6 +512,7 @@ impl Cycle {
             .with("lateApproach", self.late_started)
             .with("perchSeen", self.perched)
             .with("lateOpening", self.late_opening.is_some())
+            .with("turnOpeningTick", self.turn_opening.map(|(at, _, _)| at))
             .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
             .with("scanVetoes", self.scan_vetoes)
@@ -646,6 +648,9 @@ impl Cycle {
         {
             self.late_opening = None;
         }
+        if self.uses == 0 && self.turn_opening.is_some() && !self.turn_valid(s, s.tick) {
+            self.turn_opening = None;
+        }
         if self.observe_displaced_cap(s, w) { return; }
         if self.waiting && s.tick.checked_sub(self.use_tick).is_none_or(|age| age > 8) {
             self.stop("no_verified_hit");
@@ -709,6 +714,20 @@ impl Cycle {
         }
     }
 
+    // A checked two-step turn can start just before the descent deadline.
+    // Finish only that opening, on the same fixed jaw, without another walk.
+    fn turn_valid(&self, s: &Snapshot, tick: u64) -> bool {
+        let Some((at, id, head)) = self.turn_opening else { return false; };
+        tick.checked_sub(at).is_some_and(|dt| dt <= 60)
+            && self.turns == 1 && self.confirmed == 0 && self.placed <= 1
+            && self.site.is_some_and(|site| site.corner() && site.head == head && opportunity(s, site, false))
+            && !self.window_ended && self.first_perch.is_some_and(|(_, boss)| boss == id)
+            && matches!(s.dragon_phase, Some(7 | 5))
+            && s.health >= 16. && s.hurt_time == 0 && s.damage_taken == 0.
+            && self.bed_hazard.is_none() && hazard(s, s.pos, 5.).is_none()
+            && parts(s).is_some_and(|(h, n)| h.id == id && h.health == n.health)
+    }
+
     // A long descent can consume most of the first perch's scan and
     // breath interval. Allow at most 12 more seconds after a verified hit,
     // never more than 20 seconds from landing. Later hits cannot renew it.
@@ -718,6 +737,9 @@ impl Cycle {
         };
         if tick.saturating_sub(start) <= 400 {
             return true;
+        }
+        if self.turn_opening.is_some() && self.uses == 0 {
+            return self.turn_valid(s, tick);
         }
         // Four seconds at most to finish that opening, ending at the
         // first breath. Both bed halves, stock, aim, cover and range are
@@ -755,7 +777,7 @@ impl Cycle {
         // Check the same hitbox now and one tick ahead at both clicks.
         let center = site.head.center();
         parts(s).is_some_and(|(head, neck)| {
-            Some(head.id) == self.boss.or(self.late_opening)
+            Some(head.id) == self.boss.or(self.late_opening).or(self.turn_opening.map(|(_, id, _)| id))
                 && [head, neck].into_iter().any(|e| {
                     e.pos.distance(center) <= 4.2 && e.pos.add(e.vel).distance(center) <= 4.2
                 })
@@ -1004,6 +1026,7 @@ impl Cycle {
 
     fn can_approach(&self, s: &Snapshot) -> bool {
         !self.done
+            && (self.uses > 0 || self.turn_opening.is_none())
             && self.late_watch.is_none_or(|(until, boss)| {
                 s.tick <= until && self.armed == Some(s.tick) && s.dragon_phase == Some(2)
                     && !self.perched && self.descent.is_none() && self.start.is_none()
@@ -1037,6 +1060,7 @@ impl Cycle {
     }
 
     pub(super) fn interrupted(&mut self) {
+        self.turn_opening = None;
         // Reserve up to two new legs when an actual incoming hazard
         // interrupts a previously clear dispatch. Never retry indefinitely.
         if self.interrupted < 2 {
@@ -1090,6 +1114,15 @@ impl Cycle {
                 self.lift_turn = true;
             } else {
                 self.turns += 1;
+                if self.uses == 0 && self.placed == 0
+                    && self.descent.is_some_and(|t| (320..=400).contains(&s.tick.saturating_sub(t)))
+                    && let Some((_, id)) = self.first_perch
+                {
+                    self.turn_opening = Some((s.tick, id, site.head));
+                    if !self.turn_valid(s, s.tick) {
+                        self.turn_opening = None;
+                    }
+                }
             }
             self.walks += 1;
             self.status = Some("turning_corner");

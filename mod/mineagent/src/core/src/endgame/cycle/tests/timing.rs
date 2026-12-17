@@ -396,3 +396,112 @@ fn late_opening_needs_same_boss_clear_phase_intact_receipt_and_live_pick() {
         assert_eq!((c.uses, c.confirmed), (0, 0));
     }
 }
+
+// D10 spent the last few ticks of descent+400 walking the checked turn.
+// Mirror the recorded timing with a synthetic fixed jaw in use range.
+fn late_first_turn() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut s, _, stage) = fixture();
+    let w = podium();
+    let old = Site {
+        stand: BlockPos::new(1, 62, 0),
+        foot: BlockPos::new(-2, 63, 2),
+        head: BlockPos::new(-3, 63, 2),
+        facing: "west",
+    };
+    for (i, kind) in ["boots", "leggings", "chestplate", "helmet"].iter().enumerate() {
+        s.inventory[36 + i] = Some(Item::new(&format!("iron_{kind}"), 1));
+    }
+    s.pos = old.target();
+    s.entities[0].pos = Vec3::new(5.5, 65.779, -4.3);
+    s.entities[1].pos = Vec3::new(4.79, 65.779, -3.60);
+    s.entities[1].width = 3.;
+    s.entities[1].height = 3.;
+    let mut c = Cycle {
+        lab: true,
+        site: Some(old),
+        staging_since: Some(220),
+        start: Some(983),
+        descent: Some(1863),
+        ..Default::default()
+    };
+    s.tick = 2237;
+    s.dragon_phase = Some(6);
+    c.observe(&s, &w);
+    s.tick = 2258;
+    s.dragon_phase = Some(7);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(!c.within_window(&s, 2264)); // preview alone does not extend it
+    assert_eq!(c.approach(&s, &w).unwrap().0, "baritone.goto");
+    let site = c.site.unwrap();
+    assert_eq!(site.stand, BlockPos::new(0, 62, 1));
+    assert!(!c.can_approach(&s));
+    s.tick = 2281;
+    s.pos = site.target();
+    s.crosshair = None;
+    (c, s, w, stage)
+}
+
+#[test]
+fn committed_late_turn_can_finish_only_with_a_live_pick_and_receipt() {
+    let (mut c, mut s, mut w, stage) = late_first_turn();
+    let site = c.site.unwrap();
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    assert!(!aim.use_click);
+    pick(&mut s, &w, aim);
+    s.tick += 1;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!(c.placed, 0);
+    for (pos, part) in [(site.foot, "foot"), (site.head, "head")] {
+        w.set(pos, &format!("red_bed[facing={},part={part}]", site.facing));
+    }
+    s.inventory[0] = None;
+    s.tick += 1;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 3;
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (1, 1, 0));
+    s.tick += 9;
+    c.observe(&s, &w);
+    assert_eq!(c.status, Some("no_verified_hit"));
+}
+
+#[test]
+fn interrupted_or_unsafe_late_turn_never_renews_the_opening() {
+    for reason in ["late", "gap", "scan", "changed", "damage", "cloud", "far", "interrupted"] {
+        let (mut c, mut s, w, stage) = late_first_turn();
+        assert!(c.within_window(&s, 2318));
+        assert!(!c.within_window(&s, 2319));
+        match reason {
+            "late" => s.tick = 2319,
+            "gap" => s.dragon_phase = None,
+            "scan" => s.dragon_phase = Some(6),
+            "changed" => {
+                s.entities[0].id += 4;
+                s.entities[1].id += 4;
+            }
+            "damage" => s.hurt_time = 1,
+            "cloud" => s.entities.push(EntityInfo {
+                id: 999, kind: "minecraft:area_effect_cloud".into(), alive: true, pos: s.pos,
+                ..Default::default()
+            }),
+            "far" => {
+                for e in &mut s.entities {
+                    e.pos.y += 4.;
+                }
+            }
+            _ => c.interrupted(),
+        }
+        c.observe(&s, &w);
+        assert!(c.turn_opening.is_none(), "{reason}");
+        assert!(c.tick(&s, &w, &stage).is_none(), "{reason}");
+        assert_eq!((c.uses, c.confirmed), (0, 0));
+    }
+}
