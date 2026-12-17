@@ -193,6 +193,7 @@ struct Survey<'a> {
     speedcast: bool,
     survey_lakes: bool,
     fast_start: bool,
+    fast_credits: bool,
     sight_limited_stronghold: bool,
     portal_foot: Option<Json>,
     sources: BTreeMap<String, Vec<BlockPos>>,
@@ -239,6 +240,7 @@ impl<'a> Survey<'a> {
             speedcast: false,
             survey_lakes: false,
             fast_start: false,
+            fast_credits: false,
             sight_limited_stronghold: false,
             portal_foot: None,
             sources: BTreeMap::new(),
@@ -657,7 +659,8 @@ impl<'a> Survey<'a> {
         };
         // A private furnace loses its remaining burn time on cleanup.
         // Convert a carried log first if that improves this iron batch.
-        if self.survey_lakes && output == "iron_ingot" && ticks / 200 < n
+        let armor_load = self.fast_credits && self.tier >= 3;
+        if (self.survey_lakes || armor_load) && output == "iron_ingot" && ticks / 200 < n
             && s.inventory.iter().take(36).filter(|slot| slot.is_none()).count() >= 2
         {
             for &log in LOGS.iter().filter(|id| id.ends_with("_log")) {
@@ -1623,7 +1626,7 @@ impl<'a> Survey<'a> {
         self.survey_lakes && self.pickup_ready(events, flag)
     }
 
-    fn pickup_ready(&self, events: &EventStore, flag: &str) -> bool {
+    fn pickup_safe(&self) -> bool {
         let s = self.s;
         self.can_cast && s.on_ground && !s.in_water && !s.in_lava
             && !s.on_fire && s.hurt_time == 0 && s.health >= 16. && s.food >= 16
@@ -1631,6 +1634,11 @@ impl<'a> Survey<'a> {
             && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 2
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) < 100.)
+    }
+
+    fn pickup_ready(&self, events: &EventStore, flag: &str) -> bool {
+        let s = self.s;
+        self.pickup_safe()
             && !events.events.iter().rev().take_while(|e| {
                 !matches!(e.kind.as_str(), "world_left" | "world_joined")
                     && s.millis.saturating_sub(e.at_ms) < 120_000
@@ -2356,6 +2364,53 @@ impl<'a> Survey<'a> {
         crate::speedcast::hint_with_break(s, self.world, self.dig)
     }
 
+    // One log fuels the current furnace but often buys another return
+    // from the same stair. Use a reachable trunk before redeploying or
+    // descending. Never start an optional wood search or clear a path.
+    fn armor_timber(&mut self, stage: &str, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || self.survey_lakes || self.tier != 3 || s.feet().y < 48
+            || s.count("iron_chestplate")==0 || s.count("shield")==0 || s.count("crafting_table")==0
+            || s.health < 18. || s.food < 18 || !self.timber_meal_ready() || s.gliding
+            || !self.pickup_safe() || !self.needs_optional_timber(true,events)
+        { return None; }
+        let args = next.get("arguments");
+        if !(self.ore_trip(next).is_some() && next.i("nearbyMatches")==Some(0)
+            || stage=="armor" && args.is_some_and(|a| a.s("input")==Some("minecraft:raw_iron")
+                || a.s("item").is_some_and(|id| id.ends_with("_planks"))))
+        { return None; }
+        // Two cold armor loads, one pair of handles and a reserve for
+        // food and replacement tools. Credit each carried coal once.
+        let budget = if s.count("iron_leggings")==0 {20u32} else {16};
+        if self.count("planks") + 4*self.count("log") + 6*(s.count("coal")+s.count("charcoal")) >= budget {
+            return None;
+        }
+        let local = self.gather(LOGS,"log");
+        let pin = if self.optional_timber(&local) { local } else { self.departure_trunk(false)? };
+        Some(pin.with("optionalTimber",true).with("noTerrainEdits",true).with("armorTimber",true)
+            .with("reason","Stock nearby timber for armor, handles and meals before returning underground."))
+    }
+
+    // The conventional descent can run past Y -52 and on to a completed
+    // frame. Use the same kit gate throughout: no altitude, ore-count or
+    // remaining-leg threshold that could send a miner back up the stair.
+    fn deep_armor_ready(&self) -> bool {
+        let s = self.s;
+        self.fast_credits && !self.survey_lakes && self.tier >= 3
+            && s.health >= 16. && s.food >= 15 && self.prepared_food() >= TRAVEL_MINIMUM
+            && !s.in_lava && !s.on_fire && !s.gliding && s.vehicle.is_none()
+            && !s.in_water && s.on_ground && !s.using_item && s.damage_taken == 0. && s.hurt_time == 0
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+            && [(38,6),(37,5)].into_iter().all(|(slot,points)| s.item(slot).is_some_and(|it|
+                it.count > 0 && armor_slot(&it.id) == Some(slot) && armor_points(&it.id) >= points
+                && it.durability_left().is_some_and(|left| left > 10)))
+            && s.item(40).is_some_and(|it| it.short() == "shield" && it.count > 0
+                && it.durability_left().is_some_and(|left| left > 10))
+            && s.count("crafting_table") > 0 && crate::speedcast::igniter(s).is_some()
+            && (s.count("water_bucket") > 0 || self.tier >= 4 && s.count("bucket") > 0)
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
@@ -2375,7 +2430,7 @@ impl<'a> Survey<'a> {
             return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));
         }
         // The faster loadout is explicit and confined to the first Nether
-        // trip. Conventional mining and the return trip retain full armor.
+        // trip. Conventional mining checks both major pieces below.
         let lean = launch.is_some() || (self.fast_start && self.survey_lakes && s.health >= 16. && s.food >= 16
             && (lake || self.near("nether_portal").is_some()));
         if lean && !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
@@ -2449,7 +2504,7 @@ impl<'a> Survey<'a> {
                 return Some(("combat", shield));
             }
         }
-        let Some((stage, item, cost)) = first else {
+        let Some((stage, mut item, mut cost)) = first else {
             if let Some(step) = launch {
                 return Some(("eyes", step));
             }
@@ -2467,6 +2522,63 @@ impl<'a> Survey<'a> {
             // exception below. Food still wins over a long iron scout.
             return (lake && s.count("iron_ingot") < due).then(|| ("iron", self.need("iron_ingot", due)));
         };
+        let ingots = s.count("iron_ingot");
+        let raw = s.count("raw_iron");
+        let deep = matches!(item, "iron_helmet" | "iron_boots")
+            && missing.iter().all(|id| matches!(*id, "iron_helmet" | "iron_boots"))
+            && self.deep_armor_ready();
+        if deep {
+            if s.food == 15 { return Some(("food", self.provision())); }
+            // Four ready ingots buy boots even if a helmet is first in
+            // recipe order. Never consume the last handles for a partial
+            // load or leave the deep route just to fuel optional armor.
+            if (ingots == 4 || ingots + raw == 4) && missing.contains(&"iron_boots") {
+                (item, cost) = ("iron_boots", 4);
+                missing.reverse();
+            }
+            if ingots < cost {
+                if ingots + raw < cost {
+                    let ore = self.gather(&["iron_ore","deepslate_iron_ore"], "raw_iron");
+                    if ore.s("tool").is_some() { return Some(("armor", ore)); }
+                }
+                if ingots + raw >= cost && s.count("furnace") > 0 {
+                    let load = raw.min(due - ingots).min(8);
+                    if let Some(fuel) = ["coal","charcoal"].into_iter().find(|id| s.count(id)>0) {
+                        return Some(("armor", self.smelt_job("raw_iron","iron_ingot",load,Some(normalize(fuel)))));
+                    }
+                    let reserve = 2 * u32::from(self.tier == 3 && s.count("stick") < 2);
+                    let fuel = self.stock.iter().filter(|(id,_)| id.ends_with("_planks")
+                        && workshop::burn_ticks(id)==Some(300)).max_by_key(|(_,n)| **n);
+                    let usable = self.count("planks").saturating_sub(reserve);
+                    if let Some((id,&n)) = fuel && n.min(usable) * 300 >= (cost - ingots) * 200 {
+                        let n = load.min(n.min(usable) * 300 / 200);
+                        return Some(("armor", self.smelt_job("raw_iron","iron_ingot",n,Some(id.clone()))));
+                    }
+                    if let Some(log) = self.plank_source(LOGS) {
+                        let boards = planks(log);
+                        if workshop::burn_ticks(&boards)==Some(300)
+                            && workshop::find_recipe(s,&boards).is_some_and(|r| r.fits_2x2()
+                                && r.result_count==4 && r.ingredients.len()==1 && workshop::can_craft(r,&self.stock))
+                        { return Some(("armor",self.craft(&boards,false))); }
+                    }
+                }
+                // A crafted diamond pick no longer needs wooden handles.
+                if self.tier == 3 && s.count("stick") < 2 && self.count("planks") < 2
+                    && self.plank_source(LOGS).is_none()
+                {
+                    return Some(("tools", self.gather(LOGS, "log").with("returnForHandles",true)));
+                }
+                return None;
+            }
+        }
+        // Combine carried ore across conventional armor recipes without
+        // postponing a funded craft or prospecting for an extra ingredient.
+        if self.fast_credits && !lake && stage == "armor" && ingots < cost
+            && raw > cost - ingots && due > cost && s.count("furnace") > 0
+        {
+            let batch = self.smelt("raw_iron", "iron_ingot", due - ingots);
+            if matches!(batch.s("kind"),Some("smelt" | "craft")) { return Some((stage,batch)); }
+        }
         // Fill one furnace load across recipe boundaries. Never delay a
         // ready craft or demand a full vein before smelting a partial load.
         if lake && s.count("iron_ingot") < cost && s.count("raw_iron") > 0
@@ -2829,6 +2941,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     survey.fast_start = goal == "dragon" && args.b("fastStart") == Some(true)
         && args.b("freshWorld") == Some(true) && s.count("blaze_rod") == 0
         && s.count("blaze_powder") == 0 && eyes == 0;
+    survey.fast_credits = survey.fast_start && survey.can_cast && args.b("creditsRun") == Some(true)
+        && dim == "overworld" && s.integrated && !s.creative
+        && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player || e.short_kind()=="player");
     let hunt = if s.health <= 10. || (s.food <= 14 && !(goal == "dragon" && end_ration_gap(s)))
         || !matches!(goal, "dragon" | "eyes") {
         None
@@ -3017,6 +3133,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player);
     let fresh_miner = solo_miner && matches!(survey.tier, 2 | 3);
+    if let Some(step) = survey.armor_timber(stage, &next, events) {
+        next = step;
+    }
     if solo_miner && let Some(step) = survey.starter_timber(&next, events) {
         next = step;
     }
@@ -4816,6 +4935,115 @@ mod tests {
         let args = next(&batch).get("arguments").unwrap();
         assert_eq!(args.s("fuel"), Some("minecraft:coal"));
         assert_eq!(args.i("count"), Some(8));
+    }
+
+    fn deep_armor_kit() -> (Snapshot, GridWorld, Json) {
+        let mut s = snapshot(&[("iron_pickaxe",1),("water_bucket",1),("flint_and_steel",1),
+            ("crafting_table",1),("stone_axe",1),("cooked_porkchop",2),("cobblestone",64),
+            ("furnace",1),("birch_planks",2),("stone_pickaxe",1),("bucket",1)]);
+        s.inventory[37] = Some(Item::new("iron_leggings",1));
+        s.inventory[38] = Some(Item::new("iron_chestplate",1));
+        s.inventory[40] = Some(Item::new("shield",1));
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.recipes = vec![recipe("birch_planks",4,&["birch_log"],1,1),
+            recipe("iron_boots",1,&["iron_ingot";4],3,2),
+            recipe("iron_helmet",1,&["iron_ingot";5],3,2)].into();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("creditsRun",true).with("surveyLakes",false);
+        (s,GridWorld::flat(),a)
+    }
+
+    #[test]
+    fn equipped_fast_start_reuses_one_pick_through_the_deep_portal_handoff() {
+        let (mut s,mut w,a) = deep_armor_kit();
+        for y in [64,36,0,-30,-52] {
+            s.pos.y = y as f64;
+            w.ground = y;
+            let step = next(&go(&s,&w,a.clone())).clone();
+            assert!(step.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
+                ids.iter().any(|id| id.as_str()==Some("diamond_ore"))),"{y} {step}");
+        }
+        s.inventory[0] = Some(Item::new("diamond_pickaxe",1));
+        s.inventory[8] = None;
+        for n in [0,1,9,10] {
+            s.inventory[11] = (n>0).then(||Item::new("obsidian",n));
+            let result = go(&s,&w,a.clone());
+            assert_eq!(result.s("stage"),Some("eyes"),"{result}");
+            if n==10 { assert_eq!(next(&result).s("kind"),Some("build_portal")); }
+        }
+        w.set(s.feet().offset(1,0,0),"nether_portal");
+        assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("enter_portal"));
+    }
+
+    #[test]
+    fn armor_deferral_is_guarded_and_never_skips_usable_iron() {
+        let (mut s,mut w,a) = deep_armor_kit();
+        for flag in ["creditsRun","fastStart","freshWorld","allowPlace","allowBreak"] {
+            let r=go(&s,&w,a.clone().with(flag,false));
+            assert_eq!(r.s("stage"),Some("armor"),"{flag} {r}");
+        }
+        for slot in [1,2,4,37,38,40] {
+            let mut short=s.clone();
+            short.inventory[slot]=None;
+            assert_ne!(go(&short,&w,a.clone()).s("stage"),Some("eyes"),"{slot}");
+        }
+        s.food=15;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("eat"));
+        s.food=20;
+        s.on_fire=true;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("escape"));
+        s.on_fire=false;
+        let q=s.feet().offset(1,0,0);
+        w.set(q,"iron_ore");
+        let ore=go(&s,&w,a.clone());
+        assert_eq!(next(&ore).get("observedAt"),Some(&Json::from(q.arr())),"{ore}");
+        w.set(q,"air");
+        s.inventory[8]=None;
+        assert_eq!(next(&go(&s,&w,a.clone())).b("returnForHandles"),Some(true));
+        s.inventory[11]=Some(Item::new("iron_ingot",4));
+        let boots=go(&s,&w,a);
+        assert_eq!(next(&boots).s("recipe"),Some("minecraft:iron_boots"),"{boots}");
+    }
+
+    #[test]
+    fn convert_birch_before_private_armor_load_and_protect_diamond_handles() {
+        let (mut s,w,a)=deep_armor_kit();
+        s.inventory[11]=Some(Item::new("raw_iron",4));
+        s.inventory[12]=Some(Item::new("birch_log",1));
+        let boards=go(&s,&w,a.clone());
+        assert_eq!(next(&boards).s("recipe"),Some("minecraft:birch_planks"),"{boards}");
+        s.inventory[12]=None;
+        s.inventory[8]=Some(Item::new("birch_planks",6));
+        let batch=go(&s,&w,a.clone());
+        assert_eq!(next(&batch).get("arguments").unwrap().i("count"),Some(4),"{batch}");
+        s.inventory[8]=Some(Item::new("birch_planks",2));
+        assert_eq!(go(&s,&w,a.clone()).s("stage"),Some("eyes"));
+        s.inventory[11]=Some(Item::new("raw_iron",8));
+        s.inventory[12]=Some(Item::new("coal",1));
+        let batch=go(&s,&w,a);
+        assert_eq!(next(&batch).get("arguments").unwrap().i("count"),Some(8),"{batch}");
+    }
+
+    #[test]
+    fn surface_armor_refill_is_local_and_bounded_after_each_confirmed_pickup() {
+        let (mut s,mut w,a)=deep_armor_kit();
+        s.inventory[11]=Some(Item::new("raw_iron",4));
+        let p=s.feet().offset(1,0,0);
+        w.set(p,"birch_log");
+        let mut history=EventStore::new("qa".into());
+        for logs in 1..=4 {
+            s.inventory[12]=Some(Item::new("birch_log",logs));
+            let pin = next(&plan(&s,&w,&history,&a)).clone();
+            if logs==4 {
+                assert_eq!(pin.s("recipe"),Some("minecraft:birch_planks"),"{pin}");
+                break;
+            }
+            assert_eq!(pin.b("armorTimber"),Some(true),"{pin}");
+            assert_eq!(pin.b("noTerrainEdits"),Some(true));
+            history.push("mission_step_started",s.millis,pin.clone());
+            history.push("mission_step_verified",s.millis,pin);
+        }
     }
 
     #[test]
