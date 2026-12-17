@@ -44,6 +44,7 @@ pub(super) struct Probe {
     departures: Vec<BlockPos>,
     mouth: Option<BlockPos>,
     flat: u32,
+    first_gallery: u32,
     done: bool,
     end: Option<BlockPos>,
     flight_start: usize,
@@ -695,6 +696,7 @@ impl Probe {
             .with("tick", tick)
             .with("decision", self.decision)
             .with("galleryLegs", self.flat)
+            .with("firstGalleryLegs", self.first_gallery)
             .with("rejoins", u32::from(self.rejoins))
             .with("stairReturn", self.returned_to_stair)
             .with("relocations", self.relocations)
@@ -885,6 +887,11 @@ impl Probe {
     ) -> Option<Vec<Move>> {
         self.attempted = Some((s.feet(), s.tick));
         let direct = self.direct(s, w, stage, trail, heading);
+        if direct.is_none() && matches!(self.decision, "leg_budget" | "no_safe_flight")
+            && let Some(back) = self.gallery_return(s, w, stage, trail)
+        {
+            return Some(back);
+        }
         if direct.is_none() && matches!(self.decision, "no_safe_flight" | "threat") && self.done {
             return self.branch(s, w, stage, trail, heading);
         }
@@ -964,7 +971,60 @@ impl Probe {
         if origin.y <= BANK_Y { return FLAT_LEGS; }
         let reserved = 1 + self.exit_len.max(2) + origin.y.abs_diff(BANK_Y) as usize;
         let slots = super::return_path::CAPACITY.saturating_sub(reserved);
-        (slots as u32 / FLIGHT as u32).clamp(FLAT_LEGS, deep_meal::LONG_GALLERY)
+        (self.first_gallery + slots as u32 / FLIGHT as u32)
+            .clamp(FLAT_LEGS, deep_meal::LONG_GALLERY)
+    }
+
+    // When the first bore ends early, the ordinary exit already walks
+    // back to the stair. Stop at that exact junction once. This walk
+    // grants no edits, no new flight allowance and no hint about which
+    // way to dig. The next grounded observation rechecks the shortened
+    // live tape, gear and visible bank before choosing another heading.
+    fn gallery_return(
+        &mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath,
+    ) -> Option<Vec<Move>> {
+        if !self.done || self.first_gallery != 0 || self.rejoining || self.rejoins >= 2
+            || self.mouth.is_some() || self.shaft || self.flat < FLAT_LEGS
+            || !authorized(stage) || stage.b("fastStart") != Some(true)
+            || stage.get("lakeSearchLegs").is_some() || self.end != Some(s.feet())
+            || self.columns.last() != self.end.as_ref() || s.damage_taken > 0. || s.using_item
+            || !deep_meal::gallery_ready(s, self.flat)
+        {
+            return None;
+        }
+        let origin = *self.columns.first()?;
+        let descent = (origin.y - BANK_Y).max(0) as u32;
+        if descent == 0 || self.legs >= descent.div_ceil(FLIGHT as u32).max(12) + deep_meal::LONG_GALLERY {
+            return None;
+        }
+        let departure = self.columns.get(..=self.exit_len)?;
+        if !trail.gallery_spine(s, w, departure, 0, self.witnessed_exit) { return None; }
+        let mut path = trail.route(s, w)?;
+        let steps = path.iter().take_while(|m| m.kind == MoveKind::Traverse).count();
+        if steps == 0 || steps > (self.flat * FLIGHT as u32) as usize
+            || path.get(steps)?.kind != MoveKind::Ascend
+            || self.columns.len() <= self.exit_len + 1 + steps
+        {
+            return None;
+        }
+        path.truncate(steps);
+        for (m, pair) in path.iter().zip(self.columns.windows(2).rev()) {
+            if m.from != pair[1] || m.to != pair[0] || m.to.y != BANK_Y
+                || !m.breaks.is_empty() || m.place.is_some() || !trail.recorded(m.to)
+                || !trail.recorded(m.from)
+            {
+                return None;
+            }
+        }
+        // Keep all old columns excluded. Only the active return tape
+        // shortens when the player actually walks back over each tread.
+        self.end = Some(path.last()?.to);
+        self.first_gallery = self.flat;
+        self.rejoins += 1;
+        self.rejoining = true;
+        self.done = false;
+        self.decision = "return_gallery_junction";
+        Some(path)
     }
 
     fn gallery_preview(&self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath) -> bool {
@@ -2232,6 +2292,66 @@ mod tests {
             assert_eq!(probe.decision,"leg_budget");
             assert_eq!(probe.flat,cap);
             assert!(trail.recorded(mouth));
+        }
+    }
+
+    #[test]
+    fn one_reversible_junction_turn_shares_the_original_flight_budget() {
+        for fault in ["none", "dead_end", "wet", "blocked", "interrupted", "rations", "cap"] {
+            let (mut s, mut w, mut trail, mut stage) = mine_at(27);
+            stage.set("fastStart", true);
+            let mut probe = Probe::default();
+            let mut bank = None;
+            while probe.flat < probe.gallery_limit() {
+                if fault == "dead_end" && probe.flat == FLAT_LEGS {
+                    for (dx,dz) in [(1,0),(0,1),(0,-1)] {
+                        w.set(s.feet().offset(dx,0,dz),"calcite");
+                    }
+                    break;
+                }
+                if s.feet().y == BANK_Y && bank.is_none() { bank = Some(s.feet()); }
+                let moves = probe.leg(&s,&w,&stage,&trail,0).unwrap();
+                for m in moves { land(&mut s,&mut w,&mut trail,&m); }
+            }
+            let junction = bank.unwrap();
+            let first = probe.flat;
+            assert!(first < deep_meal::LONG_GALLERY);
+            let blocked = s.feet().offset(-1,0,0);
+            match fault {
+                "wet" => w.set(blocked,"water"),
+                "rations" => s.inventory[2] = None,
+                "cap" => stage.set("lakeSearchLegs", 48),
+                _ => (),
+            }
+            if matches!(fault, "wet" | "rations" | "cap") {
+                assert!(probe.leg(&s,&w,&stage,&trail,0).is_none(),"{fault}");
+                continue;
+            }
+            let back = probe.leg(&s,&w,&stage,&trail,0).unwrap();
+            assert_eq!(probe.decision,"return_gallery_junction");
+            assert_eq!(probe.flat,first);
+            assert_eq!(back.last().unwrap().to,junction);
+            for m in back {
+                assert!(m.breaks.is_empty() && m.place.is_none() && m.kind==MoveKind::Traverse);
+                land(&mut s,&mut w,&mut trail,&m);
+                if fault == "interrupted" { break; }
+            }
+            if fault == "blocked" { w.set(junction.offset(-1,1,0),"lava"); }
+            if matches!(fault, "blocked" | "interrupted") {
+                assert!(probe.leg(&s,&w,&stage,&trail,0).is_none(),"{fault}");
+                continue;
+            }
+            while let Some(moves) = probe.leg(&s,&w,&stage,&trail,0) {
+                assert_eq!(probe.decision,"gallery");
+                for m in moves {
+                    assert_ne!(m.to.z,junction.z);
+                    land(&mut s,&mut w,&mut trail,&m);
+                }
+                assert!(trail.route(&s,&w).is_some());
+            }
+            assert_eq!(probe.rejoins,1);
+            assert_eq!(probe.flat,deep_meal::LONG_GALLERY);
+            assert_eq!(probe.decision,"leg_budget");
         }
     }
 
