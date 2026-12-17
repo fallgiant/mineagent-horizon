@@ -136,6 +136,93 @@ impl Forage {
     }
 }
 
+// A distant herd probe and the fallback frontier share the same A* slice.
+// When both fail, keep the checked moves of a small directional search.
+// Never grant an attack from this hint; the normal local hunt revalidates it.
+impl Forage {
+    pub(crate) fn food_walk(
+        &mut self, s: &Snapshot, world: &dyn BlockView, span: f64, repeated: bool,
+        step: fn(&Snapshot, &dyn BlockView, BlockPos, BlockPos, crate::path::MoveKind) -> Option<crate::path::Move>,
+    ) -> Option<Vec<crate::path::Move>> {
+        use crate::path::MoveKind::{Ascend, Descend, Traverse};
+        use std::collections::HashSet;
+        let start = s.feet();
+        if !self.allow_kitchen || !s.integrated || self.food_miss != Some(s.tick)
+            || !can_survey(s,world,None) || s.creative || s.health < 8. || s.food > 14
+            || s.hurt_time > 0 || s.damage_taken > 0. || s.on_fire || s.gliding || s.vehicle.is_some()
+            || s.screen_open || s.menu.is_some() || start.y < 48 || span < 8.
+            || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player")
+            || near_threat(s,s.pos)
+        { return None; }
+        self.record_survey(s);
+        self.observe_leg(s);
+        self.missed_food(s);
+        if !repeated && self.empty_ground.len() < 2 { return None; }
+        let mut view = View::new(world);
+        view.limit = 1800;
+        let w = &view;
+        if roofed(w,start) { return None; }
+        let pasture = self.herd.recall(s);
+        let toward = pasture.map(|at| at.sub(s.pos).horizontal().normalize());
+        let direction = toward.or(self.bearing).or_else(|| self.surveys.iter().rev()
+            .map(|p| start.bottom_center().sub(p.bottom_center()).horizontal())
+            .find(|v| v.length_sqr() >= 16.).map(|v|v.normalize()));
+        let mut seen = HashSet::from([start]);
+        let mut layer = vec![(0.,start,Vec::new(),0u32)];
+        let mut best = None;
+        // Four prefixes at each of fourteen depths, four cardinal moves
+        // each. Verify reverse headroom even on a single descending step.
+        for _ in 0..span.min(14.) as usize {
+            let mut next = Vec::new();
+            for (_,from,path,rises) in layer {
+                for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                    for (dy,kind,back) in [(0,Traverse,Traverse),(-1,Descend,Ascend),(1,Ascend,Descend)] {
+                        let p = from.offset(dx,dy,dz);
+                        if p.y.abs_diff(start.y)>5 || seen.contains(&p)
+                            || !w.block(p.down()).is_some_and(|b| b.standable() && !b.id.ends_with("_leaves"))
+                            || near_threat(s,p.center())
+                        { continue; }
+                        let Some(m) = step(s,w,from,p,kind) else { continue; };
+                        if step(s,w,p,from,back).is_none() { continue; }
+                        seen.insert(p);
+                        let mut walk = path.clone();
+                        walk.push(m);
+                        let up = rises + u32::from(dy>0);
+                        let delta = p.bottom_center().sub(start.bottom_center()).horizontal();
+                        let distance = delta.length();
+                        let forward = direction.map_or(0.,|d| d.dot(delta));
+                        let clearance = self.surveys.iter().rev().take(16)
+                            .map(|q| p.bottom_center().sub(q.bottom_center()).horizontal_length())
+                            .fold(14.,f64::min);
+                        let score = 3.*distance + if toward.is_some() { 7.*forward + clearance }
+                            else { 2.*forward + 3.*clearance } - 2.*f64::from(up) - walk.len() as f64;
+                        if distance >= 7. && clearance >= 4. && !self.avoided(p)
+                            && pasture.is_none_or(|at| p.bottom_center().distance(at)+4. <= s.pos.distance(at))
+                            && best.as_ref().is_none_or(|(old,_,_)| score>*old)
+                            && !roofed(w,p)
+                        {
+                            best = Some((score,p,walk.clone()));
+                        }
+                        next.push((score,p,walk,up));
+                        break;
+                    }
+                }
+            }
+            if next.is_empty() { break; }
+            next.sort_by(|a,b| b.0.total_cmp(&a.0));
+            next.truncate(4);
+            layer = next;
+        }
+        let (_,p,walk) = best?;
+        if toward.is_none() {
+            self.bearing = Some(p.bottom_center().sub(start.bottom_center()).horizontal().normalize());
+        }
+        self.issue_leg(start,p)?;
+        Some(walk)
+    }
+}
+
 fn penalty(
     s: &Snapshot,
     w: &dyn BlockView,

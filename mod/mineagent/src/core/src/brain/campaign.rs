@@ -2964,6 +2964,14 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "survey_gravel_valley";
+            } else if food_search && exit.is_none() && stage.b("explore") != Some(false)
+                && let Some(moves) = c.forage.food_walk(s,w,span,c.stationary_surveys >= 1,return_path::dry_step)
+                && let Some(last) = moves.last()
+            {
+                c.remember_surface(origin,s.tick);
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "surface_forage";
             } else if food_search && exit.is_none() && c.stationary_surveys >= 1
                 && stage.b("explore") != Some(false)
                 && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
@@ -3134,7 +3142,7 @@ impl Brain {
         // Tree scouting resolves and pins its walk before the navigator
         // starts. Apply the same jump policy to that search and execution.
         let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
-        let can_jump = sprint && self.extra.settings.allow_parkour
+        let can_jump = surface_walk.is_none() && sprint && self.extra.settings.allow_parkour
             && self.extra.settings.max_fall >= 1 && stage.b("allowParkour") != Some(false)
             && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
             && return_step.is_none() && c.stationary_surveys == 0
@@ -7071,6 +7079,84 @@ mod tests {
             path
         };
         assert_eq!(route(false), route(true));
+    }
+
+    #[test]
+    fn exhausted_food_search_tracks_the_pasture_across_a_forested_bank() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.food=12;
+            s.health=14.25;
+            let f=s.feet();
+            let at=|forward,side| f.offset(forward*dx+side*dz,0,forward*dz-side*dx);
+            for i in -12..=40 {
+                w.set(at(i,-3).down(),"water");
+                if i>=7 {
+                    for side in -2..=12 { w.set(at(i,side),"grass_block"); }
+                }
+            }
+            for i in [3,10,18] {
+                for y in 0..=4 { w.set(at(i,0).offset(0,y,0),"birch_log"); }
+            }
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.forage.allow_kitchen=true;
+            c.last_survey=Some(f);
+            for id in [1,2] {
+                s.entities.push(EntityInfo {id,uuid:id.to_string(),kind:"minecraft:pig".into(),
+                    alive:true,width:0.9,height:0.9,pos:at(38,id).up().bottom_center(),..Default::default()});
+            }
+            for _ in 0..4 {
+                c.forage.observe(&s);
+                s.tick+=20;
+            }
+            s.entities.clear();
+            for _ in 0..2 {
+                let from=s.feet();
+                assert!(c.forage.next(&s,&w).is_none());
+                c.last=Json::obj();
+                crate::path::with_tick_budget(std::time::Duration::ZERO,
+                    ||b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","forage")));
+                assert_eq!(c.last.s("strategy"),Some("surface_forage"),"{}",c.last);
+                assert!(b.nav.segment_complete && (7..=14).contains(&b.nav.moves.len()));
+                assert!(!b.nav.settings.allow_water && !b.nav.settings.allow_parkour
+                    && !b.nav.settings.allow_place && !b.nav.settings.allow_break);
+                for m in &b.nav.moves {
+                    assert!(return_path::still_safe(&s,&w,m));
+                    assert_eq!(m.from,s.feet());
+                    s.pos=m.to.bottom_center();
+                }
+                assert!((s.feet().x-from.x)*dx+(s.feet().z-from.z)*dz>=7,"{:?}",s.feet());
+                s.tick+=80;
+            }
+        }
+    }
+
+    #[test]
+    fn hungry_walk_stays_within_read_budget_and_rejects_a_flooded_pocket() {
+        use std::cell::Cell;
+        struct Count(GridWorld,Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self,p:BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get()+1);
+                self.0.block(p)
+            }
+        }
+        let (_,mut s,w)=fixture();
+        s.integrated=true;
+        s.food=12;
+        let mut f=crate::forage::Forage::default();
+        f.allow_kitchen=true;
+        assert!(f.next(&s,&w).is_none());
+        let mut w=Count(w,Cell::new(0));
+        assert!(f.food_walk(&s,&w,16.,true,return_path::dry_step).is_some());
+        assert!(w.1.get()<=1810);
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            w.0.set(s.feet().offset(x,-1,z),"water");
+        }
+        assert!(f.food_walk(&s,&w,16.,true,return_path::dry_step).is_none());
     }
 
     #[test]
