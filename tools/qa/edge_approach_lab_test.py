@@ -237,6 +237,14 @@ class Approach(unittest.TestCase):
             dict(tick=472, phase="speedcasting", pos=qa.at(1,0,-1)),
         ]
         qa.verify_handoffs("gully", rows)
+        delayed = deepcopy(rows)
+        delayed[6].update(pos=qa.at(1,0,-4), cursor=94, samplePhase="exploring", sampleStrategy="approach_bank")
+        delayed[7].update(cursor=97)
+        arrived = dict(id=95, type="navigation_arrived", data=dict(position=bank))
+        qa.verify_handoffs("gully", delayed, [arrived])
+        for invalid in [dict(id=94), dict(id=98), dict(data=dict(position=scout)), dict(type="mission_started")]:
+            with self.assertRaises(RuntimeError):
+                qa.verify_handoffs("gully", delayed, [dict(arrived, **invalid)])
         rows[3].update(strategy="surface_forage", destination=scout)
         qa.verify_handoffs("gully", rows)
         for index, key, value in [(2,"phase","mission"), (3,"pos",qa.at(0,2,-30)),

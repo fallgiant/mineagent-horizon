@@ -187,7 +187,7 @@ def verify_trim(frames, cast):
     return dict(trimSeconds=cleared, trimmed=expected)
 
 
-def verify_handoffs(case, walk):
+def verify_handoffs(case, walk, events=()):
     # Positions and campaign status are sampled on separate calls. At arrival,
     # the previous destination can still be present, or the next one can
     # already be published. Anchor the handoff to the last exploring sample.
@@ -207,6 +207,15 @@ def verify_handoffs(case, walk):
             continue
         check(previous is not None, "No exploring sample before handoff")
         target = previous["destination"]
+        # Position can precede the status read by a few ticks. Only accept
+        # an earlier travel sample when the exact target was reached in the
+        # intervening event window and we can see the same journey ending.
+        if (phase == "mission" and row.get("samplePhase") == "exploring"
+                and row.get("sampleStrategy") == previous["strategy"]
+                and any(e["type"] == "navigation_arrived"
+                        and row["cursor"] < e["id"] <= walk[i+1]["cursor"]
+                        and e["data"].get("position") == target for e in events)):
+            pos = target
         # The game reports integer feet cells, including diagonal arrivals.
         check(pos[1] == target[1] and max(abs(pos[j]-target[j]) for j in (0,2)) <= 1,
               "Non-travel phase away from the observed destination")
@@ -301,7 +310,7 @@ def verify(case, rows, changes, events):
     route = [r for r in walk[:-1] if r.get("strategy")]
     check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
           and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
-    verify_handoffs(case, walk)
+    verify_handoffs(case, walk, events)
     if case == "dry":
         extra = verify_refill(walk)
     else:
