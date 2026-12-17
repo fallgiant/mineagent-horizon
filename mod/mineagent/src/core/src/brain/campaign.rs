@@ -3401,6 +3401,22 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             strategy = "change_stair_origin";
+        } else if fresh_scout && stage.s("goal") == Some("credits")
+            && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
+            && ids.iter().any(|id| id.ends_with("_ore"))
+            && s.health >= 12. && s.food >= 12 && s.damage_taken == 0. && s.hurt_time == 0
+            && let Some((dim, mouth)) = &c.stair_exit
+            && dim == &s.dimension && mouth.y > origin.y
+            && mouth.x == origin.x && mouth.z == origin.z
+            && (1..=mouth.y-origin.y+1).all(|dy| w.block(origin.offset(0,dy,0)).is_some_and(|b|b.is_air()))
+            && let Some(moves) = vertical::up(s,w,Some(*mouth))
+        {
+            // A water ceiling under the last tread can rule out every
+            // forward cut. Refill our still-open shaft from below, leaving
+            // the aquifer sealed. Re-evaluate side branches after each leg.
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "shaft_up";
         }
         // Repeated short river crossings never leave the long-range
         // overlap detector's radius. Only use actual grounded lava scans,
@@ -8396,6 +8412,35 @@ mod tests {
             b.campaign_tick(&s, &w);
             assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
             assert!(b.nav_task.is_some());
+        }
+    }
+
+    #[test]
+    fn blind_ore_shaft_above_aquifer_returns_without_cutting_the_seal() {
+        for case in ["open", "no_place", "blocked", "short", "other_column"] {
+            let (mut b,mut s,mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 59.;
+            w.ground = 67;
+            let p = s.feet();
+            for dy in 0..8 { w.set(p.offset(0,dy,0),"air"); }
+            for x in -9..=9 {
+                for z in -9..=9 { w.set(p.offset(x,-2,z),"water"); }
+            }
+            s.inventory[0] = Some(Item::new("stone_pickaxe",1));
+            s.inventory[1] = Some(Item::new("dirt",if case=="short" {3} else {20}));
+            let stage = goal("credits").with("freshWorld",true).with("allowPlace",case!="no_place");
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.stair_exit = Some((s.dimension.clone(),p.offset(i32::from(case=="other_column"),8,0)));
+            if case=="blocked" { w.set(p.offset(0,5,0),"stone"); }
+            c.last = Json::obj();
+            b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]));
+            assert_eq!(c.last.s("strategy")==Some("shaft_up"),case=="open","{case}: {}",c.last);
+            if case=="open" {
+                assert_eq!(b.nav.moves.len(),4);
+                assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place==Some(m.from)));
+            }
         }
     }
 
