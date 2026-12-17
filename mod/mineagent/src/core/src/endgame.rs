@@ -1975,6 +1975,41 @@ impl Endgame {
         };
     }
 
+    // A chord across the island can end on the fountain rim. Generic
+    // combat cannot pursue an airborne head from bedrock. Step off onto
+    // immediately adjacent island terrain before choosing another orbit.
+    fn leave_fountain_rim(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if !s.on_ground || s.using_item || s.health < 12. || !dry(w, f)
+            || !matches!(s.dragon_phase, Some(0..=3))
+            || !(1.5..=5.).contains(&f.bottom_center().horizontal_length())
+            || !w.block(f.down()).is_some_and(|b| b.id == "bedrock")
+            || !s.entities.iter().any(|e| e.alive && e.hostile && e.short_kind() == "ender_dragon"
+                && e.health.is_some_and(|hp| hp > 0.) && !e.tamed && !e.is_player && !e.custom_named)
+        { return None; }
+        let mut directions = [(1,0),(-1,0),(0,1),(0,-1)];
+        let out = f.bottom_center().horizontal();
+        let score = |(x,z): (i32,i32)| x * (2*f.x+1) + z * (2*f.z+1);
+        directions.sort_by_key(|&d| -score(d));
+        for (dx,dz) in directions {
+            if score((dx,dz)) <= 0 { continue; }
+            for dy in [0,1,-1] {
+                let q = f.offset(dx,dy,dz);
+                let at = q.bottom_center();
+                if at.horizontal_length() <= out.length()
+                    || !w.block(q.down()).is_some_and(|b| b.id == "end_stone")
+                    || !dry(w,q) || self.interrupt_for_breath(s,q)
+                    || s.entities.iter().any(|e| e.alive && (e.hostile || e.is_player
+                        || e.short_kind()=="area_effect_cloud") && e.pos.distance_sqr(at) < 49.)
+                { continue; }
+                if let Some((tool,args)) = checked_leg(s,w,q,false,|route| route.moves.len()==1) {
+                    return Some((tool,args.with("leaveFountain",true)));
+                }
+            }
+        }
+        None
+    }
+
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -2004,6 +2039,9 @@ impl Endgame {
             .block(s.feet().down())
             .is_some_and(|b| b.id == "end_stone")
         {
+            if !staging && let Some(step) = self.leave_fountain_rim(s,w) {
+                return Some(step);
+            }
             if staging || guarded {
                 return Some(observe());
             }
@@ -4753,6 +4791,49 @@ mod tests {
             s.tick+=48;
         }
         panic!("never reached the jaw");
+    }
+
+    #[test]
+    fn airborne_dragon_does_not_strand_the_player_on_fountain_bedrock() {
+        for (x,z,dx,dz) in [(-3,1,-1,0),(-2,-3,0,-1),(2,-2,1,0),(1,2,0,1)] {
+            let (mut s, mut w, plan) = ordinary_perch();
+            let f = BlockPos::new(x, 64, z);
+            w.set(f.down(), "bedrock");
+            s.pos = f.bottom_center();
+            s.entities[0].pos = Vec3::new(30., 88., 0.);
+            for phase in [0,2,3] {
+                s.dragon_phase = Some(phase);
+                let (tool,args) = Endgame::default().arena(&s,&w,&plan).unwrap();
+                assert_eq!(tool,"baritone.goto");
+                assert_eq!(args.b("leaveFountain"), Some(true));
+                assert_eq!(checked_destination(&args), f.offset(dx,0,dz));
+            }
+            s.dragon_phase = Some(5);
+            assert!(Endgame::default().leave_fountain_rim(&s,&w).is_none());
+        }
+    }
+
+    #[test]
+    fn rim_recovery_cannot_route_through_the_fountain_or_into_hazards() {
+        let (mut s, mut w, _) = ordinary_perch();
+        s.pos = Vec3::new(-2.5,64.,1.5);
+        s.dragon_phase = Some(2);
+        s.entities[0].pos = Vec3::new(30., 88., 0.);
+        let f = s.feet();
+        w.set(f.down(), "bedrock");
+        w.set(f.offset(-1,-1,0), "air");
+        w.set(f.offset(0,0,1), "end_portal");
+        let policy = Endgame::default();
+        assert!(policy.leave_fountain_rim(&s,&w).is_none());
+        w.set(f.offset(-1,-1,0), "end_stone");
+        assert!(policy.leave_fountain_rim(&s,&w).is_some());
+        let mut cloud = mob("area_effect_cloud", 313);
+        cloud.pos = f.offset(-2,0,0).bottom_center();
+        s.entities.push(cloud);
+        assert!(policy.leave_fountain_rim(&s,&w).is_none());
+        s.entities.pop();
+        s.entities[0].pos = f.offset(-1,3,0).bottom_center();
+        assert!(policy.leave_fountain_rim(&s,&w).is_none());
     }
 
     #[test]
