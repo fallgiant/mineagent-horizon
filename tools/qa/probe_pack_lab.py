@@ -32,6 +32,11 @@ BAG = dict(diamond_pickaxe=1, water_bucket=1, flint_and_steel=1, cooked_beef=4,
            stone_axe=1, torch=1, bone=1, arrow=1)
 ROCK = ("granite","andesite","diorite","tuff","deepslate")
 DROPS = ROCK[:-1]+("cobbled_deepslate",)
+# Only the four already mined ascending treads, excluding the drop
+# stance and all cells in the next flight. Every original cut is a rock
+# that drops something other than cobblestone.
+RETURN_STAIR = f"@e[type=minecraft:item,x={X},y={TOP-3},z={Z},dx=3,dy=5,dz=0]"
+COBBLE_PILE = RETURN_STAIR[:-1] + ',nbt={Item:{id:"minecraft:cobblestone"}},limit=1]'
 STATS = {"pp_drop":"minecraft.dropped:minecraft.cobblestone",
          "pp_damage":"minecraft.custom:minecraft.damage_taken"}
 
@@ -65,6 +70,7 @@ def setup(proc,epoch,cancelled):
         field.cmd(f"scoreboard objectives add {key} {stat}")
         field.cmd(f"scoreboard players set @s {key} 0")
         require_test(f"if score @s {key} matches 0")
+    require_test(f"unless entity {RETURN_STAIR}")
     field.server_items("cobblestone",397)
     field.server_items("obsidian",0)
     for p,rock in cuts():
@@ -171,15 +177,21 @@ def trial(proc,epoch,cancelled):
     emit("history",page=page)
     proof = verify(rows,epoch,page)
     require_test("if score @s pp_damage matches 0")
-    require_test("if score @s pp_drop matches 1..")
+    # A whole-stack inventory menu click can leave pp_drop at zero.
+    # Regardless of that diagnostic, require the missing 64 on one
+    # actual item entity AND 64 total on the previously empty stair.
+    stat = field.cmd("execute if score @s pp_drop matches 1..")
+    emit("drop_stat",reply=stat)
     field.server_items("cobblestone",333)
+    field.server_items("cobblestone",64,owner=f"entity {RETURN_STAIR}",slots="contents")
+    field.server_items("cobblestone",64,owner=f"entity {COBBLE_PILE}",slots="contents")
     for item in ("water_bucket","diamond_pickaxe","flint_and_steel","crafting_table","furnace"):
         field.server_items(item,1)
     for p,_ in cuts():
         field.expect(p,"air")
     for d in range(1,9):
         field.expect((X+d,TOP-d-1,Z),"red_sandstone")
-    return dict(proof,serverCobble=333,serverCuts=24,damage=0)
+    return dict(proof,serverCobble=333,serverStairPile=64,serverCuts=24,damage=0)
 
 
 if __name__=="__main__":

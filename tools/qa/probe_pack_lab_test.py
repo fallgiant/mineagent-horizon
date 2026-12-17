@@ -66,12 +66,13 @@ class ProbePack(unittest.TestCase):
             calls.append(tool)
             return {"agent.campaign_start":dict(active=True),"agent.campaign_cancel":dict(active=False),
                     "agent.wait":page}[tool]
-        def server(*args):
+        def server(*args,**kwargs):
             calls.append("server")
         with patch.object(lab,"setup"),patch.object(lab,"sample",side_effect=rows), \
              patch.object(lab.mq,"call",side_effect=call),patch.object(lab.mq,"ctl",return_value={"last":0}), \
              patch.object(lab.field_lab,"session"),patch.object(lab,"audit",side_effect=lambda _:calls.append("audit")), \
              patch.object(lab,"emit"),patch.object(lab.time,"sleep"),patch.object(lab,"require_test",side_effect=server), \
+             patch.object(lab.field,"cmd",side_effect=server), \
              patch.object(lab.field,"server_items",side_effect=server) as items, \
              patch.object(lab.field,"expect",side_effect=server) as blocks:
             lab.trial(None,"session",None)
@@ -79,6 +80,19 @@ class ProbePack(unittest.TestCase):
                              "agent.campaign_cancel","agent.wait","audit"])
             self.assertEqual(blocks.call_count,32)
             items.assert_any_call("cobblestone",333)
+            items.assert_any_call("cobblestone",64,owner=f"entity {lab.RETURN_STAIR}",slots="contents")
+            items.assert_any_call("cobblestone",64,owner=f"entity {lab.COBBLE_PILE}",slots="contents")
+            self.assertIn("limit=1",lab.COBBLE_PILE)
+            self.assertNotIn("stone",{k for _,k in lab.cuts()})
+
+    def test_server_fails_on_split_or_missing_return_stack(self):
+        for total,one in [(64,32),(63,63),(65,64),(0,0)]:
+            def cmd(action):
+                actual = one if "limit=1" in action else total
+                return dict(chat=[f"Test passed. Count: {actual}"])
+            with patch.object(lab.field,"cmd",side_effect=cmd),self.assertRaises(RuntimeError):
+                for selector in (lab.RETURN_STAIR,lab.COBBLE_PILE):
+                    lab.field.server_items("cobblestone",64,owner=f"entity {selector}",slots="contents")
 
 
 if __name__=="__main__":
