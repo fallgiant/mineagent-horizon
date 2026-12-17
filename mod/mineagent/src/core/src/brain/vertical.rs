@@ -450,6 +450,51 @@ pub(super) fn open_mouth(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
     None
 }
 
+// Ore probes can bottom out above water. Honor the entire observed
+// opening through each four-block handoff, including stepping off the cap.
+// No cutting to recover a remembered mouth if the world has changed.
+pub(super) fn ore_return(s: &Snapshot, w: &dyn BlockView, mouth: BlockPos) -> Option<Vec<Move>> {
+    let p = s.feet();
+    if p.x != mouth.x
+        || p.z != mouth.z
+        || !(0..=128).contains(&(mouth.y - p.y))
+        || !ready(s, w)
+        || !safe_ring(w, mouth)
+        || !safe_ring(w, mouth.up())
+        || !(0..=mouth.y - p.y + 1).all(|dy| clear(w, p.offset(0, dy, 0)))
+    {
+        return None;
+    }
+    if p != mouth {
+        return up(s, w, Some(mouth));
+    }
+    if !w.block(p.down()).is_some_and(|b| stable(&b)) {
+        return None;
+    }
+    // Prefer a corridor to a one-cell recess. Each landing has a dry
+    // support and an edit-free return across the newly filled shaft.
+    SIDES
+        .into_iter()
+        .filter_map(|(x, z)| {
+            let mut route = Vec::new();
+            for n in 1..=4 {
+                let q = p.offset(x * n, 0, z * n);
+                let Some(step) =
+                    super::return_path::dry_step(s, w, q.offset(-x, 0, -z), q, MoveKind::Traverse)
+                        .filter(|_| {
+                            w.block(q.down()).is_some_and(|b| stable(&b))
+                                && !super::super::prospect::cave_exposure(s, w, q)
+                        })
+                else {
+                    break;
+                };
+                route.push(step);
+            }
+            (!route.is_empty()).then_some(route)
+        })
+        .max_by_key(Vec::len)
+}
+
 pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !ready(s, w)

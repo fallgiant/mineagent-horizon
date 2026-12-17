@@ -315,6 +315,7 @@ pub(super) struct Campaign {
     ignition_crafted: bool,
     return_for_handles: bool,
     ore_surveys: Vec<BlockPos>,
+    ore_mouth: Option<BlockPos>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
@@ -903,6 +904,7 @@ impl Brain {
             ignition_crafted: false,
             return_for_handles: false,
             ore_surveys: Vec::new(),
+            ore_mouth: None,
             surface_surveys: VecDeque::new(),
             last_survey: None,
             stationary_surveys: 0,
@@ -1014,6 +1016,7 @@ impl Brain {
             c.travel = Default::default();
             c.entry = None;
             c.ore_surveys.clear();
+            c.ore_mouth = None;
             c.last_survey = None;
             c.evade.stop();
             c.pursuers.clear();
@@ -1095,6 +1098,7 @@ impl Brain {
         {
             c.forage.observe_bank(s,w);
         }
+        if s.dead { c.ore_mouth = None; }
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
                 || s.dead
@@ -2856,6 +2860,7 @@ impl Brain {
         let origin = s.feet();
         if !ids.iter().any(|id| id.ends_with("_ore")) {
             c.ore_surveys.clear();
+            c.ore_mouth = None;
         } else if c.ore_surveys.last() != Some(&origin) {
             if c.ore_surveys.len() >= 12 { c.ore_surveys.remove(0); }
             c.ore_surveys.push(origin);
@@ -2961,7 +2966,21 @@ impl Brain {
         let mut gravel_lift = false;
         if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
         if c.last.get("gravelWalk").is_some() { c.last.set("gravelWalk",false); }
-        if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+        let ore_escape = fresh_scout && stage.s("goal") == Some("credits")
+            && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
+            && ids.iter().any(|id| id.ends_with("_ore"))
+            && s.health >= 12. && s.food >= 12 && s.damage_taken == 0. && s.hurt_time == 0;
+        // A capped aquifer is still below us when the first pillar leg ends.
+        // Recheck the escape before surveying our own fresh pillar as ore terrain.
+        c.ore_mouth = c.ore_mouth.filter(|p| p.x == origin.x && p.z == origin.z && p.y >= origin.y);
+        if ore_escape && c.stationary_surveys < 2
+            && let Some(mouth) = c.ore_mouth
+            && let Some(moves) = vertical::ore_return(s, w, mouth)
+        {
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = if origin == mouth { "change_stair_origin" } else { "shaft_up" };
+        } else if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
             && stage.b("explore")!=Some(false) && (origin.y<48 || buried(w,origin))
             && let Some(mut moves)=vertical::gravel_walk(s,w,allow_break)
         {
@@ -3434,6 +3453,7 @@ impl Brain {
             goal = target;
             strategy = action;
             if blind_descent && action == "stone_stair" && fresh_scout && c.stationary_surveys < 2
+                && c.ore_mouth.is_none()
                 && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
                 && let Goal::Block(end) = goal
                 && let Some(moves) = vertical::down(s, w, end,
@@ -3469,22 +3489,15 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             strategy = "change_stair_origin";
-        } else if fresh_scout && stage.s("goal") == Some("credits")
-            && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
-            && ids.iter().any(|id| id.ends_with("_ore"))
-            && s.health >= 12. && s.food >= 12 && s.damage_taken == 0. && s.hurt_time == 0
+        } else if ore_escape
             && let Some(mouth) = (match &c.stair_exit {
                 Some((dim, p)) => (dim == &s.dimension).then_some(*p),
                 None => vertical::open_mouth(s, w),
             })
             && mouth.y > origin.y
-            && mouth.x == origin.x && mouth.z == origin.z
-            && (1..=mouth.y-origin.y+1).all(|dy| w.block(origin.offset(0,dy,0)).is_some_and(|b|b.is_air()))
-            && let Some(moves) = vertical::up(s,w,Some(mouth))
+            && let Some(moves) = vertical::ore_return(s, w, mouth)
         {
-            // A water ceiling under the last tread can rule out every
-            // forward cut. Refill our still-open shaft from below, leaving
-            // the aquifer sealed. Re-evaluate side branches after each leg.
+            c.ore_mouth = Some(mouth);
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             strategy = "shaft_up";
@@ -8675,6 +8688,66 @@ mod tests {
                 assert_eq!(b.nav.moves.len(),4);
                 assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place==Some(m.from)));
             }
+        }
+    }
+
+    #[test]
+    fn resumed_ore_probe_finishes_both_pillar_legs_then_leaves_the_cap() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 59.;
+            w.ground = 71;
+            let p = s.feet();
+            let mouth = p.offset(0,8,0);
+            for dy in 0..=9 { w.set(p.offset(0,dy,0),"air"); }
+            for x in -9..=9 {
+                for z in -9..=9 { w.set(p.offset(x,-2,z),"water"); }
+            }
+            // S29 geometry: a dirt seal, solid walls and a two-high
+            // landing under a low ceiling. Restart without stair history.
+            w.set(p.down(),"dirt");
+            let side = mouth.offset(dx,0,dz);
+            w.set(side,"air");
+            w.set(side.up(),"air");
+            s.inventory[0] = Some(Item::new("stone_pickaxe",1));
+            s.inventory[1] = Some(Item::new("dirt",20));
+            let stage = goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let next = Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+            for leg in 1..=2 {
+                c.last = Json::obj();
+                b.scout(&mut c,&s,&w,&stage,&next);
+                assert_eq!(c.last.s("strategy"),Some("shaft_up"),"{}",c.last);
+                assert_eq!(c.ore_mouth,Some(mouth));
+                assert_eq!(b.nav.moves.len(),4);
+                for m in &b.nav.moves {
+                    assert_eq!(m.from,s.feet());
+                    assert_eq!(m.place,Some(m.from));
+                    assert!(m.breaks.is_empty());
+                    w.set(m.from,"dirt");
+                    s.pos=m.to.bottom_center();
+                }
+                s.inventory[1] = Some(Item::new("dirt",20-leg*4));
+                b.nav_task=None;
+                if leg==1 {
+                    w.set(mouth.up(),"gravel");
+                    assert!(vertical::ore_return(&s,&w,mouth).is_none());
+                    w.set(mouth.up(),"air");
+                }
+            }
+            assert_eq!(s.feet(),mouth);
+            w.set(side,"water");
+            assert!(vertical::ore_return(&s,&w,mouth).is_none());
+            w.set(side,"air");
+            c.last=Json::obj();
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy"),Some("change_stair_origin"),"{}",c.last);
+            assert_eq!(b.nav.moves.len(),1);
+            assert_eq!(b.nav.moves[0].to,side);
+            assert!(b.nav.moves[0].breaks.is_empty() && b.nav.moves[0].place.is_none());
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
         }
     }
 
