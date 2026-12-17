@@ -10,6 +10,12 @@ The controller requires integrated solo Overworld survival, placement and breaki
 
 The frame needs ten pours. With at least ten reachable sources outside the six cells used for the opening, the runner uses the normal water placement. With exactly nine it first checks whether the empty bucket can reach the second central cell from the dry bank. It places the temporary plug, collects that central source before placing water, and verifies both the inventory change and the source disappearing. A refill, a missing bucket receipt or a lost donor invalidates the plan. Fewer than nine reachable donors cannot fund this layout.
 
+## Uneven and obstructed banks
+
+If perpendicular bucket rays leave too few donors, the controller checks up to 24 additional angled rays from already verified dry positions. It rechecks reach and the actual source before each scoop. No new ledge is required.
+
+Clean banks take priority. In a fresh solo world with breaking and placement enabled, the runner can clear at most two single-block dirt, grass block or coarse dirt obstructions on the rear row. It leaves the entrance, front bank and supporting floor intact. Each cut requires the exact targeted cell. The runner then checks the real layout again before placing the plug. The client cannot distinguish player-placed dirt from identical natural soil. Disable breaking to forbid these cuts.
+
 ## Fire at the bank
 
 The survey still prefers any fully verified clear compact rim. If the nearest lip catches fire above a short grass or fern block, the bot can wait once per speedcast controller for up to 100 game ticks (five seconds at 20 TPS). It needs both break and placement permission and must already stand safely on the dry rear row. The planner tests whether that single flame is the only obstruction by temporarily treating the cell as air for a read-only feasibility check.

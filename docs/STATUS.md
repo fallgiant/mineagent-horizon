@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-5b2941e50f2c` with bridge SHA-256 `4ac4a32e2fcfa11f7826ae3fcf0ee72333f9ed3ace0dad1de02f1d768329b4f3`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-b08302bb9d36` with bridge SHA-256 `df98441269d240abd76928eff492fd2ab119668cfbe65bc483eb8590dee19cbb`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `b08302bb9d36` the [uneven bank](results/dec17/edge_cast14.jsonl) verified two ordered soil removals, 22 protected cells, ignition and Nether arrival in 46.881 seconds. The [obstructed shoreline](results/dec17/edge_cast15.jsonl) confirmed four angled pickups among ten sources and arrival in 44.336 seconds. The earlier attempts failed verification when events shared a poll or terrain reads crossed a dimension change. Reruns require both authorized swings, source and inventory changes, and an audited dimension transition. Both start with equipment beside a supplied pool.
 
 On `5b2941e50f2c` the [shallow course](results/dec17/surface_parkour4.jsonl) took 35 ticks with a jump, compared with 47 for the [walking control](results/dec17/surface_parkour6.jsonl). The [deeper course](results/dec17/surface_parkour5.jsonl) took 44 ticks along a dry detour. These are single supplied crossings.
 
