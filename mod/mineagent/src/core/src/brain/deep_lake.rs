@@ -533,6 +533,28 @@ impl Probe {
     ) -> Option<Vec<Move>> {
         use super::return_path::dry_step;
         let last_len = self.columns.len().checked_sub(self.flight_start)?;
+        // A newly loaded creeper well below the floor can invalidate an
+        // otherwise complete flight. Do not ignore it, even behind rock.
+        // Climb only recorded treads, far enough that a full descent in
+        // *any* heading still ends outside the twelve-block exclusion.
+        let lower_threat = self.decision == "threat";
+        let mut clear_above = f64::NEG_INFINITY;
+        if lower_threat {
+            for e in s.entities.iter().filter(|e| e.alive
+                && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) <= 144.)
+            {
+                if e.short_kind() != "creeper" || e.fuse_lit || e.targeting_me
+                    || e.pos.y > s.pos.y - 8.
+                {
+                    return None;
+                }
+                clear_above = clear_above.max(e.pos.y + 12. + f64::from(FLIGHT));
+            }
+            if !clear_above.is_finite() {
+                return None;
+            }
+        }
         if self.flight_start == 0
             || self.shaft
             || self.legs < 2
@@ -540,7 +562,8 @@ impl Probe {
             || self.rejoins >= 2
             || self.columns.last() != Some(&s.feet())
             || self.end != Some(s.feet())
-            || !(1..FLIGHT as usize).contains(&last_len)
+            || !(1..=FLIGHT as usize).contains(&last_len)
+            || (!lower_threat && last_len == FLIGHT as usize)
             || stage.get("lakeSearchLegs").is_some()
         {
             return None;
@@ -548,7 +571,9 @@ impl Probe {
         let mut path = trail.route(s, w)?;
         let mut arrival = s.clone();
         let mut preview = self.clone();
-        for (i, m) in path.iter().take(last_len).enumerate() {
+        let steps = if lower_threat { (2 * FLIGHT) as usize } else { last_len };
+        let mut previews = 0;
+        for (i, m) in path.iter().take(steps.min(self.columns.len()-1)).enumerate() {
             if m.kind != MoveKind::Ascend
                 || m.place.is_some()
                 || !m.breaks.is_empty()
@@ -559,6 +584,11 @@ impl Probe {
             {
                 return None;
             }
+            if f64::from(m.to.y) <= clear_above {
+                continue;
+            }
+            if previews >= FLIGHT - 1 { return None; }
+            previews += 1;
             // Validate a whole onward flight *and* a continuing ascent
             // from the proposed stance. This is a preview only. Real
             // gear, visibility and live block checks run again on arrival.
@@ -571,7 +601,7 @@ impl Probe {
                 self.done = false;
                 self.rejoining = true;
                 self.rejoins += 1;
-                self.decision = "branch_above_pocket";
+                self.decision = if lower_threat { "branch_above_creeper" } else { "branch_above_pocket" };
                 path.truncate(i + 1);
                 return Some(path);
             }
@@ -594,7 +624,7 @@ impl Probe {
     ) -> Option<Vec<Move>> {
         self.attempted = Some((s.feet(), s.tick));
         let direct = self.direct(s, w, stage, trail, heading);
-        if direct.is_none() && self.decision == "no_safe_flight" && self.done {
+        if direct.is_none() && matches!(self.decision, "no_safe_flight" | "threat") && self.done {
             return self.branch(s, w, stage, trail, heading);
         }
         if self.decision == "no_return" {
@@ -2072,6 +2102,48 @@ mod tests {
         assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
         assert_eq!(probe.report().s("decision"), Some("no_water"));
         assert_eq!(probe.legs, 0);
+    }
+
+    #[test]
+    fn lower_creeper_reuses_confirmed_stairs_only_with_a_safe_full_alternate_flight() {
+        for case in ["dry", "lit", "targeting", "near", "no_trail", "limit", "changed"] {
+            let (mut s, mut w, mut trail, stage) = mine();
+            let mut p = Probe::default();
+            for _ in 0..3 {
+                let flight = p.leg(&s,&w,&stage,&trail,0).unwrap();
+                assert_eq!(flight.len(),4);
+                for m in flight { land(&mut s,&mut w,&mut trail,&m); }
+            }
+            let bottom = s.feet();
+            let creeper = bottom.offset(-2, if case=="near" {-7} else {-9}, 1).bottom_center();
+            s.entities.push(EntityInfo {
+                kind:"minecraft:creeper".into(), alive:true, hostile:true,
+                fuse_lit:case=="lit", targeting_me:case=="targeting", pos:creeper,
+                ..Default::default()
+            });
+            if case=="no_trail" { trail=ReturnPath::default(); }
+            if case=="limit" { p.rejoins=2; }
+            let branch = p.leg(&s,&w,&stage,&trail,0);
+            if !matches!(case,"dry"|"changed") {
+                assert!(branch.is_none() && p.done,"{case}");
+                continue;
+            }
+            let steps=branch.unwrap();
+            assert_eq!(steps.len(),8);
+            assert_eq!(p.decision,"branch_above_creeper");
+            assert_eq!((p.legs,p.rejoins),(3,1));
+            for m in steps {
+                assert!(m.kind==MoveKind::Ascend && m.place.is_none() && m.breaks.is_empty());
+                land(&mut s,&mut w,&mut trail,&m);
+            }
+            if case=="changed" { s.entities[0].pos=s.feet().offset(1,-3,0).bottom_center(); }
+            let next=p.leg(&s,&w,&stage,&trail,0);
+            if case=="changed" { assert!(next.is_none()); continue; }
+            let flight=next.unwrap();
+            assert_eq!(flight.len(),4);
+            assert!(flight.iter().all(|m|m.to.z != bottom.z && m.to.bottom_center().distance_sqr(creeper)>144.));
+            assert_eq!((p.legs,p.rejoins),(4,1));
+        }
     }
 
     #[test]
