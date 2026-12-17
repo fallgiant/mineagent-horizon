@@ -2,6 +2,7 @@
 //! player selection or pursuit of remembered locations.
 use super::*;
 mod retreat_guard;
+mod counter;
 
 fn walker(e: &EntityInfo) -> bool {
     matches!(

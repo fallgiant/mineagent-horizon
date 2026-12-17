@@ -92,6 +92,7 @@ impl Combat {
     }
 
     pub(crate) fn guard_retreat(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        if self.counter_runner(s, w, c) { return; }
         if !self.self_defense
             || !self.shield_enabled
             || self.paused
@@ -249,6 +250,37 @@ mod tests {
             .add(view_vector(yaw - 90., 0.).scale(c.strafe as f64))
     }
 
+    #[test]
+    fn charged_counter_preserves_escape_and_does_not_repeat_or_interrupt_use() {
+        for case in ["hit","diagonal","click","remote","named","fuse","food","recharge","player","short","off_axis"] {
+            let (mut combat,mut s,w)=fixture();
+            s.integrated=case!="remote";
+            s.attack_strength=if case=="recharge"{0.5}else{1.};
+            s.inventory[0]=Some(Item::new("stone_axe",1));
+            let e=&mut s.entities[0];
+            e.kind="minecraft:zombie".into();
+            e.pos=Vec3::new(if case=="diagonal"{2.}else if case=="off_axis"{1.3}else{0.5},64.,if case=="diagonal"{2.}else{2.9});
+            e.width=0.6;
+            e.custom_named=case=="named";
+            e.fuse_lit=case=="fuse";
+            e.is_player=case=="player";
+            if case=="short" {s.entity_reach=1.5;}
+            let mut input=route();
+            input.use_hold=case=="food";
+            input.use_click=case=="click";
+            let mut c=input.clone();
+            combat.guard_retreat(&s,&w,&mut c);
+            assert!(!c.attack_click);
+            s.millis+=60;
+            let mut c=input.clone();
+            combat.guard_retreat(&s,&w,&mut c);
+            assert_eq!(c.attack_click,matches!(case,"hit"|"diagonal"),"{case}");
+            assert!(movement(&c).normalize().dot(movement(&input).normalize())>0.999);
+            s.millis+=60;
+            combat.guard_retreat(&s,&w,&mut input);
+            assert!(!input.attack_click);
+        }
+    }
     #[test]
     fn guard_preserves_signed_world_input_during_turns() {
         let (mut combat, s, w) = fixture();
