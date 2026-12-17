@@ -210,6 +210,60 @@ fn overlap(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64
     (6. * (f64::from(RADIUS) - nearest.sqrt())).min(120.)
 }
 
+// A sequence of locally fresh parallel tracks can still close a large
+// loop. Rank prolonged searches by progress toward the nearest edge of
+// the actual bank observations. Include the origin so an outbound leg
+// at the edge scores zero. This is a preference only: a dead end still
+// admits a verified dry retreat. No extra block reads or route searches.
+fn lava_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64 {
+    let local = overlap(origin, end, surveys);
+    if origin.y < 48 || surveys.len() < 10 {
+        return local;
+    }
+    let mut extents = [0_f64; 8];
+    let axes = |p: BlockPos| {
+        let x = f64::from(p.x - origin.x);
+        let z = f64::from(p.z - origin.z);
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        [
+            x,
+            -x,
+            z,
+            -z,
+            (x + z) * d,
+            (x - z) * d,
+            (-x + z) * d,
+            (-x - z) * d,
+        ]
+    };
+    let mut count = 0;
+    for &q in surveys {
+        if q.y < 48 || (q.y - origin.y).abs() > 12 {
+            continue;
+        }
+        count += 1;
+        for (limit, distance) in extents.iter_mut().zip(axes(q)) {
+            *limit = (*limit).max(distance);
+        }
+    }
+    if count < 10 {
+        return local;
+    }
+    // Subtract the current margin: even inside a wide valley, getting
+    // closing the distance to a fresh lane beats circling in place.
+    let margin = extents.into_iter().fold(f64::INFINITY, f64::min);
+    let remaining = extents
+        .into_iter()
+        .zip(axes(end))
+        .map(|(limit, step)| limit - step)
+        .fold(f64::INFINITY, f64::min);
+    let span = end
+        .bottom_center()
+        .sub(origin.bottom_center())
+        .horizontal_length();
+    local + 18. * (span + remaining - margin).clamp(0., 32.)
+}
+
 // Above the valleys, a safe descent brings more of the waterline into
 // survey range. Do not reward descending into a depression below it. This
 // only ranks frontier legs after direct observations and saved banks fail.
@@ -252,7 +306,7 @@ impl Speedcast {
             .retain(|e| e.hostile || e.targeting_me || e.fuse_lit || e.is_player);
         let planner = &mut self.survey.mining_frontier;
         if s.count("water_bucket") > 0 {
-            planner.scored_frontier(&terrain, w, heading, span, exit, Some(overlap))
+            planner.scored_frontier(&terrain, w, heading, span, exit, Some(lava_coverage))
         } else {
             planner.scored_frontier(&terrain, w, heading, span, exit, Some(water_coverage))
         }
@@ -740,6 +794,56 @@ mod tests {
         assert_eq!(
             water_coverage(low, low.offset(16, -7, 0), &surveys),
             water_coverage(low, low.offset(16, 0, 0), &surveys)
+        );
+    }
+
+    const VALLEY: [(i32, i32); 12] = [
+        (-64, -64), (-32, -64), (0, -64), (32, -64),
+        (64, -64), (64, -32), (64, 0), (64, 32),
+        (16, 32), (-16, 32), (-64, 32), (-64, 0),
+    ];
+
+    #[test]
+    fn repeated_valley_tracks_prefer_the_open_boundary_before_it_is_in_reach() {
+        for sign in [-1, 1] {
+            let mut sim = prep();
+            let mut policy = Speedcast::default();
+            // Broad loop, then a detour to its interior. The old track
+            // straight ahead is outside the local radius. The near edge
+            // already has some overlap, but opens onto fresh terrain.
+            for (x, z) in VALLEY {
+                sim.pos = BlockPos::new(x, 64, z * sign).bottom_center();
+                sim.tick += 100;
+                let _ = policy.mining_frontier(&sim.snapshot(), &sim.world, 0, 16., None);
+            }
+            sim.tick += 100;
+            sim.pos = BlockPos::new(0, 64, 0).bottom_center();
+            let dest = policy
+                .mining_frontier(&sim.snapshot(), &sim.world, 0, 16., None)
+                .unwrap();
+            assert!(
+                dest.z * sign >= 14,
+                "stayed inside the swept valley: {dest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lava_boundary_uses_real_surface_observations_and_allows_retreat() {
+        // Turn back into a previously crossed valley after a supply trip.
+        let origin = BlockPos::new(0, 64, 0);
+        let toward = origin.offset(0, 0, 16);
+        let along = origin.offset(16, 0, 0);
+        let mut trail = VecDeque::from(VALLEY.map(|(x, z)| origin.offset(x, 0, z)));
+        assert!(overlap(origin, toward, &trail) > overlap(origin, along, &trail));
+        assert!(lava_coverage(origin, toward, &trail) < lava_coverage(origin, along, &trail));
+        assert!(lava_coverage(origin, origin.offset(0, 0, -16), &trail).is_finite());
+        for q in trail.iter_mut().take(4) {
+            q.y = 20;
+        }
+        assert_eq!(
+            lava_coverage(origin, along, &trail),
+            overlap(origin, along, &trail)
         );
     }
 
