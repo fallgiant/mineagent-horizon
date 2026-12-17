@@ -231,6 +231,9 @@ def trial(proc, epoch, cancelled, case):
     finally:
         mq.call("mineagent.bridge_status", course="stop")
     audit(cursors)
+    # The first pickup may overlap the inventory opening for boards.
+    # Require the same solo survival session while the screen settles.
+    playing_tick(proc, epoch, cancelled)
     field_lab.session(proc, epoch)
     until = mq.call("game.get_state", entities=False)["cursor"]
     while cursor < until:
