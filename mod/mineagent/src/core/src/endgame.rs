@@ -1104,8 +1104,31 @@ impl Endgame {
             && !s.entities.iter().any(|p| p.id != e.id && p.alive && p.short_kind() == "end_crystal")
     }
 
+    // A crystal draw (and the subsequent arrow wait) spans a rapid scan
+    // turn. The seated jaw is roughly 6.5 blocks from the pivot and can
+    // cross the player even if it currently faces the opposite tower.
+    // Keep the verified melee approach and active bed setup independent.
+    fn exposed_draw(s: &Snapshot, w: &dyn BlockView) -> bool {
+        matches!(s.dragon_phase, Some(5..=7)) && s.on_ground
+            && (3.0..12.0).contains(&s.pos.horizontal_length())
+            && w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+            && s.entities.iter().any(|e| e.alive && e.hostile && !e.is_player
+                && e.short_kind() == "ender_dragon" && e.pos.horizontal_length() < 10.
+                && (e.pos.y - s.pos.y).abs() < 9.)
+            && s.entities.iter().any(|e| e.alive && e.short_kind() == "end_crystal")
+    }
+
     fn crystals(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         use crate::geom::wrap_degrees;
+        if Self::exposed_draw(s, w) {
+            if s.using_item || s.in_water || s.in_lava || s.on_fire || !dry(w, s.feet())
+                || s.count("bow") == 0 || crate::progression::ammo(s) == 0
+                || self.interrupt_for_breath(s, s.feet())
+            {
+                return None;
+            }
+            return self.skirt_perch(s, w, true);
+        }
         if s.tick < self.wait_for_arrow {
             return Some(observe());
         }
@@ -2085,13 +2108,18 @@ impl Endgame {
         from.add(delta.scale(t)).length() < from.length().min(10.) - 0.25
     }
 
-    fn skirt_perch(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+    fn skirt_perch(&self, s: &Snapshot, w: &dyn BlockView, draw: bool) -> Option<Step> {
         let here = s.pos.horizontal();
         let radius = here.length();
         let out = here.normalize();
         let side = Vec3::new(-out.z, 0., out.x);
-        for offset in [7., -7., 0.] {
-            let p = out.scale(radius.clamp(14., 24.)).add(side.scale(offset));
+        let offsets = if draw { [0., 7., -7.] } else { [7., -7., 0.] };
+        // A pursuer directly behind the radial exit can invalidate all
+        // three diagonals. Keep two cardinal exits on the same contour.
+        let radial = offsets.map(|offset| out.scale(radius.clamp(14., 24.)).add(side.scale(offset)));
+        let axis = if side.x.abs() >= side.z.abs() { Vec3::new(1.,0.,0.) } else { Vec3::new(0.,0.,1.) };
+        let lateral = [here.add(axis.scale(12.)), here.sub(axis.scale(12.))];
+        for p in radial.into_iter().chain(lateral.into_iter().filter(|p| draw && p.length() >= 13.)) {
             let col = Vec3::new(p.x, s.pos.y, p.z).block();
             let Some(q) = [0, 1, -1, 2, -2, 3, -3].into_iter()
                 .map(|dy| col.offset(0, dy, 0))
@@ -2101,14 +2129,28 @@ impl Endgame {
             if let Some((tool, args)) = checked_leg(s, w, q, false, |route| {
                 route.moves.len() <= 15 && route.moves.iter().all(|m| {
                     let at = m.to.bottom_center();
+                    let from = m.from.bottom_center();
                     at.horizontal_length() >= radius.min(10.) - 0.75
+                        && (!draw || at.horizontal_length() + 0.25 >= from.horizontal_length())
                         && w.block(m.to.down()).is_some_and(|b| b.id == "end_stone")
                         && !self.interrupt_for_breath(s, m.to)
-                        && !s.entities.iter().any(|e| e.alive && (e.hostile
-                            || e.short_kind() == "area_effect_cloud") && at.distance_sqr(e.pos) < 25.)
+                        && !s.entities.iter().any(|e| {
+                            if !e.alive || !(e.hostile || e.short_kind() == "area_effect_cloud"
+                                || draw && (e.targeting_me || e.is_player || e.fuse_lit)) {
+                                return false;
+                            }
+                            if draw && e.short_kind() == "ender_dragon" {
+                                // A late scan may already have entered the
+                                // five-block exclusion. Allow only egress.
+                                return at.distance(e.pos) + 0.1 < from.distance(e.pos).min(5.);
+                            }
+                            at.distance_sqr(e.pos) < 25. || draw && at.distance_sqr(e.pos) < 49.
+                                && at.distance(e.pos) + 0.25 < s.pos.distance(e.pos)
+                        })
                 })
             }) {
-                return Some((tool, args.with("perchBypass", true)));
+                return Some((tool, if draw { args.with("breathEscape", true).with("jawEscape", true) }
+                    else { args.with("perchBypass", true) }));
             }
         }
         None
@@ -2387,7 +2429,7 @@ impl Endgame {
         }
         if survey && !staging && Self::crosses_perch(s, to) {
             self.advance_sector();
-            return self.skirt_perch(s, w).or_else(|| Some(observe()));
+            return self.skirt_perch(s, w, false).or_else(|| Some(observe()));
         }
         let target = s
             .pos
@@ -4992,6 +5034,71 @@ mod tests {
             for z in -20..=20 { w.set(BlockPos::new(x,63,z),"end_stone"); }
         }
         (s,w,hint("dragon").with("uuid","227"))
+    }
+
+    #[test]
+    fn crystal_draw_relocates_out_of_the_seated_sweep_before_the_first_hit() {
+        for phase in [5,6,7] {
+            for turn in 0..4 {
+                // The observed exposed draw, flanked by a cloud and an
+                // angry Enderman. Rotate the entire situation, not the goal.
+                let rotate = |mut p:Vec3| {
+                    for _ in 0..turn { p=Vec3::new(-p.z,p.y,p.x); }
+                    p
+                };
+                let (mut s,w,plan)=ordinary_perch();
+                s.dragon_phase=Some(phase);
+                s.pos=rotate(Vec3::new(3.29,64.,-7.71));
+                s.entities[0].pos=rotate(Vec3::new(6.5,66.,0.5));
+                let mut spike=mob("end_crystal",333);
+                spike.pos=rotate(Vec3::new(12.,88.,-40.));
+                let mut attacker=mob("enderman",284);
+                attacker.hostile=true;
+                attacker.pos=rotate(Vec3::new(0.5,65.18,-13.87));
+                let mut cloud=mob("area_effect_cloud",487);
+                cloud.pos=rotate(Vec3::new(8.90,64.,0.83));
+                s.entities.extend([spike,attacker,cloud]);
+                let mut policy=Endgame{wait_for_arrow:10,..Default::default()};
+                let (tool,args)=policy.arena(&s,&w,&plan).unwrap();
+                assert_eq!(tool,"baritone.goto");
+                assert_eq!(args.b("jawEscape"),Some(true));
+                assert_eq!(args.b("allowBreak"),Some(false));
+                assert_eq!(args.b("allowPlace"),Some(false));
+                let end=checked_destination(&args);
+                assert!(end.bottom_center().horizontal_length()>=13.);
+                assert!(!policy.interrupt_for_breath(&s,end));
+                assert!(end.center().distance(s.entities[2].pos)>6.);
+                assert!(policy.shots.is_empty());
+                s.pos=end.bottom_center();
+                assert!(!Endgame::exposed_draw(&s,&w));
+                assert_eq!(policy.crystals(&s,&w).unwrap().0,"game.get_state");
+            }
+        }
+    }
+
+    #[test]
+    fn jaw_escape_rejects_missing_ground_and_never_replaces_melee_or_breath() {
+        let (mut s,mut w,_)=ordinary_perch();
+        s.pos=Vec3::new(8.5,64.,0.5);
+        assert!(!Endgame::exposed_draw(&s,&w));
+        let mut spike=mob("end_crystal",333);
+        spike.pos=Vec3::new(32.,87.,5.);
+        s.entities.push(spike);
+        let mut policy=Endgame::default();
+        let (_,args)=policy.crystals(&s,&w).unwrap();
+        assert_eq!(args.b("jawEscape"),Some(true));
+        let mut cloud=mob("area_effect_cloud",400);
+        cloud.pos=s.pos;
+        s.entities.push(cloud);
+        assert!(policy.crystals(&s,&w).is_none());
+        s.entities.pop();
+        for x in -20..=20 { for z in -20..=20 {
+            if (x,z)!=(8,0) { w.set(BlockPos::new(x,63,z),"air"); }
+        } }
+        assert!(policy.crystals(&s,&w).is_none());
+        assert!(policy.shots.is_empty());
+        s.dragon_phase=Some(0);
+        assert!(!Endgame::exposed_draw(&s,&w));
     }
 
     #[test]
