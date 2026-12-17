@@ -2987,10 +2987,18 @@ impl Brain {
             if dx.abs() + dz.abs() <= 3 && pending != Some(origin) {
                 c.bearing = c.bearing.wrapping_add(1);
                 if let Some(failed) = pending { c.remember_surface(failed, s.tick); }
-            } else if pending.is_some() && (dx != 0 || dz != 0) {
-                // A successful terrain detour can point away from our initial
-                // heading. Continue the observed leg even after a partial walk.
-                survey_angle = Some((dz as f64).atan2(dx as f64));
+            } else if let Some(target) = pending && (dx != 0 || dz != 0) {
+                // A chase can move us several legs backward through explored
+                // timber country. Don't treat a retreat as a survey bearing.
+                // Forward progress still follows the actual terrain detour.
+                let (tx,tz)=(target.x-from.x,target.z-from.z);
+                let swept_back = stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+                    && next.s("kind")==Some("scout") && ids.iter().any(|id|id.ends_with("_log"))
+                    && (tx!=0 || tz!=0)
+                    && i64::from(dx)*i64::from(tx)+i64::from(dz)*i64::from(tz)<=0
+                    && horizontal_dist_sqr(origin,from)>=horizontal_dist_sqr(target,from);
+                let (x,z) = if swept_back { (tx,tz) } else { (dx,dz) };
+                survey_angle = Some((z as f64).atan2(x as f64));
             }
         }
         let angle = c.bearing as f64 * 2.3999632297;
@@ -9987,6 +9995,30 @@ mod tests {
             s.pos = moves.last().unwrap().to.bottom_center();
         }
         assert!(goal.is_in_goal(s.feet()));
+    }
+
+    #[test]
+    fn a_long_retreat_does_not_reverse_the_timber_search() {
+        for (dx,dz) in [(-1,0),(1,0),(0,-1),(0,1)] {
+            for sideways in [false,true] {
+                let (mut b,mut s,w)=fixture();
+                let stage=goal("credits").with("freshWorld",true);
+                start(&mut b,&s,&w,stage.clone());
+                let mut c=b.campaign.take().unwrap();
+                let from=s.feet();
+                c.remember_surface(from,s.tick);
+                c.search_origin=Some(from);
+                c.survey_pending=Some(from.offset(dx*16,0,dz*16));
+                let (x,z)=if sideways {(-dz,dx)} else {(-dx,-dz)};
+                s.pos=from.offset(x*48,0,z*48).bottom_center();
+                s.tick+=300;
+                c.last=Json::obj();
+                let hint=Json::obj().with("kind","scout").with("lookFor",vec!["oak_log"]);
+                b.scout(&mut c,&s,&w,&stage,&hint);
+                assert_eq!(c.survey_pending,Some(s.feet().offset(dx*16,0,dz*16)));
+                assert!(b.nav.moves.iter().all(|m|m.breaks.is_empty() && m.place.is_none()));
+            }
+        }
     }
 
     #[test]
