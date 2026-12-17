@@ -2943,7 +2943,8 @@ impl Brain {
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
         let dune_exit = (allow_break && next.s("kind")==Some("scout") && origin.y>=48
             && stage.b("freshWorld")==Some(true)
-            && (seek_lake || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore"))
+            && (seek_lake || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore")
+                || next.b("returnForHandles")==Some(true) && ids.iter().any(|id|id.ends_with("_log")))
             && dune::roof(w,origin)).then(||dune::rejoin(s,w,stage)).flatten();
         let dune_return = dune_exit.is_some();
         c.last.set("duneReturn",dune_return);
@@ -3016,6 +3017,19 @@ impl Brain {
         // A capped aquifer is still below us when the first pillar leg ends.
         // Recheck the escape before surveying our own fresh pillar as ore terrain.
         c.ore_mouth = c.ore_mouth.filter(|p| p.x == origin.x && p.z == origin.z && p.y >= origin.y);
+        // After a failed iron descent above a flooded cave, an open
+        // single tread can be the only way out. Keep the water seal and
+        // continue rising while the spent probe is in recent history.
+        let above_water = ore_escape && s.integrated && ids.contains(&"iron_ore")
+            && s.on_ground && !s.creative && !s.in_water && !s.in_lava && !s.on_fire
+            && !s.entities.iter().any(|e|e.is_player || e.alive && e.hostile && e.pos.distance_sqr(s.pos)<144.)
+            && s.players.iter().all(|(id,_)|!id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && origin.y>=48 && next.i("nearbyMatches").unwrap_or(0)==0
+            && c.ore_surveys.iter().any(|&p| (p.y<origin.y || p==origin && c.stationary_surveys>=2)
+                && p.y>=origin.y-12 && horizontal_dist_sqr(p,origin)<=144
+                && w.block(p.down().down()).is_some_and(|b| b.is_water()))
+            && [(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)|
+                w.block(origin.offset(x,1,z)).is_some_and(|b|b.is_air()));
         if let Some(moves)=dune_exit {
             if c.lake_recovery.retries>=LakeRecovery::LIMIT && c.survey_budget_available(stage) {
                 c.lake_recovery.underground_exit=true;
@@ -3030,6 +3044,19 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             strategy = if origin == mouth { "change_stair_origin" } else { "shaft_up" };
+        } else if above_water && buried(w,origin)
+            && let Some(m)=upwards_step(s,w,c.heading,None)
+        {
+            goal=Goal::Block(m.to);
+            return_step=Some(m);
+            strategy="cut_return_step";
+        } else if above_water && !buried(w,origin)
+            && let Some(moves)=forage_exit::bank_route(s,w,span,&c.surface_surveys)
+        {
+            c.remember_surface(origin,s.tick);
+            goal=Goal::Block(moves.last().unwrap().to);
+            surface_walk=Some(moves);
+            strategy="leave_bank_pocket";
         } else if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
             && stage.b("explore")!=Some(false) && (origin.y<48 || buried(w,origin))
             && let Some(mut moves)=vertical::gravel_walk(s,w,allow_break)
@@ -8909,6 +8936,38 @@ mod tests {
             assert_eq!(b.nav.moves[0].to,side);
             assert!(b.nav.moves[0].breaks.is_empty() && b.nav.moves[0].place.is_none());
             assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        }
+    }
+
+    #[test]
+    fn depleted_iron_probe_above_water_returns_via_one_open_tread() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.pos.y=59.;
+            w.ground=68;
+            let f=s.feet();
+            let side=f.offset(dx,1,dz);
+            for i in 0..=3 {w.set(f.offset(0,i,0),"air");}
+            for i in 0..=2 {w.set(side.offset(0,i,0),"air");}
+            w.set(f.down().down(),"water");
+            s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last_survey=Some(f);
+            c.stationary_surveys=2;
+            for i in 0..3 {
+                c.last=Json::obj();
+                b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]));
+                assert_eq!(c.last.s("strategy"),Some("cut_return_step"),"{}",c.last);
+                let m=&b.nav.moves[0];
+                assert_eq!(m.to.y,s.feet().y+1);
+                if i==0 {assert_eq!(m.to,side);}
+                for &q in &m.breaks {assert!(q.y>f.y);w.set(q,"air");}
+                s.pos=m.to.bottom_center();
+                b.nav_task=None;
+            }
         }
     }
 
