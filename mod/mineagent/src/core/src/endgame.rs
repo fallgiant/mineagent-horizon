@@ -3419,7 +3419,8 @@ impl Endgame {
                 // defeat evidence, and the exit must actually be observed.
                 self.breath_dodge(s, w)
                     .or_else(|| self.witnessed_death.then(|| arena_exit(s, w)).flatten())
-                    .or_else(|| Some(observe()))
+                    .or_else(|| (s.dragon_phase == Some(9) || s.entities.iter()
+                        .any(|e| e.alive && e.short_kind() == "end_crystal")).then(observe))
             }
             ("the_end", "dragon" | "observe") => self.arena(s, w, plan),
             ("the_nether", "fortress") => self.acquire(s, w, "blaze"),
