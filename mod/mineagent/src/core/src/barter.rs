@@ -531,9 +531,9 @@ impl Barter {
             });
         }
         let step = session.advance(s, w, e)?;
-        if step.1.b("recheckHunt") == Some(true) {
-            // A paid receipt closed normally. If the sighting disappears
-            // before next planning, the same merchant is still eligible.
+        if step.1.b("recheckHunt") == Some(true) || step.1.b("restockGold") == Some(true) {
+            // A paid receipt closed normally. The merchant is eligible
+            // again if the sighting disappears or fresh gold is mined.
             self.retry_after = s.tick;
             return None;
         }
@@ -592,6 +592,12 @@ impl Session {
             self.offer = None;
             self.prepare_until = s.tick + 80;
             self.moves = 0;
+            // Running out of gold after a verified pickup is a supply
+            // handoff, not a failed trade. Keep the normal backoff for a
+            // lost receipt or a completed session budget.
+            if gold == 0 && self.spent < self.limit {
+                return Some(("game.get_state".into(), Json::obj().with("restockGold", true)));
+            }
             if gold > 0 && !room(s) {
                 // Give the campaign a single maintenance window between
                 // verified receipts. Revalidate inventory before any payment.
@@ -757,6 +763,41 @@ mod tests {
         assert!(b.next(&s, &w, &plan).is_none());
         s.inventory[0] = Some(Item::new(GOLD, 1));
         (s, w, plan, b)
+    }
+
+    #[test]
+    fn fast_resupply_requires_a_received_roll_and_unused_budget() {
+        for mode in ["received", "missing", "limit", "unsafe"] {
+            let (mut s, w, plan) = scene();
+            s.inventory[0] = Some(Item::new(GOLD, 1));
+            let mut b = Barter::default();
+            assert_eq!(b.next(&s, &w, &plan).unwrap().0, "player.interact_crosshair");
+            if mode == "limit" {
+                let session = b.session.as_mut().unwrap();
+                session.spent = session.limit;
+            }
+            s.tick += 2;
+            s.inventory[0] = None;
+            assert_eq!(b.next(&s, &w, &plan).unwrap().0, "game.get_state");
+            s.tick += 130;
+            if mode == "missing" {
+                assert_eq!(b.next(&s, &w, &plan).unwrap().0, "game.get_state");
+                s.tick += 61;
+            } else {
+                s.inventory[1] = Some(Item::new("quartz", 8));
+            }
+            assert!(b.next(&s, &w, &plan).is_none() && !b.active());
+            s.tick += 180;
+            s.pos.z = 34.5;
+            s.inventory[0] = Some(Item::new(GOLD, 1));
+            s.entities[0].targeting_me = mode == "unsafe";
+            let step = b.next(&s, &w, &plan);
+            if mode == "received" {
+                assert_eq!(step.unwrap().0, "baritone.goto");
+            } else {
+                assert!(step.is_none(), "{mode}");
+            }
+        }
     }
 
     #[test]
