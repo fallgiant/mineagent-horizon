@@ -528,6 +528,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],
                      respawns=campaign.get("respawns", 0), health=state["player"]["health"], food=state["player"]["food"],
+                     reclaim=campaign.get("reclaim"), blocking=observed.get("blocking"),
+                     usingItem=observed.get("usingItem"), observedTick=observed.get("tick"),
                      onGround=observed.get("onGround"), inWater=observed.get("inWater"),
                      eyeInWater=observed.get("eyeInWater"), air=observed.get("air"),
                      dragonCycle=campaign.get("dragonCycle"), dragonPhase=campaign.get("dragonPhase"),
