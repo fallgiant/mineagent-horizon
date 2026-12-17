@@ -128,6 +128,8 @@ pub(super) struct Trail {
     repeated: std::collections::VecDeque<BlockPos>,
     loop_exits: usize,
     loop_checked: bool,
+    reconnect: Option<(BlockPos, BlockPos, u8)>,
+    rejoined: Vec<(BlockPos, BlockPos)>,
 }
 
 impl Trail {
@@ -351,11 +353,95 @@ impl Trail {
         None
     }
 
+    // Loop erasure at a junction can reduce the return path to a
+    // single tread even with many remembered wings beyond one leg.
+    // Use real floor contacts as stepping stones, never a guessed
+    // bearing or an incomplete route. A second leg requires arrival.
+    pub(super) fn rejoin(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        branches: &[BlockPos],
+    ) -> Option<Step> {
+        let f = s.feet();
+        let continuation = self.reconnect.take().filter(|&(at, _, _)| at == f);
+        if (continuation.is_none() && (self.floors.len() > 1 || self.retries(s) == 0))
+            || self.floors.last() != Some(&f)
+            || self.returning.is_some()
+            || self.rejoined.len() >= 16
+            || s.health < 12. || s.hurt_time > 0 || s.using_item || s.menu.is_some() || s.screen_open
+        {
+            return None;
+        }
+
+        let mut choices = Vec::new();
+        for &wing in branches {
+            let distance = f.dist_sqr(wing);
+            if !(9..=64 * 64).contains(&distance)
+                || self.rejoined.contains(&(f,wing))
+                || self.walked_near(w, wing)
+                || self.known(w, wing)
+                || Endgame::room_cue(w, wing) != Some(1)
+            {
+                continue;
+            }
+            let follow = continuation.is_some_and(|(_, prior, _)| prior == wing);
+            // Prefer the closest untried wing, then keep advancing on the
+            // same one through an older, already explored aisle.
+            choices.push((!follow, distance, wing));
+        }
+        choices.sort_by_key(|&(other, d, _)| (other, d));
+        if continuation.is_none() && !choices.is_empty() {
+            // The ordinary branch loop already tried near witnesses at
+            // this dead end. Do not keep spending both attempts on them.
+            choices.sort_by_key(|&(_, d, _)| d <= 18 * 18);
+            let offset = self.retries(s).saturating_sub(1) % choices.len();
+            choices.rotate_left(offset);
+        }
+        let mut attempts = 0;
+        for (other, distance, wing) in choices {
+            let left = if other { 4 } else { continuation?.2 };
+            let stops: Vec<_> = if distance <= 18 * 18 {
+                vec![wing]
+            } else {
+                if left == 0 { continue; }
+                let mut candidates: Vec<_> = self.walked.iter().copied().filter(|&p| {
+                    (16..=14 * 14).contains(&p.dist_sqr(f))
+                        && p.dist_sqr(wing) + 7 * 7 < distance
+                        && !self.rejoined.contains(&(p, wing))
+                }).collect();
+                candidates.sort_by_key(|p| p.dist_sqr(wing));
+                let Some(&best) = candidates.first() else { continue };
+                // An old corner might be behind a closed door. Prefer a
+                // separate shorter stop for the second attempt.
+                std::iter::once(best).chain(
+                    candidates.iter().copied().find(|p| p.dist_sqr(best) >= 16)
+                ).collect()
+            };
+            for stop in stops {
+                if Endgame::room_cue(w, stop) != Some(1) { continue; }
+                let step = branch_leg(s, w, stop);
+                attempts += 1;
+                if let Some((tool, args)) = step {
+                    self.rejoined.push((f,wing));
+                    if stop != wing {
+                        self.reconnect = Some((stop, wing, left - 1));
+                    }
+                    self.failed = None;
+                    return Some((tool, args.with("galleryRejoin", true)));
+                }
+                if attempts == 2 { return None; }
+            }
+        }
+        None
+    }
+
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("treads", self.floors.len())
             .with("forkTurns", self.fork_turns)
             .with("loopExits", self.loop_exits)
+            .with("branchRejoins", self.rejoined.len())
             .with("openExits", self.open_exits.len())
             .with("surveyed", self.surveyed.len())
             .with("regions", self.regions.len())
@@ -1872,6 +1958,79 @@ mod tests {
                 assert_eq!(args.i("x"), Some(0), "{case}");
                 assert_eq!(args.i("z"), Some(-1), "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn erased_return_trail_rejoins_distant_unwalked_wing_via_confirmed_landings() {
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let at = BlockPos::new(0,64,0);
+            let p = |n| at.offset(dx*n,0,dz*n);
+            let mut w = GridWorld::flat();
+            let mut s = Snapshot {
+                pos: at.bottom_center(), on_ground: true, tick: 15, health: 20.,
+                ..Default::default()
+            };
+            let mut policy = Endgame {
+                sight_corridor: true, room_branches: vec![p(36)], ..Default::default()
+            };
+            for n in [0,12,24,36] {
+                w.set(p(n).down(),"cracked_stone_bricks");
+            }
+            for n in [0,12,24,12,0] {
+                s.pos = p(n).bottom_center();
+                policy.gallery.observe(&s,&w);
+                policy.gallery.mark(p(n));
+                s.tick+=10;
+            }
+            assert_eq!(policy.gallery.floors,vec![at]);
+            let budget = policy.room_budget();
+            assert!(policy.sight_room(&s,&w,false).is_none());
+            for n in [12,24,36] {
+                let (_,args) = policy.sight_room(&s,&w,false).unwrap();
+                assert_eq!(args.b("galleryRejoin"),Some(true));
+                assert_eq!(args.i("x"),Some(p(n).x as i64));
+                assert_eq!(args.i("z"),Some(p(n).z as i64));
+                assert_eq!(args.b("allowBreak"),Some(false));
+                assert_eq!(args.b("allowPlace"),Some(false));
+                assert_eq!(policy.room_branches,vec![p(36)]);
+                assert_eq!(policy.room_budget(),budget);
+                s.pos=p(n).bottom_center();
+                s.tick+=60;
+                policy.gallery.observe(&s,&w);
+            }
+        }
+    }
+
+    #[test]
+    fn rejoin_rejects_unwitnessed_or_changed_routes_and_does_not_repeat_failed_requests() {
+        let f=BlockPos::new(0,64,0);
+        let mid=f.offset(11,0,0);
+        let wing=f.offset(25,0,0);
+        for case in ["missing", "wet", "lost", "mobs", "interrupted", "known"] {
+            let mut w=GridWorld::flat();
+            for p in [f,mid,wing] {w.set(p.down(),"stone_bricks");}
+            let mut s=Snapshot {pos:f.bottom_center(),health:20.,on_ground:true,..Default::default()};
+            let mut trail=Trail::default();
+            trail.observe(&s,&w);
+            trail.mark(f);
+            trail.exhausted(&s);
+            if case!="missing" {trail.walked.push_back(mid);}
+            match case {
+                "wet"=>w.set(mid,"water"),
+                "lost"=>w.set(wing.down(),"air"),
+                "mobs"=>s.entities.push(crate::snapshot::EntityInfo {
+                    hostile:true,alive:true,pos:mid.bottom_center(),kind:"minecraft:zombie".into(),
+                    ..Default::default()
+                }),
+                "known"=>trail.mark(wing),
+                "interrupted"=>{
+                    assert!(trail.rejoin(&s,&w,&[wing]).is_some());
+                    trail.exhausted(&s);
+                },
+                _=>{}
+            }
+            assert!(trail.rejoin(&s,&w,&[wing]).is_none(),"{case}");
         }
     }
 
