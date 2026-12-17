@@ -71,6 +71,8 @@ pub struct EntityInfo {
     pub hostile: bool,
     /// Holding a raised shield.
     pub blocking: bool,
+    /// Client-visible living item use. Absent when no mob metadata was observed.
+    pub using_item: Option<bool>,
     pub main_hand: Option<String>,
     pub on_ground: bool,
     pub gliding: bool,
@@ -104,6 +106,7 @@ impl EntityInfo {
             .with("health", self.health)
             .with("hostile", self.hostile)
             .with("blocking", self.blocking)
+            .with("usingItem", self.using_item)
             .with("player", self.is_player)
     }
 }

@@ -46,7 +46,7 @@ fn feed(game: &Game<'_>) {
     }
     let mut mobs = ::std::vec::Vec::new();
     for m in (&game.mobs).into_iter() {
-        mobs.push((m.id, m.health, m.death_time > 0, m.extra.flag));
+        mobs.push((m.id, m.health, m.death_time > 0, m.extra.flag, m.extra.using_item > 0));
     }
     // Horizon's single tracked dragon has one health pool. Its eight
     // independently targetable parts use the consecutive IDs after the body.
@@ -54,7 +54,7 @@ fn feed(game: &Game<'_>) {
     if let Some(d) = game.dragon.as_ref() {
         if d.id != 0 && d.id <= u32::MAX - 8 {
             for id in d.id..=d.id + 8 {
-                mobs.push((id, d.health, d.death_time > 0, false));
+                mobs.push((id, d.health, d.death_time > 0, false, false));
             }
         }
     }
