@@ -461,6 +461,18 @@ fn nether_leg(s: &Snapshot, w: &dyn BlockView, to: BlockPos, portal: bool) -> Op
     checked_leg(s, w, to, portal, |_| true)
 }
 
+// On soul sand the raw position floors into the support. Starting A* there
+// hides diagonal exits behind blocks that are actually below the player's feet.
+fn travel_origin(s: &Snapshot, w: &dyn BlockView) -> BlockPos {
+    if s.on_ground && !s.in_lava && !s.in_water
+        && matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+    {
+        crate::path::executor::standing_pos(s, w)
+    } else {
+        s.feet()
+    }
+}
+
 fn checked_leg(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -469,7 +481,8 @@ fn checked_leg(
     affordable: impl FnOnce(&crate::path::PlanResult) -> bool,
 ) -> Option<Step> {
     use crate::path::{self, Goal, PathContext};
-    if to == s.feet() || to.dist_sqr(s.feet()) > 64 * 64 || (!portal && !dry(w, to)) {
+    let origin = travel_origin(s, w);
+    if to == origin || to.dist_sqr(origin) > 64 * 64 || (!portal && !dry(w, to)) {
         return None;
     }
     let mut ctx = PathContext::new(w, &|_| None);
@@ -485,7 +498,7 @@ fn checked_leg(
         && s.feet().y >= to.y + 4 && w.block(s.feet().down()).is_some_and(|b| b.id=="obsidian")
     { 2 } else { 1 };
     ctx.max_fall = drop;
-    let route = path::plan(&ctx, s.feet(), &Goal::Block(to), 900);
+    let route = path::plan(&ctx, origin, &Goal::Block(to), 900);
     if !route.complete || route.moves.is_empty() || !affordable(&route) {
         return None;
     }
@@ -2633,7 +2646,7 @@ impl Endgame {
         }
         // Offset each scan after a missed cue to cover thin stairs and bridges
         // between grid samples, and look several storeys above/below our level.
-        let feet = s.feet();
+        let feet = travel_origin(s, w);
         let mut candidates = Vec::new();
         let offset = self.nether_bearing % 9;
         for x in -8..=8 {
@@ -2693,7 +2706,7 @@ impl Endgame {
         if let Some((p, step)) = leg {
             self.visit(p);
             self.last_survey = Some(p);
-            self.survey_origin = Some(s.feet());
+            self.survey_origin = Some(feet);
             return Some(step);
         }
         // A last rod can leave us in the same narrow corridor that
@@ -2707,7 +2720,7 @@ impl Endgame {
             self.alley_attempt=Some((feet,p,s.tick));
             self.visit(p);
             self.last_survey=Some(p);
-            self.survey_origin=Some(s.feet());
+            self.survey_origin=Some(feet);
             return Some(step);
         }
         // A failed survey cannot keep the previous heading pinned. Allow
@@ -2733,7 +2746,7 @@ impl Endgame {
         w: &dyn BlockView,
         home: Option<BlockPos>,
     ) -> Option<(BlockPos, Step)> {
-        let feet = s.feet();
+        let feet = travel_origin(s, w);
         let mut choices = Vec::new();
         let base = if let Some(to) = home {
             let d = to.center().sub(s.pos);
@@ -3879,6 +3892,32 @@ mod tests {
 
     fn hint(kind: &str) -> Json {
         Json::obj().with("kind", kind)
+    }
+
+    #[test]
+    fn soul_sand_spur_has_a_dry_diagonal_exit_in_both_directions() {
+        for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let mut s = player("the_nether");
+            let f = s.feet();
+            s.pos = f.bottom_center().add(Vec3::new(0., -0.125, 0.));
+            let mut w = GridWorld::flat();
+            w.ground = 32;
+            w.set(f.down(), "soul_sand");
+            let first = f.offset(dx, 0, dz);
+            for i in 1..=6 {
+                w.set(f.offset(i * dx, -1, dz), "soul_sand");
+            }
+            let to = f.offset(5 * dx, 0, dz);
+            assert_eq!(travel_origin(&s, &w), f);
+            let (_, args) = fortress::outbound_leg(&s, &w, to).unwrap();
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let mut back = s.clone();
+            back.pos = to.bottom_center().add(Vec3::new(0., -0.125, 0.));
+            assert!(nether_leg(&back, &w, f, false).is_some());
+            w.set(first.offset(0, 0, dz), "lava");
+            assert!(fortress::outbound_leg(&s, &w, to).is_none());
+        }
     }
 
     #[test]
