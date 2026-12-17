@@ -1446,13 +1446,18 @@ impl Endgame {
         Some(step)
     }
 
+    fn bow_covers(s: &Snapshot, arrows: u32) -> bool {
+        s.inventory.iter().flatten().any(|i| {
+            i.short() == "bow"
+                && i.count > 0
+                && i.durability_left().is_none_or(|n| n >= arrows)
+        })
+    }
+
     fn bow_reserve(s: &Snapshot, health: Option<f32>) -> bool {
-        health.is_some_and(|hp| hp > 0. && s.count("arrow") as f32 >= hp * 1.5 + 12.)
-            && s.inventory.iter().flatten().any(|i| {
-                i.short() == "bow"
-                    && i.count > 0
-                    && i.durability_left().is_none_or(|n| n >= s.count("arrow"))
-            })
+        let arrows = s.count("arrow");
+        health.is_some_and(|hp| hp > 0. && arrows as f32 >= hp * 1.5 + 12.)
+            && Self::bow_covers(s, arrows)
     }
 
     // A stone axe satisfies the survival gear plan and the ordinary
@@ -1583,7 +1588,17 @@ impl Endgame {
         }
         // Recheck the pass when the two-second order ends. A longer
         // cooldown can miss the remainder of an unobstructed flyby.
-        let cooldown = if Self::bow_reserve(s, head.health) && s.hurt_time == 0 {
+        // V161 spent four seconds between productive two-second orders
+        // during open flight. After targeting all ten towers, a full
+        // quiver can afford another ordinary pass at order expiry. This
+        // only adjusts the recheck time. A reappearing crystal preempts
+        // the next draw, and the full reserve still governs risky passes.
+        let repeat_flight = ordinary && !outside && matches!(s.dragon_phase, Some(0..=2))
+            && self.shots.len() >= 10 && s.tick >= self.wait_for_arrow
+            && arrows >= 64 && head.health.is_some_and(|hp| hp > 0. && arrows as f32 >= hp * 0.75 + 20.)
+            && Self::bow_covers(s, arrows) && s.health >= 18. && s.food >= 16
+            && s.damage_taken == 0. && !s.entities.iter().any(|e| Self::incoming_fireball(s, e));
+        let cooldown = if (Self::bow_reserve(s, head.health) || repeat_flight) && s.hurt_time == 0 {
             40
         } else {
             64
@@ -4860,6 +4875,39 @@ mod tests {
         s.entities.pop();
         w.set(s.feet().down(),"air");
         assert!(policy.volley(&s,&w,&plan).is_none());
+    }
+
+    #[test]
+    fn ordinary_flight_rechecks_after_two_seconds_only_with_safe_surplus() {
+        for case in ["flight", "strafe", "approach", "landing", "scarce", "worn", "hurt",
+                     "hungry", "unseen", "pending", "crystal"] {
+            let (mut s, w, plan) = ordinary_perch();
+            s.pos = Vec3::new(-10.5, 64., -8.5);
+            s.entities[0].pos = Vec3::new(8., 81., -12.);
+            s.entities[0].health = Some(189.);
+            s.dragon_phase = Some(0);
+            let mut policy = Endgame::default();
+            for id in 0..10 { policy.shots.insert(id.to_string(), 1); }
+            match case {
+                "strafe" => s.dragon_phase = Some(1),
+                "approach" => s.dragon_phase = Some(2),
+                "landing" => s.dragon_phase = Some(3),
+                "scarce" => s.inventory[4] = Some(Item::new("arrow", 160)),
+                "worn" => s.inventory[3].as_mut().unwrap().max_damage = 10,
+                "hurt" => s.hurt_time = 1,
+                "hungry" => s.food = 15,
+                "unseen" => { policy.shots.remove("9"); }
+                "pending" => policy.wait_for_arrow = s.tick + 10,
+                _ => {}
+            }
+            assert!(policy.volley(&s, &w, &plan).is_some(), "{case}");
+            s.tick += 39;
+            assert!(policy.volley(&s, &w, &plan).is_none());
+            s.tick += 1;
+            if case == "crystal" { s.entities.push(mob("end_crystal", 500)); }
+            assert_eq!(policy.volley(&s, &w, &plan).is_some(),
+                       matches!(case, "flight" | "strafe" | "approach"), "{case}");
+        }
     }
 
     #[test]
