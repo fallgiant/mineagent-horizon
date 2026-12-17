@@ -165,29 +165,96 @@ pub(super) fn piglin_exposure(s: &Snapshot, to: BlockPos) -> bool {
     near_piglin(s, to, true)
 }
 
-fn near_piglin(s: &Snapshot, to: BlockPos, segment: bool) -> bool {
-    s.entities.iter().any(|e| {
-        if !e.alive
-            || e.is_player
-            || !e.pos.is_finite()
-            || !matches!(e.short_kind(), "piglin" | "piglin_brute")
-            || crate::progression::neutral_piglin(s, e)
-        {
-            return false;
-        }
-        let leg = to.bottom_center().sub(s.pos);
-        let t = (e.pos.sub(s.pos).dot(leg) / leg.length_sqr().max(0.001)).clamp(0., 1.);
-        let gap = e.pos.distance_sqr(if segment {
-            s.pos.add(leg.scale(t))
-        } else {
-            to.bottom_center()
-        });
-        gap < 12. * 12. && gap + 1. < e.pos.distance_sqr(s.pos)
+// The survival controller interrupts at 16 blocks. Leave four more for
+// movement during a walk and project observed motion by up to two blocks.
+// A patrol turning towards the route should invalidate it before aggro.
+const STANDOFF: f64 = 20.;
+
+fn patrol(s: &Snapshot) -> impl Iterator<Item = &crate::snapshot::EntityInfo> {
+    s.entities.iter().filter(|e| {
+        e.alive
+            && !e.is_player
+            && e.pos.is_finite()
+            && e.health.is_none_or(|h| h > 0.)
+            && matches!(e.short_kind(), "piglin" | "piglin_brute")
+            && !crate::progression::neutral_piglin(s, e)
     })
+}
+
+fn near_piglin(s: &Snapshot, to: BlockPos, segment: bool) -> bool {
+    let leg = to.bottom_center().sub(s.pos);
+    patrol(s).any(|e| {
+        let v = e.vel.horizontal();
+        let projected = if v.is_finite() {
+            e.pos.add(v.normalize().scale((v.length() * 12.).min(2.)))
+        } else {
+            e.pos
+        };
+        [e.pos, projected].into_iter().any(|pos| {
+            let t = if segment {
+                (pos.sub(s.pos).dot(leg) / leg.length_sqr().max(0.001)).clamp(0., 1.)
+            } else {
+                1.
+            };
+            let gap = pos.distance_sqr(s.pos.add(leg.scale(t)));
+            gap < STANDOFF * STANDOFF && gap + 0.01 < pos.distance_sqr(s.pos)
+        })
+    })
+}
+
+// A cliff or inside corner can leave the player trapped as a patrol moves.
+// Require a reversible level run back and a separate way onward, including
+// right-angle turns. The normal route validator checks the approach itself.
+fn open_turn(s: &Snapshot, w: &dyn BlockView, q: BlockPos) -> bool {
+    let arrival = q.bottom_center().sub(s.pos);
+    let mut back = false;
+    let mut onward = false;
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let end = q.offset(2 * x, 0, 2 * z);
+        if near_piglin(s, end, false)
+            || !(1..=2).all(|n| {
+                let p = q.offset(n * x, 0, n * z);
+                dry(w, p)
+                    && !near_piglin(s, p, false)
+                    && w.block(p.down()).is_some_and(|b| b.full())
+                    && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .all(|(dx, dz)| {
+                            (-1..=1).all(|dy| {
+                                w.block(p.offset(dx, dy, dz)).is_some_and(|b| {
+                                    !b.is_lava() && !matches!(b.id.as_str(), "fire" | "soul_fire")
+                                })
+                            })
+                        })
+            })
+        {
+            continue;
+        }
+        if arrival.x * f64::from(x) + arrival.z * f64::from(z) < -0.5 {
+            back = true;
+        } else {
+            onward = true;
+        }
+        if back && onward {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     checked_leg(s, w, p, false, |route| {
+        let Some(dest) = route.moves.iter().take(18).last().map(|m| m.to) else {
+            return false;
+        };
+        if piglin_exposure(s, dest)
+            || (patrol(s).any(|e| {
+                let gap = e.pos.distance_sqr(dest.bottom_center());
+                gap < 26. * 26. && e.pos.distance_sqr(s.pos) >= 16. * 16.
+            }) && !open_turn(s, w, dest))
+        {
+            return false;
+        }
         route
             .moves
             .iter()
@@ -223,10 +290,18 @@ impl Endgame {
         for cue in landmarks(s, w, self.nether_bearing).into_iter().take(2) {
             let d = cue.center().sub(s.pos);
             let mut options = Vec::new();
-            for k in [0, 1, -1, 2, -2] {
-                let (z, x) =
-                    (d.z.atan2(d.x) + f64::from(k) * std::f64::consts::FRAC_PI_6).sin_cos();
-                for r in [16., 10., 6.] {
+            let blocked = piglin_exposure(s, cue);
+            // Cardinal tangents matter when the fortress cue is off-axis.
+            // Permit a sideways leg even if it initially costs distance.
+            let mut angles: Vec<_> = [0, 1, -1, 2, -2]
+                .map(|k| d.z.atan2(d.x) + f64::from(k) * std::f64::consts::FRAC_PI_6)
+                .into();
+            if blocked {
+                angles.extend((0..16).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8));
+            }
+            for angle in angles {
+                let (z, x) = angle.sin_cos();
+                for r in [if blocked { 13. } else { 16. }, 10., 6.] {
                     let col = f.offset((x * r).round() as i32, 0, (z * r).round() as i32);
                     for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] {
                         let q = col.offset(0, y, 0);
@@ -240,8 +315,18 @@ impl Endgame {
                         }
                         let progress =
                             f.center().distance(cue.center()) - q.center().distance(cue.center());
-                        if progress > 2. {
-                            let score = progress - 0.5 * f64::from(y.abs());
+                        if progress > 2. || (blocked && progress > -0.65 * r) {
+                            let mut score = progress - 0.5 * f64::from(y.abs());
+                            if blocked {
+                                let margin = patrol(s)
+                                    .map(|e| e.pos.distance(q.bottom_center()))
+                                    .fold(26., f64::min)
+                                    - STANDOFF;
+                                score += 0.65 * r + margin * 0.8;
+                                if self.survey_origin.is_some_and(|o| o.dist_sqr(q) <= 36) {
+                                    continue;
+                                }
+                            }
                             options.push((score, q));
                         }
                         break;
@@ -249,6 +334,7 @@ impl Endgame {
                 }
             }
             options.sort_by(|a, b| b.0.total_cmp(&a.0));
+            options.dedup_by_key(|(_, p)| *p);
             // Reserve a check for shorter legs around fire or a ravine.
             let mut attempts = [0; 3];
             for (_, q) in options {
@@ -348,6 +434,72 @@ mod tests {
         assert!(outbound_leg(&s, &w, BlockPos::new(-14, 64, 0)).is_some());
         let (dest, _) = Endgame::default().surface_leg(&s, &w, None).unwrap();
         assert!(dest.x <= 0);
+    }
+
+    fn guard(pos: Vec3) -> EntityInfo {
+        EntityInfo {
+            kind: "minecraft:piglin".into(),
+            alive: true,
+            hostile: true,
+            pos,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn moving_patrol_reserves_reaction_room_outside_escape_radius() {
+        let (mut s, w) = valley();
+        s.entities.push(guard(Vec3::new(0.5, 64., 26.5)));
+        let p = BlockPos::new(0, 64, 5);
+        assert!(outbound_leg(&s, &w, p).is_some());
+        s.entities[0].vel = Vec3::new(0., 0., -0.2);
+        assert!(piglin_exposure(&s, p));
+        assert!(outbound_leg(&s, &w, p).is_none());
+        s.entities[0].vel = Vec3::ZERO;
+        assert!(outbound_leg(&s, &w, BlockPos::new(0, 64, 10)).is_none());
+    }
+
+    #[test]
+    fn patrol_corner_needs_room_to_turn_and_reverse() {
+        let (s, mut w) = valley();
+        let q = s.feet().offset(6, 0, 0);
+        w.ground = 0;
+        for dx in -6..=0 {
+            w.set(q.offset(dx, -1, 0), "netherrack");
+        }
+        assert!(!open_turn(&s, &w, q));
+        for dz in 1..=2 {
+            w.set(q.offset(0, -1, dz), "netherrack");
+        }
+        assert!(open_turn(&s, &w, q));
+        w.set(q.offset(1, 0, 2), "fire");
+        assert!(!open_turn(&s, &w, q));
+        w.set(q.offset(1, 0, 2), "air");
+        w.set(q.offset(-2, -1, 0), "air");
+        assert!(!open_turn(&s, &w, q));
+    }
+
+    #[test]
+    fn fortress_can_turn_sideways_then_advance_around_both_patrol_flanks() {
+        for side in [-1, 1] {
+            let (mut s, mut w) = valley();
+            deck(&mut w);
+            s.entities.push(guard(Vec3::new(0.5, 64., 21.5)));
+            for z in -20..=20 {
+                for y in 64..=67 {
+                    w.set(BlockPos::new(-side * 3, y, z), "blackstone");
+                }
+            }
+            let mut policy = Endgame::default();
+            let bend = step(&mut policy, &s, &w);
+            assert!(side * bend.x >= 9 && !piglin_exposure(&s, bend), "{bend:?}");
+            s.pos = bend.bottom_center();
+            let onward = step(&mut policy, &s, &w);
+            assert!(
+                onward.z > bend.z && !piglin_exposure(&s, onward),
+                "{bend:?} -> {onward:?}"
+            );
+        }
     }
 
     fn deck(w: &mut GridWorld) {
