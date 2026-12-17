@@ -4142,7 +4142,7 @@ impl Brain {
         }
         // Tree scouting resolves and pins its walk before the navigator
         // starts. Apply the same jump policy to that search and execution.
-        let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
+        let mut sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
         let can_jump = surface_walk.is_none() && sprint && self.extra.settings.allow_parkour
             && self.extra.settings.max_fall >= 1 && stage.b("allowParkour") != Some(false)
             && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
@@ -4158,6 +4158,16 @@ impl Brain {
             let wood_only = fresh_scout && stage.b("explore") != Some(false)
                 && !ids.is_empty()
                 && ids.iter().all(|id| id.ends_with("_log") || id.ends_with("_stem"));
+            // An empty-handed scout can spend its entire hunger bar
+            // sprinting between blank surveys before finding a single tree.
+            // Keep direct approaches and the initial search fast, then
+            // conserve the sprint reserve for emergencies and actual prey.
+            let conserve = wood_only && strategy == "change_bearing"
+                && stage.s("goal") == Some("credits") && s.integrated
+                && next.i("nearbyMatches") == Some(0)
+                && s.inventory.iter().flatten().all(|i| i.count == 0)
+                && (s.food < 20 || c.surface_surveys.iter().any(|&(p,_)| p != origin));
+            sprint &= !conserve;
             let downhill = wood_only && strategy == "change_bearing"
                 && highland_timber(w, origin, &c.surface_surveys);
             if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
@@ -4170,8 +4180,11 @@ impl Brain {
                 c.remember_surface(last.to, s.tick);
                 surface_walk = Some(moves);
                 strategy = "leave_timber_pocket";
-            } else if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
+            } else if let Some((mut moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
                 if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill) {
+                if conserve {
+                    for step in &mut moves { step.sprint = false; }
+                }
                 let end = moves.last().unwrap().to;
                 goal = Goal::Block(end);
                 surface_walk = Some(moves);
@@ -4892,14 +4905,15 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
     best.map(|(_,m)| m)
 }
 
-// Bare bands of rock frequently divide snowfields. Carry the downhill
+// Bare bands of rock divide snowfields and terracotta plateaus. Carry the downhill
 // preference across those handoffs only while a nearby survey still
-// observes a frozen surface, never through a mine or a distant excursion.
+// observes barren highland ground, never through a mine or a distant excursion.
 fn highland_timber(w: &dyn BlockView, origin: BlockPos, recent: &VecDeque<(BlockPos, u64)>) -> bool {
-    let frozen = |p: BlockPos| [p, p.down()].into_iter().any(|q| w.block(q)
-        .is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block" | "ice" | "packed_ice" | "blue_ice")));
-    origin.y >= 96 && !buried(w, origin) && (frozen(origin)
-        || recent.iter().rev().any(|&(p, _)| p != origin && p.dist_sqr(origin) <= 24*24 && frozen(p)))
+    let highland = |p: BlockPos| [p, p.down()].into_iter().any(|q| w.block(q)
+        .is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block" | "ice" | "packed_ice" | "blue_ice" | "terracotta")
+            || b.id.ends_with("_terracotta") && !b.id.ends_with("_glazed_terracotta")));
+    origin.y >= 96 && !buried(w, origin) && (highland(origin)
+        || recent.iter().rev().any(|&(p, _)| p != origin && p.dist_sqr(origin) <= 24*24 && highland(p)))
 }
 
 // Resolve exact dry stances, never a partial path into another layer.
@@ -11036,6 +11050,43 @@ mod tests {
                 b.nav.stop();
                 b.nav_task = None;
             }
+        }
+    }
+
+    #[test]
+    fn barren_timber_scout_walks_down_badlands_before_exhausting_hunger() {
+        for (ground, hunger, prior, stocked, walk) in [
+            ("terracotta",20,true,false,true),
+            ("orange_terracotta",14,false,false,true),
+            ("brown_terracotta",20,false,false,false),
+            ("terracotta",14,true,true,false),
+        ] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.food = hunger;
+            s.pos.y = 113.;
+            if stocked { s.inventory[0] = Some(Item::new("cooked_beef",1)); }
+            let here = s.feet();
+            w.ground = here.y;
+            w.set(here.down(),ground);
+            for x in -25..=-2 {
+                for z in -25..=25 {
+                    w.set(here.offset(x,-1,z),"air");
+                    w.set(here.offset(x,-2,z),ground);
+                }
+            }
+            let stage = goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            if prior { c.remember_surface(here.offset(12,0,0),s.tick); }
+            let hint = Json::obj().with("kind","scout").with("nearbyMatches",0)
+                .with("lookFor",vec!["oak_log","spruce_log","warped_stem"]);
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_eq!(c.last.s("strategy"),Some("change_bearing"),"{}",c.last);
+            assert_eq!(b.nav.settings.allow_sprint,!walk,"{ground} {prior}");
+            assert_eq!(b.nav.moves.last().unwrap().to.y,here.y-1);
+            assert!(b.nav.moves.iter().all(|m| (!walk || !m.sprint) && m.place.is_none()
+                && m.breaks.is_empty() && m.to.y >= m.from.y-1));
         }
     }
 
