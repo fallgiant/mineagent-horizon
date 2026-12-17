@@ -71,6 +71,47 @@ pub(super) fn sand_shelf(
     search(s, w, span, recent, false, true, None)
 }
 
+// Keep longer memory only for observed empty timber surveys. The short
+// surface history also includes proposed goals and expires in 30 seconds,
+// enough to forget the far side of a small ridge while crossing it.
+#[derive(Default)]
+pub(super) struct Timber {
+    pub(super) empty: VecDeque<(BlockPos, u64)>,
+}
+
+const TIMBER_TICKS: u64 = 2400;
+impl Timber {
+    pub(super) fn clustered(&mut self, s: &Snapshot, p: BlockPos) -> bool {
+        self.empty
+            .retain(|&(q, t)| s.tick >= t && s.tick - t < TIMBER_TICKS && p != q);
+        if self.empty.len() >= 32 {
+            self.empty.pop_front();
+        }
+        self.empty.push_back((p, s.tick));
+        // A normal sequence of long strides needs no extra local search.
+        self.empty
+            .iter()
+            .filter(|&&(q, _)| q.y.abs_diff(p.y) <= 5 && horizontal_dist_sqr(q, p) <= 144)
+            .take(4)
+            .count()
+            == 4
+    }
+
+    pub(super) fn outlet(&self, s: &Snapshot, w: &dyn BlockView, span: f64) -> Option<Vec<Move>> {
+        if !s.integrated
+            || s.creative
+            || s.vehicle_id.is_some()
+            || s.health < 10.
+            || s.hurt_time != 0
+            || s.damage_taken > 0.
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        {
+            return None;
+        }
+        search(s, w, span, &self.empty, true, true, None)
+    }
+}
+
 // The ordinary bearing search can reject every distant survey waypoint on
 // a ridge. Take a short, reversible route on loaded ground, preferring
 // lower terrain in the highlands. Never infer that a nearby mob is sealed.
@@ -200,7 +241,8 @@ fn search(
     avoid: Option<BlockPos>,
 ) -> Option<Vec<Move>> {
     let start = crate::forage::survey_feet(s,w);
-    let descending = wood && start.y >= 96;
+    let descending = wood && (start.y >= 96 || widen && start.y >= 72);
+    let memory = if wood && widen { TIMBER_TICKS } else { 600 };
     let sand = wood && quiet_bank(s);
     let dry = |p: BlockPos| {
         return_path::surface_safe(s, w, p)
@@ -281,7 +323,7 @@ fn search(
                     && w.block(to.up().up())
                         .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
                     && !recent.iter().any(|&(p, t)| {
-                        s.tick >= t && s.tick - t < 600 && horizontal_dist_sqr(p, to) <= 4
+                        s.tick >= t && s.tick - t < memory && horizontal_dist_sqr(p, to) <= 4
                     })
                 {
                     let height = i64::from(to.y - start.y);
@@ -289,7 +331,7 @@ fn search(
                     let novelty = if widen {
                         recent
                             .iter()
-                            .filter(|&&(_, t)| s.tick >= t && s.tick - t < 600)
+                            .filter(|&&(_, t)| s.tick >= t && s.tick - t < memory)
                             .map(|&(p, _)| horizontal_dist_sqr(p, to).min(64))
                             .min()
                             .unwrap_or(0)
@@ -842,6 +884,93 @@ mod tests {
             }
         }
         Sim::new(w, start.bottom_center())
+    }
+
+    #[test]
+    fn empty_timber_history_distinguishes_progress_retries_and_expired_loops() {
+        let mut memory = Timber::default();
+        let mut s = Sim::new(GridWorld::flat(), Vec3::new(0.5, 85., 0.5)).snapshot();
+        let p = s.feet();
+        for i in 0..48 {
+            s.tick += 20;
+            assert!(!memory.clustered(&s, p.offset(-16 * i, 0, 0)));
+        }
+        assert_eq!(memory.empty.len(), 32);
+        s.tick += TIMBER_TICKS;
+        for _ in 0..8 {
+            assert!(!memory.clustered(&s, p));
+        }
+        assert!(!memory.clustered(&s, p.offset(3, 0, 1)));
+        s.tick += 650;
+        assert!(!memory.clustered(&s, p.offset(4, 1, 2)));
+        assert!(memory.clustered(&s, p.offset(5, 1, 3)));
+        s.tick += TIMBER_TICKS;
+        assert!(!memory.clustered(&s, p));
+    }
+
+    #[test]
+    fn empty_timber_scout_leaves_a_rock_loop_on_a_reversible_lower_shoulder() {
+        // Observed height relative to -4, then supported gravel thickness.
+        // Dry walking stays on stone. Rotate the gravel boundary and slope.
+        let rows = [
+            ("666666655555544", "000000033200000"),
+            ("666666655555544", "000000433300000"),
+            ("666666655555444", "002100433300000"),
+            ("666666655555444", "022210033200000"),
+            ("666666655554444", "012221033000000"),
+            ("666666555544443", "002222233000000"),
+            ("666665554444433", "002221221000000"),
+            ("666665544444333", "001221100000000"),
+            ("665555443333333", "000011000000000"),
+            ("555554433333332", "000000000000000"),
+            ("555544432222222", "000000000000000"),
+            ("544444322222221", "000000000000000"),
+            ("444443221111111", "000000000000000"),
+            ("444333221111111", "000000000000000"),
+            ("333333221111100", "000000000000000"),
+        ];
+        for (dx, dz) in DIRECTIONS {
+            let p = BlockPos::new(0, 85, 0);
+            let at = |x: i32, y: i32, z: i32| p.offset(x * dx - z * dz, y, z * dx + x * dz);
+            let mut w = GridWorld::flat();
+            for (z, (heights, depths)) in rows.into_iter().enumerate() {
+                for (x, (h, d)) in heights.bytes().zip(depths.bytes()).enumerate() {
+                    let floor = i32::from(h - b'0') - 5;
+                    for n in 0..=5 {
+                        w.set(
+                            at(x as i32 - 7, floor - n, z as i32 - 7),
+                            if n < i32::from(d - b'0') {
+                                "gravel"
+                            } else {
+                                "stone"
+                            },
+                        );
+                    }
+                }
+            }
+            let mut s = Sim::new(w.clone(), p.bottom_center()).snapshot();
+            s.integrated = true;
+            let mut history = Timber::default();
+            for q in [at(5, 1, -5), at(3, 1, -4), at(5, 0, -2)] {
+                history.clustered(&s, q);
+            }
+            s.tick = 900;
+            assert!(history.clustered(&s, p));
+            let moves = history.outlet(&s, &w, 16.).unwrap();
+            let end = moves.last().unwrap().to;
+            assert!(
+                end.y <= p.y - 2 && horizontal_dist_sqr(end, p) >= 25,
+                "{end:?}"
+            );
+            assert!(
+                moves.len() <= 9
+                    && moves
+                        .iter()
+                        .all(|m| !m.sprint && retain_timber_step(&s, &w, m))
+            );
+            w.set(moves[0].to.down(), "lava");
+            assert!(!retain_timber_step(&s, &w, &moves[0]));
+        }
     }
 
     #[test]

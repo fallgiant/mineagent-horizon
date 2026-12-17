@@ -327,6 +327,7 @@ pub(super) struct Campaign {
     ore_mouth: Option<BlockPos>,
     wet_probe: Option<(BlockPos, u64)>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
+    timber_history: forage_exit::Timber,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
     /// Where repeated stone scouts started and how many have failed within a
@@ -612,6 +613,7 @@ impl Campaign {
         self.departure = Default::default();
         self.return_for_handles = false;
         self.surface_surveys.clear();
+        self.timber_history = Default::default();
         self.search_origin = None;
         self.survey_pending = None;
         self.lake_recovery = Default::default();
@@ -1017,6 +1019,7 @@ impl Brain {
             ore_mouth: None,
             wet_probe: None,
             surface_surveys: VecDeque::new(),
+            timber_history: Default::default(),
             last_survey: None,
             stationary_surveys: 0,
             stone_loop: None,
@@ -4221,8 +4224,14 @@ impl Brain {
             sprint &= !conserve;
             let downhill = wood_only && strategy == "change_bearing"
                 && highland_timber(w, origin, &c.surface_surveys);
+            let pocket = wood_only && strategy == "change_bearing"
+                && stage.s("goal")==Some("credits") && s.integrated && s.on_ground
+                && next.i("nearbyMatches")==Some(0) && origin.y>=48 && !buried(w,origin)
+                && c.timber_history.clustered(s,origin);
+            let recent = if pocket { &c.timber_history.empty } else { &c.surface_surveys };
             if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
-                && let Some(moves) = forage_exit::ridge_route(s, w, span, &c.surface_surveys)
+                && let Some(moves) = (if pocket { c.timber_history.outlet(s, w, span) }
+                    else { forage_exit::ridge_route(s, w, span, recent) })
                 && let Some(last) = moves.last()
             {
                 // Retry a verified short exit before repeating the same long
@@ -4231,8 +4240,8 @@ impl Brain {
                 c.remember_surface(last.to, s.tick);
                 surface_walk = Some(moves);
                 strategy = "leave_timber_pocket";
-            } else if let Some((mut moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
-                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill) {
+            } else if let Some((mut moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, recent,
+                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill || pocket && origin.y >= 72) {
                 if conserve {
                     for step in &mut moves { step.sprint = false; }
                 }
@@ -4245,6 +4254,16 @@ impl Brain {
                     c.survey_pending = Some(end);
                     strategy = "change_bearing";
                 }
+            } else if pocket && c.stationary_surveys == 0 && let Some(moves) = c.timber_history.outlet(s,w,span)
+                && let Some(last) = moves.last()
+            {
+                // The ordinary long walk failed. Try a reversible outlet
+                // before climbing another step back into the same survey.
+                goal = Goal::Block(last.to);
+                c.remember_surface(last.to,s.tick);
+                surface_walk = Some(moves);
+                strategy = "leave_timber_pocket";
+                sprint = false;
             } else if allow_break && stage.b("freshWorld") == Some(true)
                 && next.s("kind") == Some("scout") && ids.contains(&"stone")
                 && self.nav_task.is_none() && self.mission.is_none()
