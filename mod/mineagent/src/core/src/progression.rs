@@ -671,6 +671,25 @@ impl<'a> Survey<'a> {
                     && (self.stock.get(&normalize(&boards)).copied().unwrap_or(0) + r.result_count)
                         .saturating_mul(workshop::burn_ticks(&boards).unwrap_or(0)) / 200 > ticks / 200
                 {
+                    // One log and a lone board pay for seven smelts. Request
+                    // both conversions in one inventory session only when
+                    // the complete load needs them, keeping a spare log and
+                    // two handles. Mixed wood still gets a fresh fuel check.
+                    let held = self.stock.get(&normalize(&boards)).copied().unwrap_or(0);
+                    if self.fast_start && input == "raw_iron" && n == 8 && held <= 1
+                        && self.count("planks") == held && s.count("stick") >= 2
+                        && self.stock.get(&normalize(log)).copied().unwrap_or(0) >= 3
+                        && r.id == normalize(&boards) && r.result_count == 4 && r.fits_2x2()
+                        && r.ingredients[0].iter().all(|id| short(id) == log
+                            || !self.stock.contains_key(&normalize(id)))
+                    {
+                        let args = Json::obj().with("item", normalize(&boards))
+                            .with("recipeId", r.id.as_str()).with("count", 8)
+                            .with("autoCraftingTable", false);
+                        return gain("craft", "Prepare both fuel batches in the inventory grid.",
+                            "crafting.craft", args, &boards, s.count(&boards) + 8)
+                            .with("recipe", r.id.as_str());
+                    }
                     return self.craft(&boards, false);
                 }
             }
@@ -5920,6 +5939,38 @@ mod tests {
         s.recipes = vec![recipe("furnace",1,&["cobblestone";8],3,3)].into();
         let a = mining("dragon").with("surveyLakes",true).with("freshWorld",true).with("fastStart",true);
         (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn eight_iron_batches_two_log_conversions_only_when_both_are_funded_and_needed() {
+        let (mut s, w, _) = full_iron_load();
+        s.inventory[5] = Some(Item::new("oak_planks", 1));
+        s.inventory[10] = Some(Item::new("oak_log", 6));
+        s.recipes = vec![recipe("oak_planks", 4, &["oak_log"], 1, 1)].into();
+        let prep = |s: &Snapshot, count| {
+            let mut survey = Survey::new(s, &w);
+            survey.fast_start = true;
+            survey.survey_lakes = true;
+            survey.smelt("raw_iron", "iron_ingot", count)
+        };
+        let job = prep(&s, 8);
+        let args = job.get("arguments").unwrap();
+        assert_eq!(args.s("recipeId"), Some("minecraft:oak_planks"));
+        assert_eq!(args.i("count"), Some(8));
+        assert_eq!(args.b("autoCraftingTable"), Some(false));
+        assert_eq!(job.get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(9));
+        assert_eq!(prep(&s, 7).get("arguments").unwrap().i("count"), Some(4));
+        for (slot, id, n) in [(5,"oak_planks",2), (5,"birch_planks",1),
+            (9,"stick",1), (10,"oak_log",2)] {
+            let mut single = s.clone();
+            single.inventory[slot] = Some(Item::new(id, n));
+            assert_eq!(prep(&single, 8).get("arguments").unwrap().i("count"), Some(4), "{id}");
+        }
+        s.inventory[5] = Some(Item::new("oak_planks", 9));
+        s.inventory[10] = Some(Item::new("oak_log", 4));
+        let load = prep(&s, 8);
+        assert_eq!(load.s("tool"), Some("furnace.smelt"));
+        assert_eq!(load.get("arguments").unwrap().s("fuel"), Some("minecraft:oak_planks"));
     }
 
     #[test]

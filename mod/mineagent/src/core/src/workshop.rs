@@ -1692,7 +1692,14 @@ impl CraftJob {
             return Step::Wait;
         }
         if (self.phase == "awaiting_collection" || self.phase == "awaiting_recipe_result") && self.since() < 10 {
-            return Step::Wait;
+            // A pinned recipe fixes the output per request. Only advance
+            // early on an exact receipt and a fully cleared crafting grid.
+            let collected = self.phase == "awaiting_collection" && self.pinned_recipe.is_some()
+                && gained > 0 && self.attempts.checked_mul(recipe.result_count) == Some(gained)
+                && menu.carried.is_none() && menu.container == (if in_table { 10 } else { 9 })
+                && menu.slots.get(..menu.container + 36).is_some()
+                && menu.slots[..if in_table { 10 } else { 5 }].iter().all(Option::is_none);
+            if !collected { return Step::Wait; }
         }
         if !can_craft(&recipe, &available(s)) {
             return self.wrap_up(s, ledger, Some(&format!("missing_ingredients: {item}")));
@@ -2629,6 +2636,48 @@ pub(crate) mod tests {
         }
         m.slots[9] = Some(Item::new("minecraft:red_poplar_leaves", 1));
         assert!(manual_recipe(&m, &r).is_none());
+    }
+
+    #[test]
+    fn pinned_board_batch_advances_only_after_a_complete_first_receipt() {
+        let mut b = Bench::new();
+        b.sim.give(0, "minecraft:oak_log", 6);
+        b.sim.give(1, "minecraft:oak_planks", 1);
+        let args = Json::obj().with("item", "oak_planks").with("count", 8)
+            .with("recipeId", "minecraft:oak_planks").with("autoCraftingTable", false);
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", args.clone()).unwrap();
+        let (ok, result) = b.run(&mut ws, 9);
+        assert!(ok, "{result}");
+        let s = b.snapshot();
+        assert_eq!(s.count("oak_planks"), 9);
+        assert_eq!(s.count("oak_log"), 4);
+        assert!(s.menu.is_none());
+
+        let mut ledger = Ledger::default();
+        for mode in ["missing", "partial", "cursor", "grid", "truncated"] {
+            let mut job = CraftJob::start(&s, &b.sim.world, &args).unwrap();
+            job.attempts = 1;
+            job.enter("awaiting_collection");
+            let mut pending = s.clone();
+            let mut menu = MenuView { kind: "inventory".into(), container: 9,
+                slots: vec![None; 46], ..Default::default() };
+            match mode {
+                "missing" => {}
+                "partial" => pending.inventory[1] = Some(Item::new("oak_planks", 11)),
+                _ => {
+                    pending.inventory[1] = Some(Item::new("oak_planks", 13));
+                    let log = Some(Item::new("oak_log", 1));
+                    match mode {
+                        "cursor" => menu.carried = log,
+                        "truncated" => menu.slots.truncate(4),
+                        _ => menu.slots[1] = log,
+                    }
+                }
+            }
+            pending.menu = Some(menu);
+            assert!(matches!(job.tick(&pending, &b.sim.world, &mut ledger), Step::Wait), "{mode}");
+        }
     }
 
     #[test]
