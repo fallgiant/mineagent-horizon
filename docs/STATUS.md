@@ -22,9 +22,15 @@ Keep qualifying games at normal speed. On this build the local server and client
 These trials used supplied items or resumed worlds. None counts toward the fresh streak.
 
 * In the [return and triangulation trial](results/dec17/return-eye-v142.jsonl), the bot crossed back from the Nether in 7.60 seconds, crafted 14 eyes and kept 12 after two throws. It committed to the target at 42.55 seconds. After cancellation the independent location check matched both horizontal coordinates exactly. The trial ended before travel to the stronghold.
-* In a longer supplied trial on build `6e547977aa9f`, the server confirmed arrival above the stronghold at 399.25 seconds. Two throws gave zero horizontal prediction error. The bot stopped aboard a boat with 13 eyes, 5.11 blocks from the start in the horizontal plane. No room entry was tested.
+* In a [longer supplied trial](results/dec18/return-eye-v145.jsonl) on build `6e547977aa9f`, the server confirmed arrival above the stronghold at 399.25 seconds. Two throws gave zero horizontal prediction error. The bot stopped aboard a boat with 13 eyes, 5.11 blocks from the start in the horizontal plane. No room entry was tested.
 * In the [supplied dragon trial](results/dragon/v140-supplied-win-gap.jsonl), the bot reached credits in 118.41 seconds. A gap in observations prevents certification of the cycle timing.
 * The first replay of world 35 climbed out through sandstone by 99.81 seconds. The subsequent surface search still encountered repeated route failures.
+
+Replay either return trial with `python3 -B tools/qa/return_eye_lab.py --audit PATH`. The longer run included a 548.63-block acacia boat crossing in 70.89 seconds. It lost its first boat.
+
+## December 18 inventory recovery
+
+World 33 ended after 3,203 seconds with no empty slots. A skeleton at 10.21 blocks prevented safe sorting. On a diagnostic replay with build `ec9c2b34b659`, the bot evaded the skeleton, made space and resumed smelting by 29.83 seconds. The inventory showed two free slots, 192 cobblestone and the diamond pickaxe. This replay verifies recovery from the saved situation only.
 
 ## December 17 fresh survival trials
 
