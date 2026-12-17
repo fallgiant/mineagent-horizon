@@ -318,6 +318,24 @@ mod tests {
             let meal = step(&scarce);
             assert_eq!(meal.get("arguments").and_then(|j| j.i("count")), Some(1), "{meal}");
         }
+        let mut loaded = s.clone();
+        loaded.inventory[10] = Some(Item::new("oak_planks", 2));
+        let mut pick = Item::new("iron_pickaxe", 1);
+        pick.max_damage = 250;
+        pick.damage = 148;
+        loaded.inventory[16] = Some(pick);
+        let meals = step(&loaded);
+        assert_eq!(meals.get("arguments").and_then(|j| j.i("count")), Some(2), "{meals}");
+        for mode in ["worn", "unknown", "ore", "absent"] {
+            let mut other = loaded.clone();
+            match mode {
+                "worn" => other.inventory[16].as_mut().unwrap().damage = 155,
+                "unknown" => other.inventory[16].as_mut().unwrap().max_damage = 0,
+                "ore" => other.inventory[17] = Some(Item::new("raw_iron", 1)),
+                _ => other.inventory[16] = None,
+            }
+            assert_ne!(step(&other).b("portalMeal"), Some(true), "{mode}");
+        }
         s.entities.push(EntityInfo {
             hostile: true,
             alive: true,

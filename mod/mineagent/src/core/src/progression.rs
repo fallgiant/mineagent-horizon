@@ -1579,6 +1579,12 @@ impl<'a> Survey<'a> {
         // A cold furnace consumes the entire last fuel item. Prefer coal
         // or charcoal, or use a single stack of spare boards while keeping
         // two replacement handles. Never burn tools, sticks or the table.
+        // The loaded diamond pick already covers the entire shaft and
+        // return. An independent iron pick can cover incidental surface
+        // work instead of reserving the last two planks for handles.
+        let spare_pick = surface_probe && ore == 0 && s.count("crafting_table") > 0
+            && s.inventory.iter().take(36).flatten().any(|it| it.short()=="iron_pickaxe"
+                && it.count==1 && it.durability_left().is_some_and(|left|left>=96));
         let fuel = self.stock.iter().filter_map(|(id, &n)| {
             let capacity = match short(id) {
                 "coal" | "charcoal" if n > 0 => 8,
@@ -1589,7 +1595,7 @@ impl<'a> Survey<'a> {
                     }
                     let other_pair = self.stock.iter().any(|(other, &m)|
                         other != id && other.ends_with("_planks") && m >= 2);
-                    let reserve = 2 * u32::from(stock("stick") < 2 && !other_pair);
+                    let reserve = 2 * u32::from(stock("stick") < 2 && !other_pair && !spare_pick);
                     (n.saturating_sub(reserve) * 3 / 2).min(8)
                 },
                 _ => 0,
