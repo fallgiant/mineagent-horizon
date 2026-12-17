@@ -1356,7 +1356,8 @@ impl Run {
             if age < 4 {
                 return Some(pause());
             }
-            match receipt.act {
+            let action = receipt.act;
+            match action {
                 Act::Place(p, _, "water_bucket") => self.water = Some(p),
                 Act::Place(p, _, id)
                     if id == self.plug
@@ -1373,7 +1374,7 @@ impl Run {
                 }
                 _ => {}
             }
-            if !matches!(receipt.act, Act::Scoop(_, false)) {
+            if !matches!(action, Act::Scoop(_, false)) {
                 self.advance(s);
             } else {
                 self.progress = s.tick;
