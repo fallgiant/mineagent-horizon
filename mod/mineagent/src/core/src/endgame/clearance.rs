@@ -11,6 +11,8 @@ pub(super) struct Clearance {
     active: Option<Cut>,
     spent: bool,
     opened: Option<Cut>,
+    shift: Option<BlockPos>,
+    shifted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +25,7 @@ struct Cut {
     until: u64,
     // Never recut replacements or a cell originally observed as air.
     remaining: [bool; 2],
+    canopy: Option<BlockPos>,
 }
 
 fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -78,8 +81,78 @@ fn sealed(w: &dyn BlockView, from: BlockPos) -> bool {
     true
 }
 
+// A floating frame can be flush against a crimson canopy above a lava
+// ocean. Keep the bottom wart block as a stair. Only trim the two cells
+// over it if a same-level ledge and onward footing are both reachable.
+// The return jump needs three cells of clearance over the lower footing.
+fn aperture(w: &dyn BlockView, p: BlockPos) -> bool {
+    (0..3).all(|y| {
+        w.block(p.offset(0, y, 0))
+            .is_some_and(|b| b.id == "nether_portal")
+    }) && w.block(p.down()).is_some_and(|b| b.id == "obsidian")
+        && safe(w, p)
+}
+
+fn canopy(w: &dyn BlockView, gate: BlockPos, from: BlockPos, s: &Snapshot) -> Option<Cut> {
+    if gate.dist_sqr(from) > 1 || gate.y != from.y || !aperture(w, gate) || !aperture(w, from) {
+        return None;
+    }
+    for (dx, dz) in DIRS {
+        let wall = from.offset(dx, 1, dz);
+        let remaining = [wall.up(), wall].map(|p| !clear(w, p));
+        if !remaining.contains(&true) {
+            continue;
+        }
+        for sign in [1, -1] {
+            let ledge = wall.offset(dz * sign, -1, dx * sign);
+            let exit = ledge.offset(dx, 0, dz);
+            let cut = Cut {
+                from,
+                gate,
+                wall,
+                exit,
+                health: s.health,
+                until: s.tick + 160,
+                remaining,
+                canopy: Some(ledge),
+            };
+            if cut.canopy_valid(w, ledge) {
+                return Some(cut);
+            }
+        }
+    }
+    None
+}
+
 impl Cut {
+    fn canopy_valid(&self, w: &dyn BlockView, ledge: BlockPos) -> bool {
+        aperture(w, self.from)
+            && aperture(w, self.gate)
+            && w.block(self.wall.down())
+                .is_some_and(|b| b.id == "nether_wart_block")
+            && safe(w, self.wall)
+            && [ledge, self.exit]
+                .into_iter()
+                .all(|p| dry(w, p) && safe(w, p))
+            && clear(w, ledge.up().up())
+            && [self.wall.up(), self.wall]
+                .into_iter()
+                .enumerate()
+                .all(|(i, p)| {
+                    clear(w, p)
+                        || (self.remaining[i]
+                            && w.block(p)
+                                .is_some_and(|b| b.id == "nether_wart_block" && b.breakable()))
+                })
+    }
+
     fn valid(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if let Some(ledge) = self.canopy {
+            return self.from == s.feet()
+                && s.tick <= self.until
+                && s.health >= self.health
+                && self.canopy_valid(w, ledge);
+        }
         self.from == s.feet()
             && s.tick <= self.until
             && s.health >= self.health
@@ -131,6 +204,12 @@ impl Clearance {
         }
     }
     pub(super) fn exit(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if let Some(q) = self.shift.take() {
+            if q.dist_sqr(s.feet()) == 1 && aperture(w, s.feet()) && aperture(w, q) {
+                return nether_leg(s, w, q, true);
+            }
+            return None;
+        }
         let cut = self.opened.take()?;
         if !cut.valid(s, w) {
             return None;
@@ -204,30 +283,48 @@ impl Endgame {
             if state.spent || s.tick.abs_diff(tick) > 3 || from != s.feet() || !sealed(w, from) {
                 return None;
             }
-            let c = DIRS.into_iter().find_map(|(x, z)| {
-                let near = from.offset(x, 0, z);
-                let wall = if dry(w, near) {
-                    near.offset(x, 0, z)
-                } else {
-                    near
-                };
-                let exit = wall.offset(x, 0, z);
-                let remaining = [wall.up(), wall].map(|p| !clear(w, p));
-                let cut = Cut {
-                    from,
-                    gate,
-                    wall,
-                    exit,
-                    health: s.health,
-                    until: s.tick + 60,
-                    remaining,
-                };
-                (remaining.contains(&true)
-                    && cut.valid(s, w)
-                    && dry(w, exit.offset(x, 0, z))
-                    && safe(w, exit.offset(x, 0, z)))
-                .then_some(cut)
-            })?;
+            let c = DIRS
+                .into_iter()
+                .find_map(|(x, z)| {
+                    let near = from.offset(x, 0, z);
+                    let wall = if dry(w, near) {
+                        near.offset(x, 0, z)
+                    } else {
+                        near
+                    };
+                    let exit = wall.offset(x, 0, z);
+                    let remaining = [wall.up(), wall].map(|p| !clear(w, p));
+                    let cut = Cut {
+                        from,
+                        gate,
+                        wall,
+                        exit,
+                        health: s.health,
+                        until: s.tick + 60,
+                        remaining,
+                        canopy: None,
+                    };
+                    (remaining.contains(&true)
+                        && cut.valid(s, w)
+                        && dry(w, exit.offset(x, 0, z))
+                        && safe(w, exit.offset(x, 0, z)))
+                    .then_some(cut)
+                })
+                .or_else(|| canopy(w, gate, from, s));
+            let Some(c) = c else {
+                // Shift inside the same frame before cutting. Never step
+                // out over air and never repeat an unsuccessful handoff.
+                if !state.shifted && aperture(w, from) {
+                    let q = DIRS
+                        .into_iter()
+                        .map(|(x, z)| from.offset(x, 0, z))
+                        .find(|q| canopy(w, gate, *q, s).is_some())?;
+                    state.shifted = true;
+                    state.shift = Some(q);
+                    return Some(Controls::idle());
+                }
+                return None;
+            };
             state.spent = true;
             c
         };
@@ -307,6 +404,104 @@ mod tests {
                 .with("allowBreak", true),
             wall,
         )
+    }
+
+    fn overhang(
+        dx: i32,
+        dz: i32,
+    ) -> (
+        Endgame,
+        Snapshot,
+        GridWorld,
+        Json,
+        BlockPos,
+        BlockPos,
+        BlockPos,
+    ) {
+        let (e, s, _, a, _) = pocket();
+        let mut w = GridWorld::flat();
+        let f = s.feet();
+        let at =
+            |side: i32, y: i32, out: i32| f.offset(-dz * side + dx * out, y, dx * side + dz * out);
+        // Rotated local crop. Portal ends at side 1, the three-deep
+        // ledge is tucked around its obsidian upright at side 2.
+        for i in -4..=4 {
+            for j in -4..=4 {
+                for h in -4..=-1 {
+                    w.set(at(i, h, j), "air");
+                }
+            }
+        }
+        for x in -1..=2 {
+            for h in -1..=3 {
+                w.set(
+                    at(x, h, 0),
+                    if (0..=1).contains(&x) && (0..=2).contains(&h) {
+                        "nether_portal"
+                    } else {
+                        "obsidian"
+                    },
+                );
+            }
+        }
+        for i in 0..=1 {
+            for j in 1..=2 {
+                for h in 0..=2 {
+                    w.set(at(i, h, j), "nether_wart_block");
+                }
+            }
+        }
+        for j in 1..=3 {
+            w.set(at(2, -1, j), "nether_wart_block");
+        }
+        (e, s, w, a, at(1, 0, 0), at(1, 1, 1), at(2, 0, 2))
+    }
+
+    #[test]
+    fn floating_aperture_shifts_then_keeps_the_step_and_return_clearance() {
+        for (dx, dz) in DIRS {
+            let (mut e, mut s, mut w, a, side, wall, exit) = overhang(dx, dz);
+            assert!(!e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+            let (_, shift) = e.clearance.exit(&s, &w).expect("shift within frame");
+            assert_eq!(shift.i("x"), Some(side.x as i64));
+            assert_eq!(shift.i("z"), Some(side.z as i64));
+            s.pos = side.bottom_center();
+            e.clearance.probe(&s);
+            for p in [wall.up(), wall] {
+                s.crosshair = Some(Crosshair::Block {
+                    pos: p,
+                    face: [-dx, 0, -dz],
+                });
+                assert!(e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+                w.set(p, "air");
+            }
+            assert!(!e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+            let (_, args) = e
+                .clearance
+                .exit(&s, &w)
+                .expect("checked step, landing and exit");
+            assert_eq!(args.i("x"), Some(exit.x as i64));
+            assert_eq!(args.i("z"), Some(exit.z as i64));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert_eq!(w.block(wall.down()).unwrap().id, "nether_wart_block");
+        }
+    }
+
+    #[test]
+    fn no_canopy_trim_without_supported_landing_and_clean_return() {
+        for case in 0..5 {
+            let (mut e, s, mut w, a, _, wall, exit) = overhang(0, 1);
+            match case {
+                0 => w.set(exit.down(), "air"),
+                1 => w.set(wall.down(), "lava"),
+                2 => w.set(exit.offset(0, 2, -1), "stone"),
+                3 => w.set(wall, "crimson_stem"),
+                _ => w.set(exit.offset(1, 0, 0), "fire"),
+            }
+            assert!(e.clearance_tick(&s, &w, &a).is_none(), "{case}");
+            assert!(e.clearance.exit(&s, &w).is_none());
+        }
     }
 
     #[test]
