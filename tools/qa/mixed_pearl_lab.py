@@ -37,6 +37,8 @@ class Evidence:
         self.spent = self.hunted = 0
         self.pending = self.spawn = self.hit = self.enemy = None
         self.receipts = []
+        self.paid_ticks, self.receipt_ticks = [], []
+        self.pickup_tick = None
         self.totals = Counter()
         self.last = row
         check(self.merchant and not row["enemy"] and row["gold"] == 3 and not row["loot"]
@@ -70,11 +72,13 @@ class Evidence:
                 check(self.hit is not None and self.spent == 1 and not self.hunted
                       and delta == {"ender_pearl": 1}, ("Unattributed reward", delta))
                 self.hunted = 1
+                self.pickup_tick = tick
             else:
                 check(tick - self.pending >= 80 and len(delta) == 1
                       and ("ender_pearl" not in delta or 2 <= delta["ender_pearl"] <= 4),
                       ("Invalid appraisal", delta))
                 self.receipts.append(dict(delta))
+                self.receipt_ticks.append(tick)
                 self.pending = None
             self.totals = loot
         used = 3 - r["gold"]
@@ -85,6 +89,7 @@ class Evidence:
                 check(self.hit is not None and not r["enemy"] and self.hit < tick,
                       "Paid again before the hunt ended")
             self.spent, self.pending = used, tick
+            self.paid_ticks.append(tick)
         self.last = r
 
     def score(self, kills, ground, require_pearl):
@@ -96,7 +101,11 @@ class Evidence:
         return dict(case="mixed", hunt="pickup" if self.hunted else "rng_miss",
                     huntedPearls=self.hunted, trades=self.receipts,
                     tradedPearls=self.totals["ender_pearl"] - self.hunted,
-                    spawnTick=self.spawn, hitTick=self.hit, merchant=self.merchant)
+                    spawnTick=self.spawn, hitTick=self.hit, pickupTick=self.pickup_tick,
+                    receiptToHitTicks=self.hit - self.receipt_ticks[0],
+                    pickupToTradeTicks=None if self.pickup_tick is None else self.paid_ticks[1] - self.pickup_tick,
+                    appraisalTicks=[b - a for a, b in zip(self.paid_ticks, self.receipt_ticks)],
+                    merchant=self.merchant)
 
 
 class Mixed(Barter):

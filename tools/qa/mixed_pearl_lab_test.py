@@ -38,6 +38,15 @@ class MixedTests(unittest.TestCase):
         self.assertEqual((got["huntedPearls"],got["tradedPearls"]),(1,5))
         self.assertEqual(got["trades"],[{"ender_pearl":3},{"leather":4},{"ender_pearl":2}])
 
+    def test_immediate_repayment_preserves_timing_and_attribution(self):
+        rows=trace()
+        rows[35]["gold"]=0  # reward and next debit observed together
+        got=score(rows)
+        self.assertEqual(got["appraisalTicks"], [130,120,130])
+        self.assertEqual(got["receiptToHitTicks"], 40)
+        self.assertEqual(got["pickupToTradeTicks"], 10)
+        self.assertIsNone(score(trace(0))["pickupToTradeTicks"])
+
     def test_rng_miss_is_not_a_pickup(self):
         self.assertEqual(score(trace(0))["hunt"],"rng_miss")
         with self.assertRaisesRegex(RuntimeError,"RNG miss"):
