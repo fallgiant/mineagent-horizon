@@ -9,6 +9,8 @@ mod ignition_replay;
 #[cfg(test)]
 #[path = "shore_replay.rs"]
 mod shore_replay;
+#[path = "dune.rs"]
+mod dune;
 #[path = "vertical.rs"]
 mod vertical;
 #[path = "detour.rs"]
@@ -316,6 +318,7 @@ pub(super) struct Campaign {
     /// Where repeated stone scouts started and how many have failed within a
     /// short walk of it. See `STONE_LOOP_LIMIT`.
     stone_loop: Option<(BlockPos, u32)>,
+    dune_stair: Vec<BlockPos>,
     trunk_attempt: Option<BlockPos>,
     dimension: String,
 }
@@ -894,6 +897,7 @@ impl Brain {
             last_survey: None,
             stationary_surveys: 0,
             stone_loop: None,
+            dune_stair: Vec::new(),
             trunk_attempt: None,
             dimension: s.dimension.clone(),
         };
@@ -1129,6 +1133,13 @@ impl Brain {
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if c.last.b("duneStair") == Some(true) {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        if m.kind == crate::path::MoveKind::Descend {
+                            !dune::valid(w,m)
+                        } else {
+                            return_path::surface_step(s,w,m.from,m.to,m.kind).is_none()
+                        })
                 } else if c.last.s("strategy") == Some("rejoin_lake_probe")
                     || (c.last.s("strategy") == Some("leave_stone_stair") && c.trail.from_surface_probe()) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
@@ -1333,7 +1344,11 @@ impl Brain {
             let long_return = c.last.s("strategy") == Some("leave_stone_stair")
                 && c.last.b("surfaceWalk") == Some(true)
                 && self.nav.moves.len() > 24;
-            let timeout = if long_return || c.last.s("strategy") == Some("revisit_iron") {
+            let timeout = if c.last.b("duneStair") == Some(true) {
+                // One fixed budget for the planned top-down cuts; normal
+                // stuck/replan detection still applies throughout.
+                12000 + self.nav.moves.iter().map(|m| m.breaks.len() as u64).sum::<u64>() * 1250
+            } else if long_return || c.last.s("strategy") == Some("revisit_iron") {
                 12000 + 300 * self.nav.moves.len().min(96) as u64
             } else { 12000 };
             let stalled = c.travel.stalled(s, self.nav.replans)
@@ -2890,9 +2905,19 @@ impl Brain {
             c.revisit.remember(s, w);
         }
         let mut gravel_lift = false;
+        if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if fresh_scout && ids.contains(&"stone") && c.stationary_surveys < 2
+            && next.i("nearbyMatches").unwrap_or(0)==0 && c.stair_exit.is_none()
+            && let Some(moves) = dune::route(s,w,stage,c.heading)
+        {
+            c.dune_stair=std::iter::once(origin).chain(moves.iter().map(|m|m.to)).collect();
+            c.last.set("duneStair",true);
+            goal=Goal::Block(moves.last().unwrap().to);
+            strategy="stone_stair";
+            surface_walk=Some(moves);
         } else if fresh_scout && stage.s("goal") == Some("credits")
             && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
             && (origin.y < 48 || buried(w, origin))
@@ -3016,7 +3041,15 @@ impl Brain {
             // Surfacing on a lower riverbank does not cross the saved Y.
             // Retire that marker only for a verified dry surface walk,
             // never on missing chunk data or a merely higher landing.
-            if seek_bank && fresh_scout && c.stationary_surveys >= 2
+            if exit.is_some_and(|p|c.dune_stair.first()==Some(&p))
+                && c.stationary_surveys<2
+                && let Some(moves)=dune::back(s,w,&c.dune_stair)
+            {
+                c.last.set("duneStair",true);
+                goal=Goal::Block(moves.last().unwrap().to);
+                surface_walk=Some(moves);
+                strategy="leave_stone_stair";
+            } else if seek_bank && fresh_scout && c.stationary_surveys >= 2
                 && stage.b("explore") != Some(false)
                 && exit.is_none_or(|mouth| w.block(mouth.down()).is_some_and(|b| b.is_air())
                     && (2..=7).all(|y| w.block(origin.offset(0,y,0)).is_some_and(|b| b.is_air())))
@@ -3585,7 +3618,7 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !gravel_lift && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_break: allow_break && !gravel_lift && (!precision || stair || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: sprint && !gravel_lift && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
