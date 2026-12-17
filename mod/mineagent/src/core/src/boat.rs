@@ -1436,16 +1436,23 @@ impl Boat {
                 ((crossing || receding) && e.pos.distance(pos) <= 0.45 * dt as f64)
                     .then(|| side.scale(lateral.signum() * 0.95))
             });
-            if offshore(e.pos, r.anchor, axis)
+            let straight = offshore(e.pos, r.anchor, axis);
+            if (straight || shift.is_some())
                 && fetch_lane(w, r.anchor, axis)
                 && !hazard(s, r.anchor.add(axis.scale(2.5)))
             {
-                let shift = shift.filter(|v| {
-                    side_lane(w, r.anchor, axis, *v)
-                        && !hazard(s, r.anchor.add(*v))
-                        && !hazard(s, r.anchor.add(*v).add(axis.scale(2.5)))
+                // A raised bank beside the landing can clip the outer
+                // strip. Keep the full player width and retreat checks,
+                // but also try an inner intercept for the same moving ID.
+                let shift = shift.and_then(|wide| {
+                    [wide, wide.normalize().scale(0.65)].into_iter().find(|v| {
+                        offshore(e.pos, r.anchor.add(*v), axis)
+                            && side_lane(w, r.anchor, axis, *v)
+                            && !hazard(s, r.anchor.add(*v))
+                            && !hazard(s, r.anchor.add(*v).add(axis.scale(2.5)))
+                    })
                 });
-                if age >= 10 || shift.is_some() {
+                if (straight && age >= 10) || shift.is_some() {
                     r.fetch = Some(Fetch {
                         started: s.tick,
                         axis,
@@ -3446,6 +3453,46 @@ mod tests {
                     let f = b.recovery.fetch.unwrap();
                     assert!(f.shift.x * sign as f64 > 0.9 && !f.returning);
                     assert_eq!(f.started, s.tick);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_recovery_uses_inner_strip_along_a_raised_bank() {
+        for sign in [-1, 1] {
+            for blocked in [false, true] {
+                let (mut b, mut s, mut w) = offshore_fixture();
+                // Mirrored bank geometry. The normal 0.95 offset clips
+                // the second column on land. The first is dry sand with
+                // litter, followed by a one-deep lip and deeper water.
+                let home = Vec3::new(0.5 + sign as f64 * 0.416, 64., 40.42);
+                s.pos = home;
+                b.recovery.anchor = home;
+                b.recovery.last_hull = Some(home.sub(Vec3::new(0., 0.48, 1.27)));
+                w.set(BlockPos::new(sign * 2, 64, 40), "grass_block");
+                w.set(BlockPos::new(sign, 64, 40), "leaf_litter");
+                w.set(BlockPos::new(sign, 63, 40), "sand");
+                w.set(BlockPos::new(sign, 62, 40), "stone");
+                if blocked {
+                    w.set(BlockPos::new(sign, 63, 38), "bubble_column");
+                }
+                let axis = Vec3::new(0., 0., -1.);
+                assert!(!side_lane(&w, home, axis, Vec3::new(sign as f64 * 0.95, 0., 0.)));
+                s.tick -= 2;
+                b.recovery.item_tick = Some(s.tick - 1);
+                b.recovery.nearby_item = Some((48, home.add(Vec3::new(sign as f64 * 0.73, -0.3, -2.1))));
+                s.entities[0].pos = home.add(Vec3::new(sign as f64 * 0.797, -0.397, -2.207));
+                assert!(!offshore(s.entities[0].pos, home, axis));
+                let c = b.tick(&s, &w).unwrap();
+                assert!(!c.attack_click && !c.use_click && b.last_recovery.is_none());
+                if blocked {
+                    assert!(b.recovery.fetch.is_none());
+                } else {
+                    let f = b.recovery.fetch.unwrap();
+                    assert!((f.shift.x * sign as f64 - 0.65).abs() < 0.001);
+                    assert!(side_lane(&w, home, axis, f.shift));
+                    assert!(offshore(s.entities[0].pos, home.add(f.shift), axis));
                 }
             }
         }
