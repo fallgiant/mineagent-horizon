@@ -1,6 +1,10 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-f1ce8b689e07` with bridge SHA-256 `56d91ef4dafb05e292c77fd9f07e4db302b9153768cfacec1196045f3673d457`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-740ee9c44d23` with bridge SHA-256 `5f8ce7b15cf5f36202167a1c4c34c4bb722513d091abf486337b9a05b70f28f9`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+
+Build 164 comes from `00b16f4`. Its 1,770 Rust and 999 Python tests passed. The replay of the stranded riverbank save left the bank after a single dirt cut and moved over 60 blocks within 94 seconds. It was a resumed game. The fresh streak remains unverified.
+
+The [supplied End fallback trial](results/dragon/v161-supplied-fallback-timeout.jsonl) on build 161 exhausted its bed budget, cleared all ten observed crystal caps and timed out at 1,200 seconds with the dragon at 94.75 health. This is separate from the earlier successful supplied bed trial.
 
 ## Completion requires three consecutive unassisted wins
 
