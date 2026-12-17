@@ -86,6 +86,22 @@ impl Survey {
         if self.empty_banks.len() < 5 || !self.near_bank(goal) {
             return false;
         }
+        // On small islands the only dry strip may be shorter than eight
+        // blocks. Require three complete repeats of the same pair of empty
+        // survey cells, and only reject another request for the same strip.
+        if self.empty_banks.len() >= 7 {
+            let mut history = self.empty_banks.iter().rev().map(|&(_, p)| p);
+            if let (Some(a), Some(b)) = (history.next(), history.next()) {
+                if origin == a
+                    && goal == b
+                    && (16..64).contains(&horizontal_dist_sqr(a, b))
+                    && a.y.abs_diff(b.y) <= 3
+                    && history.take(5).eq([a, b, a, b, a])
+                {
+                    return true;
+                }
+            }
+        }
         // Two returns, each separated by at least eight blocks of travel.
         // One ordinary out-and-back, a flat contour or steady short steps
         // cannot establish a loop.
@@ -315,6 +331,23 @@ mod tests {
             assert!(!s.boxed(q, q.offset(-4, 0, 0)));
         }
         assert_eq!(s.empty_banks.len(), 12);
+    }
+
+    #[test]
+    fn narrow_island_refuses_a_fourth_identical_crossing_but_accepts_a_new_outlet() {
+        for (dx, dz) in [(5, 0), (0, -5), (-4, 0), (0, 7)] {
+            let mut survey = Survey::default();
+            let a = at(0, 0);
+            let b = at(dx, dz);
+            for (i, p) in [a, b, a, b, a, b, a].into_iter().enumerate() {
+                survey.sample(50 * i as u64, p, true);
+                assert_eq!(survey.boxed(p, if p == a { b } else { a }), i == 6);
+            }
+            assert!(!survey.boxed(a, b.offset(1, 0, 1)));
+            assert!(!survey.boxed(a, b.up()));
+            survey.sample(355, b, false);
+            assert!(!survey.boxed(a, b));
+        }
     }
 
     #[test]
