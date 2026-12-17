@@ -20,6 +20,8 @@ pub(super) struct Doors {
     crossing: Option<(BlockPos, BlockPos, u64)>,
     arrival: Option<(BlockPos, BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
+    // First successful exit and timestamp of a completed round trip.
+    passages: std::collections::VecDeque<(BlockPos, BlockPos, Option<u64>)>,
 }
 
 fn property<'a>(state: &'a str, key: &str) -> Option<&'a str> {
@@ -106,6 +108,30 @@ fn buttons(w: &dyn BlockView, door: BlockPos, x: i32, z: i32) -> Option<BlockPos
 }
 
 impl Doors {
+    fn crossed(&mut self, p: BlockPos, exit: BlockPos, tick: u64) {
+        if let Some((_, first, returned)) = self.passages.iter_mut().find(|e| e.0 == p) {
+            if *first != exit {
+                *returned = Some(tick);
+            }
+        } else {
+            if self.passages.len() == 16 {
+                self.passages.pop_front();
+            }
+            self.passages.push_back((p, exit, None));
+        }
+    }
+
+    // Avoid volunteering for a second tour of a visited wing. A return
+    // through the same door from inside, or operating it directly at the
+    // threshold while retracing a route, remains possible.
+    fn toured(&self, p: BlockPos, from: BlockPos, tick: u64) -> bool {
+        self.passages.iter().any(|&(door, first, returned)| {
+            door == p
+                && returned.and_then(|t| tick.checked_sub(t)).is_some_and(|dt| dt < 1200)
+                && (first.x - p.x) * (from.x - p.x) + (first.z - p.z) * (from.z - p.z) < 0
+        })
+    }
+
     fn pause(&mut self, p: BlockPos, tick: u64) {
         self.attempt = None;
         self.forget(p);
@@ -370,6 +396,7 @@ impl Doors {
                 let Some(b)=w.block(p) else {continue;};
                 let iron=b.id=="iron_door";
                 if !(iron || b.id=="oak_door") || f.dist_sqr(p)<=4
+                    || iron && self.toured(p,f,s.tick)
                     || self.recent.iter().any(|(q,_)|*q==p)
                     || self.alignment.is_some_and(|(q,t)|q==p && s.tick.saturating_sub(t)<120)
                     || !footing(w,p.down()) || !w.block(p.up()).is_some_and(|h|h.id==b.id)
@@ -441,6 +468,7 @@ impl Doors {
                     let Some(lower) = w.block(door) else { continue; };
                     let iron = lower.id == "iron_door";
                     if !(iron || lower.id == "oak_door")
+                        || iron && self.toured(door,f,s.tick)
                         || self.recent.iter().any(|(q,_)| *q == door)
                         || self.alignment.is_some_and(|(p,t)| p==door && s.tick.saturating_sub(t)<120)
                         || !footing(w, door.down())
@@ -512,6 +540,7 @@ impl Endgame {
         if f==exit {
             self.doors.crossing=None;
             self.doors.pause(p,s.tick);
+            self.doors.crossed(p,exit,s.tick);
             self.doors.arrival=Some((p,exit,s.tick));
             return None;
         }
@@ -774,6 +803,36 @@ mod tests {
         policy.doors.crossing=Some((p,exit,s.tick));
         w.set(exit.down(),"lava");
         assert!(policy.door_crossing(&s,&w).is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_round_trip_defers_a_second_approach_to_the_same_wing() {
+        let (mut s, mut w, p) = corridor("iron");
+        let mut policy = Endgame::default();
+        let jamb = p.offset(0, 1, 1);
+        w.set(jamb, "stone_bricks");
+        w.set(jamb.offset(-1,0,0),"stone_button[face=wall,facing=west,powered=false]");
+        w.set(jamb.offset(1,0,0),"stone_button[face=wall,facing=east,powered=false]");
+        for i in -5..=5 { w.set(p.offset(i,-1,0), "stone_bricks"); }
+        let outside = p.offset(-5,0,0);
+        let inside = p.offset(5,0,0);
+        let exit = p.offset(1,0,0);
+        door(&mut w, p, "iron", true);
+        for to in [exit, p.offset(-1,0,0)] {
+            policy.doors.crossing = Some((p,to,s.tick));
+            assert!(!policy.doors.toured(p,outside,s.tick));
+            s.pos = to.bottom_center();
+            assert!(policy.door_crossing(&s,&w).is_none());
+            s.tick += 500;
+        }
+        door(&mut w, p, "iron", false);
+        assert!(policy.doors.toured(p,outside,s.tick));
+        assert!(!policy.doors.toured(p,inside,s.tick));
+        s.pos = outside.bottom_center();
+        assert!(policy.doors.next(&s,&w).is_none());
+        assert!(policy.doors.approach(&s,&w).is_none());
+        s.tick += 700;
+        assert!(policy.doors.approach(&s,&w).is_some());
     }
 
     #[test]
