@@ -67,6 +67,32 @@ def fan_evidence(turn):
     return turn,[*rows,lit,last],changes,events,"fan"
 
 
+def grade_evidence(turn):
+    _,(start,live,lit,last),changes,events = evidence(turn)
+    cells = fixture(turn)
+    for p,name in (lab.GRADE|lab.WITNESSES).items():
+        cells[lab.at(turn,*p)] = name
+    lab.validate_start(turn,cells,"grade")
+    start.update(lab.read_scene(turn,cells,"grade"))
+    grade = lab.grade_plan(turn)
+    plan = dict(kind="speedcast",base=list(lab.at(turn,0,-1,0)),
+                observedAt=list(lab.at(turn,1,0,-1)),gradeRear=grade)
+    rows = [start]
+    for i,p in enumerate(lab.GRADE):
+        trace = dict(status="gradingRear",confirmedCuts=i,gradeRear=grade[i:])
+        swing = dict(start,tick=14+20*i,seconds=.2+i,action="edge.grade",gradeSwing=list(lab.at(turn,*p)),
+                     compactEdgeTrace=trace,phase="speedcasting",plan=plan)
+        swing.update(lab.read_scene(turn,cells,"grade"))
+        del cells[lab.at(turn,*p)]
+        receipt = dict(swing,tick=25+20*i,seconds=.75+i,action="game.get_state",gradeSwing=None)
+        receipt.update(lab.read_scene(turn,cells,"grade"))
+        rows.extend([swing,receipt])
+    rows.append(dict(receipt,tick=50,seconds=2.,compactEdgeTrace=dict(status="active")))
+    for r in (live,lit):
+        r.update(plan=plan,gradeSoil=["air","air"],protectedCells=22)
+    return turn,[*rows,live,lit,last],changes,events,"grade"
+
+
 class EdgeCast(unittest.TestCase):
     def irregular(self, turn, case):
         cells = fixture(turn)
@@ -174,6 +200,37 @@ class EdgeCast(unittest.TestCase):
                 args[2].clear()
             with self.subTest(fault=fault), self.assertRaises(RuntimeError):
                 lab.verify(*args)
+
+    def test_paired_grade_before_water_in_every_rotation(self):
+        for turn in range(4):
+            proof = lab.verify(*grade_evidence(turn))
+            self.assertEqual(proof["cutTicks"],[25,45])
+            self.assertEqual(proof["compactStartTick"],50)
+            self.assertEqual(proof["protectedCells"],22)
+            self.assertEqual(proof["arrival"],[0,66,0])
+
+    def test_reject_early_pour_collateral_swing_and_unconfirmed_handoff(self):
+        for index,change in [(0,dict(gradeSoil=["air","air"])),(1,dict(gradeSwing=[9,9,9])),
+                             (1,dict(action="game.get_state")), (1,dict(gradeSoil=["air","air"])),
+                             (2,dict(water=[[1,2,3]])), (2,dict(lava=[])), (3,dict(pos=[0,0,0])),
+                             (3,dict(compactEdgeTrace=dict(confirmedCuts=2))),(3,dict(gradeSwing=None)),
+                             (4,dict(gradeSoil=["dirt","air"])), (4,dict(items=dict(lab.KIT,lava_bucket=1))),
+                             (5,dict(compactEdgeTrace=None)), (6,dict(plan=dict(kind="speedcast",compactEdge=True))),
+                             (7,dict(protectedCells=21)),(8,dict(dim=lab.stair.OVER))]:
+            args = grade_evidence(1)
+            args[1][index].update(change)
+            with self.subTest(index=index,change=change), self.assertRaises(RuntimeError):
+                lab.verify(*args)
+
+    def test_grade_protects_all_adjacent_witnesses_and_footing(self):
+        cells = fixture(0)
+        for p,name in (lab.GRADE|lab.WITNESSES).items():
+            cells[lab.at(0,*p)] = name
+        for p in [*lab.WITNESSES,(1,-1,-2),(2,-1,-1),(-1,-1,-3)]:
+            changed = dict(cells)
+            del changed[lab.at(0,*p)]
+            with self.assertRaisesRegex(RuntimeError,"Collateral"):
+                lab.read_scene(0,changed,"grade")
 
     def test_no_discount_without_exhausted_stock_and_water_contact(self):
         for turn in range(4):

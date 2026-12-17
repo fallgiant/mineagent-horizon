@@ -4,6 +4,7 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 420 -- python3 -B -u tools/qa/edge_cast_lab.py VERSION --turn 0
 Use --case salvage or --case deep for a nine-donor pool or a buried second source.
 Use --case fan to block both side walks and require oblique donor pickups.
+Use --case grade to require two rear soil cuts before the first pour.
 Use --turn all for four sequential fresh worlds (increase the outer deadline to 1680s).
 """
 import argparse
@@ -32,7 +33,11 @@ KIT = dict(iron_pickaxe=1, iron_shovel=1, stone_axe=1, shield=1, iron_chestplate
            water_bucket=1, bucket=1, flint_and_steel=1, cobblestone=12, dirt=2)
 FORBIDDEN = ("obsidian", "diamond", "diamond_pickaxe", "netherite_pickaxe", "fire_charge")
 POLICY = dict(stair.POLICY, seconds=240, speedcast=True)
-CASES = ("standard", "salvage", "deep", "fan")
+CASES = ("standard", "salvage", "deep", "fan", "grade")
+GRADE = {(0,0,-2):"grass_block", (2,0,-2):"coarse_dirt"}
+# Outside the working strip, directly behind each cut and on each flank.
+WITNESSES = {(0,0,-4):"grass_block", (2,0,-4):"coarse_dirt",
+             (-2,0,-2):"coarse_dirt", (5,0,-2):"grass_block"}
 STOPS = ((-1,0,3), (4,0,3))
 
 
@@ -82,12 +87,24 @@ def validate_start(turn, cells, case="standard"):
             for y in range(-2, 7):
                 p = at(turn, x, y, z)
                 want = "lava" if p in sources else "stone" if y < 0 else "air"
+                if case=="grade":
+                    want = GRADE.get((x,y,z),WITNESSES.get((x,y,z),want))
                 if case=="fan" and (x,y,z) in STOPS:
                     want = "stone"
                 check(cells.get(p, "air") == want, ("Contaminated shoreline", p, want, cells.get(p)))
 
 
-def check_plan(plan):
+def grade_plan(turn):
+    return [dict(zip(("x","y","z"),at(turn,*p)),expected=name) for p,name in GRADE.items()]
+
+
+def check_plan(plan, case="standard", turn=0):
+    if case=="grade":
+        check(plan.get("kind")=="speedcast" and plan.get("gradeRear")==grade_plan(turn)
+              and tuple(plan.get("base",()))==at(turn,0,-1,0)
+              and tuple(plan.get("observedAt",()))==at(turn,1,0,-1),
+              ("Expected exact two-cut plan on the original bank",plan))
+        return
     check(plan.get("kind") == "speedcast" and plan.get("compactEdge") is True,
           ("Planner did not select edge cast", plan))
 
@@ -105,6 +122,8 @@ def setup(proc, epoch, turn, case="standard"):
         fills.append(((2,-2,0), (2,-2,0), "lava"))
     if case=="fan":
         fills.extend((p,p,"stone") for p in STOPS)
+    if case=="grade":
+        fills.extend((p,p,name) for p,name in (GRADE|WITNESSES).items())
     for a, b, block in fills:
         field.cmd(f"fill {field.xyz(box(turn, a, b))} {block}")
     start = at(turn, 1, 0, -2)
@@ -123,12 +142,15 @@ def setup(proc, epoch, turn, case="standard"):
     if case=="fan":
         for stop in STOPS:
             field.expect(at(turn,*stop), "stone")
+    if case=="grade":
+        for point,name in (GRADE|WITNESSES).items():
+            field.expect(at(turn,*point),name)
     validate_start(turn, observe(turn), case)
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
     plan = mq.call("agent.progression", **dict(POLICY, goal="dragon", pinnedGather=True))["next"]
     emit("fixture", epoch=epoch, turn=turn, start=start, kit=KIT, policy=POLICY, plan=plan,
          case=case, sources=sorted(pool(turn, case)))
-    check_plan(plan)
+    check_plan(plan,case,turn)
     if case=="fan":
         check_fan_plan(turn,plan)
 
@@ -148,8 +170,15 @@ def read_scene(turn, cells, case="standard"):
     obs = select(cells, "obsidian")
     water = select(cells, "water")
     scaffold = select(cells, "cobblestone") | select(cells, "dirt")
-    return dict(water=sorted(water), cooled=sorted(obs), gate=sorted(aperture),
-                lava=sorted(select(cells, "lava")), scaffold=sorted(scaffold))
+    scene = dict(water=sorted(water), cooled=sorted(obs), gate=sorted(aperture),
+                 lava=sorted(select(cells, "lava")), scaffold=sorted(scaffold))
+    if case=="grade":
+        protected = {**WITNESSES, **{(x,-1,z):"stone" for x in range(-1,5) for z in range(-3,0)}}
+        check(all(cells.get(at(turn,*p))==name for p,name in protected.items()),
+              "Collateral bank damage")
+        scene.update(gradeSoil=[cells.get(at(turn,*p),"air") for p in GRADE],
+                     protectedCells=len(protected))
+    return scene
 
 
 def observed_recovery(prior, row):
@@ -292,6 +321,49 @@ def irregular_receipts(turn, case, frames, lit):
     return dict(pickupSources=receipts, recoveredCenter=salvage, buriedConversion=not salvage)
 
 
+def verify_grade(turn,frames,wet):
+    expected = grade_plan(turn)
+    targets = [list(at(turn,*p)) for p in GRADE]
+    original = list(GRADE.values())
+    check(frames[0].get("gradeSoil")==original and all(r.get("protectedCells")==22 for r in frames),
+          "Missing original soil, adjacent sentinels or continuous floor")
+    swings,cleared = [],[]
+    handoff = None
+    for r in frames:
+        trace = r.get("compactEdgeTrace") or {}
+        check(trace.get("status") not in ("gradeStopped","gradeRejected"), "Abandoned grade")
+        if r.get("action")=="edge.grade":
+            step = trace.get("confirmedCuts")
+            check(type(step) is int and 0<=step<2 and trace.get("status")=="gradingRear"
+                  and trace.get("gradeRear")==expected[step:]
+                  and r.get("gradeSwing")==targets[step]
+                  and r["pos"]==list(at(turn,1,0,-2)), "Unverified or collateral swing")
+            if not swings or swings[-1]!=step:
+                swings.append(step)
+        if handoff is not None:
+            continue
+        check(not r["water"] and not r["cooled"] and not r["gate"] and not r["items"].get("lava_bucket")
+              and r["items"].get("water_bucket")==1, "Pour before both confirmed dry cuts")
+        soil = r["gradeSoil"]
+        # No material changes apart from the next approved cap. A poll
+        # can also see the dry plug immediately after the fresh preview.
+        if len(cleared)<2 and soil==["air"]*(len(cleared)+1)+original[len(cleared)+1:]:
+            check(swings==list(range(len(cleared)+1)), "Cap missing before swing")
+            cleared.append(r["tick"])
+        check(soil==["air"]*len(cleared)+original[len(cleared):], "Unexpected grading change")
+        plug = at(turn,1,-1,0)
+        sources = set(map(tuple,r["lava"]))
+        scaffold = set(map(tuple,r["scaffold"]))
+        check((sources==pool(turn) and not scaffold) or
+              (len(cleared)==2 and scaffold=={plug} and sources==pool(turn)-{plug}),
+              "Changed shoreline during cuts")
+        if len(cleared)==2 and trace.get("status")=="active":
+            handoff = r["tick"]
+    check(swings==[0,1] and handoff is not None and cleared[0]<cleared[1]<=handoff<wet["tick"],
+          "Missing separate soil receipts and live compact transition before water")
+    return dict(graded=expected,cutTicks=cleared,compactStartTick=handoff,protectedCells=22)
+
+
 def verify(turn, rows, changes, events, case="standard"):
     first, last = rows[0], rows[-1]
     check(first["dim"] == stair.OVER and first["pos"] == list(at(turn, 1, 0, -2))
@@ -316,7 +388,7 @@ def verify(turn, rows, changes, events, case="standard"):
     live = [r for r in frames if r["phase"] == "speedcasting"]
     check(live, "No native speedcasting observed")
     for r in live:
-        check_plan(r["plan"])
+        check_plan(r["plan"],case,turn)
         if case=="fan":
             check_fan_plan(turn,r["plan"])
     lit = next((r for r in frames if gate(turn, r)), None)
@@ -341,7 +413,11 @@ def verify(turn, rows, changes, events, case="standard"):
           "Missing water contact, staged frame growth, lava pickup or source depletion")
     check(last["items"].get("water_bucket") == 1 and last["items"].get("bucket") == 1
           and not last["items"].get("lava_bucket"), "Did not recover water and both buckets")
-    receipts = irregular_receipts(turn, case, frames, lit) if case != "standard" else {}
+    receipts = {}
+    if case=="grade":
+        receipts = verify_grade(turn,frames,wet)
+    elif case!="standard":
+        receipts = irregular_receipts(turn,case,frames,lit)
     return dict(turn=turn, case=case, **receipts,
                 ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"],
                 ignitionTicks=lit["tick"]-first["tick"], entryTicks=last["tick"]-first["tick"],
@@ -373,9 +449,13 @@ def trial(proc, epoch, turn, case="standard"):
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row.update(read_scene(turn, observe(turn), case), phase=status["phase"], plan=result.get("next") or {})
+                if case=="grade":
+                    row.update(action=result.get("action"), gradeSwing=(result.get("reply") or {}).get("swing"))
                 if row["phase"] == "speedcasting":
-                    check_plan(row["plan"])
-                if any(row[k] != rows[-1][k] for k in ("water", "cooled", "gate", "lava", "scaffold", "items")):
+                    check_plan(row["plan"],case,turn)
+                if (case=="grade" and (row["gradeSoil"]!=rows[-1]["gradeSoil"]
+                        or row.get("gradeSwing")!=rows[-1].get("gradeSwing"))
+                        or any(row[k] != rows[-1][k] for k in ("water", "cooled", "gate", "lava", "scaffold", "items"))):
                     emit("shore", turn=turn, **row)
             rows.append(row)
             if row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
