@@ -29,3 +29,11 @@ An optimistic replay illustrates the constraint. At each phase-3 request whose r
 The strongest experiment is a higher bed with its foot on the pillar cap and head projecting outward. The same replay at one fixed head one block east of center, three blocks above trial 8's bed layer, gave **236.0** nominal damage across requests 4853, 4864, 4875, 4886, 4902 and 4915 inside six blocks. This is a hypothesis for a separate supplied trial. Verify legal access to the cap's top face, survival cover at the elevated stance, bed receipt and repeatability before using it. The head must be replaceable and inside the border (`crates/horizon-world/src/level/place.rs` lines 377–386). A bed placed before the landing target locks may change the podium height. The dragon can also destroy blocks intersecting its head, neck or body (`mobs/dragon/walls.rs`).
 
 Keep a lower, pillar-covered fallback. Evaluate it separately from raised setups and require the independent boss, inventory, crystal, survival and saved-credits checks for every claimed win.
+
+## V140 supplied iron checkpoint
+
+[The archived attempt](results/dragon/v140-supplied-win-gap.jsonl) reached the Win screen after 118.41 seconds with 20 HP. The save recorded the dragon kill and credits. Five bed hits accounted for 212 damage with healing. The server counted ten crystals and one remaining bed. The input sequence stayed at 36.
+
+**The strict cycle verdict is `observation_gap`.** Between ticks 1340 and 1375 the client lost sight of the dragon during its approach. Five recorded hits preceded any observed perch, but the independent classifier requires tracking gaps of at most eight ticks. This supplied checkpoint cannot count as a fresh-world completion.
+
+The archive retains every fight witness timestamp, including all missing boss readings, with phase, boss ID, health, death animation, bed cells and player height. It omits player identifiers, the live session epoch, detailed navigation, fire cells and auxiliary entity samples. The opening row includes the original file's SHA-256. Replay the strict classification from the repository root with `python3 -B -m unittest discover -s tools/qa -p end_archive_test.py`.
