@@ -1433,17 +1433,19 @@ impl Brain {
     }
 
     fn cast_action(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) {
-        let cut = matches!(tool, "edge.break" | "edge.trim");
+        let cut = matches!(tool, "edge.break" | "edge.trim" | "edge.grade");
         let reply = if cut {
             // Only the internal compact cast can request a one-tick swing.
             // Revalidate after each client frame, including after block updates.
-            if c.speedcast.compact_active() && s.on_ground && !s.in_water && !s.screen_open
+            if s.on_ground && !s.in_water && !s.screen_open
                 && let Some(p) = pos_arg(args)
                 && p != s.feet().down()
                 && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos, .. }) if pos == p)
                 && let Some(expected) = args.s("expected")
                 && w.block(p).is_some_and(|b| b.id == expected)
+                && (if tool == "edge.grade" { c.speedcast.grading(p, expected) } else { c.speedcast.compact_active() })
                 && s.held().is_some_and(|i| match (tool, expected) {
+                    ("edge.grade", "dirt" | "grass_block" | "coarse_dirt") => i.short() == "cobblestone",
                     ("edge.trim", "short_grass" | "fern") => i.short() == "cobblestone",
                     ("edge.break", "dirt") => i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"),
                     ("edge.break", "cobblestone") => matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
@@ -1762,6 +1764,7 @@ impl Brain {
                     if !forage && next.s("kind") == Some("speedcast") && s.millis >= c.cast_after {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
+                        next.set("freshWorld", stage.b("freshWorld") == Some(true));
                         if let Some((tool, args)) = c.speedcast.start(s, w, &next) {
                             self.cast_action(c, s, w, &tool, &args);
                         } else {

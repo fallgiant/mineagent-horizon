@@ -1031,13 +1031,18 @@ fn route(
     // enough scoopable sources and the exact working volume. Only a route
     // to that same rim counts. Recheck the actual cast after arrival.
     rims.sort_by_key(|r| r.0);
+    let mut grade_candidate = None;
     for (_, at, back) in rims {
         if *compact_probes == 0 { stats.capped = true; break; }
         *compact_probes -= 1;
         stats.compact += 1;
         let mut arrival = s.clone();
         arrival.pos = back.bottom_center();
-        if edge::hint(&arrival, w).is_some_and(|h| h.get("observedAt") == Some(&Json::from(at.arr())))
+        let preview = edge::hint(&arrival, w);
+        if preview.is_none() && grade_candidate.is_none() && purpose != Purpose::Departure {
+            grade_candidate = Some((at,back));
+        }
+        if preview.is_some_and(|h| h.get("observedAt") == Some(&Json::from(at.arr())))
         {
             if purpose == Purpose::Departure { return Some((back, back)); }
             stats.compact_valid += 1;
@@ -1049,6 +1054,21 @@ fn route(
         }
     }
     if purpose == Purpose::Departure { return None; }
+    // Keep all clean previews first. One rejected rim can qualify for
+    // preparation, but this survey may only dispatch a dry walk to its rear.
+    if let Some((at, back)) = grade_candidate {
+        let mut arrival = s.clone();
+        arrival.pos = back.bottom_center();
+        if let Some(g) = super::grade::Grade::find(&arrival, w)
+            && g.hint().get("observedAt") == Some(&Json::from(at.arr()))
+        {
+            stats.routes += 1;
+            if let Some(leg) = checked_leg(s,w,back,true) {
+                stats.reached += 1;
+                return Some((back,leg));
+            }
+        }
+    }
     banks.sort_by_key(|v| v.0);
     if banks.first().is_some_and(|v| v.1 == s.feet()) {
         return Some((s.feet(), s.feet()));

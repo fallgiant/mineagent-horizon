@@ -1,6 +1,7 @@
 //! Cast a frame against a solid mould. Verify every conversion before
 //! fetching another bucket. No diamond pick or pre-existing obsidian needed.
 mod edge;
+mod grade;
 mod scaffold;
 mod search;
 pub(crate) const MIN_BLOCKS: u32 = 20;
@@ -400,7 +401,9 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
     if reason == "shoreFire" && let Some(watch) = edge::fire::Watch::new(s, w) {
         return Some(watch.hint());
     }
-    let site = choose_for(s, w, allow_break)?;
+    let Some(site) = choose_for(s, w, allow_break) else {
+        return if allow_break { grade::Grade::find(s, w).map(|g| g.hint()) } else { None };
+    };
     Some(
         Json::obj()
             .with("kind", "speedcast")
@@ -427,6 +430,8 @@ pub(crate) struct Speedcast {
     last_edge: Json,
     shore_watch: Option<edge::fire::Watch>,
     watched_shore: bool,
+    grade: Option<grade::Grade>,
+    graded: bool,
     // Keep an ambiguous click latched even if the run is abandoned.
     charge: Option<(u64, u32)>,
 }
@@ -442,7 +447,10 @@ struct Run {
 }
 impl Speedcast {
     pub(crate) fn active(&self) -> bool {
-        self.run.is_some() || self.edge.is_some() || self.shore_watch.is_some()
+        self.run.is_some() || self.edge.is_some() || self.shore_watch.is_some() || self.grade.is_some()
+    }
+    pub(crate) fn grading(&self, p: BlockPos, id: &str) -> bool {
+        self.grade.as_ref().is_some_and(|g| g.authorizes(p, id))
     }
     pub(crate) fn compact_active(&self) -> bool {
         self.edge.is_some()
@@ -452,12 +460,14 @@ impl Speedcast {
     }
 
     pub(crate) fn edge_report(&self) -> Json {
+        if let Some(g) = &self.grade { return g.report("gradingRear"); }
         if let Some(watch) = &self.shore_watch {
             return watch.report("waitingForShoreFire");
         }
         self.edge.as_ref().map_or_else(|| self.last_edge.clone(), |run| run.report("active"))
     }
     pub(crate) fn abort(&mut self) {
+        if let Some(g) = self.grade.take() { self.last_edge = g.report("gradeRejected"); }
         self.run = None;
         if let Some(watch) = self.shore_watch.take() {
             self.last_edge = watch.report("actionRejected");
@@ -469,6 +479,20 @@ impl Speedcast {
 
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if self.active() || !self.can_light(s) { return None; }
+        if plan.get("gradeRear").is_some() {
+            if self.graded || plan.s("kind") != Some("speedcast") || plan.b("freshWorld") != Some(true)
+                || plan.b("allowPlace") != Some(true) || plan.b("allowBreak") != Some(true)
+                || edge::hint(s,w).is_some() || choose_for(s,w,true).is_some()
+            { return None; }
+            let g = grade::Grade::find(s,w)?;
+            let expected = g.hint();
+            if ["gradeRear", "base", "observedAt"].iter().any(|k| plan.get(k) != expected.get(k)) {
+                return None;
+            }
+            self.grade = Some(g);
+            self.graded = true;
+            return self.resume(s,w);
+        }
         if plan.get("waitForShoreFire").is_some() {
             if self.watched_shore || plan.s("kind") != Some("speedcast")
                 || plan.b("allowPlace") != Some(true) || plan.b("allowBreak") != Some(true)
@@ -519,6 +543,22 @@ impl Speedcast {
         self.resume(s, w)
     }
     pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if let Some(mut g) = self.grade.take() {
+            match g.poll(s,w) {
+                Some(grade::Action::Input(step)) => {
+                    self.grade = Some(g);
+                    return Some(step);
+                }
+                Some(grade::Action::Ready(run)) => {
+                    self.edge = Some(*run);
+                    return Some(pause());
+                }
+                None => {
+                    self.last_edge = g.report("gradeStopped");
+                    return None;
+                }
+            }
+        }
         if let Some(watch) = self.shore_watch.take() {
             match watch.poll(s, w) {
                 Ok(None) => {
