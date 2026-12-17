@@ -128,6 +128,8 @@ class BastionVariant(Barter):
         self.spawn("piglin", *self.pad)
         ticks(3)
 
+    record = staticmethod(emit)
+
     def fight(self, seconds):
         self.playing = True
         cursors = {key: ctl(key)["last"] for key in ("input-log", "events")}
@@ -144,7 +146,7 @@ class BastionVariant(Barter):
         check(len(traders) == 1, traders)
         trader = traders[0]["uuid"]
         tick = self.guard(NETHER)["ticks"]
-        emit("start", case=self.case, epoch=self.epoch, kit=initial, pos=previous["position"], merchant=traders[0])
+        self.record("start", case=self.case, epoch=self.epoch, kit=initial, pos=previous["position"], merchant=traders[0])
         start = time.monotonic()
         result = call("agent.campaign_start", stages=[dict(goal="eyes", count=1)], seconds=seconds)
         check(result.get("active"), result)
@@ -181,7 +183,7 @@ class BastionVariant(Barter):
             drops = [(e["name"], e["pos"]) for e in game["entities"] if e["type"] == "minecraft:item"]
             mark = (campaign["phase"], inv, game["block"], game["health"], drops)
             if last != mark or elapsed - last_time >= 2 or not campaign["active"]:
-                emit("sample", seconds=elapsed, tick=tick, pos=pos, health=game["health"], drops=drops,
+                self.record("sample", seconds=elapsed, tick=tick, pos=pos, health=game["health"], drops=drops,
                      inventory=inv, merchant=actor and actor["pos"], phase=campaign["phase"],
                      last={k: action[k] for k in ("phase", "action", "strategy") if k in action})
                 last, last_time = mark, elapsed
@@ -194,7 +196,7 @@ class BastionVariant(Barter):
                 check(pending is not None and len(delta) == 1 and tick-pending >= 80,
                       ("unmatched reward", delta, pending, elapsed))
                 receipts.append(delta)
-                emit("receipt", seconds=elapsed, delayTicks=tick-pending, loot=delta)
+                self.record("receipt", seconds=elapsed, delayTicks=tick-pending, loot=delta)
                 pending = None
                 totals = received
             used = self.gold - inv["gold_ingot"]
@@ -205,7 +207,7 @@ class BastionVariant(Barter):
                 crossed_first &= arrived
                 check(actor and actor["distance"] <= 5, ("away from merchant", actor))
                 spent, pending = used, tick
-                emit("offer", seconds=elapsed, spent=spent)
+                self.record("offer", seconds=elapsed, spent=spent)
             if pending is not None and tick - pending > 215:
                 break
             if not campaign["active"] or elapsed >= seconds + 2:
@@ -228,7 +230,7 @@ class BastionVariant(Barter):
         self.result = outcome(spent, receipts, complete, game["dead"], arrived and crossed_first)
         if self.result == "rng_miss" and spent != self.gold:
             self.result = "unfinished"
-        emit("result", case=self.case, outcome=self.result, seconds=elapsed, spent=spent,
+        self.record("result", case=self.case, outcome=self.result, seconds=elapsed, spent=spent,
              receipts=receipts, crossing=crossing, crossedFirst=crossed_first, completed=complete, cursors=cursors)
 
 
