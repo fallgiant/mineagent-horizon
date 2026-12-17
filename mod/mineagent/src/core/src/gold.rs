@@ -266,26 +266,27 @@ struct Drop {
 }
 
 impl Drop {
-    // A foot-level cut can eject the drop behind the still-solid upper
-    // seam. The item itself never authorizes mining. Only a second exposed
+    // A drop can lodge behind an upper seam or rest atop a lower seam.
+    // The item itself never authorizes mining. Only a second exposed
     // gold block, under the same active resource goal, can be a fresh pin.
     fn open_seam(&self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<BlockPos> {
         let f = s.feet();
         let p = self.ore;
-        let cap = p.up();
+        let base = BlockPos::new(p.x, f.y, p.z);
+        let other = if p == base { p.up() } else { base };
         if self.floor
             || self.steps != 0
-            || p.y != f.y
-            || p.dist_sqr(f) != 1
+            || !(f.y..=f.y + 1).contains(&p.y)
+            || base.dist_sqr(f) != 1
             || plan.s("kind") != Some("pearls")
             || plan.b("freshWorld") != Some(true)
             || plan.b("allowBreak") != Some(true)
             || s.count("ender_pearl") as i64 >= plan.i("required").unwrap_or(14)
             || visible_enderman(s, w)
             || !w.block(p)?.is_air()
-            || !w.block(p.down())?.standable()
+            || !w.block(base.down())?.standable()
             || !surface(w, f)
-            || !safe_ore(s, w, cap)
+            || !safe_ore(s, w, other)
             || !table(s, w, plan)
             || s.entities
                 .iter()
@@ -293,18 +294,18 @@ impl Drop {
         {
             return None;
         }
-        let beyond = p.offset(p.x - f.x, 0, p.z - f.z);
+        let beyond = base.offset(p.x - f.x, 0, p.z - f.z);
         s.entities
             .iter()
             .any(|e| {
                 e.alive
                     && e.short_kind() == "item"
                     && !self.old.contains(&e.id)
-                    && [p, beyond].contains(&e.pos.block())
+                    && [p, beyond, base].contains(&e.pos.block())
                     && e.pos.distance(p.center()) < 2.1
                     && e.pos.distance(s.pos) < 3.5
             })
-            .then_some(cap)
+            .then_some(other)
     }
 
     // A mined item can fly past the pickup radius. Only follow a fresh
@@ -473,12 +474,12 @@ impl Gold {
                         // entity baseline through the second verified cut.
                         if self.ores < 24
                             && deadline.saturating_sub(s.tick) <= 40
-                            && let Some(cap) = drop.open_seam(s, w, plan)
+                            && let Some(next) = drop.open_seam(s, w, plan)
                         {
                             self.ores += 1;
-                            drop.ore = cap;
+                            drop.ore = next;
                             *deadline = s.tick + 72;
-                            return Self::pin(cap);
+                            return Self::pin(next);
                         }
                     }
                     return Some(("game.get_state".into(), Json::obj()));
@@ -978,6 +979,38 @@ mod tests {
         assert_eq!(g.next(&s, &w, &plan).unwrap().0, "baritone.goto");
         s.inventory[1] = Some(Item::new(NUGGET, 12));
         assert_eq!(g.next(&s, &w, &plan).unwrap().0, "crafting.craft");
+    }
+
+    #[test]
+    fn collect_an_upper_drop_stranded_on_the_remaining_gold_block() {
+        let (mut s, mut w, plan) = setup();
+        let base = s.feet().offset(1, 0, 0);
+        s.pos.x = 0.30;
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        for cell in [base, base.up()] {
+            w.set(cell, "nether_gold_ore");
+        }
+        assert!(safe_ore(&s, &w, base.up()));
+        let mut g = Gold::default();
+        g.mine(&s, base.up()).unwrap();
+        w.set(base.up(), "air");
+        s.entities.push(EntityInfo {
+            alive: true,
+            id: 20,
+            kind: "item".into(),
+            pos: Vec3::new(1.88, 65., 0.84),
+            ..Default::default()
+        });
+        s.tick += 40;
+        w.set(base.down(), "air");
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        w.set(base.down(), "stone");
+        let (tool, args) = g.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(args.get("observedAt"), Some(&Json::from(base.arr())));
+        w.set(base, "air");
+        s.entities[0].pos.y = 64.;
+        assert_eq!(g.next(&s, &w, &plan).unwrap().0, "baritone.goto");
     }
 
     #[test]
