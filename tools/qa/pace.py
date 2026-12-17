@@ -10,6 +10,12 @@ extends through the next campaign sample, excluding open tails. Positive
 inventory changes are observations, not proof of production. Exit deltas
 can include subsequent crafts. Nominal cook time assumes 10 s per requested
 iron ingot in a regular furnace at 20 TPS, even for unfinished requests.
+Each kit clock starts at spawn, resume_start or the first observed live sample
+after death. A fragment without an opening marker uses its first live sample.
+elapsedToSeconds records first observed possession or Nether presence, not
+acquisition. Null means unseen. Activity costs attribute each interval to its
+opening sample, omitting death, dimension and unsampled tails. The pre-stone
+breakdown stops at the first observed stone pickaxe (or the final observation).
 Use credits_streak --audit on the series ledger for verification. Groups rank by mean longest step plateau.
 """
 import argparse
@@ -53,8 +59,101 @@ def iron_delta(before, after):
     return counts[1] - counts[0]
 
 
+KIT_ITEMS = ("cobblestone", "stone_pickaxe", "raw_iron", "iron_ingot", "iron_pickaxe",
+             "diamond", "diamond_pickaxe")
+NETHER = ("minecraft:the_nether", "the_nether")
+
+
+def activity(e):
+    phase = e.get("phase")
+    if phase == "foraging" and e.get("action") == "combat.start_entity":
+        return "hunting"
+    if phase == "exploring":
+        strategy = e.get("strategy")
+        if strategy in ("stone_stair", "shaft_down", "change_stair_origin", "escape_stone_loop",
+                        "prospect_level", "tree_waypoint", "surface_forage"):
+            return strategy
+        return "otherTravel"
+    return phase if phase in ("gathering", "crafting", "smelting", "foraging", "eating",
+                              "evading_mobs", "retrying") else "other"
+
+
+class KitTiming:
+    """Keep a separate inventory clock for each observed life in this attempt."""
+
+    def __init__(self):
+        self.rows = []
+        self.current = self.death = self.respawns = None
+
+    def start(self, origin, t):
+        self.current = dict(origin=origin, startSeconds=t, observedThroughSeconds=t,
+                            respawnDelaySeconds=None if self.death is None else round(t-self.death, 3),
+                            elapsedToSeconds=dict.fromkeys((*KIT_ITEMS, "nether")),
+                            estimatedSecondsByActivity=Counter(), beforeStonePickaxe=Counter())
+        self.rows.append(self.current)
+        self.death = None
+
+    def observe(self, e, previous, origin):
+        kind, t = e["event"], e["seconds"]
+        if kind == "death":
+            self.current = self.respawns = None
+            self.death = t
+            return
+        if kind in ("spawn", "resume_start"):
+            self.start("initial" if kind == "spawn" else "resumed", t)
+        elif kind == "campaign":
+            if e.get("phase") == "awaiting_respawn" or (e.get("health") is not None and e["health"] <= 0):
+                self.current = self.respawns = None
+                if self.death is None:
+                    self.death = t
+                return
+            count = e.get("respawns")
+            if count is not None and (type(count) is not int or count < 0):
+                raise ValueError
+            # Older or partial logs can carry a respawn counter without a
+            # death event. Never count both signals for the same recovery.
+            changed = count is not None and self.respawns is not None and count != self.respawns
+            if self.death is not None or changed:
+                self.start("postDeath", t)
+            elif self.current is None:
+                self.start("resumed" if origin == "resumed" else "partial", t)
+            elif previous is not None and previous["seconds"] >= self.current["startSeconds"]:
+                cost = t - previous["seconds"]
+                label = activity(previous)
+                self.current["estimatedSecondsByActivity"][label] += cost
+                if self.current["elapsedToSeconds"]["stone_pickaxe"] is None:
+                    self.current["beforeStonePickaxe"][label] += cost
+            if count is not None:
+                self.respawns = count
+        elif kind != "dimension":
+            return
+        if self.current is None:
+            return
+        kit = self.current
+        kit["observedThroughSeconds"] = t
+        elapsed = round(t - kit["startSeconds"], 3)
+        times = kit["elapsedToSeconds"]
+        if e.get("dimension") in NETHER and times["nether"] is None:
+            times["nether"] = elapsed
+        if kind == "campaign":
+            inv = e.get("inventory") or {}
+            for item in KIT_ITEMS:
+                n = inv.get("minecraft:" + item, 0)
+                if type(n) is not int or n < 0:
+                    raise ValueError
+                if n and times[item] is None:
+                    times[item] = elapsed
+
+    def finish(self):
+        for kit in self.rows:
+            for field in ("estimatedSecondsByActivity", "beforeStonePickaxe"):
+                kit[field] = {key: round(value, 3) for key, value in kit[field].most_common()}
+        return self.rows
+
+
 def analyze(lines, top=5):
     marks = {}
+    kits = KitTiming()
     spans = {name: [] for name in ("sameSteps", "samePhase", "stationaryNavigation")}
     run = dict(origin="unknown", version="unknown", outcome="unfinished", milestones=marks,
                samples=0, deaths=0, healthLost=0, minHealth=None, drops=[], legs=0,
@@ -170,6 +269,7 @@ def analyze(lines, top=5):
             elif kind == "shutdown" and run["outcome"] != "failed":
                 run["outcome"] = "shutdown" if e.get("exitCode") == 0 else "abnormal_shutdown"
             if kind != "campaign":
+                kits.observe(e, None, origin)
                 continue
 
             if e.get("next") is not None and not isinstance(e["next"], dict):
@@ -177,6 +277,7 @@ def analyze(lines, top=5):
             dim, phase, steps = e.get("dimension"), e.get("phase"), e.get("steps")
             if previous and (previous.get("dimension") != dim or previous.get("respawns") != e.get("respawns")):
                 boundary()
+            kits.observe(e, previous, origin)
             inv = e.get("inventory") or {}
             for item in ITEMS:
                 if inv.get("minecraft:"+item, 0) > 0:
@@ -225,6 +326,7 @@ def analyze(lines, top=5):
     smelt["nominalIronSeconds"] = smelt["requestedIron"] * 10
     for name in ("sampleSpanSeconds", "estimatedOccupiedSeconds"):
         smelt[name] = round(smelt[name], 3)
+    run["kits"] = kits.finish()
     run["seconds"] = last_time
     run["repeatVisits"] = None if run["legLimitReached"] else run["legs"]-len(legs)
     run["healthLost"] = round(run["healthLost"], 3)
@@ -309,6 +411,17 @@ def report(paths, top=5):
                     marks[name].append(t)
         group = dict(origin=origin, outcome=outcome, version=version, runs=len(rows),
                      milestones={name: stats(times) for name, times in marks.items()})
+        kits = defaultdict(list)
+        for row in measured:
+            for kit in row["kits"]:
+                kits[kit["origin"]].append(kit)
+        group["kits"] = {
+            key: dict(lives=len(lives), elapsedToSeconds={
+                item: stats([kit["elapsedToSeconds"][item] for kit in lives
+                             if kit["elapsedToSeconds"][item] is not None])
+                for item in (*KIT_ITEMS, "nether")})
+            for key, lives in kits.items()
+        }
         for name in ("sameSteps", "samePhase", "stationaryNavigation"):
             group[name] = stats([r[name][0]["seconds"] if r[name] else 0 for r in measured])
         group["legs"] = stats([r["legs"] for r in measured])

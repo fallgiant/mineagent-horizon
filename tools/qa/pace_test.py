@@ -130,6 +130,72 @@ class Pace(unittest.TestCase):
         for tail in [[sample(1)], [dict(event="resume_launch", seconds=3)], [None]]:
             self.assertEqual(next(pace.attempts(map(json.dumps, header + tail), 5))["outcome"], "invalid")
 
+    def test_kit_clocks_separate_recovery_and_unobserved_inventory(self):
+        first, recovery = analyze(
+            dict(event="launch", seconds=0, version="v"), dict(event="spawn", seconds=5),
+            sample(6, respawns=0, phase="foraging", action="combat.start_entity"),
+            sample(10, respawns=0, strategy="stone_stair", inventory={"minecraft:cobblestone": 3}),
+            sample(13, respawns=0, phase="gathering", inventory={"minecraft:stone_pickaxe": 1}),
+            sample(19, respawns=0, inventory={"minecraft:iron_ingot": 2}),
+            dict(event="death", seconds=20),
+            sample(21, respawns=0, health=0, phase="awaiting_respawn", inventory={"minecraft:diamond": 1}),
+            sample(23, respawns=1, phase="crafting"), sample(26, respawns=1,
+                   inventory={"minecraft:stone_pickaxe": 1, "minecraft:iron_pickaxe": 1}),
+            dict(event="dimension", seconds=37, dimension="minecraft:the_nether"),
+            sample(39, respawns=1, dimension="minecraft:the_nether", inventory={"minecraft:diamond": 2}),
+        )["kits"]
+        self.assertEqual(first["origin"], "initial")
+        self.assertEqual(first["beforeStonePickaxe"], {"hunting": 4, "stone_stair": 3})
+        self.assertEqual(first["estimatedSecondsByActivity"]["gathering"], 6)
+        self.assertEqual(first["elapsedToSeconds"]["stone_pickaxe"], 8)
+        self.assertEqual(first["elapsedToSeconds"]["iron_ingot"], 14)
+        self.assertIsNone(first["elapsedToSeconds"]["diamond"])
+        self.assertIsNone(first["elapsedToSeconds"]["nether"])
+        self.assertEqual(recovery["origin"], "postDeath")
+        self.assertEqual(recovery["respawnDelaySeconds"], 3)
+        self.assertEqual(recovery["estimatedSecondsByActivity"], {"crafting": 3})
+        self.assertEqual(recovery["elapsedToSeconds"]["iron_pickaxe"], 3)
+        self.assertIsNone(recovery["elapsedToSeconds"]["iron_ingot"])
+        self.assertEqual(recovery["elapsedToSeconds"]["nether"], 14)
+        self.assertEqual(recovery["elapsedToSeconds"]["diamond"], 16)
+
+    def test_counter_only_recovery_and_fragment_start(self):
+        first, second = analyze(sample(8, respawns=1), sample(16, respawns=2),
+                                sample(21, respawns=2, inventory={"minecraft:raw_iron": 1}))["kits"]
+        self.assertEqual(first["origin"], "partial")
+        self.assertEqual(first["estimatedSecondsByActivity"], {})
+        self.assertEqual(second["origin"], "postDeath")
+        self.assertIsNone(second["respawnDelaySeconds"])
+        self.assertEqual(second["elapsedToSeconds"]["raw_iron"], 5)
+        self.assertEqual(analyze(sample(5, inventory={"minecraft:diamond": True}))["outcome"], "invalid")
+
+    def test_resume_in_nether_and_first_sample_inheritance(self):
+        kit, = analyze(dict(event="resume_launch", version="test", seconds=0),
+                       dict(event="resume_start", seconds=12, dimension="minecraft:the_nether"),
+                       sample(12.25, dimension="minecraft:the_nether",
+                              inventory={"minecraft:diamond_pickaxe": 1}))["kits"]
+        self.assertEqual(kit["origin"], "resumed")
+        self.assertEqual(kit["elapsedToSeconds"]["nether"], 0)
+        self.assertEqual(kit["elapsedToSeconds"]["diamond_pickaxe"], .25)
+        self.assertIsNone(kit["elapsedToSeconds"]["diamond"])
+
+    def test_kit_summary_does_not_average_unseen_goals_as_zero(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "series"
+            events = [dict(event="series")]
+            for i in range(2):
+                events.extend([dict(event="launch", version="v", seconds=0), dict(event="spawn", seconds=1),
+                               sample(8, inventory={"minecraft:stone_pickaxe": i}),
+                               dict(event="death", seconds=10), sample(12), sample(16+i,
+                                      inventory={"minecraft:stone_pickaxe": 1})])
+            p.write_text("\n".join(map(json.dumps, events)))
+            group, = pace.report([p])["groups"]
+        initial, recovery = group["kits"]["initial"], group["kits"]["postDeath"]
+        self.assertEqual(initial["lives"], 2)
+        self.assertEqual(initial["elapsedToSeconds"]["stone_pickaxe"], dict(count=1, mean=7))
+        self.assertEqual(recovery["elapsedToSeconds"]["stone_pickaxe"], dict(count=2, mean=4.5))
+        self.assertEqual(recovery["elapsedToSeconds"]["nether"], dict(count=0, mean=None))
+
     def test_groups_and_first_observation(self):
         with tempfile.TemporaryDirectory() as folder:
             paths = []
