@@ -154,6 +154,34 @@ fn frame_ring(
     None
 }
 
+// The lake budget can expire with two empty buckets. While replacing
+// the pick and finishing armor, the normal portal planner is not reached.
+// Take a source already within use distance before a blind ore descent.
+// Navigation may also preview the same test from a proposed dry stance.
+pub(crate) fn departure_water(s: &Snapshot, w: &dyn BlockView, next: &Json, events: &EventStore) -> Option<Json> {
+    let targets = next.get("lookFor")?;
+    if next.s("kind") != Some("scout") || next.b("seekLake") == Some(true)
+        || next.i("nearbyMatches") != Some(0)
+        || !targets.as_array()?.iter().any(|id|
+            matches!(id.as_str(), Some("iron_ore" | "diamond_ore")))
+        || !s.integrated || !s.in_world || s.dead || s.creative || s.gliding || s.vehicle.is_some()
+        || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.screen_open || s.menu.is_some()
+        || s.using_item || s.damage_taken > 0. || s.hurt_time > 0 || s.health < 16. || s.food < 16
+        || short(&s.dimension) != "overworld" || s.count("obsidian") > 0 || s.count("water_bucket") > 0
+        || s.inventory.iter().take(36).flatten().filter(|i| i.short() == "bucket").map(|i|i.count).sum::<u32>() < 2
+        || s.inventory.iter().take(36).filter(|slot| slot.is_none()).count() < 2
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player" ||
+            e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos)<100.)
+        || events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(), "world_left" | "world_joined") && s.millis.saturating_sub(e.at_ms) < 90_000)
+            .any(|e| e.kind=="mission_ended" && e.data.get("next").is_some_and(|n|n.b("departureWater")==Some(true)))
+    {return None;}
+    let fill = crate::portal::casting_hint(s,w)?;
+    (fill.s("operation")==Some("fill_bucket") && fill.get("stand")==Some(&Json::from(s.feet().arr())))
+        .then(|| fill.with("departureWater",true).with("lookFor",targets.clone()))
+}
+
 struct Survey<'a> {
     s: &'a Snapshot,
     world: &'a dyn BlockView,
@@ -2983,6 +3011,12 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next=survey.gather(LOGS,"log").with("returnForHandles",true)
             .with("reason","Recover replacement handles before spending the remaining picks on a deeper stair.");
     }
+    if fresh_miner && args.b("creditsRun") == Some(true) && !survey.survey_lakes
+        && survey.speedcast && survey.nearest.contains_key("water")
+        && let Some(fill) = departure_water(s, world, &next, events)
+    {
+        next = fill;
+    }
     let achieved = match goal {
         "resource" => survey.count(item) >= count,
         "tools" => survey.tier >= 2,
@@ -4029,6 +4063,67 @@ mod tests {
         }
         s.on_ground = true;
         assert_eq!(next(&go(&s,&w,a)).s("operation"),Some("fill_bucket"));
+    }
+
+    #[test]
+    fn after_a_spent_lake_survey_fill_one_empty_bucket_before_the_next_iron_shaft() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        s.inventory[1] = None;
+        s.inventory[12] = Some(Item::new("bucket", 2));
+        s.inventory[13] = Some(Item::new("iron_ingot", 1));
+        let mut w = GridWorld::flat();
+        let p = s.feet().offset(-2,-1,0);
+        w.set(p,"water");
+        let a = mining("dragon").with("freshWorld",true).with("creditsRun",true)
+            .with("fastStart",true).with("surveyLakes",false);
+        let mut events = EventStore::new("departure".into());
+        let step = next(&plan(&s,&w,&events,&a)).clone();
+        assert_eq!(step.s("operation"),Some("fill_bucket"),"{step}");
+        assert_eq!(step.b("departureWater"),Some(true));
+        assert_eq!(step.get("observedAt"),Some(&Json::from(p.arr())));
+        assert_eq!(step.get("stand"),Some(&Json::from(s.feet().arr())));
+        let mut cast = crate::portal::Casting::default();
+        assert!(cast.start(&s,&w,&step).is_some());
+        events.push("mission_ended",s.millis,Json::obj().with("next",step));
+        let fallback = next(&plan(&s,&w,&events,&a)).clone();
+        assert_eq!(fallback.s("kind"),Some("scout"),"{fallback}");
+        assert_eq!(fallback.get("lookFor"),Some(&Json::from(vec!["iron_ore","deepslate_iron_ore"])));
+        for flag in ["freshWorld","creditsRun","speedcast","allowPlace","allowBreak"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("departureWater"),Some(true),"{flag}");
+        }
+        s.inventory[12] = Some(Item::new("bucket",1));
+        s.inventory[14] = Some(Item::new("water_bucket",1));
+        assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("scout"));
+    }
+
+    #[test]
+    fn departure_water_never_replaces_real_ore_or_sends_a_walk_from_a_dry_ridge() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        s.inventory[12] = Some(Item::new("bucket", 2));
+        let a = mining("dragon").with("freshWorld",true).with("creditsRun",true).with("surveyLakes",false);
+        let mut w = GridWorld::flat();
+        let f = s.feet();
+        w.set(f.offset(5,-1,0),"water");
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("scout"));
+        w.set(f.offset(2,-1,0),"water");
+        w.set(f.offset(-1,0,0),"iron_ore");
+        let gather = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(gather.s("tool"),Some("baritone.mine"),"{gather}");
+        w.set(f.offset(-1,0,0),"air");
+        for case in ["remote","wet","hurt","one","flowing"] {
+            let mut b = s.clone();
+            let mut world = w.clone();
+            match case {
+                "remote"=>b.integrated=false,
+                "wet"=>b.in_water=true,
+                "hurt"=>b.hurt_time=2,
+                "one"=>b.inventory[12]=Some(Item::new("bucket",1)),
+                _=>world.set(f.offset(2,-1,0),"water[level=3]"),
+            }
+            assert_ne!(next(&go(&b,&world,a.clone())).b("departureWater"),Some(true),"{case}");
+        }
     }
 
     #[test]
