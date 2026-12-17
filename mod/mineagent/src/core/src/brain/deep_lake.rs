@@ -2269,8 +2269,8 @@ mod tests {
             let cap = probe.gallery_limit();
             assert!(cap > FLAT_LEGS && cap < deep_meal::LONG_GALLERY);
             let reserved = probe.exit_len + 1 + 81;
-            assert!(reserved + (cap * FLIGHT as u32) as usize <= super::return_path::CAPACITY);
-            assert!(reserved + ((cap + 1) * FLIGHT as u32) as usize > super::return_path::CAPACITY);
+            assert!(reserved + (cap * FLIGHT as u32) as usize <= super::super::return_path::CAPACITY);
+            assert!(reserved + ((cap + 1) * FLIGHT as u32) as usize > super::super::return_path::CAPACITY);
             let mut explicit = stage.clone();
             explicit.set("lakeSearchLegs", 80);
             assert!(!probe.gallery_preview(&s,&w,&explicit,&trail));
