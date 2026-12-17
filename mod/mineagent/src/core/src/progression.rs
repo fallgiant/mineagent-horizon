@@ -1104,6 +1104,23 @@ impl<'a> Survey<'a> {
         {
             return self.craft(item, false);
         }
+        // Both the first table and the first handles fit in the inventory.
+        // Spend the first log on the mandatory table. If leaves drop two
+        // sticks while collecting the second log, its four boards now fund
+        // the pick without requiring a third log. With no drops the same
+        // three logs and one batch of sticks are still sufficient.
+        if item == "wooden_pickaxe" && self.fast_credits && self.tier == 0
+            && held == 0 && s.count("stick") < 2 && s.count("crafting_table") == 0
+            && self.count("planks") == 4 && self.count("log") == 0
+            && workshop::find_recipe(s, item).is_some_and(|r| !r.fits_2x2())
+            && workshop::find_recipe(s, "crafting_table").is_some_and(|r|
+                r.fits_2x2() && r.result_count == 1 && r.ingredients.len() == 4
+                && r.ingredients.iter().flatten().all(|id| short(id).ends_with("_planks"))
+                && workshop::can_craft(r, &self.stock))
+            && interact::nearest_block(s, self.world, "crafting_table", 5).is_none()
+        {
+            return self.need("crafting_table", 1);
+        }
         if !requirements.is_empty() {
             for &(ingredient, n) in requirements {
                 let next = self.need(ingredient, n);
@@ -6890,6 +6907,49 @@ mod tests {
         assert_eq!(pick(&s), "return");
         s.inventory[2] = Some(Item::new("ender_eye", 14));
         assert_eq!(pick(&s), "return");
+    }
+
+    #[test]
+    fn first_table_preserves_leaf_drops_for_a_two_log_pick() {
+        let mut w = GridWorld::flat();
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("creditsRun", true).with("allowPlace", true);
+        let mut s = snapshot(&[("oak_planks", 4)]);
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.recipes = vec![
+            recipe("crafting_table", 1, &["oak_planks"; 4], 2, 2),
+            recipe("stick", 4, &["oak_planks"; 2], 1, 2),
+            recipe("oak_planks", 4, &["oak_log"], 1, 1),
+            recipe("wooden_pickaxe", 1, &["oak_planks","oak_planks","oak_planks","stick","stick"], 3, 3),
+        ].into();
+        let expect = |s: &Snapshot, w: &GridWorld, a: Json, item: &str| {
+            let result = go(s, w, a);
+            assert_eq!(next(&result).get("arguments").and_then(|r| r.s("item")),
+                Some(normalize(item).as_str()), "{result}");
+        };
+        expect(&s, &w, args.clone(), "crafting_table");
+        for flag in ["creditsRun", "allowBreak", "allowPlace", "fastStart", "freshWorld"] {
+            expect(&s, &w, args.clone().with(flag, false), "stick");
+        }
+        let nearby = s.feet().offset(1,0,0);
+        w.set(nearby, "crafting_table");
+        expect(&s, &w, args.clone(), "stick");
+        w.set(nearby, "air");
+        s.inventory[0] = Some(Item::new("crafting_table", 1));
+        s.inventory[1] = Some(Item::new("stick", 2));
+        s.inventory[2] = Some(Item::new("oak_log", 1));
+        expect(&s, &w, args.clone(), "oak_planks");
+        s.inventory[2] = Some(Item::new("oak_planks", 4));
+        expect(&s, &w, args.clone(), "wooden_pickaxe");
+        // No drops still buys just one handle batch from the second log.
+        s.inventory[1] = None;
+        expect(&s, &w, args.clone(), "stick");
+        s.inventory[1] = Some(Item::new("stick", 4));
+        s.inventory[2] = Some(Item::new("oak_planks", 2));
+        assert_eq!(next(&go(&s, &w, args.clone())).s("kind"), Some("scout"));
+        s.inventory[2] = Some(Item::new("oak_planks", 6));
+        expect(&s, &w, args, "wooden_pickaxe");
     }
 
     #[test]
