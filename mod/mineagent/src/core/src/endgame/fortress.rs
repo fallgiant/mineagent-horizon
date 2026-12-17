@@ -538,7 +538,7 @@ impl Endgame {
         }
         let action = fight(s, "blaze", Some(&target.uuid), None)?;
         self.record_hunt(s, "blaze", &action)?;
-        self.blaze_farm = farm::Farm::armed(s, w, &action);
+        self.arm_blaze(s, w, &action);
         Some(action)
     }
 

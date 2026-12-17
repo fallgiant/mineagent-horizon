@@ -2839,14 +2839,16 @@ impl Endgame {
             return Some(step);
         }
         if let Some(old) = self.hunt.take()
-            && old.kind == kind
-            && old.dimension == s.dimension
-            && s.entity_by_uuid(&old.uuid)
-                .is_some_and(|e| e.alive && e.health != Some(0.))
+            && old.kind == kind && old.dimension == s.dimension
         {
-            let delay = if kind == "blaze" && self.blaze_farm.as_ref()
-                .is_some_and(|farm| farm.released(&old.uuid)) { 60 } else { 600 };
-            self.cooldown = Some((old.uuid, s.tick.saturating_add(delay)));
+            if s.entity_by_uuid(&old.uuid).is_some_and(|e| e.alive && e.health != Some(0.)) {
+                let delay = if kind == "blaze" && self.blaze_farm.as_ref()
+                    .is_some_and(|farm| farm.released(&old.uuid)) { 60 } else { 600 };
+                self.cooldown = Some((old.uuid.clone(), s.tick.saturating_add(delay)));
+            }
+            if kind == "blaze" {
+                self.finish_blaze(s, w, &old);
+            }
         }
         let skip = self
             .cooldown
@@ -2879,7 +2881,7 @@ impl Endgame {
         {
             self.record_hunt(s, kind, &step)?;
             if nether && kind == "blaze" {
-                self.blaze_farm = fortress::farm::Farm::armed(s, w, &step);
+                self.arm_blaze(s, w, &step);
             }
             return Some(step);
         }

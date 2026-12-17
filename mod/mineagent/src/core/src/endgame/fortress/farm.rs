@@ -39,6 +39,55 @@ fn deck(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 impl Endgame {
+    // A moving blaze can leave the spawner's search square between
+    // observation and engagement. A second order on the same mob must
+    // neither erase this evidence nor restart a spent watch.
+    pub(in crate::endgame) fn arm_blaze(&mut self, s: &Snapshot, w: &dyn BlockView, action: &Step) {
+        if let Some(farm) = self.blaze_farm.as_mut()
+            && action.1.s("uuid") == Some(farm.uuid.as_str())
+        {
+            // This is a new combat order, not a voluntary release.
+            // Keep the engagement deadline, walk count and wait budget.
+            farm.screen_only = false;
+            farm.unreachable = None;
+            return;
+        }
+        self.blaze_farm = Farm::armed(s, w, action);
+    }
+
+    // Consume only a real, recently tracked hunt. Last position can
+    // help locate a *visible* spawner, never authorize chasing a stale
+    // entity. A knockback into a trench can put the last observation
+    // one block below deck (two below the spawner).
+    pub(in crate::endgame) fn finish_blaze(&mut self, s: &Snapshot, w: &dyn BlockView, old: &Hunt) {
+        if !s.integrated
+            || !s.in_world
+            || s.creative
+            || s.dead
+            || !s.on_ground
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || old.dimension != s.dimension
+            || old.kind != "blaze"
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            || old.uuid.is_empty()
+            || s.tick.checked_sub(old.seen).is_none_or(|age| age > 180)
+            || s.count("blaze_rod") != old.stock
+            || !old.at.is_finite()
+            || old.at.distance_sqr(s.pos) > 12. * 12.
+            || !deck(w, s.feet())
+        {
+            return;
+        }
+        if let Some(farm) = self.blaze_farm.as_mut().filter(|f| f.uuid == old.uuid) {
+            // A still-living target is subject to the existing attack
+            // cooldown. Re-stage behind cover rather than pursue it.
+            farm.screen_only = true;
+            return;
+        }
+        self.blaze_farm = Farm::scan(s, w, old.at.block(), &old.uuid, true, old.seen);
+    }
+
     // After rod pickup a nearby active blaze can prevent a safe gold
     // approach. Clear a single exposed attacker before scouting away.
     // Never initiate a new fortress search or follow one over a trench.
@@ -196,9 +245,13 @@ impl Farm {
         if e.short_kind() != "blaze" || !e.pos.is_finite() || !s.on_ground {
             return None;
         }
-        // At most 405 probes, once on dispatch rather than every combat tick.
-        let origin = e.pos.block();
-        for dy in [0, 1, -1, -2, -3] {
+        Self::scan(s,w,e.pos.block(),&e.uuid,screen_only,s.tick)
+    }
+
+    fn scan(s: &Snapshot, w: &dyn BlockView, origin: BlockPos, uuid: &str,
+            screen_only: bool, engaged: u64) -> Option<Self> {
+        // At most 486 probes on a handoff, never every combat tick.
+        for dy in [0, 1, -1, -2, -3, 2] {
             for dx in -4..=4 {
                 for dz in -4..=4 {
                     let cage = origin.offset(dx, dy, dz);
@@ -208,8 +261,8 @@ impl Farm {
                     {
                         return Some(Self {
                             cage,
-                            uuid: e.uuid.clone(),
-                            engaged: s.tick,
+                            uuid: uuid.into(),
+                            engaged,
                             waiting: None,
                             airborne: None,
                             unreachable: None,
@@ -311,7 +364,10 @@ impl Farm {
         {
             return Some(observe());
         }
-        if self.walks >= 3 {
+        // An airborne chase can spend all three flanks. Allow exactly
+        // one final screened return to the deck after the sky clears.
+        let limit = if hovering.is_none() && self.airborne.is_some() { 4 } else { 3 };
+        if self.walks >= limit {
             return None;
         }
         let mut candidates = Vec::new();
@@ -541,6 +597,129 @@ mod tests {
         s.entities.push(other);
         let step = Endgame::default().acquire(&s, &w, "blaze").unwrap();
         assert_eq!(step.1.s("uuid"), Some("dry"));
+    }
+
+    #[test]
+    fn moving_target_does_not_erase_or_renew_the_original_watch() {
+        let (mut s, w, cage) = deck_hunt(1, 0);
+        s.integrated = true;
+        s.tick = 10;
+        let mut bot = Endgame::default();
+        bot.blaze_farm = Farm::sighted(&s, &w, None);
+        let farm = bot.blaze_farm.as_mut().unwrap();
+        farm.waiting = Some(s.tick);
+        farm.walks = 1;
+        s.pos = cage.offset(-8, -1, -1).bottom_center();
+        s.entities[0].pos = cage.offset(-5, -1, 0).bottom_center();
+        s.tick += 120;
+        let attack = bot.intercept_blaze(&s, &w).unwrap();
+        assert!(Farm::armed(&s, &w, &attack).is_none());
+        let farm = bot.blaze_farm.as_ref().unwrap();
+        assert_eq!((farm.engaged, farm.waiting, farm.walks), (10, Some(10), 1));
+        // An interrupted order on the live blaze keeps its attack cooldown.
+        let _ = bot.acquire(&s, &w, "blaze");
+        let until = bot.cooldown.as_ref().unwrap().1;
+        assert_eq!(until, s.tick + 600);
+        s.entities.clear();
+        s.tick += 20;
+        assert_eq!(bot.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+        let farm = bot.blaze_farm.as_mut().unwrap();
+        assert_eq!((farm.engaged, farm.waiting), (10, Some(10)));
+        s.tick = 1071;
+        assert!(farm.stage(&s, &w, None).is_none());
+    }
+
+    #[test]
+    fn last_seen_over_a_trench_restages_at_a_witnessed_cage_without_new_sightings() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w, cage) = deck_hunt(x, z);
+            s.integrated = true;
+            s.pos = cage.offset(-8 * x, -1, -8 * z).bottom_center();
+            s.entities[0].pos = cage.offset(-5 * x, -1, -5 * z).bottom_center();
+            let mut bot = Endgame::default();
+            assert_eq!(
+                bot.acquire(&s, &w, "blaze").unwrap().0,
+                "combat.start_entity"
+            );
+            assert!(bot.blaze_farm.is_none());
+            s.tick += 240;
+            s.pos = cage.offset(-z, -1, x).bottom_center();
+            let pit = cage.offset(3 * x - 3 * z, -2, 3 * z + 3 * x);
+            w.set(pit, "lava");
+            s.entities[0].pos = pit.bottom_center();
+            bot.observe(&s, &w);
+            let last = s.tick;
+            let mut next = s.entities.pop().unwrap();
+            s.tick += 12;
+            assert_eq!(bot.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+            s.tick += 65;
+            let (tool, args) = bot.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let farm = bot.blaze_farm.as_ref().unwrap();
+            assert_eq!((farm.cage, farm.engaged, farm.walks), (cage, last, 1));
+            let p = BlockPos::new(
+                args.i("x").unwrap() as i32,
+                args.i("y").unwrap() as i32,
+                args.i("z").unwrap() as i32,
+            );
+            assert!(deck(&w, p));
+            s.pos = p.bottom_center();
+            s.tick += 75;
+            assert_eq!(bot.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+            next.uuid = "respawned".into();
+            next.id += 1;
+            next.pos = s.pos;
+            next.pos.x += 0.5;
+            s.entities.push(next);
+            assert_eq!(
+                bot.acquire(&s, &w, "blaze").unwrap().1.s("uuid"),
+                Some("respawned")
+            );
+        }
+    }
+
+    #[test]
+    fn spent_flanks_get_only_one_final_quiet_deck_walk() {
+        let (mut s, w, cage) = deck_hunt(1, 0);
+        s.integrated = true;
+        let mut farm = Farm::sighted(&s, &w, None).unwrap();
+        farm.walks = 3;
+        farm.airborne = Some(0);
+        s.tick = 250;
+        s.pos = cage.offset(0, -1, 1).bottom_center();
+        assert!(farm.stage(&s, &w, None).is_none());
+        s.entities.clear();
+        assert_eq!(farm.stage(&s, &w, None).unwrap().0, "baritone.goto");
+        assert!(farm.stage(&s, &w, None).is_none());
+        assert_eq!(farm.walks, 4);
+    }
+
+    #[test]
+    fn last_target_does_not_authorize_a_blind_stale_or_paid_watch() {
+        let (mut s, w, cage) = deck_hunt(1, 0);
+        s.integrated = true;
+        let mut bot = Endgame::default();
+        bot.acquire(&s, &w, "blaze").unwrap();
+        let old = bot.hunt.take().unwrap();
+        s.entities.clear();
+        for case in ["stale", "blind", "paid", "air", "gone", "shared"] {
+            let mut state = s.clone();
+            let mut world = w.clone();
+            match case {
+                "stale" => state.tick += 181,
+                "blind" => world.set(cage.offset(-1, 0, 0), "nether_bricks"),
+                "paid" => state.inventory[2] = Some(Item::new("blaze_rod", 1)),
+                "air" => state.on_ground = false,
+                "gone" => world.set(cage, "air"),
+                "shared" => state.integrated = false,
+                _ => unreachable!(),
+            }
+            let mut candidate = Endgame::default();
+            candidate.finish_blaze(&state, &world, &old);
+            assert!(candidate.blaze_farm.is_none(), "{case}");
+        }
     }
 
     #[test]
