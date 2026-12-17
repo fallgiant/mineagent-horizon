@@ -32,6 +32,7 @@ pub struct Forage {
     herd_probe: Option<(u64, u64)>,
     food_miss: Option<u64>,
     empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
+    empty_surface: std::collections::VecDeque<(u64, BlockPos)>,
     pub(crate) allow_kitchen: bool,
     pub(crate) prefer_wool: bool,
     emergency_orders: std::collections::VecDeque<u64>,
@@ -650,6 +651,7 @@ impl Forage {
         if self.survey_dimension != s.dimension {
             self.survey_dimension.clone_from(&s.dimension);
             self.surveys.clear();
+            self.empty_surface.clear();
             self.herd_probe = None;
             self.desert = desert::Survey::default();
             self.pending_leg = None;
@@ -821,6 +823,13 @@ impl Forage {
         let wood_edge = if desert && coverage.is_none() && !food_search {
             Self::empty_boundary(s, &self.timber.empty_dunes)
         } else { None };
+        // Livestock can guide an initial search, but after several failed
+        // survey legs do not follow a herd back across an empty valley.
+        // Dedicated food, timber and water searches retain their own scores.
+        let surface_edge = if !food_search && coverage.is_none() && wood_edge.is_none() {
+            self.missed_surface(s);
+            Self::empty_boundary(s, &self.empty_surface)
+        } else { None };
         let wounded = food_search && s.health <= 6.;
         if wounded {
             // Even a visible herd can be unusable from a cliff or across
@@ -832,7 +841,7 @@ impl Forage {
             .entities
             .iter()
             .filter(|e| {
-                wood_edge.is_none() && prey(s, e, can_cook).is_some()
+                wood_edge.is_none() && surface_edge.is_none() && prey(s, e, can_cook).is_some()
                     // Don't keep steering back to stock that already
                     // failed its close-range safety checks. The live local
                     // decision always runs first and can still take a meal.
@@ -857,7 +866,7 @@ impl Forage {
             if !wounded { self.missed_food(s); }
             Self::empty_boundary(s, &self.empty_ground)
         } else {
-            wood_edge
+            wood_edge.or(surface_edge)
         };
         // Interrupted legs keep their bearing while still making progress.
         let direction = resume.or(self.bearing);
@@ -942,7 +951,7 @@ impl Forage {
                         cost -= 10. * gain;
                         // Repeated uphill detours cost hunger. When leaving
                         // an empty highland, prefer a dry descent if available.
-                        if origin.y >= 96 && !snowy { cost += 9. * step.y; }
+                        if surface_edge.is_none() && origin.y >= 96 && !snowy { cost += 9. * step.y; }
                     }
                     let coverage_cost = coverage.map(|penalty| penalty(origin,p,&self.surveys));
                     if let Some(dir) = direction {
@@ -980,7 +989,7 @@ impl Forage {
         let p = frontier::choose(s, w, &ctx, &candidates)
             .or_else(|| self.local_leg(s, w, span, false))?;
         // The verified new route, not a stale heading, guides later legs.
-        if resume.is_some() { self.bearing = None; }
+        if resume.is_some() || surface_edge.is_some() { self.bearing = None; }
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
@@ -1011,6 +1020,7 @@ impl Forage {
     pub fn observe(&mut self, s: &Snapshot) {
         if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
             self.empty_ground.clear();
+            self.empty_surface.clear();
             self.food_miss = None;
         }
         self.banks.refresh(s);
@@ -2444,6 +2454,75 @@ mod tests {
         }
         f.bearing = Some(Vec3::new(dx as f64, 0., dz as f64));
         f
+    }
+
+    #[test]
+    fn long_resource_survey_leaves_parallel_tracks_and_keeps_moving_outward() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,w) = fixture();
+            s.food = 18;
+            let f = s.feet();
+            let at = |a,b| f.offset(dx*a-dz*b,0,dz*a+dx*b);
+            let mut scout = Forage::default();
+            // The empty center is outside the old 24-block circle of each
+            // stance. A downhill detour left the heading facing a herd.
+            for (x,z) in [(0,-44),(18,-44),(36,-36),(42,-18),(42,0),(42,18),
+                (36,36),(18,44),(0,44)] {
+                s.tick += 80;
+                s.pos = at(x,z).bottom_center();
+                scout.record_survey(&s);
+                scout.missed_surface(&s);
+            }
+            let mut cow = entity("cow",53,0);
+            cow.pos = at(30,0).bottom_center();
+            s.entities.push(cow);
+            s.pos = f.bottom_center();
+            scout.bearing = Some(Vec3::new(dx as f64,0.,dz as f64));
+            for i in 0..4 {
+                s.tick += 90;
+                let p = scout.frontier(&s,&w,i,16.,None).unwrap();
+                let gain = (p.x-s.feet().x)*dx+(p.z-s.feet().z)*dz;
+                assert!(gain <= -10,"leg {i} from {:?} to {p:?}",s.feet());
+                s.pos=p.bottom_center();
+            }
+            // Explicit food orders still follow live observations.
+            s.pos=f.bottom_center();
+            s.tick+=1;
+            scout.food_miss=Some(s.tick);
+            let p=scout.frontier(&s,&w,5,16.,None).unwrap();
+            assert!((p.x-f.x)*dx+(p.z-f.z)*dz>=10,"{p:?}");
+        }
+    }
+
+    #[test]
+    fn surface_memory_needs_distinct_observations_and_expires_after_interruptions() {
+        let (mut s,_) = fixture();
+        let mut scout=Forage::default();
+        for i in 0..64 {
+            s.tick+=50;
+            s.pos.x=if i%2==0 {0.5} else {16.5};
+            scout.missed_surface(&s);
+        }
+        assert_eq!(scout.empty_surface.len(),2);
+        for _ in 0..40 {
+            s.tick+=50;
+            s.pos.z+=12.;
+            scout.missed_surface(&s);
+        }
+        assert_eq!(scout.empty_surface.len(),32);
+        assert!(Forage::empty_boundary(&s,&scout.empty_surface).is_some());
+        s.tick+=1300;
+        scout.missed_surface(&s);
+        assert_eq!(scout.empty_surface.len(),1);
+        s.pos.z-=100.;
+        scout.missed_surface(&s);
+        assert_eq!(scout.empty_surface.len(),1);
+        s.tick=1;
+        scout.missed_surface(&s);
+        assert_eq!(scout.empty_surface.len(),1);
+        s.dead=true;
+        scout.observe(&s);
+        assert!(scout.empty_surface.is_empty());
     }
 
     #[test]

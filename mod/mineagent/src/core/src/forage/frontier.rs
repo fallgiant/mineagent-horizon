@@ -43,6 +43,24 @@ impl BlockView for View<'_> {
 }
 
 impl Forage {
+    // Keep actual surface observations across short interruptions. Do not
+    // infer empty ground between remote arrivals or count repeated polling
+    // at one stance as additional evidence of a depleted area.
+    pub(super) fn missed_surface(&mut self, s: &Snapshot) {
+        let here = s.feet();
+        let distance = |p: BlockPos| p.bottom_center().sub(here.bottom_center()).horizontal_length();
+        if self.empty_surface.back().is_some_and(|&(tick,p)|
+            s.tick < tick || s.tick - tick > 1200 || distance(p) > 80.)
+        {
+            self.empty_surface.clear();
+        }
+        self.empty_surface.retain(|&(tick,p)| s.tick - tick < 4800 && distance(p) >= 5.);
+        if self.empty_surface.len() >= 32 {
+            self.empty_surface.pop_front();
+        }
+        self.empty_surface.push_back((s.tick,here));
+    }
+
     pub(super) fn avoided(&self, p: BlockPos) -> bool {
         self.last_choice == Some(p) || self.stalled.iter().any(|&(q, _)| q.dist_sqr(p) <= 4)
     }
