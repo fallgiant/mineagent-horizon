@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-67f851dc467a` with bridge SHA-256 `fc5f2eeb6d883eee98880cf0feb3128096718ee4cf6e936b12885314b0229e03`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-82cac05596fb` with bridge SHA-256 `5841e3288f0b2cbb6e25f46f30360a340bb881a61d12b8a2671335b0d8c6a61d`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,10 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `82cac05596fb`, the [44-block gully](results/dec17/edge_approach12.jsonl) and [24-block irregular shore](results/dec17/edge_approach13.jsonl) runs reached the Nether in 56.747 and 50.838 seconds respectively, at full health. Each started with 14 cobblestone, no dirt and no shovel. Both peaked at 13 scaffold blocks and recovered both buckets. The irregular shore required clearing a fern and short grass without disturbing two plants outside the work area. Both trials supplied equipment and terrain. Earlier gully runs failed at a partial frame or failed verification during scouting or runoff. The new runs retain the separate travel, inventory and native click checks.
+
+Fresh series 15 on `e20bf12b11b6` ended as a failure at 3,764 seconds. After making a diamond pick and mining three obsidian, it repeatedly surveyed familiar terrain. Its subsequent food search retried from the same riverbank cell for over three minutes. The operator stopped the stalled harness. No credits were reached.
 
 The [two-empty-bucket trial](results/dec17/edge_approach8.jsonl) on `4024dce33fd7` began 34 blocks from a lake with 14 cobblestone, no shovel and no dirt. The campaign collected water from the spring at 5.261 seconds and started the compact cast at 12.582 seconds. After the cast stopped at the final ignition check, the ordinary portal controller reused the frame. The gate was lit at 53.725 seconds. The bot reached the Nether at full health at 59.066 seconds with a water bucket and an empty bucket. The short test supplied equipment and terrain.
 
