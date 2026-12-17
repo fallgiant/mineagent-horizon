@@ -115,7 +115,7 @@ fn moving_parts(s: &Snapshot, site: Site, reach: f64, lead: f64) -> bool {
 }
 
 // Horizon dragon_contacts expands each wing four blocks sideways
-// and four down. After a failed return, do not jump through this zone
+// and four down. After a confirmed blast, do not jump through this zone
 // just because the head itself is clear. A short projection may veto
 // a retry, never authorize a click or replace the observed part boxes.
 fn wing_over_jump(s: &Snapshot, head: i32) -> bool {
@@ -600,11 +600,13 @@ impl Cycle {
             && (returning || moving_parts(s, site, 10., 5.))
             && let Some((head, _)) = parts(s)
         {
-            // Keep the immediate receipt jump. A delayed second try
-            // no longer shares the original pass or its hurt interval.
-            if !returning && self.confirmed > 0 && self.lift.missed > 0
-                && wing_over_jump(s, head.id)
-            {
+            // The receipt jump itself lasts longer than dragon hurt_time.
+            // In the supplied iron trial the wing floor passed at Y=66.0
+            // to 66.7: clear standing (65.8), but caught our descending
+            // head at 67.0 on blast+12. Recheck even on the first return,
+            // including after the quick-return window expires. No extra
+            // attempt or bed is spent while waiting on the dry support.
+            if self.confirmed > 0 && wing_over_jump(s, head.id) {
                 self.lift.last_rejection = Some("wing_sweep");
                 self.lift.wing_holds += 1;
                 return Some(c);

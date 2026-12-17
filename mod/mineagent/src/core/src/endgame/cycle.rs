@@ -3061,6 +3061,40 @@ mod tests {
     }
 
     #[test]
+    fn receipt_jump_waits_for_clearance_above_the_grounded_player() {
+        for offset in [6, 7] {
+            let (mut c, mut s, mut w, stage) = raised_first_use();
+            let site = c.site.unwrap();
+            w.set(site.foot, "air");
+            w.set(site.head, "air");
+            s.selected = 1;
+            s.entities[0].health = Some(161.);
+            // V129 at the first receipt, before a wing push at blast+12.
+            s.entities.push(EntityInfo {
+                id: s.entities[0].id + offset, kind: "minecraft:ender_dragon".into(),
+                pos: Vec3::new(-0.29,69.972,-4.979), vel: Vec3::new(-0.182,-0.01,0.668),
+                alive: true, width: 4., height: 2., ..Default::default()
+            });
+            s.tick += 2;
+            c.observe(&s, &w);
+            for _ in 0..4 {
+                let input = c.tick(&s, &w, &stage).unwrap();
+                assert!(!input.jump && !input.use_click);
+                assert_eq!(c.lift.report().s("lastRejection"), Some("wing_sweep"));
+                s.tick += 1;
+            }
+            assert_eq!(c.lift.report().i("missed"), Some(0));
+            assert_eq!(c.lift.report().i("quickReturns"), Some(0));
+            // Still overhead horizontally, but safely above a full jump.
+            let wing = s.entities.last_mut().unwrap();
+            wing.pos.y = 71.25;
+            wing.vel.y = 0.;
+            assert!(c.tick(&s, &w, &stage).unwrap().jump);
+            assert_eq!(c.uses, 1);
+        }
+    }
+
+    #[test]
     fn delayed_cap_retry_waits_under_cover_through_an_observed_wing_sweep() {
         let (mut c, mut s, mut w, stage) = raised_first_use();
         let site = c.site.unwrap();
