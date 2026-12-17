@@ -196,3 +196,45 @@ fn long_descent_timeout_keeps_the_failure_and_requires_a_new_verified_orbit() {
         }
     }
 }
+
+#[test]
+fn cloud_after_placement_needs_a_fresh_clear_site_and_a_new_orbit() {
+    let (mut s, mut w, stage) = fixture();
+    let mut c = place(&mut s, &mut w, &stage);
+    s.dragon_phase = Some(5);
+    c.observe(&s, &w);
+    s.entities.push(EntityInfo {
+        id: 509,
+        kind: "minecraft:area_effect_cloud".into(),
+        alive: true,
+        pos: s.pos,
+        ..Default::default()
+    });
+    assert!(c.tick(&s, &w, &stage).is_none());
+    s.tick += 401;
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert_eq!(c.status, Some("budget"));
+    let missed = c.report();
+    let site = c.site.unwrap();
+    s.entities.pop();
+    s.dragon_phase = Some(3);
+    s.tick += 40;
+    assert!(!c.try_repeat(&s, &w));
+    s.dragon_phase = Some(0);
+    c.observe(&s, &w);
+    s.tick += 40;
+    s.dragon_phase = Some(3);
+    assert!(!c.try_repeat(&s, &w));
+    // Only the dragon clearing the old bed exposes this fixture's single site.
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    s.tick += 15;
+    assert!(c.try_repeat(&s, &w));
+    let result = c.report();
+    let later = result.get("laterPerch").unwrap();
+    assert_eq!(later.i("priorUses"), Some(0));
+    assert_eq!(later.i("priorUnfired"), Some(1));
+    assert_eq!(result, missed.with("laterPerch", later.clone()));
+    assert!(c.placing.is_none() && c.uses == 0 && c.confirmed == 0);
+}
