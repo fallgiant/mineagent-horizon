@@ -527,7 +527,7 @@ impl Speedcast {
                 }
                 Ok(Some(run)) => self.edge = Some(run),
                 Err(status) => {
-                    self.last_edge = watch.report(status);
+                    self.last_edge = watch.report(status).with("ended", s.tick);
                     return None;
                 }
             }

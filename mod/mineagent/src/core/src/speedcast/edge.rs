@@ -1485,6 +1485,7 @@ mod tests {
             assert!(!caster.active());
             if fault == "timeout" {
                 assert_eq!(caster.edge_report().s("status"), Some("shoreFireTimeout"));
+                assert_eq!(caster.edge_report().i("ended"), Some(s.tick as i64));
                 assert!(caster.start(&s, &sim.world, &plan).is_none());
             }
         }

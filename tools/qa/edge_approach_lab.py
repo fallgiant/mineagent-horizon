@@ -9,11 +9,18 @@ No supplied destinations, clicks, movement, gear changes or commands after setup
 lake scouting legs. Its two-layer pool supports only the front centre pair.
 Random ticks are off for that case to isolate the fixed grassy rim from
 lava ignition. Scheduled fluid updates and fire damage remain enabled.
+
+Explicit --case fire-timeout and --case fire start at the rear bank with
+one flame. They are supplied safety tests, separate from --case all approaches.
+Timeout freezes fire spread and requires a passive 100-tick refusal.
+Recovery uses scheduled fire ticks and rain, whose outcome is stochastic.
+Only a witnessed clearance, resumed compact cast and Nether arrival pass.
 """
 import argparse
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import tempfile
@@ -30,6 +37,7 @@ KIT = {k: v for k, v in edge.KIT.items() if k not in ("dirt", "iron_shovel")}
 KIT["cobblestone"] = 14
 POLICY = dict(edge.POLICY)
 CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2), "dry": (34, 2), "late": (18, 0)}
+FIRE_CASES = ("fire", "fire-timeout")
 DRY_KIT = dict(KIT, bucket=2)
 del DRY_KIT["water_bucket"]
 FORBIDDEN = edge.FORBIDDEN + ("dirt",)
@@ -52,6 +60,7 @@ def at(x, y, z):
 
 DEEP = {at(x, -2, z) for x in range(4) for z in range(6) if z or x not in (1, 2)}
 LIP = [at(x, 0, -1) for x in (1, 2)]
+FLAME = at(1, 1, -1)
 LIP_TRIM = [dict(zip(("x", "y", "z"), p), expected="short_grass") for p in LIP]
 
 
@@ -100,7 +109,7 @@ def validate_start(case, cells):
         for p, material in mixed_blocks():
             check(cells.get(at(*p)) == material, ("Wrong natural shoreline", p, material))
             baseline[at(*p)] = "lava" if p in SHELF else "stone" if p[1] < 0 else "air"
-    if case == "late":
+    if case in FIRE_CASES or case == "late":
         for p in DEEP:
             check(cells.get(p) == "lava", ("Missing deep source", p))
             baseline[p] = "stone"
@@ -114,11 +123,14 @@ def validate_start(case, cells):
 
 def scene(case, cells):
     row = edge.read_scene(0, cells)
-    if case == "late":
+    if case in FIRE_CASES or case == "late":
         # Count the surface sources independently so the second layer
         # cannot be mistaken for additional casting progress.
         fire = edge.select(cells, "fire") | edge.select(cells, "soul_fire")
-        check(not fire, ("Fire on the supplied late bank", sorted(fire)))
+        if case in FIRE_CASES:
+            row["fires"] = sorted(fire)
+        else:
+            check(not fire, ("Fire on the supplied late bank", sorted(fire)))
         sources = set(row["lava"])
         row.update(lava=sorted(sources-DEEP), deepLava=sorted(sources & DEEP),
                    plants=[cells.get(p, "air") for p in LIP])
@@ -129,11 +141,19 @@ def scene(case, cells):
 
 
 def start(case):
+    if case in FIRE_CASES:
+        return at(1, 0, -2)
     distance, height = CASES[case]
     return at(1, height, -distance)
 
 
 def layout(case):
+    if case in FIRE_CASES:
+        yield from layout("late")
+        # Leave the flame exposed to rain. No post-start extinguishing.
+        if case == "fire":
+            yield (1, 9, -1), (1, 9, -1), "air"
+        return
     # At least six layers of soil under the starting ridge. The scout
     # cannot count a buried stone supply as part of the carried kit.
     distance, height = CASES[case]
@@ -173,7 +193,7 @@ def layout(case):
 def setup(proc, epoch, case):
     field_lab.session(proc, epoch)
     field.reset()
-    if case == "late":
+    if case in FIRE_CASES or case == "late":
         # This is a disposable copy. Keep scheduled fluid ticks and damage
         # active throughout, but remove the lottery of igniting the fixture
         # while the series-15 pack is supplied. Never extinguish live fire.
@@ -196,7 +216,7 @@ def setup(proc, epoch, case):
     stair.playing_tick(proc, epoch, lambda: False)
     field_lab.session(proc, epoch)
     check(field.player()["block_pos"] == [x, y, z], "Wrong approach start")
-    field.expect((x, y-1, z), "dirt")
+    field.expect((x, y-1, z), "stone" if case in FIRE_CASES else "dirt")
     if case == "gully":
         for i in (-1, 1, 3):
             for j in (-32, -29):
@@ -223,6 +243,26 @@ def setup(proc, epoch, case):
                                                     pinnedGather=True, surveyLakes=False))
         check_late_scout(plan["next"])
         emit("preflight", case=case, plan=plan["next"], policy=policy)
+    if case in FIRE_CASES:
+        radius = 0 if case == "fire-timeout" else 128
+        rule = "minecraft:fire_spread_radius_around_player"
+        field.cmd(f"gamerule {rule} {radius}")
+        text = field.cmd(f"gamerule {rule}").get("chat", [""])[-1]
+        check(rule.split(":")[1] in text and re.findall(r"-?\d+", text) == [str(radius)],
+              ("Unverified spread radius", text))
+        if case == "fire":
+            field.cmd("weather rain")
+        emit("fixture_rule", case=case, fireSpreadRadius=radius, rainRequested=case=="fire")
+        # Equip before ignition to avoid spending the initial 30–39 scheduled
+        # ticks on inventory slot swaps. Observe the same total supplied kit.
+        mq.call("inventory.organize_survival")
+        field.until("supplied armor equipped", lambda: mq.ctl("inventory"),
+                    lambda inv: sum(bool(a.get("item")) for a in inv["armor"]) == 4
+                    and (inv.get("offhand") or {}).get("item") == "minecraft:shield")
+        field.inventory(kit)
+        stair.playing_tick(proc, epoch, lambda: False)
+        # Last setup command. Give the first scheduled tick as much time as possible.
+        field.cmd(f"setblock {field.xyz(FLAME)} fire[age=15]")
     emit("fixture", epoch=epoch, case=case, start=start(case), goal=policy, kit=kit, terrain=list(layout(case)))
 
 
@@ -371,6 +411,74 @@ def verify_late(walk, frames, events):
                 lateLaunch=first_cast, trimSeconds=dry["seconds"])
 
 
+def sample_fire(epoch, row):
+    bridge = mq.call("mineagent.bridge_status")
+    check(bridge["epoch"] == epoch and bridge["instance"] == NAME, "Fire audit epoch changed")
+    adapter = bridge["adapter"]
+    row.update(nativeTick=mq.call("game.get_state", entities=False)["tick"],
+               heldKeys=adapter["held"].split(","), lastControls=adapter["lastControls"])
+
+
+def verify_fire(case, rows):
+    first = rows[0]
+    check(first["fires"] == [FLAME] and first["plants"] == ["short_grass"]*2,
+          "No single live fire over the grass at handoff")
+    trace = lambda r: r.get("compactEdgeTrace") or {}
+    waiting = [r for r in rows if trace(r).get("status") == "waitingForShoreFire"]
+    check(len(waiting) >= 2 and waiting[-1]["nativeTick"] > waiting[0]["nativeTick"],
+          "No sustained native fire wait")
+    since = trace(waiting[0])["since"]
+    check(type(since) is int and since >= first["nativeTick"], "Stale wait")
+    target = dict(kind="speedcast", waitForShoreFire=list(FLAME), observedAt=list(LIP[0]),
+                  base=list(at(0,-1,0)), limitTicks=100)
+    deadline = case == "fire-timeout"
+    terminal = rows[-1] if deadline else next((r for r in rows if trace(r).get("status") == "active"), None)
+    check(terminal and rows.index(terminal) > rows.index(waiting[-1]), "Missing single watch handoff")
+    stop = rows.index(terminal)
+    check(rows[rows.index(waiting[0]):stop] == waiting and all(
+          a["nativeTick"] <= b["nativeTick"] for a,b in zip(rows[:stop],rows[1:stop+1])),
+          "Interrupted wait or native clock regression")
+    for r in rows[:stop+int(deadline)]:
+        t = trace(r)
+        check(r["pos"] == first["pos"] and r["items"] == KIT and r["hp"] == 20
+              and not any(r[k] for k in ("water","scaffold","cooled","gate"))
+              and set(map(tuple, r["lava"])) == pool(case) and set(map(tuple, r["deepLava"])) == DEEP
+              and r["beforeClicks"] == r["afterClicks"] == first["beforeClicks"]
+              and not set(r["heldKeys"]).intersection({"key.use", "key.attack"})
+              and not any(k+"=true" in r["lastControls"] for k in ("attack_click","attack_hold","use_click")),
+              "Action, displacement, damage or world edit during fire wait")
+        check(r["fires"] == [FLAME] or (not deadline and not r["fires"]), "Fire spread or vanished")
+        check(r["plants"][1] == "short_grass" and (r["plants"][0] == "short_grass"
+              or (not r["fires"] and r["plants"][0] == "air")), "Premature trim")
+        if t.get("status") == "waitingForShoreFire" or r is terminal:
+            check(all(t.get(k) == v for k,v in target.items()) and t.get("since") == since,
+                  "Changed fire, rim or deadline")
+        if r["phase"] == "speedcasting" and r is not terminal:
+            check(t.get("status") == "waitingForShoreFire", "Missing native wait receipt")
+        if t.get("status") == "waitingForShoreFire":
+            check(r["phase"] == "speedcasting" and r["observedAction"] == "game.get_state"
+                  and since <= r["nativeTick"] < since+110, "Non-passive or unbounded wait")
+    check(any(r["fires"] for r in waiting), "Wait not witnessed on burning shore")
+    elapsed = terminal["nativeTick"]-since
+    proof = dict(watchSince=since,
+                 watchSamples=len(waiting), observedHandoffTicks=elapsed, waitUseClicks=0)
+    if deadline:
+        # Native receipt time precedes the slower bridge and terrain reads.
+        ended = trace(terminal).get("ended")
+        check(trace(terminal).get("status") == "shoreFireTimeout" and type(ended) is int
+              and 100 <= ended-since <= 104 and ended <= terminal["nativeTick"] <= ended+30
+              and waiting[-1]["nativeTick"] >= since+80, "Missing bounded timeout")
+        return dict(**proof, outcome="safe_timeout", enteredNether=False, nativeWaitTicks=ended-since)
+    check(since < trace(terminal)["started"] < since+100 and not terminal.get("fires", True)
+          and terminal.get("beforeClicks") == terminal.get("afterClicks") == first["beforeClicks"]
+          and not terminal["water"] and not terminal["cooled"] and not terminal["scaffold"]
+          and terminal["phase"] == "speedcasting", "Missing dry safe resumption before first use")
+    check(all(not r["fires"] for r in rows[stop:] if r["dim"] == stair.OVER and not r["gate"]),
+          "Renewed fire before ignition")
+    return dict(**proof, outcome="recovered_and_entered", enteredNether=True,
+                resumedAt=trace(terminal)["started"])
+
+
 def verify(case, rows, changes, events):
     first, last = rows[0], rows[-1]
     kit = LATE_KIT if case == "late" else DRY_KIT if case == "dry" else KIT
@@ -378,11 +486,6 @@ def verify(case, rows, changes, events):
     check(first["pos"] == list(start(case)) and first["items"] == kit and first["dim"] == stair.OVER
           and not first["cooled"] and not first["water"] and not first["gate"] and not first["scaffold"]
           and set(map(tuple, first["lava"])) == pool(case), "Missing supplied ridge or untouched pool")
-    check(last["dim"] == stair.NETHER and all(r["dim"] == stair.OVER for r in rows[:-1])
-          and len(last["pos"]) == 3 and all(type(v) is int for v in last["pos"])
-          and len(changes) == 1 and changes[0]["event"] == "dimension"
-          and changes[0]["from"] == stair.OVER and changes[0]["to"] == stair.NETHER,
-          "Missing single observed Nether crossing")
     check(all(r["hp"] == 20 and r["screen"] == "playing" and r["obsidian"] == kit.get("obsidian", 0)
               and r["items"].get("obsidian", 0) == kit.get("obsidian", 0)
               and not any(v and (k in forbidden or k.endswith("_shovel")) for k, v in r["items"].items())
@@ -394,48 +497,62 @@ def verify(case, rows, changes, events):
                   and not (e["type"] == "mission_step_started"
                            and e["data"].get("tool") in ("baritone.mine", "crafting.craft", "furnace.smelt"))
                   for e in events), "Missing history or alternative acquisition")
+    extra = verify_fire(case, rows) if case in FIRE_CASES else {}
+    if case == "fire-timeout":
+        check(not changes and all(r["dim"] == stair.OVER for r in rows), "Unexpected transition")
+        return extra
+    check(last["dim"] == stair.NETHER and all(r["dim"] == stair.OVER for r in rows[:-1])
+          and len(last["pos"]) == 3 and all(type(v) is int for v in last["pos"])
+          and len(changes) == 1 and changes[0]["event"] == "dimension"
+          and changes[0]["from"] == stair.OVER and changes[0]["to"] == stair.NETHER,
+          "Missing single observed Nether crossing")
     frames = rows[:-1]
     live = [r for r in frames if r["phase"] == "speedcasting"]
     check(live, "No compact edge controller")
-    for row in live:
-        edge.check_plan(row["plan"])
-        check(row["plan"].get("plug") == ("dirt" if case == "late" else "cobblestone"), "Unexpected plug")
-    cast = live[0]
-    extra = verify_trim(frames, cast) if case == "mixed" else {}
-    walk = frames[:frames.index(cast)+1]
-    legs = [r for r in walk if r.get("strategy") == "approach_bank"]
-    # The gully spawn is beyond the bank scanner. An ordinary scout leg can
-    # carry us into range, then the compact controller must acquire the bank.
-    route = [r for r in walk[:-1] if r.get("strategy")]
-    check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
-          and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
-    verify_handoffs(case, walk, events)
-    if case == "dry":
-        extra = verify_refill(walk)
+    if case in FIRE_CASES:
+        cast = next(r for r in live if (r.get("compactEdgeTrace") or {}).get("status") == "active")
+        walk = frames[:frames.index(cast)+1]
+        travel = 0.
     else:
-        split = walk.index(legs[0])
-        scouts = [r for r in walk[:split] if r.get("strategy")]
-        check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
-              and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
-              and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
-              "Unverified survey to bank handoff")
-    check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
-              and set(map(tuple, r["lava"])) == pool(case) for r in walk[:-1]), "Premature world edits")
-    travel = 0.
-    for a, b in zip(walk, walk[1:]):
-        delta = math.dist(a["pos"], b["pos"])
-        check(delta <= 2 + .42*(b["tick"]-a["tick"]) and delta <= 8, "Discontinuous approach")
-        travel += delta
-    if case == "late":
-        extra = verify_late(walk, frames, events)
-    else:
-        check(any(0 < r["pos"][1]-edge.ORIGIN[1] < CASES[case][1] for r in walk), "No intermediate slope")
-    if case == "gully":
-        gully = [r["pos"] for r in walk if -33 <= r["pos"][2]-edge.ORIGIN[2] <= -28]
-        check(gully and any(p[0]-edge.ORIGIN[0] not in range(-1, 4) for p in gully)
-              and all(p[1] >= edge.ORIGIN[1]+2 for p in gully), "Missing safe gully bypass")
-        check(len({tuple(r["destination"]) for r in route if r.get("destination")}) >= 2,
-              "No independent second approach leg")
+        for row in live:
+            edge.check_plan(row["plan"])
+            check(row["plan"].get("plug") == ("dirt" if case == "late" else "cobblestone"), "Unexpected plug")
+        cast = live[0]
+        extra = verify_trim(frames, cast) if case == "mixed" else {}
+        walk = frames[:frames.index(cast)+1]
+        legs = [r for r in walk if r.get("strategy") == "approach_bank"]
+        # The gully spawn is beyond the bank scanner. An ordinary scout leg can
+        # carry us into range, then the compact controller must acquire the bank.
+        route = [r for r in walk[:-1] if r.get("strategy")]
+        check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
+              and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
+        verify_handoffs(case, walk, events)
+        if case == "dry":
+            extra = verify_refill(walk)
+        else:
+            split = walk.index(legs[0])
+            scouts = [r for r in walk[:split] if r.get("strategy")]
+            check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
+                  and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
+                  and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
+                  "Unverified survey to bank handoff")
+        check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
+                  and set(map(tuple, r["lava"])) == pool(case) for r in walk[:-1]), "Premature world edits")
+        travel = 0.
+        for a, b in zip(walk, walk[1:]):
+            delta = math.dist(a["pos"], b["pos"])
+            check(delta <= 2 + .42*(b["tick"]-a["tick"]) and delta <= 8, "Discontinuous approach")
+            travel += delta
+        if case == "late":
+            extra = verify_late(walk, frames, events)
+        else:
+            check(any(0 < r["pos"][1]-edge.ORIGIN[1] < CASES[case][1] for r in walk), "No intermediate slope")
+        if case == "gully":
+            gully = [r["pos"] for r in walk if -33 <= r["pos"][2]-edge.ORIGIN[2] <= -28]
+            check(gully and any(p[0]-edge.ORIGIN[0] not in range(-1, 4) for p in gully)
+                  and all(p[1] >= edge.ORIGIN[1]+2 for p in gully), "Missing safe gully bypass")
+            check(len({tuple(r["destination"]) for r in route if r.get("destination")}) >= 2,
+                  "No independent second approach leg")
     lit = next((r for r in frames if edge.gate(0, r)), None)
     check(lit and cast["tick"] < lit["tick"] < changes[0]["tick"] <= last["tick"],
           "No complete frame and live aperture before entry")
@@ -474,6 +591,11 @@ def trial(proc, epoch, case):
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
     first.update(scene(case, edge.observe(0)), items=field.counts(), seconds=0, plan={})
+    if case in FIRE_CASES:
+        first["beforeClicks"] = first["afterClicks"] = clicks(epoch)
+        sample_fire(epoch, first)
+        check(first["fires"] == [FLAME], "Missing fire before campaign")
+        emit("fire_start", case=case, **first)
     if case == "dry":
         first.update(spring=spring(), afterClicks=clicks(epoch))
         check(first["spring"] == list(SPRING) and first["items"] == DRY_KIT, "Invalid dry departure")
@@ -494,6 +616,8 @@ def trial(proc, epoch, case):
             if row["dim"] == stair.OVER:
                 row.update(samplePhase=row["phase"], sampleStrategy=row["strategy"])
                 status = mq.call("agent.campaign_status")
+                if case in FIRE_CASES and not rows[-1].get("gate"):
+                    sample_fire(epoch, row)
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row["beforeClicks"] = clicks(epoch)
@@ -513,19 +637,29 @@ def trial(proc, epoch, case):
                     emit("approach", case=case, phase=row["phase"], strategy=row["strategy"],
                          samplePhase=row["samplePhase"], sampleStrategy=row["sampleStrategy"],
                          pos=row["pos"], destination=row["destination"], tick=row["tick"], elapsed=row["seconds"])
-                if row["phase"] == "speedcasting":
+                if case in FIRE_CASES:
+                    row["observedAction"] = result.get("action")
+                    stage = (row["compactEdgeTrace"] or {}).get("status")
+                    if stage in ("waitingForShoreFire", "shoreFireTimeout") or stage != (rows[-1].get("compactEdgeTrace") or {}).get("status"):
+                        emit("fire_status", case=case, **row)
+                    check(stage not in ("shoreFireUnsafe","shoreFireChanged","actionRejected")
+                          and (stage != "shoreFireTimeout" or case == "fire-timeout"),
+                          ("Fire recovery failed", stage))
+                    check(stage or row["seconds"] < 12, "No fire wait observed")
+                elif row["phase"] == "speedcasting":
                     edge.check_plan(row["plan"])
                 if any(row.get(k) != rows[-1].get(k) for k in
                        ("water", "cooled", "gate", "lava", "scaffold", "items", "plants", "spring")):
                     emit("shore", case=case, **row)
             rows.append(row)
-            if row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
+            stopped = case == "fire-timeout" and (row.get("compactEdgeTrace") or {}).get("status") == "shoreFireTimeout"
+            if stopped or row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
                 page = mq.call("agent.wait", after=after, all=True, limit=128)
                 check(page["epoch"] == epoch and not page["truncated"] and page["cursor"] >= row["cursor"],
                       "Lost native events")
                 events.extend(e for e in page["events"] if e["id"] <= row["cursor"])
                 after = row["cursor"]
-            if row["dim"] == stair.NETHER:
+            if stopped or row["dim"] == stair.NETHER:
                 break
         else:
             raise RuntimeError("Timed out before Nether entry")
@@ -581,7 +715,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
-    parser.add_argument("--case", choices=[*CASES, "all"], default="ridge")
+    parser.add_argument("--case", choices=[*CASES, *FIRE_CASES, "all"], default="ridge")
     args = parser.parse_args()
 
     def interrupt(signum, frame):

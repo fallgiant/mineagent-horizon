@@ -1,5 +1,8 @@
 """Offline approach trace tests. No game controls."""
 import ast
+import io
+import json
+from contextlib import redirect_stdout
 from copy import deepcopy
 from inspect import getsource
 from math import prod
@@ -84,6 +87,103 @@ def trace(case):
             lastPlanSnapshot=dict(surveyLakes=False, block=dry["pos"]), next=deepcopy(live["plan"])))
     changes[0]["tick"] += 10*distance
     return rows, changes, events
+
+
+def fire_trace(case):
+    _, (first, live, lit, last), changes, events = evidence()
+    first.update(items=qa.KIT.copy(), fires=[qa.FLAME], deepLava=sorted(qa.DEEP),
+                 plants=["short_grass"]*2, beforeClicks=3, afterClicks=3, nativeTick=40,
+                 heldKeys=[], lastControls="active=false")
+    plan = dict(kind="speedcast", waitForShoreFire=list(qa.FLAME), base=list(qa.at(0,-1,0)),
+                observedAt=list(qa.LIP[0]), limitTicks=100)
+    waiting = dict(plan, status="waitingForShoreFire", since=43)
+
+    def sample(age, trace):
+        return dict(deepcopy(first), tick=13+age, nativeTick=43+age, seconds=(3+age)/20,
+                    phase="speedcasting", observedAction="game.get_state", plan=deepcopy(plan),
+                    compactEdgeTrace=deepcopy(trace))
+
+    rows = [first, sample(2, waiting), sample(18, waiting)]
+    if case == "fire-timeout":
+        rows.extend([sample(88, waiting), sample(122, dict(waiting, status="shoreFireTimeout", ended=143))])
+        return rows, [], []
+    resume = sample(32, dict(status="active", started=73))
+    resume.update(fires=[], observedAction="inventory.ensure_hotbar")
+    live.update(fires=[], compactEdgeTrace=dict(status="active", started=73))
+    lit.update(fires=[], compactEdgeTrace=dict(status="completed", started=73))
+    for r in [live, lit, last]:
+        del r["items"]["dirt"], r["items"]["iron_shovel"]
+    return rows+[resume, live, lit, last], changes, events
+
+
+class Fire(unittest.TestCase):
+    def test_setup_requires_real_grass_and_separate_deadline_verdict(self):
+        for case in qa.FIRE_CASES:
+            cells = {}
+            for a,b,state in qa.layout(case):
+                if state == "glass hollow":
+                    continue
+                for x in range(a[0], b[0]+1):
+                    for y in range(a[1], b[1]+1):
+                        for z in range(a[2], b[2]+1):
+                            cells[qa.at(x,y,z)] = state
+            qa.validate_start(case, cells)
+            self.assertEqual(cells[qa.LIP[0]], "short_grass")
+            cells[qa.FLAME] = "fire"
+            self.assertEqual(qa.scene(case, cells)["fires"], [qa.FLAME])
+            proof = qa.verify(case, *fire_trace(case))
+            self.assertEqual(proof["waitUseClicks"], 0)
+            self.assertEqual(proof["enteredNether"], case == "fire")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                qa.emit("verdict", case=case, passed=True, **proof)
+            report = json.loads(output.getvalue())
+            self.assertFalse(report["creditsEligible"])
+            self.assertTrue(report["supplied"])
+
+    def test_idle_and_unchanged_rear_bank_are_required(self):
+        for case in qa.FIRE_CASES:
+            for fault in (dict(hp=19), dict(heldKeys=["key.use"]), dict(lastControls="attack_hold=true"),
+                          dict(afterClicks=4), dict(beforeClicks=4), dict(fires=[qa.FLAME, qa.at(2,1,-1)]),
+                          dict(plants=["air", "short_grass"]), dict(pos=list(qa.LIP[0])),
+                          dict(lava=[]), dict(deepLava=[]), dict(observedAction="edge.trim"),
+                          dict(items={}), dict(water=[qa.LIP[0]]), dict(compactEdgeTrace={})):
+                rows, changes, events = fire_trace(case)
+                rows[1].update(fault)
+                with self.subTest(case=case, fault=fault), self.assertRaises(RuntimeError):
+                    qa.verify(case, rows, changes, events)
+
+    def test_deadline_rejects_stale_reset_early_or_missing_timeout(self):
+        for fault in ("status", "since", "limitTicks", "waitForShoreFire", "early", "late", "gap", "out"):
+            rows, changes, events = fire_trace("fire-timeout")
+            if fault == "gap":
+                rows.pop(-2)
+            elif fault == "out":
+                rows[-1]["fires"] = []
+            elif fault in ("early","late"):
+                rows[-1]["compactEdgeTrace"]["ended"] = 142 if fault=="early" else 155
+            else:
+                rows[-1]["compactEdgeTrace"][fault] = None
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("fire-timeout", rows, changes, events)
+
+    def test_recovery_requires_clear_resume_before_click_then_verified_entry(self):
+        for fault in ("burning", "late", "no_click_bracket", "missing", "no_transit", "renewed"):
+            rows, changes, events = fire_trace("fire")
+            if fault == "burning":
+                rows[3]["fires"] = [qa.FLAME]
+            elif fault == "late":
+                rows[3]["compactEdgeTrace"]["started"] = 143
+            elif fault == "no_click_bracket":
+                rows[3]["afterClicks"] += 1
+            elif fault == "missing":
+                rows[3]["compactEdgeTrace"] = {}
+            elif fault == "renewed":
+                rows[4]["fires"] = [qa.FLAME]
+            else:
+                changes.clear()
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("fire", rows, changes, events)
 
 
 class Approach(unittest.TestCase):
