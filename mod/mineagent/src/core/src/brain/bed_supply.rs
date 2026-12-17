@@ -9,6 +9,9 @@ use crate::progression::fleece::TARGET;
 use crate::snapshot::{Controls, Snapshot};
 use crate::workshop;
 
+#[path = "night_refuge.rs"]
+mod night_refuge;
+
 pub(super) enum Step {
     Input(Controls),
     Tool(&'static str, Json),
@@ -42,6 +45,7 @@ struct Site {
 
 #[derive(Default)]
 pub(super) struct BedSupply {
+    refuge: night_refuge::Refuge,
     aim: Option<(Site, u64)>,
     pending: Option<(Site, Receipt, u64)>,
     owned: Option<BlockPos>,
@@ -69,7 +73,7 @@ fn solo(s: &Snapshot) -> bool {
             .any(|e| e.is_player || e.short_kind() == "player")
 }
 
-pub(super) fn safe(s: &Snapshot) -> bool {
+fn ready(s: &Snapshot) -> bool {
     solo(s)
         && s.health >= 10.
         && s.food > 6
@@ -91,6 +95,10 @@ pub(super) fn safe(s: &Snapshot) -> bool {
         && s.block_reach >= 3.
         && s.yaw.is_finite()
         && s.vel.horizontal_length() < 0.04
+}
+
+pub(super) fn safe(s: &Snapshot) -> bool {
+    ready(s)
         && !s.entities.iter().any(|e| {
             e.alive
                 && (!e.pos.is_finite()
@@ -155,7 +163,7 @@ fn site(s: &Snapshot, w: &dyn BlockView) -> Option<Site> {
                     && !s
                         .entities
                         .iter()
-                        .any(|e| e.alive && e.pos.distance_sqr(p.center()) < 4.)
+                        .any(|e| e.alive && e.short_kind() != "item" && e.pos.distance_sqr(p.center()) < 4.)
                     && [(1, 0), (-1, 0), (0, 1), (0, -1)]
                         .into_iter()
                         .all(|(x, z)| {
@@ -438,6 +446,9 @@ impl BedSupply {
         stage: &Json,
         enabled: bool,
     ) -> Option<Step> {
+        if enabled && let Some(action) = self.refuge_step(s, w, stage) {
+            return Some(action);
+        }
         self.prepare(s, w, stage, enabled, false)
     }
 

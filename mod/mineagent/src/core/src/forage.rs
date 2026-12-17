@@ -23,6 +23,7 @@ type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockP
 
 #[derive(Default)]
 pub struct Forage {
+    fleece_tried: Vec<String>,
     source: Option<Source>,
     banks: banks::Memory,
     timber: trees::Memory,
@@ -1140,6 +1141,37 @@ impl Forage {
         Some(target)
     }
 
+    /// First daylight stop for wool and mutton. Reuse ordinary prey and
+    /// pickup guards, with no scouting legs or repeated targets.
+    pub(crate) fn first_bed(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Action> {
+        if !self.prefer_wool || !self.allow_kitchen || !s.integrated || !s.in_world || s.dead || s.creative
+            || !matches!(s.dimension.as_str(),"overworld" | "minecraft:overworld")
+            || s.can_sleep_now != Some(false) || !s.day_time.is_some_and(|t|t < 12000)
+            || !s.on_ground || s.health < 18. || s.food < 18 || s.damage_taken > 0. || s.hurt_time != 0
+            || s.screen_open || s.menu.is_some() || s.using_item || s.on_fire || s.in_water || s.in_lava
+            || s.vehicle.is_some() || s.gliding || s.count("shears")>0 || s.count("crafting_table")==0
+            || !s.inventory.iter().take(36).flatten().any(|i|inventory::attack_damage(i.short())>=5.)
+            || s.inventory.iter().take(36).filter(|i|i.is_none()).count()<5
+            || s.players.iter().any(|(id,_)|id.is_empty() || !same_id(id,&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player" ||
+                e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos)<256.)
+            || !safe(w,s.feet()) { return None; }
+        if self.source.as_ref().is_some_and(|src| src.animal.as_ref().is_some_and(|id|self.fleece_tried.contains(id))
+            && s.tick.saturating_sub(src.tick)<160) && let Some(action)=self.collect(s,w) {
+            return Some(action);
+        }
+        if self.fleece_tried.len()>=4 || s.inventory.iter().take(36).flatten().any(|i|
+            i.short().ends_with("_bed") || i.short().ends_with("_wool") && i.count>=3) {return None;}
+        let (e,_,drop)=hunt_candidates(s,w,0.0..=4.,false).into_iter().find(|(e,_,_)|
+            e.short_kind()=="sheep" && !self.fleece_tried.contains(&e.uuid)
+                && e.pos.block().y==s.feet().y && line_of_sight(w,s.eye(),e.eye()) && approach(s,w,e.pos))?;
+        self.fleece_tried.push(e.uuid.clone());
+        self.remember(s,e.pos,Some(e.uuid.clone()),drop);
+        Some(("combat.start_entity".into(),Json::obj().with("uuid",e.uuid.as_str())
+            .with("continuous",false).with("allowAerial",false).with("seconds",5)
+            .with("mode","legit").with("style","sword")))
+    }
+
     pub fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<(String, Json)> {
         self.food_miss = None;
         if !s.in_world || s.dead || s.creative || !s.pos.is_finite() || s.health <= 0. {
@@ -1292,6 +1324,38 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    #[test]
+    fn daylight_wool_uses_each_nearby_adult_at_most_once_and_stops_at_one_bed() {
+        let (mut s,w)=fixture();
+        s.integrated=true;
+        s.food=20;
+        s.day_time=Some(5500);
+        s.can_sleep_now=Some(false);
+        s.entities=vec![entity("sheep",1,3)];
+        s.inventory[0]=Some(Item::new("stone_axe",1));
+        s.inventory[1]=Some(Item::new("crafting_table",1));
+        let mut f=Forage::default();
+        f.allow_kitchen=true;
+        f.prefer_wool=true;
+        for why in ["named","pet","young","shears","night","ready","ordinary"] {
+            let mut t=s.clone();
+            match why {
+                "named"=>t.entities[0].custom_named=true,
+                "pet"=>t.entities[0].tamed=true,
+                "young"=>t.entities[0].height=0.75,
+                "shears"=>t.inventory[2]=Some(Item::new("shears",1)),
+                "night"=>t.can_sleep_now=Some(true),
+                "ready"=>t.inventory[2]=Some(Item::new("gray_wool",3)),
+                _=>t.integrated=false,
+            }
+            assert!(f.first_bed(&t,&w).is_none(),"{why}");
+        }
+        let (tool,a)=f.first_bed(&s,&w).unwrap();
+        assert_eq!(tool,"combat.start_entity");
+        assert_eq!(a.s("uuid"),Some("1"));
+        assert!(f.first_bed(&s,&w).is_none());
     }
 
     #[test]

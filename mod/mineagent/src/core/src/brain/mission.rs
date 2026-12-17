@@ -633,6 +633,13 @@ impl Brain {
             m.phase = "equipping";
             return None;
         }
+        // Yield only after verified work and any urgent meal or equipment
+        // change. Never suspend a live mine, menu transaction or pickup.
+        if m.args.b("creditsRun") == Some(true)
+            && self.campaign.as_mut().is_some_and(|c| c.pause_for_bed(s))
+        {
+            return Some("prepare_rest");
+        }
         // Eating and equipping have priority. With no safe food left,
         // packing can still release one slot for the next food pickup.
         if !self.campaign_work_unsafe(s) && self.pack_supplies(&m.args, s, w) {
@@ -726,7 +733,8 @@ impl Brain {
             let mut overlap = None;
             if self.campaign.is_some() && m.args.s("goal") == Some("dragon")
                 && m.args.b("freshWorld") == Some(true) && m.args.b("pinnedGather") == Some(true)
-                && m.args.b("allowBreak") == Some(true) && m.args.b("allowPlace") == Some(true)
+                && m.args.b("allowBreak") == Some(true)
+                && m.args.b("allowPlace").unwrap_or(m.args.b("creditsRun") == Some(true))
                 && m.next.b("finishIronLoad") == Some(true) && m.next.s("tool") == Some("baritone.mine")
                 && let Some(p) = m.observed
                 && let Some(smelt) = crate::workshop::iron_overlap(s, w, p)
