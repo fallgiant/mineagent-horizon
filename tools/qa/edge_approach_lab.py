@@ -5,6 +5,8 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 1800 -- python3 -B -u tools/
 
 The only campaign instruction is a credits goal with ordinary survival permissions.
 No supplied destinations, clicks, movement, gear changes or commands after setup.
+--case late starts with a diamond pick, three obsidian and zero remaining
+lake scouting legs. Its two-layer pool supports only the front centre pair.
 """
 import argparse
 import math
@@ -24,14 +26,30 @@ from edge_cast_lab import NAME, lab, field, field_lab, mq, stair, check, emit
 KIT = {k: v for k, v in edge.KIT.items() if k not in ("dirt", "iron_shovel")}
 KIT["cobblestone"] = 14
 POLICY = dict(edge.POLICY)
-CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2), "dry": (34, 2)}
+CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2), "dry": (34, 2), "late": (18, 0)}
 DRY_KIT = dict(KIT, bucket=2)
 del DRY_KIT["water_bucket"]
 FORBIDDEN = edge.FORBIDDEN + ("dirt",)
 
 
+# Match the late_diamond_load regression including its five empty storage
+# slots. The explicit zero cap reproduces exhaustion without a prior survey.
+LATE_KIT = dict(bucket=1, water_bucket=1, cobblestone=289, flint_and_steel=1, dirt=47,
+                diamond_pickaxe=1, stone_axe=1, iron_chestplate=1, shield=1, bread=3,
+                obsidian=3, crafting_table=1, furnace=1, iron_boots=1, iron_leggings=1,
+                iron_helmet=1, acacia_log=1, andesite=29, cobbled_deepslate=37,
+                diorite=16, granite=22, iron_pickaxe=1, stone_pickaxe=1, wooden_pickaxe=1,
+                gravel=11, cooked_chicken=1, feather=2)
+LATE_POLICY = dict(POLICY, lakeSearchLegs=0)
+
+
 def at(x, y, z):
     return edge.at(0, x, y, z)
+
+
+DEEP = {at(x, -2, z) for x in range(4) for z in range(6) if z or x not in (1, 2)}
+LIP = [at(x, 0, -1) for x in (1, 2)]
+LIP_TRIM = [dict(zip(("x", "y", "z"), p), expected="short_grass") for p in LIP]
 
 
 # Only these two plants obstruct work. The two outer plants mark walkable
@@ -79,11 +97,26 @@ def validate_start(case, cells):
         for p, material in mixed_blocks():
             check(cells.get(at(*p)) == material, ("Wrong natural shoreline", p, material))
             baseline[at(*p)] = "lava" if p in SHELF else "stone" if p[1] < 0 else "air"
+    if case == "late":
+        for p in DEEP:
+            check(cells.get(p) == "lava", ("Missing deep source", p))
+            baseline[p] = "stone"
+        for x, y, z in LIP:
+            check(cells.get((x,y,z)) == "short_grass" and cells.get((x,y-1,z)) == "coarse_dirt",
+                  "Missing grass at the only shallow lip")
+            baseline[x,y,z] = "air"
+            baseline[x,y-1,z] = "stone"
     edge.validate_start(0, baseline)
 
 
 def scene(case, cells):
     row = edge.read_scene(0, cells)
+    if case == "late":
+        # Count the surface sources independently so the second layer
+        # cannot be mistaken for additional casting progress.
+        sources = set(row["lava"])
+        row.update(lava=sorted(sources-DEEP), deepLava=sorted(sources & DEEP),
+                   plants=[cells.get(p, "air") for p in LIP])
     if case == "mixed":
         row["plants"] = [cells.get(at(*p), "air") for p in PLANTS]
         check(all(cells.get(at(*p)) == "andesite" for p in SHELF), "Rock shelf changed")
@@ -103,6 +136,14 @@ def layout(case):
     yield (-11, -8, rear-1), (11, 9, 12), "glass hollow"
     yield (-10, -7, rear), (10, -1, -7), "dirt"
     yield (-10, -7, -6), (10, -1, 11), "stone"
+    if case == "late":
+        yield (1, -1, -1), (2, -1, -1), "coarse_dirt"
+        yield (1, 0, -1), (2, 0, -1), "short_grass"
+        yield (0, -2, 1), (3, -2, 5), "lava"
+        for x in (0, 3):
+            yield (x, -2, 0), (x, -2, 0), "lava"
+        yield (0, -1, 0), (3, -1, 5), "lava"
+        return
     levels = [-10, -15] if case != "gully" else [-17, -26, -36]
     for h, end in enumerate(levels):
         yield (-10, h, rear), (10, h, end), "dirt"
@@ -132,8 +173,14 @@ def setup(proc, epoch, case):
     x, y, z = start(case)
     field.cmd(f"tp @s {x+.5} {y} {z+.5} 137 0")
     field.ticks(12)
-    kit = DRY_KIT if case == "dry" else KIT
-    field.supply(**kit)
+    kit = LATE_KIT if case == "late" else DRY_KIT if case == "dry" else KIT
+    if case == "late":
+        for name, count in kit.items():
+            for n in range(0, count, 64):
+                field.give(name, min(count-n, 64))
+        field.inventory(kit)
+    else:
+        field.supply(**kit)
     stair.playing_tick(proc, epoch, lambda: False)
     field_lab.session(proc, epoch)
     check(field.player()["block_pos"] == [x, y, z], "Wrong approach start")
@@ -158,7 +205,13 @@ def setup(proc, epoch, case):
         field.expect(p, "lava[level=0]")
     validate_start(case, edge.observe(0))
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
-    emit("fixture", epoch=epoch, case=case, start=start(case), goal=POLICY, kit=kit, terrain=list(layout(case)))
+    policy = LATE_POLICY if case == "late" else POLICY
+    if case == "late":
+        plan = mq.call("agent.progression", **dict(policy, goal="dragon", creditsRun=True,
+                                                    pinnedGather=True, surveyLakes=False))
+        check_late_scout(plan["next"])
+        emit("preflight", case=case, plan=plan["next"], policy=policy)
+    emit("fixture", epoch=epoch, case=case, start=start(case), goal=policy, kit=kit, terrain=list(layout(case)))
 
 
 def verify_trim(frames, cast):
@@ -275,9 +328,42 @@ def verify_refill(walk):
                 springSource=source)
 
 
+def check_late_scout(nxt):
+    check(nxt.get("kind") == "scout" and not nxt.get("seekLake") and
+          nxt.get("lookFor") == ["obsidian", "lava"], ("Wrong conventional survey", nxt))
+
+
+def verify_late(walk, frames, events):
+    starts = [e["data"] for e in events if e["type"] == "campaign_started"]
+    check(len(starts) == 1 and starts[0].get("current") == LATE_POLICY
+          and starts[0].get("lakeLegs") == 0, "Wrong survey budget or permissions")
+    plans = [e["data"] for e in events if e["type"] == "mission_ended"]
+    check(len(plans) >= 2 and all((p.get("lastPlanSnapshot") or {}).get("surveyLakes") is False
+          for p in plans[:2]), "Fast survey was still active")
+    check_late_scout(plans[0]["next"])
+    rear = at(1, 0, -2)
+    check(plans[0]["lastPlanSnapshot"]["block"] == list(start("late"))
+          and plans[1]["lastPlanSnapshot"]["block"] == list(rear)
+          and any(tuple(r.get("destination") or []) == rear and r["strategy"] == "approach_bank"
+                  for r in walk[:-1]), "Missing direct approach to deep rim")
+    first_cast = plans[1]["next"]
+    edge.check_plan(first_cast)
+    check(first_cast.get("plug") == "dirt" and first_cast.get("trim") == LIP_TRIM
+          and all((p.get("next") or {}).get("kind") != "cast_obsidian" for p in plans)
+          and not any(e["type"] == "block_mined" for e in events), "Cooling or unrelated mining")
+    check(all(set(map(tuple, r["deepLava"])) == DEEP and r["plants"] == ["short_grass"]*2
+              for r in walk[:-1]), "Deep bank disturbed before compact cast")
+    dry = next((r for r in frames[frames.index(walk[-1]):] if r["plants"] == ["air"]*2), None)
+    check(dry and not dry["water"] and not dry["cooled"], "No dry trim receipt")
+    return dict(surveyBudget=0, deepSources=len(DEEP), originalObsidian=3,
+                lateLaunch=first_cast, trimSeconds=dry["seconds"])
+
+
 def verify(case, rows, changes, events):
     first, last = rows[0], rows[-1]
-    check(first["pos"] == list(start(case)) and first["items"] == (DRY_KIT if case == "dry" else KIT) and first["dim"] == stair.OVER
+    kit = LATE_KIT if case == "late" else DRY_KIT if case == "dry" else KIT
+    forbidden = set(FORBIDDEN)-kit.keys()
+    check(first["pos"] == list(start(case)) and first["items"] == kit and first["dim"] == stair.OVER
           and not first["cooled"] and not first["water"] and not first["gate"] and not first["scaffold"]
           and set(map(tuple, first["lava"])) == pool(case), "Missing supplied ridge or untouched pool")
     check(last["dim"] == stair.NETHER and all(r["dim"] == stair.OVER for r in rows[:-1])
@@ -285,8 +371,9 @@ def verify(case, rows, changes, events):
           and len(changes) == 1 and changes[0]["event"] == "dimension"
           and changes[0]["from"] == stair.OVER and changes[0]["to"] == stair.NETHER,
           "Missing single observed Nether crossing")
-    check(all(r["hp"] == 20 and r["screen"] == "playing" and not r["obsidian"]
-              and not any(v and (k in FORBIDDEN or k.endswith("_shovel")) for k, v in r["items"].items())
+    check(all(r["hp"] == 20 and r["screen"] == "playing" and r["obsidian"] == kit.get("obsidian", 0)
+              and r["items"].get("obsidian", 0) == kit.get("obsidian", 0)
+              and not any(v and (k in forbidden or k.endswith("_shovel")) for k, v in r["items"].items())
               for r in rows), "Damage or forbidden tool/material")
     check(all(a["tick"] <= b["tick"] and a["cursor"] <= b["cursor"] and a["seconds"] <= b["seconds"]
               for a, b in zip(rows, rows[1:])), "Clock regression")
@@ -300,7 +387,7 @@ def verify(case, rows, changes, events):
     check(live, "No compact edge controller")
     for row in live:
         edge.check_plan(row["plan"])
-        check(row["plan"].get("plug") == "cobblestone", "Unexpected plug")
+        check(row["plan"].get("plug") == ("dirt" if case == "late" else "cobblestone"), "Unexpected plug")
     cast = live[0]
     extra = verify_trim(frames, cast) if case == "mixed" else {}
     walk = frames[:frames.index(cast)+1]
@@ -327,7 +414,10 @@ def verify(case, rows, changes, events):
         delta = math.dist(a["pos"], b["pos"])
         check(delta <= 2 + .42*(b["tick"]-a["tick"]) and delta <= 8, "Discontinuous approach")
         travel += delta
-    check(any(0 < r["pos"][1]-edge.ORIGIN[1] < CASES[case][1] for r in walk), "No intermediate slope")
+    if case == "late":
+        extra = verify_late(walk, frames, events)
+    else:
+        check(any(0 < r["pos"][1]-edge.ORIGIN[1] < CASES[case][1] for r in walk), "No intermediate slope")
     if case == "gully":
         gully = [r["pos"] for r in walk if -33 <= r["pos"][2]-edge.ORIGIN[2] <= -28]
         check(gully and any(p[0]-edge.ORIGIN[0] not in range(-1, 4) for p in gully)
@@ -379,7 +469,8 @@ def trial(proc, epoch, case):
     rows, events, changes = [first], [], []
     after = first["cursor"]
     began = time.monotonic()
-    check(mq.call("agent.campaign_start", **POLICY)["active"] is True, "Campaign refused")
+    policy = LATE_POLICY if case == "late" else POLICY
+    check(mq.call("agent.campaign_start", **policy)["active"] is True, "Campaign refused")
     try:
         while time.monotonic()-began < POLICY["seconds"]-5:
             time.sleep(.06)
@@ -428,6 +519,9 @@ def trial(proc, epoch, case):
             raise RuntimeError("Timed out before Nether entry")
         check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
         stair.audit(cursors, changes)
+        if case == "late":
+            emit("late_history", events=[e for e in events if e["type"] in
+                 ("campaign_started", "mission_ended", "mission_step_started", "block_mined")])
         return verify(case, rows, changes, events)
     except Exception:
         emit("failure_context", case=case, elapsed=round(time.monotonic()-began, 3),

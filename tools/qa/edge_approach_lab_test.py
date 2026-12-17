@@ -15,6 +15,9 @@ def trace(case):
     first, live, lit, last = stages
     distance, height = qa.CASES[case]
     first.update(items=qa.KIT.copy(), pos=list(qa.start(case)))
+    if case == "late":
+        first.update(items=qa.LATE_KIT.copy(), obsidian=3, plants=["short_grass"]*2,
+                     deepLava=sorted(qa.DEEP))
     if case == "mixed":
         for stage in (first, live, lit):
             stage["lava"] = sorted(set(stage["lava"]) & qa.pool(case))
@@ -25,7 +28,7 @@ def trace(case):
     rows = [first]
     for z in range(-distance, -2, 2):
         if case != "gully":
-            y = int(z <= -15) + int(z <= -10)
+            y = 0 if case == "late" else int(z <= -15) + int(z <= -10)
             x = 1
         else:
             y = int(z <= -36) + int(z <= -26) + int(z <= -17)
@@ -62,6 +65,23 @@ def trace(case):
         cleared = deepcopy(dry)
         cleared.update(tick=dry["tick"]+6, seconds=dry["seconds"]+.3, plants=live["plants"].copy())
         rows[-3:-3] = [dry, cleared]
+    if case == "late":
+        for row in [live, lit, last]:
+            row.update(obsidian=3, plants=["air"]*2)
+            row["items"].update(obsidian=3, diamond_pickaxe=1, dirt=46)
+        live["plan"].update(plug="dirt", trim=deepcopy(qa.LIP_TRIM))
+        dry = deepcopy(rows[-4])
+        dry.update(tick=live["tick"]-12, seconds=live["seconds"]-.6, pos=list(qa.at(1,0,-2)),
+                   phase="speedcasting", plan=live["plan"].copy(), strategy=None)
+        cleared = deepcopy(dry)
+        cleared.update(tick=dry["tick"]+6, seconds=dry["seconds"]+.3, plants=live["plants"].copy())
+        rows[-3:-3] = [dry, cleared]
+        events[0].update(type="campaign_started", data=dict(current=qa.LATE_POLICY.copy(), lakeLegs=0))
+        events[1].update(type="mission_ended", data=dict(
+            lastPlanSnapshot=dict(surveyLakes=False, block=first["pos"]),
+            next=dict(kind="scout", lookFor=["obsidian", "lava"])))
+        events[2].update(type="mission_ended", data=dict(
+            lastPlanSnapshot=dict(surveyLakes=False, block=dry["pos"]), next=deepcopy(live["plan"])))
     changes[0]["tick"] += 10*distance
     return rows, changes, events
 
@@ -96,6 +116,48 @@ class Approach(unittest.TestCase):
             self.assertEqual(len(proof["portal"]), 6)
             self.assertGreater(proof["entrySeconds"], proof["ignitionSeconds"])
             self.assertGreater(proof["sampledTravel"], qa.CASES[case][0]-3)
+
+    def test_late_cast_rejects_wrong_budget_permissions_or_acquisition(self):
+        self.assertEqual(len(qa.DEEP), 22)
+        self.assertEqual(sum((v+63)//64 for v in qa.LATE_KIT.values()), 31)
+        for fault in ("budget", "break", "place", "fast", "survey", "scout", "cool", "dig",
+                      "obtain", "spend", "premature", "depth", "plan", "lip", "destination", "no_portal"):
+            rows, changes, events = trace("late")
+            current = events[0]["data"]["current"]
+            if fault == "budget":
+                current["lakeSearchLegs"] = 1
+            elif fault == "break":
+                current["allowBreak"] = False
+            elif fault == "place":
+                current["allowPlace"] = False
+            elif fault == "fast":
+                current["speedcast"] = False
+            elif fault == "survey":
+                events[1]["data"]["lastPlanSnapshot"]["surveyLakes"] = True
+            elif fault == "scout":
+                events[1]["data"]["next"]["seekLake"] = True
+            elif fault == "cool":
+                events[2]["data"]["next"]["kind"] = "cast_obsidian"
+            elif fault == "dig":
+                rows[-1]["cursor"] += 1
+                events.append(dict(type="block_mined", id=rows[-1]["cursor"]))
+            elif fault in ("obtain", "spend"):
+                rows[-2]["items"]["obsidian"] = 4 if fault == "obtain" else 2
+            elif fault == "premature":
+                rows[3]["plants"][0] = "air"
+            elif fault == "depth":
+                rows[4]["deepLava"].pop()
+            elif fault == "plan":
+                events[2]["data"]["next"]["compactEdge"] = False
+            elif fault == "lip":
+                events[2]["data"]["next"]["trim"].pop()
+            elif fault == "destination":
+                for row in rows:
+                    row["destination"] = qa.at(2,0,-2)
+            else:
+                changes.clear()
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("late", rows, changes, events)
 
     def test_dry_kit_refills_before_cast_and_preserves_control_kit(self):
         self.assertEqual(qa.KIT["water_bucket"], 1)
