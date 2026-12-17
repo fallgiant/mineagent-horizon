@@ -80,79 +80,220 @@ pub fn plan(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nodes: usize) -
     plan_with(ctx, start, goal, max_nodes, &Policy::default())
 }
 
-pub(super) fn plan_with(ctx: &PathContext, start: BlockPos, goal: &Goal, max_nodes: usize, policy: &Policy) -> PlanResult {
-    let world = SearchWorld { source: ctx.world, cells: Default::default() };
-    let ctx = PathContext { world: &world, ..ctx.clone() };
-    let mut open = BinaryHeap::new();
-    let mut labels: HashMap<BlockPos, Vec<usize>> = HashMap::new();
-    let h0 = goal.heuristic(start);
-    let mut nodes = vec![Node { pos: start, g: 0.0, parent: None, placed: 0, breath: policy.breath.map_or(0, |(b, _)| b), dominated: false }];
-    labels.insert(start, vec![0]);
-    open.push(Open { f: h0, g: 0.0, index: 0 });
-    let mut best = [(h0, None); COEFFICIENTS.len()];
-    let mut short = (h0, None);
-    let mut expanded = 0usize;
-    let mut buf = Vec::with_capacity(32);
-    let mut reason = "no_path";
-    while let Some(Open { g, index, .. }) = open.pop() {
-        let node = &nodes[index];
-        if node.dominated { continue; }
-        let pos = node.pos;
-        if goal.is_in_goal(pos) {
-            return finish(&nodes, index, true, expanded, "complete");
+pub(super) fn plan_with(
+    ctx: &PathContext,
+    start: BlockPos,
+    goal: &Goal,
+    max_nodes: usize,
+    policy: &Policy,
+) -> PlanResult {
+    if goal.is_in_goal(start) {
+        return PlanResult {
+            moves: Vec::new(),
+            complete: true,
+            cost: 0.,
+            expanded: 0,
+            reason: "complete",
+        };
+    }
+    super::budget::measure(|deadline| {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return PlanResult {
+                moves: Vec::new(),
+                complete: false,
+                cost: 0.,
+                expanded: 0,
+                reason: "time_budget",
+            };
         }
-        let h = goal.heuristic(pos);
-        if pos.dist_sqr(start) > MIN_DIST_SQR {
-            for (i, c) in COEFFICIENTS.iter().enumerate() {
-                let score = h + g / c;
-                if score < best[i].0 { best[i] = (score, Some(index)); }
-            }
-        } else if h < short.0 {
-            short = (h, Some(index));
-        }
-        if expanded >= max_nodes { reason = "budget"; break; }
-        expanded += 1;
-        let support = node.parent.as_ref().and_then(|(_, m)| m.place);
-        // Alternating perpendicular supports let the player cut across
-        // the inside of each corner while keeping a clickable side face.
-        let last_bridge = node.parent.as_ref().and_then(|(_, m)| (m.kind == super::MoveKind::Bridge).then_some(m.from));
-        let (placed, air) = (node.placed, node.breath);
-        ctx.neighbours_after(pos, support, &mut buf);
-        for mut m in buf.drain(..) {
-            let used = placed + u32::from(m.place.is_some());
-            if used > ctx.throwaway || policy.denied(&m) { continue; }
-            let Some(breath) = policy.remaining_air(&world, &m, air) else { continue };
-            let to = m.to;
-            if m.kind == super::MoveKind::Bridge && last_bridge.is_some_and(|from| from.x != to.x && from.z != to.z) {
-                m.cost -= 1.5;
-            }
-            m.cost += policy.risk(to);
-            let ng = g + m.cost;
-            let at = labels.entry(to).or_default();
-            if at.iter().any(|&i| {
-                let n = &nodes[i];
-                n.g <= ng + 1e-9 && n.placed <= used && n.breath >= breath
-            }) { continue; }
-            at.retain(|&i| {
-                let n = &mut nodes[i];
-                n.dominated = ng <= n.g && used <= n.placed && breath >= n.breath;
-                !n.dominated
-            });
-            let next = nodes.len();
-            at.push(next);
-            nodes.push(Node { pos: to, g: ng, parent: Some((index, m)), placed: used, breath, dominated: false });
-            open.push(Open { f: ng + goal.heuristic(to), g: ng, index: next });
+        let mut search = Search::new(start, goal, policy);
+        search
+            .advance(ctx, goal, max_nodes, policy, || {
+                deadline.is_some_and(|d| std::time::Instant::now() >= d)
+            })
+            .unwrap_or_else(|| search.partial(goal, "time_budget"))
+    })
+}
+
+// Preserve only owned frontier data between slices. Terrain reads, tool costs
+// and policy borrow the current snapshot anew, and the executor validates
+// every selected step against the live world before acting.
+pub(super) struct Search {
+    open: BinaryHeap<Open>,
+    labels: HashMap<BlockPos, Vec<usize>>,
+    nodes: Vec<Node>,
+    best: [(f64, Option<usize>); COEFFICIENTS.len()],
+    short: (f64, Option<usize>),
+    pub expanded: usize,
+}
+
+impl Search {
+    pub fn new(start: BlockPos, goal: &Goal, policy: &Policy) -> Self {
+        let mut open = BinaryHeap::new();
+        let mut labels: HashMap<BlockPos, Vec<usize>> = HashMap::new();
+        let h0 = goal.heuristic(start);
+        let nodes = vec![Node {
+            pos: start,
+            g: 0.0,
+            parent: None,
+            placed: 0,
+            breath: policy.breath.map_or(0, |(b, _)| b),
+            dominated: false,
+        }];
+        labels.insert(start, vec![0]);
+        open.push(Open {
+            f: h0,
+            g: 0.0,
+            index: 0,
+        });
+
+        Self {
+            open,
+            labels,
+            nodes,
+            best: [(h0, None); COEFFICIENTS.len()],
+            short: (h0, None),
+            expanded: 0,
         }
     }
-    // A loaded corner can be farther from the start yet farther from the
-    // destination than a short straight route to the boundary.
-    if let Some(index) = best.iter().filter_map(|(_, index)| *index)
-        .find(|&i| goal.heuristic(nodes[i].pos) < short.0)
-        .or(short.1)
-    {
-        return finish(&nodes, index, false, expanded, reason);
+
+    pub fn advance(
+        &mut self,
+        ctx: &PathContext,
+        goal: &Goal,
+        max_nodes: usize,
+        policy: &Policy,
+        mut expired: impl FnMut() -> bool,
+    ) -> Option<PlanResult> {
+        let Self {
+            open,
+            labels,
+            nodes,
+            best,
+            short,
+            expanded,
+        } = self;
+        let start = nodes[0].pos;
+        let world = SearchWorld {
+            source: ctx.world,
+            cells: Default::default(),
+        };
+        let ctx = PathContext {
+            world: &world,
+            ..ctx.clone()
+        };
+        let mut buf = Vec::with_capacity(32);
+        let mut reason = "no_path";
+        while !open.is_empty() {
+            // Yield *before* removing a node. No partially expanded node or
+            // borrowed host world escapes the current tick.
+            if expired() {
+                return None;
+            }
+            let Open { g, index, .. } = open.pop().unwrap();
+            let node = &nodes[index];
+            if node.dominated {
+                continue;
+            }
+            let pos = node.pos;
+            if goal.is_in_goal(pos) {
+                return Some(finish(nodes, index, true, *expanded, "complete"));
+            }
+            let h = goal.heuristic(pos);
+            if pos.dist_sqr(start) > MIN_DIST_SQR {
+                for (i, c) in COEFFICIENTS.iter().enumerate() {
+                    let score = h + g / c;
+                    if score < best[i].0 {
+                        best[i] = (score, Some(index));
+                    }
+                }
+            } else if h < short.0 {
+                *short = (h, Some(index));
+            }
+            if *expanded >= max_nodes {
+                reason = "budget";
+                break;
+            }
+            *expanded += 1;
+            let support = node.parent.as_ref().and_then(|(_, m)| m.place);
+            // Alternating perpendicular supports let the player cut across
+            // the inside of each corner while keeping a clickable side face.
+            let last_bridge = node
+                .parent
+                .as_ref()
+                .and_then(|(_, m)| (m.kind == super::MoveKind::Bridge).then_some(m.from));
+            let (placed, air) = (node.placed, node.breath);
+            ctx.neighbours_after(pos, support, &mut buf);
+            for mut m in buf.drain(..) {
+                let used = placed + u32::from(m.place.is_some());
+                if used > ctx.throwaway || policy.denied(&m) {
+                    continue;
+                }
+                let Some(breath) = policy.remaining_air(&world, &m, air) else {
+                    continue;
+                };
+                let to = m.to;
+                if m.kind == super::MoveKind::Bridge
+                    && last_bridge.is_some_and(|from| from.x != to.x && from.z != to.z)
+                {
+                    m.cost -= 1.5;
+                }
+                m.cost += policy.risk(to);
+                let ng = g + m.cost;
+                let at = labels.entry(to).or_default();
+                if at.iter().any(|&i| {
+                    let n = &nodes[i];
+                    n.g <= ng + 1e-9 && n.placed <= used && n.breath >= breath
+                }) {
+                    continue;
+                }
+                at.retain(|&i| {
+                    let n = &mut nodes[i];
+                    n.dominated = ng <= n.g && used <= n.placed && breath >= n.breath;
+                    !n.dominated
+                });
+                let next = nodes.len();
+                at.push(next);
+                nodes.push(Node {
+                    pos: to,
+                    g: ng,
+                    parent: Some((index, m)),
+                    placed: used,
+                    breath,
+                    dominated: false,
+                });
+                open.push(Open {
+                    f: ng + goal.heuristic(to),
+                    g: ng,
+                    index: next,
+                });
+            }
+        }
+
+        Some(self.partial(goal, reason))
     }
-    PlanResult { moves: Vec::new(), complete: false, cost: 0.0, expanded, reason }
+
+    pub fn partial(&self, goal: &Goal, reason: &'static str) -> PlanResult {
+        let nodes = &self.nodes;
+        let (best, short, expanded) = (&self.best, self.short, self.expanded);
+        // A loaded corner can be farther from the start yet farther from the
+        // destination than a short straight route to the boundary.
+        if let Some(index) = best
+            .iter()
+            .filter_map(|(_, index)| *index)
+            .find(|&i| goal.heuristic(nodes[i].pos) < short.0)
+            .or(short.1)
+        {
+            return finish(nodes, index, false, expanded, reason);
+        }
+        PlanResult {
+            moves: Vec::new(),
+            complete: false,
+            cost: 0.0,
+            expanded,
+            reason,
+        }
+    }
 }
 
 fn finish(nodes: &[Node], mut at: usize, complete: bool, expanded: usize, reason: &'static str) -> PlanResult {
@@ -175,6 +316,36 @@ mod tests {
 
     fn bt(b: &BlockInfo) -> Option<f64> {
         break_ticks(b, "minecraft:diamond_pickaxe").map(|t| t as f64)
+    }
+
+    #[test]
+    fn serial_slices_match_uninterrupted_search_without_restarting() {
+        let w = TestWorld::flat();
+        let ctx = PathContext::new(&w, &bt);
+        let start = BlockPos::new(0, 64, 0);
+        let goal = Goal::Block(start.offset(31, 0, 7));
+        let full = plan(&ctx, start, &goal, 3000);
+        assert!(full.complete);
+        let policy = Policy::default();
+        let mut search = Search::new(start, &goal, &policy);
+        for slice in 0..=full.expanded+1 {
+            let mut polls = 0;
+            if let Some(result) = search.advance(&ctx, &goal, 3000, &policy, || {
+                polls += 1;
+                polls > 3
+            }) {
+                assert!(slice > 0);
+                assert_eq!(result.expanded, full.expanded);
+                assert_eq!(result.moves, full.moves);
+                assert_eq!(result.cost, full.cost);
+                return;
+            }
+            if slice == 3 {
+                let partial = search.partial(&goal, "time_budget");
+                assert!(!partial.complete && !partial.moves.is_empty());
+            }
+        }
+        panic!("incremental planner did not finish");
     }
 
     #[test]

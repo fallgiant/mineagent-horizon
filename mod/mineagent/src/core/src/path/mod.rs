@@ -4,6 +4,8 @@
 //! beyond loaded terrain.
 
 pub mod astar;
+mod budget;
+pub use budget::with_tick_budget;
 pub mod executor;
 pub mod goals;
 pub mod moves;

@@ -1013,3 +1013,66 @@ fn alternating_server_corrections_cannot_renew_a_complete_route_forever() {
         assert_eq!(nav.state, NavState::Failed("no_progress:oscillating".into()), "{}", nav.status());
     }
 }
+
+#[test]
+fn exhausted_scope_yields_without_world_reads_and_recovers_afterwards() {
+    struct Deny;
+    impl crate::blocks::BlockView for Deny {
+        fn block(&self, _: P) -> Option<BlockInfo> {
+            panic!("read after budget exhausted")
+        }
+    }
+    let goal = Goal::Block(p(5, 0));
+    super::with_tick_budget(std::time::Duration::ZERO, || {
+        let ctx = PathContext::new(&Deny, &bt);
+        for _ in 0..3 {
+            let r = plan(&ctx, p(0, 0), &goal, 400);
+            assert!(!r.complete && r.moves.is_empty() && r.reason == "time_budget");
+        }
+        super::with_tick_budget(std::time::Duration::from_secs(1), || {
+            assert!(!plan(&ctx, p(0, 0), &goal, 400).complete);
+        });
+    });
+    assert!(plan(&PathContext::new(&GridWorld::flat(), &bt), p(0, 0), &goal, 400).complete);
+}
+
+#[test]
+fn suspended_navigation_brakes_revalidates_and_only_counts_finished_plans() {
+    let mut sim = Sim::new(GridWorld::flat(), p(0, 0).bottom_center());
+    let mut nav = Navigator::default();
+    nav.start(Goal::Block(p(5, 0)), walk_only());
+    for i in 0..3 {
+        sim.tick += 1;
+        let c = super::with_tick_budget(std::time::Duration::ZERO, || nav.tick(&sim.snapshot(), &sim.world));
+        assert!(c.sneak && c.forward == 0. && !c.attack_hold && !c.use_click);
+        assert_eq!(nav.replans, 0);
+        assert_eq!(nav.status().b("planning"), Some(true), "slice {i}");
+    }
+    sim.world.set(p(1, 0), "lava");
+    sim.tick += 1;
+    nav.tick(&sim.snapshot(), &sim.world);
+    assert_eq!(nav.replans, 1);
+    assert_eq!(nav.status().b("planning"), Some(false));
+    assert!(!nav.moves.iter().any(|m| m.to == p(1, 0)));
+    assert_eq!(nav.last_plan.as_ref().unwrap().i("slices"), Some(4));
+}
+
+#[test]
+fn changing_the_goal_or_cancelling_discards_queued_search() {
+    let sim = Sim::new(GridWorld::flat(), p(0, 0).bottom_center());
+    let mut nav = Navigator::default();
+    let pause = |n: &mut Navigator| {
+        super::with_tick_budget(std::time::Duration::ZERO, || n.tick(&sim.snapshot(), &sim.world));
+        assert_eq!(n.status().b("planning"), Some(true));
+    };
+    nav.start(Goal::Block(p(8, 0)), walk_only());
+    pause(&mut nav);
+    nav.stop();
+    assert_eq!(nav.status().b("planning"), Some(false));
+    nav.start(Goal::Block(p(8, 0)), walk_only());
+    pause(&mut nav);
+    nav.start(Goal::Block(p(-4, 0)), walk_only());
+    nav.tick(&sim.snapshot(), &sim.world);
+    assert_eq!(nav.moves.last().unwrap().to, p(-4, 0));
+    assert_eq!(nav.last_plan.as_ref().unwrap().i("slices"), Some(1));
+}

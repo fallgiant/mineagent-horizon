@@ -3,7 +3,7 @@
 //! watches its own progress, re-plans when knocked off the path or stuck, and continues
 //! segment by segment until the goal is reached.
 
-use super::astar::{plan_with, PlanResult};
+use super::astar::Search;
 use super::policy::{Danger, FailedEdge, Policy};
 use super::goals::Goal;
 use super::moves::{Move, MoveKind, PathContext, Region};
@@ -58,7 +58,19 @@ impl Default for NavSettings {
     }
 }
 
+struct Pending {
+    start: BlockPos,
+    goal: Goal,
+    reason: &'static str,
+    search: Search,
+    slices: u32,
+    scaffold: u32,
+    sprint: bool,
+    breath: Option<(i32, i32)>,
+}
+
 pub struct Navigator {
+    pending_search: Option<Box<Pending>>,
     pub goal: Option<Goal>,
     pub settings: NavSettings,
     pub state: NavState,
@@ -94,6 +106,7 @@ pub struct Navigator {
 impl Default for Navigator {
     fn default() -> Self {
         Navigator {
+            pending_search: None,
             goal: None,
             settings: NavSettings::default(),
             state: NavState::Idle,
@@ -147,6 +160,7 @@ impl Navigator {
         self.return_cut = false;
         self.diamond_survey = false;
         self.pending_block = None;
+        self.pending_search = None;
         self.goal = None;
         self.moves.clear();
         self.state = NavState::Idle;
@@ -183,6 +197,8 @@ impl Navigator {
             .with("bridgeLeftTicks", self.bridge_left_ticks)
             .with("bridgeRightTicks", self.bridge_right_ticks)
             .with("next", self.moves.get(self.index).map(|m| Json::obj().with("kind", m.kind.name()).with("to", m.to.arr())))
+            .with("planning", self.pending_search.is_some())
+            .with("searchExpanded", self.pending_search.as_ref().map(|p| p.search.expanded))
             .with("lastPlan", self.last_plan.clone())
             .with("lastReason", self.last_reason.clone())
     }
@@ -218,12 +234,12 @@ impl Navigator {
         ctx
     }
 
-    fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &str) {
+    fn replan(&mut self, s: &Snapshot, world: &dyn BlockView, reason: &'static str) {
         self.return_cut = false;
         let Some(goal) = self.goal.clone() else { return };
         let start = self.supported_position(s, world);
         self.failed_edges.retain(|e| e.until > s.tick);
-        if reason == "stuck" && let Some(m) = self.moves.get(self.index) {
+        if self.pending_search.is_none() && reason == "stuck" && let Some(m) = self.moves.get(self.index) {
             // Direction- and move-specific: a failed jump doesn't prohibit
             // bridging the same gap or approaching it from another side.
             if self.failed_edges.len() >= 16 { self.failed_edges.remove(0); }
@@ -233,17 +249,42 @@ impl Navigator {
         }
         let bt = |b: &BlockInfo| inventory::route_break_ticks(s, b);
         let ctx = self.context(s, world, &bt);
-        self.planned_at = s.tick;
-        self.planned_danger = if self.settings.avoid_hostiles { Danger::nearby(s) } else { Vec::new() };
         let reserve = s.max_air * 2 / 5;
-        let policy = Policy {
-            failed: &self.failed_edges, mobs: &self.planned_danger,
-            breath: (s.max_air > 0 && !s.creative).then_some(((s.air - reserve).max(0), s.max_air - reserve)),
+        let breath = (s.max_air > 0 && !s.creative).then_some(((s.air - reserve).max(0), s.max_air - reserve));
+        let resume = self.pending_search.take().filter(|p| p.start == start && p.goal == goal
+            && p.scaffold == ctx.throwaway && p.sprint == ctx.allow_sprint && p.breath == breath);
+        if resume.is_none() {
+            self.planned_at = s.tick;
+            self.planned_danger = if self.settings.avoid_hostiles { Danger::nearby(s) } else { Vec::new() };
+        }
+        let policy = Policy { failed: &self.failed_edges, mobs: &self.planned_danger, breath };
+        let mut pending = resume.unwrap_or_else(|| Box::new(Pending {
+            start, goal: goal.clone(), reason, slices: 0, search: Search::new(start, &goal, &policy),
+            scaffold: ctx.throwaway, sprint: ctx.allow_sprint, breath,
+        }));
+        let reason = pending.reason;
+        pending.slices += 1;
+        let result = super::budget::measure(|deadline| {
+            pending.search.advance(&ctx, &goal, self.settings.max_nodes, &policy,
+                || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+        });
+        // Start walking a useful partial segment after four slices. Allow
+        // extra time to round a wall, but never wait indefinitely for a path.
+        let result = match result {
+            Some(result) => result,
+            None => {
+                let partial = (pending.slices >= 4).then(|| pending.search.partial(&goal, "time_budget"));
+                if let Some(segment) = partial.filter(|r| pending.slices >= 20 || r.moves.len() >= 5) {
+                    segment
+                } else {
+                    self.pending_search = Some(pending);
+                    return;
+                }
+            }
         };
-        let result: PlanResult = plan_with(&ctx, start, &goal, self.settings.max_nodes, &policy);
         self.replans += 1;
         self.last_reason = Some(reason.to_string());
-        self.last_plan = Some(result.summary().with("searchReason", result.reason).with("reason", reason).with("start", start.arr()));
+        self.last_plan = Some(result.summary().with("slices", pending.slices).with("searchReason", result.reason).with("reason", reason).with("start", start.arr()));
         // A freshly planned complete path always has h=0, even if its first
         // step is impossible. Credit only positions we actually reached.
         let supported = s.on_ground || s.in_water;
@@ -347,10 +388,11 @@ impl Navigator {
         let feet = self.supported_position(s, world);
         if goal.is_in_goal(feet) && (s.on_ground || s.in_water) {
             self.state = NavState::Arrived;
+            self.pending_search = None;
             self.moves.clear();
             return Controls::idle();
         }
-        if self.index >= self.moves.len() {
+        if self.pending_search.is_some() || self.index >= self.moves.len() {
             // An airborne start can be inside the goal or above a gap.
             // Wait for a landing before retrying an empty search.
             if self.empty_at.is_some() && !s.on_ground && !s.in_water
@@ -358,10 +400,19 @@ impl Navigator {
             {
                 return Controls::idle();
             }
+            let replacing = self.pending_search.as_ref().is_some_and(|p|
+                !matches!(p.reason, "empty_path" | "start" | "segment_end"));
             let reason = if self.empty_at.is_some() { "empty_path" }
                 else if self.moves.is_empty() { "start" } else { "segment_end" };
             self.replan(s, world, reason);
-            if self.state != NavState::Moving || self.moves.is_empty() {
+            if self.pending_search.is_some() {
+                // Do not execute the rejected route while its replacement
+                // is incomplete. Brake at ledges and surface in water.
+                return Controls { active: true, sneak: s.on_ground && !s.in_water, jump: s.in_water, ..Controls::idle() };
+            }
+            // A delayed replacement needs the same campaign safety handoff as
+            // a synchronous replan before issuing a new dig or placement.
+            if replacing || self.state != NavState::Moving || self.moves.is_empty() {
                 return Controls::idle();
             }
         }
