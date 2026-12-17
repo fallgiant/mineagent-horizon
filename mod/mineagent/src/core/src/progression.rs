@@ -1377,10 +1377,16 @@ impl<'a> Survey<'a> {
         // A cooked chicken plus raw beef covers ordinary travel but not
         // the cooked reserve for the deep probe. Use an existing dry site
         // before a blind descent rather than hoping the shaft has one.
+        let optional_armor = next.b("beforeOptionalArmor") == Some(true);
         let descending = self.fast_credits && !self.survey_lakes && self.tier == 3
             && args.b("prepareDeepMeal") == Some(true) && args.b("explore") != Some(false)
-            && args.b("returnForHandles") != Some(true) && next.i("nearbyMatches") == Some(0)
-            && matches!(self.ore_trip(next), Some((3, 1..)))
+            && args.b("returnForHandles") != Some(true)
+            && (if optional_armor {
+                s.inventory.iter().take(36).flatten().any(|it| it.count > 0 && pick_tier(it.short()) >= 3
+                    && it.durability_left().is_some_and(|left| left > 3))
+            } else {
+                next.i("nearbyMatches") == Some(0) && matches!(self.ore_trip(next), Some((3, 1..)))
+            })
             && self.pickup_safe() && s.health >= 18. && s.food >= 18 && s.damage_taken == 0.
             && !s.dead && !s.gliding && s.vehicle_id.is_none()
             && s.count("water_bucket") > 0 && s.count("crafting_table") > 0
@@ -1444,7 +1450,8 @@ impl<'a> Survey<'a> {
         // complete load before moving on. Split stacks or a single underfunded
         // meal must not displace the usual coal/board plan or a live bank.
         let leaves = normalize("leaf_litter");
-        if !deep && next.b("seekLake") == Some(true) && s.hurt_time == 0 && s.damage_taken == 0.
+        if (optional_armor || !deep && next.b("seekLake") == Some(true))
+            && s.hurt_time == 0 && s.damage_taken == 0.
             && s.food >= 18 && s.health >= 18.
             && let Some((raw,cooked,count,value)) = batch(8)
             && ready + count * value >= target
@@ -1456,8 +1463,13 @@ impl<'a> Survey<'a> {
         {
             workshop::station_site(s, self.world, &[])?;
             return Some(self.smelt_job(raw, cooked, count, Some(leaves))
-                .with("reason", "Use carried leaf litter for a full food reserve before surveying the next bank."));
+                .with("reason", if optional_armor {
+                    "Cook the missing deep ration with leaf litter before prospecting for optional armor."
+                } else { "Use carried leaf litter for a full food reserve before surveying the next bank." }));
         }
+        // The armor handoff must not spend the boards reserved for tools
+        // or start a fuel trip. Keep the original ore target on refusal.
+        if optional_armor { return None; }
         // One log yields four boards. Even with two reserved for handles
         // the remaining pair cooks three items. Require a complete meal,
         // room for the boards and the same safe furnace site as a real job.
@@ -2507,10 +2519,10 @@ impl<'a> Survey<'a> {
     // The conventional descent can run past Y -52 and on to a completed
     // frame. Use the same kit gate throughout: no altitude, ore-count or
     // remaining-leg threshold that could send a miner back up the stair.
-    fn deep_armor_ready(&self) -> bool {
+    fn deep_armor_equipped(&self) -> bool {
         let s = self.s;
         self.fast_credits && !self.survey_lakes && self.tier >= 3
-            && s.health >= 16. && s.food >= 15 && self.prepared_food() >= TRAVEL_MINIMUM
+            && s.health >= 16. && s.food >= 15
             && !s.in_lava && !s.on_fire && !s.gliding && s.vehicle.is_none()
             && !s.in_water && s.on_ground && !s.using_item && s.damage_taken == 0. && s.hurt_time == 0
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
@@ -2637,10 +2649,10 @@ impl<'a> Survey<'a> {
         };
         let ingots = s.count("iron_ingot");
         let raw = s.count("raw_iron");
-        let deep = matches!(item, "iron_helmet" | "iron_boots")
+        let optional_armor = matches!(item, "iron_helmet" | "iron_boots")
             && missing.iter().all(|id| matches!(*id, "iron_helmet" | "iron_boots"))
-            && self.deep_armor_ready();
-        if deep {
+            && self.deep_armor_equipped();
+        if optional_armor && self.prepared_food() >= TRAVEL_MINIMUM {
             if s.food == 15 { return Some(("food", self.provision())); }
             // Four ready ingots buy boots even if a helmet is first in
             // recipe order. Never consume the last handles for a partial
@@ -2700,6 +2712,15 @@ impl<'a> Survey<'a> {
             return Some((stage, self.need("iron_ingot", due)));
         }
         let mut step = self.need(item, s.count(item) + 1);
+        // When a cooked ration is the only missing gate, prepare it before
+        // starting another armor mine. Replan from actual cooked inventory
+        // so a local ore face, if present, is still gathered on the next pass.
+        if optional_armor && self.tier == 3 && self.prepared_food() < TRAVEL_MINIMUM
+            && raw == 0 && ingots < 4 && s.count("leaf_litter") >= 2
+            && matches!(step.s("kind"), Some("gather" | "scout"))
+        {
+            step.set("beforeOptionalArmor", true);
+        }
         if self.pinned && step.s("tool") == Some("crafting.craft") {
             if lake {
                 let carried = s.count("bucket") + s.count("water_bucket").min(1);
@@ -3393,7 +3414,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step;
     }
     if goal == "dragon" && dim == "overworld" && survey.pinned && args.b("freshWorld") == Some(true)
-        && stage == "eyes" && !events.events.iter().rev()
+        && (stage == "eyes" || stage == "armor" && next.b("beforeOptionalArmor") == Some(true))
+        && !events.events.iter().rev()
             .take_while(|e| !matches!(e.kind.as_str(), "world_left" | "world_joined")
                 && s.millis.saturating_sub(e.at_ms) < 90_000)
             .any(|e| e.kind == "mission_ended"
@@ -5283,6 +5305,51 @@ mod tests {
         }
         w.set(s.feet().offset(1,0,0),"nether_portal");
         assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("enter_portal"));
+    }
+
+    #[test]
+    fn ration_precedes_unfunded_minor_armor_and_preserves_local_iron() {
+        // Series 21 spent three more furnace deployments seeking helmet
+        // and boots before cooking the same beef it had at the leggings.
+        let (mut s, mut w, a) = deep_armor_kit();
+        let a = a.with("prepareDeepMeal",true);
+        s.inventory[5] = Some(Item::new("cooked_chicken",1));
+        s.inventory[11] = Some(Item::new("beef",1));
+        s.inventory[12] = Some(Item::new("leaf_litter",3));
+        s.inventory[13] = Some(Item::new("birch_log",2));
+        let p = s.feet().offset(1,0,0);
+        w.set(p,"iron_ore");
+        let meal = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(meal.b("portalMeal"),Some(true),"{meal}");
+        let load = meal.get("arguments").unwrap();
+        assert_eq!(load.s("fuel"),Some("minecraft:leaf_litter"));
+        assert_eq!(load.s("input"),Some("minecraft:beef"));
+        assert_eq!(load.i("count"),Some(1));
+        let mut events = EventStore::new("ration".into());
+        events.push("mission_ended",0,Json::obj().with("next",meal));
+        assert_ne!(next(&plan(&s,&w,&events,&a)).b("portalMeal"),Some(true));
+        for flag in ["prepareDeepMeal","freshWorld","creditsRun","allowBreak","allowPlace","explore"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("portalMeal"),Some(true),"{flag}");
+        }
+        for slot in [1,2,4,7,11,12,37,38,40] {
+            let mut short = s.clone();
+            short.inventory[slot] = None;
+            assert_ne!(next(&go(&short,&w,a.clone())).b("portalMeal"),Some(true),"slot {slot}");
+        }
+        for (id,n) in [("iron_ingot",4),("raw_iron",1)] {
+            let mut supplied = s.clone();
+            supplied.inventory[14] = Some(Item::new(id,n));
+            assert_ne!(next(&go(&supplied,&w,a.clone())).b("portalMeal"),Some(true),"{id}");
+        }
+        s.inventory[11] = Some(Item::new("cooked_beef",1));
+        s.inventory[12] = Some(Item::new("leaf_litter",1));
+        let ore = go(&s,&w,a.clone());
+        assert_eq!(next(&ore).get("observedAt"),Some(&Json::from(p.arr())),"{ore}");
+        w.set(p,"air");
+        s.inventory[14] = Some(Item::new("raw_iron",1));
+        let departure = go(&s,&w,a);
+        assert_eq!(next(&departure).get("lookFor"),
+            Some(&Json::from(vec!["diamond_ore","deepslate_diamond_ore"])),"{departure}");
     }
 
     #[test]
