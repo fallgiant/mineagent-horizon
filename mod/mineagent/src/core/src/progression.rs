@@ -817,7 +817,7 @@ impl<'a> Survey<'a> {
     // controller still owns the final ray and inventory confirmation.
     fn branch_supply(&self, log: &Json) -> Option<Json> {
         let s = self.s;
-        if !self.fast_credits || !self.survey_lakes || !self.pinned || !self.dig
+        if !self.fast_credits || !self.pinned || !self.dig
             || !(1..=2).contains(&self.tier) || s.food < 18 || s.health < 18.
             || !self.pickup_safe() || s.damage_taken > 0. || s.gliding || s.feet().y < 48
             || s.count("crafting_table") == 0 || log.s("tool") != Some("baritone.mine")
@@ -1865,6 +1865,61 @@ impl<'a> Survey<'a> {
             .with("reason", "Refuel before placing the armor furnace for a single ingot."))
     }
 
+    fn iron_fuel_ticks(&self, handles: u32, reserve: u32) -> Option<u32> {
+        let mut boards = 0u32;
+        let mut ticks = 0u32;
+        for (id, &n) in &self.stock {
+            if id.ends_with("_log") && workshop::burn_ticks(id) == Some(300) {
+                boards += 4 * n;
+            } else if id.ends_with("_planks") && workshop::burn_ticks(id) == Some(300) {
+                boards += n;
+            } else if workshop::automatic_fuel(id, "minecraft:raw_iron") {
+                let usable = if short(id) == "stick" { n.saturating_sub(handles) } else { n };
+                ticks += usable * workshop::burn_ticks(id)?;
+            }
+        }
+        Some(ticks + 300 * boards.saturating_sub(reserve))
+    }
+
+    // A spent lake survey leaves the buckets funded but can still require
+    // an iron pick and sixteen ingots of armor. Count the remaining work,
+    // not just the next eight-ore load. Reserve handles for both picks.
+    fn conventional_fuel(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || self.survey_lakes || !self.pinned || !self.dig
+            || !matches!(self.tier, 2 | 3) || self.ore_trip(next)?.0 != 2
+            || next.i("nearbyMatches") != Some(0)
+            || s.count("iron_chestplate") == 0 || s.count("shield") == 0
+            || s.count("crafting_table") == 0 || s.count("furnace") == 0
+            || s.health < 18. || s.food < 18 || s.gliding || s.damage_taken > 0.
+            || self.nutrition < TRAVEL_MINIMUM || !self.pickup_safe()
+        { return None; }
+        let mut bill = if self.tier == 2 { 3u32 } else { 0 };
+        for (piece, cost) in [("iron_leggings",7), ("iron_helmet",5), ("iron_boots",4)] {
+            if !s.inventory.iter().flatten().any(|it| it.count > 0
+                && armor_slot(&it.id) == armor_slot(piece) && armor_points(&it.id) >= armor_points(piece)
+                && it.durability_left().is_none_or(|left| left >= 3))
+            { bill += cost; }
+        }
+        let need = bill.saturating_sub(s.count("iron_ingot")) * 200;
+        let handles = if self.tier == 2 { 4 } else { 2 };
+        let reserve = 2 * u32::from(s.count("stick") < handles);
+        // Optimistic continuous burn: take extra fuel only for a proven
+        // shortfall even if every batch could use its entire last plank.
+        if self.iron_fuel_ticks(handles, reserve)? >= need { return None; }
+        if s.count("coal") + s.count("charcoal") == 0 && self.pickup_ready(events, "coalReserve")
+            && let Some(step) = self.adjacent_coal(8)
+        { return Some(step); }
+        // Iron-pick departures already have their own timber policy.
+        if self.tier != 2 || s.feet().y < 48 || !self.needs_optional_timber(true, events)
+            || self.prepared_food() < 6
+        { return None; }
+        let log = self.gather(LOGS, "log");
+        let step = if self.optional_timber(&log) { log } else { self.branch_supply(&log)? };
+        Some(step.with("optionalTimber", true).with("armorTimber", true).with("noTerrainEdits", true)
+            .with("reason", "Take reachable fuel for iron equipment without burning diamond pick handles."))
+    }
+
     // Burning the last two handles for one ingot cannot finish an armor
     // recipe from zero. Bring the ordinary local fuel pickup forward once
     // so a second furnace deployment is unnecessary. Never start a scout.
@@ -1918,24 +1973,10 @@ impl<'a> Survey<'a> {
         }
         let protected = 2 * u32::from(s.count("stick") < 2) + 6 * u32::from(s.count("shield") == 0)
             + 4 * u32::from(s.count("crafting_table") == 0);
-        let mut boards = 0u32;
-        let mut ticks = 0u32;
-        for (id, &count) in &self.stock {
-            if id.ends_with("_log") && workshop::burn_ticks(id) == Some(300) {
-                boards += 4 * count;
-            } else if workshop::automatic_fuel(id, "minecraft:raw_iron") {
-                if id.ends_with("_planks") {
-                    boards += count;
-                } else {
-                    let usable = if short(id) == "stick" { count.saturating_sub(2) } else { count };
-                    ticks += usable * workshop::burn_ticks(id)?;
-                }
-            }
-        }
         let bill = self.lake_iron() + 8 * u32::from(s.count("iron_chestplate") == 0)
             + u32::from(s.count("shield") == 0);
         let load = bill.saturating_sub(s.count("iron_ingot")).min(8);
-        if ticks + 300 * boards.saturating_sub(protected) >= 200 * load {
+        if self.iron_fuel_ticks(2, protected)? >= 200 * load {
             return None;
         }
         self.adjacent_coal(4)
@@ -3350,7 +3391,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && !s.players.iter().any(|(uuid, _)| uuid.is_empty() || !uuid.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player);
     let fresh_miner = solo_miner && matches!(survey.tier, 2 | 3);
-    if let Some(step) = survey.armor_timber(stage, &next, events) {
+    if let Some(step) = survey.conventional_fuel(&next, events)
+        .or_else(|| survey.armor_timber(stage, &next, events))
+    {
         next = step;
     }
     if solo_miner && let Some(step) = survey.starter_timber(&next, events) {
@@ -3370,7 +3413,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         if survey.optional_timber(&extra) {
             next = extra.with("optionalTimber", true)
                 .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
-        } else if survey.tier == 1 && let Some(branch) = survey.branch_supply(&extra) {
+        } else if survey.survey_lakes && survey.tier == 1 && let Some(branch) = survey.branch_supply(&extra) {
             next = branch;
         } else if survey.fast_start && survey.survey_lakes && survey.tier==1
             && s.integrated && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire
@@ -5565,6 +5608,48 @@ mod tests {
         s.inventory[12]=Some(Item::new("coal",1));
         let batch=go(&s,&w,a);
         assert_eq!(next(&batch).get("arguments").unwrap().i("count"),Some(8),"{batch}");
+    }
+
+    #[test]
+    fn spent_lake_departure_preserves_the_last_handles_for_the_diamond_pick() {
+        let (mut s, mut w, _) = deep_armor_kit();
+        s.inventory[0] = Some(Item::new("beef", 3));
+        s.inventory[5] = Some(Item::new("cooked_mutton", 1));
+        s.inventory[8] = Some(Item::new("birch_log", 3));
+        s.inventory[11] = Some(Item::new("leaf_litter", 4));
+        s.inventory[37] = None;
+        let p = s.feet().offset(1, 4, 0);
+        w.set(p, "birch_log");
+        let scout = Json::obj().with("kind", "scout").with("lookFor", vec!["iron_ore"])
+            .with("nearbyMatches", 0);
+        let check = |s: &Snapshot, w: &GridWorld, events: &EventStore, next: &Json| {
+            let mut survey = Survey::new(s, w);
+            survey.fast_credits = true;
+            survey.dig = true;
+            survey.can_cast = true;
+            survey.pinned = true;
+            survey.scan();
+            survey.conventional_fuel(next, events)
+        };
+        let mut events = EventStore::new("fuel".into());
+        let step = check(&s, &w, &events, &scout).unwrap();
+        assert_eq!(step.get("observedAt"), Some(&Json::from(p.arr())));
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        assert_eq!(step.b("optionalTimber"), Some(true));
+        assert!(check(&s, &w, &events, &scout.clone().with("nearbyMatches", 1)).is_none());
+        s.inventory[8] = Some(Item::new("birch_log", 4));
+        assert!(check(&s, &w, &events, &scout).is_none());
+        s.inventory[8] = Some(Item::new("birch_log", 3));
+        s.inventory[12] = Some(Item::new("coal", 1));
+        assert!(check(&s, &w, &events, &scout).is_none());
+        s.inventory[12] = None;
+        w.set(s.feet().offset(-1,0,0), "coal_ore");
+        let coal = check(&s, &w, &events, &scout).unwrap();
+        assert_eq!(coal.b("coalReserve"), Some(true));
+        events.push("mission_step_started", 0, coal);
+        assert_eq!(check(&s, &w, &events, &scout), Some(step.clone()));
+        for _ in 0..2 { events.push("mission_step_started", 0, step.clone()); }
+        assert!(check(&s, &w, &events, &scout).is_none());
     }
 
     #[test]
