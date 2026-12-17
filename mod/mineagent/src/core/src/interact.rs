@@ -252,11 +252,11 @@ mod tests {
 // Test the actual f32 view angles against every cell the short ray could
 // enter. Sampling at a fixed stride missed a 0.0176-block slice of dirt
 // above a live target and kept the crosshair on that dirt indefinitely.
-fn clear_pick(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3) -> bool {
-    clear_pick_in_reach(world, eye, target, at, 4.2)
+pub(crate) fn clear_pick_in_reach(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3, reach: f64) -> bool {
+    clear_pick_using(&mut |p| world.block(p).is_some_and(|b| b.passable()), eye, target, at, reach)
 }
 
-pub(crate) fn clear_pick_in_reach(world: &dyn BlockView, eye: Vec3, target: BlockPos, at: Vec3, reach: f64) -> bool {
+fn clear_pick_using(passable: &mut impl FnMut(BlockPos) -> bool, eye: Vec3, target: BlockPos, at: Vec3, reach: f64) -> bool {
     if eye.distance_sqr(at) > reach * reach {
         return false;
     }
@@ -275,7 +275,7 @@ pub(crate) fn clear_pick_in_reach(world: &dyn BlockView, eye: Vec3, target: Bloc
                 let cell = BlockPos::new(x, y, z);
                 if cell != target
                     && Aabb::block(cell).ray_hit(eye, dir).is_some_and(|d| d <= entry + 1e-6)
-                    && world.block(cell).is_none_or(|b| !b.passable())
+                    && !passable(cell)
                 {
                     return false;
                 }
@@ -292,12 +292,26 @@ pub fn exposed_hit(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> Option
     if !eye.is_finite() || center.distance_sqr(eye) > 5.1 * 5.1 {
         return None;
     }
-    if clear_pick(world, eye, target, center) {
+    // At most 5.1 blocks to the centre means at most six cells per
+    // axis, including both endpoints. Faces are probed only on the eye
+    // side, inside that same box. Cache just this call, never across ticks.
+    let start = eye.block();
+    let lo = BlockPos::new(start.x.min(target.x), start.y.min(target.y), start.z.min(target.z));
+    let mut cache = [[[None; 6]; 6]; 6];
+    exposed_hit_using(eye, target, |p| {
+        let slot = &mut cache[(p.x - lo.x) as usize][(p.y - lo.y) as usize][(p.z - lo.z) as usize];
+        *slot.get_or_insert_with(|| world.block(p).is_some_and(|b| b.passable()))
+    })
+}
+
+fn exposed_hit_using(eye: Vec3, target: BlockPos, mut passable: impl FnMut(BlockPos) -> bool) -> Option<Vec3> {
+    let center = target.center();
+    if clear_pick_using(&mut passable, eye, target, center, 4.2) {
         return Some(center);
     }
     for (x, y, z) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
         let normal = Vec3::new(x as f64, y as f64, z as f64);
-        if eye.sub(center).dot(normal) <= 0.5 || !world.block(target.offset(x, y, z)).is_some_and(|b| b.passable()) {
+        if eye.sub(center).dot(normal) <= 0.5 || !passable(target.offset(x, y, z)) {
             continue;
         }
         let face = center.add(normal.scale(0.498));
@@ -313,7 +327,7 @@ pub fn exposed_hit(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> Option
         };
         for (u, v) in [(0., 0.), (0., 0.33), (0., -0.33), (0.33, 0.), (-0.33, 0.)] {
             let hit = face.add(tangent.scale(u)).add(vertical.scale(v));
-            if clear_pick(world, eye, target, hit) {
+            if clear_pick_using(&mut passable, eye, target, hit, 4.2) {
                 return Some(hit);
             }
         }
@@ -326,6 +340,40 @@ mod face_test {
     use super::*;
     use crate::sim::GridWorld;
     #[test]
+    fn face_retries_reuse_cell_reads_without_changing_hits() {
+        use std::cell::Cell;
+        struct Counter(GridWorld, Cell<usize>);
+        impl BlockView for Counter {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let t = BlockPos::new(-2, 70, -1);
+        let mut w = Counter(GridWorld::flat(), Cell::new(0));
+        w.0.set(t, "stone");
+        for sign in [-1, 1] {
+            for blocker in ["air", "dirt", "lava"] {
+                w.0.set(t.offset(sign, 0, 0), blocker);
+                w.0.set(t.up(), "dirt");
+                for (x, y, z) in [(0.8, 1.12, 0.), (2., 2., 2.), (4., 0., 0.), (5.1, 0., 0.)] {
+                    let eye = t.center().add(Vec3::new(sign as f64 * x, y, z));
+                    w.1.set(0);
+                    let reference = exposed_hit_using(eye, t, |p| w.block(p).is_some_and(|b| b.passable()));
+                    let raw = w.1.replace(0);
+                    assert_eq!(exposed_hit(&w, eye, t), reference);
+                    assert!(w.1.get() <= raw);
+                    if x == 4. && blocker == "dirt" {
+                        assert!(reference.is_none());
+                        assert!(w.1.get() < raw, "cached {} vs {raw}", w.1.get());
+                    }
+                }
+            }
+            w.0.set(t.offset(sign, 0, 0), "air");
+        }
+    }
+
+    #[test]
     fn live_dirt_lip_and_mirrored_packed_ice_pick_the_stone_face() {
         for (target, dz, cover) in [
             (BlockPos::new(802, 68, 719), -1., "dirt"),
@@ -337,7 +385,7 @@ mod face_test {
             let eye = target
                 .center()
                 .add(Vec3::new(-0.00005208492, 1.12000000476837, dz * 1.081980966276));
-            assert!(!clear_pick(&w, eye, target, target.center()));
+            assert!(!clear_pick_in_reach(&w, eye, target, target.center(), 4.2));
             let hit = exposed_hit(&w, eye, target).unwrap();
             let (yaw, pitch) = look_angles(eye, hit);
             let dir = crate::geom::view_vector(yaw, pitch);

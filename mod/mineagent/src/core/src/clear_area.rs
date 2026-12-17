@@ -13,9 +13,14 @@ use crate::geom::Vec3;
 pub(crate) fn visible_target(world: &dyn BlockView, eye: Vec3, target: BlockPos) -> bool {
     let delta = target.center().sub(eye);
     let steps = (delta.length() * 20.0).ceil().max(1.0) as i32;
+    // Retain the original sample positions, including exact edge and
+    // corner crossings. Consecutive samples in a cell share one read.
+    let mut previous = None;
     for step in 0..=steps {
         let cell = eye.add(delta.scale(step as f64 / steps as f64)).block();
         if cell == target { return true; }
+        if previous == Some(cell) { continue; }
+        previous = Some(cell);
         if world.block(cell).is_none_or(|b| !b.passable()) { return false; }
     }
     false
@@ -392,6 +397,44 @@ mod tests {
     use super::*;
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn visibility_preserves_sampled_corners_and_reads_each_crossed_cell_once() {
+        use std::cell::Cell;
+        struct Ray {
+            blocker: Option<BlockPos>,
+            unloaded: bool,
+            reads: Cell<usize>,
+        }
+        impl BlockView for Ray {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.reads.set(self.reads.get() + 1);
+                if self.blocker == Some(p) {
+                    return (!self.unloaded).then(|| crate::blocks::classify("stone"));
+                }
+                Some(crate::blocks::BlockInfo::air())
+            }
+        }
+        let eye = Vec3::new(-0.5, 65.5, -0.5);
+        let w = Ray { blocker: None, unloaded: false, reads: Cell::new(0) };
+        assert!(visible_target(&w, eye, eye.block().offset(32, 0, 0)));
+        assert_eq!(w.reads.get(), 32); // The original loop made 630 reads.
+        for offset in [(4, 0, 4), (-4, -4, 4), (3, 1, -4), (0, 0, 0)] {
+            let target = eye.block().offset(offset.0, offset.1, offset.2);
+            let delta = target.center().sub(eye);
+            let steps = (delta.length() * 20.).ceil().max(1.) as i32;
+            let cells: Vec<_> = (0..=steps)
+                .map(|i| eye.add(delta.scale(i as f64 / steps as f64)).block())
+                .take_while(|&p| p != target).collect();
+            for p in cells.iter().copied().chain([target, target.up(), target.down()]) {
+                for unloaded in [true, false] {
+                    let w = Ray { blocker: Some(p), unloaded, reads: Cell::new(0) };
+                    assert_eq!(visible_target(&w, eye, target), !cells.contains(&p), "{p:?}");
+                    assert!(w.reads.get() <= cells.iter().collect::<BTreeSet<_>>().len());
+                }
+            }
+        }
+    }
 
     fn run(sim: &mut Sim, area: &mut ClearArea, ticks: usize) {
         for _ in 0..ticks {
