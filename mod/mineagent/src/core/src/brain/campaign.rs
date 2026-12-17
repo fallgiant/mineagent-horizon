@@ -303,6 +303,7 @@ pub(super) struct Campaign {
     detour: detour::Memory,
     trail: return_path::ReturnPath,
     deep_lake: deep_lake::Probe,
+    mine_handoffs: u8,
     departure: departure_bank::Departure,
     revisit: revisit::Revisit,
     entry: Option<(BlockPos, u64)>,
@@ -474,6 +475,29 @@ impl Campaign {
     fn survey_lakes(&self, args: &Json) -> bool {
         self.survey_budget_available(args) && self.lake_recovery.retries < LakeRecovery::LIMIT
             && !self.lava_survey.exhausted
+    }
+
+    // A funded expedition already at diamond depth can prospect locally
+    // before climbing all the way back to look for an unknown surface pool.
+    // Suppress only optional survey advice. The ordinary planner still sees
+    // a reachable cast, existing portal, meal, gear or safety requirement.
+    fn survey_this_mission(&mut self, s: &Snapshot, w: &dyn BlockView, args: &Json) -> bool {
+        if !self.survey_lakes(args) {
+            return false;
+        }
+        if self.mine_handoffs < 12
+            && self.deep_lake.untried()
+            && !self.deep_lake.relocated()
+            && !self.visited_end
+            && !self.reclaim.active()
+            && self.stationary_surveys < 2
+            && args.b("returnForHandles") != Some(true)
+            && deep_lake::funded_mine(s, w, args, &self.ore_surveys)
+        {
+            self.mine_handoffs += 1;
+            return false;
+        }
+        true
     }
 
     // The ordinary aggregate cap and stall checks run before any scout.
@@ -968,6 +992,7 @@ impl Brain {
             detour: Default::default(),
             trail: Default::default(),
             deep_lake: Default::default(),
+            mine_handoffs: 0,
             departure: Default::default(),
             revisit: Default::default(),
             entry: None,
@@ -2421,7 +2446,7 @@ impl Brain {
             args.set("conventionalSurvey", credits && args.b("surveyLakes") != Some(false)
                 && args.b("explore") != Some(false) && args.get("lakeSearchLegs").is_none()
                 && c.deep_lake.total_legs() > 0);
-            args.set("surveyLakes", c.survey_lakes(&args));
+            args.set("surveyLakes", c.survey_this_mission(s,w,&args));
         }
         if s.millis < c.cast_after {
             args.set("speedcast", false);
@@ -7264,6 +7289,92 @@ mod tests {
         s.inventory[39] = Some(Item::new("iron_helmet", 1));
         c.retry_lake_after_progress(&s, &w, &stage);
         assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn funded_deep_mine_finishes_diamond_survey_before_an_optional_surface_search() {
+        let (mut b, mut s, mut w) = fixture();
+        s.integrated = true;
+        let f = BlockPos::new(0, -42, 0);
+        s.pos = f.bottom_center();
+        for i in 0..=13 {
+            w.set(f.offset(0, i, 0), "air");
+        }
+        for i in 1..=4 {
+            w.set(f.offset(0, -i, 0), "gravel");
+        }
+        for (slot, id, n) in [
+            (0, "water_bucket", 1),
+            (1, "bucket", 1),
+            (2, "flint_and_steel", 1),
+            (3, "iron_pickaxe", 1),
+            (4, "acacia_planks", 5),
+            (5, "crafting_table", 1),
+            (6, "cobblestone", 64),
+            (7, "cobbled_deepslate", 64),
+            (8, "stone_axe", 1),
+            (9, "cooked_porkchop", 2),
+            (10, "furnace", 1),
+            (36, "iron_boots", 1),
+            (37, "iron_leggings", 1),
+            (38, "iron_chestplate", 1),
+            (39, "iron_helmet", 1),
+            (40, "shield", 1),
+        ] {
+            s.inventory[slot] = Some(Item::new(id, n));
+        }
+        s.inventory[3].as_mut().unwrap().damage = 103;
+        let stage = goal("credits")
+            .with("freshWorld", true)
+            .with("fastStart", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        for denied in [
+            stage.clone().with("lakeSearchLegs", 8),
+            stage.clone().with("surveyLakes", true),
+            stage.clone().with("allowBreak", false),
+            stage.clone().with("allowPlace", false),
+            stage.clone().with("returnForHandles", true),
+            stage.clone().with("freshWorld", false),
+        ] {
+            assert!(c.survey_this_mission(&s, &w, &denied), "{denied}");
+        }
+        for slot in [0, 3, 4, 5, 6, 8, 9, 37, 40] {
+            let mut short = s.clone();
+            short.inventory[slot] = None;
+            assert!(c.survey_this_mission(&short, &w, &stage), "slot {slot}");
+        }
+        let mut wet = w.clone();
+        wet.set(f.offset(0, -5, 0), "water");
+        assert!(c.survey_this_mission(&s, &wet, &stage));
+        assert_eq!(c.mine_handoffs, 0);
+        let survey = c.survey_this_mission(&s, &w, &stage);
+        assert!(!survey);
+        let args = stage
+            .clone()
+            .with("goal", "dragon")
+            .with("creditsRun", true)
+            .with("pinnedGather", true)
+            .with("allowBreak", true)
+            .with("surveyLakes", survey);
+        let plan = crate::progression::plan(&s, &w, &b.events, &args);
+        let next = plan.get("next").unwrap();
+        assert_eq!(
+            next.get("lookFor"),
+            Some(&Json::from(vec!["diamond_ore", "deepslate_diamond_ore"])),
+            "{plan}"
+        );
+        w.set(f, "cobblestone");
+        w.set(f.up(), "cobblestone");
+        s.pos = f.up().up().bottom_center();
+        assert!(!c.survey_this_mission(&s, &w, &stage));
+        // The preference is bounded even with perfect equipment. It never
+        // charges surface patrols or refreshes either exploration budget.
+        for _ in 2..12 {
+            assert!(!c.survey_this_mission(&s, &w, &stage));
+        }
+        assert!(c.survey_this_mission(&s, &w, &stage));
+        assert_eq!((c.lake_legs, c.deep_lake.total_legs()), (0, 0));
     }
 
     #[test]

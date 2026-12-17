@@ -72,6 +72,113 @@ fn authorized(stage: &Json) -> bool {
             .all(|k| stage.b(k) != Some(false))
 }
 
+// This is a preference between two existing policies, never an edit
+// permit. Forecast only on real grounded mine handoffs. Each actual
+// stair, shaft, bank approach and resource pickup is separately checked.
+pub(super) fn funded_mine(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    stage: &Json,
+    recent: &[BlockPos],
+) -> bool {
+    let p = s.feet();
+    if !(-54..=-32).contains(&p.y)
+        || !super::lava_survey::Survey::automatic(stage)
+        || stage.b("fastStart") != Some(true)
+        || !s.integrated
+        || !s.in_world
+        || s.dead
+        || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || s.creative
+        || !s.on_ground
+        || !s.pos.is_finite()
+        || s.in_water
+        || s.in_lava
+        || s.on_fire
+        || s.screen_open
+        || s.menu.is_some()
+        || s.using_item
+        || s.gliding
+        || s.vehicle.is_some()
+        || s.vehicle_id.is_some()
+        || s.health < 18.
+        || s.food < 18
+        || s.damage_taken > 0.
+        || s.hurt_time > 0
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.short_kind() == "player"
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) <= 144.
+        })
+    {
+        return false;
+    }
+    if [
+        "diamond_pickaxe",
+        "netherite_pickaxe",
+        "obsidian",
+        "blaze_rod",
+        "blaze_powder",
+        "ender_eye",
+    ]
+    .iter()
+    .any(|id| s.count(id) > 0)
+        || s.count("diamond") >= 3
+        || s.count("water_bucket") == 0
+        || s.count("bucket") == 0
+        || s.count("crafting_table") == 0
+        || crate::speedcast::igniter(s).is_none()
+        || deep_meal::reserve(s) < 8
+        || inventory::throwaway_count(s) < PILLAR
+        || ![(38, 6), (37, 5)].into_iter().all(|(slot, points)| {
+            s.item(slot).is_some_and(|it| {
+                it.count > 0
+                    && inventory::armor_slot(&it.id) == Some(slot)
+                    && inventory::armor_points(&it.id) >= points
+                    && it.durability_left().is_some_and(|n| n > 10)
+            })
+        })
+        || !s.item(40).is_some_and(|it| {
+            it.short() == "shield" && it.count > 0 && it.durability_left().is_some_and(|n| n > 10)
+        })
+    {
+        return false;
+    }
+    let stock = || {
+        s.inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .filter(|it| it.count > 0)
+    };
+    // Three cuts per tread plus a short gallery and the actual vein.
+    let needed = 3 * (p.y + 52).max(0) as u32 + 32;
+    if !stock()
+        .any(|it| it.short() == "iron_pickaxe" && it.durability_left().is_some_and(|n| n >= needed))
+        || !stock().any(|it| {
+            (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
+                && inventory::attack_damage(it.short()) >= 6.
+                && it.durability_left().is_some_and(|n| n > 10)
+        })
+        || s.count("stick") < 2
+            && !stock().any(|it| {
+                it.short().ends_with("_log") || it.short().ends_with("_planks") && it.count >= 2
+            })
+    {
+        return false;
+    }
+    // A narrow vertical shaft need not have a roof. Its dry surrounding
+    // rock is evidence of the mine, not proof of a return for a later probe.
+    (deep_meal::mine_cover(w, p) || Probe::shaft_walls(w, p))
+        && (super::return_path::safe(s, w, p)
+            || super::vertical::gravel_branch(s, w, recent).is_some())
+}
+
 impl Probe {
     pub(super) fn total_legs(&self) -> u32 {
         self.retired_legs + self.legs
@@ -545,24 +652,28 @@ impl Probe {
         p.y <= 0
             && p.y > BANK_Y
             && trail.recorded(p)
-            && (2..=8).all(|dy| {
-                let q = p.offset(0, dy, 0);
-                w.block(q).is_some_and(|b| b.is_air())
-                    && AXES
-                        .iter()
-                        .filter(|&&(x, z)| {
-                            w.block(q.offset(x, 0, z)).is_some_and(|b| {
-                                b.full()
-                                    && b.standable()
-                                    && !b.falls
-                                    && b.fluid == Fluid::None
-                                    && super::soil_or_rock(&b.id)
-                            })
+            && Self::shaft_walls(w, p)
+    }
+
+    fn shaft_walls(w: &dyn BlockView, p: BlockPos) -> bool {
+        (2..=8).all(|dy| {
+            let q = p.offset(0, dy, 0);
+            w.block(q).is_some_and(|b| b.is_air())
+                && AXES
+                    .iter()
+                    .filter(|&&(x, z)| {
+                        w.block(q.offset(x, 0, z)).is_some_and(|b| {
+                            b.full()
+                                && b.standable()
+                                && !b.falls
+                                && b.fluid == Fluid::None
+                                && super::soil_or_rock(&b.id)
                         })
-                        .take(2)
-                        .count()
-                        == 2
-            })
+                    })
+                    .take(2)
+                    .count()
+                    == 2
+        })
     }
 
     pub(super) fn report(&self) -> Json {
