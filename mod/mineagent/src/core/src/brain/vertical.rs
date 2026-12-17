@@ -243,6 +243,101 @@ fn gravel_base(w: &dyn BlockView, origin: BlockPos) -> bool {
     false
 }
 
+// A furnace or gravel survey can leave us one step below an existing
+// underground return. This does not make gravel a general mining floor.
+fn dry_tread(s:&Snapshot,w:&dyn BlockView,p:BlockPos)->bool {
+    clear(w,p) && clear(w,p.up()) && safe_ring(w,p) && safe_ring(w,p.up())
+        && w.block(p.down()).is_some_and(|b| if b.id=="gravel" {
+            gravel_base(w,p)
+        } else {stable(&b)})
+        && !super::return_path::exposed(s,w,p)
+        && !s.entities.iter().any(|e|e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+            && e.pos.distance_sqr(p.center())<36.)
+}
+
+// A player may be on ground with their centre over a hole and their
+// heel still on the previous gravel column. Only walk onto the actual
+// supporting face. Do not invent a diagonal shortcut or jump off the lip.
+fn heel(s:&Snapshot,w:&dyn BlockView,to:BlockPos)->bool{
+    let from=s.feet();
+    let d=to.bottom_center().sub(s.pos);
+    s.on_ground && at_floor(s) && d.x.abs()<0.8 && d.z.abs()<0.8
+        && from.y==to.y && from.x.abs_diff(to.x)+from.z.abs_diff(to.z)==1
+        && clear(w,from.down()) && safe_ring(w,from) && safe_ring(w,from.up())
+        && w.block(from.down().down()).is_some_and(|b|stable(&b))
+        && gravel_base(w,to) && dry_tread(s,w,to)
+}
+
+// A separate replan from the higher tread may find a low roof blocking
+// an otherwise open exit. Clear only the one natural stone above our
+// head, never the furnace or the support of a falling block.
+fn roof(s:&Snapshot,w:&dyn BlockView,p:BlockPos)->bool{
+    safe_ring(w,p) && w.block(p.up()).is_some_and(|b|stable(&b) && soil_or_rock(&b.id))
+        && w.block(p).is_some_and(|b|b.is_air() ||
+            matches!(b.id.as_str(),"stone"|"andesite"|"granite"|"diorite"|"deepslate"|"tuff")
+            && stable(&b) && b.breakable() && !b.avoid_break
+            && inventory::best_tool_for(s,&b).is_some())
+}
+
+fn quiet_gravel(s:&Snapshot)->bool{
+    s.integrated && s.in_world && !s.dead && !s.creative && s.health>=8. && s.pos.is_finite()
+        && matches!(s.dimension.as_str(),"overworld"|"minecraft:overworld")
+        && !s.in_water && !s.in_lava && !s.on_fire && !s.gliding && !s.using_item
+        && !s.screen_open && s.menu.is_none() && s.vehicle.is_none() && s.vehicle_id.is_none()
+        && s.hurt_time==0 && s.damage_taken==0.
+        && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e|e.is_player || e.short_kind()=="player")
+}
+
+// Walk the open flight first. Even a confirmed obstruction must be
+// observed again on the final landing before a separate cut can start.
+pub(super) fn gravel_walk(s:&Snapshot,w:&dyn BlockView,allow_cut:bool)->Option<Vec<Move>>{
+    let mut from=s.feet();
+    if !quiet_gravel(s) || !ready(s,w) {return None;}
+    let mut steps=Vec::new();
+    if clear(w,from.down()){
+        let to=SIDES.into_iter().map(|(x,z)|from.offset(x,0,z)).find(|&q|heel(s,w,q))?;
+        steps.push(Move{from,to,kind:MoveKind::Traverse,cost:cost::WALK_ONE_BLOCK,
+            breaks:vec![],place:None,sprint:false});
+        from=to;
+    }
+    for _ in 0..3{
+        let loose=gravel_base(w,from);
+        if !loose && (!steps.is_empty() || !SIDES.into_iter().any(|(x,z)|
+            w.block(from.offset(x,0,z)).is_some_and(|b|b.id=="gravel"))){break;}
+        if !dry_tread(s,w,from){break;}
+        let head=from.up().up();
+        let cut=!clear(w,head);
+        if cut && !(allow_cut && steps.is_empty() && loose && roof(s,w,head)){break;}
+        let Some(to)=SIDES.into_iter().map(|(x,z)|from.offset(x,1,z))
+            .filter(|&q|w.block(q.down()).is_some_and(|b|if b.id=="gravel" {!cut}
+                else {loose && (soil_or_rock(&b.id)|| b.id=="furnace")}))
+            .filter(|&q|dry_tread(s,w,q))
+            .min_by_key(|q|w.block(q.down()).is_none_or(|b|b.falls))
+        else{break};
+        steps.push(Move{from,to,kind:MoveKind::Ascend,cost:cost::WALK_ONE_BLOCK+cost::jump_one_block(),
+            breaks:if cut {vec![head]}else{vec![]},place:None,sprint:false});
+        from=to;
+        if cut{break;}
+    }
+    (!steps.is_empty()).then_some(steps)
+}
+
+pub(super) fn retain_gravel_walk(s:&Snapshot,w:&dyn BlockView,m:&Move)->bool{
+    if !quiet_gravel(s) || m.place.is_some() || m.sprint || !dry_tread(s,w,m.to){return false;}
+    if m.kind==MoveKind::Traverse {
+        return m.breaks.is_empty() && gravel_base(w,m.to)
+            && (s.feet()==m.to || s.feet()==m.from && heel(s,w,m.to));
+    }
+    let head=m.from.up().up();
+    m.kind==MoveKind::Ascend && m.to.y==m.from.y+1
+        && m.from.x.abs_diff(m.to.x)+m.from.z.abs_diff(m.to.z)==1
+        && dry_tread(s,w,m.from) && if m.breaks.is_empty(){clear(w,head)} else {
+            m.breaks==[head] && gravel_base(w,m.from) && roof(s,w,head)
+                && w.block(m.to.down()).is_some_and(|b|stable(&b)&& (soil_or_rock(&b.id)||b.id=="furnace"))
+        }
+}
+
 pub(super) fn gravel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !gravel_base(w, origin)

@@ -1147,6 +1147,9 @@ impl Brain {
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if c.last.b("gravelWalk") == Some(true) {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        !vertical::retain_gravel_walk(s,w,m))
                 } else if c.last.b("duneStair") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         if m.kind == crate::path::MoveKind::Descend {
@@ -2929,7 +2932,21 @@ impl Brain {
         }
         let mut gravel_lift = false;
         if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
-        if let Some(support) = crate::forage::ledge_support(s,w) {
+        if c.last.get("gravelWalk").is_some() { c.last.set("gravelWalk",false); }
+        if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && (origin.y<48 || buried(w,origin))
+            && let Some(mut moves)=vertical::gravel_walk(s,w,allow_break)
+        {
+            c.last.set("gravelWalk",true);
+            goal=Goal::Block(moves.last().unwrap().to);
+            if moves[0].breaks.is_empty() {
+                surface_walk=Some(moves);
+                strategy="leave_stone_stair";
+            } else {
+                return_step=moves.pop();
+                strategy="cut_return_step";
+            }
+        } else if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
         } else if fresh_scout && ids.contains(&"stone") && c.stationary_surveys < 2
@@ -7249,6 +7266,89 @@ mod tests {
             b.campaign = Some(c);
             b.campaign_tick(&s, &w);
             assert!(b.nav_task.is_none());
+        }
+    }
+
+    #[test]
+    fn forage_returns_up_supported_gravel_before_a_separate_ceiling_cut() {
+        // Series 30. At the pit lip the player can be standing on the
+        // first tread, hanging over its edge, or one block below it.
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let pit=BlockPos::new(0,49,0);
+            let a=pit.offset(dx,1,dz);
+            let b=a.offset(dx,1,dz);
+            let top=b.offset(dx,1,dz);
+            let head=b.up().up();
+            let mut sim=Sim::new(GridWorld::flat(),pit.bottom_center());
+            sim.give(0,"iron_pickaxe",1);
+            for (p,layers,room) in [(pit,0,3),(a,2,3),(b,4,2),(top,0,2)] {
+                for y in 1..=layers {sim.world.set(p.offset(0,-y,0),"gravel");}
+                for y in 0..room {sim.world.set(p.offset(0,y,0),"air");}
+            }
+            sim.world.set(top.down(),"furnace");
+            for y in 2..=5 {sim.world.set(top.offset(0,-y,0),"gravel");}
+            let stage=goal("credits").with("freshWorld",true).with("allowPlace",false).with("allowBreak",false);
+            let next=Json::obj().with("kind","forage").with("lookFor",vec!["wheat","melon"]);
+            let mut s=sim.snapshot();
+            s.integrated=true;
+            let heel=a.bottom_center().sub(Vec3::new(dx as f64*0.68,0.,dz as f64*0.68));
+            for pos in [pit.bottom_center(),heel,a.bottom_center()] {
+                s.pos=pos;
+                let mut brain=Brain::new("qa","session".into());
+                start(&mut brain,&s,&sim.world,stage.clone());
+                let mut c=brain.campaign.take().unwrap();
+                c.last=Json::obj();
+                brain.scout(&mut c,&s,&sim.world,&stage,&next);
+                assert_eq!(c.last.b("gravelWalk"),Some(true),"{pos:?} {}",c.last);
+                let nav=&brain.nav;
+                assert_eq!(nav.moves.last().unwrap().to,b);
+                assert!(nav.segment_complete && !nav.settings.allow_break && !nav.settings.allow_place
+                    && !nav.settings.allow_parkour && !nav.settings.allow_water && !nav.settings.allow_sprint);
+                for m in &nav.moves {
+                    assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                    assert!(vertical::retain_gravel_walk(&s,&sim.world,m));
+                }
+                let mut unsupported=sim.world.clone();
+                unsupported.set(b.offset(0,-5,0),"air");
+                assert!(!vertical::retain_gravel_walk(&s,&unsupported,nav.moves.last().unwrap()));
+                c.next=s.millis+1000;
+                brain.campaign=Some(c);
+                brain.campaign_tick(&s,&unsupported);
+                assert!(brain.nav_task.is_none());
+            }
+            s.pos=b.bottom_center();
+            assert!(vertical::gravel_walk(&s,&sim.world,false).is_none());
+            let mut brain=Brain::new("qa","session".into());
+            let edits=stage.clone().with("allowBreak",true);
+            start(&mut brain,&s,&sim.world,edits.clone());
+            let mut c=brain.campaign.take().unwrap();
+            c.last=Json::obj();
+            brain.scout(&mut c,&s,&sim.world,&edits,&next);
+            assert_eq!(c.last.s("strategy"),Some("cut_return_step"));
+            assert!(brain.nav.settings.allow_break && !brain.nav.settings.allow_place);
+            let step=&brain.nav.moves[0];
+            assert_eq!(step.to,top);
+            assert_eq!(step.breaks,vec![head]);
+            assert!(vertical::retain_gravel_walk(&s,&sim.world,step));
+            for (q,id) in [(head,"furnace"),(head.up(),"gravel"),(head.up(),"water"),
+                (head.offset(dz,0,-dx),"lava"),(b.offset(0,-5,0),"air"),(top.up(),"stone")] {
+                let mut changed=sim.world.clone();
+                changed.set(q,id);
+                assert!(!vertical::retain_gravel_walk(&s,&changed,step),"{q:?} {id}");
+                assert!(vertical::gravel_walk(&s,&changed,true).is_none(),"{q:?} {id}");
+            }
+            sim.world.set(head,"air");
+            assert!(vertical::retain_gravel_walk(&s,&sim.world,step));
+            s.pos=pit.bottom_center();
+            let clear=vertical::gravel_walk(&s,&sim.world,false).unwrap();
+            assert_eq!(clear.last().unwrap().to,top);
+            assert_eq!(clear.len(),3);
+            assert!(clear.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+            s.pos=pit.up().bottom_center();
+            assert!(vertical::gravel_walk(&s,&sim.world,false).is_none());
+            s.pos=heel;
+            sim.world.set(a.offset(0,-3,0),"air");
+            assert!(vertical::gravel_walk(&s,&sim.world,false).is_none());
         }
     }
 
