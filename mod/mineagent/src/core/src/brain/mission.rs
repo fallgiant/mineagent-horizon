@@ -192,7 +192,10 @@ impl Brain {
             }
             return None;
         }
-        if let Some(controls) = self.campaign_escape(s, w) {
+        if let Some(mut controls) = self.campaign_escape(s, w) {
+            // Evasion owns movement before ordinary combat can see an arrow.
+            // Keep its world-space path even when facing back to block.
+            self.combat.guard_retreat(s, w, &mut controls);
             return Some(controls);
         }
         let m = self.mission.as_mut()?;
@@ -293,7 +296,9 @@ impl Brain {
             if let Some((_, food, _)) = self.eating.as_mut() {
                 *food = s.food;
             }
-            return Some(m.escape.tick(s, w));
+            let mut controls = m.escape.tick(s, w);
+            self.combat.guard_retreat(s, w, &mut controls);
+            return Some(controls);
         }
         None
     }
@@ -1043,6 +1048,41 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn campaign_archer_escape_keeps_moving_under_guard_then_releases_to_sprint() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "stone_pickaxe", 1);
+        sim.give(38, "iron_chestplate", 1);
+        sim.give(40, "shield", 1);
+        let mut b = Brain::new("trial", "epoch".into());
+        let args = Json::obj().with("goal", "credits").with("freshWorld", true);
+        b.call("agent.campaign_start", &args, &sim.snapshot(), &sim.world);
+        sim.entities.push(crate::snapshot::EntityInfo {
+            id: 31, kind: "minecraft:skeleton".into(), height: 1.9, alive: true,
+            hostile: true, pos: Vec3::new(0.5, 64., 9.5), using_item: Some(true),
+            ..Default::default()
+        });
+        let mut moving_guard = false;
+        let mut released = false;
+        for tick in 0..40 {
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            // A pursuing shooter holds its separation across the opening volley.
+            s.entities[0].pos = s.pos.add(Vec3::new(0., 0., 9.));
+            s.entities[0].using_item = Some(tick < 15);
+            let c = b.mission_escape(&s, &sim.world).unwrap_or_default();
+            if c.use_hold {
+                assert!(!c.sprint && !c.attack_click && !c.use_click);
+                assert!(crate::geom::view_vector(c.yaw.unwrap(), 0.).z > 0.7);
+                moving_guard |= c.moving();
+            } else if tick > 25 && c.moving() {
+                released = true;
+            }
+            sim.apply(&c);
+        }
+        assert!(moving_guard && released && sim.pos.z < 0.5, "{:?}", sim.pos);
+    }
 
     #[test]
     fn wounded_campaign_does_not_start_a_furnace_just_after_a_hit() {

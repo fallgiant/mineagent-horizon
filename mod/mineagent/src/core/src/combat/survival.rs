@@ -1,6 +1,7 @@
 //! Short, local defenses for equipped survivors. No orders, terrain edits,
 //! player selection or pursuit of remembered locations.
 use super::*;
+mod retreat_guard;
 
 fn walker(e: &EntityInfo) -> bool {
     matches!(
@@ -70,6 +71,7 @@ fn detect(s: &Snapshot, w: &dyn BlockView, walker_range: f64) -> Option<i32> {
 
 #[derive(Default)]
 pub(super) struct Defense {
+    retreat: retreat_guard::Watch,
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
     attempt: Option<(i32, u64, Option<f32>)>,

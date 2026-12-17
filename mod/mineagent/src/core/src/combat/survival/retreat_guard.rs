@@ -1,0 +1,323 @@
+//! Shield only during short ranged threats. Keep the navigator's exact
+//! movement keys in world space, including diagonals on narrow treads.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Watch {
+    sighting: Option<(u64, u64)>,
+    draw: Option<(i32, u64, u64)>,
+}
+
+fn arrow_time(s: &Snapshot, e: &EntityInfo) -> Option<f64> {
+    if !e.alive
+        || !matches!(e.short_kind(), "arrow" | "spectral_arrow")
+        || !e.pos.is_finite()
+        || !e.vel.is_finite()
+        || e.vel.length_sqr() < 0.04
+        || e.pos.distance_sqr(s.pos) > 24. * 24.
+    {
+        return None;
+    }
+    // Predict the closest horizontal pass to our moving body. Finite
+    // width allows for drag, interpolation, and slowing under guard.
+    let offset = e.pos.sub(s.pos);
+    let v = e.vel.sub(s.vel).horizontal();
+    if v.length_sqr() < 0.04 {
+        return None;
+    }
+    let t = -offset.dot(v) / v.length_sqr();
+    if !(0.0..=13.).contains(&t) || offset.horizontal().add(v.scale(t)).length_sqr() > 1.5 * 1.5 {
+        return None;
+    }
+    let y = offset.y + e.vel.y * t - 0.025 * t * (t - 1.);
+    (-0.8..=2.8).contains(&y).then_some(t)
+}
+
+fn face(s: &Snapshot, c: &mut Controls, aim: Vec3) {
+    let yaw = c.yaw.unwrap_or(s.yaw);
+    let target = look_angles(s.pos, aim).0;
+    let quarter = (crate::geom::wrap_degrees(target - yaw) / 90.).round() as i32;
+    let (f, l) = (c.forward, c.strafe);
+    (c.forward, c.strafe) = match quarter {
+        1 => (-l, f),
+        -1 => (l, -f),
+        2 | -2 => (-f, -l),
+        _ => (f, l),
+    };
+    c.yaw = Some(crate::geom::wrap_degrees(yaw + 90. * quarter as f32));
+    c.pitch = Some(-25.);
+    c.use_hold = true;
+    c.sprint = false;
+}
+
+fn drawing(e: &EntityInfo) -> Option<bool> {
+    match e.short_kind() {
+        "skeleton" | "stray" | "bogged" | "parched" => e.using_item,
+        _ => None,
+    }
+}
+
+impl Combat {
+    pub(crate) fn guard_retreat(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
+        if !self.self_defense
+            || !self.shield_enabled
+            || self.paused
+            || self.guard.is_some()
+            || self.order.is_some()
+            || !s.in_world
+            || s.dead
+            || s.creative
+            || s.screen_open
+            || s.menu.is_some()
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.gliding
+            || s.vehicle.is_some()
+            || s.vehicle_id.is_some()
+            || !s.pos.is_finite()
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || !c.active
+            || c.use_hold
+            || c.use_click
+            || c.attack_hold
+            || c.attack_click
+            || c.select.is_some()
+            || !c.inventory.is_empty()
+            || !c.actions.is_empty()
+            || s.offhand_cooldown
+            || s.using_item
+                && !s.blocking
+                && self
+                    .last_block_tick
+                    .is_none_or(|t| s.tick.checked_sub(t) != Some(1))
+            || !s.offhand().is_some_and(|i| {
+                i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|n| n > 0)
+            })
+        {
+            return;
+        }
+        // Never sacrifice sprint separation to a melee pursuer or lit fuse.
+        // The dedicated creeper guard has already had first refusal.
+        if s.entities.iter().any(|e| {
+            e.alive
+                && (e.fuse_lit
+                    || !archer(e)
+                        && (e.hostile || e.targeting_me || e.is_player)
+                        && e.pos.distance_sqr(s.pos) < 64.)
+        }) {
+            return;
+        }
+        let shot = s
+            .entities
+            .iter()
+            .filter_map(|e| Some((e, arrow_time(s, e)?)))
+            .filter(|(e, _)| line_of_sight(w, s.eye(), e.pos))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let shooter = s
+            .entities
+            .iter()
+            .filter(|e| {
+                archer(e)
+                    && s.automatic_threat(e)
+                    && e.pos.distance_sqr(s.pos) <= 16. * 16.
+                    && e.health.is_none_or(|hp| hp > 0.)
+                    && line_of_sight(w, s.eye(), e.eye())
+            })
+            .min_by_key(|e| (drawing(e) != Some(true), e.pos.block().dist_sqr(s.feet())));
+        // A close bow can release an arrow too late for five ticks of shield
+        // warmup. Cover one opening draw per encounter, not a held slowdown
+        // for the entire chase. Actual incoming arrows override that window.
+        let watch = &mut self.survival.retreat;
+        let opening = shooter.is_some_and(|e| {
+            let first = watch
+                .sighting
+                .filter(|&(_, last)| matches!(s.tick.checked_sub(last), Some(0..=10)))
+                .map_or(s.tick, |(first, _)| first);
+            watch.sighting = Some((first, s.tick));
+            match drawing(e) {
+                // The first observed draw can already be near release.
+                // Guard immediately on that observation. A later complete
+                // draw has a 20-tick pull, so keep sprinting for its start.
+                Some(true) => {
+                    let begin = watch
+                        .draw
+                        .filter(|&(id, _, last)| {
+                            id == e.id && matches!(s.tick.checked_sub(last), Some(0..=1))
+                        })
+                        .map_or(s.tick, |(_, begin, _)| begin);
+                    watch.draw = Some((e.id, begin, s.tick));
+                    let elapsed = s.tick - begin;
+                    elapsed <= 25 && (first == begin || elapsed >= 9)
+                }
+                Some(false) => watch.draw.is_some_and(|(id, _, last)| {
+                    id == e.id && matches!(s.tick.checked_sub(last), Some(1..=10))
+                }),
+                None => matches!(s.tick - first, 11..=31),
+            }
+        });
+        let aim = if let Some((e, _)) = shot {
+            e.pos
+        } else if let Some(e) = shooter
+            && (opening || !c.moving())
+        {
+            e.pos
+        } else {
+            return;
+        };
+        // Main hand uses take priority over offhand blocking. Never issue
+        // Use until a free hand or inert tool is actually observed.
+        let free = |slot| {
+            s.item(slot).is_none_or(|i| {
+                i.short().ends_with("_sword")
+                    || i.short().ends_with("_pickaxe")
+                    || i.short() == "stick"
+            })
+        };
+        if !s.blocking && !free(s.selected as usize) {
+            c.select = (0..9).find(|&i| free(i)).map(|i| i as u8);
+            return;
+        }
+        face(s, c, aim);
+        self.last_block_tick = Some(s.tick);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        sim::{GridWorld, Sim},
+        snapshot::Item,
+    };
+
+    fn fixture() -> (Combat, Snapshot, GridWorld) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(40, "shield", 1);
+        sim.give(0, "stone_pickaxe", 1);
+        sim.give(38, "iron_chestplate", 1);
+        sim.entities.push(EntityInfo {
+            id: 4,
+            kind: "minecraft:skeleton".into(),
+            hostile: true,
+            pos: Vec3::new(0.5, 64., 10.5),
+            height: 1.9,
+            alive: true,
+            using_item: Some(true),
+            ..Default::default()
+        });
+        (Combat::default(), sim.snapshot(), sim.world)
+    }
+
+    fn route() -> Controls {
+        Controls {
+            active: true,
+            sprint: true,
+            forward: 1.,
+            yaw: Some(180.),
+            ..Controls::idle()
+        }
+    }
+
+    fn movement(c: &Controls) -> Vec3 {
+        let yaw = c.yaw.unwrap();
+        view_vector(yaw, 0.)
+            .scale(c.forward as f64)
+            .add(view_vector(yaw - 90., 0.).scale(c.strafe as f64))
+    }
+
+    #[test]
+    fn guard_preserves_signed_world_input_during_turns() {
+        let (mut combat, s, w) = fixture();
+        for yaw in [-179., -125., -90., -31., 0., 43., 89., 137., 185.] {
+            for strafe in [-1., 0., 1.] {
+                let mut c = Controls {
+                    strafe,
+                    yaw: Some(yaw),
+                    ..route()
+                };
+                let path = movement(&c);
+                combat.guard_retreat(&s, &w, &mut c);
+                assert!(c.use_hold && !c.sprint && !c.attack_click);
+                assert!(view_vector(c.yaw.unwrap(), 0.).z > 0.7);
+                assert!(movement(&c).distance(path) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn seen_draw_covers_warmup_and_release_then_sprints_between_shots() {
+        let (mut combat, mut s, w) = fixture();
+        for tick in 0..90 {
+            s.tick = tick;
+            s.entities[0].using_item = Some(tick < 20 || (60..80).contains(&tick));
+            // A shield is in use before the block delay has elapsed.
+            s.using_item = (1..5).contains(&tick);
+            let mut c = route();
+            combat.guard_retreat(&s, &w, &mut c);
+            assert_eq!(c.use_hold, tick < 30 || tick >= 69, "tick {tick}");
+            assert_eq!(c.sprint, !c.use_hold);
+        }
+    }
+
+    #[test]
+    fn missing_draw_signal_is_bounded_and_real_arrow_interrupts_sprint() {
+        let (mut combat, mut s, w) = fixture();
+        s.entities[0].using_item = None;
+        for tick in 0..50 {
+            s.tick = tick;
+            let mut c = route();
+            combat.guard_retreat(&s, &w, &mut c);
+            assert_eq!(c.use_hold, (11..=31).contains(&tick));
+        }
+        s.entities[0].using_item = Some(false);
+        s.entities.push(EntityInfo {
+            id: 8,
+            alive: true,
+            kind: "minecraft:arrow".into(),
+            pos: s.pos.add(Vec3::new(10., 1.5, 0.)),
+            ..Default::default()
+        });
+        for (vel, guard) in [(0., false), (1.6, false), (-1.6, true)] {
+            s.entities[1].vel = Vec3::new(vel, 0., 0.);
+            let mut c = route();
+            combat.guard_retreat(&s, &w, &mut c);
+            assert_eq!(c.use_hold, guard);
+            if guard {
+                assert!(view_vector(c.yaw.unwrap(), 0.).x > 0.99);
+            }
+        }
+    }
+
+    #[test]
+    fn creeper_and_melee_separation_come_first_and_block_requires_a_safe_hand() {
+        let (mut combat, mut s, mut w) = fixture();
+        for kind in ["creeper", "spider", "zombie"] {
+            s.entities.push(EntityInfo {
+                id: 9,
+                alive: true,
+                hostile: true,
+                kind: kind.into(),
+                pos: s.pos.add(Vec3::new(5., 0., -1.)),
+                ..Default::default()
+            });
+            let mut c = route();
+            combat.guard_retreat(&s, &w, &mut c);
+            assert!(c.sprint && !c.use_hold && c.forward == 1.);
+            s.entities.pop();
+        }
+        s.inventory[0] = Some(Item::new("water_bucket", 1));
+        let mut c = route();
+        combat.guard_retreat(&s, &w, &mut c);
+        assert!(c.select.is_some() && !c.use_hold);
+        s.selected = c.select.unwrap();
+        s.offhand_cooldown = true;
+        let mut c = route();
+        combat.guard_retreat(&s, &w, &mut c);
+        assert!(!c.use_hold);
+        s.offhand_cooldown = false;
+        w.set(s.feet().offset(0, 1, 3), "stone");
+        combat.guard_retreat(&s, &w, &mut c);
+        assert!(!c.use_hold);
+    }
+}
