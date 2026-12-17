@@ -38,6 +38,7 @@ struct Session {
     moves: u8,
     spent: u8,
     limit: u8,
+    mixed_pearls: bool,
     offer: Option<Offer>,
 }
 
@@ -482,6 +483,7 @@ impl Barter {
                 id: e.id,
                 uuid: e.uuid.clone(),
                 origin: s.pos,
+                mixed_pearls: plan.b("mixedPearls") == Some(true) && plan.b("freshWorld") == Some(true) && solo(s),
                 required,
                 started: s.tick,
                 prepare_until: s.tick + 120,
@@ -529,6 +531,12 @@ impl Barter {
             });
         }
         let step = session.advance(s, w, e)?;
+        if step.1.b("recheckHunt") == Some(true) {
+            // A paid receipt closed normally. If the sighting disappears
+            // before next planning, the same merchant is still eligible.
+            self.retry_after = s.tick;
+            return None;
+        }
         self.session = Some(session);
         Some(step)
     }
@@ -588,6 +596,12 @@ impl Session {
                 // Give the campaign a single maintenance window between
                 // verified receipts. Revalidate inventory before any payment.
                 return Some(("game.get_state".into(), Json::obj().with("barterPack", true)));
+            }
+            // After a verified roll, give the campaign a chance to choose a
+            // visible target before another six-second commitment. Never
+            // interrupt an outstanding payment or use this on trade trials.
+            if self.mixed_pearls && gold > 0 && crate::endgame::pearls::opportunity(s,w).is_some() {
+                return Some(("game.get_state".into(), Json::obj().with("recheckHunt", true)));
             }
         }
         if self.spent >= self.limit
@@ -848,6 +862,86 @@ mod tests {
                 step=b.next(&s,&w,&Json::Null);
             }
             assert!(step.is_none() && !b.active(),"{mode}");
+        }
+    }
+
+    fn hunting_party() -> (Snapshot,GridWorld,Json) {
+        let (mut s,w,p)=scene();
+        s.integrated=true;
+        for (slot,id) in [(1,"iron_sword"),(37,"iron_leggings"),(38,"iron_chestplate"),
+                          (39,"iron_helmet"),(40,"shield")] {
+            s.inventory[slot]=Some(Item::new(id,1));
+        }
+        s.entities.push(EntityInfo {
+            id:8, uuid:"hunter".into(), alive:true, hostile:true, kind:"minecraft:enderman".into(),
+            pos:Vec3::new(-13.5,64.,0.5),height:2.9,..Default::default()
+        });
+        (s,w,p.with("required",12).with("freshWorld",true).with("mixedPearls",true))
+    }
+
+    #[test]
+    fn fresh_merchant_yields_only_after_roll_then_rechecks_target() {
+        for mode in ["fresh","trade_lab","no_consent","blocked","merchant_return"] {
+            let (mut s,mut w,mut plan)=hunting_party();
+            if mode=="trade_lab" {plan.set("mixedPearls",false);}
+            if mode=="no_consent" {plan.set("freshWorld",false);}
+            if mode=="blocked" {w.set(BlockPos::new(-9,63,1),"lava");}
+            let mut b=Barter::default();
+            assert_eq!(b.next(&s,&w,&plan).unwrap().0,"player.interact_crosshair");
+            s.inventory[0]=Some(Item::new(GOLD,2));
+            for tick in [1,120,130] {
+                s.tick=tick;
+                assert_eq!(b.next(&s,&w,&Json::Null).unwrap().0,"game.get_state");
+            }
+            s.inventory[2]=Some(Item::new("gravel",10));
+            s.tick+=2;
+            let step=b.next(&s,&w,&Json::Null);
+            if !matches!(mode,"fresh"|"merchant_return") {
+                assert_eq!(step.unwrap().0,"player.interact_crosshair");
+                continue;
+            }
+            assert!(step.is_none() && !b.active());
+            let mut policy=crate::endgame::Endgame::default();
+            if mode=="merchant_return" {
+                s.entities.pop();
+                assert!(policy.pearl_opportunity(&s,&w).is_none());
+                assert_eq!(b.next(&s,&w,&plan).unwrap().0,"player.interact_crosshair");
+                continue;
+            }
+            let (tool,args)=policy.pearl_opportunity(&s,&w).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            for flag in ["allowPlace","allowBreak","allowWater","allowParkour"] {
+                assert_eq!(args.b(flag),Some(false));
+            }
+            assert!(policy.pearl_opportunity(&s,&w).is_none(),"no repeat approach");
+            s.pos.x-=8.;
+            let (tool,args)=policy.pearl_opportunity(&s,&w).unwrap();
+            assert_eq!(tool,"combat.start_entity");
+            assert_eq!(args.s("uuid"),Some("hunter"));
+            assert!(policy.pearl_opportunity(&s,&w).is_none(),"failed hunt cooldown");
+        }
+    }
+
+    #[test]
+    fn incidental_pearls_require_a_dry_isolated_fight_and_space_for_the_drop() {
+        let (s,w,_)=hunting_party();
+        assert!(crate::endgame::pearls::opportunity(&s,&w).is_some());
+        for fault in 0..10 {
+            let mut t=s.clone();
+            let mut map=w.clone();
+            match fault {
+                0=>t.health=16.,
+                1=>t.inventory[40]=None,
+                2=>t.inventory[1]=None,
+                3=>t.inventory[38]=None,
+                4=>t.entities[1].custom_named=true,
+                5=>t.entities[0].pos.x=-2.5,
+                6=>map.set(BlockPos::new(-6,65,0),"stone"),
+                7=>t.entities.push(EntityInfo{id:9,kind:"blaze".into(),alive:true,pos:s.pos,..Default::default()}),
+                8=>t.inventory[2..36].fill(Some(Item::new("iron_boots",1))),
+                _=>t.integrated=false,
+            }
+            assert!(crate::endgame::pearls::opportunity(&t,&map).is_none(),"{fault}");
         }
     }
 

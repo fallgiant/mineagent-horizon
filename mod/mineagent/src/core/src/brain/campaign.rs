@@ -1987,7 +1987,11 @@ impl Brain {
                             if step.is_some() { c.last.set("strategy","protective_gold"); }
                             step
                         } else if trading {
+                            let mixed = credits && next.b("freshWorld") == Some(true)
+                                && stage.b("explore") != Some(false);
+                            next.set("mixedPearls",mixed);
                             c.gold.next(s, w, &next)
+                                .or_else(|| if mixed { c.endgame.pearl_opportunity(s,w) } else { None })
                                 .or_else(|| c.barter.next(s, w, &next))
                                 .or_else(|| c.bastion.next(s, w, &next))
                         } else {

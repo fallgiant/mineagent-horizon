@@ -7,6 +7,7 @@ mod fortress;
 pub(crate) use fortress::outbound_leg;
 mod food_return;
 pub(crate) mod ocean;
+pub(crate) mod pearls;
 mod triangulation;
 use crate::{
     Json,
