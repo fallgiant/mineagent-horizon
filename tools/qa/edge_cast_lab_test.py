@@ -42,6 +42,16 @@ def evidence(turn=0):
 
 
 class EdgeCast(unittest.TestCase):
+    def test_no_discount_without_exhausted_stock_and_water_contact(self):
+        for turn in range(4):
+            lake = lab.at(turn, 2, -1, 2)
+            rim = lab.at(turn, 1, -1, 0)
+            before = dict(items={}, water=[lab.at(turn, 2, 0, 2)], scaffold=[])
+            after = dict(items={}, water=[], scaffold=[lake, rim])
+            self.assertEqual(lab.scaffold_counts(turn, [before, after]), (1, 1))
+            for change in [dict(items={"cobblestone":1}), dict(water=[]), dict(items={"dirt":1})]:
+                self.assertEqual(lab.scaffold_counts(turn, [dict(before, **change), after]), (2, 0))
+
     def test_rotations_and_proof_of_real_transit(self):
         for turn in range(4):
             lab.validate_start(turn, fixture(turn))

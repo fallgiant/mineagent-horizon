@@ -115,6 +115,28 @@ def read_scene(turn, cells):
                 lava=sorted(select(cells, "lava")), scaffold=sorted(scaffold))
 
 
+def scaffold_counts(turn, frames):
+    # A flowing lava cell can turn to cobble after every block in the
+    # hotbar has already been spent. Never discount a plug or an ambiguous
+    # inventory transition. Keep every cell subject to the footprint check.
+    potential = pool(turn) - {at(turn, x, -1, 0) for x in range(4)}
+    generated = set()
+    prior = frames[0]
+    peak = 0
+    for row in frames:
+        current = set(map(tuple, row["scaffold"]))
+        generated.intersection_update(current)
+        if (not prior["items"].get("cobblestone") and not row["items"].get("cobblestone")
+                and prior["items"].get("dirt", 0) == row["items"].get("dirt", 0)):
+            new = current - set(map(tuple, prior["scaffold"]))
+            wet = set(map(tuple, prior["water"])) | set(map(tuple, row["water"]))
+            generated.update(p for p in new & potential if any(
+                sum(abs(a-b) for a,b in zip(p,q)) <= 1 for q in wet))
+        peak = max(peak, len(current-generated))
+        prior = row
+    return peak, len(generated)
+
+
 def gate(turn, scene):
     aperture = set(map(tuple, scene["gate"]))
     if len(aperture) != 6:
@@ -163,7 +185,7 @@ def verify(turn, rows, changes, events):
     proof = gate(turn, lit)
     rim = set(proof["frame"])
     permitted = {at(turn, x, y, z) for x in range(-3, 7) for y in range(-1, 6) for z in range(-3, 8)}
-    peak = max(len(r["scaffold"]) for r in frames)
+    peak, generated = scaffold_counts(turn, frames)
     check(peak <= KIT["cobblestone"] + KIT["dirt"]
           and all(set(map(tuple, r["scaffold"])) <= permitted for r in frames),
           "Excessive or distant mould")
@@ -182,7 +204,7 @@ def verify(turn, rows, changes, events):
     return dict(turn=turn, ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"],
                 ignitionTicks=lit["tick"]-first["tick"], entryTicks=last["tick"]-first["tick"],
                 firstWaterSeconds=wet["seconds"], firstLavaSeconds=lava["seconds"],
-                firstObsidianSeconds=partial["seconds"], peakScaffold=peak,
+                firstObsidianSeconds=partial["seconds"], peakScaffold=peak, generatedLakeCobble=generated,
                 frame=proof["frame"], portal=proof["portal"], transition=changes[0], arrival=last["pos"])
 
 
