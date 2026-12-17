@@ -92,16 +92,17 @@ impl Mission {
 }
 
 // Rotten flesh can inflict Hunger. Keep it outside the normal food table.
-// At critical health, use it only if the carried stack can reach the
-// regeneration threshold, or starvation is imminent. Recheck each bite.
+// Below sprint range, use the minimum needed for escape and hunting.
+// Above that, only a critical player with enough for regeneration may
+// take another bite. Recheck actual food and threats throughout use.
 fn emergency_ration(s: &Snapshot, args: &Json) -> Option<usize> {
     if args.s("goal") != Some("dragon") || args.b("freshWorld") != Some(true)
         || args.b("creditsRun") != Some(true) || !s.integrated || !s.in_world
         || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
         || s.gliding || s.vehicle.is_some() || s.screen_open || s.menu.is_some()
-        || s.hurt_time > 0 || s.damage_taken > 0. || !(s.health > 0. && s.health <= 4.)
-        || s.food >= 18 || (s.food > 5 && s.food + 4 * s.count("rotten_flesh").min(5) < 18)
+        || s.hurt_time > 0 || s.damage_taken > 0. || !s.health.is_finite() || s.health <= 0.
+        || s.food >= 18 || (s.food > 6 && (s.health > 4. || s.food + 4 * s.count("rotten_flesh").min(5) < 18))
         || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
         || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
             || e.alive && (e.hostile || e.fuse_lit || e.targeting_me || matches!(e.short_kind(),"arrow"|"trident"))
@@ -807,9 +808,21 @@ impl Brain {
             && self.pending_inventory.is_empty() && self.eating.is_none()
             && let Some(slot)=emergency_ration(s,&m.args)
             && !self.events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms) < 60_000)
-                .any(|e| e.kind == "eat_failed")
+                .any(|e| e.kind == "eat_failed" || s.health > 4. && e.kind == "sprint_ration"
+                    && s.millis.saturating_sub(e.at_ms) < 36_000)
             && !Combat::exposed_to_bow(s,w)
+            // Do not displace a close hunt, crop harvest or funded kitchen
+            // action for a sprint refill. The old critical-health exception
+            // retains priority. Preview only at an otherwise eligible bite.
+            && (s.health <= 4. || (!crate::forage::Forage::default().close_prey(s,w)
+                && crate::progression::plan(s,w,&self.events,&Json::obj().with("goal","food"))
+                    .get("next").is_some_and(|step|step.s("tool").is_none() && step.s("kind")!=Some("harvest"))))
         {
+            if s.health > 4. {
+                // Cover the entire six-second use timeout plus Hunger's
+                // thirty seconds, even if the player spent sprint immediately.
+                self.event("sprint_ration",Json::obj().with("food",s.food));
+            }
             self.begin_meal(s,slot);
             m.phase="emergency_ration";
             m.next_check=s.millis+500;
@@ -1392,6 +1405,61 @@ mod tests {
                 _ => s.inventory[4]=Some(Item::new(if mode=="pork" {"porkchop"} else {"mutton"},1)),
             }
             assert_eq!(recovery_roast(&s,&w,&args).is_some(),matches!(mode,"pork"|"mutton"),"{mode}");
+        }
+    }
+
+    #[test]
+    fn stranded_hunter_uses_a_single_emergency_bite_to_restore_sprint() {
+        let mut sim = Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
+        for (slot,id,n) in [(0,"wooden_pickaxe",1),(1,"stick",2),(2,"acacia_planks",3),
+            (3,"rabbit_hide",1),(13,"rotten_flesh",2)] { sim.give(slot,id,n); }
+        let mut s=sim.snapshot();
+        s.integrated=true;
+        s.health=14.4;
+        s.food=5;
+        let args=Json::obj().with("goal","dragon").with("freshWorld",true).with("creditsRun",true);
+        let mut b=Brain::new("trial","epoch".into());
+        b.call("agent.campaign_start",&Json::obj().with("goal","credits").with("freshWorld",true),&s,&sim.world);
+        b.mission_start(&args,&s,&sim.world);
+        b.mission_tick(&s,&sim.world);
+        assert_eq!(b.mission_status().s("phase"),Some("emergency_ration"));
+        assert!(b.eating.is_some());
+        assert!(inventory::food_value("minecraft:rotten_flesh").is_none());
+        assert!(b.events.events.iter().any(|e|e.kind=="sprint_ration"));
+        for mode in ["cooldown", "close", "harvest"] {
+            let mut r=s.clone();
+            let mut w=sim.world.clone();
+            let mut other=Brain::new("trial","epoch".into());
+            match mode {
+                "close"=>r.entities.push(crate::snapshot::EntityInfo {
+                    id:2,kind:"rabbit".into(),uuid:"hare".into(),alive:true,health:Some(3.),
+                    width:0.4,height:0.5,pos:r.pos.add(Vec3::new(2.,0.,0.)),..Default::default()}),
+                "harvest"=>w.set(r.feet().offset(1,0,0),"melon"),
+                _=>{}
+            }
+            other.call("agent.campaign_start",&Json::obj().with("goal","credits").with("freshWorld",true),&r,&w);
+            other.mission_start(&args,&r,&w);
+            if mode=="cooldown" { other.event("sprint_ration",Json::Null); }
+            other.mission_tick(&r,&w);
+            assert!(other.eating.is_none(),"{mode}");
+        }
+        for case in ["food","arrow","hurt","water","player","other","invalid"] {
+            let mut r=s.clone();
+            match case {
+                "food"=>r.inventory[7]=Some(crate::snapshot::Item::new("rabbit",1)),
+                "arrow"=>r.entities.push(crate::snapshot::EntityInfo {kind:"arrow".into(),alive:true,pos:r.pos,..Default::default()}),
+                "hurt"=>r.hurt_time=1,
+                "water"=>r.in_water=true,
+                "player"=>r.entities.push(crate::snapshot::EntityInfo {is_player:true,..Default::default()}),
+                "other"=>r.integrated=false,
+                _=>r.health=f32::NAN,
+            }
+            assert_eq!(emergency_ration(&r,&args),None,"{case}");
+        }
+        s.inventory[13].as_mut().unwrap().count=1;
+        for food in [0,2,5,6,7,9,14,18] {
+            s.food=food;
+            assert_eq!(emergency_ration(&s,&args),(food<=6).then_some(13),"{food}");
         }
     }
 
