@@ -369,11 +369,24 @@ fn inbound_jaw(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
         offset.x.clamp(-side, side), 0.05, offset.z.clamp(-side, side),
     ));
     let next = now.add(head.vel);
-    if now.distance(center) > 4.2 || next.distance(center) >= now.distance(center)
-        || head.pos.add(head.vel).distance(center) >= head.pos.distance(center)
+    let projected = head.pos.add(head.vel);
+    let (now, next) = if now.distance(center) <= 4.2 && next.distance(center) < now.distance(center)
+        && projected.distance(center) < head.pos.distance(center)
     {
-        return false;
-    }
+        (now, next)
+    } else {
+        // On the last tick of a crossing, the centre can start leaving
+        // the sphere while the trailing lower jaw stays inside throughout
+        // the click. Use one fixed inset, not two different closest points.
+        if head.pos.distance(center) > 4.2 || projected.distance(center) <= head.pos.distance(center)
+        { return false; }
+        let trailing = center.sub(projected);
+        let inset = Vec3::new(trailing.x.clamp(-side, side), 0.05, trailing.z.clamp(-side, side));
+        let a = head.pos.add(inset);
+        let b = projected.add(inset);
+        if a.distance(center) > 4.2 || b.distance(center) > 4.2 { return false; }
+        (a, b)
+    };
     [now, next].into_iter().all(|point| {
         let ray = point.sub(center);
         ray.y > 1. && (1..=42).all(|i| {
@@ -2574,6 +2587,43 @@ mod tests {
         for part in &mut s.entities { part.health = Some(175.); }
         c.observe(&s,&w);
         assert_eq!((c.pre,c.confirmed),(1,1));
+    }
+
+    #[test]
+    fn trailing_jaw_keeps_a_single_visible_point_in_range_through_the_click() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(0,62,-1), foot: BlockPos::new(2,63,2),
+            head: BlockPos::new(2,63,3), facing: "south",
+        };
+        // Supplied iron trial, first settled pick after the cap veto.
+        s.tick = 5985;
+        s.pos = Vec3::new(0.274187,62.,-0.921700);
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: interact::UP });
+        s.entities[0].pos = Vec3::new(2.39218,66.80115,1.14308);
+        s.entities[0].vel = Vec3::new(0.64517,-0.06387,-0.48879);
+        s.entities[1].pos = Vec3::new(1.47155,66.88523,0.76184);
+        s.entities[1].vel = Vec3::new(0.58866,-0.06785,-0.38328);
+        let mut c = Cycle {
+            lab:true, site:Some(site), start:Some(5281), descent:Some(5704),
+            placing:Some(Placed { id:s.inventory[0].as_ref().unwrap().id.clone(),
+                count:2, tick:5981, confirmed:Some(5982) }),
+            ..Default::default()
+        };
+        s.inventory[0] = None;
+        w.set(site.foot,"red_bed[facing=south,part=foot]");
+        w.set(site.head,"red_bed[facing=south,part=head]");
+        assert!(!opportunity(&s,site,false));
+        assert!(inbound_jaw(&s,&w,site));
+        s.entities[0].vel.z -= 0.5;
+        assert!(!inbound_jaw(&s,&w,site));
+        s.entities[0].vel.z += 0.5;
+        w.set(site.head.up(),"end_stone");
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        w.set(site.head.up(),"air");
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        assert_eq!((c.uses,c.confirmed),(1,0));
     }
 
     #[test]
