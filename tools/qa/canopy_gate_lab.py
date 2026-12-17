@@ -63,7 +63,7 @@ def verify(rows, charged=False):
             check(stair is not None and stair < row["tick"], "Missing stair crossing")
             landing = row["tick"]
     check(landing and landing < rows[-1]["tick"] and rows[-1]["ground"]
-          and rows[-1]["pos"][2] >= 5 and len(rows[-1]["cuts"]) == 3,
+          and rows[-1]["pos"][2] >= 5 and rows[-1]["pos"][1] <= 111 and len(rows[-1]["cuts"]) == 3,
           "No controlled exit beyond the bough")
     return dict(stair=stair, landing=landing, elapsed=rows[-1]["seconds"])
 
@@ -178,7 +178,7 @@ class Canopy(Arrival):
                     rows.append(sample)
                     if g["onGround"] and g["position"][0]<-1 and g["position"][2]>1: break
                 audit(cursors, transitions, itinerary=itinerary)
-            if dim == NETHER and row["ground"] and len(cuts) == 3 and row["pos"][2] >= 5:
+            if dim == NETHER and row["ground"] and len(cuts) == 3 and row["pos"][2] >= 5 and row["pos"][1] <= 111:
                 break
             time.sleep(.025)
         check(not mq.call("agent.campaign_cancel")["active"], "Cancellation failed")

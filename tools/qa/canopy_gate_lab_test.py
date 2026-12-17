@@ -53,7 +53,7 @@ class GateTest(unittest.TestCase):
             verify(rows,True)
 
     def test_reject_damage_or_return(self):
-        for key, value in [("hp",19), ("dim",OVER), ("ground",False)]:
+        for key, value in [("hp",19), ("dim",OVER), ("ground",False), ("pos",[-.5,112,5.33])]:
             with self.assertRaises(RuntimeError):
                 verify(self.rows[:-1]+[dict(self.rows[-1], **{key:value})])
 
