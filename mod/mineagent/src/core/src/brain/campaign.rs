@@ -14,6 +14,8 @@ mod detour;
 mod return_path;
 #[path = "deep_lake.rs"]
 mod deep_lake;
+#[path = "departure_bank.rs"]
+mod departure_bank;
 #[path = "revisit.rs"]
 mod revisit;
 #[path = "rest.rs"]
@@ -268,6 +270,7 @@ pub(super) struct Campaign {
     detour: detour::Memory,
     trail: return_path::ReturnPath,
     deep_lake: deep_lake::Probe,
+    departure: departure_bank::Departure,
     revisit: revisit::Revisit,
     entry: Option<(BlockPos, u64)>,
     casting: crate::portal::Casting,
@@ -448,6 +451,7 @@ impl Campaign {
 
     fn reset_stage_routes(&mut self) {
         self.pack = Default::default();
+        self.departure = Default::default();
         self.return_for_handles = false;
         self.surface_surveys.clear();
         self.search_origin = None;
@@ -761,6 +765,7 @@ impl Brain {
             detour: Default::default(),
             trail: Default::default(),
             deep_lake: Default::default(),
+            departure: Default::default(),
             revisit: Default::default(),
             entry: None,
             casting: Default::default(),
@@ -2681,6 +2686,13 @@ impl Brain {
             goal = Goal::Block(last.to);
             surface_walk = Some(moves);
             strategy = "revisit_iron";
+        } else if fresh_scout && s.millis >= c.cast_after && !c.survey_lakes(stage) && c.stationary_surveys < 2
+            && let Some(moves) = c.departure.route(s, w, stage, next, &self.events)
+            && let Some(last) = moves.last()
+        {
+            goal = Goal::Block(last.to);
+            surface_walk = Some(moves);
+            strategy = "approach_bank";
         } else if next.s("kind") == Some("done") && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end") {
             // The fountain is on the central island. Looking for it should
             // not send a tired player away toward the void.
