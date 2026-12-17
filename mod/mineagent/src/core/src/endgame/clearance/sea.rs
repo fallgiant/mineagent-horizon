@@ -10,6 +10,7 @@ use crate::{
 pub(crate) struct Crossing {
     route: Vec<BlockPos>,
     survey: Option<(BlockPos, i32, u64)>,
+    shelf_scanned: bool,
     issued: Option<(BlockPos, BlockPos, u8)>,
     blocked: Option<(BlockPos, u64)>,
     retreat: bool,
@@ -276,8 +277,7 @@ impl Crossing {
     // A save reloaded at the last corner has no campaign memory. Recover
     // only an existing stair leading to a live apron and a dry, fully built
     // bridge. Never infer a click, a support or a portal from cobble alone.
-    fn recover(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        let at = s.feet();
+    fn recover(&mut self, s: &Snapshot, w: &dyn BlockView, at: BlockPos) {
         if !s.on_ground || !w.block(at.down()).is_some_and(|b| {
             matches!(b.id.as_str(), "cobblestone" | "cobbled_deepslate")
         }) || !ready(s) || !safe(w, at) {
@@ -331,6 +331,62 @@ impl Crossing {
         }
     }
 
+    // On a mainland reload, look for a suspended lane once, not on every
+    // fortress poll. Two short cross-sections per direction (392 floor
+    // reads at most) cover a landing and the first ledge beyond it.
+    fn recover_shelf(&mut self, s:&Snapshot, w:&dyn BlockView) {
+        let f=s.feet();
+        if self.shelf_scanned || !s.on_ground || !ready(s) ||
+            !w.block(f.down()).is_some_and(|b|matches!(b.id.as_str(),
+                "netherrack"|"soul_soil"|"basalt"|"blackstone"|"crimson_nylium"|"warped_nylium"))
+        {return;}
+        self.shelf_scanned=true;
+        let cobble=|p:BlockPos|w.block(p.down()).is_some_and(|b|matches!(b.id.as_str(),
+            "cobblestone"|"cobbled_deepslate"));
+        let mut lanes=0;
+        for (x,z) in DIRS {
+            for reach in [6,12] {
+                for side in -3..=3 {
+                    for dy in [0,-1,1,-2,2,-3,3] {
+                        let q=f.offset(x*reach-z*side,dy,z*reach+x*side);
+                        if !cobble(q) || !(1..=2).all(|i| cobble(q.offset(x*i,0,z*i)))
+                            || ![-1,1].into_iter().all(|i| clear(w,q.offset(-z*i,-1,x*i)))
+                        {continue;}
+                        lanes+=1;
+                        if lanes>2 {return;}
+                        let mut corner=q;
+                        for _ in 0..64 {
+                            let next=corner.offset(x,0,z);
+                            if !cobble(next){break;}
+                            corner=next;
+                        }
+                        for turn in [-1,1] {
+                            for i in 0..=8 {
+                                let apex=corner.offset(-z*turn*i,0,x*turn*i);
+                                if !cobble(apex){break;}
+                                // The bend is only a lead. Rebuild and verify
+                                // the complete original stair, gate and shore.
+                                if ![(1,1),(-1,1),(1,-1),(-1,-1)].into_iter()
+                                    .any(|(a,b)|w.block(apex.offset(a,-1,b)).is_some_and(|v|v.id=="basalt"))
+                                {continue;}
+                                let mut candidate=Self::default();
+                                candidate.recover(s,w,apex);
+                                if candidate.route.contains(&q)
+                                    && candidate.route.last().is_some_and(|p|p.dist_sqr(f)<=16*16) {
+                                    candidate.reached=true;
+                                    candidate.shelf_scanned=true;
+                                    candidate.reason="shore_recovered";
+                                    *self=candidate;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn landed_route(&self) -> Option<&[BlockPos]> {
         self.reached.then_some(&self.route)
     }
@@ -339,8 +395,9 @@ impl Crossing {
     // see a route back to the gate. Keep ownership until the verified shelf.
     pub(crate) fn underway(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> bool {
         let f = s.feet();
-        if self.route.is_empty() && !back {
-            self.recover(s, w);
+        if self.route.is_empty() {
+            if !back { self.recover(s, w, f); }
+            if self.route.is_empty() { self.recover_shelf(s, w); }
         }
         if !self.route.contains(&f) {
             return false;
@@ -809,6 +866,21 @@ mod tests {
             s.tick += 20;
         }
         assert!(!c.underway(&s, &w, false));
+        // Starting the campaign several blocks inland has no recorded
+        // portal position or route. It must rediscover the same deck,
+        // protect it from outbound exploration and keep a working return.
+        let landing = s.pos;
+        s.pos = BlockPos::new(12,40,2).bottom_center();
+        let mut invalid = w.clone();
+        invalid.set(path[apex+2].down(),"air");
+        let mut lost = Crossing::default();
+        assert!(!lost.underway(&s,&invalid,false));
+        assert!(lost.landed_route().is_none());
+        assert!(lost.shelf_scanned);
+        let mut c=Crossing::default();
+        assert!(!c.underway(&s,&w,false));
+        assert_eq!(c.landed_route(), Some(path.as_slice()));
+        s.pos=landing;
         for &q in path.iter().rev().skip(1) {
             let m = c.next(&s, &w, true).unwrap();
             assert_eq!(m.to, q);
