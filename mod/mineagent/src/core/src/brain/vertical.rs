@@ -546,6 +546,21 @@ pub(super) fn ore_return(s: &Snapshot, w: &dyn BlockView, mouth: BlockPos) -> Op
 }
 
 pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {
+    climb(s, w, exit, false)
+}
+
+// Called only for a failed long-range, solved travel leg. Unlike a mine
+// return, require a near-surface opening and enough tool wear for the column.
+pub(super) fn travel_up(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    climb(s, w, None, true)
+}
+
+fn climb(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    exit: Option<BlockPos>,
+    travel: bool,
+) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !ready(s, w)
         || !w
@@ -554,7 +569,9 @@ pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Opt
     {
         return None;
     }
-    let available = inventory::throwaway_count(s).min(128) as i32;
+    let limit = if travel { 32 } else { 128 };
+    let available = inventory::throwaway_count(s).min(limit) as i32;
+    let mut cuts = 0;
     let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &ticks);
     ctx.allow_water = false;
@@ -563,13 +580,17 @@ pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Opt
         let to = origin.offset(0, i, 0);
         let head = to.up();
         let b = w.block(head)?;
+        let space = b.is_air() || travel && walk_through(&b);
         if head.y >= w.max_y()
-            || !(b.is_air() || stable(&b) && soil_or_rock(&b.id))
+            || !(space || stable(&b) && soil_or_rock(&b.id))
             || !safe_ring(w, head)
             || !safe_ring(w, to)
             || super::super::prospect::cave_exposure(s, w, to)
         {
             return None;
+        }
+        if !space {
+            cuts += 1;
         }
         let cut = ctx.clear_cost(head);
         if cut >= 60. {
@@ -581,12 +602,30 @@ pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Opt
                 to,
                 kind: MoveKind::Pillar,
                 cost: cut + cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
-                breaks: if b.is_air() { vec![] } else { vec![head] },
+                breaks: if space { vec![] } else { vec![head] },
                 place: Some(to.down()),
                 sprint: false,
             });
         }
         // Prove there is a way off this column before committing even the first block.
+        if travel {
+            if to.y >= 48
+                && space
+                && w.block(to).is_some_and(|floor| walk_through(&floor))
+                && SIDES.into_iter().any(|(x, z)| {
+                    let q = to.offset(x, 0, z);
+                    super::return_path::safe(s, w, q)
+                        && !super::super::prospect::cave_exposure(s, w, q)
+                })
+                && s.inventory.iter().take(36).flatten().any(|it| {
+                    it.short().ends_with("_pickaxe")
+                        && it.durability_left().is_some_and(|n| n > cuts + 2)
+                })
+            {
+                return Some(moves);
+            }
+            continue;
+        }
         if (exit.is_none_or(|p| to.y >= p.y)
             || to.y >= 48 && (2..=7).all(|dy| clear(w, to.offset(0, dy, 0))))
             && SIDES.into_iter().any(|(x, z)| {

@@ -2014,6 +2014,22 @@ impl Brain {
                             && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
                             && !c.travel.prepare(s, w, &c.endgame.stronghold_report(), &mut args)
                         {
+                            if stage.b("explore") != Some(false)
+                                && let Some(moves) = c.travel.climb_out(s,w,&next)
+                            {
+                                self.nav.start(Goal::Block(moves.last().unwrap().to),NavSettings {
+                                    allow_break:true,allow_place:true,allow_parkour:false,allow_sprint:false,
+                                    allow_water:false,avoid_hostiles:true,max_fall:1,..Default::default()
+                                });
+                                self.nav.moves=moves;
+                                self.nav.segment_complete=true;
+                                self.nav_task=Some(NavTask::Goto);
+                                c.phase="exploring";
+                                c.next=s.millis;
+                                c.last=Json::obj().with("strategy","shaft_up").with("strongholdReturn",true)
+                                    .with("surfaceWalk",true);
+                                return None;
+                            }
                             self.campaign_failure(c, s, "no_dry_detour", &Json::obj().with("kind", "stronghold"));
                             c.phase = "replanning";
                             return None;

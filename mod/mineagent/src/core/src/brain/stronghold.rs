@@ -188,6 +188,39 @@ impl Travel {
         true
     }
 
+    // The ordinary route and every walkable detour failed. Never resume
+    // a distant XZ goal by digging forward through an underground aquifer.
+    pub(super) fn climb_out(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        plan: &Json,
+    ) -> Option<Vec<crate::path::Move>> {
+        let (x, z) = self.target?;
+        if !(plan.s("kind") == Some("locate")
+            && plan.b("freshWorld") == Some(true)
+            && plan.b("allowBreak") == Some(true)
+            && plan.b("allowPlace") == Some(true)
+            && s.integrated
+            && s.health >= 14.
+            && s.food >= 12
+            && s.damage_taken == 0.
+            && s.hurt_time == 0
+            && s.players
+                .iter()
+                .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+            && Vec3::new(x - s.pos.x, 0., z - s.pos.z).length() > 48.
+            && self.blocked.iter().any(|&p| distance(s, p) < 4.))
+        {
+            return None;
+        }
+        vertical::travel_up(s, w)
+    }
+
     // Replans are cumulative over a long route. Only charge them and the
     // 12-second watchdog against the most recent new distance minimum.
     pub(super) fn stalled(&mut self, s: &Snapshot, replans: u32) -> Option<bool> {
@@ -415,6 +448,59 @@ mod tests {
         sim.world.limit = 3;
         drop.to = drop.to.down();
         assert!(!travel.avoid_drop(&s, &sim.world, &[drop]));
+    }
+
+    #[test]
+    fn blocked_traveler_requires_affordable_dry_escape_before_climbing() {
+        let mut sim = trench(0, false);
+        sim.world.ground = 71;
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.pos.y = 50.;
+        let p = s.feet();
+        for z in -1..=3 {
+            for y in 0..=1 {
+                sim.world.set(p.offset(0, y, z), "air");
+            }
+        }
+        sim.world.set(p.offset(0, -1, -1), "water");
+        sim.world.set(p.offset(0, 21, 0), "wildflowers");
+        sim.world.set(p.offset(1, 21, 0), "leaf_litter");
+        let mut travel = Travel::default();
+        travel.target = Some((300., 0.));
+        let plan = Json::obj()
+            .with("kind", "locate")
+            .with("allowBreak", true)
+            .with("allowPlace", true)
+            .with("freshWorld", true);
+        s.inventory[0] = Some(crate::snapshot::Item::new("iron_pickaxe", 1));
+        s.inventory[1] = Some(crate::snapshot::Item::new("cobblestone", 21));
+        assert!(travel.climb_out(&s, &sim.world, &plan).is_none());
+        travel.blocked.push_back(p);
+        let leg = travel.climb_out(&s, &sim.world, &plan).unwrap();
+        assert_eq!(leg.len(), 4);
+        assert!(
+            leg.iter()
+                .all(|m| m.place == Some(m.from) && m.breaks == [m.to.up()])
+        );
+        for flag in ["allowBreak", "allowPlace", "freshWorld"] {
+            assert!(
+                travel
+                    .climb_out(&s, &sim.world, &plan.clone().with(flag, false))
+                    .is_none()
+            );
+        }
+        for hazard in ["water", "lava", "gravel", "chest"] {
+            sim.world.set(p.offset(0, 16, 0), hazard);
+            assert!(travel.climb_out(&s, &sim.world, &plan).is_none());
+        }
+        sim.world.set(p.offset(0, 16, 0), "stone");
+        let pick = s.inventory[0].as_mut().unwrap();
+        pick.damage = pick.max_damage - 10;
+        assert!(travel.climb_out(&s, &sim.world, &plan).is_none());
+        s.inventory[0].as_mut().unwrap().damage = 0;
+        s.inventory[1] = Some(crate::snapshot::Item::new("cobblestone", 20));
+        assert!(travel.climb_out(&s, &sim.world, &plan).is_none());
     }
 
     #[test]
