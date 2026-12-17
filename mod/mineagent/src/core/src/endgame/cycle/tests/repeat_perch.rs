@@ -238,3 +238,84 @@ fn cloud_after_placement_needs_a_fresh_clear_site_and_a_new_orbit() {
     assert_eq!(result, missed.with("laterPerch", later.clone()));
     assert!(c.placing.is_none() && c.uses == 0 && c.confirmed == 0);
 }
+
+// The first explosion can leave a flame four blocks above a perfectly
+// usable ground stance. The other flames constrain the usable orientation.
+fn scorched_podium() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut c, mut s, mut w, stage) = takeoff();
+    for (i, suffix) in ["boots", "leggings", "chestplate", "helmet"]
+        .iter()
+        .enumerate()
+    {
+        s.inventory[36 + i] = Some(Item::new(&format!("iron_{suffix}"), 1));
+    }
+    for slot in 2..=5 {
+        s.inventory[slot] = Some(Item::new("red_bed", 1));
+    }
+    w.set(BlockPos::new(0, 63, 0), "bedrock");
+    w.set(BlockPos::new(-2, 64, 2), "bedrock");
+    for (x, y, z) in [
+        (-2, 65, -2),
+        (-1, 64, 2),
+        (-1, 65, -3),
+        (-1, 65, 3),
+        (0, 64, -1),
+        (0, 64, 1),
+        (0, 65, -3),
+        (0, 68, 0),
+        (1, 64, 2),
+        (1, 65, -3),
+        (1, 65, 3),
+    ] {
+        w.set(BlockPos::new(x, y, z), "fire");
+    }
+    s.tick += 15;
+    s.dragon_phase = Some(0);
+    c.observe(&s, &w);
+    s.tick += 200;
+    s.dragon_phase = Some(3);
+    c.observe(&s, &w);
+    (c, s, w, stage)
+}
+
+#[test]
+fn proven_blast_allows_a_covered_ground_retry_under_a_burning_cap_only() {
+    let (mut c, s, mut w, stage) = scorched_podium();
+    assert!(Cycle::default().approach_plan(&s, &w).is_none());
+    let first = c.report();
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(c.staging(&s));
+    assert!(c.approach(&s, &w).is_some());
+    let site = c.site.unwrap();
+    assert!(site.corner() && !c.lift_requested);
+    assert_eq!(site.stand, BlockPos::new(1, 64, 0));
+    assert_eq!(site.foot, BlockPos::new(-2, 65, 2));
+    let report = c.report();
+    let later = report.get("laterPerch").unwrap();
+    assert_eq!(later.i("priorUses"), Some(1));
+    assert_eq!(report, first.with("laterPerch", later.clone()));
+
+    // Spread after the approach was accepted invalidates the bed site.
+    w.set(site.head, "fire");
+    assert!(c.approach_plan(&s, &w).is_none());
+}
+
+#[test]
+fn cap_exception_never_excuses_an_obstruction_or_fire_in_the_work_area() {
+    for (x, y, z, id) in [
+        (0, 68, 0, "obsidian"),
+        (0, 68, 0, "lava"),
+        (0, 67, 0, "air"),
+        (1, 64, 0, "fire"),
+        (1, 65, 0, "fire"),
+        (1, 64, 1, "fire"),
+        (-2, 65, 2, "fire"),
+        (-3, 65, 2, "fire"),
+    ] {
+        let (mut c, s, mut w, _) = scorched_podium();
+        let first = c.report();
+        w.set(BlockPos::new(x, y, z), id);
+        assert!(!c.try_repeat(&s, &w), "{x},{y},{z} {id}");
+        assert_eq!(c.report(), first);
+    }
+}

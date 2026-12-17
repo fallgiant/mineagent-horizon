@@ -1131,20 +1131,28 @@ impl Cycle {
     }
 
     fn approach_plan(&self, s: &Snapshot, w: &dyn BlockView) -> Option<(Site, Step)> {
-        let y = (s.feet().y - 10..=s.feet().y + 10).find(|&y| {
-            (0..4).all(|d| {
+        // A prior blast can ignite the very top of the podium. Ground
+        // corners never touch that cell, four blocks above the stance.
+        // Never admit this for fresh, elevated or axial attempts. Still
+        // check the actual route, stance and both bed cells for spread.
+        let retry = self.repeat.prior_blast() && !self.lift_requested;
+        let (y, burning) = (s.feet().y - 10..=s.feet().y + 10).find_map(|y| {
+            if !(0..4).all(|d| {
                 w.block(BlockPos::new(0, y + d, 0))
                     .is_some_and(|b| b.id == "bedrock")
-            }) && w
-                .block(BlockPos::new(0, y + 4, 0))
-                .is_some_and(|b| b.is_air())
+            }) {
+                return None;
+            }
+            let cap = w.block(BlockPos::new(0, y + 4, 0))?;
+            let fire = retry && cap.id == "fire";
+            (cap.is_air() || fire).then_some((y, fire))
         })?;
         let at = BlockPos::new(0, y, 0);
         let mut sites = Vec::new();
         // A short stack does not make an exposed blast cheaper. The supplied
         // three-bed iron arrival lost 11 HP on its first axial hit, then had
         // to disengage under the jaw. Prefer pillar cover even for one bed.
-        let sustained = inventory::armor_total(s) < 20 || self.site.is_some_and(Site::corner)
+        let sustained = burning || inventory::armor_total(s) < 20 || self.site.is_some_and(Site::corner)
             || s.inventory
                 .iter()
                 .take(36)
@@ -1173,6 +1181,9 @@ impl Cycle {
                         sites.push(candidate);
                     }
                 }
+            }
+            if burning {
+                continue;
             }
             let site = Site {
                 stand: at.offset(x * 2, 0, z * 2),

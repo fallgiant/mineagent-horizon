@@ -15,6 +15,10 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
+    pub(super) fn prior_blast(&self) -> bool {
+        self.spent > self.abandoned
+    }
+
     pub(super) fn report(&self, current: Json) -> Json {
         let Some(first) = &self.first else {
             return current;
@@ -160,6 +164,11 @@ impl Cycle {
             lab: self.lab,
             ..Default::default()
         };
+        // Preview the same post-blast geometry the accepted approach will
+        // recheck. Do not transfer the score until a route actually exists.
+        let unfired = u32::from(self.interrupted_placement().is_some());
+        next.repeat.abandoned = self.repeat.abandoned + unfired;
+        next.repeat.spent = self.repeat.spent + self.uses + unfired;
         if next.approach_plan(s, w).is_none() {
             return false;
         }
@@ -170,9 +179,6 @@ impl Cycle {
             .or_else(|| Some(Box::new(self.window_report())));
         next.repeat.boss = Some(boss);
         next.repeat.extra = self.repeat.extra + 1;
-        let unfired = u32::from(self.interrupted_placement().is_some());
-        next.repeat.abandoned = self.repeat.abandoned + unfired;
-        next.repeat.spent = self.repeat.spent + self.uses + unfired;
         next.repeat.damage = self.repeat.damage + self.damage;
         *self = next;
         true
