@@ -911,6 +911,7 @@ pub struct Endgame {
     off_gate_since: Option<u64>,
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
+    nether_coverage: fortress::Coverage,
     cliff: fortress::egress::Egress,
     cliff_enabled: bool,
     lower_stairs: std::collections::VecDeque<BlockPos>,
@@ -2353,6 +2354,9 @@ impl Endgame {
         if !in_nether || self.nether_arrival.is_some_and(|(_, t)| s.tick < t) {
             self.nether_arrival = None;
         }
+        if in_nether && !self.returning {
+            self.nether_coverage.record(s, w);
+        }
         if in_nether && self.return_portal.is_none() {
             // The dimension change can precede the first loaded aperture.
             // Remember where to look, not a presumed portal. One second of
@@ -2801,7 +2805,8 @@ impl Endgame {
                         // the approach. Keep the reverse available in a cul-de-sac.
                         let danger = fortress::piglin_exposure(s, p);
                         -r as i64 * 5 + 2 * i64::from(y.abs()) + i.min(12 - i) * 12
-                            + if stale { 140 } else { 0 } + if danger { 300 } else { 0 }
+                            + if stale { 140 } else if self.nether_coverage.covered(feet,p) { 110 } else { 0 }
+                            + if danger { 300 } else { 0 }
                             + if screened { 230 } else { 0 }
                     };
                     choices.push((score, p));
@@ -3851,6 +3856,7 @@ impl Endgame {
                 self.alley_attempt = None;
                 self.returning = false;
                 self.fortress_hint = None;
+                self.nether_coverage = Default::default();
                 self.sea_return = Default::default();
                 self.lower_stairs.clear();
                 self.last_survey = None;

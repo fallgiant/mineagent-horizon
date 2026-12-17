@@ -3,6 +3,53 @@
 use super::*;
 pub(super) mod egress;
 
+// Outbound coverage is independent of the reversible route to the gate.
+// Returning to a junction loop-erases that route, not the explored valley.
+// It also works on a resumed expedition with no gate in the loaded area.
+#[derive(Default)]
+pub(super) struct Coverage {
+    samples: std::collections::VecDeque<BlockPos>,
+    last: Option<BlockPos>,
+}
+
+impl Coverage {
+    pub(super) fn record(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if !s.in_world
+            || s.dead
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || !s.pos.is_finite()
+            || s.vehicle.is_some()
+            || self.last.is_some_and(|p| p.dist_sqr(s.feet()) < 25)
+        {
+            return;
+        }
+        let here = travel_origin(s, w);
+        if !dry(w, here) {
+            return;
+        }
+        self.last = Some(here);
+        if self.samples.iter().rev().any(|p| p.dist_sqr(here) < 9) {
+            return;
+        }
+        if self.samples.len() >= 256 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(here);
+    }
+
+    // This is a ranking cost only. A blind alley must still permit
+    // backtracking, and the homebound policy never consults this history.
+    pub(super) fn covered(&self, from: BlockPos, to: BlockPos) -> bool {
+        self.samples
+            .iter()
+            .rev()
+            .any(|p| p.dist_sqr(from) >= 25 && p.y.abs_diff(to.y) <= 3 && p.dist_sqr(to) <= 49)
+    }
+}
+
 fn masonry(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| {
         matches!(
@@ -70,7 +117,7 @@ fn connected(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
-    let f = s.feet();
+    let f = travel_origin(s,w);
     let mut leads = Vec::new();
     for e in s
         .entities
@@ -104,6 +151,19 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
     ][(phase % 4) as usize];
     let mut checks = 0;
     'rings: for r in (20..=80).step_by(4) {
+        // Low valleys and high shelves can put a whole bridge outside
+        // the local vertical band. On alternating rings replace four
+        // probes with far bands. Swap the rings every four phases, so
+        // all original near heights still get a turn at each radius.
+        let mut bands = heights;
+        if (r / 4 + phase / 4 % 2) % 2 == 1 {
+            let k = (phase % 4 + 4 * (phase / 8 % 2)) as i32;
+            bands[5..].copy_from_slice(&[18 + k, 26 + k, -16 - k, -24 - k]);
+        }
+        // A narrow wall can lie strictly between two four-block rings.
+        // Keep the original grid for a full height sweep, then offset
+        // subsequent passes. Never extend the outer observation radius.
+        let radius = (r + phase / 16 % 4).min(80);
         for i in 0..40 {
             let shift = if i % 5 == 0 {
                 0.
@@ -112,11 +172,11 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
             };
             let (z, x) = ((f64::from(i) + shift) * std::f64::consts::TAU / 40.).sin_cos();
             let col = f.offset(
-                (x * f64::from(r)).round() as i32,
+                (x * f64::from(radius)).round() as i32,
                 0,
-                (z * f64::from(r)).round() as i32,
+                (z * f64::from(radius)).round() as i32,
             );
-            for y in heights {
+            for y in bands {
                 let p = col.offset(0, y, 0);
                 if !masonry(w, p) {
                     continue;
@@ -590,11 +650,11 @@ impl Endgame {
             || s.in_water
             || s.health <= 6.
             || !s.pos.is_finite()
-            || !dry(w, s.feet())
+            || !dry(w, travel_origin(s,w))
         {
             return None;
         }
-        let f = s.feet();
+        let f = travel_origin(s,w);
         // A lateral leg can put a thin deck between the next ring's rays.
         // Re-observe the previous masonry itself if the new scan missed it.
         // Never reuse a mob location, an occluded lead or an unloaded chunk.
@@ -641,6 +701,9 @@ impl Endgame {
                             f.center().distance(cue.center()) - q.center().distance(cue.center());
                         if progress > 2. || (blocked && progress > -0.65 * r) {
                             let mut score = progress - 0.5 * f64::from(y.abs());
+                            if self.nether_coverage.covered(f, q) {
+                                score -= 5.;
+                            }
                             if blocked {
                                 let margin = patrol(s)
                                     .map(|e| e.pos.distance(q.bottom_center()))
@@ -1252,6 +1315,126 @@ mod tests {
         }
         assert!(landmarks(&s, &w, 0).is_empty());
     }
+    #[test]
+    fn resumed_expedition_prefers_a_fresh_turn_but_keeps_its_only_exit() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = valley();
+            let f = s.feet();
+            let at = |x, z| f.offset(x * dx - z * dz, 0, x * dz + z * dx);
+            w.ground = 0;
+            for k in 0..=14 {
+                w.set(at(k, 0).down(), "netherrack");
+                w.set(at(0, k).down(), "netherrack");
+            }
+            let mut policy = Endgame {
+                last_survey: Some(f),
+                survey_origin: Some(at(-12, 0)),
+                ..Default::default()
+            };
+            policy.observe(&s, &w);
+            assert_eq!(policy.surface_leg(&s, &w, None).unwrap().0, at(14, 0));
+            // No gate observed after the initial scan. A prior valley is useful
+            // for exploration without claiming to know how to return home.
+            for x in [6, 12, 6, 0] {
+                s.pos = at(x, 0).bottom_center();
+                s.tick += 80;
+                policy.observe(&s, &w);
+            }
+            assert!(policy.return_portal.is_none());
+            assert!(!policy.trail.contains(&at(12, 0)));
+            assert_eq!(policy.surface_leg(&s, &w, None).unwrap().0, at(0, 14));
+            assert_eq!(
+                policy.surface_leg(&s, &w, Some(at(14, 0))).unwrap().0,
+                at(14, 0)
+            );
+            for k in 1..=14 {
+                w.set(at(0, k).down(), "air");
+            }
+            assert_eq!(policy.surface_leg(&s, &w, None).unwrap().0, at(14, 0));
+        }
+    }
+
+    #[test]
+    fn coverage_needs_a_real_landing_and_preserves_other_levels() {
+        let (mut s, w) = valley();
+        let mut memory = Coverage::default();
+        let f = s.feet();
+        s.on_ground = false;
+        memory.record(&s, &w);
+        assert!(memory.samples.is_empty());
+        s.on_ground = true;
+        for k in 0..300 {
+            s.pos = f.offset(6 * k, 0, 0).bottom_center();
+            memory.record(&s, &w);
+        }
+        assert_eq!(memory.samples.len(), 256);
+        assert!(memory.covered(f, s.feet()));
+        assert!(!memory.covered(f, s.feet().offset(0, 5, 0)));
+        assert!(!memory.covered(s.feet(), f));
+    }
+
+    #[test]
+    fn valley_and_high_shelf_discover_the_same_distant_visible_bridge() {
+        for (height, dy) in [(40, 26), (90, -24)] {
+            let (mut s, mut w) = valley();
+            s.pos = BlockPos::new(0, height, 0).bottom_center();
+            w.ground = 0;
+            for z in 0..=20 {
+                for x in -10..=10 {
+                    // From the upper shelf the player sees down a ravine
+                    // and can walk either bank, never across the gap.
+                    if dy < 0 && z >= 2 && (-1..=1).contains(&x) {
+                        continue;
+                    }
+                    w.set(BlockPos::new(x, height - 1, z), "netherrack");
+                }
+            }
+            for z in 52..=56 {
+                for x in -2..=2 {
+                    w.set(BlockPos::new(x, height + dy, z), "nether_bricks");
+                }
+            }
+            let dest = step(&mut Endgame::default(), &s, &w);
+            assert!(dest.z >= 13 && dest.y == height);
+            for x in -4..=4 {
+                for y in height - 26..=height + 28 {
+                    w.set(BlockPos::new(x, y, 24), "blackstone");
+                }
+            }
+            assert!(landmarks(&s, &w, 0).is_empty());
+        }
+    }
+
+    #[test]
+    fn narrow_connected_wall_between_rings_requires_a_new_sighting() {
+        let (s, mut w) = valley();
+        for x in -1..=1 {
+            w.set(BlockPos::new(x, 65, 53), "nether_bricks");
+        }
+        assert!(landmarks(&s, &w, 0).is_empty());
+        assert!(!landmarks(&s, &w, 16).is_empty());
+        w.set(BlockPos::new(0, 65, 25), "blackstone");
+        assert!(landmarks(&s, &w, 16).is_empty());
+    }
+
+    #[test]
+    fn empty_horizon_uses_a_fixed_number_of_probes() {
+        use std::cell::Cell;
+        struct Empty(Cell<usize>);
+        impl BlockView for Empty {
+            fn block(&self, _: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.0.set(self.0.get() + 1);
+                None
+            }
+        }
+        let (s, _) = valley();
+        for phase in [0, 2, 4, 8, 15, u32::MAX] {
+            let w = Empty(Cell::new(0));
+            assert!(landmarks(&s, &w, phase).is_empty());
+            assert!(w.0.get() <= 16 * 40 * 9 + 1);
+        }
+    }
+
     #[test]
     fn thin_span_between_scan_heights_is_discovered_on_a_later_sweep() {
         let (s, mut w) = valley();
