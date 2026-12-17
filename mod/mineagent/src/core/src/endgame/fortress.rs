@@ -574,11 +574,12 @@ impl Endgame {
                     && Some(e.uuid.as_str()) != skip
                     && e.health.is_none_or(|hp| hp > 0.)
                     && e.pos.is_finite()
-                    && e.pos.distance_sqr(s.pos) < 144.
+                    && e.pos.distance_sqr(s.pos) <= 22. * 22.
                     && ((e.pos.y - s.pos.y).abs() > 2. || !safe_chase(s, w, e))
             })
             .take(4)
-            .find(|e| sight(w, s.eye(), e.eye(), None))?;
+            .find(|e| e.pos.distance_sqr(s.pos) < 144. && sight(w, s.eye(), e.eye(), None)
+                || self.blaze_farm.as_ref().is_some_and(|farm| farm.nearby_target(s,w,e)))?;
         if s.entities.iter().any(|e| {
             e.id != blaze.id
                 && e.alive

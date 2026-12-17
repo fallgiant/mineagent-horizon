@@ -11,6 +11,8 @@ pub(in crate::endgame) struct Farm {
     unreachable: Option<u64>,
     screen_only: bool,
     walks: u8,
+    angles: Vec<BlockPos>,
+    next_angle: u64,
 }
 
 fn supported(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -284,9 +286,146 @@ impl Farm {
                             unreachable: None,
                             screen_only,
                             walks: 0,
+                            angles: Vec::new(),
+                            next_angle: 0,
                         });
                     }
                 }
+            }
+        }
+        None
+    }
+
+    // A recently witnessed cage and the same live entity may justify
+    // previewing another dry deck angle through a temporary obstruction.
+    // Eligibility to fight still requires sight from the actual landing.
+    pub(super) fn nearby_target(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        e: &crate::snapshot::EntityInfo,
+    ) -> bool {
+        s.integrated
+            && !s.creative
+            && s.health >= 16.
+            && s.food >= 16
+            && s.hurt_time == 0
+            && s.damage_taken == 0.
+            && s.tick
+                .checked_sub(self.engaged)
+                .is_some_and(|age| age <= 1800)
+            && e.uuid == self.uuid
+            && e.pos.distance_sqr(self.cage.center()) <= 64.
+            && (s.pos.y - e.pos.y).abs() <= 1.5
+            && supported(w, self.cage)
+            && [0, 1, -1]
+                .into_iter()
+                .any(|dy| dry(w, e.pos.block().offset(0, dy, 0)))
+    }
+
+    // One living blaze above a trench can occupy the cage indefinitely.
+    // Try two distinct lines of sight from the deck while the original
+    // watch is live. A vantage is never an attack or a drop destination.
+    fn change_angle(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        e: &crate::snapshot::EntityInfo,
+    ) -> Option<Step> {
+        if !self.screen_only
+            || self.uuid != e.uuid
+            || !s.integrated
+            || s.creative
+            || s.screen_open
+            || s.menu.is_some()
+            || s.health < 18.
+            || s.food < 17
+            || s.using_item && !s.blocking
+            || s.offhand_cooldown
+            || !s
+                .offhand()
+                .is_some_and(|i| i.short() == "shield" && i.durability_left().is_none_or(|d| d > 8))
+            || !deck(w, s.feet())
+            || !supported(w, self.cage)
+            || e.pos.distance_sqr(self.cage.center()) > 64.
+            || (e.pos.y - s.pos.y).abs() > 1.5
+            || safe_chase(s, w, e)
+            || s.entities
+                .iter()
+                .any(|other| other.alive && (other.is_player || other.short_kind() == "player"))
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        {
+            return None;
+        }
+        let current = e.pos.distance_sqr(s.pos);
+        if current < 36. || s.tick.saturating_sub(self.waiting?) < 120 {
+            return None;
+        }
+        // Give the normal idle shield controller time to cover one volley
+        // and let the target float back onto land. A fresh safe chase
+        // always runs before this code on every policy handoff.
+        if self.angles.last() == Some(&s.feet()) && s.tick < self.next_angle {
+            return Some(observe());
+        }
+        if self.angles.len() >= 2
+            || s.tick < self.next_angle
+            || s.entities.iter().any(|other| {
+                other.alive && matches!(other.short_kind(), "small_fireball" | "fireball" | "arrow")
+            })
+        {
+            return None;
+        }
+        self.next_angle = s.tick.saturating_add(60);
+        let mut candidates = Vec::new();
+        let feet = s.feet();
+        for dx in -6..=6 {
+            for dz in -6..=6 {
+                let p = BlockPos::new(self.cage.x + dx, feet.y, self.cage.z + dz);
+                let gap = e.pos.distance_sqr(p.bottom_center());
+                if !(36.0..=81.0).contains(&gap)
+                    || !(9..=121).contains(&p.dist_sqr(feet))
+                    || !(12..=64).contains(&p.dist_sqr(self.cage))
+                    || self.angles.iter().any(|q| q.dist_sqr(p) < 16)
+                    || !deck(w, p)
+                    || piglin_exposure(s, p)
+                    || !sight(
+                        w,
+                        p.bottom_center().add(Vec3::new(0., 1.6, 0.)),
+                        e.eye(),
+                        None,
+                    )
+                    || ![(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .all(|(x, z)| dry(w, p.offset(x, 0, z)))
+                {
+                    continue;
+                }
+                let dir = p.center().sub(e.pos).horizontal().normalize();
+                let same = dir.dot(s.pos.sub(e.pos).horizontal().normalize()) > 0.91;
+                if same && current < gap + 25. {
+                    continue;
+                }
+                candidates.push((same, (gap as i32 - 49).abs(), p.dist_sqr(feet), p));
+            }
+        }
+        candidates.sort_unstable();
+        for (_, _, _, p) in candidates.into_iter().take(4) {
+            // Only level, reversible steps on broad fortress masonry.
+            // Keep both the old deck and the new one between us and lava.
+            if let Some(walk) = checked_leg(s, w, p, false, |route| {
+                route.moves.len() <= 12
+                    && route.moves.iter().all(|m| {
+                        m.to.y == feet.y
+                            && deck(w, m.to)
+                            && !near_piglin(s, m.to, false)
+                            && e.pos.distance_sqr(m.to.bottom_center()) >= 25.
+                    })
+            }) {
+                self.angles.push(p);
+                self.next_angle = s.tick.saturating_add(160);
+                return Some(walk);
             }
         }
         None
@@ -350,6 +489,11 @@ impl Farm {
                 return None;
             }
             hovering = Some(e);
+        }
+        if let Some(e) = hovering
+            && let Some(step) = self.change_angle(s,w,e)
+        {
+            return Some(step);
         }
         // Never stand under fire waiting for a flying mob to come down.
         // Seek a screened stance behind the cage or masonry, with no new
@@ -559,6 +703,118 @@ mod tests {
                 Some("first")
             );
         }
+    }
+
+    #[test]
+    fn screened_trench_watch_tries_a_visible_deck_angle_then_rechecks_the_blaze() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w, cage) = deck_hunt(x, z);
+            s.integrated = true;
+            s.inventory[40] = Some(Item::new("shield", 1));
+            let mut farm = Farm::sighted(&s, &w, None).unwrap();
+            farm.waiting = Some(10);
+            farm.walks = 3;
+            farm.airborne = Some(10);
+            s.tick = 410;
+            let cell = |a: i32, b: i32| cage.offset(a * x - b * z, -1, a * z + b * x);
+            s.pos = cell(-6, 6).bottom_center();
+            for i in -7..=-3 {
+                for y in 0..=1 {
+                    w.set(cell(i, 5).offset(0, y, 0), "nether_bricks");
+                }
+            }
+            for i in 3..=5 {
+                for j in -4..=0 {
+                    w.set(cell(i, j).down(), "lava");
+                }
+            }
+            s.entities[0].pos = cell(4, -1).down().bottom_center();
+            assert!(!sight(&w, s.eye(), s.entities[0].eye(), None));
+            assert!(!safe_chase(&s, &w, &s.entities[0]));
+            let (tool, args) = farm.stage(&s, &w, None).expect("first deck angle");
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let p = farm.angles[0];
+            assert!(deck(&w, p));
+            s.pos = p.bottom_center();
+            s.tick += 65;
+            assert!(sight(&w, s.eye(), s.entities[0].eye(), None));
+            assert!(!safe_chase(&s, &w, &s.entities[0]));
+            assert_eq!(farm.stage(&s, &w, None).unwrap().0, "game.get_state");
+            s.tick += 100;
+            if let Some(step) = farm.change_angle(&s, &w, &s.entities[0]) {
+                assert_eq!(step.0, "baritone.goto");
+                assert!(farm.angles[1].dist_sqr(p) >= 16);
+                s.tick += 170;
+                assert!(farm.change_angle(&s, &w, &s.entities[0]).is_none());
+            }
+            s.entities[0].pos = s.pos;
+            let mut bot = Endgame::default();
+            bot.blaze_farm = Some(farm);
+            assert_eq!(
+                bot.acquire(&s, &w, "blaze").unwrap().0,
+                "combat.start_entity"
+            );
+        }
+    }
+
+    #[test]
+    fn known_cage_can_restore_a_distant_deck_approach_above_or_below_the_target() {
+        for height in [-1, 1] {
+            let (mut s, mut w, cage) = deck_hunt(1, 0);
+            s.integrated = true;
+            let mut bot = Endgame::default();
+            bot.blaze_farm = Farm::sighted(&s, &w, None);
+            let target = s.entities[0].pos.block();
+            if height < 0 {
+                w.set(target.down(), "air");
+            }
+            s.entities[0].pos.y += height as f64;
+            s.pos = cage.offset(-16, -1, -1).bottom_center();
+            w.set(target.offset(-8, 0, 0), "nether_bricks");
+            w.set(target.offset(-8, 1, 0), "nether_bricks");
+            w.set(target.offset(-8, 2, 0), "nether_bricks");
+            assert!(!sight(&w, s.eye(), s.entities[0].eye(), None));
+            assert!(Endgame::default().blaze_landing(&s, &w, None).is_none());
+            assert!(bot.blaze_landing(&s, &w, Some("first")).is_none());
+            let (landing, (tool, args)) =
+                bot.blaze_landing(&s, &w, None).expect("clear lateral deck");
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(landing.y, 64);
+            let mut preview = s.clone();
+            preview.pos = landing.bottom_center();
+            assert!(safe_chase(&preview, &w, &s.entities[0]));
+            w.set(cage, "air");
+            assert!(bot.blaze_landing(&s, &w, None).is_none());
+        }
+    }
+
+    #[test]
+    fn no_new_angle_without_shield_or_during_volley_or_after_expiry() {
+        let (mut s, mut w, cage) = deck_hunt(1, 0);
+        s.integrated = true;
+        let mut farm = Farm::sighted(&s, &w, None).unwrap();
+        farm.waiting = Some(1);
+        farm.walks = 3;
+        farm.airborne = Some(1);
+        s.tick = 221;
+        let pit = cage.offset(4, -2, 0);
+        w.set(pit, "lava");
+        s.entities[0].pos = pit.bottom_center();
+        assert!(farm.change_angle(&s, &w, &s.entities[0]).is_none());
+        s.inventory[40] = Some(Item::new("shield", 1));
+        s.entities.push(EntityInfo {
+            alive: true,
+            kind: "minecraft:small_fireball".into(),
+            ..Default::default()
+        });
+        assert!(farm.change_angle(&s, &w, &s.entities[0]).is_none());
+        s.entities.pop();
+        s.tick = 1070;
+        assert!(farm.stage(&s, &w, None).is_none());
+        assert!(farm.angles.is_empty());
     }
 
     #[test]
