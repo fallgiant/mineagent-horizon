@@ -7,7 +7,11 @@ use std::{cell::RefCell, collections::HashMap};
 
 // Repeated path searches and sight rays share one observation. Missing cells
 // stay unknown, including when we run out of native reads.
+const MAX_READS: usize = 12_000;
+const LOCAL_RESERVE: usize = 2_500;
+
 pub(super) struct View<'a> {
+    limit: usize,
     world: &'a dyn BlockView,
     cells: RefCell<HashMap<BlockPos, Option<BlockInfo>>>,
 }
@@ -16,8 +20,19 @@ impl<'a> View<'a> {
     pub(super) fn new(world: &'a dyn BlockView) -> Self {
         Self {
             world,
+            limit: MAX_READS,
             cells: RefCell::default(),
         }
+    }
+
+    // Reserve fresh observations for nearby exits even when distant plans
+    // fan out around a lake. Keep all observations across the handoff.
+    pub(super) fn reserve_local(&mut self) {
+        self.limit = MAX_READS - LOCAL_RESERVE;
+    }
+
+    pub(super) fn use_reserve(&mut self) {
+        self.limit = MAX_READS;
     }
 }
 
@@ -27,7 +42,7 @@ impl BlockView for View<'_> {
         if let Some(b) = cells.get(&p) {
             return b.clone();
         }
-        if cells.len() >= 12_000 {
+        if cells.len() >= self.limit {
             return None;
         }
         let b = self.world.block(p);
@@ -338,6 +353,74 @@ mod tests {
         assert_eq!(choose(&s, &w, &ctx, &options), Some(near));
         options.insert(5, (5., far));
         assert_eq!(choose(&s, &w, &ctx, &options), Some(far));
+    }
+
+    #[test]
+    fn distant_search_cannot_starve_the_dry_turn_under_a_canopy() {
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            let s = sim.snapshot();
+            let mut world = sim.world;
+            let at = |f, y, side| s.feet().offset(dx * f - dz * side, y, dz * f + dx * side);
+            for x in -10..=10 {
+                for z in -10..=10 {
+                    world.set(at(x, -1, z), "water");
+                }
+            }
+            world.set(s.feet().down(), "grass_block");
+            world.set(s.feet(), "leaf_litter[facing=north,segment_amount=3]");
+            world.set(s.feet().up().up(), "oak_leaves");
+            // Move out from beneath leaves, turn, then climb twice.
+            for side in 0..=5 {
+                let y = side.min(2);
+                for h in -1..y {
+                    world.set(at(1, h, side), "grass_block");
+                }
+                world.set(at(1, y, side), "leaf_litter");
+            }
+            let mut view = View::new(&world);
+            view.reserve_local();
+            for i in 0..MAX_READS {
+                view.block(BlockPos::new((i % 120) as i32 + 100, 64, (i / 120) as i32));
+            }
+            let forage = Forage::default();
+            assert_eq!(view.cells.borrow().len(), MAX_READS - LOCAL_RESERVE);
+            assert_eq!(forage.local_leg(&s, &view, 9., false), None);
+            view.use_reserve();
+            assert_eq!(forage.local_leg(&s, &view, 9., false), Some(at(1, 2, 5)));
+            assert!(view.cells.borrow().len() <= MAX_READS);
+        }
+    }
+
+    #[test]
+    fn local_checks_try_another_exit_after_a_gravel_shortcut() {
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let s = sim.snapshot();
+        let mut world = sim.world;
+        let at = |x, z| s.feet().offset(x, -1, z);
+        for x in -10..=10 {
+            for z in -10..=10 {
+                world.set(at(x, z), "water");
+            }
+        }
+        for x in -4..=9 {
+            world.set(at(x, 0), "grass_block");
+        }
+        // Flood can walk around the gravel, but shortest routes to
+        // all three distant eastern endpoints cross it.
+        world.set(at(2, 0), "gravel");
+        for x in 1..=3 {
+            world.set(at(x, 1), "grass_block");
+        }
+        let ctx = dry_context(&world);
+        for x in 7..=9 {
+            let plan = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(at(x, 0).up()), 192);
+            assert!(plan.complete && !safe_route(&s, &world, &plan));
+        }
+        assert_eq!(
+            Forage::default().local_leg(&s, &world, 9., false),
+            Some(at(-4, 0).up())
+        );
     }
 
     #[test]

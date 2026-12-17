@@ -708,11 +708,11 @@ impl Forage {
         let start = s.feet();
         let mut ctx = dry_context(w);
         ctx.allow_sprint = false;
-        let mut queue = VecDeque::from([start]);
+        let mut queue = VecDeque::from([(start, start)]);
         let mut seen = HashSet::from([start]);
         let mut moves = Vec::new();
         let mut choices = Vec::new();
-        while let Some(p) = queue.pop_front() {
+        while let Some((p, first)) = queue.pop_front() {
             if seen.len() >= 192 {
                 break;
             }
@@ -729,7 +729,8 @@ impl Forage {
                 {
                     continue;
                 }
-                queue.push_back(q);
+                let exit = if p == start { q } else { first };
+                queue.push_back((q, exit));
                 if self.avoided(q)
                     || self.surveys.iter().any(|v| *v == q || (!climbing && v.dist_sqr(q) <= 4))
                     || w.block(q.down()).is_none_or(|b| b.id.ends_with("_leaves"))
@@ -738,16 +739,22 @@ impl Forage {
                 }
                 if climbing {
                     if q.y > start.y {
-                        choices.push((distance - 12. * delta.y, q));
+                        choices.push((distance - 12. * delta.y, q, exit));
                     }
                 } else if distance >= 3. && !roofed(w, q) {
                     let forward = self.bearing.map_or(0., |dir| dir.dot(delta));
-                    choices.push((-distance - 0.5 * forward, q));
+                    choices.push((-distance - 0.5 * forward, q, exit));
                 }
             }
         }
         choices.sort_by(|a, b| a.0.total_cmp(&b.0));
-        choices.into_iter().take(3).map(|(_, q)| q).find(|&q| {
+        // A* can take an unsafe shortcut to several adjacent endpoints
+        // even when the dry flood found a longer route around it. Verify
+        // different initial exits first, then reuse an exit if necessary.
+        let mut exits = HashSet::new();
+        let (distinct, rest): (Vec<_>, Vec<_>) =
+            choices.into_iter().partition(|&(_, _, exit)| exits.insert(exit));
+        distinct.into_iter().chain(rest).take(3).map(|(_, q, _)| q).find(|&q| {
             safe_route(s, w, &crate::path::plan(&ctx, start, &crate::path::Goal::Block(q), 192))
         })
     }
@@ -790,13 +797,15 @@ impl Forage {
         };
         self.record_survey(s);
         self.observe_leg(s);
-        let w = &frontier::View::new(w);
+        let mut view = frontier::View::new(w);
         // A high cave ceiling can look like open sky at the sampled endpoint.
         // Leave excavation to the campaign and only offer rising dry walks here.
-        if origin.y < 48 || roofed(w, origin) {
-            let q = self.local_leg(s, w, span, true)?;
+        if origin.y < 48 || roofed(&view, origin) {
+            let q = self.local_leg(s, &view, span, true)?;
             return self.issue_leg(origin, q);
         }
+        view.reserve_local();
+        let w = &view;
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
@@ -993,8 +1002,10 @@ impl Forage {
         if desert || s.food <= 14 {
             ctx.allow_sprint = false;
         }
-        let p = frontier::choose(s, w, &ctx, &candidates)
-            .or_else(|| self.local_leg(s, w, span, false))?;
+        let p = frontier::choose(s, w, &ctx, &candidates).or_else(|| {
+            view.use_reserve();
+            self.local_leg(s, &view, span, false)
+        })?;
         // The verified new route, not a stale heading, guides later legs.
         if resume.is_some() || surface_edge.is_some() { self.bearing = None; }
         self.bearing.get_or_insert_with(|| {
