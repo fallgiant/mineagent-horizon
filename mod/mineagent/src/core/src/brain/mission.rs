@@ -732,11 +732,11 @@ impl Brain {
             // The last pinned ore of a funded load can be mined during
             // the first cook. Never send a mining flag through public RPC.
             let mut overlap = None;
-            if self.campaign.is_some() && m.args.s("goal") == Some("dragon")
+            let can_overlap = self.campaign.is_some() && m.args.s("goal") == Some("dragon")
                 && m.args.b("freshWorld") == Some(true) && m.args.b("pinnedGather") == Some(true)
                 && m.args.b("allowBreak") == Some(true)
-                && m.args.b("allowPlace").unwrap_or(m.args.b("creditsRun") == Some(true))
-                && m.next.b("finishIronLoad") == Some(true) && m.next.s("tool") == Some("baritone.mine")
+                && m.args.b("allowPlace").unwrap_or(m.args.b("creditsRun") == Some(true));
+            if can_overlap && m.next.b("finishIronLoad") == Some(true) && m.next.s("tool") == Some("baritone.mine")
                 && let Some(p) = m.observed
                 && let Some(smelt) = crate::workshop::iron_overlap(s, w, p)
             {
@@ -837,6 +837,8 @@ impl Brain {
                     m.job = r.s("id").map(str::to_owned);
                     if let Some(p) = overlap {
                         self.workshop.mine_while_lit(p);
+                    } else if can_overlap && tool == "furnace.smelt" && m.last_plan.s("stage") == Some("armor") {
+                        self.workshop.stockpile_while_lit(s, w);
                     }
                     if tool == "crafting.craft" && m.next.b("secondFurnace") == Some(true) {
                         m.split_origin = Some(s.feet());
