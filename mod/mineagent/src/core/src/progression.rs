@@ -2227,19 +2227,49 @@ impl<'a> Survey<'a> {
         })
     }
 
+    // The search cap applies to scouting. A fully funded cast may still be available nearby.
+    // Use only an immediately executable site, never a new scouting leg.
+    // Keep the same loadout check through ignition and portal entry, even
+    // after the last use of the igniter or the last mould block.
+    fn local_launch(&mut self) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_start || !self.speedcast || self.survey_lakes || !s.integrated
+            || short(&s.dimension) != "overworld" || s.count("shield") == 0
+            || !matches!(self.tier, 2 | 3) || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+            || s.health < 16. || s.food < 16 || s.damage_taken > 0. || self.prepared_food() < TRAVEL_MINIMUM
+            || s.vehicle.is_some() || s.gliding || s.using_item || s.creative
+            || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+        {
+            return None;
+        }
+        if self.near("nether_portal").is_some() {
+            return Some(self.portal());
+        }
+        if s.count("obsidian") > 0 || self.portal_foot.is_some() || self.near("obsidian").is_some()
+            || s.count("diamond") >= 3 || self.near("diamond_ore").is_some()
+            || self.near("deepslate_diamond_ore").is_some()
+        {
+            return None;
+        }
+        crate::speedcast::hint_with_break(s, self.world, self.dig)
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
             return Some(("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1)));
         }
         let lake = self.lake_route();
-        if self.tier < 3 && !lake && !(self.survey_lakes && self.near("nether_portal").is_some()) {
+        let launch = self.local_launch();
+        if self.tier < 3 && !lake && launch.is_none() && !(self.survey_lakes && self.near("nether_portal").is_some()) {
             return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));
         }
         // The faster loadout is explicit and confined to the first Nether
         // trip. Conventional mining and the return trip retain full armor.
-        let lean = self.fast_start && self.survey_lakes && s.health >= 16. && s.food >= 16
-            && (lake || self.near("nether_portal").is_some());
+        let lean = launch.is_some() || (self.fast_start && self.survey_lakes && s.health >= 16. && s.food >= 16
+            && (lake || self.near("nether_portal").is_some()));
         if lean && !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
             && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
             && crate::inventory::attack_damage(it.short()) >= 6.
@@ -2312,6 +2342,9 @@ impl<'a> Survey<'a> {
             }
         }
         let Some((stage, item, cost)) = first else {
+            if let Some(step) = launch {
+                return Some(("eyes", step));
+            }
             // With defense covered, carry a small find into the next iron
             // search only if we still need ore for even the first bucket.
             // A smaller remaining bill (including ignition alone) wins.
@@ -3783,6 +3816,44 @@ mod tests {
         assert_eq!(kind(&s,mining("portal")), "speedcast");
         s.inventory[7] = Some(Item::new("obsidian",10));
         assert_eq!(kind(&s,mining("portal")), "build_portal");
+    }
+
+    #[test]
+    fn spent_survey_uses_a_verified_bank_then_enters_without_an_iron_upgrade() {
+        let mut w = GridWorld::flat();
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("iron_chestplate", 1), ("shield", 1),
+            ("bread", 4), ("water_bucket", 1), ("bucket", 1), ("flint_and_steel", 1),
+            ("cobblestone", 40), ("crafting_table", 1), ("stick", 2),
+        ]);
+        s.integrated = true;
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("creditsRun", true).with("surveyLakes", false).with("allowPlace", true);
+        let kind = |s: &Snapshot, w: &GridWorld, a: Json| {
+            let p = go(s, w, a);
+            assert_ne!(next(&p).b("seekLake"), Some(true), "{p}");
+            next(&p).s("kind").unwrap().to_string()
+        };
+        w.set(BlockPos::new(2, 63, 0), "lava");
+        assert_ne!(kind(&s, &w, args.clone()), "speedcast");
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        assert_eq!(kind(&s, &w, args.clone()), "speedcast");
+        for flag in ["speedcast", "allowPlace", "allowBreak", "fastStart", "pinnedGather"] {
+            assert_ne!(kind(&s, &w, args.clone().with(flag, false)), "speedcast", "{flag}");
+        }
+        for slot in [1, 2, 3, 4, 5, 6, 7, 8] {
+            let mut missing = s.clone();
+            missing.inventory[slot] = None;
+            assert_ne!(kind(&missing, &w, args.clone()), "speedcast", "slot {slot}");
+        }
+        s.inventory[7] = None;
+        s.inventory[8] = None;
+        w.set(BlockPos::new(1, 64, 0), "nether_portal");
+        assert_eq!(kind(&s, &w, args), "enter_portal");
     }
 
     fn lake_runner() -> Snapshot {
