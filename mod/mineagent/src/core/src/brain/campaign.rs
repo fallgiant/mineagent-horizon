@@ -17,6 +17,8 @@ mod vertical;
 mod detour;
 #[path = "forage_exit.rs"]
 mod forage_exit;
+#[path = "ridge.rs"]
+mod ridge;
 #[path = "return_path.rs"]
 mod return_path;
 #[path = "lava_survey.rs"]
@@ -3601,6 +3603,15 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "survey_gravel_valley";
+            } else if fresh_scout && stage.s("goal")==Some("credits") && exit.is_none()
+                && stage.b("explore")!=Some(false) && c.stationary_surveys>=1
+                && let Some(moves)=ridge::descent(s,w,self.extra.settings.max_fall)
+                && let Some(last)=moves.last()
+            {
+                c.remember_surface(origin,s.tick);
+                goal=Goal::Block(last.to);
+                surface_walk=Some(moves);
+                strategy="leave_ridge";
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.
@@ -4004,7 +4015,7 @@ impl Brain {
                 allow_water: false,
                 allow_parkour: shortcut,
                 surface_parkour: shortcut,
-                max_fall: if strategy == "leave_canopy" && return_step.as_ref().is_some_and(|m|
+                max_fall: if strategy=="leave_ridge" { self.extra.settings.max_fall.min(2) } else if strategy == "leave_canopy" && return_step.as_ref().is_some_and(|m|
                     m.kind == crate::path::MoveKind::Fall) { 3 } else if shortcut { self.extra.settings.max_fall.min(2) } else { 1 },
                 avoid_hostiles: true,
                 max_nodes: 8000,
