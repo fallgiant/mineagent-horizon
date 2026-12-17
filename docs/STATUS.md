@@ -1,6 +1,10 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-f64acc468ac4` with bridge SHA-256 `4ae582c238327660be5295890790d1ac0d0c791b81da2d640447440741f139ac`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-b1eb37654ac1` with bridge SHA-256 `74a2b94a89be579d08044522f45f354254f47e8c4b06fc11b3790be8937c974b`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+
+Build 197 comes from `d65ad8e`. The integrated suite passed 1,981 Rust and 1,072 Python tests. It includes shielded End defense, a bounded extension for verified beds on late dragon approaches, and escape checks before exposed crystal shots. Neither a reliable one-cycle nor a fresh credits win is established.
+
+The supplied Nether chain on build 196 repeated the first empty blaze drop, collected a rod at 67.832 seconds and held ten nuggets at 111.983 seconds. After crafting an ingot, the player died under renewed fire before trading. This failed trial cannot establish barter or eye production. The setup and independent checks live in [portal_barter_lab.py](../tools/qa/portal_barter_lab.py).
 
 Build 193 comes from `f091832`. The integrated suite passed 1,951 Rust and 1,065 Python tests. This build adds a temporary refuge during prolonged unarmed pursuit, recognizes lower doorways in strongholds and keeps funded diamond searches underground. Fresh runs have yet to demonstrate three consecutive wins.
 
