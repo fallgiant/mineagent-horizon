@@ -431,6 +431,16 @@ impl Combat {
         }
         let interceptor = self.survival.walker_this_tick(s);
         let target = self.choose_target(s, trust).cloned();
+        if let Some(o)=self.order.as_ref()
+            && o.request_id.as_deref().is_some_and(|id|id.starts_with(crate::forage::rabbit::SPRINT))
+            && (self.paused || o.continuous || o.allow_aerial || self.tactics.style!=Style::Sword
+                || self.tactics.mode!=Mode::Legit || o.deadline_ms!=o.started_ms.checked_add(3000)
+                || target.as_ref().is_none_or(|e|!o.target.matches(e)
+                    || !crate::forage::rabbit::sprint_lane(s,world,e)))
+        {
+            self.stop(true,"rabbit_run_changed");
+            return None;
+        }
         // A hungry, wounded survivor may take a stationary meal opportunity.
         // Never turn this into a pursuit or use the last known position.
         let meal = self.order.as_ref().is_some_and(|o|
@@ -1372,6 +1382,45 @@ mod tests {
             s.entities[0].pos.x+=4.;
             let c=combat.tick(&s,&w,&NoTrust).unwrap();
             assert!(c.forward>0. && !c.use_hold && !c.attack_click);
+        }
+    }
+
+    #[test]
+    fn short_rabbit_sprint_rechecks_target_ground_and_threats_each_tick() {
+        for fault in 0..4 {
+            let (mut combat,mut s)=receipt_fixture(false);
+            let mut w=GridWorld::flat();
+            s.integrated=true;
+            s.food=10;
+            s.yaw=-90.;
+            s.entities[0]=EntityInfo {id:7,uuid:"z-7".into(),kind:"rabbit".into(),alive:true,
+                pos:Vec3::new(6.24,64.,0.5),width:0.4,height:0.5,health:Some(3.),..Default::default()};
+            let mut forage=crate::forage::Forage::default();
+            forage.allow_rabbit_sprint=true;
+            let (_,args)=forage.next(&s,&w).unwrap();
+            let order=combat.order.as_mut().unwrap();
+            order.request_id=Some(args.s("requestId").unwrap().into());
+            order.deadline_ms=Some(3000);
+            combat.configure(Some("legit"),Some("sword")).unwrap();
+            let mut sprint=false;
+            for _ in 0..8 {
+                let c=combat.tick(&s,&w,&NoTrust).unwrap();
+                assert!(!c.jump && !c.use_hold && !c.attack_click);
+                s.yaw=c.yaw.unwrap_or(s.yaw);
+                s.pitch=c.pitch.unwrap_or(s.pitch);
+                s.tick+=1;
+                s.millis+=50;
+                if c.sprint && c.forward>0. {sprint=true;break;}
+            }
+            assert!(sprint);
+            match fault {
+                0=>w.set(s.feet().offset(3,-1,1),"lava"),
+                1=>s.entities.push(zombie(9,s.pos.add(Vec3::new(6.,0.,3.)))),
+                2=>s.entities[0].custom_named=true,
+                _=>s.entities[0].pos.x+=8.,
+            }
+            assert!(combat.tick(&s,&w,&NoTrust).is_none());
+            assert!(combat.order.is_none());
         }
     }
 

@@ -1,15 +1,17 @@
-//! A hungry solo runner on an empty, frozen coast can be too weak for
-//! ordinary hunting. Recheck the entire feeding ground between short walks.
-//! No combat movement, cliff steps, water entry or guesses about drops.
+//! Recheck the feeding ground between short walks on a frozen coast or
+//! during a healthy solo sprint over an open, supported strip.
 use super::*;
 
 fn quiet(s: &Snapshot, at: Vec3) -> bool {
+    s.health <= 6. && quiet_ground(s, at)
+}
+
+fn quiet_ground(s: &Snapshot, at: Vec3) -> bool {
     s.integrated
         && s.in_world
         && !s.dead
         && !s.creative
         && s.health > 0.
-        && s.health <= 6.
         && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         && s.pos.is_finite()
         && at.is_finite()
@@ -53,6 +55,83 @@ fn quiet(s: &Snapshot, at: Vec3) -> bool {
                     && (!e.pos.is_finite()
                         || e.pos.distance_sqr(at).min(e.pos.distance_sqr(s.pos)) < 20. * 20.)
         })
+}
+
+pub(crate) const SPRINT: &str = "mineagent:rabbit_run:";
+
+// A walking approach can repeatedly steer at the rabbit's old position.
+// For a short sprint require a level three-wide strip, including two
+// blocks of braking room. Check the same strip anew on each combat tick.
+pub(crate) fn sprint_lane(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    if !(7..=14).contains(&s.food)
+        || !(12.0..=20.0).contains(&s.health)
+        || e.short_kind() != "rabbit"
+        || e.fuse_lit
+        || e.width > 0.6
+        || e.height > 0.8
+        || e.health.is_some_and(|hp| hp > 3.)
+        || prey(s, e, false).is_none()
+        || (e.pos.y - s.pos.y).abs() > 1.25
+        || e.pos.distance_sqr(s.pos) > 81.
+        || !quiet_ground(s, e.pos)
+        || same_id(&e.uuid, &s.player_uuid)
+        || s.entities.iter().any(|other| {
+            other.id != e.id
+                && (same_id(&other.uuid, &e.uuid)
+                    || other.alive
+                        && (other.custom_named || other.tamed || other.short_kind() == "horse")
+                        && other.pos.distance_sqr(e.pos) < 16.)
+        })
+        || !line_of_sight(w, s.eye(), e.eye())
+    {
+        return false;
+    }
+    let delta = e.pos.sub(s.pos).horizontal();
+    let length = delta.length();
+    if length < 0.01 {
+        return false;
+    }
+    let dir = delta.scale(1. / length);
+    let left = Vec3::new(-dir.z, 0., dir.x);
+    let steps = ((length + 2.) * 2.).ceil() as i32;
+    let mut prev = [None; 3];
+    for i in 0..=steps {
+        for (j, side) in [-1., 0., 1.].into_iter().enumerate() {
+            let p = s
+                .pos
+                .add(dir.scale(i as f64 * 0.5))
+                .add(left.scale(side))
+                .block();
+            if prev[j] == Some(p) {
+                continue;
+            }
+            prev[j] = Some(p);
+            if !safe(w, p)
+                || !w.block(p.down()).is_some_and(|b| {
+                    b.full()
+                        && !b.dangerous
+                        && !b.unsafe_floor
+                        && !b.id.ends_with("_leaves")
+                        && !matches!(
+                            b.id.as_str(),
+                            "ice" | "blue_ice" | "packed_ice" | "frosted_ice" | "slime_block"
+                        )
+                })
+                || ![p, p.up()].into_iter().all(|p| {
+                    w.block(p).is_some_and(|b| {
+                        !b.dangerous
+                            && !matches!(
+                                b.id.as_str(),
+                                "nether_portal" | "end_portal" | "powder_snow"
+                            )
+                    })
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn pad(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -220,6 +299,42 @@ mod tests {
             s,
             w,
         )
+    }
+
+    #[test]
+    fn healthy_dune_starter_only_sprints_on_a_wide_dry_strip() {
+        for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let (mut f, mut s, _) = setup();
+            let mut w = GridWorld::flat();
+            s.health = 20.;
+            s.food = 10;
+            s.entities[0].pos = s.pos.add(Vec3::new(x as f64 * 5.74, 0., z as f64 * 5.74));
+            s.inventory[0] = Some(Item::new("wooden_pickaxe", 1));
+            for i in -1..=10 {
+                for j in -2..=2 {
+                    let q = s.feet().offset(x * i + z * j, -1, z * i - x * j);
+                    w.set(q, "sand");
+                    w.set(q.down(), "sandstone");
+                }
+            }
+            assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+            f.allow_rabbit_sprint = true;
+            assert!(f.close_prey(&s, &w));
+            let (action, args) = f.next(&s, &w).unwrap();
+            assert_eq!(action, "combat.start_entity");
+            assert_eq!(args.i("seconds"), Some(3));
+            assert_eq!(args.b("continuous"), Some(false));
+            assert!(args.s("requestId").unwrap().starts_with(SPRINT));
+            assert!(!f.close_prey(&s, &w), "no repeated chase");
+            assert_eq!(f.next(&s, &w).unwrap().0, "baritone.goto");
+            for bad in ["lava", "water", "magma_block", "powder_snow", "air"] {
+                let mut map = w.clone();
+                map.set(s.feet().offset(x * 7 + z, -1, z * 7 - x), bad);
+                assert!(!sprint_lane(&s, &map, &s.entities[0]), "{bad}");
+            }
+            s.food = 6;
+            assert!(!sprint_lane(&s, &w, &s.entities[0]));
+        }
     }
 
     #[test]

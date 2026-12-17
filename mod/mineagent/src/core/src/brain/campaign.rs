@@ -1073,6 +1073,8 @@ impl Brain {
             && stage.b("freshWorld") == Some(true)
             && stage.b("allowBreak").unwrap_or(true)
             && stage.b("allowPlace").unwrap_or(true);
+        c.forage.allow_rabbit_sprint = c.forage.allow_kitchen && self.extra.settings.allow_sprint
+            && stage.b("allowSprint") != Some(false);
         c.forage.prefer_wool = c.forage.allow_kitchen && stage.b("endBeds") != Some(false);
         let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && (matches!(self.nav_task, Some(NavTask::Mine { .. }))

@@ -16,7 +16,7 @@ mod desert;
 mod fields;
 mod frontier;
 mod herds;
-mod rabbit;
+pub(crate) mod rabbit;
 mod trees;
 pub(crate) use trees::canopy_matches;
 
@@ -39,6 +39,8 @@ pub struct Forage {
     empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
     empty_surface: std::collections::VecDeque<(u64, BlockPos)>,
     pub(crate) allow_kitchen: bool,
+    pub(crate) allow_rabbit_sprint: bool,
+    rabbit_after: u64,
     pub(crate) prefer_wool: bool,
     emergency_orders: std::collections::VecDeque<u64>,
     pending_leg: Option<(BlockPos, BlockPos)>,
@@ -620,6 +622,10 @@ impl Forage {
     // live, close-range opportunity. Do not start another path search or
     // authorize a hit here. next() rechecks the food order and target.
     pub(crate) fn close_prey(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if self.allow_rabbit_sprint && s.tick >= self.rabbit_after && s.entities.iter()
+            .filter(|e| e.short_kind()=="rabbit" && (25.0..=81.0).contains(&e.pos.distance_sqr(s.pos)))
+            .take(3).any(|e| safe(w,e.pos.block()) && rabbit::sprint_lane(s,w,e))
+        { return true; }
         if !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.gliding || s.using_item
             || s.creative || s.menu.is_some() || s.health <= 6. || !s.health.is_finite()
             || near_threat(s, s.pos) || !safe(w, s.feet())
@@ -1613,6 +1619,16 @@ impl Forage {
             }
             return detour;
         };
+        if drop=="rabbit" && self.allow_rabbit_sprint && s.tick>=self.rabbit_after
+            && animal.pos.distance_sqr(s.pos)>25. && rabbit::sprint_lane(s,w,animal)
+        {
+            self.rabbit_after=s.tick.saturating_add(120);
+            self.remember(s,animal.pos,Some(animal.uuid.clone()),drop);
+            return Some(("combat.start_entity".into(),Json::obj()
+                .with("uuid",animal.uuid.as_str()).with("continuous",false).with("allowAerial",false)
+                .with("requestId",format!("{}{}",rabbit::SPRINT,s.millis))
+                .with("seconds",3).with("mode","legit").with("style","sword")));
+        }
         Some(self.hunt_order(s,animal,drop,18))
     }
 
