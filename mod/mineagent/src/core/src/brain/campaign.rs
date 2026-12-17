@@ -277,6 +277,9 @@ pub(super) struct Campaign {
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
+    /// Where repeated stone scouts started and how many have failed within a
+    /// short walk of it. See `STONE_LOOP_LIMIT`.
+    stone_loop: Option<(BlockPos, u32)>,
     dimension: String,
 }
 impl Campaign {
@@ -756,6 +759,7 @@ impl Brain {
             surface_surveys: VecDeque::new(),
             last_survey: None,
             stationary_surveys: 0,
+            stone_loop: None,
             dimension: s.dimension.clone(),
         };
         let r = c.report(s);
@@ -2399,6 +2403,16 @@ impl Brain {
             if c.ore_surveys.len() >= 12 { c.ore_surveys.remove(0); }
             c.ore_surveys.push(origin);
         }
+        // Count stone scouts that keep failing around one spot. The local
+        // fallbacks (new stair origin, short bearings, canopy steps) only move
+        // a few blocks, so without this a forest spawn with deep soil can
+        // circle the same trees indefinitely.
+        c.stone_loop = if ids.contains(&"stone") && next.s("kind") == Some("scout") {
+            match c.stone_loop {
+                Some((anchor, n)) if horizontal_dist_sqr(anchor, origin) <= STONE_LOOP_RADIUS_SQR => Some((anchor, n + 1)),
+                _ => Some((origin, 1)),
+            }
+        } else { None };
         c.stationary_surveys = if c.last_survey.replace(origin) == Some(origin) {
             c.stationary_surveys.saturating_add(1)
         } else { 0 };
@@ -2475,6 +2489,25 @@ impl Brain {
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if let Some((anchor, n)) = c.stone_loop
+            && n >= STONE_LOOP_LIMIT
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && origin.y >= 48 && !buried(w, origin)
+        {
+            // Leave the area along a fresh bearing, away from where the
+            // failed surveys started, and count again from wherever it ends.
+            let away = if origin.x != anchor.x || origin.z != anchor.z {
+                ((origin.z - anchor.z) as f64).atan2((origin.x - anchor.x) as f64)
+            } else { angle };
+            let a = away + (c.bearing % 3) as f64 * 0.6 - 0.6;
+            goal = Goal::Xz {
+                x: origin.x + (a.cos() * STONE_LOOP_ESCAPE).round() as i32,
+                z: origin.z + (a.sin() * STONE_LOOP_ESCAPE).round() as i32,
+            };
+            c.bearing = c.bearing.wrapping_add(1);
+            c.stone_loop = None;
+            c.search_origin = Some(origin);
+            strategy = "escape_stone_loop";
         } else if fresh_scout && bank_search && ids.as_slice() == ["gravel"]
             && let Some(moves) = c.forage.quarry_gravel(s, w)
             && let Some(last) = moves.last()
@@ -3504,6 +3537,17 @@ fn gravel_bypass(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option
         }
     }
     best.map(|(_,m)| m)
+}
+
+/// Failed stone scouts within `STONE_LOOP_RADIUS_SQR` of where they began
+/// before the campaign walks `STONE_LOOP_ESCAPE` blocks to somewhere new.
+const STONE_LOOP_LIMIT: u32 = 8;
+const STONE_LOOP_RADIUS_SQR: i64 = 12 * 12;
+const STONE_LOOP_ESCAPE: f64 = 32.;
+
+fn horizontal_dist_sqr(a: BlockPos, b: BlockPos) -> i64 {
+    let (dx, dz) = ((a.x - b.x) as i64, (a.z - b.z) as i64);
+    dx * dx + dz * dz
 }
 
 fn change_stair_origin(
@@ -6627,6 +6671,36 @@ mod tests {
         assert_eq!(r.s("phase"), Some("foraging"), "{r}");
         assert_eq!(r.i("failureCount"), Some(0));
         assert_eq!(r.get("lastResult").unwrap().s("action"), Some("world.use_block"));
+    }
+
+    #[test]
+    fn repeated_stone_scouts_in_one_spot_walk_far_away() {
+        let (mut b, s, w) = fixture();
+        let stage = goal("credits").with("freshWorld", true).with("allowBreak", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj().with("phase", "needs_assistance");
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["stone", "cobblestone"]);
+        let mut escaped = None;
+        for n in 1..=STONE_LOOP_LIMIT {
+            b.nav_task = None;
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            if c.last.s("strategy") == Some("escape_stone_loop") {
+                escaped = Some(n);
+                break;
+            }
+        }
+        assert_eq!(escaped, Some(STONE_LOOP_LIMIT), "{}", c.last);
+        let d = c.last.get("destination").and_then(Json::as_array).unwrap();
+        let (x, z) = (d[0].as_f64().unwrap() as i32, d[1].as_f64().unwrap() as i32);
+        let f = s.feet();
+        let far = horizontal_dist_sqr(f, BlockPos::new(x, f.y, z));
+        assert!(far >= 30 * 30, "escape leg too short: {far}");
+        assert_eq!(c.stone_loop, None);
+        // Other searches never count toward it.
+        let logs = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+        b.scout(&mut c, &s, &w, &stage, &logs);
+        assert_eq!(c.stone_loop, None);
     }
 
     #[test]
