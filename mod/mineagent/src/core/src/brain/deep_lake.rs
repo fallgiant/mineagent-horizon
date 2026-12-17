@@ -778,6 +778,33 @@ impl Probe {
     }
 }
 
+// Ordinary dirt also forms lenses inside solid rock. Keep this distinct
+// from the shallow soil exception: allow only the two lower cells of a
+// descending cut, with intact natural rock over the *entire* opening and
+// stable material on every face before mining. Never cut a gallery roof.
+fn buried_dirt(w: &dyn BlockView, p: BlockPos, to: BlockPos) -> bool {
+    let sealed = |q: BlockPos, rock_only: bool| {
+        w.block(q).is_some_and(|b| {
+            b.full()
+                && b.standable()
+                && !b.falls
+                && !b.dangerous
+                && !b.avoid_break
+                && b.fluid == Fluid::None
+                && (matches!(
+                    b.id.as_str(),
+                    "stone" | "deepslate" | "andesite" | "diorite" | "granite" | "tuff"
+                ) || !rock_only && b.id == "dirt")
+        })
+    };
+    p.y < to.y + 2
+        && sealed(to.offset(0, 3, 0), true)
+        && sealed(to.offset(0, 2, 0), true)
+        && sealed(p.up(), false)
+        && sealed(p.down(), false)
+        && AXES.iter().all(|&(x, z)| sealed(p.offset(x, 0, z), false))
+}
+
 fn cuts(
     ctx: &PathContext<'_>,
     w: &dyn BlockView,
@@ -823,6 +850,7 @@ fn cuts(
                         && !roof.avoid_break
                         && roof.fluid == Fluid::None
                 });
+        let soil = soil || descending && b.id == "dirt" && buried_dirt(w, p, to);
         let exposed = w.block(p.up())?.is_air() && w.block(p.up().up())?.is_air();
         if b.avoid_break
             || (!soil
@@ -1095,6 +1123,75 @@ mod tests {
         }
         assert_eq!(s.feet().y, BANK_Y);
         assert_eq!(p.legs, 30);
+    }
+
+    #[test]
+    fn fifth_flight_crosses_a_buried_lens_and_preserves_the_stair() {
+        // S26: at Y53, each new bearing started with dirt at foot level.
+        // The next two treads had two layers of dirt under a stone roof.
+        for (heading, (dx, dz)) in AXES.into_iter().enumerate() {
+            let (mut s, mut w, mut probe, stage) = surface(73);
+            let mut trail = ReturnPath::default();
+            trail.observe(&s, &w, true);
+            for _ in 0..5 {
+                let moves = probe.leg(&s, &w, &stage, &trail, heading as u32).unwrap();
+                for m in moves {
+                    land(&mut s, &mut w, &mut trail, &m);
+                }
+            }
+            let start = s.feet();
+            assert_eq!(start.y, 53);
+            for (x, z) in AXES {
+                if (x, z) == (-dx, -dz) {
+                    continue;
+                }
+                for k in 1..=3 {
+                    let q = start.offset(k * x, -k, k * z);
+                    w.set(q, "dirt");
+                    if k > 1 {
+                        w.set(q.up(), "dirt");
+                    }
+                    if k < 3 {
+                        w.set(q.down(), "dirt");
+                    }
+                }
+            }
+            let moves = probe.leg(&s, &w, &stage, &trail, heading as u32).unwrap();
+            assert_eq!(moves.len(), 4);
+            assert_eq!(moves[3].to, start.offset(4 * dx, -4, 4 * dz));
+            for m in moves {
+                assert!(!m.breaks.contains(&m.from.down()));
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert_eq!(trail.route(&s, &w).unwrap().last().unwrap().to.y, 73);
+        }
+    }
+
+    #[test]
+    fn deep_lens_needs_dry_natural_sides_and_an_intact_rock_cap() {
+        let (s, w, _, _) = mine();
+        let to = s.feet().offset(1, -1, 0);
+        let cost = |b: &BlockInfo| inventory::route_break_ticks(&s, b);
+        for hazard in [
+            "air",
+            "water",
+            "lava",
+            "gravel",
+            "oak_planks",
+            "cobblestone",
+            "chest",
+        ] {
+            for q in [to.offset(0, 3, 0), to.offset(0, 0, 1), to.down()] {
+                let mut test = w.clone();
+                test.set(to, "dirt");
+                test.set(q, hazard);
+                let ctx = PathContext::new(&test, &cost);
+                assert!(
+                    cuts(&ctx, &test, to, true, None).is_none(),
+                    "{q:?} {hazard}"
+                );
+            }
+        }
     }
 
     #[test]
