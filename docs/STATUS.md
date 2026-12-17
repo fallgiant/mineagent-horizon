@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-fa7b7faac04a` with bridge SHA-256 `aa6ea16efe7e616bdd890e015e53ad8b88ab12c50f4efa9f0b1a96b710b8db65`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-bbd539a6efb0` with bridge SHA-256 `9d5b40d9632bd25c186172ac2a083de02a010f4036a89bb05d635a98accea6a3`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -21,6 +21,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 These trials used supplied items or resumed worlds. None counts toward the fresh streak.
 
+* A Nether checkpoint recorded 128 trades, three pearls, five free slots and no damage over 850.70 seconds. The 12-eye objective failed.
+* A stronghold checkpoint passed the iron door at 66 seconds and stalled at a dead end after a spiral ascent. The End checkpoint on the same build placed a bed but lost position before detonation.
 * In the [return and triangulation trial](results/dec17/return-eye-v142.jsonl), the bot crossed back from the Nether in 7.60 seconds, crafted 14 eyes and kept 12 after two throws. It committed to the target at 42.55 seconds. After cancellation the independent location check matched both horizontal coordinates exactly. The trial ended before travel to the stronghold.
 * In a [longer supplied trial](results/dec18/return-eye-v145.jsonl) on build `6e547977aa9f`, the server confirmed arrival above the stronghold at 399.25 seconds. Two throws gave zero horizontal prediction error. The bot stopped aboard a boat with 13 eyes, 5.11 blocks from the start in the horizontal plane. No room entry was tested.
 * In the [supplied dragon trial](results/dragon/v140-supplied-win-gap.jsonl), the bot reached credits in 118.41 seconds. A gap in observations prevents certification of the cycle timing.
@@ -29,6 +31,8 @@ These trials used supplied items or resumed worlds. None counts toward the fresh
 Replay either return trial with `python3 -B tools/qa/return_eye_lab.py --audit PATH`. The longer run included a 548.63-block acacia boat crossing in 70.89 seconds. It lost its first boat.
 
 ## December 18 inventory recovery
+
+World 36 stopped after 2,889 seconds with a full pack. A first replay discarded stone but another pickup filled its slot during the cooldown. The next build waits out the cooldown after a confirmed discard. On a second replay the bot kept the wool, started smelting at 6.42 seconds, cooked mutton and had two free slots by 40.95 seconds. The second replay continued the same save, so it verifies recovery from a full pack without proving the exact timing of the first pickup. A regression test covers the immediate refill.
 
 World 33 ended after 3,203 seconds with no empty slots. A skeleton at 10.21 blocks prevented safe sorting. On a diagnostic replay with build `ec9c2b34b659`, the bot evaded the skeleton, made space and resumed smelting by 29.83 seconds. The inventory showed two free slots, 192 cobblestone and the diamond pickaxe. This replay verifies recovery from the saved situation only.
 
