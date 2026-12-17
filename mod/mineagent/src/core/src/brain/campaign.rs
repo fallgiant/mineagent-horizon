@@ -1261,7 +1261,7 @@ impl Brain {
         c.bed_supply.observe(s, w);
         c.portal_camp.observe(s, w);
         c.forage.observe(s);
-        if c.forage.allow_kitchen && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
+        if !s.dead && c.forage.allow_kitchen && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
             c.forage.observe_timber(s, w);
         }
         if c.phase == "exploring" && self.nav_task.is_some()
@@ -2675,7 +2675,10 @@ impl Brain {
             // The campaign is detached in campaign_tick. Withdraw all other
             // orders before a possible respawn, including stale clicks.
             self.stop_all("death");
-            c.forage = Default::default();
+            let recover = c.stages.get(c.index).is_some_and(|stage|
+                stage.b("freshWorld") == Some(true) && stage.b("explore") != Some(false)
+                    && matches!(stage.s("goal"), Some("credits" | "dragon")));
+            c.forage.reset_after_death(s, recover && c.respawns < c.max_respawns);
             c.evade.stop();
             c.pursuers.clear();
             c.pillager_gap = None;
@@ -2696,9 +2699,6 @@ impl Brain {
             if c.respawns >= c.max_respawns {
                 return Some("respawn_limit");
             }
-            let recover = c.stages.get(c.index).is_some_and(|stage|
-                stage.b("freshWorld") == Some(true) && stage.b("explore") != Some(false)
-                    && matches!(stage.s("goal"), Some("credits" | "dragon")));
             if recover && s.integrated && s.pos.is_finite() && c.lava_start.is_some()
                 && c.rebuilt_lake_limit.is_none() && c.survey_lakes(&c.stages[c.index])
                 && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
@@ -4264,6 +4264,12 @@ impl Brain {
                 && stage.s("goal")==Some("credits") && s.integrated && s.on_ground
                 && next.i("nearbyMatches")==Some(0) && origin.y>=48 && !buried(w,origin)
                 && c.timber_history.clustered(s,origin);
+            if wood_only && strategy == "change_bearing" && !downhill && !pocket
+                && stage.s("goal") == Some("credits") && s.integrated && s.on_ground
+                && next.i("nearbyMatches") == Some(0) && origin.y >= 48 && !buried(w, origin)
+            {
+                survey_angle = Some(c.forage.timber_bearing(s, survey_angle.unwrap_or(angle), span));
+            }
             let recent = if pocket { &c.timber_history.empty } else { &c.surface_surveys };
             if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
                 && let Some(moves) = (if pocket { c.timber_history.outlet(s, w, span) }
