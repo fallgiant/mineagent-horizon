@@ -1183,7 +1183,7 @@ impl Brain {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
                 } else if c.last.s("strategy")==Some("rejoin_gravel_gallery") {
-                    !vertical::retain_gallery(s,w,&self.nav.moves)
+                    !vertical::retain_gallery(s,w,&self.nav.moves,self.nav.index)
                 } else if c.last.b("gravelWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         !vertical::retain_gravel_walk(s,w,m))
@@ -3250,11 +3250,12 @@ impl Brain {
             goal=Goal::Block(moves.last().unwrap().to);
             surface_walk=Some(moves);
             strategy="leave_bank_pocket";
-        } else if (food_search || next.s("kind")==Some("scout") && ids.iter().any(|id|id.ends_with("_ore")))
+        } else if (food_search || next.s("kind")==Some("scout")
+            && (seek_lake || seek_bank || surface_supply || ids.iter().any(|id|id.ends_with("_ore"))))
             && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
             && stage.b("explore")!=Some(false) && self.extra.settings.max_fall>=1
             && (origin.y<48 || buried(w,origin))
-            && let Some(moves)=vertical::gravel_gallery(s,w)
+            && let Some(moves)=vertical::gravel_gallery(s,w,allow_break)
         {
             goal=Goal::Block(moves.last().unwrap().to);
             surface_walk=Some(moves);
@@ -4086,7 +4087,8 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return
+                    || strategy=="rejoin_gravel_gallery" && surface_walk.as_ref().is_some_and(|v|v.iter().any(|m|!m.breaks.is_empty())) || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
@@ -7681,6 +7683,87 @@ mod tests {
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
         assert_eq!(c.lake_legs,0);
         assert!(!c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn low_ore_pocket_keeps_the_same_exit_after_a_water_survey_restart() {
+        // Complete translated scan, 15 x 17 x 15. One row per Y,
+        // increasing Z then X. Air fills the 41 omitted cells.
+        let palette = [
+            "air",
+            "andesite",
+            "coal_ore",
+            "copper_ore",
+            "diorite",
+            "dirt",
+            "granite",
+            "grass_block[snowy=false]",
+            "gravel",
+            "iron_ore",
+            "leaf_litter[facing=north,segment_amount=3]",
+            "leaf_litter[facing=south,segment_amount=3]",
+            "oak_leaves[distance=1,persistent=false,waterlogged=false]",
+            "oak_leaves[distance=2,persistent=false,waterlogged=false]",
+            "oak_leaves[distance=3,persistent=false,waterlogged=false]",
+            "oak_log[axis=y]",
+            "stone",
+            "water[level=0]",
+        ];
+        let layers = [
+            "gghhgggggg33ggggghhgggggg33ggggghhggggggg3gggghhggggggg44444ghhggggg4444444ghhggg444444444ghhg44443344444hhh444444444444gh444444444444gg44444444444gggg4444444444ggggg4444444ggggg22gg44ggggggggg22gggggggggggggggggggggggggggggg",
+            "gghhggggggggggggghhgggggggggggg1hh11ggggggg441hhh111gg4444441hh11144444444411h11444444444411h4444444444441g4444444444444g444444444444444444444444444gg444444444444ggg4444444444gggggg444444gggggggggggggggggggggggggggggggggggggg",
+            "gghhgggggggg2ggg1hh1111ggggggg11hh111111ggg44111h111144444441111114444444441111444444444441114444444444441444444444444444444444444444444444444444444gg444444444444ggg4444444444ggggg44444444gggggggggg4gggggggggggggggggggggggggg",
+            "ggggh11111gg2gg11111111111gggg11111111111gggg11111111244444411111142244444411114442244444411144422244444414444442444444444444444444444g4444444444444gg444444444444ggg4444444444ggggg4444444ggggggggggg4gggggggggggggggggggggggggg",
+            "g1111111111gggg1111111111199gg111111111111ggg1111111121144gg11111112244444411111142244444411144422244444411444442444444g1444444444444gg444444444444ggg4444444444ggggg44444444gggggggg44444ggggggggggggggggggggggggggggggggggggggg",
+            "g1111111111gggg11111111111gggg1111111111199gg11111111111gggg11111111111gggg1111111444444gg1111144444444gg1114444884844gg114444888444ggg14444488444ggggg44444444ggggggg444444ggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+            "gggg111111ggggg11111111111gggg11111111111gggg11111111111gggg1111111111ggggg111111111gggggg1111111888888gg111110888888ggg111118888888gggggggg88888ggggggggggg88ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+            "gggggggggggggggg1111111ggggggg1111111111ggggg111111111gggggg111111111gggggg11111111gg828gg11111008888888g11111088888888g11ggg8888888gggggggg888888gggggggggg888gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg66",
+            "ggggggggggggggggggggggggggggggg11111ggggggggg1111111gggggggg1111111gg22gggg11111gggg2228gg11111000888888g1g1ggg008888883ggggg8888888g33ggggg888888gg33gggggggggggggggggggggggggggggggggggggggggggg6ggggggggggggg66gggggggggggg666",
+            "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg22ggggggggggggg22gggggggg0000gg82gggggggggg0g88ggggggggggg88g8gg33ggggggggggggg33ggggggggggggggggggggggggggggggggggggggggggg66gggggggggggg666ggggggggggg6666",
+            "ggggggg6666gggggggggggg66ggggggggggggg3gggggggggggggg33ggggggggggggg33gggggggggg0ggg3ggggggggg000gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg6ggggggggggggg66gggggggggggg666ggggggggggg6666",
+            "gggg666666633ggggggg66666666ggggggggg636666gggggggg333666gggggggggg3gggggggggggg00gggggggggggg00ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg6ggggggggggggg66gggggggggggg666ggggggggggg6666",
+            "ggg66666666636ggggg6666666666gggggg666666666ggggggg636666666gggggg306666666ggggg000gggg66ggggg0gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg66gggggggggggg665ggggggggggg6655",
+            "gg666666666666gggg666666666666ggggg6666666666gggggg996666666gggggg366666666gggggg00g666666g0000gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg55ggggggggggggg55gggggggggggg555",
+            "gg666666655566gggg666665555666ggggg6665555666gggggg665556666ggggggg66666666ggggggggg66666600000ggggggg66ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg55gggggggggggg555ggggggggggg5555gggggggggg555555g5555ggg555577",
+            "ggg66666555566gggg666665555666ggggg6665555666gggggg665555666ggggggg66556666ggggggggg55666600gggggggggg66gggggggggggggggggggggggggggggggggggggggggggggggggggggggggg555gggggggggg55555ggg5g5ggg555577gg555555555557f5555555555557ba",
+            "ggg66666555566ggggg6666555566gggggg6665555666gggggg665555666gggggggg6556666ggggggggg5566660ggggggggggggggggggggggggggggggggggggggggggg5gggggggggg55555ggggggggg5g5577gggggg5555557775555555555577dc5555555555577cf777777555777edc",
+        ];
+        let origin = BlockPos::new(0,59,0);
+        let mut w = GridWorld::flat();
+        for (layer, row) in layers.iter().enumerate() {
+            for (i, code) in row.chars().enumerate() {
+                let p=origin.offset(i as i32%15-7,layer as i32-8,i as i32/15-7);
+                w.set(p,palette[code.to_digit(36).unwrap() as usize]);
+            }
+        }
+        for (ids,lake) in [(vec!["water"],true),(vec!["iron_ore","deepslate_iron_ore"],false),
+            (vec!["lava"],true),(vec!["gravel"],true),(vec!["oak_log"],false),
+            (vec!["obsidian","lava"],false)]
+        {
+            let (mut b,mut s,_)=fixture();
+            s.integrated=true;
+            s.pos=origin.bottom_center();
+            s.inventory[2]=Some(Item::new("stone_pickaxe",1));
+            s.inventory[2].as_mut().unwrap().damage=71;
+            s.inventory[5]=Some(Item::new("bucket",2));
+            let stage=goal("credits").with("freshWorld",true).with("allowBreak",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last=Json::obj();
+            let hint=Json::obj().with("kind","scout").with("lookFor",ids)
+                .with("rangedSupply",true).with("seekLake",lake);
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_eq!(c.last.s("strategy"),Some("rejoin_gravel_gallery"),"{hint} {}",c.last);
+            assert_eq!(b.nav.moves.len(),4);
+            assert_eq!(b.nav.moves[3].breaks,[origin.offset(-3,0,-1)]);
+            assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            assert_eq!(c.lake_legs,0);
+            for (i,m) in b.nav.moves.iter().enumerate() {
+                let mut landed=s.clone();
+                landed.pos=m.from.bottom_center();
+                assert!(vertical::retain_gallery(&landed,&w,&b.nav.moves,i));
+            }
+        }
     }
 
     #[test]

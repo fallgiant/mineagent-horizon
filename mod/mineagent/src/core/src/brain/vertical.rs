@@ -421,7 +421,29 @@ fn gallery_step(s: &Snapshot, w: &dyn BlockView, from: BlockPos, to: BlockPos) -
     Some(Move{from,to,kind,cost:cost::WALK_ONE_BLOCK+extra,breaks:vec![],place:None,sprint:false})
 }
 
-pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView) -> Option<Vec<Move>> {
+// A two-block lip into an old shaft needs one cut from stable rock.
+// The entire ascent remains reversible. Never cut the gravel, its base,
+// the ceiling or a supporting cell under a falling block.
+fn gallery_lip(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos)->Option<Move>{
+    if from.y+1!=to.y || s.health<14. || s.food<12
+        || !w.block(from.down()).is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+        || !(1..=3).all(|y|clear(w,to.offset(0,y,0)) && safe_ring(w,to.offset(0,y,0)))
+    {return None;}
+    let b=w.block(to)?;
+    if !stable(&b) || b.avoid_break || !b.breakable()
+        || !matches!(b.id.as_str(),"stone"|"andesite"|"granite"|"diorite"|"deepslate"|"tuff")
+        || !inventory::best_tool_for(s,&b).and_then(|slot|s.item(slot)).is_some_and(|it|
+            it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|left|left>1))
+    {return None;}
+    let cut=[to];
+    let view=AfterStep(w,&cut);
+    let mut step=gallery_step(s,&view,from,to)?;
+    step.breaks.push(to);
+    step.cost+=inventory::route_break_ticks(s,&b)? +cost::BREAK_ADDITIONAL;
+    Some(step)
+}
+
+pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView,allow_cut:bool) -> Option<Vec<Move>> {
     use std::collections::{BTreeMap, VecDeque};
     let start=s.feet();
     if !quiet_gravel(s) || !ready(s,w) || !gravel_base_on(w,start,true)
@@ -434,11 +456,13 @@ pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView) -> Option<Vec<Move>
         for dy in [if low {1} else {-1},0] {
             for (x,z) in SIDES {
                 let to=from.offset(x,dy,z);
-                if to==start || prev.contains_key(&to) || !clear(w,to) {continue;}
+                if to==start || prev.contains_key(&to) || (dy!=1 && !clear(w,to)) {continue;}
                 // Stay on the gravel lip before dipping. The lower lane
                 // and its exit must have independent, solid supports.
                 if !w.block(to.down()).is_some_and(|b| (b.id=="gravel")==(!low && dy==0)) {continue;}
-                let Some(m)=gallery_step(s,w,from,to) else {continue};
+                let Some(m)=gallery_step(s,w,from,to).or_else(||
+                    (allow_cut && dy==1).then(||gallery_lip(s,w,from,to)).flatten()
+                ) else {continue};
                 prev.insert(to,m);
                 if dy==1 {
                     let mut path=Vec::new();
@@ -458,13 +482,20 @@ pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView) -> Option<Vec<Move>
     None
 }
 
-pub(super) fn retain_gallery(s:&Snapshot,w:&dyn BlockView,moves:&[Move])->bool {
+pub(super) fn retain_gallery(s:&Snapshot,w:&dyn BlockView,moves:&[Move],index:usize)->bool {
     quiet_gravel(s) && (2..=5).contains(&moves.len())
         && gravel_base_on(w,moves[0].from,true) && gallery_tread(s,w,moves[0].from)
-        && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none() && !m.sprint
+        && moves.iter().enumerate().all(|(i,m)| m.place.is_none() && !m.sprint
             && w.block(m.to.down()).is_some_and(|b| (b.id=="gravel")==
                 (m.kind==MoveKind::Traverse && m.to.y==moves[0].from.y))
-            && gallery_step(s,w,m.from,m.to).is_some_and(|step|step.kind==m.kind))
+            && if m.breaks.is_empty() || clear(w,m.to) {
+                gallery_step(s,w,m.from,m.to).is_some_and(|step|step.kind==m.kind)
+            } else {
+                i+1==moves.len() && m.breaks==[m.to] && m.kind==MoveKind::Ascend
+                    && gallery_lip(s,w,m.from,m.to).is_some()
+                    && (index<i || (s.feet()==m.from && ready(s,w)
+                        && crate::interact::exposed_hit(w,s.eye(),m.to).is_some()))
+            })
 }
 
 pub(super) fn gravel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
@@ -1214,13 +1245,13 @@ mod tests {
             w.set(at(2,-1,0),"air");
             w.set(at(2,-2,0),"air");
             assert!(!gravel_base(w,start));
-            let path=gravel_gallery(&s,w).unwrap();
+            let path=gravel_gallery(&s,w,false).unwrap();
             assert_eq!(path.iter().map(|m|m.to).collect::<Vec<_>>(),
                 [at(0,0,1),at(1,-1,1),at(2,-1,1),at(3,0,1)]);
             for step in &path {
                 let mut at_tread=s.clone();
                 at_tread.pos=step.to.bottom_center();
-                assert!(retain_gallery(&at_tread,w,&path));
+                assert!(retain_gallery(&at_tread,w,&path,0));
                 assert!(gallery_step(&s,w,step.to,step.from).is_some());
             }
             for (p,id) in [
@@ -1231,15 +1262,40 @@ mod tests {
             ] {
                 let mut changed=w.clone();
                 changed.set(p,id);
-                assert!(!retain_gallery(&s,&changed,&path),"{p:?} {id}");
-                assert!(gravel_gallery(&s,&changed).is_none(),"{p:?} {id}");
+                assert!(!retain_gallery(&s,&changed,&path,0),"{p:?} {id}");
+                assert!(gravel_gallery(&s,&changed,false).is_none(),"{p:?} {id}");
             }
+            // On the captured shaft, an extra andesite block seals
+            // the last tread. Prove that exact level before authorizing
+            // only the final rock cut, never a blind multi-cell tunnel.
+            let lip=at(3,0,1);
+            w.set(lip,"andesite");
+            assert!(gravel_gallery(&s,w,false).is_none());
+            let cut=gravel_gallery(&s,w,true).unwrap();
+            assert_eq!(cut.len(),4);
+            assert_eq!(cut[3].to,lip);
+            assert_eq!(cut[3].breaks,[lip]);
+            assert!(cut[..3].iter().all(|m|m.breaks.is_empty()));
+            for (i,m) in cut.iter().enumerate() {
+                let mut here=s.clone();
+                here.pos=m.from.bottom_center();
+                assert!(retain_gallery(&here,w,&cut,i));
+                for (p,id) in [(lip,"chest"),(lip.up(),"gravel"),(lip.down(),"water"),
+                    (at(3,0,2),"lava"),(at(0,-4,0),"air")]{
+                    let mut changed=w.clone();
+                    changed.set(p,id);
+                    assert!(!retain_gallery(&here,&changed,&cut,i));
+                }
+            }
+            assert!(!retain_gallery(&s,w,&cut,3));
+            w.set(lip,"air");
+            assert!(retain_gallery(&s,w,&cut,3));
             let mut danger=s.clone();
             danger.entities.push(crate::snapshot::EntityInfo{
                 alive:true,hostile:true,pos:at(3,0,1).center(),..Default::default()
             });
-            assert!(!retain_gallery(&danger,w,&path));
-            assert!(gravel_gallery(&danger,w).is_none());
+            assert!(!retain_gallery(&danger,w,&path,0));
+            assert!(gravel_gallery(&danger,w,true).is_none());
         }
     }
 
