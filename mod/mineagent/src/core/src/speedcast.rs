@@ -389,13 +389,21 @@ pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     hint_with_break(s, w, false)
 }
 pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Json> {
-    if allow_break && let Some(plan) = edge::hint(s, w) {
-        return Some(plan);
-    }
+    let reason = if allow_break {
+        match edge::preview(s, w) {
+            Ok(plan) => return Some(plan),
+            Err(reason) => reason,
+        }
+    } else {
+        "breakDisabled"
+    };
     let site = choose_for(s, w, allow_break)?;
     Some(
         Json::obj()
             .with("kind", "speedcast")
+            .with("edgeFallback", reason)
+            .with("edgeEyeHeight", s.eye_height)
+            .with("edgeUsingItem", s.using_item)
             .with("observedAt", site.bank.arr())
             .with("base", site.base.arr())
             .with("compact", site.compact)

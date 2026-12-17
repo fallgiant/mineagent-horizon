@@ -49,39 +49,42 @@ impl Rim {
         bank(w, p) && transit(w, p.up()) && air(w, p.up().up())
     }
     fn plan(self, s: &Snapshot, w: &dyn BlockView) -> Option<Plan> {
+        self.inspect(s, w).ok()
+    }
+    fn inspect(self, s: &Snapshot, w: &dyn BlockView) -> Result<Plan, &'static str> {
         let mut trim = Vec::new();
         for x in 0..4 {
             if !source(w, self.p(x, 0, 0), false) || !self.dry(w, x, -1) {
-                return None;
+                return Err("sourceOrShore");
             }
             if (1..=2).contains(&x)
                 && (!bank(w, self.p(x, -1, 0)) || !source(w, self.p(x, 0, 1), false))
             {
-                return None;
+                return Err("supportOrDrain");
             }
             for z in [-2, -1, 0, 1] {
                 if z < 0 && !bank(w, self.p(x, 0, z)) {
-                    return None;
+                    return Err("rearFloor");
                 }
                 for y in 1..=5 {
                     let p = self.p(x, y, z);
                     if !air(w, p) {
                         if z >= 0 || y != 1 {
-                            return None;
+                            return Err("clearance");
                         }
-                        let id = plant(w, p)?;
+                        let id = plant(w, p).ok_or("obstruction")?;
                         // The two step bases are building cells. The front
                         // row supplies our close-range block and bucket rays.
                         // Leave outer transit cells untouched.
                         if z == -1 || (1..=2).contains(&x) {
                             if trim.len() == 2 {
-                                return None;
+                                return Err("trimLimit");
                             }
                             trim.push((p, id));
                         }
                     }
                     if z >= 0 && occupied(s, p) && p != s.feet() && p != s.feet().up() {
-                        return None;
+                        return Err("occupied");
                     }
                 }
             }
@@ -93,8 +96,22 @@ impl Rim {
         ctx.allow_parkour = false;
         ctx.allow_water = false;
         ctx.max_fall = 1;
-        if !crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(start), 160).complete {
-            return None;
+        // A completed bank approach normally ends one step behind the
+        // lip. Prove that step directly, even when the earlier survey has
+        // consumed this tick's A* allowance. Keep the normal search for
+        // other approaches and never assume a walk across an obstruction.
+        let mut moves = Vec::new();
+        if s.feet() == self.p(1, 1, -2) {
+            ctx.neighbours(s.feet(), &mut moves);
+        }
+        if s.feet() != start && !moves.iter().any(|m| {
+            m.to == start && m.kind == crate::path::MoveKind::Traverse
+                && m.breaks.is_empty() && m.place.is_none()
+        }) {
+            let route = crate::path::plan(&ctx, s.feet(), &crate::path::Goal::Block(start), 160);
+            if !route.complete {
+                return Err(route.reason);
+            }
         }
         // Keep the actual shore paired with each scoop. Never predict that
         // cooling the pool will create a safe new walking surface.
@@ -138,7 +155,7 @@ impl Rim {
             rim: self,
             supply,
             trim,
-        })
+        }).ok_or("supplyRays")
     }
 }
 
@@ -309,7 +326,10 @@ pub(super) fn kit(s: &Snapshot, before_fill: bool) -> Option<()> {
     Some(())
 }
 fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan> {
-    kit(s, before_fill)?;
+    inspect_bank(s, w, before_fill).ok()
+}
+fn inspect_bank(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Result<Plan, &'static str> {
+    kit(s, before_fill).ok_or(if !eligible(s) { "ineligible" } else { "supplies" })?;
     let f = s.feet();
     let mut candidates = Vec::new();
     for dx in -5..=5 {
@@ -334,18 +354,26 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan
         }
     }
     candidates.sort_by_key(|k| k.0);
-    candidates
-        .into_iter()
-        .take(12)
-        .find_map(|(_, r)| r.plan(s, w))
+    let mut rejection = "noRim";
+    for (_, r) in candidates.into_iter().take(12) {
+        match r.inspect(s, w) {
+            Ok(p) => return Ok(p),
+            Err(reason) if rejection == "noRim" => rejection = reason,
+            Err(_) => {}
+        }
+    }
+    Err(rejection)
 }
 pub(super) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
-    let plan = choose(s, w)?;
-    Some(
+    preview(s, w).ok()
+}
+pub(super) fn preview(s: &Snapshot, w: &dyn BlockView) -> Result<Json, &'static str> {
+    let plan = inspect_bank(s, w, false)?;
+    Ok(
         Json::obj()
             .with("kind", "speedcast")
             .with("compactEdge", true)
-            .with("plug", material(s)?)
+            .with("plug", material(s).ok_or("plug")?)
             .with("observedAt", plan.rim.p(1, 1, -1).arr())
             .with("base", plan.rim.origin.arr())
             .with("blocksNeeded", 14)
@@ -1333,6 +1361,26 @@ mod tests {
             .with("allowPlace", true);
         Run::start(&s, &sim.world, &j).unwrap()
     }
+    #[test]
+    fn confirmed_rear_step_does_not_need_another_path_search() {
+        for d in DIR {
+            let (r, mut sim) = fixture(d);
+            for x in 1..=2 {
+                sim.world.set(r.p(x, 0, -1), "coarse_dirt");
+                sim.world.set(r.p(x, 1, -1), "short_grass");
+            }
+            sim.give(1, "cobblestone", 64);
+            let s = snapshot(&sim);
+            crate::path::with_tick_budget(std::time::Duration::ZERO, || {
+                let plan = preview(&s, &sim.world).unwrap();
+                assert_eq!(plan.b("compactEdge"), Some(true));
+                assert_eq!(plan.get("trim").unwrap().as_array().unwrap().len(), 2);
+                sim.world.set(r.p(1, 2, -1), "stone");
+                assert!(preview(&s, &sim.world).is_err());
+            });
+        }
+    }
+
     #[test]
     fn ignition_uses_the_free_sill_after_a_close_landing() {
         for dir in DIR {
