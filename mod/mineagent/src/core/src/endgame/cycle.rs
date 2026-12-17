@@ -1004,7 +1004,6 @@ impl Cycle {
         }
         let prioritize_lift = self.lift_requested
             && self.lift.can_start()
-            && self.lab
             && self.uses == 0
             && matches!(s.dragon_phase, Some(2 | 3));
         sites.sort_by_cached_key(|site| {
@@ -1100,7 +1099,19 @@ impl Cycle {
             self.stop("post_hit_unsafe");
             return None;
         }
-        let elevated = supplied && stage.b("suppliedElevatedCycle") == Some(true);
+        // Five confirmed pre-perch blasts killed the supplied iron trial's
+        // dragon. Try that route in an equipped fresh solo credits campaign.
+        // Keep permission through the verified support and inventory losses,
+        // but never grant a lab option to a fresh world or another goal.
+        let elevated = if supplied {
+            stage.b("suppliedElevatedCycle") == Some(true)
+        } else {
+            credits && stage.b("freshWorld") == Some(true)
+                && !s.fleet_lab && stage.get("suppliedElevatedCycle").is_none()
+                && (self.lift_requested || s.count("cobblestone") >= 2
+                    && s.inventory.iter().take(36).flatten()
+                        .filter(|i| colored_bed(i)).take(5).count() == 5)
+        };
         self.lift_requested = elevated;
         if self.lift.active() && !elevated {
             self.stop("elevation_permission_lost");
@@ -2692,6 +2703,40 @@ mod tests {
         c.tick(&arrived, &w, &stage);
         assert!(!c.lift.active());
         assert_eq!(c.lift.report().s("failure"), Some("setup_geometry"));
+    }
+
+    #[test]
+    fn fresh_solo_credits_can_use_the_cap_but_a_short_kit_or_lab_override_cannot() {
+        for cause in ["ready", "short", "blocks", "no_place", "no_beds", "lab", "flag", "player"] {
+            let (_, mut s, w, _) = cap_fixture();
+            let mut c = Cycle::default();
+            let mut stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+            s.fleet_lab = false;
+            s.inventory[5] = None;
+            match cause {
+                "short" => s.inventory[4] = None,
+                "blocks" => s.inventory[6] = Some(Item::new("cobblestone", 1)),
+                "no_place" => stage.set("allowPlace", false),
+                "no_beds" => stage.set("endBeds", false),
+                "lab" => s.fleet_lab = true,
+                "flag" => stage.set("suppliedElevatedCycle", true),
+                "player" => s.entities.push(EntityInfo { is_player: true, ..Default::default() }),
+                _ => {}
+            }
+            c.tick(&s, &w, &stage);
+            c.approach(&s, &w);
+            c.tick(&s, &w, &stage);
+            assert_eq!(c.lift.active(), cause == "ready", "{cause}");
+            if cause == "ready" {
+                s.inventory[4] = None;
+                s.tick += 1;
+                c.tick(&s, &w, &stage);
+                assert!(c.lift_requested);
+                stage.set("endBeds", false);
+                assert!(c.tick(&s, &w, &stage).is_none());
+                assert_eq!(c.status, Some("permission_lost"));
+            }
+        }
     }
 
     #[test]

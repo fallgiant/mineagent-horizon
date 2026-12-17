@@ -1,4 +1,4 @@
-//! Supplied solo experiment. Gain two blocks at the inner stand, jump
+//! Equipped solo End run. Gain two blocks at the inner stand, jump
 //! to place on the cap, then land behind its two permanent upper blocks.
 //! Never detonate in flight or accept a preexisting bed or support.
 use super::*;
@@ -205,8 +205,8 @@ impl Cycle {
     }
 
     pub(super) fn try_lift(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        if !self.lab
-            || !solo(s, true)
+        if !self.lift_requested
+            || !solo(s, self.lab)
             || !self.lift.can_start()
             || self.uses != 0
             || self.placing.is_some()
@@ -245,7 +245,7 @@ impl Cycle {
     // loaded observations of both cells empty before ordinary recovery.
     pub(super) fn observe_displaced_cap(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
         let (Some(site), Some(p)) = (self.site, self.placing.as_ref()) else { return false };
-        if !self.lab || !self.lift.active() || p.confirmed.is_none() || self.waiting
+        if !self.lift_requested || !self.lift.active() || p.confirmed.is_none() || self.waiting
             || self.window_ended || self.lift.blocks != 2
         { return false; }
         if self.lift.displaced.is_none()
@@ -297,7 +297,7 @@ impl Cycle {
         let site = self.lift.exit.take()?;
         let base = site.stand.down().down();
         let exit = base.offset(base.x, 0, base.z);
-        if !self.lab || !self.lift_requested || s.feet() != site.stand
+        if !self.lift_requested || !solo(s, self.lab) || s.feet() != site.stand
             || !geometry(w, site, 2) || !dry(w, site.stand)
             || !w.block(exit.down()).is_some_and(|b| b.id == "bedrock")
             || s.hurt_time > 0 || s.damage_taken > 0. || threat_at(s, exit.bottom_center())
