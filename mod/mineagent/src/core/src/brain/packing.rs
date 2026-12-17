@@ -24,7 +24,7 @@ pub(super) struct Packing {
     overflow: Option<String>,
     offhand_after: u64,
     discard_after: u64,
-    aiming: Option<(BlockPos, u64)>,
+    aiming: Option<(BlockPos, u64, bool)>,
     last_spoil: Option<(String, u32, BlockPos)>,
     retried_spoil: bool,
 }
@@ -306,7 +306,7 @@ impl Packing {
     // Only explicitly opted-in fresh starts may discard mining spoil.
     // Preserve three full stacks. Surface byproducts may instead rely
     // on three untouched stacks of regular cobblestone for scaffolding.
-    fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
+    fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<(usize, bool)> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
             || free > 4 || (free > 2 && !early_room(args,s)) || (s.millis < self.discard_after && !self.retry_spoil(args,s,free))
         {
@@ -342,6 +342,14 @@ impl Packing {
             };
             surplus.then_some((it.count, slot))
         }).min().map(|(_,slot)| slot).or_else(|| surface_tail(args, s, free))?;
+        // At the stone/deepslate transition a seven-item tail can be the
+        // only space for the very next drop. Preserve both receiving stacks
+        // by choosing a full surplus of the other material where possible.
+        // Keep the stricter probe release checks even for that full stack.
+        let probe_release = probe && !late && s.item(slot)?.count < 64;
+        let slot = if probe_release && !self.nearby_spoil(s) {
+            mixed_stone_surplus(s, slot).unwrap_or(slot)
+        } else { slot };
         // A refused click or an immediate pickup leaves the quantity
         // unchanged. Don't keep dropping into the same wall. Apply the
         // same guard to healthy solo credits runs down to the last slot.
@@ -353,11 +361,11 @@ impl Packing {
         {
             return None;
         }
-        Some(slot)
+        Some((slot, probe_release))
     }
 
     fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
-        let slot = self.spoil_candidate(args, s, free)?;
+        let (slot, _) = self.spoil_candidate(args, s, free)?;
         let item = s.item(slot)?;
         self.aiming = None;
         self.retried_spoil = self.nearby_spoil(s);
@@ -431,6 +439,43 @@ fn iron_descent(args: &Json, s: &Snapshot) -> bool {
         && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
 }
 
+// Leave room for any mix of the next flight's ordinary stone drops.
+fn mixed_stone_surplus(s: &Snapshot, tail: usize) -> Option<usize> {
+    let room = 3 * crate::progression::deep_meal::FLIGHT as u32;
+    let stack = s.item(tail)?;
+    let other = match stack.short() {
+        "cobblestone" => "cobbled_deepslate",
+        "cobbled_deepslate" => "cobblestone",
+        _ => return None,
+    };
+    if stack.count > 64 - room {
+        return None;
+    }
+    // The original partial candidate already has three full matching
+    // stacks. Require four full stacks of its counterpart, one outside
+    // the hotbar, plus a separate usable partial stack of that material.
+    let mut full = 0;
+    let mut partial = false;
+    let mut release = None;
+    for (index, item) in s.inventory.iter().take(36).enumerate() {
+        let Some(it) = item
+            .as_ref()
+            .filter(|it| it.short() == other && regular(it))
+        else {
+            continue;
+        };
+        if it.count == 64 {
+            full += 1;
+            if index >= 9 && release.is_none() {
+                release = Some(index);
+            }
+        } else if it.count <= 64 - room {
+            partial = true;
+        }
+    }
+    if full >= 4 && partial { release } else { None }
+}
+
 // The first deepslate can consume the only free slot even with a
 // fourth stack of surface cobble. Only a fully funded private probe may
 // clear this slot. The actual throw also requires a usable dry lane.
@@ -485,13 +530,20 @@ impl Brain {
         let descent = iron_descent(args, s);
         // Do not fall through to an unaimed throw if the authorizing
         // conditions changed while turning, including another player joining.
-        if self.packing.aiming.is_some_and(|(p,_)| p == s.feet())
+        if self.packing.aiming.is_some_and(|(p,..)| p == s.feet())
             && (!early_room(args, s) || s.eye_in_water || s.vehicle_id.is_some()
                 || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit)))
         { return false; }
+        let candidate = self.packing.spoil_candidate(args,s,free);
+        if self.packing.aiming.is_some_and(|(p,_,strict)| p == s.feet() && strict)
+            && !candidate.is_some_and(|(_, strict)| strict)
+        {
+            self.packing.aiming = None;
+            return false;
+        }
         if (descent || s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
             && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0))
-            && let Some(slot) = self.packing.spoil_candidate(args,s,free)
+            && let Some((slot, probe_release)) = candidate
         {
             // Between deep probe flights the water bucket is reused in
             // place. All ten obsidian fit in one slot. A stocked, fed
@@ -506,25 +558,23 @@ impl Brain {
             }
             // Never keep an authorized throw queued across a turn. On
             // every snapshot re-check stock, ground, threats and the stair.
-            let partial_probe = !descent && free == 0 && probe_load(args,s)
-                && !late_supplies(args,s) && s.item(slot).is_some_and(|it| it.count < 64);
-            if partial_probe {
+            if probe_release {
                 // Check the entire departure budget with this one slot
                 // available. Real inventory still gates actual movement.
                 let mut after = s.clone();
                 after.inventory[slot] = None;
                 if !crate::progression::deep_meal::equipped(&after,0) { return false; }
             }
-            let aim = if descent || partial_probe { mine_throw(s,w) } else { stair_throw(s,w) };
+            let aim = if descent || probe_release { mine_throw(s,w) } else { stair_throw(s,w) };
             // Prefer an empty horizontal gallery, then the cleared stair.
             // A vertical toss would come straight back before the next flight.
-            if partial_probe && aim.is_none_or(|(_,pitch)|pitch == -90.) { return false; }
+            if probe_release && aim.is_none_or(|(_,pitch)|pitch == -90.) { return false; }
             // A shaft toss buys time for an immediate pickup only. When
             // a slot is already free prefer the next dry gallery or stair.
             if descent && (aim.is_none() || free > 0 && aim.is_some_and(|(_,p)| p == -90.)) {
                 return false;
             }
-            let previous = self.packing.aiming.filter(|(p,_)| *p==s.feet());
+            let previous = self.packing.aiming.filter(|(p,..)| *p==s.feet());
             if previous.is_some() && aim.is_none() { return false; }
             if let Some((yaw,pitch)) = aim {
                 let since = previous.map_or(s.millis, |(_,at)| at);
@@ -533,7 +583,7 @@ impl Brain {
                 if elapsed < 100 || crate::geom::wrap_degrees(s.yaw-yaw).abs()>3.
                     || (s.pitch-pitch).abs()>3.
                 {
-                    self.packing.aiming = Some((s.feet(), since));
+                    self.packing.aiming = Some((s.feet(), since, probe_release));
                     self.pending_look = Some((yaw,pitch));
                     return true;
                 }
@@ -1011,6 +1061,92 @@ mod tests {
             w.set(obstruction,"air");
             assert!(b.pack_supplies(&args,&s,&w));
             assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        }
+    }
+
+    #[test]
+    fn mixed_probe_spoil_keeps_both_pickup_tails_and_the_obsidian_slot() {
+        for (bulk, tail) in [
+            ("cobblestone", "cobbled_deepslate"),
+            ("cobbled_deepslate", "cobblestone"),
+        ] {
+            let (mut s, args) = credits_spoil();
+            s.pos.y = -1.;
+            s.inventory[..36].fill(Some(Item::new("stone_pickaxe", 1)));
+            s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+            s.inventory[1] = Some(Item::new("water_bucket", 1));
+            s.inventory[2] = Some(Item::new("cooked_mutton", 2));
+            s.inventory[9..14].fill(Some(Item::new(bulk, 64)));
+            s.inventory[14] = Some(Item::new(bulk, 30));
+            s.inventory[15..18].fill(Some(Item::new(tail, 64)));
+            s.inventory[18] = Some(Item::new(tail, 7));
+            assert_eq!((s.count(bulk), s.count(tail)), (350, 199));
+            let mut w = GridWorld::flat();
+            let f = s.feet();
+            for h in 0..6 {
+                w.set(f.offset(0, h, 0), "air");
+            }
+            let mut b = Brain::new("test", "epoch".into());
+            assert!(!b.pack_supplies(&args, &s, &w), "no vertical throw");
+            for d in 1..=2 {
+                for h in 0..3 {
+                    w.set(f.offset(d, d + h, 0), "air");
+                }
+            }
+            for fault in ["wear", "permission", "threat"] {
+                let mut a = args.clone();
+                let mut t = s.clone();
+                match fault {
+                    "wear" => t.inventory[0].as_mut().unwrap().damage = 1540,
+                    "permission" => a.set("discardSurplus", false),
+                    _ => t.hurt_time = 1,
+                }
+                assert!(!b.pack_supplies(&a, &t, &w), "{fault}");
+            }
+            // Without a spare full stack or pickup space, retain the
+            // original tail policy rather than dipping below reserve.
+            let mut short = s.clone();
+            short.inventory[9..11].fill(Some(Item::new("stone_pickaxe", 1)));
+            assert_eq!(
+                b.packing.spoil_candidate(&args, &short, 0),
+                Some((18, true))
+            );
+            for replacement in [("dirt", 30), (bulk, 63)] {
+                let mut t = s.clone();
+                t.inventory[14] = Some(Item::new(replacement.0, replacement.1));
+                assert_eq!(b.packing.spoil_candidate(&args, &t, 0), Some((18, true)));
+            }
+            assert!(b.pack_supplies(&args, &s, &w));
+            (s.yaw, s.pitch) = b.pending_look.take().unwrap();
+            assert_eq!(s.pitch, -42.);
+            s.millis += 100;
+            let obstruction = f.offset(1, 2, 0);
+            w.set(obstruction, "water");
+            assert!(!b.pack_supplies(&args, &s, &w));
+            assert!(b.pending_inventory.is_empty());
+            w.set(obstruction, "air");
+            assert!(b.pack_supplies(&args, &s, &w));
+            assert_eq!(
+                b.pending_inventory.pop_front(),
+                Some(InvOp::Throw {
+                    index: 9,
+                    all: true
+                })
+            );
+            s.inventory[9] = None;
+            assert_eq!((s.count(bulk), s.count(tail)), (286, 199));
+            for n in 0..=12 {
+                let mut landed = s.clone();
+                landed.inventory[14].as_mut().unwrap().count += n;
+                landed.inventory[18].as_mut().unwrap().count += 12 - n;
+                landed.millis += 6000;
+                assert!(crate::progression::deep_meal::equipped(&landed, 0));
+                assert!(crate::workshop::can_accept(
+                    &landed,
+                    &Item::new("obsidian", 10)
+                ));
+                assert!(!b.pack_supplies(&args, &landed, &w));
+            }
         }
     }
 
