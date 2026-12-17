@@ -210,7 +210,7 @@ mod tests {
             on_ground: true,
             vehicle_observed: true,
             health: 20.,
-            food: 20.,
+            food: 20,
             tick: 700,
             in_world: true,
             dimension: "minecraft:overworld".into(),
