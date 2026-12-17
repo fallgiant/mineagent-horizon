@@ -72,6 +72,21 @@ class Approach(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 qa.verify(case, rows, changes, events)
 
+    def test_gully_scout_must_hand_off_to_bank(self):
+        rows, changes, events = trace("gully")
+        for row in rows[1:-3]:
+            if row["pos"][2] < qa.at(1,0,-28)[2]:
+                row.update(strategy="surface_forage", destination=qa.at(-2,2,-29))
+            else:
+                row["destination"] = qa.at(1,0,-2)
+        qa.verify("gully", rows, changes, events)
+        for i, key, value in [(4,"strategy",None), (5,"strategy","other"), (9,"destination",None),
+                              (-5,"strategy","surface_forage")]:
+            bad = deepcopy(rows)
+            bad[i][key] = value
+            with self.subTest(i=i), self.assertRaises(RuntimeError):
+                qa.verify("gully", bad, changes, events)
+
     def test_require_bank_strategy_and_real_detour(self):
         for fault in ("strategy", "straight", "one_leg", "precast"):
             rows, changes, events = trace("gully")

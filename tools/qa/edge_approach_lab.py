@@ -115,8 +115,18 @@ def verify(case, rows, changes, events):
     cast = live[0]
     walk = frames[:frames.index(cast)+1]
     legs = [r for r in walk if r.get("strategy") == "approach_bank"]
-    check(legs and math.dist(legs[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
+    # The gully spawn is beyond the bank scanner. An ordinary scout leg can
+    # carry us into range, then the compact controller must acquire the bank.
+    route = [r for r in walk[:-1] if r.get("strategy")]
+    check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
           and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
+    split = walk.index(legs[0])
+    scouts = [r for r in walk[:split] if r.get("strategy")]
+    check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
+          and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
+          and all(r["phase"] == "exploring" and r.get("destination") for r in route)
+          and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
+          "Unverified survey to bank handoff")
     check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
               and set(map(tuple, r["lava"])) == edge.pool(0) for r in walk[:-1]), "Premature world edits")
     travel = 0.
@@ -129,7 +139,7 @@ def verify(case, rows, changes, events):
         gully = [r["pos"] for r in walk if -33 <= r["pos"][2]-edge.ORIGIN[2] <= -28]
         check(gully and any(p[0]-edge.ORIGIN[0] not in range(-1, 4) for p in gully)
               and all(p[1] >= edge.ORIGIN[1]+2 for p in gully), "Missing safe gully bypass")
-        check(len({tuple(r["destination"]) for r in legs if r.get("destination")}) >= 2,
+        check(len({tuple(r["destination"]) for r in route if r.get("destination")}) >= 2,
               "No independent second approach leg")
     lit = next((r for r in frames if edge.gate(0, r)), None)
     check(lit and cast["tick"] < lit["tick"] < changes[0]["tick"] <= last["tick"],
@@ -183,13 +193,14 @@ def trial(proc, epoch, case):
             row.update(seconds=round(time.monotonic()-began, 3), items=field.counts())
             if row["dim"] == stair.OVER:
                 status = mq.call("agent.campaign_status")
+                row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row["beforeClicks"] = clicks(epoch)
                 row.update(edge.read_scene(0, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
                            strategy=result.get("strategy"), destination=result.get("destination"))
                 row["afterClicks"] = clicks(epoch)
-                if row["strategy"] == "approach_bank":
-                    emit("approach", case=case, pos=row["pos"], destination=row["destination"],
+                if row["strategy"] in ("surface_forage", "survey_bank", "approach_bank"):
+                    emit("approach", case=case, strategy=row["strategy"], pos=row["pos"], destination=row["destination"],
                          tick=row["tick"], elapsed=row["seconds"])
                 if row["phase"] == "speedcasting":
                     edge.check_plan(row["plan"])
