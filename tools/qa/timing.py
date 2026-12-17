@@ -199,6 +199,11 @@ def display(data):
             print(f'  {key} {ctx[metric]} us, pass {ctx["sequence"]}, game tick {ctx["tick"]}, '
                   f'{ctx.get("beforePhase")}/{ctx.get("beforeTask")} -> {ctx.get("phase")}/{ctx.get("task")}, '
                   f'strategy {ctx.get("strategy")}, step {ctx.get("step")}, resource {ctx.get("resource")}')
+            terrain = ctx.get("brainTerrain")
+            if isinstance(terrain, dict) and all(type(terrain.get(k)) is int and terrain[k] >= 0
+                                                 for k in ("hits", "fetches", "unknown", "evictions")):
+                print(f'    Brain terrain {terrain["fetches"]} fetches ({terrain["unknown"]} unknown), '
+                      f'{terrain["hits"]} cache hits, {terrain["evictions"]} evictions')
     print(data["interpretation"])
 
 

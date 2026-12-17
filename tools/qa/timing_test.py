@@ -50,6 +50,18 @@ class Timing(unittest.TestCase):
             display(dict(r,path="test"))
             self.assertIn("pass 4, game tick 10",str(output.call_args_list))
 
+    def test_terrain_is_bound_to_the_slow_pass_and_optional_on_old_clients(self):
+        slow = instrumented(2,5,1)
+        terrain = dict(hits=5766, fetches=2885, unknown=1, evictions=1)
+        slow["agentTimingDetail"]["contexts"][-1]["brainTerrain"] = terrain
+        r = report(instrumented(1,3), slow)
+        counter, = r["adapterCounters"]
+        self.assertEqual(counter["lastOver50ms"]["brainTerrain"], terrain)
+        self.assertNotIn("brainTerrain", counter["peaks"]["peakSnapshotUs"])
+        with patch("builtins.print") as output:
+            display(dict(r,path="test"))
+            self.assertIn("2885 fetches (1 unknown), 5766 cache hits, 1 evictions",str(output.call_args_list))
+
     def test_adapter_restarts_and_first_sample_baselines(self):
         r = report(instrumented(1,60,8),instrumented(2,70,9),instrumented(3,10,1))
         a,b = r["adapterCounters"]

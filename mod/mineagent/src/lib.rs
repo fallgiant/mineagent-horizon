@@ -1394,6 +1394,7 @@ impl Hooks for Mod {
             }
             st.timing.observe(snapshot_us, brain_us, tick_start.elapsed(), || {
                 st.brain.timing_context()
+                    .with("brainTerrain", st.tick_cache.report())
                     .with("tick", s.tick).with("millis", s.millis).with("inWorld", s.in_world)
                     .with("dimension", s.dimension.as_str()).with("position", s.feet().arr())
                     .with("beforePhase", before.0).with("beforeTask", before.1)
