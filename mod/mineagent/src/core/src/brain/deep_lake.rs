@@ -49,6 +49,7 @@ pub(super) struct Probe {
     flight_start: usize,
     starting_obsidian: u32,
     rejoins: u8,
+    pocket_legs: [Option<u32>; 2],
     pub(super) rejoining: bool,
     columns: Vec<BlockPos>,
     shaft_checks: Vec<BlockPos>,
@@ -571,6 +572,7 @@ impl Probe {
             .with("tick", tick)
             .with("decision", self.decision)
             .with("galleryLegs", self.flat)
+            .with("rejoins", u32::from(self.rejoins))
             .with("stairReturn", self.returned_to_stair)
             .with("relocations", self.relocations)
             .with("freshSurveys", self.fresh_banks.len())
@@ -677,11 +679,18 @@ impl Probe {
                 return None;
             }
         }
+        // A pair of dry pocket detours early in a long surface stair
+        // should not consume its only chance to bypass a later lower
+        // creeper. Require four more recorded descent legs since the
+        // second detour. This one extra ascent cannot renew the cut
+        // budget or apply to another threat, pickup or blocked pocket.
+        let reserve = lower_threat && self.rejoins == 2 && self.mouth.is_some()
+            && matches!(self.pocket_legs, [Some(a), Some(b)] if a < b && self.legs.saturating_sub(b) >= 4);
         if self.flight_start == 0
             || self.shaft
             || self.legs < 2
             || self.flat > 0
-            || self.rejoins >= 2
+            || self.rejoins >= 2 && !reserve
             || self.columns.last() != Some(&s.feet())
             || self.end != Some(s.feet())
             || !(1..=FLIGHT as usize).contains(&last_len)
@@ -723,6 +732,9 @@ impl Probe {
                 self.end = Some(m.to);
                 self.done = false;
                 self.rejoining = true;
+                if !lower_threat {
+                    self.pocket_legs[self.rejoins as usize] = Some(self.legs);
+                }
                 self.rejoins += 1;
                 self.decision = if lower_threat { "branch_above_creeper" } else { "branch_above_pocket" };
                 path.truncate(i + 1);
@@ -2613,6 +2625,55 @@ mod tests {
     }
 
     #[test]
+    fn lower_creeper_after_two_early_pockets_can_use_one_final_recorded_landing() {
+        let (mut s, mut w, mut probe, stage) = surface(48);
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        for _ in 0..8 {
+            let flight = probe.leg(&s,&w,&stage,&trail,0).unwrap();
+            if probe.opening_at(s.feet()) { trail.reserve_probe(s.feet()); }
+            for m in flight { land(&mut s,&mut w,&mut trail,&m); }
+        }
+        let bottom = s.feet();
+        assert_eq!(bottom.y,16);
+        let creeper = bottom.offset(0,-10,6).bottom_center();
+        s.entities.push(EntityInfo {
+            kind:"minecraft:creeper".into(), alive:true, hostile:true, pos:creeper,
+            ..Default::default()
+        });
+        // Recorded detour history is independent of the final eight
+        // treads. Reuse the same live stair for the negative controls.
+        probe.rejoins = 2;
+        probe.pocket_legs = [Some(2), Some(4)];
+        for mode in ["recent","pickup","used","targeting","missing","limited"] {
+            let mut p = probe.clone();
+            let mut sample = s.clone();
+            let mut plan = stage.clone();
+            let mut grid = w.clone();
+            match mode {
+                "recent" => p.pocket_legs[1] = Some(5),
+                "pickup" => p.pocket_legs[0] = None,
+                "used" => p.rejoins = 3,
+                "targeting" => sample.entities[0].targeting_me = true,
+                "missing" => grid.set(p.columns[p.columns.len()-3].down(),"water"),
+                _ => plan.set("lakeSearchLegs",4),
+            }
+            assert!(p.leg(&sample,&grid,&plan,&trail,0).is_none(),"{mode}");
+        }
+        let steps = probe.leg(&s,&w,&stage,&trail,0).unwrap();
+        assert_eq!((steps.len(),probe.legs,probe.rejoins),(7,8,3));
+        assert_eq!(probe.decision,"branch_above_creeper");
+        for m in steps {
+            assert!(m.kind==MoveKind::Ascend && m.breaks.is_empty() && m.place.is_none());
+            land(&mut s,&mut w,&mut trail,&m);
+        }
+        let flight=probe.leg(&s,&w,&stage,&trail,0).unwrap();
+        assert_eq!(flight.len(),4);
+        assert!(flight.iter().all(|m|m.to.bottom_center().distance_sqr(creeper)>144.));
+        assert_eq!((probe.legs,probe.rejoins),(9,3));
+    }
+
+    #[test]
     fn a_deep_pocket_can_branch_before_the_last_flight_without_refunding_it() {
         for case in ["clear","missing_tread","sealed","changed"] {
             let (mut s,mut w,mut trail,stage)=mine();
@@ -2636,6 +2697,7 @@ mod tests {
             let walk=path.unwrap();
             assert_eq!(walk.len(),6);
             assert_eq!((probe.legs,probe.rejoins),(5,1));
+            assert_eq!(probe.pocket_legs,[Some(5),None]);
             for m in walk {
                 assert!(m.breaks.is_empty() && m.place.is_none() && m.kind==MoveKind::Ascend);
                 land(&mut s,&mut w,&mut trail,&m);
