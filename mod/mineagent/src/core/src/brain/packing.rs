@@ -46,6 +46,12 @@ fn stackable(i: &Item) -> bool {
             || matches!(
                 i.short(),
                 "gravel"
+                    | "ender_pearl" | "ender_eye" | "blaze_rod" | "blaze_powder"
+                    | "diamond" | "gold_nugget" | "iron_nugget" | "quartz" | "crying_obsidian"
+                    | "soul_sand" | "nether_brick" | "fire_charge" | "bone" | "gunpowder"
+                    | "beef" | "mutton" | "chicken" | "porkchop" | "cod" | "salmon" | "rabbit"
+                    | "apple" | "golden_apple" | "carrot" | "potato" | "sweet_berries"
+                    | "wheat" | "hay_block" | "melon_slice" | "firework_rocket"
                     | "sand"
                     | "stick"
                     | "flint"
@@ -124,12 +130,24 @@ fn solo_surface(args: &Json, s: &Snapshot) -> bool {
 }
 
 fn solo_run(args: &Json, s: &Snapshot) -> bool {
+    s.health >= 16. && s.food >= 16 && solo_identity(args, s)
+}
+
+fn solo_identity(args: &Json, s: &Snapshot) -> bool {
     args.b("creditsRun") == Some(true)
         && args.b("freshWorld") == Some(true)
-        && s.in_world && s.integrated && s.health >= 16. && s.food >= 16
+        && s.in_world && s.integrated
         && s.pos.is_finite() && !s.gliding && s.vehicle.is_none()
         && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+}
+
+fn late_supplies(args: &Json, s: &Snapshot) -> bool {
+    solo_run(args, s) && !s.eye_in_water && s.vehicle_id.is_none()
+        && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
+        && (matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end")
+        || matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && ["ender_eye", "ender_pearl", "blaze_rod", "blaze_powder"].iter().any(|id| s.count(id) > 0))
 }
 
 // Bed jobs leave four spaces for supplies and need one more per
@@ -157,8 +175,13 @@ fn bed_room(args: &Json, s: &Snapshot, free: usize) -> bool {
 
 impl Packing {
     fn merge(&mut self, s: &Snapshot) -> Option<Vec<InvOp>> {
+        self.merge_mode(s, false)
+    }
+
+    fn merge_mode(&mut self, s: &Snapshot, urgent: bool) -> Option<Vec<InvOp>> {
         for from in (9..36).chain(0..9) {
-            let Some(i) = s.item(from).filter(|i| stackable(i) && i.count < 64) else {
+            if urgent && from < 9 { continue; }
+            let Some(i) = s.item(from).filter(|i| stackable(i) && i.count < crate::workshop::stack_limit(&i.id)) else {
                 continue;
             };
             let slots = (0..36).filter(|&j| s.item(j).is_some_and(|v| v.id == i.id)).count();
@@ -166,7 +189,9 @@ impl Packing {
             if slots < 2 || self.tried.contains(&key) {
                 continue;
             }
+            let limit = crate::workshop::stack_limit(&i.id);
             for across in [true, false] {
+                if urgent && !across { break; }
                 let mut room = 0;
                 for to in 0..36 {
                     if from == to || ((from < 9) != (to < 9)) != across {
@@ -175,7 +200,7 @@ impl Packing {
                     let Some(v) = s.item(to).filter(|v| v.id == i.id && regular(v)) else {
                         continue;
                     };
-                    room += 64 - v.count;
+                    room += limit.saturating_sub(v.count);
                     if room >= i.count {
                         // An early merge never needs to displace equipment
                         // from a full hotbar while there is still room.
@@ -282,6 +307,7 @@ impl Packing {
             && solo_run(args, s) && s.vehicle_id.is_none() && !s.eye_in_water
             && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit));
         let descent = free <= 1 && iron_descent(args, s);
+        let late = free <= 2 && late_supplies(args, s);
         let slot = (9..36).filter_map(|slot| {
             let it = s.item(slot)?;
             if !regular(it) || !matches!(it.short(),
@@ -294,7 +320,7 @@ impl Packing {
             let surplus = if it.count == 64 {
                 matching.map(|other| other.count).sum::<u32>() >= 256
             } else {
-                (nether || descent) && matching.filter(|other| other.count == 64).take(3).count() == 3
+                (nether || descent || late) && matching.filter(|other| other.count == 64).take(3).count() == 3
             };
             surplus.then_some((it.count, slot))
         }).min()?.1;
@@ -302,7 +328,7 @@ impl Packing {
         // unchanged. Don't keep dropping into the same wall. Apply the
         // same guard to healthy solo credits runs down to the last slot.
         // Emergency food packing retains its original stricter slot gate.
-        if (free > 2 || early_room(args, s) || nether)
+        if (free > 2 || early_room(args, s) || nether || late)
             && self.nearby_spoil(s)
             && !(self.retry_spoil(args,s,free) && self.last_spoil.as_ref().is_some_and(|(id,expected,_)|
                 s.item(slot).is_some_and(|it| it.id == *id && s.count(id) == *expected + it.count)))
@@ -451,7 +477,8 @@ impl Brain {
                 }
             }
         }
-        if free <= 2 && matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+        if free <= 2 && (matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+            || late_supplies(args, s))
             && (!w.block(s.feet()).is_some_and(|b| b.is_air())
                 || !w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
                     && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
@@ -490,7 +517,9 @@ impl Brain {
             || self.workshop.busy()
             || s.entities
                 .iter()
-                .any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 144.)
+                .any(|e| e.alive && e.pos.distance_sqr(s.pos) < 144.
+                    && (e.targeting_me || e.fuse_lit || e.hostile
+                        && !(crate::progression::neutral_piglin(s, e) && solo_run(args, s))))
         {
             return false;
         }
@@ -512,7 +541,18 @@ impl Brain {
         // maintenance and resume foraging as soon as one slot is available.
         if s.health < 14. || s.food <= 14 {
             let retreat = args.f("retreatHealth").unwrap_or(9.).clamp(9., 20.) as f32;
-            return free == 0 && s.health > retreat && self.discard_spoil(args, s, free, w);
+            if free != 0 || s.health <= retreat { return false; }
+            // Before sacrificing a stack for food, try one cursor-free
+            // cross-inventory merge. Never stage a tool swap in danger.
+            if solo_identity(args, s) && s.health >= 14. {
+                self.packing.reconcile(s);
+                if let Some(ops) = self.packing.merge_mode(s, true) {
+                    self.pending_inventory.extend(ops);
+                    self.event("packing_merge_requested", Json::obj().with("free", 0).with("urgent", true));
+                    return true;
+                }
+            }
+            return self.discard_spoil(args, s, free, w);
         }
         self.packing.reconcile(s);
         if (free <= 3 || (free == 4 && early_room(args,s)) || bed_room(args, s, free))
@@ -531,7 +571,11 @@ impl Brain {
         if self.discard_spoil(args, s, free, w) {
             return true;
         }
-        if s.millis < self.packing.craft_after {
+        // A neutral trading partner can wait for menu-free inventory
+        // moves, but never relax workstation clearance while near mobs.
+        if s.millis < self.packing.craft_after
+            || s.entities.iter().any(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 144.)
+        {
             return false;
         }
         let Some((k, pack, count)) = self.packing.craft(s, free) else {
@@ -1159,6 +1203,107 @@ mod tests {
         s.inventory[14] = Some(Item::new("dirt", 10));
         p.reconcile(&s);
         assert!(p.merge(&s).is_some());
+    }
+
+    #[test]
+    fn trade_and_end_inputs_merge_only_with_real_capacity_and_confirmed_slot_gain() {
+        let w = GridWorld::flat();
+        let (_, args) = credits_spoil();
+        let args = args.with("discardSurplus", false);
+        for (id,cap) in [("ender_pearl",16), ("blaze_rod",64), ("ender_eye",64),
+            ("blaze_powder",64), ("gold_nugget",64), ("arrow",64), ("white_wool",64),
+            ("firework_rocket",64), ("beef",64)] {
+            let mut s = full();
+            s.integrated = true;
+            s.dimension = "minecraft:the_nether".into();
+            s.inventory[36] = Some(Item::new("golden_boots",1));
+            s.inventory[40] = Some(Item::new("shield",1));
+            s.inventory[3] = Some(Item::new(id,cap-4));
+            s.inventory[15] = Some(Item::new(id,5));
+            s.entities.push(crate::snapshot::EntityInfo { kind:"minecraft:piglin".into(), alive:true,
+                id:70, hostile:true, pos:s.pos.add(Vec3::new(2.,0.,0.)), ..Default::default() });
+            let mut b = Brain::new("test","epoch".into());
+            assert!(!b.pack_supplies(&args,&s,&w), "over capacity {id}");
+            s.inventory[15] = Some(Item::new(id,4));
+            s.entities[0].targeting_me = true;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.entities[0].targeting_me = false;
+            assert!(b.pack_supplies(&args,&s,&w), "{id}");
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::QuickMove {index:15}));
+            assert!(!b.pack_supplies(&args,&s,&w), "refused shift click {id}");
+            assert!(!crate::workshop::can_accept(&s,&Item::new("obsidian",1)));
+            s.inventory[3] = Some(Item::new(id,cap));
+            s.inventory[15] = None;
+            assert!(crate::workshop::can_accept(&s,&Item::new("obsidian",1)));
+        }
+    }
+
+    #[test]
+    fn capacity_excludes_equipment_and_reserves_whole_nonstackable_outputs() {
+        let mut s = full();
+        s.inventory[40] = Some(Item::new("ender_pearl",1));
+        s.inventory[36] = Some(Item::new("golden_boots",1));
+        let room = |s:&Snapshot, id:&str, n| crate::workshop::can_accept(s,&Item::new(id,n));
+        assert!(!room(&s,"ender_pearl",1));
+        s.inventory[5] = Some(Item::new("ender_pearl",14));
+        s.inventory[21] = Some(Item::new("ender_pearl",14));
+        assert!(room(&s,"ender_pearl",4));
+        assert!(!room(&s,"ender_pearl",5));
+        for id in ["white_bed","bow","shield","golden_boots","water_bucket","oak_boat","mushroom_stew"] {
+            s.inventory[6] = Some(Item::new(id,1));
+            s.inventory[7] = Some(Item::new(id,1));
+            assert!(!room(&s,id,1), "{id}");
+            s.inventory[7] = None;
+            assert!(room(&s,id,1));
+            assert!(!room(&s,id,2));
+        }
+    }
+
+    #[test]
+    fn urgent_solo_meal_gets_one_safe_merge_without_sacrificing_a_stack() {
+        let (mut s,args) = credits_spoil();
+        s.inventory[32..36].fill(Some(Item::new("iron_pickaxe",1)));
+        s.inventory[40] = Some(Item::new("shield",1));
+        s.food = 12;
+        s.inventory[4] = Some(Item::new("blaze_rod",2));
+        s.inventory[21] = Some(Item::new("blaze_rod",3));
+        let mut b = Brain::new("test","epoch".into());
+        let w = GridWorld::flat();
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::QuickMove { index:21 }));
+        s.inventory[21] = None;
+        s.inventory[4] = Some(Item::new("blaze_rod",5));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        assert!(crate::workshop::can_accept(&s,&Item::new("cooked_beef",1)));
+        assert!(b.packing.last_spoil.is_none());
+    }
+
+    #[test]
+    fn last_end_slots_preserve_eyes_beds_food_arrows_water_and_scaffold() {
+        for dim in ["minecraft:the_end", "minecraft:overworld"] {
+            let mut s = full();
+            let (_,args) = credits_spoil();
+            s.integrated = true;
+            s.dimension = dim.into();
+            s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+            s.inventory[12] = Some(Item::new("cobblestone",3));
+            for (i,id) in ["bow","arrow","white_bed","water_bucket","ender_eye","cooked_beef","blaze_rod","flint_and_steel"].iter().enumerate() {
+                s.inventory[i] = Some(Item::new(id,1));
+            }
+            s.inventory[40] = Some(Item::new("shield",1));
+            let mut b = Brain::new("test","epoch".into());
+            let mut w = GridWorld::flat();
+            assert!(!b.pack_supplies(&args.clone().with("discardSurplus",false),&s,&w));
+            w.set(s.feet().down(), "air");
+            assert!(!b.pack_supplies(&args,&s,&w));
+            w.set(s.feet().down(), "stone");
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index:12,all:true}));
+            s.inventory[12] = Some(Item::new("obsidian",1));
+            assert_eq!(s.count("cobblestone"),192);
+            s.millis += 6000;
+            assert!(!b.pack_supplies(&args,&s,&w));
+        }
     }
 
     #[test]

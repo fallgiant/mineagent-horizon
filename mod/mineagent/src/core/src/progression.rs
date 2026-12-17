@@ -3683,14 +3683,14 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && s.inventory.len() >= 36
         && s.inventory.iter().take(36).all(Option::is_some)
     {
-        let output = next.get("verify").and_then(Json::as_array).and_then(|a| a.first()).and_then(|v| v.s("item"));
-        if !s
-            .inventory
-            .iter()
-            .take(36)
-            .flatten()
-            .any(|it| Some(it.id.as_str()) == output && it.max_damage == 0 && it.count < 64)
-        {
+        let output = next.get("verify").and_then(Json::as_array).and_then(|a| a.first());
+        if !output.is_some_and(|check| check.s("item").is_some_and(|id| {
+            // Inventory conditions name the resulting carried total.
+            // Check the complete planned gain, not just one spare unit.
+            let goal = check.i("count").and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+            let amount = goal.saturating_sub(s.count(id)).max(1);
+            workshop::can_accept(s, &crate::snapshot::Item::new(id, amount))
+        })) {
             next = advice(
                 "make_room",
                 "Reserve a free main-inventory slot for the result before spending materials.",

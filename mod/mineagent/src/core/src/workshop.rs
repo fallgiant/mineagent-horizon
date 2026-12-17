@@ -192,13 +192,42 @@ fn transfer(menu: &MenuView, id: &str, n: u32, target: usize) -> Option<Controls
     Some(Controls { inventory, active: true, ..Controls::idle() })
 }
 
-/// Room for a stack: an empty main-inventory slot or a partial stack of the same item.
+/// Vanilla limits for survival inputs and outputs. A menu operation
+/// must still confirm the actual result, including component equality.
+pub(crate) fn stack_limit(id: &str) -> u32 {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    if crate::inventory::default_max_damage(name) > 0 || crate::inventory::armor_slot(name).is_some()
+        || ["_bed", "_bucket", "_boat", "_raft", "_minecart", "_shulker_box"]
+            .iter().any(|suffix| name.ends_with(*suffix))
+    { return 1; }
+    match name {
+        "ender_pearl" | "bucket" | "egg" | "blue_egg" | "brown_egg" | "snowball"
+        | "honey_bottle" | "armor_stand" | "written_book" => 16,
+        "potion" | "splash_potion" | "lingering_potion" | "mushroom_stew" | "rabbit_stew"
+        | "beetroot_soup" | "suspicious_stew" | "totem_of_undying" | "minecart" | "shulker_box"
+        | "enchanted_book" | "writable_book" | "bundle" | "saddle" | "goat_horn" => 1,
+        _ if name.ends_with("_sign") || name.ends_with("_banner") => 16,
+        _ => 64,
+    }
+}
+
+/// Sum actual main-storage capacity across compatible stacks. Worn
+/// equipment and the offhand are never destinations for job outputs.
 pub fn can_accept(s: &Snapshot, item: &Item) -> bool {
     let id = normalize(&item.id);
-    s.inventory.iter().take(36).any(|slot| match slot {
-        None => true,
-        Some(it) => normalize(&it.id) == id && it.count + item.count <= 64,
-    })
+    let cap = if item.max_damage > 0 { 1 } else { stack_limit(&id) };
+    let mut remaining = item.count;
+    for slot in s.inventory.iter().take(36) {
+        let room = match slot {
+            None => cap,
+            Some(it) if cap > 1 && it.id == id && it.max_damage == 0 && it.damage == item.damage
+                && it.enchantments == item.enchantments => cap.saturating_sub(it.count),
+            _ => 0,
+        };
+        remaining = remaining.saturating_sub(room);
+        if remaining == 0 { return true; }
+    }
+    false
 }
 
 // ------------------------------------------------------------------ recipes
