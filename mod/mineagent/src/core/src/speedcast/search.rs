@@ -85,22 +85,37 @@ fn visible(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     }
     crate::combat::line_of_sight(w, eye, at)
 }
-fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> bool {
-    let back = p.offset(d.0, 0, d.1);
-    if ![p, back].into_iter().all(|q| {
-        solid(w, q.down())
-            && air(w, q)
-            && air(w, q.up())
-            && air(w, q.up().up())
-            && (q == s.feet() || !occupied(s, q))
-    }) {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cover {
+    Clear,
+    EdgeOnly,
+}
+
+fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> Option<Cover> {
+    let mut cover = Cover::Clear;
+    for q in [p, p.offset(d.0, 0, d.1)] {
+        if !solid(w, q.down()) || !air(w, q.up()) || !air(w, q.up().up())
+            || q != s.feet() && occupied(s, q)
+        {
+            return None;
+        }
+        let b = w.block(q)?;
+        if !b.is_air() {
+            // The edge planner alone can validate a tiny vegetation trim.
+            // The walk itself must remain safe without any terrain edits.
+            if !matches!(b.id.as_str(), "short_grass" | "fern")
+                || !b.passable() || b.unsafe_floor || b.fluid != Fluid::None
+            {
+                return None;
+            }
+            cover = Cover::EdgeOnly;
+        }
     }
     if s.entities
         .iter()
         .any(|e| e.alive && e.hostile && e.pos.distance(p.bottom_center()) < 7.)
     {
-        return false;
+        return None;
     }
     // Avoid a single-block spit bounded by lava, unstable material or fire.
     [-1, 1].into_iter().all(|n| {
@@ -108,7 +123,7 @@ fn clean_bank(s: &Snapshot, w: &dyn BlockView, p: BlockPos, d: (i32, i32)) -> bo
         solid(w, side.down())
             && w.block(side)
                 .is_some_and(|b| b.passable() && b.fluid == Fluid::None)
-    })
+    }).then_some(cover)
 }
 
 // A bucket can reach over one strip of beach or down a raised river
@@ -497,21 +512,25 @@ fn route(
                 // the connected surface to its edge, including across deep
                 // sources, but only cool lava with solid backing.
                 let bank = q.up();
-                let at = match purpose {
+                let (at, cover) = match purpose {
                     Purpose::FillBucket => {
                         let Some(at) = water_stance(s, w, bank, a, b) else {
                             continue;
                         };
-                        at
+                        (at, Cover::Clear)
                     }
-                    Purpose::CoolEdge if solid(w, p.down()) && clean_bank(s, w, bank, (a, b)) => {
-                        bank.offset(a, 0, b)
+                    Purpose::CoolEdge if solid(w, p.down()) && clean_bank(s, w, bank, (a, b)) == Some(Cover::Clear) => {
+                        (bank.offset(a, 0, b), Cover::Clear)
                     }
-                    Purpose::CastFrame if clean_bank(s, w, bank, (a, b)) => bank,
+                    Purpose::CastFrame => {
+                        let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };
+                        if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
+                        (bank, cover)
+                    }
                     _ => continue,
                 };
                 let cost = s.feet().dist_sqr(at) + 4 * i64::from((s.feet().y - at.y).abs());
-                candidates.push((cost, at, (a, b)));
+                candidates.push((cost, at, (a, b), cover));
             }
         }
         if !candidates.is_empty() && (purpose != Purpose::CastFrame || size >= 10) {
@@ -524,7 +543,7 @@ fn route(
             // before the conventional position sampler drops them.
             if *compact_probes > 0 && size >= 16 {
                 let mut faces = HashSet::new();
-                for &(cost, at, (a, b)) in &candidates {
+                for &(cost, at, (a, b), _) in &candidates {
                     if faces.len() == 2 { break; }
                     let back = at.offset(a, 0, b);
                     if faces.contains(&(a,b))
@@ -536,6 +555,9 @@ fn route(
                     rims.push((cost, at, back));
                 }
             }
+            // Do not leak an edge-only stance into the ordinary mould
+            // fallback when the controller rejects a trim or runs out of probes.
+            candidates.retain(|v| v.3 == Cover::Clear);
             // The nearest six cells can all lie on one unusable slope.
             // Try another side before repeating a failed orientation.
             if !water {
@@ -551,7 +573,7 @@ fn route(
                 });
                 candidates.extend(alternate);
             }
-            for (rank, (cost, p, d)) in candidates.into_iter().take(6).enumerate() {
+            for (rank, (cost, p, d, _)) in candidates.into_iter().take(6).enumerate() {
                 banks.push((cost + rank as i64 * 2048, p, d));
             }
         }
@@ -965,6 +987,51 @@ mod tests {
             }
         }
         sim
+    }
+
+    #[test]
+    fn only_walkable_low_vegetation_can_reach_the_compact_preview() {
+        let mut sim = compact_pool((0, 1), 18);
+        let s = sim.snapshot();
+        let at = BlockPos::new(0, 64, 17);
+        let rear = at.offset(0, 0, -1);
+        let cover = |w: &GridWorld| clean_bank(&s, w, at, (0, -1));
+        assert_eq!(cover(&sim.world), Some(Cover::Clear));
+        for p in [at, rear] {
+            for id in ["fern", "short_grass"] {
+                sim.world.set(p, id);
+                assert_eq!(cover(&sim.world), Some(Cover::EdgeOnly));
+                assert_eq!(checked_leg(&s, &sim.world, rear, true), Some(rear));
+            }
+            for id in ["dead_bush", "tall_grass", "sweet_berry_bush", "water", "lava", "stone", "fire"] {
+                sim.world.set(p, id);
+                assert_eq!(cover(&sim.world), None, "{id}");
+            }
+            sim.world.set(p, "air");
+            sim.world.set(p.up(), "fern");
+            assert_eq!(cover(&sim.world), None);
+            sim.world.set(p.up(), "air");
+        }
+    }
+
+    #[test]
+    fn vegetated_rim_requires_the_live_edge_preview_before_approach() {
+        for (dx, dz) in DIR {
+            let mut sim = compact_pool((dx, dz), 18);
+            let at = BlockPos::new(17*dx, 64, 17*dz);
+            let rear = at.offset(-dx, 0, -dz);
+            sim.world.set(at, "short_grass");
+            sim.world.set(rear, "fern");
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            assert_eq!(approach_bank(&s, &sim.world), Some(rear));
+            s.pos = rear.bottom_center();
+            let preview = edge::hint(&s, &sim.world).unwrap();
+            assert_eq!(preview.get("observedAt"), Some(&Json::from(at.arr())));
+            assert_eq!(preview.get("trim").unwrap().as_array().unwrap().len(), 2);
+            sim.world.set(at, "fire");
+            assert!(checked_leg(&sim.snapshot(), &sim.world, rear, true).is_none());
+        }
     }
 
     #[test]
