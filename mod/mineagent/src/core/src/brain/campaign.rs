@@ -35,6 +35,8 @@ mod retreat_meal;
 mod pack_escape;
 #[path = "bed_supply.rs"]
 mod bed_supply;
+#[path = "gateway.rs"]
+mod gateway;
 #[path = "portal_camp.rs"]
 mod portal_camp;
 pub(crate) use bed_supply::craft as bed_craft;
@@ -285,6 +287,7 @@ pub(super) struct Campaign {
     gold_pin: Option<(BlockPos, u64)>,
     portal_alcove: crate::portal::Alcove,
     portal_memory: crate::portal::Memory,
+    gateway: gateway::Gateway,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
@@ -865,6 +868,7 @@ impl Brain {
             gold_pin: None,
             portal_alcove: Default::default(),
             portal_memory: Default::default(),
+            gateway: Default::default(),
             shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
@@ -988,6 +992,7 @@ impl Brain {
         };
         // Higher-priority reflexes can consume a tick. Never replay skipped movement.
         c.campaign_input = None;
+        c.gateway.observe(s, w, &c.dimension, c.index, &c.stages[c.index]);
         if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
             c.reclaim = Default::default();
             c.lost_lake_kit = None;
@@ -1017,9 +1022,18 @@ impl Brain {
             c.next = s.millis + 250;
             c.phase = "replanning";
         }
+        if c.phase == "endgame" && c.last.s("strategy") == Some("reuse_return_gate")
+            && matches!(self.nav_task, Some(NavTask::Goto)) && !c.gateway.route_open(s, w)
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.phase = "replanning";
+            c.next = s.millis + 250;
+        }
         // Aiming at a portal's upper cell can trigger repeated jumps. Stop
         // approaching as soon as the feet intersect the aperture.
         if c.phase == "endgame" && s.in_world && matches!(self.nav_task, Some(NavTask::Goto))
+            && c.last.s("strategy") != Some("leave_return_gate")
             && matches!(c.last.get("next").and_then(|n|n.s("kind")), Some("enter_portal" | "return"))
             && w.block(s.feet()).is_some_and(|b| b.id == "nether_portal")
         {
@@ -1909,7 +1923,8 @@ impl Brain {
                             }
                             return None;
                         }
-                        route.or_else(|| c.endgame.next(s, w, &next))
+                        let step = route.or_else(|| c.endgame.next(s, w, &next));
+                        c.gateway.guard(s, w, &next, step)
                     };
                     if let Some((tool, mut args)) = action {
                         if tool == "walk" && args.b("enterEnd") == Some(true) {
@@ -1946,7 +1961,14 @@ impl Brain {
                             c.portal_memory.building(&args);
                         }
                         c.last.set("action", t);
-                        if t == "baritone.goto" && args.b("herdWalk") == Some(true) {
+                        if args.b("gateExit") == Some(true) {
+                            c.last.set("strategy", "leave_return_gate");
+                        } else if args.b("gateReuse") == Some(true) {
+                            c.last.set("strategy", "reuse_return_gate");
+                        } else if args.b("gateWait") == Some(true) {
+                            c.last.set("strategy", "wait_return_gate");
+                            c.next = s.millis + 500;
+                        } else if t == "baritone.goto" && args.b("herdWalk") == Some(true) {
                             c.last.set("strategy", "approach_herd");
                             c.resurvey = s.millis + 600;
                         } else if args.b("foodReturn") == Some(true) {
@@ -2058,6 +2080,7 @@ impl Brain {
             args.set("maxSteps", 256);
         }
         c.portal_memory.hint(s, &mut args);
+        c.gateway.hint(s, w, &mut args);
         let r = self.mission_start(&args, s, w);
         if r.get("error").is_some() {
             c.last = r;
