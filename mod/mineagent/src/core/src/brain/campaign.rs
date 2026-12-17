@@ -293,6 +293,7 @@ pub(super) struct Campaign {
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
+    island: super::island::Island,
     channel: super::channel::Channel,
     boat: crate::boat::Boat,
     boat_probe: u64,
@@ -573,6 +574,7 @@ impl Campaign {
         self.rest = Default::default();
         self.bed_supply = Default::default();
         self.fleece = Default::default();
+        self.island = Default::default();
         self.channel = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
@@ -690,6 +692,7 @@ impl Campaign {
             .with("lavaSurvey", self.speedcast.lava_report())
             .with("waterSurvey", self.speedcast.water_report())
             .with("boat", self.boat.report())
+            .with("island", self.island.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
             .with("dimension", s.dimension.as_str())
@@ -887,6 +890,7 @@ impl Brain {
             gravel: Default::default(),
             endgame: Default::default(),
             travel: Default::default(),
+            island: Default::default(),
             channel: Default::default(),
             boat: Default::default(),
             boat_probe: 0,
@@ -1484,6 +1488,13 @@ impl Brain {
             || self.workshop.busy()
             || self.reflexes.active.is_some()
         {
+            None
+        } else if c.phase=="island_departure" && !c.awaiting && !c.reclaim.active()
+            && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
+            && let Some(input)=c.island.tick(s,w)
+        {
+            c.campaign_input=Some(input);
+            c.next=s.millis;
             None
         } else if c.phase=="crossing_channel" && !c.awaiting && !c.reclaim.active()
             && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
@@ -3059,7 +3070,7 @@ impl Brain {
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
         if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
-            && stage.b("explore")!=Some(false) && (62..=70).contains(&origin.y)
+            && stage.b("allowWater")!=Some(false) && stage.b("explore")!=Some(false) && (62..=70).contains(&origin.y)
             && s.on_ground && !s.in_water && s.integrated && !s.creative
             && matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
         {
@@ -3357,6 +3368,23 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "tree_waypoint";
+        } else if (food_search || fresh_scout && !seek_lake && ids.iter().any(|id|id.ends_with("_log")))
+            && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && stage.b("allowWater")!=Some(false)
+            && (62..=66).contains(&origin.y) && s.integrated && !s.creative && s.on_ground
+            && !s.in_water && s.inventory.iter().flatten().all(|i|i.count==0)
+            && c.ocean_target(s).is_none() && !buried(w,origin)
+            && let Some(to)={
+                c.remember_surface(origin,s.tick);
+                c.channel.start(s,w,&c.surface_surveys).map(|p|("crossing_channel",p))
+                    .or_else(|| c.island.start(s,w,stage,&c.surface_surveys).map(|p|("island_departure",p)))
+            }
+        {
+            c.phase=to.0;
+            c.last.set("strategy",to.0);
+            c.last.set("destination",to.1.arr());
+            c.next=s.millis;
+            return;
         } else if (food_search || barren || bank_search
             || (ids.iter().any(|v| v.ends_with("_log"))
                 && (origin.y < 48 || buried(w, origin) || c.stair_exit.as_ref().is_some_and(|(_, p)| p.y > origin.y)))

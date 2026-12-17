@@ -551,6 +551,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      lakeLegs=campaign.get("lakeLegs"), lakeStalls=campaign.get("lakeStalls"),
                      deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
                      conventionalBankMisses=campaign.get("conventionalBankMisses"),
+                     island=campaign.get("island"), boat=campaign.get("boat"),
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),
