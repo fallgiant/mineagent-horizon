@@ -1,0 +1,173 @@
+"""Offline evidence and isolation tests for edge_cast_lab. No game control."""
+import unittest
+from unittest.mock import patch
+import edge_cast_lab as lab
+
+
+def fixture(turn):
+    return {lab.at(turn, x, h, z): "lava" if h == -1 and x in range(4) and z in range(6) else "stone"
+            for h in (-2, -1) for x in range(-5, 9) for z in range(-6, 11)}
+
+
+def evidence(turn=0):
+    point = lambda x, y, z: lab.at(turn, x, y, z)
+    cells = fixture(turn)
+    start = dict(tick=10, seconds=0, pos=list(point(1, 0, -2)), dim=lab.stair.OVER, hp=20,
+                 screen="playing", phase="idle", cursor=12, obsidian=0, items=lab.KIT.copy(),
+                 plan={}, **lab.read_scene(turn, cells))
+    cells[point(1, -1, 0)] = "obsidian"
+    cells[point(2, -1, 0)] = "water"
+    cells[point(0, 0, -1)] = "cobblestone"
+    items = lab.KIT.copy()
+    del items["bucket"], items["water_bucket"]
+    items.update(cobblestone=11, lava_bucket=1, bucket=1)
+    live = dict(start, tick=60, seconds=2.5, phase="speedcasting", cursor=13, items=items,
+                plan=dict(kind="speedcast", compactEdge=True), **lab.read_scene(turn, cells))
+    for x in (0, 1, 2, 3):
+        for y in ((-1, 3) if x in (1, 2) else (0, 1, 2)):
+            cells[point(x, y, 0)] = "obsidian"
+    for x in (1, 2):
+        for y in range(3):
+            cells[point(x, y, 0)] = "nether_portal"
+    for x in range(4):
+        for z in (1, 2):
+            cells[point(x, -1, z)] = "obsidian" if x in (1, 2) and z == 1 else "air"
+    lit = dict(live, tick=400, seconds=19.5, cursor=14, items=dict(lab.KIT, cobblestone=11),
+               **lab.read_scene(turn, cells))
+    last = dict(start, tick=510, seconds=25, cursor=15, dim=lab.stair.NETHER,
+                items=lit["items"].copy(), pos=[0, 66, 0])
+    changes = [dict(event="dimension", tick=502, **{"from": lab.stair.OVER, "to": lab.stair.NETHER})]
+    events = [dict(id=i, type="mission_started") for i in range(13, 16)]
+    return turn, [start, live, lit, last], changes, events
+
+
+class EdgeCast(unittest.TestCase):
+    def test_rotations_and_proof_of_real_transit(self):
+        for turn in range(4):
+            lab.validate_start(turn, fixture(turn))
+            result = lab.verify(*evidence(turn))
+            self.assertEqual(result["ignitionTicks"], 390)
+            self.assertEqual(result["entryTicks"], 500)
+            self.assertEqual(result["entrySeconds"], 25)
+            self.assertEqual(len(result["frame"]), 10)
+            self.assertEqual(len(result["portal"]), 6)
+            self.assertEqual(result["peakScaffold"], 1)
+            self.assertNotEqual(lab.pool(turn), lab.pool((turn+1) % 4))
+
+    def test_bad_fixture_and_interference(self):
+        for block in ["obsidian", "water", "nether_portal", "dirt"]:
+            cells = fixture(1)
+            cells[lab.at(1, 0, 1, -1)] = block
+            with self.subTest(block=block), self.assertRaises(RuntimeError):
+                lab.validate_start(1, cells)
+        for block in ["flowing_lava", "air", "obsidian"]:
+            cells = fixture(2)
+            cells[lab.at(2, 3, -1, 4)] = block
+            with self.subTest(block=block), self.assertRaises(RuntimeError):
+                lab.validate_start(2, cells)
+
+    def test_ambiguous_or_indirect_cast_fails(self):
+        for case in ("conventional", "wide", "large", "dry", "fake", "no_lava", "no_depletion",
+                     "no_water_return", "lost_bucket", "wrong_side", "missing_rim", "no_growth"):
+            turn, rows, changes, events = evidence()
+            first, live, lit, last = rows
+            if case == "conventional":
+                live["plan"]["compactEdge"] = False
+            elif case == "wide":
+                live["scaffold"].append(lab.at(0, 0, 0, -5))
+            elif case == "large":
+                live["scaffold"] = [lab.at(0, x, y, 0) for x in range(5) for y in range(3)]
+            elif case == "dry":
+                live["water"].clear()
+            elif case == "fake":
+                live["water"] = [lab.at(0, 6, 1, 1)]
+            elif case == "no_lava":
+                del live["items"]["lava_bucket"]
+            elif case == "no_depletion":
+                lit["lava"] = first["lava"]
+            elif case == "no_water_return":
+                del last["items"]["water_bucket"]
+            elif case == "lost_bucket":
+                del last["items"]["bucket"]
+            elif case == "wrong_side":
+                for field in ("cooled", "gate"):
+                    lit[field] = [(x, y, z+1) for x, y, z in lit[field]]
+            elif case == "missing_rim":
+                lit["cooled"].remove(lab.at(0, 1, 3, 0))
+            elif case == "no_growth":
+                live["cooled"].clear()
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                lab.verify(turn, rows, changes, events)
+
+    def test_untrusted_or_incomplete_history_fails(self):
+        for case in ("obsidian", "diamond_pickaxe", "netherite_pickaxe", "hp", "gap", "death",
+                     "acquire", "menu", "transfer", "late", "clock", "no_arrival"):
+            turn, rows, changes, events = evidence(2)
+            if case in lab.FORBIDDEN:
+                rows[1]["items"][case] = 1
+            elif case == "hp":
+                rows[1]["hp"] = 19
+            elif case == "gap":
+                events.pop()
+            elif case == "death":
+                events[0]["type"] = "player_died"
+            elif case == "acquire":
+                events[0].update(type="mission_step_started", data=dict(tool="baritone.mine"))
+            elif case == "menu":
+                rows[-1]["screen"] = "loading"
+            elif case == "transfer":
+                changes.clear()
+            elif case == "late":
+                changes[0]["tick"] = rows[-2]["tick"]
+            elif case == "clock":
+                rows[1]["seconds"] = 100
+            elif case == "no_arrival":
+                rows[-1]["dim"] = lab.stair.OVER
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                lab.verify(turn, rows, changes, events)
+
+    def test_trial_issues_only_observations_between_start_and_cancel(self):
+        turn, rows, changes, events = evidence()
+        actions = []
+        states = iter(rows[1:-1])
+
+        def native(tool, **kwargs):
+            actions.append(tool)
+            if tool == "agent.campaign_start":
+                return {"active": True}
+            if tool == "agent.campaign_cancel":
+                return {"active": False}
+            if tool == "agent.campaign_status":
+                row = next(states)
+                return {"phase": row["phase"], "lastResult": {"next": row["plan"]}}
+            if tool == "agent.wait":
+                return dict(epoch="test", truncated=False, cursor=15, events=events)
+            self.fail(tool)
+
+        def control(key, *args):
+            self.assertIn(key, ("events", "input-log"))
+            return dict(last=0)
+
+        def audit(_cursors, seen):
+            if "agent.campaign_cancel" in actions:
+                seen.extend(changes)
+
+        with patch.object(lab, "setup"), patch.object(lab, "emit"), patch.object(lab.time, "sleep"), \
+             patch.object(lab.stair, "sample", side_effect=[dict(r) for r in rows]), \
+             patch.object(lab.stair, "audit", side_effect=audit), \
+             patch.object(lab.field, "counts", side_effect=[r["items"] for r in rows]), \
+             patch.object(lab, "observe"), patch.object(lab, "read_scene", return_value={}), \
+             patch.object(lab.mq, "call", side_effect=native), patch.object(lab.mq, "ctl", side_effect=control):
+            self.assertEqual(lab.trial(None, "test", turn)["entryTicks"], 500)
+        self.assertEqual(actions, ["agent.campaign_start", "agent.campaign_status", "agent.campaign_status",
+                                   "agent.wait", "agent.campaign_cancel"])
+
+    def test_refuse_unrelated_client(self):
+        with patch.object(lab.field, "INSTANCE", "unrelated"), patch.object(lab.lab, "launch") as launch:
+            with self.assertRaises(RuntimeError):
+                lab.run("unused", 0)
+            launch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
