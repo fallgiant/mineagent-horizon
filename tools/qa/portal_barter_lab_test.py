@@ -369,5 +369,74 @@ class Withdrawal(unittest.TestCase):
             lab.verify("chain",withdrawal_trace(),[1])
 
 
+def ranged_rows(recover=False):
+    rows = withdrawal_trace()
+    for i,r in enumerate(rows):
+        r["inv"].update(bow=1, arrow=lab.ARROWS-int(i >= 6)+int(recover and i >= 8))
+        r.update(screen="playing", held="bow" if i in (5,6) else "iron_sword", usingItem=i == 5,
+                 blazeHP=[(identity, 20 if i == 5 else 12) for identity,_ in r["blazes"]])
+    return rows
+
+
+class RangedWithdrawal(unittest.TestCase):
+    def test_kit_is_default_off_and_withdrawal_only(self):
+        self.assertFalse(lab.Passage.ranged)
+        self.assertTrue(lab.RangedPassage.ranged)
+        self.assertEqual(lab.gear("withdrawal"),lab.gear("chain"))
+        self.assertEqual(lab.gear("withdrawal", True),
+                         {**lab.gear("chain"),"hotbar.2":"bow","hotbar.5":"arrow 16"})
+        for case in set(lab.CASES)-{"withdrawal"}:
+            with self.assertRaises(RuntimeError):
+                lab.gear(case, True)
+
+    def test_shot_and_recovery_require_independent_receipts(self):
+        for recover in (True,False):
+            rows = ranged_rows(recover)
+            bow = lab.BowEvidence()
+            for r in rows:
+                bow.observe(r)
+            result = lab.verify("withdrawal",rows,[1])
+            evidence = bow.verify(["CourseQA2 has 1 [bow]"], 15+int(recover), result["rodPickup"])
+            self.assertEqual(evidence["bowUses"],1)
+            self.assertEqual(evidence["huntSpend"],1)
+            self.assertEqual(evidence["observedDraws"],1)
+            self.assertEqual(evidence["correlatedHealthLosses"],1)
+            self.assertEqual(evidence["recoveredArrows"],int(recover))
+            self.assertNotIn("kills",evidence)
+            self.assertEqual(result["rods"],1)
+            self.assertEqual(result["spent"],1)
+            with self.assertRaises(RuntimeError):
+                lab.verify("withdrawal",rows,[])
+
+    def test_no_rod_only_credit_no_implied_damage(self):
+        for error in ("no_spend", "no_blaze", "other_item", "cursor", "missing_server",
+                      "score_mismatch", "ammo_mismatch", "late", "gap", "no_health"):
+            rows = ranged_rows()
+            if error == "no_spend":
+                for r in rows:
+                    r["inv"]["arrow"] = 16
+            if error == "no_blaze":
+                rows[5]["blazes"] = []
+            if error == "other_item":
+                rows[5]["held"] = "iron_sword"
+            if error == "cursor":
+                rows[6]["screen"] = "inventory"
+            if error == "late":
+                rows[6]["inv"]["blaze_rod"] = 1
+            if error == "gap":
+                rows[5]["tick"] -= 20
+            if error == "no_health":
+                rows[6]["blazeHP"] = []
+            bow = lab.BowEvidence()
+            for r in rows:
+                bow.observe(r)
+            score = [] if error == "missing_server" else ["CourseQA2 has %d [bow]" % (2 if error == "score_mismatch" else 1)]
+            if error == "no_health":
+                self.assertEqual(bow.verify(score,15,8.)["correlatedHealthLosses"],0)
+                continue
+            with self.subTest(error=error), self.assertRaises(RuntimeError):
+                bow.verify(score, 16 if error == "ammo_mismatch" else 15, 8.)
+
+
 if __name__ == "__main__":
     unittest.main()

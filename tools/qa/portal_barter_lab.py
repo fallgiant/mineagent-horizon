@@ -13,6 +13,9 @@ python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 510 -- \
 
 Use --case withdrawal for an active cage followed by a shielded mining
 alcove outside the spawner radius and a mobile merchant farther down the hall.
+Add --ranged to withdrawal to supply one ordinary bow and 16 arrows.
+A pass additionally requires a server bow use and observed arrow spend
+during the pre-rod hunt. Neither a bow use nor a blaze kill proves a bow kill.
 Supplied linked gates, tools, boots and (except chain/withdrawal) powder. No gold currency, destination
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
@@ -21,6 +24,7 @@ import argparse
 from collections import Counter
 import math
 import os
+import re
 import signal
 import time
 
@@ -32,7 +36,7 @@ from bastion_checkpoint_lab import LAB, Arrival, owns_control, report, run_cases
 from field import check, ticks
 import mq
 from nether_arrival_lab import audit
-from nether_field import NETHER, OVER
+from nether_field import NETHER, OVER, count_result
 from portal_spring import scan
 
 # Mining next to any piglin is unsafe even through walls. Offset the initially
@@ -99,7 +103,13 @@ def chain_observations(game, bridge, client):
     return details
 
 
-def gear(case):
+ARROWS = 16
+
+
+def gear(case, ranged=False):
+    if ranged:
+        check(case == "withdrawal", "Ranged kit only for withdrawal")
+        return {**gear(case), "hotbar.2": "bow", "hotbar.5": f"arrow {ARROWS}"}
     if case in HUNTS:
         return {k: v for k, v in GEAR.items() if v != "blaze_powder"}
     return {**GEAR, "hotbar.2": "blaze_powder 12"} if case == "resupply" else GEAR
@@ -371,7 +381,73 @@ def verify(case, rows, transitions):
                 outcome="eye" if eye else "non_pearl" if receipt else "no_trader", **hunt)
 
 
+class BowEvidence:
+    """Read only sampled inventory and entities. Arrows can be picked back up."""
+
+    def __init__(self):
+        self.previous = None
+        self.draws = self.spent = self.gains = self.hunting = 0
+        self.draw = False
+        self.first = None
+        self.samples = 0
+        self.recent = {}
+        self.health_losses = 0
+
+    def observe(self, row):
+        inv = Counter(row["inv"])
+        if row["screen"] != "playing":
+            self.previous = None  # cursor contents are absent in the inventory feed
+            self.draw = False
+            return
+        arrows = inv["arrow"]
+        check(inv["bow"] == 1 and 0 <= arrows <= ARROWS, "Unexpected bow or arrow supply")
+        if self.samples == 0:
+            check(row["dim"] == OVER and arrows == ARROWS, "Missing ranged kit receipt")
+        self.samples += 1
+        drawing = row["held"] == "bow" and row["usingItem"] is True
+        self.draws += int(drawing and not self.draw)
+        self.draw = drawing
+        if self.previous is not None and self.previous["dim"] == row["dim"]:
+            prev = self.previous
+            delta = Counter(prev["inv"])["arrow"] - arrows
+            self.spent += max(0, delta)
+            self.gains += max(0, -delta)
+            if (delta > 0 and row["dim"] == NETHER and prev["held"] == "bow"
+                    and 0 < row["tick"] - prev["tick"] <= 28 and prev["blazes"]
+                    and not any(inv[k] for k in ("blaze_rod","blaze_powder","ender_eye"))):
+                self.hunting += delta
+                self.first = self.first or row["seconds"]
+                # Preserve correlation only. Sword hits, fire and other
+                # damage sources cannot be distinguished by the health feed.
+                self.recent.update({identity:(hp,row["tick"]) for identity,hp in prev["blazeHP"]
+                                    if isinstance(hp,(int,float))})
+        for identity,hp in row["blazeHP"]:
+            if identity in self.recent and isinstance(hp,(int,float)):
+                before,tick = self.recent[identity]
+                if hp < before and 0 <= row["tick"]-tick <= 25:
+                    self.health_losses += 1
+                    del self.recent[identity]
+        self.previous = row
+        row["bowEvidence"] = dict(draws=self.draws, spent=self.spent, recovered=self.gains,
+                                   huntSpend=self.hunting, correlatedHealthLosses=self.health_losses)
+
+    def verify(self, chat, arrows, rod_time):
+        match = re.search(r"\bhas (\d+)\b", chat[-1] if chat else "")
+        check(match, "Missing bow score")
+        uses = int(match[1])
+        check(self.hunting > 0 and self.first is not None and self.first < rod_time,
+              "No bow-held arrow expenditure before rod")
+        check(self.previous and arrows is not None and arrows == Counter(self.previous["inv"])["arrow"]
+              and ARROWS - self.spent + self.gains == arrows and self.spent == uses,
+              "Bow uses, arrow receipts and server inventory disagree")
+        return dict(bowUses=uses, suppliedArrows=ARROWS, remainingArrows=arrows,
+                    recoveredArrows=self.gains, huntSpend=self.hunting, firstHuntShot=self.first,
+                    observedDraws=self.draws, correlatedHealthLosses=self.health_losses)
+
+
 class Passage(Arrival):
+    ranged = False
+
     def setup(self):
         d, target = CASES[self.case]
         self.command("gamerule minecraft:spawn_mobs false", OVER)
@@ -413,9 +489,11 @@ class Passage(Arrival):
         for cmd in ("tp @s 0.5 112 4.5 180 0", "gamemode survival @s", "clear @s", "effect clear @s",
                     "effect give @s instant_health 1 10 true", "effect give @s saturation 1 20 true"):
             self.command(cmd, OVER)
-        for slot, stack in gear(self.case).items():
+        for slot, stack in gear(self.case, self.ranged).items():
             self.command(f"item replace entity @s {slot} with {stack}", OVER)
         extra = CHAIN_STATS if self.case in HUNTS else {}
+        if self.ranged:
+            extra = {**extra, "bowUses":"used:minecraft.bow"}
         for i, (stat, criterion) in enumerate({**STAT, **extra, **{k: f"picked_up:minecraft.{k}" for k in REWARDS}}.items()):
             name = self.tag + str(i)
             chat = self.command(f"scoreboard objectives add {name} minecraft.{criterion}", OVER)
@@ -424,12 +502,13 @@ class Passage(Arrival):
             self.command(f"scoreboard players set @s {name} 0", OVER)
         ticks(22)
         self.command("execute if block 0 112 0 nether_portal[axis=x]", OVER, "Test passed")
-        expected = Counter({item.split()[0]: int((item.split()+["1"])[1]) for item in gear(self.case).values()})
+        expected = Counter({item.split()[0]: int((item.split()+["1"])[1]) for item in gear(self.case, self.ranged).values()})
         check(inventory(mq.call("game.get_state")) == expected, "Wrong kit or supplied currency")
 
     def fight(self, seconds):
         self.playing = True
         rows, transitions = [], []
+        bow = BowEvidence() if self.ranged else None
         ledger = Resupply() if self.case == "resupply" else None
         cursors = {key: mq.ctl(key)["last"] for key in ("events", "input-log")}
         began = time.monotonic()
@@ -472,6 +551,11 @@ class Passage(Arrival):
                 row.update(chain_observations(game, bridge, client))
                 row["blazes"] = [(e["id"], e["pos"]) for e in game["entities"] if e["type"] == "minecraft:blaze"]
                 row["kind"] = ((status.get("lastResult") or {}).get("next") or {}).get("kind")
+            if bow:
+                row["ranged"] = True
+                row["blazeHP"] = [(e["id"],e.get("health")) for e in game["entities"]
+                                  if e["type"] == "minecraft:blaze"]
+                bow.observe(row)
             rows.append(row)
             report("step", case=self.case, **row)
             if len(rows) == 1:
@@ -512,12 +596,21 @@ class Passage(Arrival):
             check("kills" in self.metrics, "Missing server blaze kills")
             scores.update({k: self.metrics[k] for k in CHAIN_STATS}, dealt="1..", hurt="0..200")
             self.command("execute if block -2 113 18 spawner", NETHER, "Test passed")
+        if bow:
+            uses = self.command(f"scoreboard players get @s {self.stats['bowUses']}", NETHER)
+            arrows = count_result(self.command("execute if items entity @s container.* arrow", NETHER))
+            self.metrics.update(ranged=True, **bow.verify(uses, arrows, self.metrics["rodPickup"]))
+            scores["bowUses"] = self.metrics["bowUses"]
         for k, name in self.stats.items():
             n = scores.get(k, self.metrics["pickups"].get(k, 0))
             self.command(f"execute if score @s {name} matches {n}", NETHER, "Test passed")
         self.command("execute if block 0 112 0 nether_portal[axis=x]", NETHER, "Test passed")
         if self.trader:
             self.command(f"execute if entity @e[type=piglin,tag={self.tag}]", NETHER, "Test passed. Count: 1")
+
+
+class RangedPassage(Passage):
+    ranged = True
 
 
 if __name__ == "__main__":
@@ -527,7 +620,10 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=(*CASES, "all"), default="all")
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--require-eye", action="store_true")
+    parser.add_argument("--ranged", action="store_true", help="On withdrawal, verify real bow use during the hunt")
     args = parser.parse_args()
+    if args.ranged and args.case != "withdrawal":
+        parser.error("--ranged requires --case withdrawal")
     interrupted = False
 
     def cancel(signum, frame):
@@ -539,4 +635,4 @@ if __name__ == "__main__":
     if args.case == "resupply" and args.require_eye:
         parser.error("resupply measures two receipts and cannot complete twelve eyes")
     run_cases(args.version, SINGLE_CASES if args.case == "all" else [args.case], 0, args.seconds,
-              args.require_eye, lambda: interrupted, Passage)
+              args.require_eye, lambda: interrupted, RangedPassage if args.ranged else Passage)
