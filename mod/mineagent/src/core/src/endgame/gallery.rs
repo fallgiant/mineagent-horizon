@@ -324,11 +324,12 @@ impl Trail {
             .map_or(0, |(_, _, n)| n)
     }
 
-    // A time slice expiring at a ledge is not yet a route failure.
     // Only the initial miss with a witnessed way back gets a fresh
-    // handoff. The next pass tries that tread before distant floors.
+    // handoff. Two confirmed short returns also demonstrate a backtrack
+    // even if a search outside room_leg consumed the slice. Avoid the
+    // ordinary campaign failure delay at every tread on the way out.
     pub(super) fn defer_retrace(&self, s: &Snapshot) -> bool {
-        self.limited
+        (self.limited || self.consecutive_returns(s))
             && self.returning.is_none()
             && self.failed == Some((s.feet(), s.tick, 1))
             && self.floors.len() >= 2
@@ -763,14 +764,24 @@ impl Trail {
             if let Some((tool, args)) = checked_leg(s, w, to, false, |route| {
                 route.moves.len() <= 18
                     && !runs_into_pack(s, w, route)
-                    && (span == 1
-                        || i != span
-                        || route.moves.len() == span
-                            && route
-                                .moves
-                                .iter()
-                                .zip(self.floors[..end].iter().rev())
-                                .all(|(m, p)| m.to == *p))
+                    && (span == 1 || i != span || {
+                        // A diagonal may elide one or more corners in a
+                        // zigzag. Require an ordered subsequence of the
+                        // same rechecked span, never a parallel aisle.
+                        let mut treads = self.floors[..end].iter().rev().take(span);
+                        route.moves.iter().all(|m| {
+                            treads.any(|p| *p == m.to)
+                                && (m.from.x == m.to.x
+                                    || m.from.z == m.to.z
+                                    || route.moves.len() == span
+                                    || [
+                                        BlockPos::new(m.from.x, m.from.y, m.to.z),
+                                        BlockPos::new(m.to.x, m.from.y, m.from.z),
+                                    ]
+                                    .into_iter()
+                                    .all(|p| dry(w, p) && steady_tread(w, p)))
+                        })
+                    })
                     && route.moves.iter().all(|m| {
                         steady_tread(w, m.to)
                             && !s.entities.iter().any(|e| {
@@ -1802,6 +1813,63 @@ mod tests {
             assert_eq!(step.b("allowPlace"), Some(false));
             assert_eq!(step.b("allowWater"), Some(false));
             assert_eq!(trail.floors.last(), Some(&at(8)));
+        }
+    }
+
+    #[test]
+    fn confirmed_return_chain_gets_one_immediate_retry_without_a_budget_flag() {
+        let at = |x| BlockPos::new(x, 64, 0);
+        let s = Snapshot {
+            pos: at(1).bottom_center(),
+            tick: 80,
+            on_ground: true,
+            ..Default::default()
+        };
+        let mut trail = Trail::default();
+        trail.floors.extend([at(0), at(1)]);
+        trail.exhausted(&s);
+        trail.short_receipts.push_back((at(3), at(2), 30));
+        assert!(!trail.defer_retrace(&s));
+        trail.short_receipts.push_back((at(2), at(1), 75));
+        assert!(trail.defer_retrace(&s));
+        trail.exhausted(&s);
+        assert!(!trail.defer_retrace(&s));
+    }
+
+    #[test]
+    fn witnessed_zigzag_accepts_a_shorter_diagonal_but_never_a_parallel_aisle() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for off_path in [false, true] {
+                let mut w = GridWorld::flat();
+                let mut trail = Trail::default();
+                let mut s = Snapshot {
+                    on_ground: true,
+                    tick: 90,
+                    ..Default::default()
+                };
+                let at = |x, z| BlockPos::new(dx * x - dz * z, 64, dz * x + dx * z);
+                let here = at(0, 0);
+                // The shortest path goes through (1,1). On the second
+                // layout it is clear but was never on the inbound trail.
+                let corner = if off_path { at(2, 0) } else { at(1, 1) };
+                let far = at(2, 2);
+                for cell in [far, at(2, 1), corner, at(1, 0), here] {
+                    s.pos = cell.bottom_center();
+                    w.set(cell.down(), "stone_bricks");
+                    trail.observe(&s, &w);
+                }
+                trail.last_short = Some((here, 70));
+                trail.limited = true;
+                trail.exhausted(&s);
+                assert_eq!(trail.short_span(&s, &w, 4), 4);
+                let (_, args) = trail.retrace(&s, &w, true).unwrap();
+                let target = if off_path { at(1, 0) } else { far };
+                assert_eq!(args.i("x"), Some(target.x.into()));
+                assert_eq!(args.i("z"), Some(target.z.into()));
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+                assert_eq!(trail.floors.len(), 5);
+            }
         }
     }
 
