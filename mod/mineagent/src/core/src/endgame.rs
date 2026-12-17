@@ -3155,6 +3155,17 @@ impl Endgame {
         })
     }
 
+    fn remember_wings(&mut self, alternatives: Vec<BlockPos>, selected: BlockPos) {
+        for other in alternatives {
+            if other.dist_sqr(selected) >= 9 {
+                if self.room_branches.len() == 24 {
+                    self.room_branches.remove(0);
+                }
+                self.room_branches.push(other);
+            }
+        }
+    }
+
     fn room_cue(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
         match w.block(p.down())?.id.as_str() {
             "end_portal_frame" | "end_portal" => Some(0),
@@ -3521,11 +3532,31 @@ impl Endgame {
         // no explicit survey ran there. Portal cues still outrank all floors.
         seen.sort_by_cached_key(|&(priority,d,q)|
             (priority,priority!=0 && self.gallery.walked_near(q),d,q));
+        // Keep a few distinct, witnessed floor patches at a fork. Walking
+        // around a corner hides the other exits from the next sight scan.
+        self.room_branches.retain(|&p| {
+            p.dist_sqr(f) >= 9 && !self.gallery.known(p) && !self.visited.iter().any(|v| v.dist_sqr(p) < 9)
+        });
+        let mut alternatives = Vec::new();
+        for &(priority, _, q) in &seen {
+            if priority == 1 && q.dist_sqr(f) >= 9 && !self.gallery.walked_near(q)
+                && self.room_branches.iter().chain(&alternatives)
+                    .all(|v| v.dist_sqr(q) >= 9)
+            {
+                alternatives.push(q);
+                if alternatives.len() == 4 {
+                    break;
+                }
+            }
+        }
         self.gallery.limited = false;
         if self.sight_corridor && self.roof_edge.is_none()
             && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
         {
-            if let Some(step) = self.gallery.spiral_down(s, w) { return Some(step); }
+            if let Some(step) = self.gallery.spiral_down(s, w) {
+                self.remember_wings(alternatives, f);
+                return Some(step);
+            }
             // Six distant visible floors across a chasm can exhaust the
             // shared search slice before even a four-step return. On the
             // next observation spend that slice on the nearest actual tread.
@@ -3539,24 +3570,25 @@ impl Endgame {
                 let shift = retries % seen.len();
                 seen.rotate_left(shift);
             }
-            if let Some(step) = self.doors.approach(s,w) { return Some(step); }
+            if let Some(step) = self.doors.approach(s,w) {
+                // Crossing this threshold may hide every other exit.
+                self.remember_wings(alternatives, f);
+                return Some(step);
+            }
             if retries==0 && let Some(step)=self.doors.revisit(s,w){return Some(step);}
         }
-        // Keep a few distinct, witnessed floor patches at a fork. Walking
-        // around a corner hides the other exits from the next sight scan.
-        self.room_branches.retain(|&p| {
-            p.dist_sqr(f) >= 9 && !self.gallery.known(p) && !self.visited.iter().any(|v| v.dist_sqr(p) < 9)
-        });
-        let mut alternatives = Vec::new();
-        for &(priority, _, q) in &seen {
-            if priority == 1 && q.dist_sqr(f) >= 9
-                && self.room_branches.iter().chain(&alternatives)
-                    .all(|v| v.dist_sqr(q) >= 9)
-            {
-                alternatives.push(q);
-                if alternatives.len() == 4 {
-                    break;
-                }
+        // Keep the parked exit in reach before following another long
+        // gallery. A witnessed frame, door or staircase always goes first.
+        if self.sight_corridor && self.roof_edge.is_none()
+            && let Some(&(1, _, next)) = seen.first()
+            && let Some(i) = self.gallery.due_fork(&self.room_branches, f, next, self.room_search)
+        {
+            let q = self.room_branches[i];
+            if let Some(step) = self.gallery.try_fork(s,w,&mut self.room_branches,i,self.room_search) {
+                self.visit(f);
+                self.visit(q);
+                self.remember_wings(alternatives, q);
+                return Some(step);
             }
         }
         for (_, _, q) in seen.iter().take(6).copied() {
@@ -3565,14 +3597,7 @@ impl Endgame {
                 // hallway does not look like a new discovery.
                 self.visit(f);
                 self.visit(q);
-                for other in alternatives.into_iter().rev() {
-                    if other.dist_sqr(q) >= 9 {
-                        if self.room_branches.len() == 24 {
-                            self.room_branches.remove(0);
-                        }
-                        self.room_branches.push(other);
-                    }
-                }
+                self.remember_wings(alternatives, q);
                 return Some(step);
             }
         }
@@ -3583,29 +3608,22 @@ impl Endgame {
         let mut deferred = Vec::new();
         for _ in 0..6 {
             if self.gallery.limited { break; }
-            let Some((i,_))=self.room_branches.iter().enumerate().rev()
+            let Some((i,_))=self.room_branches.iter().enumerate()
                 .filter(|(_,p)|p.dist_sqr(f)<=18*18)
                 .min_by_key(|&(_,p)|self.gallery.walked_near(*p)) else {break;};
             let q=self.room_branches.remove(i);
             if Self::room_cue(w, q) != Some(1) {
                 continue;
             }
-            if let Some(step) = checked_leg(s, w, q, false, |route| {
-                route.moves.len() <= 18 && route.moves.iter().all(|m| {
-                    gallery::steady_tread(w,m.to) && !s.entities.iter().any(|e| {
-                        e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
-                            && e.pos.distance_sqr(m.to.center()) < 16.
-                    })
-                })
-            }) {
-                self.room_branches.splice(0..0,deferred);
+            if let Some(step) = gallery::branch_leg(s,w,q) {
+                self.room_branches.extend(deferred);
                 self.visit(f);
                 self.visit(q);
                 return Some(step);
             }
             deferred.push(q);
         }
-        self.room_branches.splice(0..0,deferred);
+        self.room_branches.extend(deferred);
         if self.sight_corridor && self.roof_edge.is_none() {
             if let Some(step) = self.gallery.stair_step(s, w) {
                 return Some(step);

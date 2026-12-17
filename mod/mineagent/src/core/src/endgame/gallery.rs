@@ -98,6 +98,8 @@ pub(super) struct Trail {
     short_origin: Option<BlockPos>,
     short_receipts: std::collections::VecDeque<(BlockPos, BlockPos, u64)>,
     cut_short: bool,
+    last_fork: Option<usize>,
+    fork_turns: usize,
 }
 
 impl Trail {
@@ -144,9 +146,56 @@ impl Trail {
             .any(|q| q.y == p.y && q.dist_sqr(p) <= 4)
     }
 
+    // An open hall can provide a new visible floor on every leg, starving
+    // the other wings indefinitely. Give one older witness a turn before it
+    // goes out of leg range, or before walking over known ground again.
+    // Never split a fresh local run just to visit a neighbouring floor tile.
+    pub(super) fn due_fork(
+        &self,
+        branches: &[BlockPos],
+        at: BlockPos,
+        next: BlockPos,
+        survey: usize,
+    ) -> Option<usize> {
+        if self.last_fork.is_some_and(|n| survey.saturating_sub(n) < 4) {
+            return None;
+        }
+        let stale = self.walked_near(next);
+        branches.iter().position(|&p| {
+            let distance = at.dist_sqr(p);
+            (6 * 6..=18 * 18).contains(&distance)
+                && !self.walked_near(p)
+                && !self.known(p)
+                && p.dist_sqr(next) > if stale { distance } else { 18 * 18 }
+        })
+    }
+
+    pub(super) fn try_fork(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        branches: &mut Vec<BlockPos>,
+        i: usize,
+        survey: usize,
+    ) -> Option<Step> {
+        let q = branches.remove(i);
+        if Endgame::room_cue(w, q) != Some(1) {
+            return None;
+        }
+        self.last_fork = Some(survey);
+        if let Some(step) = branch_leg(s, w, q) {
+            self.fork_turns += 1;
+            return Some(step);
+        }
+        // A closed door or path budget can change on the next turn.
+        branches.push(q);
+        None
+    }
+
     pub(super) fn report(&self) -> Json {
         Json::obj()
             .with("treads", self.floors.len())
+            .with("forkTurns", self.fork_turns)
             .with("surveyed", self.surveyed.len())
             .with("regions", self.regions.len())
             .with("failedSurveys", self.failed.map_or(0, |(_, _, n)| n))
@@ -659,6 +708,21 @@ impl Trail {
     }
 }
 
+pub(super) fn branch_leg(s: &Snapshot, w: &dyn BlockView, q: BlockPos) -> Option<Step> {
+    checked_leg(s, w, q, false, |route| {
+        route.moves.len() <= 18
+            && !runs_into_pack(s, w, route)
+            && route.moves.iter().all(|m| {
+                steady_tread(w, m.to)
+                    && !s.entities.iter().any(|e| {
+                        e.alive
+                            && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(m.to.center()) < 16.
+                    })
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +962,75 @@ mod tests {
                 assert_eq!(args.b("allowPlace"), Some(false));
             }
         }
+    }
+
+    #[test]
+    fn a_long_fresh_hall_cannot_strand_an_older_reachable_exit() {
+        let at = BlockPos::new(0, 64, 0);
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for case in ["fork", "taken", "wet", "frame", "cooldown"] {
+                let mut w = GridWorld::flat();
+                let s = Snapshot {
+                    pos: at.bottom_center(),
+                    on_ground: true,
+                    ..Default::default()
+                };
+                let forward = at.offset(10 * dx, 0, 10 * dz);
+                let old = at.offset(-12 * dx, 0, -12 * dz);
+                let mut policy = Endgame {
+                    sight_corridor: true,
+                    room_branches: vec![old],
+                    ..Default::default()
+                };
+                w.set(at.down(), "stone_bricks");
+                w.set(forward.down(), "stone_bricks");
+                w.set(old.down(), "mossy_stone_bricks");
+                match case {
+                    "taken" => policy.gallery.walked.push_back(old),
+                    "wet" => w.set(old, "water"),
+                    "frame" => w.set(forward.down(), "end_portal_frame"),
+                    "cooldown" => policy.gallery.last_fork = Some(0),
+                    _ => {}
+                }
+                let (_, goal) = policy.sight_room(&s, &w, false).unwrap();
+                let to = if case == "fork" { old } else { forward };
+                assert_eq!(goal.i("x"), Some(to.x as i64), "{case}");
+                assert_eq!(goal.i("z"), Some(to.z as i64), "{case}");
+                assert_eq!(goal.b("allowBreak"), Some(false));
+                assert_eq!(goal.b("allowPlace"), Some(false));
+                assert_eq!(policy.gallery.fork_turns, usize::from(case == "fork"));
+                if case == "fork" {
+                    assert_eq!(policy.room_branches, vec![forward]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_deferred_fork_rotates_without_claiming_a_visit_or_forgetting_the_exit() {
+        let at = BlockPos::new(0, 64, 0);
+        let mut w = GridWorld::flat();
+        let s = Snapshot {
+            pos: at.bottom_center(),
+            on_ground: true,
+            ..Default::default()
+        };
+        let next = at.offset(10, 0, 0);
+        let older = at.offset(-12, 0, 1);
+        let recent = at.offset(-10, 0, -3);
+        let mut branches = vec![older, recent];
+        let mut trail = Trail::default();
+        w.set(older.down(), "stone_bricks");
+        assert_eq!(trail.due_fork(&branches, at, next, 4), Some(0));
+        let miss = crate::path::with_tick_budget(std::time::Duration::ZERO, || {
+            trail.try_fork(&s, &w, &mut branches, 0, 4)
+        });
+        assert!(miss.is_none());
+        assert_eq!(branches, vec![recent, older]);
+        assert!(!trail.known(older));
+        assert_eq!(trail.due_fork(&branches, at, next, 7), None);
+        assert_eq!(trail.due_fork(&branches, at, next, 8), Some(0));
+        assert_eq!(trail.due_fork(&branches, at, at.offset(4, 0, 0), 8), None);
     }
 
     #[test]
