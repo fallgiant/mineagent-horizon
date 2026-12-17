@@ -24,6 +24,7 @@ pub(super) struct Packing {
     overflow: Option<String>,
     offhand_after: u64,
     discard_after: u64,
+    aiming: Option<(BlockPos, u64)>,
     last_spoil: Option<(String, u32, BlockPos)>,
 }
 
@@ -250,7 +251,7 @@ impl Packing {
 
     // Only explicitly opted-in fresh starts may discard mining spoil.
     // Keep three full stacks of the same material even after a drop.
-    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
+    fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
             || free > 4 || (free > 2 && !early_room(args,s)) || s.millis < self.discard_after
         {
@@ -273,7 +274,13 @@ impl Packing {
         {
             return None;
         }
+        Some(slot)
+    }
+
+    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
+        let slot = self.spoil_candidate(args, s, free)?;
         let id = &s.item(slot)?.id;
+        self.aiming = None;
         self.last_spoil = Some((id.clone(), s.count(id), s.feet()));
         self.discard_after = s.millis.saturating_add(5000);
         Some(slot)
@@ -316,8 +323,49 @@ impl Packing {
     }
 }
 
+// Aim along the cleared ascending tunnel. The item is released below
+// eye height and must clear the second riser to stay behind the player.
+fn stair_throw(s: &Snapshot, w: &dyn BlockView) -> Option<(f32, f32)> {
+    let origin = s.feet();
+    if !w.block(origin.up().up())?.is_air() { return None; }
+    for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+        if (1..=2).all(|d| {
+            let p = origin.offset(dx*d,d,dz*d);
+            w.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
+                && !b.unsafe_floor && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+                && (0..3).all(|h| w.block(p.offset(0,h,0)).is_some_and(|b| b.is_air()))
+        }) {
+            let target = origin.offset(dx*2,2,dz*2).bottom_center();
+            return Some((crate::geom::yaw_of(target.sub(s.pos)), -42.));
+        }
+    }
+    None
+}
+
 impl Brain {
-    fn discard_spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> bool {
+    fn discard_spoil(&mut self, args: &Json, s: &Snapshot, free: usize, w: &dyn BlockView) -> bool {
+        if s.feet().y < 48 && early_room(args,s) && s.count("water_bucket") > 0
+            && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0)
+            && self.packing.spoil_candidate(args,s,free).is_some()
+        {
+            // Never keep an authorized throw queued across a turn. On
+            // every snapshot re-check stock, ground, threats and the stair.
+            let aim = stair_throw(s,w);
+            let previous = self.packing.aiming.filter(|(p,_)| *p==s.feet());
+            if previous.is_some() && aim.is_none() { return false; }
+            if let Some((yaw,pitch)) = aim {
+                let since = previous.map_or(s.millis, |(_,at)| at);
+                let elapsed = s.millis.saturating_sub(since);
+                if elapsed >= 500 { return false; }
+                if elapsed < 100 || crate::geom::wrap_degrees(s.yaw-yaw).abs()>3.
+                    || (s.pitch-pitch).abs()>3.
+                {
+                    self.packing.aiming = Some((s.feet(), since));
+                    self.pending_look = Some((yaw,pitch));
+                    return true;
+                }
+            }
+        }
         let Some(index) = self.packing.spoil(args, s, free) else {
             return false;
         };
@@ -358,7 +406,7 @@ impl Brain {
         // maintenance and resume foraging as soon as one slot is available.
         if s.health < 14. || s.food <= 14 {
             let retreat = args.f("retreatHealth").unwrap_or(9.).clamp(9., 20.) as f32;
-            return free == 0 && s.health > retreat && self.discard_spoil(args, s, free);
+            return free == 0 && s.health > retreat && self.discard_spoil(args, s, free, w);
         }
         self.packing.reconcile(s);
         if (free <= 3 || (free == 4 && early_room(args,s)) || bed_room(args, s, free))
@@ -374,7 +422,7 @@ impl Brain {
             self.event("packing_offhand_requested", Json::obj().with("free", free as u32));
             return true;
         }
-        if self.discard_spoil(args, s, free) {
+        if self.discard_spoil(args, s, free, w) {
             return true;
         }
         if s.millis < self.packing.craft_after {
@@ -441,6 +489,38 @@ mod tests {
         let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
             .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
         (s,args)
+    }
+
+    #[test]
+    fn deep_spoil_aims_up_the_dry_stair_then_rechecks_before_throwing() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,args) = credits_spoil();
+            s.pos.y = -50.;
+            s.inventory[0] = Some(Item::new("diamond_pickaxe",1));
+            s.inventory[1] = Some(Item::new("water_bucket",1));
+            let mut w = GridWorld::flat();
+            for d in 0..=2 {
+                for h in 0..3 { w.set(s.feet().offset(d*dx,d+h,d*dz),"air"); }
+            }
+            let mut b = Brain::new("test","epoch".into());
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert!(b.pending_inventory.is_empty());
+            (s.yaw,s.pitch) = b.pending_look.take().unwrap();
+            assert_eq!(s.yaw,crate::geom::yaw_of(Vec3::new(dx as f64,0.,dz as f64)));
+            assert!(s.pitch < -30.);
+            s.millis += 100;
+            assert!(!b.pack_supplies(&args.clone().with("discardSurplus",false),&s,&w));
+            s.hurt_time=1;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.hurt_time=0;
+            let obstruction = s.feet().offset(dx,2,dz);
+            w.set(obstruction,"lava");
+            assert!(!b.pack_supplies(&args,&s,&w));
+            assert!(b.pending_inventory.is_empty());
+            w.set(obstruction,"air");
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        }
     }
 
     #[test]

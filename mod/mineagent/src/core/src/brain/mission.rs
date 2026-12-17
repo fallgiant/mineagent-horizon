@@ -669,7 +669,8 @@ impl Brain {
                 m.next.set("discardSlot", *index as u32);
             }
             m.job = self.jobs.running().map(|j| j.id.clone());
-            m.next_check = s.millis + 1500;
+            m.next_check = s.millis + if self.pending_look.is_some() && m.job.is_none()
+                && self.pending_inventory.is_empty() { 50 } else { 1500 };
             return None;
         }
         let mut travel = m.patrol;
