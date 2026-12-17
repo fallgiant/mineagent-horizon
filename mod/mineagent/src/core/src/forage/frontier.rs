@@ -378,6 +378,7 @@ mod tests {
                 sim.world.set(q.up(),"spruce_log");
             }
             let mut f=Forage::default();
+            f.record_survey(&s);
             f.bearing=Some(Vec3::new(-f64::from(dx),0.,-f64::from(dz)));
             let end=f.frontier(&s,&sim.world,0,16.,None).unwrap();
             assert!(end.x*dx+end.z*dz >= 8, "{dx},{dz} {end:?}");
@@ -429,6 +430,8 @@ mod tests {
                 for y in 0..=9 { w.set(s.feet().offset(25,y,0),"packed_ice"); }
             }
             let mut f=Forage::default();
+            // Initial dimension discovery clears bearings from older worlds.
+            f.record_survey(&s);
             f.bearing=Some(Vec3::new(-1.,0.,0.));
             let penalty:CoveragePenalty<'_>=&|_,_,_|0.;
             let goal=f.scored_frontier(&s,&w,0,16.,None,coverage.then_some(penalty)).unwrap();
