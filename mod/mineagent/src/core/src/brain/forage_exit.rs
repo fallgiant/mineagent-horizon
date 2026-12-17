@@ -59,7 +59,38 @@ pub(super) fn ridge_route(
     search(s, w, span, recent, true, false)
 }
 
-fn wood_tread(w: &dyn BlockView, p: BlockPos) -> bool {
+// The mixed grass/sand perimeter at a beach needs the same load proof
+// for each shoulder as for the cell underfoot. Keep the stricter ridge
+// rules when retreating, near a threat or high on the mountain.
+fn quiet_bank(s: &Snapshot) -> bool {
+    s.feet().y < 96
+        && s.hurt_time == 0
+        && s.damage_taken == 0.
+        && !s.on_fire
+        && !s.entities.iter().any(|e| {
+            e.alive
+                && (e.hostile || e.targeting_me || e.fuse_lit)
+                && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) < 144.)
+        })
+}
+
+pub(super) fn retain_timber_step(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    let sand = quiet_bank(s);
+    let reverse = match m.kind {
+        Traverse => Traverse,
+        Ascend => Descend,
+        Descend => Ascend,
+        _ => return false,
+    };
+    m.breaks.is_empty()
+        && m.place.is_none()
+        && wood_tread(w, m.from, sand)
+        && wood_tread(w, m.to, sand)
+        && return_path::surface_step(s, w, m.from, m.to, m.kind).is_some()
+        && return_path::surface_step(s, w, m.to, m.from, reverse).is_some()
+}
+
+fn wood_tread(w: &dyn BlockView, p: BlockPos, sand: bool) -> bool {
     // The coarse classifier reports every snow depth as passable.
     if w.block(p).is_some_and(|b| b.id == "snow")
         && !matches!(
@@ -75,7 +106,10 @@ fn wood_tread(w: &dyn BlockView, p: BlockPos) -> bool {
         w.block(q).is_some_and(|b| {
             b.standable()
                 && b.full()
-                && !b.falls
+                && (!b.falls
+                    || sand
+                        && matches!(b.id.as_str(), "sand" | "red_sand")
+                        && crate::forage::supported(w, q))
                 && b.fluid == crate::blocks::Fluid::None
                 && !b.id.ends_with("_leaves")
                 && !matches!(
@@ -104,6 +138,7 @@ fn search(
 ) -> Option<Vec<Move>> {
     let start = s.feet();
     let descending = wood && start.y >= 96;
+    let sand = wood && quiet_bank(s);
     let dry = |p: BlockPos| {
         return_path::surface_safe(s, w, p)
             && w.block(p.down())
@@ -116,7 +151,7 @@ fn search(
                             && e.pos.distance_sqr(p.center()) < 144.
                             && e.pos.distance_sqr(p.center()) < e.pos.distance_sqr(start.center()))
             })
-            && (!wood || wood_tread(w, p))
+            && (!wood || wood_tread(w, p, sand))
     };
     if !s.in_world
         || s.dead
@@ -382,7 +417,7 @@ mod tests {
             assert!(end.y < y && horizontal_dist_sqr(s.feet(), end) > 4);
             for m in moves {
                 assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
-                assert!(wood_tread(&sim.world, m.to));
+                assert!(wood_tread(&sim.world, m.to, false));
                 assert!(
                     s.entities
                         .iter()
@@ -390,6 +425,83 @@ mod tests {
                 );
                 assert!(m.from.y.abs_diff(m.to.y) <= 1);
             }
+        }
+    }
+
+    #[test]
+    fn timber_exit_checks_the_mixed_grass_and_sand_perimeter_in_both_directions() {
+        // S34, translated around the grass stance. A digit gives the
+        // grass elevation + 4. A..P encode four elevations times four
+        // depths of sand. Omitted columns are off the dry bank.
+        let rows = [
+            "KKKKKKKFGGGGCCC",
+            "KKKKKKKKGGGGC11",
+            "KKKKKKKKGGGG111",
+            "KKOOOKKKGGGG111",
+            "KOOOOOK3GGGGA11",
+            "KOOOOO4322FA11.",
+            "KOOOOON32222111",
+            "KKKOOKK33222111",
+            "KKKKKKKK3222211",
+            "KKKKKKKKJ222211",
+            "KKKK3IIJE222211",
+            "GGHG22222222221",
+            "HHH222222222222",
+            "FF2222222222222",
+            "222222222222222",
+        ];
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut w = GridWorld::flat();
+            w.ground = 59;
+            let start = BlockPos::new(0, 65, 0);
+            let at = |x: i32, y, z: i32| start.offset(x * dx - z * dz, y, x * dz + z * dx);
+            for (z, row) in rows.iter().enumerate() {
+                for (x, t) in row.bytes().enumerate() {
+                    if t == b'.' {
+                        continue;
+                    }
+                    let (floor, n) = if t.is_ascii_digit() {
+                        (i32::from(t - b'0') - 4, 0)
+                    } else {
+                        let code = i32::from(t - b'A');
+                        (code / 4 - 3, code % 4 + 1)
+                    };
+                    for y in -6..=floor {
+                        let material = match (n, y) {
+                            (0, y) if y == floor => "grass_block",
+                            (0, _) => "dirt",
+                            (_, y) if y > floor - n => "sand",
+                            _ => "sandstone",
+                        };
+                        w.set(at(x as i32 - 7, y, z as i32 - 7), material);
+                    }
+                }
+            }
+            let mut s = Sim::new(w.clone(), start.bottom_center()).snapshot();
+            let mut recent = VecDeque::from([(start, s.tick)]);
+            assert!(!wood_tread(&w, start, false));
+            let moves = ridge_route(&s, &w, 16., &recent).unwrap();
+            assert!(
+                moves
+                    .iter()
+                    .all(|m| retain_timber_step(&s, &w, m) && !m.sprint)
+            );
+            let end = moves.last().unwrap().to;
+            assert!(horizontal_dist_sqr(start, end) > 4);
+            recent.push_back((end, s.tick));
+            if let Some(next) = ridge_route(&s, &w, 16., &recent) {
+                assert!(horizontal_dist_sqr(end, next.last().unwrap().to) > 4);
+            }
+            // A shoulder undercut invalidates the whole first move, even
+            // when its own destination still stands on safe ground.
+            for id in ["air", "water", "lava", "gravel"] {
+                let mut changed = w.clone();
+                changed.set(at(-1, -4, 0), id);
+                assert!(!retain_timber_step(&s, &changed, &moves[0]));
+                assert!(ridge_route(&s, &changed, 16., &recent).is_none());
+            }
+            s.hurt_time = 1;
+            assert!(!retain_timber_step(&s, &w, &moves[0]));
         }
     }
 

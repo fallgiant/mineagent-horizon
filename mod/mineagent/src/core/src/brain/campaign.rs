@@ -1149,7 +1149,10 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "surface_forage"))
+                || if c.last.s("strategy") == Some("leave_timber_pocket") {
+                    self.nav.moves.iter().skip(self.nav.index).take(2)
+                        .any(|m| !forage_exit::retain_timber_step(s, w, m))
+                } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "surface_forage"))
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
@@ -3533,7 +3536,7 @@ impl Brain {
         {
             c.remember_surface(origin, s.tick);
             let wood_only = fresh_scout && stage.b("explore") != Some(false)
-                && ids.iter().any(|id| id.ends_with("_log"))
+                && !ids.is_empty()
                 && ids.iter().all(|id| id.ends_with("_log") || id.ends_with("_stem"));
             let downhill = wood_only && strategy == "change_bearing"
                 && highland_timber(w, origin, &c.surface_surveys);
