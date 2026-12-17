@@ -580,7 +580,16 @@ fn adjacent_log(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
 
 impl Boat {
     pub(crate) fn needs_reserve(&self) -> bool {
+        // After an observed hull loss the next stretch of timber may
+        // end long before the first treeless coast. The caller still
+        // checks fresh solo permissions, journey length and stock, and
+        // reserve_log only accepts a reachable natural log.
         self.refusals >= 3 && self.outcome == "supply_unavailable"
+            || self.outcome == "landed"
+                && self.recovery.permitted
+                && self.recovery.gone
+                && self.recovery.clicks > 0
+                && matches!(self.recovery.status, Some("timed_out" | "missed_drop"))
     }
 
     pub(crate) fn note_reserve(&mut self) {
@@ -2669,6 +2678,28 @@ mod tests {
             "game.get_state"
         );
         assert_eq!(b.item, "poplar_boat");
+    }
+
+    #[test]
+    fn a_confirmed_lost_hull_opens_the_local_reserve_before_the_next_coast() {
+        let (mut b, mut s, mut w) = offshore_fixture();
+        let tree = s.feet().offset(2, 0, 0);
+        w.set(tree, "birch_log");
+        w.set(tree.up(), "birch_leaves");
+        assert!(!b.needs_reserve());
+        s.tick += RECOVERY_TICKS + 1;
+        b.tick(&s, &w).unwrap();
+        assert_eq!(b.refusals, 0);
+        assert!(b.needs_reserve());
+        assert!(reserve_log(&s, &w).is_some());
+        let name = b.item.clone();
+        s.inventory[0] = Some(Item::new(&name, 1));
+        assert!(reserve_log(&s, &w).is_none());
+        b.recovery.status = Some("collected");
+        assert!(!b.needs_reserve());
+        b.recovery.status = Some("timed_out");
+        b.recovery.gone = false;
+        assert!(!b.needs_reserve());
     }
 
     #[test]
