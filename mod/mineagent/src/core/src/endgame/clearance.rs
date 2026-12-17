@@ -548,6 +548,34 @@ impl Endgame {
         if cut.approach.is_none() && !sealed(w, cut.from) {
             return None;
         }
+        // A portal has no walking collision, but its thin outline catches
+        // picks from the middle of the aperture. Shift only toward the
+        // verified wall, never the open side. The retained stair is a full
+        // block, so it physically stops us before our body leaves obsidian.
+        if cut.canopy.is_some()
+            && matches!(s.crosshair,Some(Crosshair::Block{pos,..})
+            if pos.x==cut.from.x && pos.z==cut.from.z && w.block(pos).is_some_and(|b|b.id=="nether_portal"))
+        {
+            let dx = cut.wall.x - cut.from.x;
+            let dz = cut.wall.z - cut.from.z;
+            let offset = s.pos.sub(cut.from.bottom_center());
+            let progress = offset.x * f64::from(dx) + offset.z * f64::from(dz);
+            let drift = offset.x * f64::from(dz) - offset.z * f64::from(dx);
+            if progress < 0.16
+                && drift.abs() <= 0.199
+                && dx.abs() + dz.abs() == 1
+                && aperture(w, cut.from)
+                && stable(w, cut.wall)
+            {
+                input.sneak = true;
+                input.forward = 1.;
+                input.yaw =
+                    Some(crate::geom::look_angles(cut.from.center(), cut.wall.down().center()).0);
+                input.pitch = Some(0.);
+                state.active = Some(cut);
+                return Some(input);
+            }
+        }
         let hit = crate::interact::exposed_hit(w, s.eye(), p)?;
         let (yaw, pitch) = crate::geom::look_angles(s.eye(), hit);
         input.yaw = Some(yaw);
@@ -786,6 +814,36 @@ mod tests {
             assert_eq!(args.i("y"), Some(exit.y as i64));
             assert_eq!(args.b("allowBreak"), Some(false));
             assert!(e.clearance.landing.is_none());
+        }
+    }
+
+    #[test]
+    fn portal_outline_blocks_the_pick_until_a_supported_crouch_toward_the_stair() {
+        for (dx, dz) in DIRS {
+            let (mut e, mut s, mut w, a, side, wall, _) = overhang(dx, dz);
+            s.pos = side.bottom_center();
+            e.clearance.probe(&s);
+            s.crosshair = Some(Crosshair::Block {
+                pos: side.up(),
+                face: [-dx, 0, -dz],
+            });
+            let step = e.clearance_tick(&s, &w, &a).unwrap();
+            assert!(step.sneak && step.forward == 1. && !step.jump && !step.attack_hold);
+            assert_eq!(
+                step.yaw,
+                Some(crate::geom::look_angles(side.center(), wall.down().center()).0)
+            );
+            s.pos.x += f64::from(dx) * 0.19;
+            s.pos.z += f64::from(dz) * 0.19;
+            let aim = e.clearance_tick(&s, &w, &a).unwrap();
+            assert!(!aim.moving() && !aim.attack_hold);
+            s.crosshair = Some(Crosshair::Block {
+                pos: wall.up(),
+                face: [-dx, 0, -dz],
+            });
+            assert!(e.clearance_tick(&s, &w, &a).unwrap().attack_hold);
+            w.set(wall.down(), "air");
+            assert!(e.clearance_tick(&s, &w, &a).is_none());
         }
     }
 
