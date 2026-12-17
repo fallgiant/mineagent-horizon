@@ -13,15 +13,17 @@ def trace(case):
 
     add("campaign_started")
     birds = {7: "a", 8: "b"} if case == "flock" else {9: "c"}
-    count = 3 if case == "flock" else 1
-    if case == "flock":
+    count = {"flock": 3, "packed": 2}.get(case, 1)
+    if case in ("flock", "packed"):
         for index, bird in enumerate(birds, 1):
             add("mission_ended", next=dict(batchChicken=index))
             add("combat_technique", attack=True, targetId=bird)
     load = dict(cursor=len(events), raw=count)
-    add("mission_step_started", tool=lab.field.CRAFT, arguments=dict(item="minecraft:furnace", count=1))
+    if case in ("flock", "blocked"):
+        add("mission_step_started", tool=lab.field.CRAFT, arguments=dict(item="minecraft:furnace", count=1))
     add("mission_step_started", tool=lab.field.SMELT, arguments=dict(
-        input=lab.RAW, output=lab.COOKED, count=count, privateFurnace=True, cleanupAfter=True))
+        input=lab.RAW, output=lab.COOKED, count=count, privateFurnace=True, cleanupAfter=True,
+        fuel="minecraft:oak_planks"))
     add("furnace_completed", requestedOutput=count, collectedOutput=count, input=lab.RAW,
         output=lab.COOKED, phase="cleaned", placedByHelper=True, ownedStations=[])
     return case, birds, events, load
@@ -29,10 +31,81 @@ def trace(case):
 
 class PoultryProof(unittest.TestCase):
     def test_funded_batch_and_control(self):
-        for case, expected in [("flock", 3), ("blocked", 1)]:
+        for case, expected in [("flock", 3), ("blocked", 1), ("packed", 2), ("scarce", 1)]:
             result = lab.verify(*trace(case))
             self.assertEqual(result["cooked"], expected)
             self.assertEqual(result["kills"], expected-1)
+
+    def test_packed_requires_two_inputs_before_single_load(self):
+        for change in ("one", "single", "late", "no_attack", "no_pickup", "missing", "fuel", "craft", "retry"):
+            with self.subTest(change=change):
+                args = trace("packed")
+                events, load = args[2:]
+                if change == "one":
+                    events[-2]["data"]["arguments"]["count"] = 1
+                    events[-1]["data"].update(requestedOutput=1, collectedOutput=1)
+                elif change == "single":
+                    events[-1]["data"]["collectedOutput"] = 1
+                elif change == "late":
+                    load["cursor"] = events[-2]["id"]
+                elif change == "no_attack":
+                    events[2]["data"]["attack"] = False
+                elif change == "no_pickup":
+                    load["raw"] = 1
+                elif change == "missing":
+                    load.clear()
+                elif change == "fuel":
+                    events[-2]["data"]["arguments"]["fuel"] = "minecraft:coal"
+                elif change == "craft":
+                    events.insert(3, trace("blocked")[2][1])
+                elif change == "retry":
+                    events.insert(2, events[1])
+                with self.assertRaises(RuntimeError):
+                    lab.verify(*args)
+
+    def test_scarce_rejects_any_batch_or_attack(self):
+        self.assertEqual(lab.kit("packed"), dict(lab.kit("scarce"), oak_planks=3))
+        self.assertEqual(lab.kit("scarce")["oak_planks"], 1)
+        for event in trace("packed")[2][1:3]:
+            args = trace("scarce")
+            args[2].insert(1, event)
+            with self.assertRaises(RuntimeError):
+                lab.verify(*args)
+
+    def test_packed_server_receipts_after_cancellation(self):
+        for case, n in (("packed", 2), ("scarce", 1)):
+            _, birds, events, load = trace(case)
+            calls = []
+            def call(tool, **kw):
+                calls.append(tool)
+                if tool == "agent.campaign_start":
+                    self.assertEqual(kw, lab.GOAL)
+                    return dict(active=True)
+                if tool == "agent.campaign_status":
+                    return dict(active=True, creativeSeen=False, respawns=0)
+                if tool == "game.get_state":
+                    return dict(cursor=load["cursor"], inventory=[dict(item=lab.RAW, count=n)])
+                if tool == "agent.wait":
+                    return dict(events=events, epoch="trial", truncated=False)
+                self.assertEqual(tool, "agent.campaign_cancel")
+                return dict(active=False)
+
+            def after(*args):
+                self.assertEqual(calls[-1], "agent.campaign_cancel")
+
+            with patch.object(lab, "setup", return_value=birds), patch.object(lab, "audit") as audit,                  patch.object(lab.mq, "ctl", return_value=dict(last=0)), patch.object(lab, "emit"),                  patch.object(lab.mq, "call", side_effect=call), patch.object(lab.time, "sleep"),                  patch.object(lab.field_lab, "session"), patch.object(lab, "verify_control") as survivor,                  patch.object(lab.field, "server_items", side_effect=after) as items,                  patch.object(lab, "require_test", side_effect=after) as score,                  patch.object(lab, "sample", side_effect=[dict(cursor=0, tick=1), dict(cursor=len(events), tick=9)]):
+                result = lab.trial(None, "trial", lambda: False, case)
+                self.assertIsNone(result["furnaceCraft"])
+                self.assertEqual(result["cooked"], n)
+                self.assertEqual(audit.call_count, 2)
+                self.assertEqual(survivor.called, case == "scarce")
+                for key, count in (("pb_drops", n-1), ("pb_kills", n-1), ("pb_place", 1),
+                                   ("pb_break", 1), ("pb_craft", 0)):
+                    score.assert_any_call(f"if score @s {key} matches {count}")
+                items.assert_any_call("cooked_chicken", n)
+                items.assert_any_call("chicken", 0)
+                items.assert_any_call("oak_planks", n-1)
+                items.assert_any_call("furnace", 1)
 
     def test_reject_unrelated_bird_missing_pickup_or_duplicates(self):
         for change in ("target", "repeat", "handoff", "late", "partial", "unseen"):

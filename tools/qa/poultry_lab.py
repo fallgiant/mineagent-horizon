@@ -2,7 +2,9 @@
 
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 300 -- python3 -B -u tools/qa/poultry_lab.py VERSION --case flock
-Repeat with --case blocked. Only a successful shutdown verdict counts.
+Repeat with --case blocked, packed, or scarce. The last two reproduce the
+Series 19 carried furnace with three or one available oak plank.
+Only a successful shutdown verdict counts.
 """
 import argparse
 import json
@@ -26,6 +28,17 @@ from stair_escape_lab import run as disposable
 # detour must beat a ready craft, without relying on an incidental quarry.
 KIT = dict(stone_pickaxe=1, crafting_table=1, stone_axe=1, birch_log=4,
            birch_planks=1, stick=2, chicken=1, cobblestone=8)
+KILLS = dict(flock=2, blocked=0, packed=1, scarce=0)
+PACKED = ("packed", "scarce")
+
+
+def kit(case):
+    if case not in PACKED:
+        return KIT.copy()
+    return dict(stone_pickaxe=1, crafting_table=1, stone_axe=1, furnace=1,
+                chicken=1, oak_planks=3 if case == "packed" else 1)
+
+
 GOAL = dict(goal="credits", freshWorld=True, fastStart=True, surveyLakes=True,
             allowBreak=True, allowPlace=True, autoRespawn=False, seconds=150)
 STATS = dict(pb_kills="minecraft.killed:minecraft.chicken",
@@ -42,8 +55,10 @@ def setup(proc, epoch, case):
     field.cmd("gamerule minecraft:spawn_mobs false")
     field.cmd("difficulty normal")
     require_test(f"unless entity @e[type=!minecraft:player,{PEN}]")
-    field.supply(**KIT)
-    for item, count in KIT.items():
+    supplies = kit(case)
+    field.supply(**supplies)
+    field.server_items("cooked_chicken", 0)
+    for item, count in supplies.items():
         field.server_items(item, count)
     for name, stat in STATS.items():
         field.cmd(f"scoreboard objectives add {name} {stat}")
@@ -56,6 +71,9 @@ def setup(proc, epoch, case):
         field.cmd(f"fill {X+4} {Y} {Z-1} {X+6} {Y} {Z+1} air")
         field.expect((X+3, Y, Z), "glass")
         offsets = [(5, 0)]
+    elif case in PACKED:
+        # Same reachable, unrestrained adult in both fuel conditions.
+        offsets = [(2, 0)]
     else:
         offsets = [(3, -1), (4, 2)]
     for x, z in offsets:
@@ -63,10 +81,10 @@ def setup(proc, epoch, case):
     field.ticks(4)
     state = mq.call("game.get_state")
     birds = {e["id"]: e["uuid"] for e in state["entities"] if e["type"] == RAW
-             and e["health"] == 4 and e["distance"] <= 12 and e["uuid"] and not e["hostile"]}
+             and e["health"] == 4 and e["distance"] <= (5 if case in PACKED else 12) and e["uuid"] and not e["hostile"]}
     check(state["block"] == [X, Y, Z] and state["health"] == state["food"] == 20
           and len(birds) == len(offsets), ("Invalid start", birds))
-    emit("fixture", case=case, epoch=epoch, kit=KIT, birds=birds, goal=GOAL)
+    emit("fixture", case=case, epoch=epoch, kit=supplies, birds=birds, goal=GOAL)
     return birds
 
 
@@ -86,7 +104,7 @@ def extend(events, epoch, cursor, until):
 
 
 def verify(case, birds, events, load):
-    kills = 2 if case == "flock" else 0
+    kills = KILLS[case]
     count = 1 + kills
     types = [e["type"] for e in events]
     check(types.count("campaign_started") == 1 and not any(t.endswith("_failed") or t in
@@ -100,7 +118,10 @@ def verify(case, birds, events, load):
             if n is not None:
                 decisions.append((e["id"], n))
         if t == "combat_technique" and d.get("attack"):
-            check(d["targetId"] in birds and not crafts, "Unrelated or late attack")
+            check(d["targetId"] in birds and not crafts and not smelts, "Unrelated or late attack")
+            if case in PACKED:
+                check(load and decisions and decisions[0][0] < e["id"] <= load["cursor"],
+                      "Missing batch decision or late attack")
             attacks.add(d["targetId"])
         if t == "mission_step_started":
             a = d.get("arguments", {})
@@ -110,19 +131,24 @@ def verify(case, birds, events, load):
             if d.get("tool") == field.SMELT:
                 check(a["input"] == RAW and a["output"] == COOKED and a["count"] == count
                       and a["cleanupAfter"] and a["privateFurnace"], ("Wrong load", a))
+                if case in PACKED:
+                    check(a.get("fuel") == "minecraft:oak_planks", "Unexpected fuel")
                 smelts.append(e["id"])
         if t == "furnace_completed":
             check(d["requestedOutput"] == d["collectedOutput"] == count and d["input"] == RAW
                   and d["output"] == COOKED and d["phase"] == "cleaned" and d["placedByHelper"]
                   and d["ownedStations"] == [] and not d.get("failure"), ("Incomplete cook", d))
             done.append(e["id"])
-    check(len(crafts) == len(smelts) == len(done) == 1 and crafts[0] < smelts[0] < done[0],
-          "Expected one furnace craft and one cleaned cook")
+    check(len(smelts) == len(done) == 1 and smelts[0] < done[0], "Expected one cleaned cook")
+    if case in PACKED:
+        check(not crafts and len(decisions) == kills, "Repeated hunt or replacement furnace")
+    else:
+        check(len(crafts) == 1 and crafts[0] < smelts[0], "Expected one furnace craft before cooking")
     check(load and load["raw"] == count and load["cursor"] < smelts[0]
           and (not decisions or decisions[-1][0] <= load["cursor"]), "Missing raw load before cooking")
     check(len(attacks) == kills and sorted(set(n for _, n in decisions)) == list(range(1, count))
-          and all(i < crafts[0] for i, _ in decisions), ("Missing pre-furnace hunt proof", attacks, decisions))
-    return dict(kills=kills, cooked=count, decisions=decisions, load=load, furnaceCraft=crafts[0],
+          and all(i < (crafts or smelts)[0] for i, _ in decisions), ("Missing pre-furnace hunt proof", attacks, decisions))
+    return dict(kills=kills, cooked=count, decisions=decisions, load=load, furnaceCraft=crafts[0] if crafts else None,
                 smelt=smelts[0], cleaned=done[0])
 
 
@@ -140,15 +166,20 @@ def trial(proc, epoch, cancelled, case):
     check(mq.call("agent.campaign_start", **GOAL)["active"] is True, "Campaign refused")
     deadline = time.monotonic() + 145
     load = None
+    if case == "scarce":
+        # The only permitted input is the single server-verified starting
+        # item. An immediate cook may start before the first poll.
+        load = dict(raw=1, tick=first["tick"], cursor=first["cursor"])
+        emit("load", **load)
     while time.monotonic() < deadline:
-        time.sleep(.2)
+        time.sleep(.03 if case in PACKED else .2)
         row = sample(proc, epoch, cancelled)
         status = mq.call("agent.campaign_status")
         check(status["active"] and not status["creativeSeen"] and not status["respawns"], "Stopped early")
         if load is None:
             state = mq.call("game.get_state", entities=False)
             raw = sum(i["count"] for i in state["inventory"] if i["item"] == RAW)
-            if raw == (3 if case == "flock" else 1):
+            if raw == 1 + KILLS[case]:
                 load = dict(raw=raw, tick=row["tick"], cursor=state["cursor"])
                 emit("load", **load)
         audit(cursors)
@@ -163,13 +194,18 @@ def trial(proc, epoch, cancelled, case):
     proof = verify(case, birds, events, load)
     for name in STATS:
         expected = proof["kills"] if name in ("pb_kills", "pb_drops") else 1
+        if name == "pb_craft" and case in PACKED:
+            expected = 0
         require_test(f"if score @s {name} matches {expected}")
     field.server_items("chicken", 0)
     field.server_items("cooked_chicken", proof["cooked"])
     field.server_items("furnace", 1)
     field.server_items("crafting_table", 1)
+    if case in PACKED:
+        field.server_items("oak_planks", 1 if case == "packed" else 0)
     if case == "blocked":
         field.expect((X+3, Y, Z), "glass")
+    if case in ("blocked", "scarce"):
         verify_control()
     return dict(case=case, ticks=row["tick"]-first["tick"], **proof)
 
@@ -178,7 +214,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
-    parser.add_argument("--case", choices=["flock", "blocked"], required=True)
+    parser.add_argument("--case", choices=tuple(KILLS), required=True)
     args = parser.parse_args()
     interrupted = False
 
