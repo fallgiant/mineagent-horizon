@@ -223,13 +223,18 @@ pub(super) fn shaft_landing(
 // Permit only a short, placement-only climb on a verified solid foundation.
 // No loose floor is ever accepted by the general shaft or mining policies.
 fn gravel_base(w: &dyn BlockView, origin: BlockPos) -> bool {
+    gravel_base_on(w, origin, false)
+}
+
+fn gravel_base_on(w: &dyn BlockView, origin: BlockPos, ore_floor: bool) -> bool {
     let mut floor = origin.down();
     for _ in 0..=8 {
         let Some(b) = w.block(floor) else {
             return false;
         };
         if b.id != "gravel" {
-            return floor != origin.down() && stable(&b) && soil_or_rock(&b.id);
+            return floor != origin.down() && stable(&b) && (soil_or_rock(&b.id)
+                || ore_floor && matches!(b.id.as_str(), "coal_ore" | "copper_ore" | "iron_ore"));
         }
         if !b.full()
             || !b.standable()
@@ -386,6 +391,80 @@ pub(super) fn retain_gravel_walk(s:&Snapshot,w:&dyn BlockView,m:&Move)->bool{
             m.breaks==[head] && gravel_base(w,m.from) && roof(s,w,head)
                 && w.block(m.to.down()).is_some_and(|b|stable(&b)&& (soil_or_rock(&b.id)||b.id=="furnace"))
         }
+}
+
+// A low gravel lip can hide a shallow, already dug gallery. Permit a
+// short dip only when we can walk back up onto solid terrain at the
+// original height. Never authorize mining on the buried ore supports.
+fn gallery_tread(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    clear(w,p) && clear(w,p.up()) && safe_ring(w,p) && safe_ring(w,p.up())
+        && w.block(p.down()).is_some_and(|b| if b.id=="gravel" {
+            gravel_base_on(w,p,true)
+        } else { stable(&b) && soil_or_rock(&b.id) })
+        && !super::return_path::exposed(s,w,p)
+        && !s.entities.iter().any(|e| e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+            && e.pos.distance_sqr(p.center()) < 36.)
+}
+
+fn gallery_step(s: &Snapshot, w: &dyn BlockView, from: BlockPos, to: BlockPos) -> Option<Move> {
+    if from.x.abs_diff(to.x)+from.z.abs_diff(to.z)!=1 || !gallery_tread(s,w,to) {return None;}
+    // The lower tread needs clearance both for the jump and when
+    // traversing the same edge in reverse.
+    let (kind, extra) = match to.y-from.y {
+        0 => (MoveKind::Traverse,0.),
+        -1 if clear(w,to.up().up()) && safe_ring(w,to.up().up()) =>
+            (MoveKind::Descend,cost::fall_ticks(1.)),
+        1 if clear(w,from.up().up()) && safe_ring(w,from.up().up()) =>
+            (MoveKind::Ascend,cost::jump_one_block()),
+        _ => return None,
+    };
+    Some(Move{from,to,kind,cost:cost::WALK_ONE_BLOCK+extra,breaks:vec![],place:None,sprint:false})
+}
+
+pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView) -> Option<Vec<Move>> {
+    use std::collections::{BTreeMap, VecDeque};
+    let start=s.feet();
+    if !quiet_gravel(s) || !ready(s,w) || !gravel_base_on(w,start,true)
+        || !gallery_tread(s,w,start) {return None;}
+    let mut queue=VecDeque::from([(start,0)]);
+    let mut prev=BTreeMap::<BlockPos,Move>::new();
+    for _ in 0..24 {
+        let (from,n)=queue.pop_front()?;
+        let low=from.y<start.y;
+        for dy in [if low {1} else {-1},0] {
+            for (x,z) in SIDES {
+                let to=from.offset(x,dy,z);
+                if to==start || prev.contains_key(&to) || !clear(w,to) {continue;}
+                // Stay on the gravel lip before dipping. The lower lane
+                // and its exit must have independent, solid supports.
+                if !w.block(to.down()).is_some_and(|b| (b.id=="gravel")==(!low && dy==0)) {continue;}
+                let Some(m)=gallery_step(s,w,from,to) else {continue};
+                prev.insert(to,m);
+                if dy==1 {
+                    let mut path=Vec::new();
+                    let mut p=to;
+                    while p!=start {
+                        let step=prev.remove(&p)?;
+                        p=step.from;
+                        path.push(step);
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                if n<4 {queue.push_back((to,n+1));}
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn retain_gallery(s:&Snapshot,w:&dyn BlockView,moves:&[Move])->bool {
+    quiet_gravel(s) && (2..=5).contains(&moves.len())
+        && gravel_base_on(w,moves[0].from,true) && gallery_tread(s,w,moves[0].from)
+        && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none() && !m.sprint
+            && w.block(m.to.down()).is_some_and(|b| (b.id=="gravel")==
+                (m.kind==MoveKind::Traverse && m.to.y==moves[0].from.y))
+            && gallery_step(s,w,m.from,m.to).is_some_and(|step|step.kind==m.kind))
 }
 
 pub(super) fn gravel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
@@ -1104,6 +1183,64 @@ mod tests {
         }
         assert_eq!(nav.replans, 0, "{}", nav.status());
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn low_gravel_gallery_rejoins_the_open_mine_on_all_bearings() {
+        for (dx,dz) in SIDES {
+            let mut sim=rig(59);
+            let mut s=sim.snapshot();
+            s.integrated=true;
+            let start=s.feet();
+            let at=|side,y,along|start.offset(side*dz+along*dx,y,along*dz-side*dx);
+            // Captured iron pocket. The first stack is on coal, the
+            // second on diorite. The west lane dips onto andesite with
+            // two open treads before it rises to the existing shaft.
+            let w=&mut sim.world;
+            for (side,along,base,rock,gravel,top) in [
+                (0,0,-4,"coal_ore",3,1),
+                (0,1,-3,"diorite",2,1),
+                (1,1,-2,"andesite",0,2),
+                (2,1,-2,"andesite",0,3),
+                (3,1,-1,"andesite",0,5),
+            ] {
+                w.set(at(side,base,along),rock);
+                for y in base+1..=base+gravel {w.set(at(side,y,along),"gravel");}
+                for y in base+gravel+1..=top {w.set(at(side,y,along),"air");}
+            }
+            w.set(at(1,0,0),"air");
+            w.set(at(1,-1,0),"gravel");
+            w.set(at(1,-2,0),"gravel");
+            w.set(at(2,-1,0),"air");
+            w.set(at(2,-2,0),"air");
+            assert!(!gravel_base(w,start));
+            let path=gravel_gallery(&s,w).unwrap();
+            assert_eq!(path.iter().map(|m|m.to).collect::<Vec<_>>(),
+                [at(0,0,1),at(1,-1,1),at(2,-1,1),at(3,0,1)]);
+            for step in &path {
+                let mut at_tread=s.clone();
+                at_tread.pos=step.to.bottom_center();
+                assert!(retain_gallery(&at_tread,w,&path));
+                assert!(gallery_step(&s,w,step.to,step.from).is_some());
+            }
+            for (p,id) in [
+                (at(0,-4,0),"air"),(at(0,-3,1),"sand"),(at(0,1,1),"stone"),
+                (at(1,1,1),"stone"),(at(1,-2,1),"water"),(at(2,0,1),"lava"),
+                (at(2,1,1),"stone"),(at(3,-1,1),"gravel"),(at(3,1,1),"stone"),
+                (at(2,0,2),"lava"),
+            ] {
+                let mut changed=w.clone();
+                changed.set(p,id);
+                assert!(!retain_gallery(&s,&changed,&path),"{p:?} {id}");
+                assert!(gravel_gallery(&s,&changed).is_none(),"{p:?} {id}");
+            }
+            let mut danger=s.clone();
+            danger.entities.push(crate::snapshot::EntityInfo{
+                alive:true,hostile:true,pos:at(3,0,1).center(),..Default::default()
+            });
+            assert!(!retain_gallery(&danger,w,&path));
+            assert!(gravel_gallery(&danger,w).is_none());
+        }
     }
 
     #[test]

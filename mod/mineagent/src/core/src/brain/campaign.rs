@@ -1182,6 +1182,8 @@ impl Brain {
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if c.last.s("strategy")==Some("rejoin_gravel_gallery") {
+                    !vertical::retain_gallery(s,w,&self.nav.moves)
                 } else if c.last.b("gravelWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         !vertical::retain_gravel_walk(s,w,m))
@@ -3248,6 +3250,15 @@ impl Brain {
             goal=Goal::Block(moves.last().unwrap().to);
             surface_walk=Some(moves);
             strategy="leave_bank_pocket";
+        } else if (food_search || next.s("kind")==Some("scout") && ids.iter().any(|id|id.ends_with("_ore")))
+            && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && self.extra.settings.max_fall>=1
+            && (origin.y<48 || buried(w,origin))
+            && let Some(moves)=vertical::gravel_gallery(s,w)
+        {
+            goal=Goal::Block(moves.last().unwrap().to);
+            surface_walk=Some(moves);
+            strategy="rejoin_gravel_gallery";
         } else if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
             && stage.b("explore")!=Some(false) && (origin.y<48 || buried(w,origin))
             && let Some(mut moves)=vertical::gravel_walk(s,w,allow_break)
@@ -4078,7 +4089,7 @@ impl Brain {
                 allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
