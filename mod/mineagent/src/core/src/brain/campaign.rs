@@ -1198,6 +1198,16 @@ impl Brain {
             c.lava_survey.finish(arrived.then(|| s.feet()));
         }
         c.endgame.observe(s, w);
+        if c.phase == "endgame" && c.last.s("action") == Some("combat.start_entity")
+            && self.combat.guard.is_none() && !self.combat.paused
+            && let Some(order) = self.combat.order.as_ref()
+            && !order.continuous && order.request_id.is_none()
+            && let crate::combat::TargetSpec::Entity(id) = &order.target
+            && c.endgame.release_blaze(s, w, id)
+        {
+            self.combat.stop(true, "blaze_left_deck");
+            c.next = s.millis;
+        }
         let stage = &c.stages[c.index];
         let rest_enabled = c.shelter && stage.s("goal") == Some("credits")
             && stage.b("freshWorld") == Some(true)

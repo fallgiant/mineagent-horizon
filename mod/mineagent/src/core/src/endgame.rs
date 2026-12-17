@@ -977,6 +977,7 @@ pub struct Endgame {
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
+    next_cage_probe: u64,
     nether_coverage: fortress::Coverage,
     cliff: fortress::egress::Egress,
     cliff_enabled: bool,
@@ -2511,6 +2512,7 @@ impl Endgame {
         }
         if !s.in_world || s.dead || s.dimension.trim_start_matches("minecraft:") != "the_nether" {
             self.blaze_farm = None;
+            self.next_cage_probe = 0;
         }
         self.cycle.observe(s, w);
         if let Some(lower) = self.cliff.landed(s, w) {
@@ -2841,7 +2843,9 @@ impl Endgame {
             && s.entity_by_uuid(&old.uuid)
                 .is_some_and(|e| e.alive && e.health != Some(0.))
         {
-            self.cooldown = Some((old.uuid, s.tick.saturating_add(600)));
+            let delay = if kind == "blaze" && self.blaze_farm.as_ref()
+                .is_some_and(|farm| farm.released(&old.uuid)) { 60 } else { 600 };
+            self.cooldown = Some((old.uuid, s.tick.saturating_add(delay)));
         }
         let skip = self
             .cooldown
@@ -2863,7 +2867,8 @@ impl Endgame {
                         && e.health.is_none_or(|hp| hp > 0.)
                         && safe_chase(s, w, e)
                 })
-                .min_by_key(|e| e.pos.block().dist_sqr(s.feet()))
+                .min_by_key(|e| (kind == "blaze" && fortress::farm::drop_risk(s, w, e.pos),
+                    e.pos.block().dist_sqr(s.feet())))
                 .map(|e| e.uuid.as_str())
         } else {
             None
@@ -2887,6 +2892,10 @@ impl Endgame {
         {
             self.visit(p);
             return Some(step);
+        }
+        if kind == "blaze" && self.blaze_farm.is_none() && s.tick >= self.next_cage_probe {
+            self.next_cage_probe = s.tick.saturating_add(40);
+            self.blaze_farm = fortress::farm::Farm::sighted(s, w, skip);
         }
         if kind == "blaze"
             && let Some(farm) = self.blaze_farm.as_mut()
