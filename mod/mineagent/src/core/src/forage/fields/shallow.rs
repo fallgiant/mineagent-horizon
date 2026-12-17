@@ -138,6 +138,60 @@ impl Forage {
             })
     }
 
+    // The gather rejects a falling support below our feet. A change in
+    // elevation can expose its top from a stable lip or a side face under
+    // a solid roof. Prove both walks before spending a single terrain edit.
+    fn gravel_face_walk(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        sources: &[(i32, BlockPos)],
+    ) -> Option<(BlockPos, Vec<Move>)> {
+        let origin = s.feet();
+        let mut stands = Vec::new();
+        let mut targets = HashMap::new();
+        for &(_, p) in sources.iter().take(32) {
+            for (dx, dz) in SIDES {
+                for q in [p.offset(dx, 0, dz), p.offset(dx, 1, dz)] {
+                    if q == origin || self.avoided(q) || self.surveys.contains(&q)
+                        || targets.contains_key(&q) || !landing(s, w, q)
+                    {
+                        continue;
+                    }
+                    if q.y == p.y {
+                        let eye = q.bottom_center().add(s.eye().sub(s.pos));
+                        if !interact::exposed_hit(w, eye, p)
+                            .is_some_and(|hit| eye.distance(hit) <= s.block_reach)
+                        {
+                            continue;
+                        }
+                    } else if !cap_lip(s, w, p, q) {
+                        continue;
+                    }
+                    stands.push(Goal::Block(q));
+                    targets.insert(q, p);
+                }
+            }
+        }
+        if stands.is_empty() { return None; }
+        let mut ctx = dry_context(w);
+        ctx.allow_sprint = false;
+        let route = |from, goal: Goal| {
+            let plan = path::plan(&ctx, from, &goal, 128);
+            let end = plan.end()?;
+            (goal.is_in_goal(end) && plan.complete && plan.moves.len() <= 8
+                && plan.moves.iter().all(|m| m.place.is_none() && m.breaks.is_empty()
+                    && m.to.y.abs_diff(m.from.y) <= 1 && m.to.y.abs_diff(origin.y) <= 4
+                    && landing(s, w, m.to)
+                    && matches!(m.kind, MoveKind::Traverse | MoveKind::Diagonal
+                        | MoveKind::Ascend | MoveKind::Descend)))
+                .then_some((end, plan.moves))
+        };
+        let (end, moves) = route(origin, Goal::Any(stands))?;
+        route(end, Goal::Block(origin))?;
+        Some((*targets.get(&end)?, moves))
+    }
+
     // Approach on level ground or issue ONE checked cut. Recompute from
     // observed terrain at the next handoff, including the final gather.
     pub(crate) fn shallow_gravel(
@@ -284,6 +338,10 @@ impl Forage {
         if let Some((_, p, q)) = shortest {
             self.issue_leg(f, q)?;
             return Some((p, walks.remove(&q)?));
+        }
+        if let Some((target, moves)) = self.gravel_face_walk(s, w, &sources) {
+            self.issue_leg(f, moves.last()?.to)?;
+            return Some((target, moves));
         }
         let mut best = None;
         for (depth, p) in sources {
@@ -451,6 +509,60 @@ mod tests {
                 assert_eq!(next.b("noTerrainEdits"), Some(true));
             }
         }
+    }
+
+    #[test]
+    fn hillside_walk_hands_an_exposed_stack_to_pinned_gather_before_excavating() {
+        for (dx, dz) in SIDES {
+            for roof in [false, true] {
+                let (mut s, mut w) = fixture();
+                s.block_reach = 4.5;
+                let f = s.feet();
+                let p = f.offset(dx * 5, -2, dz * 5);
+                let q = p.offset(-dx, i32::from(!roof), -dz);
+                for i in 2..5 {
+                    w.set(f.offset(dx * i, -1, dz * i), "air");
+                }
+                w.set(p, "gravel");
+                w.set(p.down(), "gravel");
+                if roof {
+                    w.set(q, "air");
+                } else {
+                    w.set(p.up(), "air");
+                }
+                let args = Json::obj().with("goal","resource").with("item","flint")
+                    .with("allowBreak",true).with("pinnedGather",true);
+                let events = EventStore::new("hillside".into());
+                let before = progression::plan(&s,&w,&events,&args);
+                assert_eq!(before.get("next").unwrap().s("kind"),Some("scout"),"{before}");
+                let (pin, moves) = Forage::default().shallow_gravel(&s,&w).unwrap();
+                assert_eq!(pin, p);
+                assert_eq!(moves.last().unwrap().to, q);
+                assert!(moves.iter().all(|m| m.place.is_none() && m.breaks.is_empty()));
+                assert!(moves.iter().any(|m| m.kind == MoveKind::Descend));
+                s.pos = q.bottom_center();
+                let after = progression::plan(&s,&w,&events,&args);
+                assert_eq!(after.get("next").unwrap().get("observedAt"),Some(&Json::from(p.arr())),"{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_visible_side_requires_a_real_return_walk_and_no_nearby_hazards() {
+        let (mut s, mut w) = fixture();
+        s.block_reach = 4.5;
+        let p = s.feet().offset(4,-2,0);
+        w.set(p,"gravel");
+        w.set(p.down(),"gravel");
+        let q = p.offset(-1,0,0);
+        w.set(q, "air");
+        w.set(q.up(), "air");
+        let f = Forage::default();
+        assert!(f.gravel_face_walk(&s,&w,&[(2,p)]).is_none());
+        w.set(q.offset(-1,1,0), "air");
+        assert!(f.gravel_face_walk(&s,&w,&[(2,p)]).is_some());
+        w.set(q.down(), "sand");
+        assert!(f.gravel_face_walk(&s,&w,&[(2,p)]).is_none());
     }
 
     #[test]

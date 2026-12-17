@@ -2766,7 +2766,9 @@ impl Brain {
             && let Some(last) = moves.last()
         {
             goal = Goal::Block(last.to);
-            if last.kind == crate::path::MoveKind::Descend {
+            // A dry hillside walk can also end in a descent. Only an
+            // actual single stair cut needs the terrain-edit controller.
+            if moves.len() == 1 && last.kind == crate::path::MoveKind::Descend && !last.breaks.is_empty() {
                 c.last.set("gravelStair",Json::obj().with("pos",p.arr()));
                 c.trail.observe(s,w,true);
                 if c.stair_exit.as_ref().is_none_or(|(dim,q)| dim != &s.dimension || q.y < origin.y) {
