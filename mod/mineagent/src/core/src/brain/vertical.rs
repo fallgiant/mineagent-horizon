@@ -170,6 +170,51 @@ pub(super) fn down(
     Some(moves)
 }
 
+// Rank at most four legal stair landings, in the caller's usual order.
+// Forecast only their pinned cuts. No future drops count as scaffolding.
+// The campaign commits the stair alone and reruns up() on the real landing.
+pub(super) fn shaft_landing(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    steps: &[Move],
+    exit: BlockPos,
+) -> Option<usize> {
+    let climb = exit.y - s.feet().y;
+    if !(6..=129).contains(&climb)
+        || inventory::throwaway_count(s) < (climb - 1) as u32
+        || !ready(s, w)
+    {
+        return None;
+    }
+    struct AfterStep<'a>(&'a dyn BlockView, &'a [BlockPos]);
+    impl BlockView for AfterStep<'_> {
+        fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+            if self.1.contains(&p) {
+                Some(BlockInfo::air())
+            } else {
+                self.0.block(p)
+            }
+        }
+        fn min_y(&self) -> i32 {
+            self.0.min_y()
+        }
+        fn max_y(&self) -> i32 {
+            self.0.max_y()
+        }
+    }
+    let mut arrival = s.clone();
+    steps.iter().take(4).position(|m| {
+        // A shortcut must not spend an ore vein, even where the normal
+        // emergency stair policy could legally harvest it.
+        if m.breaks.iter().any(|&p| w.block(p).is_none_or(|b| !soil_or_rock(&b.id))) {
+            return false;
+        }
+        arrival.pos = m.to.bottom_center();
+        let projected = AfterStep(w, &m.breaks);
+        up(&arrival, &projected, Some(exit)).is_some()
+    })
+}
+
 pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !ready(s, w)

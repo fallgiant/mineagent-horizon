@@ -3008,7 +3008,9 @@ impl Brain {
                 strategy = "shaft_up";
             } else if allow_break
                 && (exit.is_some() || origin.y < 48 || buried(w, origin))
-                && let Some(m) = upwards_step(s, w, c.heading, exit)
+                && let Some(m) = ranked_upwards_step(s, w, c.heading, exit,
+                    stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
+                    && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits")))
             {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
@@ -3858,6 +3860,11 @@ fn buried(w: &dyn BlockView, p: BlockPos) -> bool {
 // excavated space. Never cut support, mine through a build, release fluid,
 // or open an unstable roof in order to recover from a food search.
 fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<BlockPos>) -> Option<crate::path::Move> {
+    ranked_upwards_step(s, w, heading, exit, false)
+}
+
+fn ranked_upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<BlockPos>,
+                       prefer_shaft: bool) -> Option<crate::path::Move> {
     let origin = s.feet();
     if !s.on_ground || s.health < 6. || !footing(w, origin) {
         return None;
@@ -3886,24 +3893,30 @@ fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<Bloc
     ctx.neighbours(origin, &mut moves);
     let len = moves.len().max(1);
     moves.rotate_left(heading as usize % len);
-    moves
-        .into_iter()
-        .filter(|m| {
-            m.kind == crate::path::MoveKind::Ascend
-                && !return_path::exposed(s, w, m.to)
-                && m.place.is_none()
-                && w.block(m.to.down())
-                    .is_some_and(|b| (b.full() || b.id == "mud") && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
-                && !s
-                    .entities
-                    .iter()
-                    .any(|e| e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 36.)
-                && [m.from.up().up(), m.to.up(), m.to].iter().all(|&q| {
-                    w.block(q)
-                        .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
-                })
-        })
-        .min_by_key(|m| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to))))
+    moves.retain(|m| {
+        m.kind == crate::path::MoveKind::Ascend
+            && !return_path::exposed(s, w, m.to)
+            && m.place.is_none()
+            && w.block(m.to.down())
+                .is_some_and(|b| (b.full() || b.id == "mud") && b.standable() && !b.falls && b.fluid == crate::blocks::Fluid::None)
+            && !s
+                .entities
+                .iter()
+                .any(|e| e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 36.)
+            && [m.from.up().up(), m.to.up(), m.to].iter().all(|&q| {
+                w.block(q)
+                    .is_some_and(|b| !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None)
+            })
+    });
+    let rank = |m: &crate::path::Move| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to)));
+    if prefer_shaft && moves.len() > 1 && let Some(mouth) = exit {
+        moves.sort_by_key(rank);
+        if let Some(index) = vertical::shaft_landing(s, w, &moves, mouth) {
+            return Some(moves.remove(index));
+        }
+        return moves.into_iter().next();
+    }
+    moves.into_iter().min_by_key(rank)
 }
 
 // Under a dungeon floor or aquifer the next rising cut may be unsafe.
@@ -6474,6 +6487,50 @@ mod tests {
             }
         }
         assert_eq!(sim.snapshot().feet(), s.feet(), "{:?} {}", sim.pos, b.nav.status());
+    }
+
+    #[test]
+    fn rise_to_a_clear_adjacent_shaft_instead_of_spiralling_below_ore() {
+        // Series 19. The original mouth is diagonally above this position.
+        // The two nearest risers lead under copper or coal, while the
+        // opposite dry column reaches the same level under a tree canopy.
+        let p = BlockPos::new(-369,-4,917);
+        let mouth = BlockPos::new(-370,73,918);
+        let mut w = GridWorld::flat();
+        w.ground = 73;
+        w.set(p,"air");
+        w.set(p.up(),"air");
+        w.set(BlockPos::new(-369,48,917),"iron_ore");
+        w.set(BlockPos::new(-370,35,917),"copper_ore");
+        w.set(BlockPos::new(-369,59,918),"coal_ore");
+        w.set(BlockPos::new(-368,15,917),"gravel");
+        let lip = p.offset(0,1,-1);
+        w.set(BlockPos::new(lip.x,76,lip.z),"oak_leaves");
+        let mut sim = Sim::new(w,p.bottom_center());
+        sim.give(0,"diamond_pickaxe",1);
+        sim.give(1,"cobblestone",64);
+        sim.give(2,"cobblestone",64);
+        let s = sim.snapshot();
+        let exit = Some(mouth);
+        assert!(vertical::up(&s,&sim.world,exit).is_none());
+        let normal = upwards_step(&s,&sim.world,0,exit).unwrap();
+        assert_ne!(normal.to,lip);
+        let pick = |w: &GridWorld| ranked_upwards_step(&s,w,0,exit,true).unwrap();
+        let step = pick(&sim.world);
+        assert_eq!(step.to,lip);
+        for hazard in ["water","lava","gravel","iron_ore","chest"] {
+            let mut changed = sim.world.clone();
+            changed.set(BlockPos::new(lip.x,35,lip.z),hazard);
+            assert_eq!(pick(&changed).to,normal.to,"{hazard}");
+        }
+        let mut short = s.clone();
+        short.inventory[2] = None;
+        assert_eq!(ranked_upwards_step(&short,&sim.world,0,exit,true).unwrap().to,normal.to);
+        for q in step.breaks { sim.world.set(q,"air"); }
+        sim.pos = lip.bottom_center();
+        assert_eq!(vertical::up(&sim.snapshot(),&sim.world,exit).unwrap().len(),4);
+        sim.world.set(lip.offset(1,5,0),"water");
+        assert!(vertical::up(&sim.snapshot(),&sim.world,exit).is_none());
     }
 
     #[test]
