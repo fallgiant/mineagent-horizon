@@ -4351,7 +4351,8 @@ impl Brain {
                 let depth = if can_jump { self.extra.settings.max_fall.min(2) } else { 0 };
                 (tree_leg(s, w, &goal, moves, depth), true)
             }).or_else(|| survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, recent,
-                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill || pocket && origin.y >= 72))
+                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill || pocket && origin.y >= 72,
+                empty_timber && forage_exit::preserve_open(s, w, origin)))
             {
                 if conserve || !sprint || s.food <= 6 {
                     for step in &mut moves { step.sprint = false; }
@@ -5165,7 +5166,7 @@ fn survey_leg(
 // silently grant edit permissions or cross a hostile pocket.
 fn survey_walk(
     s: &Snapshot, w: &dyn BlockView, preferred: &Goal, bearing: f64, span: f64,
-    recent: &VecDeque<(BlockPos, u64)>, jump_depth: i32, downhill: bool,
+    recent: &VecDeque<(BlockPos, u64)>, jump_depth: i32, downhill: bool, stay_open: bool,
 ) -> Option<(Vec<crate::path::Move>, bool)> {
     if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
     let start = s.feet();
@@ -5180,7 +5181,8 @@ fn survey_walk(
             let (sin, cos) = (bearing + turn).sin_cos();
             let q = start.offset((cos * radius).round() as i32, 0, (sin * radius).round() as i32);
             if let Some(p) = (if downhill { -7 } else { -3 }..=5).rev().map(|y| q.offset(0, y, 0))
-                .find(|&p| crate::forage::safe(w, p) && !buried(w, p))
+                .find(|&p| crate::forage::safe(w, p) && !buried(w, p)
+                    && (!stay_open || !forage_exit::tall_roof(w, p)))
             {
                 // Reject the old endpoint even when a newly rounded bearing
                 // misses it by a few blocks. Ignore our current footprint
@@ -11662,6 +11664,38 @@ mod tests {
     }
 
     #[test]
+    fn blind_bootstrap_wont_choose_a_tall_cave_instead_of_open_timber_ground() {
+        for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (_, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 85.;
+            w.ground = 85;
+            let start = s.feet();
+            let at = |x,y,z| start.offset(x*dx-z*dz,y,x*dz+z*dx);
+            for x in -18..=18 {
+                for z in -18..=18 {
+                    if x > 0 { w.set(at(x,-1,z), "air"); }
+                    w.set(at(x,11,z), if x > 0 { "stone" } else { "spruce_leaves" });
+                }
+            }
+            assert!(forage_exit::preserve_open(&s, &w, start));
+            let target = at(16,-1,0);
+            let bearing = (dz as f64).atan2(dx as f64);
+            let survey = |goal, stay| survey_walk(&s,&w,&goal,bearing,16.,
+                &VecDeque::new(),0,true,stay).unwrap().0.last().unwrap().to;
+            let blind = Goal::Xz { x: target.x, z: target.z };
+            assert!(forage_exit::tall_roof(&w, survey(blind.clone(), false)));
+            assert!(!forage_exit::tall_roof(&w, survey(blind, true)));
+            assert_eq!(survey(Goal::Block(target),true),target);
+            let short = forage_exit::ridge_route(&s,&w,6.,&VecDeque::new()).unwrap();
+            assert!(!forage_exit::tall_roof(&w, short.last().unwrap().to));
+            assert!(short.iter().all(|m|m.place.is_none() && m.breaks.is_empty()));
+            s.pos = target.bottom_center();
+            assert!(!forage_exit::preserve_open(&s,&w,target));
+        }
+    }
+
+    #[test]
     fn frozen_wood_survey_prefers_lower_nearby_steps_but_never_a_cliff() {
         let (_, mut s, mut w) = fixture();
         s.pos.y = 145.;
@@ -11678,7 +11712,7 @@ mod tests {
         }
         let preferred = Goal::Xz { x:start.x+16, z:start.z };
         let survey = |downhill| survey_walk(&s,&w,&preferred,0.,16.,
-            &VecDeque::new(),0,downhill).unwrap().0;
+            &VecDeque::new(),0,downhill, false).unwrap().0;
         assert_eq!(survey(false).last().unwrap().to, start.offset(16,0,0));
         let path = survey(true);
         assert_eq!(path.last().unwrap().to.y, start.y-1);
@@ -11702,14 +11736,14 @@ mod tests {
             }
         }
         let goal = Goal::Block(start.offset(4, 0, 0));
-        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false).unwrap();
+        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false, false).unwrap();
         assert!(preferred && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
         for x in -1..=1 {
             for z in -1..=1 {
                 if x != 0 || z != 0 { w.set(start.offset(x, -3, z), "water"); }
             }
         }
-        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false).is_none());
+        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false, false).is_none());
     }
 
     #[test]
@@ -11730,7 +11764,7 @@ mod tests {
         // landing is a block or two away from the rounded radial sample.
         for offset in [0, 2] {
             let (moves, preferred) = survey_walk(&s, &w, &Goal::Xz { x: first.x, z: first.z },
-                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys, 0, false).unwrap();
+                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys, 0, false, false).unwrap();
             assert!(!preferred);
             assert!(moves.last().unwrap().to.dist_sqr(first) >= 100);
             assert!(moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
@@ -11758,7 +11792,7 @@ mod tests {
         assert!(nearest_tree(&s, &w, &["birch_log"]).is_none());
         let goal = Goal::GetTo(tree);
         for _ in 0..2 {
-            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new(), 0, false).unwrap();
+            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new(), 0, false, false).unwrap();
             assert!(preferred);
             assert!(moves.iter().all(|m| m.to.y >= s.feet().y - 3
                 && m.to.y >= m.from.y - 1 && m.breaks.is_empty() && m.place.is_none()));

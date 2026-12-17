@@ -247,6 +247,22 @@ pub(super) fn away_from(
     search(s, w, span, recent, false, true, Some(floor))
 }
 
+// A mountain cave may have more than seven blocks of clearance. Avoid
+// planning a blind timber survey into its interior when leaving open ground
+// on foot without a pick. Keep witnessed trees and actual cave exits usable.
+pub(super) fn tall_roof(w: &dyn BlockView, p: BlockPos) -> bool {
+    (8..=22).any(|dy| {
+        w.block(p.offset(0, dy, 0)).is_some_and(|b| super::soil_or_rock(&b.id)
+            || matches!(b.id.as_str(), "sandstone" | "red_sandstone" | "dripstone_block"))
+    })
+}
+
+pub(super) fn preserve_open(s: &Snapshot, w: &dyn BlockView, start: BlockPos) -> bool {
+    s.integrated && !s.creative
+        && !s.inventory.iter().take(36).flatten().any(|i| i.count > 0 && i.short().ends_with("_pickaxe"))
+        && !buried(w, start) && !tall_roof(w, start)
+}
+
 fn search(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -294,6 +310,7 @@ fn search(
     let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
     let mut seen = BTreeSet::from([start]);
     let mut best = None;
+    let stay_open = wood && preserve_open(s, w, start);
     let limit = span.clamp(2., if widen { 9. } else { 6. }) as usize;
     'search: while let Some((from, path)) = queue.pop_front() {
         if path.len() >= limit {
@@ -356,7 +373,9 @@ fn search(
                     };
                     let clearance = avoid.map_or(0, |p| horizontal_dist_sqr(p,to));
                     let rank = distance + novelty + vertical + clearance - leg.len() as i64;
-                    if best.as_ref().is_none_or(|(old, _)| rank > *old) {
+                    if best.as_ref().is_none_or(|(old, _)| rank > *old)
+                        && (!stay_open || !tall_roof(w, to))
+                    {
                         best = Some((rank, leg.clone()));
                     }
                 }
