@@ -55,14 +55,13 @@ fn seam(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     false
 }
 
-// A stack cannot support a normal walk, but progression can harvest
-// its top from a cardinal non-falling lip. Check the whole stack, the
-// one-step pickup and the jump back out, as well as the actual hit ray.
+// Approach from the side whether the exposed gravel is one layer or
+// several. seam proves support through every layer. After the cut the
+// drop is one step down with room for a dry jump back to the lip.
 pub(super) fn cap_lip(s: &Snapshot, w: &dyn BlockView, p: BlockPos, q: BlockPos) -> bool {
     if q.y != p.y + 1
         || q.dist_sqr(p) != 2
         || !landing(s, w, q)
-        || !w.block(p.down()).is_some_and(|b| b.id == "gravel")
         || !seam(s, w, p)
         || ![p.up(), p.up().up(), q.up().up()]
             .into_iter()
@@ -369,7 +368,7 @@ impl Forage {
         // The level flood already proved a reversible, unedited walk.
         let mut shortest = None;
         for &(depth, p) in &sources {
-            if depth != 1 || !w.block(p.down()).is_some_and(|b| b.id == "gravel") {
+            if depth != 1 {
                 continue;
             }
             for (dx, dz) in SIDES {
@@ -611,6 +610,38 @@ mod tests {
                     "{plan}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dry_single_layer_shore_reaches_a_pinned_drop_without_cutting_a_stair() {
+        for (dx,dz) in SIDES {
+            let (mut s,mut w) = fixture();
+            s.block_reach=4.5;
+            let p=s.feet().offset(5*dx,-1,5*dz);
+            let lip=p.offset(-dx,1,-dz);
+            w.set(p,"gravel");
+            w.set(p.down(),"stone");
+            w.set(p.offset(2*dx,0,2*dz),"water");
+            let (target,moves)=Forage::default().shallow_gravel(&s,&w).unwrap();
+            assert_eq!(target,p);
+            assert_eq!(moves.last().unwrap().to,lip);
+            assert!(moves.iter().all(|m|m.kind==MoveKind::Traverse && m.breaks.is_empty()
+                && m.place.is_none() && !m.sprint));
+            s.pos=lip.bottom_center();
+            let args=Json::obj().with("goal","resource").with("item","flint")
+                .with("allowBreak",true).with("pinnedGather",true);
+            let result=progression::plan(&s,&w,&EventStore::new("bank".into()),&args);
+            assert_eq!(result.get("next").unwrap().get("observedAt"),Some(&Json::from(p.arr())),"{result}");
+            for (cell,id) in [(p.up(),"water"),(p.down(),"sand"),(p.offset(dx,0,dz),"water"),
+                (lip.up().up(),"stone"),(p.down(),"air")] {
+                let mut bad=w.clone();
+                bad.set(cell,id);
+                assert!(!cap_lip(&s,&bad,p,lip),"{cell:?} {id}");
+            }
+            w.set(p,"air");
+            assert!(landing(&s,&w,p) && landing(&s,&w,lip));
+            assert!(w.block(p.up().up()).unwrap().is_air());
         }
     }
 
