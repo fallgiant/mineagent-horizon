@@ -4,6 +4,19 @@ from unittest.mock import patch
 import credits
 
 
+class LavaReceiptTests(unittest.TestCase):
+    def test_optional_trace_is_emitted_once_per_observed_scan_without_calls(self):
+        first = dict(sequence=1, tick=80, outcome="no_sampled_source", seeds=0)
+        second = dict(sequence=3, tick=101, outcome="no_bank", totals={"no_bank":2})
+        with patch.object(credits, "emit") as emit, patch.object(credits, "call") as call:
+            key = None
+            for trace in (None, {}, first, first, None, second):
+                key = credits.lava_receipt(dict(lavaSurvey=trace), key)
+            self.assertEqual(key, (101, 3))
+            self.assertEqual([args.kwargs["trace"] for args in emit.call_args_list],[first,second])
+            call.assert_not_called()
+
+
 class ForageTelemetryTests(unittest.TestCase):
     def test_missing_snapshot_is_not_empty(self):
         self.assertEqual(credits.forage_telemetry({}),

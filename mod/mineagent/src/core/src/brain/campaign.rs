@@ -634,6 +634,7 @@ impl Campaign {
             .with("dragonCycle", self.endgame.cycle_report())
             .with("stronghold", self.endgame.stronghold_report())
             .with("compactEdgeTrace", self.speedcast.edge_report())
+            .with("lavaSurvey", self.speedcast.lava_report())
             .with("boat", self.boat.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())
@@ -2958,7 +2959,7 @@ impl Brain {
                 strategy = "leave_bank_pocket";
             } else if seek_bank
                 && c.stationary_surveys < 2
-                && let Some(p) = crate::speedcast::Speedcast::mining_bank_for(s,w,
+                && let Some(p) = c.speedcast.survey_mining_bank(s,w,
                     fresh_scout && stage.s("goal") == Some("credits") && stage.b("fastStart") == Some(true)
                     && stage.b("allowPlace") != Some(false) && stage.b("speedcast") != Some(false)
                     && s.millis >= c.cast_after)

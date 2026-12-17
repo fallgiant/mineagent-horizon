@@ -37,6 +37,17 @@ def emit(event, **data):
                           instance=INSTANCE, **data), separators=(",", ":")), flush=True)
 
 
+def lava_receipt(campaign, previous):
+    """Pass through each observed native survey once. Older clients omit it."""
+    trace = campaign.get("lavaSurvey")
+    if isinstance(trace, dict) and trace.get("sequence") and trace.get("outcome"):
+        key = (trace.get("tick"), trace["sequence"])
+        if key != previous:
+            emit("lava_survey", trace=trace)
+        return key
+    return previous
+
+
 def forage_telemetry(observed):
     """Report observations only. Native prey checks also use size, taming and other hidden data."""
     inventory = observed.get("inventory")
@@ -483,6 +494,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     guard(name, epoch)
     previous = None
     last_cast = None
+    last_survey = None
     heartbeat = 0.0
     picks = PickTelemetry()
     deadline = time.monotonic()+seconds
@@ -508,6 +520,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             if receipt and receipt != last_cast:
                 emit("compact_cast", trace=cast)
             last_cast = receipt
+            last_survey = lava_receipt(campaign, last_survey)
             key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["player"]["health"],state["dimension"], campaign["active"], campaign["complete"])
             if key != previous or time.monotonic() >= heartbeat:
                 heartbeat = time.monotonic() + 10

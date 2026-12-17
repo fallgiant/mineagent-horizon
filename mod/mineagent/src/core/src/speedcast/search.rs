@@ -6,9 +6,13 @@ use crate::{
     path::{Goal, PathContext, plan},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
 };
+
+#[path = "search_report.rs"]
+mod search_report;
+use search_report::{Scan, Totals};
 
 const RADIUS: i32 = 32;
 const LIMIT: usize = 12_000;
@@ -35,6 +39,13 @@ struct Survey<'a> {
     world: &'a dyn BlockView,
     limit: usize,
     seen: RefCell<HashMap<BlockPos, Option<BlockInfo>>>,
+    denied: Cell<bool>,
+    missing: Cell<usize>,
+}
+impl<'a> Survey<'a> {
+    fn new(world: &'a dyn BlockView, limit: usize) -> Self {
+        Self { world, limit, seen: RefCell::default(), denied: Cell::new(false), missing: Cell::new(0) }
+    }
 }
 impl BlockView for Survey<'_> {
     fn block(&self, p: BlockPos) -> Option<BlockInfo> {
@@ -42,9 +53,11 @@ impl BlockView for Survey<'_> {
             return b.clone();
         }
         if self.seen.borrow().len() >= self.limit {
+            self.denied.set(true);
             return None;
         }
         let b = self.world.block(p);
+        if b.is_none() { self.missing.set(self.missing.get()+1); }
         self.seen.borrow_mut().insert(p, b.clone());
         b
     }
@@ -232,6 +245,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
 // Walk no more than 32 moves before checking line of sight and terrain again.
 #[derive(Default)]
 pub(super) struct Memory {
+    lava: Totals,
     sightings: VecDeque<Sighting>,
     glanced: Option<(BlockPos, u64)>,
     last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
@@ -434,7 +448,7 @@ impl Speedcast {
     // cast. No horizon sweep, ordinary mould, cooling or partial waypoint.
     // Departure validates both directions before pinning the dry walk.
     pub(crate) fn departure_rim(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
-        let mut w = Survey { world, limit: GLANCE_READS, seen: RefCell::default() };
+        let mut w = Survey::new(world, GLANCE_READS);
         let mut seeds = Vec::new();
         for r in [4i32, 8, 12, 16] {
             for (x, z) in DIR {
@@ -452,7 +466,7 @@ impl Speedcast {
         // Only a line-of-sight hit may pay for the bounded rim preview.
         w.limit = 2048;
         let mut probes = 2;
-        route(s, &w, Purpose::Departure, seeds, &VecDeque::new(), &mut probes).map(|r| r.0)
+        route(s, &w, Purpose::Departure, seeds, &VecDeque::new(), &mut probes, &mut Scan::default()).map(|r| r.0)
     }
 
     // A conventional obsidian survey already pays to locate nearby lava.
@@ -461,10 +475,23 @@ impl Speedcast {
     pub(crate) fn mining_bank_for(
         s: &Snapshot, world: &dyn BlockView, allow_compact: bool,
     ) -> Option<BlockPos> {
+        Self::survey_for(s, world, allow_compact, &mut Totals::default())
+    }
+
+    pub(crate) fn survey_mining_bank(&mut self, s: &Snapshot, w: &dyn BlockView, compact: bool) -> Option<BlockPos> {
+        Self::survey_for(s, w, compact, &mut self.survey.lava)
+    }
+
+    pub(crate) fn lava_report(&self) -> Json {
+        self.survey.lava.report()
+    }
+
+    fn survey_for(s: &Snapshot, world: &dyn BlockView, allow_compact: bool, log: &mut Totals) -> Option<BlockPos> {
+        let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open {
+            if !water { log.skip(s, "not_ready"); }
             return None;
         }
-        let water = s.count("water_bucket") == 0;
         if water && s.count("bucket") == 0 {
             return None;
         }
@@ -476,7 +503,7 @@ impl Speedcast {
         } else {
             Purpose::CoolEdge
         };
-        survey(s, world, &VecDeque::new(), purpose, None).map(|r| r.1)
+        survey(s, world, &VecDeque::new(), purpose, None, log).map(|r| r.1)
     }
 
     // Passive observations only at non-lake handoffs. At most 160 quick
@@ -494,11 +521,7 @@ impl Speedcast {
             return;
         }
         m.glanced = Some((origin, s.tick));
-        let w = &Survey {
-            world,
-            limit: GLANCE_READS,
-            seen: RefCell::new(HashMap::new()),
-        };
+        let w = &Survey::new(world, GLANCE_READS);
         for radius in [4, 8, 12, 16] {
             for side in (-radius..radius).step_by(4) {
                 for (a, b) in DIR {
@@ -543,16 +566,18 @@ impl Speedcast {
     }
 
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
+            if !water { self.survey.lava.skip(s, "not_ready"); }
             return None;
         }
-        let water = s.count("water_bucket") == 0;
         let memory = &mut self.survey;
         if let Some((from, tick, kind, previous)) = memory.last {
             if s.tick < tick {
                 *memory = Memory::default();
             } else if water == kind && from.dist_sqr(s.feet()) < 16 {
                 if s.tick - tick < 60 {
+                    if !water { memory.lava.skip(s, "throttled"); }
                     return None;
                 }
                 // A failed approach must not keep stealing all 18 scout legs.
@@ -578,7 +603,7 @@ impl Speedcast {
             && crate::progression::deep_meal::reserve(s) >= 8
             && igniter(s).is_some())
         .then_some(&memory.sightings);
-        let route = survey(s, w, &memory.failed, purpose, recalled);
+        let route = survey(s, w, &memory.failed, purpose, recalled, &mut memory.lava);
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
@@ -701,13 +726,11 @@ fn survey(
     failed: &VecDeque<(BlockPos, u64, bool)>,
     purpose: Purpose,
     recalled: Option<&VecDeque<Sighting>>,
+    log: &mut Totals,
 ) -> Option<(BlockPos, BlockPos)> {
     let water = purpose == Purpose::FillBucket;
-    let w = &Survey {
-        world,
-        limit: LIMIT,
-        seen: RefCell::new(HashMap::new()),
-    };
+    let w = &Survey::new(world, LIMIT);
+    let mut stats = Scan::default();
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let mut nearby = leads(s, w, water);
     // Share the ordinary scan budget, failed-bank exclusions and full dry
@@ -744,21 +767,28 @@ fn survey(
     if !water && nearby.is_empty() && w.seen.borrow().len() < LIMIT - 4000 {
         nearby = valley_infill(s, w);
     }
-    if let Some(route) = route(s, w, purpose, nearby, failed, &mut compact_probes) {
-        return (route.0 != s.feet()).then_some(route);
+    let mut result = route(s, w, purpose, nearby, failed, &mut compact_probes, &mut stats);
+    if result.is_none() {
+        if w.seen.borrow().len() > LIMIT - 4000 {
+            stats.horizon_cut = true;
+        } else {
+            stats.horizon = true;
+            let distant = horizon(s, w, purpose, &mut stats);
+            result = route(s, w, purpose, distant, failed, &mut compact_probes, &mut stats);
+        }
     }
-    if w.seen.borrow().len() > LIMIT - 4000 {
-        return None;
-    }
-    let distant = horizon(s, w, purpose);
-    route(s, w, purpose, distant, failed, &mut compact_probes).filter(|r| r.0 != s.feet())
+    stats.reads = w.seen.borrow().len();
+    stats.denied = w.denied.get();
+    stats.missing = w.missing.get();
+    log.finish(s, purpose, &stats, result);
+    result.filter(|r| r.0 != s.feet())
 }
 
 // Sweep square rings in every cardinal direction, leaving at least a
 // quarter of all reads for route validation. Source observations still
 // need a clear eye ray. At grazing angles only the back of a pool is
 // visible, so include its far edge among the candidate sight lines.
-fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
+fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, stats: &mut Scan) -> Vec<BlockPos> {
     let water = purpose == Purpose::FillBucket;
     // A three-wide pool between four-block grid lines can supply a whole
     // frame from its long bank. Keep the same read cap for both lava routes.
@@ -779,6 +809,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
             let side = side + stagger;
             for (a, b) in DIR {
                 if w.seen.borrow().len() >= LIMIT - 3000 {
+                    stats.horizon_cut = true;
                     return leads;
                 }
                 let dx = a * radius + b * side;
@@ -805,6 +836,7 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose) -> Vec<BlockPos> {
                     leads.push(edge);
                 }
                 if leads.len() >= 96 {
+                    stats.capped = true;
                     return leads;
                 }
             }
@@ -820,17 +852,22 @@ fn route(
     seeds: Vec<BlockPos>,
     failed: &VecDeque<(BlockPos, u64, bool)>,
     compact_probes: &mut usize,
+    stats: &mut Scan,
 ) -> Option<(BlockPos, BlockPos)> {
     let water = purpose == Purpose::FillBucket;
     let mut tried = HashSet::new();
     let mut banks: Vec<Bank> = vec![];
     let mut rims = Vec::new();
     let mut regions = 0;
+    stats.seeds += seeds.len();
+    stats.capped |= seeds.len() > 96;
     for seed in seeds.into_iter().take(96) {
-        if tried.contains(&seed) || !visible(s, w, seed) {
-            continue;
-        }
+        if tried.contains(&seed) { continue; }
+        let in_sight = visible(s, w, seed);
+        stats.seed(seed.dist_sqr(s.feet()), in_sight);
+        if !in_sight { continue; }
         if regions == 5 {
+            stats.capped = true;
             break;
         }
         let mut queue = VecDeque::from([seed]);
@@ -879,6 +916,9 @@ fn route(
                 candidates.push((cost, at, (a, b), cover));
             }
         }
+        stats.largest = stats.largest.max(size);
+        stats.capped |= size >= 96;
+        stats.banks += candidates.len();
         if !candidates.is_empty() && (purpose != Purpose::CastFrame || size >= 10) {
             regions += 1;
             // Try at least one bank per pool before more expensive alternate
@@ -937,14 +977,18 @@ fn route(
     // to that same rim counts. Recheck the actual cast after arrival.
     rims.sort_by_key(|r| r.0);
     for (_, at, back) in rims {
-        if *compact_probes == 0 { break; }
+        if *compact_probes == 0 { stats.capped = true; break; }
         *compact_probes -= 1;
+        stats.compact += 1;
         let mut arrival = s.clone();
         arrival.pos = back.bottom_center();
         if edge::hint(&arrival, w).is_some_and(|h| h.get("observedAt") == Some(&Json::from(at.arr())))
         {
             if purpose == Purpose::Departure { return Some((back, back)); }
+            stats.compact_valid += 1;
+            stats.routes += 1;
             if let Some(leg) = checked_leg(s, w, back, true) {
+                stats.reached += 1;
                 return Some((back, leg));
             }
         }
@@ -954,13 +998,19 @@ fn route(
     if banks.first().is_some_and(|v| v.1 == s.feet()) {
         return Some((s.feet(), s.feet()));
     }
+    let before = banks.len();
     banks.retain(|bank| {
         !failed
             .iter()
             .any(|(p, _, kind)| water == *kind && p.dist_sqr(bank.1) <= 100)
     });
+    stats.suppressed += before - banks.len();
+    stats.capped |= banks.len() > 6;
     banks.into_iter().take(6).find_map(|bank| {
+        stats.routes += 1;
         let leg = dry_route(s, w, bank.1)?;
+        stats.reached += 1;
+        stats.previews += 1;
         let mut arrival = s.clone();
         arrival.pos = bank.1.bottom_center();
         if purpose == Purpose::CastFrame {
@@ -1002,6 +1052,52 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn lava_outcomes_share_the_scan_and_keep_water_separate() {
+        let mut sim = prep();
+        let mut policy = Speedcast::default();
+        assert!(policy.lava_report().is_null());
+        let s = sim.snapshot();
+        let counted = Survey::new(&sim.world, LIMIT+1);
+        assert!(policy.approach_bank(&s, &counted).is_none());
+        let blank = policy.lava_report();
+        assert_eq!(blank.s("outcome"), Some("no_sampled_source"));
+        assert_eq!(blank.i("reads"), Some(counted.seen.borrow().len() as i64));
+        assert_eq!(blank.b("horizon"), Some(true));
+        assert!(policy.approach_bank(&s, &counted).is_none());
+        assert_eq!(policy.lava_report().s("outcome"), Some("throttled"));
+        sim.tick += 150;
+        pond(&mut sim.world, (1, 0), 60, "lava");
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_some());
+        let trace = policy.lava_report();
+        assert_eq!(trace.s("outcome"), Some("approach"));
+        assert_eq!(trace.i("sequence"), Some(3));
+        assert_eq!(trace.i("largestOpenPool"), Some(25));
+        assert!(trace.f("nearestVisible").unwrap() >= 60.);
+        assert_eq!(trace.get("totals").unwrap().i("no_sampled_source"), Some(1));
+        sim.give(1, "bucket", 1);
+        policy.survey_mining_bank(&sim.snapshot(), &sim.world, false);
+        assert_eq!(policy.lava_report(), trace);
+    }
+
+    #[test]
+    fn horizon_cut_and_denied_read_are_different_limits() {
+        let sim = prep();
+        let limited = Survey::new(&sim.world, 1);
+        let p = sim.snapshot().feet();
+        assert!(limited.block(p).is_some());
+        assert!(limited.block(p).is_some() && !limited.denied.get());
+        assert!(limited.block(p.up()).is_none() && limited.denied.get());
+        let mut high = sim.snapshot();
+        high.pos.y = 90.;
+        let mut policy = Speedcast::default();
+        assert!(policy.survey_mining_bank(&high, &sim.world, false).is_none());
+        let trace = policy.lava_report();
+        assert_eq!(trace.b("horizonBudgetStop"),Some(true));
+        assert_eq!(trace.b("readDenied"),Some(false));
+        assert!(trace.i("reads").unwrap() < LIMIT as i64);
+    }
+
     #[test]
     fn mining_bank_uses_a_shallow_edge_without_a_spare_bucket() {
         let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
@@ -1535,7 +1631,7 @@ mod tests {
             }
         }
         let s = sim.snapshot();
-        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::default() };
+        let world = Survey::new(&sim.world, LIMIT);
         assert!(leads(&s, &world, false).is_empty());
         let inner = world.seen.borrow().len();
         let seeds = valley_infill(&s, &world);
@@ -1561,7 +1657,7 @@ mod tests {
         sim.world.set(BlockPos::new(0, 84, 0), "stone");
         pond(&mut sim.world, (1, 0), 24, "lava");
         let s = sim.snapshot();
-        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::default() };
+        let world = Survey::new(&sim.world, LIMIT);
         assert!(leads(&s, &world, false).is_empty());
         let inner = world.seen.borrow().len();
         let seeds = valley_infill(&s, &world);
@@ -1575,12 +1671,12 @@ mod tests {
         let mut sim = prep();
         sim.pos.y = 90.;
         let s = sim.snapshot();
-        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::new(HashMap::new()) };
+        let world = Survey::new(&sim.world, LIMIT);
         assert!(leads(&s, &world, false).is_empty());
         let inner = world.seen.borrow().len();
         assert_eq!(inner, 797 * 9 + 80 * 9);
         assert!(inner <= LIMIT - 4000);
-        assert!(horizon(&s, &world, Purpose::CastFrame).is_empty());
+        assert!(horizon(&s, &world, Purpose::CastFrame, &mut Scan::default()).is_empty());
         let total = world.seen.borrow().len();
         assert!(total > inner && total <= LIMIT - 3000);
     }
@@ -1731,7 +1827,7 @@ mod tests {
         let rear = BlockPos::new(0, 64, 16);
         let probe = |seeds| {
             let mut remaining = 2;
-            let route = route(&s, &sim.world, Purpose::CastFrame, seeds, &VecDeque::new(), &mut remaining);
+            let route = route(&s, &sim.world, Purpose::CastFrame, seeds, &VecDeque::new(), &mut remaining, &mut Scan::default());
             (route, remaining)
         };
         assert_eq!(probe(vec![near]).1, 0, "a lone lake can still try its alternate face");
