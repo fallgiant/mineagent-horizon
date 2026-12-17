@@ -3309,6 +3309,19 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "leave_canopy";
+            } else if fresh_scout && c.stationary_surveys >= 2
+                && c.stone_loop == Some((origin, 1)) && stage.b("explore") != Some(false)
+                && self.nav_task.is_none() && self.mission.is_none() && !self.workshop.busy()
+                && w.block(origin.down()).is_some_and(|b| b.id.ends_with("_log"))
+                && let Some(m) = vertical::trunk(s, w)
+            {
+                // Workshop handoffs at the same feet exhaust the general
+                // canopy retry limit. On the first stone survey only, after
+                // dry walks fail, accept a freshly proven rooted trunk.
+                // The executor rechecks the whole column before each swing.
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "leave_canopy";
             } else if allow_break && stage.b("freshWorld") == Some(true)
                 && ids.iter().any(|id| id.ends_with("_log"))
                 && s.on_ground && !s.in_lava && !s.in_water && !s.on_fire
@@ -7885,6 +7898,57 @@ mod tests {
             w.set(s.feet().down().down(),"lava");
             b.campaign_tick(&s,&w);
             assert!(b.nav_task.is_none());
+        }
+    }
+
+    #[test]
+    fn stalled_workshop_does_not_spend_the_first_rooted_stone_exit() {
+        // S20: three upright logs remaining after taking the upper trunk,
+        // an enclosed two-layer crown and litter on the dry forest floor.
+        for case in ["rooted", "wet", "floating", "horizontal", "closed", "retry", "no_edits"] {
+            let (mut b,mut s,mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 67.;
+            let f = s.feet();
+            s.inventory[0] = Some(Item::new("wooden_pickaxe",1));
+            w.set(f.offset(0,-4,0), "dirt");
+            for dy in -3..= -1 { w.set(f.offset(0,dy,0), "oak_log[axis=y]"); }
+            for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                let side = f.offset(x,0,z);
+                w.set(side,"oak_leaves[distance=1,persistent=false,waterlogged=false]");
+                w.set(side.up(),"oak_leaves[distance=2,persistent=false,waterlogged=false]");
+                w.set(side.offset(0,-3,0), if case=="closed" { "stone" } else { "leaf_litter" });
+            }
+            match case {
+                "wet" => w.set(f.offset(1,-2,0),"water"),
+                "horizontal" => w.set(f.offset(0,-2,0),"oak_log[axis=x]"),
+                "floating" => w.set(f.offset(0,-4,0),"air"),
+                _ => {}
+            }
+            let stage=goal("credits").with("freshWorld",true).with("allowBreak",case!="no_edits");
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last=Json::obj();
+            c.last_survey=Some(f);
+            c.stationary_surveys=4;
+            if case=="retry" { c.stone_loop=Some((f,1)); }
+            let hint=Json::obj().with("kind","scout").with("lookFor",vec!["stone","cobblestone"]);
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            if case=="rooted" {
+                assert_eq!(c.last.s("strategy"),Some("leave_canopy"),"{}",c.last);
+                assert_eq!(b.nav.moves.len(),1);
+                let m=&b.nav.moves[0];
+                assert_eq!(m.kind,crate::path::MoveKind::Downward);
+                assert_eq!(m.breaks,vec![f.down()]);
+                assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+                w.set(f.offset(1,-2,0),"lava");
+                c.next=s.millis+500;
+                b.campaign=Some(c);
+                b.campaign_tick(&s,&w);
+                assert!(b.nav_task.is_none());
+            } else {
+                assert!(b.nav.moves.iter().all(|m| !m.breaks.contains(&f.down())), "{case}: {}", c.last);
+            }
         }
     }
 
