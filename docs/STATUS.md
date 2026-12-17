@@ -26,10 +26,15 @@ No three-win streak has been verified. The table uses first observed inventory a
 | 26 | 53.70 | 1429.86 | — | — | — | Over an hour elapsed with no obsidian |
 | 28 | 81.74 | 1460.33 | 1636.36 | 1730.46 | 1748.79 | 307 retries at a suspended Nether portal |
 | 29 | 122.91 | — | — | — | — | 96 retries above a flooded cave |
+| 30 | 92.77 | — | — | — | — | Stalled in the inventory screen after gathering iron |
 
-All three were stopped by the test coordinator and recorded as failures. Trial 28 reached the Nether on `e3f29839af80` with full iron armor, full health and no respawns. Its portal opened above a drop against a canopy of Nether wart blocks. Diagnostic continuations cannot contribute to the streak.
+All listed trials were stopped by the test coordinator and recorded as failures. Trial 28 reached the Nether on `e3f29839af80` with full iron armor, full health and no respawns. Its portal opened above a drop against a canopy of Nether wart blocks. Diagnostic continuations cannot contribute to the streak.
 
 ## December 17 replay evidence
+
+Trial 30 resumed on `1fa936a1f807` for an eight-minute diagnostic. Within ten seconds the bot ate, climbed the supported gravel and cut a return step. It reached the surface, collected wool, obtained water and made flint and steel before returning to mining. The replay timed out while crafting. Reloading closed the original screen, so this replay only verifies terrain recovery. The unattended inventory close is covered by a separate regression test.
+
+The supplied [fortress hunt](../tools/qa/fortress_hunt_lab.py) on `1fa936a1f807` reached a real spawner and recorded a kill on both rise (78.926 seconds) and bend (73.432 seconds). Minimum health was 17.5 in each trial. Neither kill dropped a rod.
 
 Two [precharged](results/dec17/canopy_gate6.jsonl) and [linked](results/dec17/canopy_gate7.jsonl) canopy trials on `b4ed85bc2f33` reproduced the floating portal obstruction from trial 28. Both reached the lower ledge after three confirmed cuts without damage, in 18.00 and 17.56 seconds. The precharged case first returned to the Overworld, waited outside the gate and crossed again. Both used supplied terrain and gear.
 
