@@ -76,6 +76,29 @@ fn both_policies_wait_for_extension_and_release_only_a_full_draw() {
 }
 
 #[test]
+fn funded_raised_route_preserves_towers_only_until_the_existing_deadline() {
+    for lab in [true, false] {
+        let (mut c, mut s, w, supplied) = late();
+        let stage = if lab {
+            supplied.with("suppliedElevatedCycle", true)
+        } else {
+            s.fleet_lab = false;
+            Json::obj().with("goal", "credits").with("freshWorld", true)
+        };
+        s.inventory[8] = Some(Item::new("cobblestone", 2));
+        for tick in [2501, 3650, 4859, 4900] {
+            s.tick = tick;
+            assert!(c.tick(&s, &w, &stage).is_none());
+            assert!(c.extended && !c.done && !c.hybrid.drawing());
+        }
+        s.tick = 4901;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("landing_timeout"));
+        assert_eq!(c.hybrid.report().i("attempts"), Some(0));
+    }
+}
+
+#[test]
 fn unsafe_unfunded_or_unknown_waits_do_not_start() {
     for case in [
         "cage", "missing", "cloud", "unknown", "low", "bow", "food", "hurt", "invalid", "moving",

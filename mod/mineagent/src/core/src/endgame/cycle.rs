@@ -1039,6 +1039,15 @@ impl Cycle {
     }
 
     fn hybrid_window(&self, s: &Snapshot) -> bool {
+        // A viable raised setup can finish before the first perch. Do not
+        // spend arrows on an intact tower while that landing is still in
+        // budget. No extension beyond the existing 4800-tick hard limit.
+        if self.lift_requested && self.lift.can_start() && s.health >= 17. && s.food >= 16
+            && s.count("cobblestone") >= 2
+            && s.inventory.iter().take(36).flatten().filter(|i| colored_bed(i)).take(5).count() == 5
+        {
+            return false;
+        }
         self.extended && self.arrived.is_some_and(|at|
             s.tick.checked_sub(at).is_some_and(|age| (2401..=4760).contains(&age)))
             && self.start.is_none() && self.descent.is_none() && !self.perched
