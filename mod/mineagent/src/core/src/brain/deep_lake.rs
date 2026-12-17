@@ -41,6 +41,7 @@ pub(super) struct Probe {
     relocations: u32,
     rejected: Vec<BlockPos>,
     last_valley: Option<BlockPos>,
+    departures: Vec<BlockPos>,
     mouth: Option<BlockPos>,
     flat: u32,
     done: bool,
@@ -256,6 +257,111 @@ impl Probe {
         Some(slot)
     }
 
+    // Surveys above a spent stair cannot fund a replacement. A generic
+    // frontier may follow the gallery for its entire length, then climb
+    // a ridge outside the return budget. Walk away from its projection
+    // before resuming surveys. These short prefixes earn no survey credit.
+    fn leave_seam(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Vec<Move>> {
+        use super::return_path::{dry_step, safe_heading};
+        let start = s.feet();
+        if !self.done
+            || start.y < 48
+            || self.departures.len() >= 10
+            || self.departures.contains(&start)
+            || !authorized(stage)
+            || stage.get("lakeSearchLegs").is_some()
+            || !deep_meal::equipped(s, 0)
+            || deep_meal::reserve(s) < 8
+            || s.using_item
+            || s.damage_taken > 0.
+        {
+            return None;
+        }
+        if !self
+            .columns
+            .iter()
+            .chain(&self.rejected)
+            .any(|&p| super::horizontal_dist_sqr(p, start) < NEW_MOUTH)
+            && !self.old_site(start, NEW_MOUTH)
+        {
+            return None;
+        }
+        // Compare the same set of columns for every candidate, including
+        // older galleries within reach of this eight-step fan.
+        let (bx, bz) = (start.x.div_euclid(48), start.z.div_euclid(48));
+        let mut nearby: Vec<_> = self.columns.iter().chain(&self.rejected).copied().collect();
+        for x in bx - 2..=bx + 2 {
+            for z in bz - 2..=bz + 2 {
+                if let Some(points) = self.retired_columns.get(&(x, z)) {
+                    nearby.extend_from_slice(points);
+                }
+            }
+        }
+        nearby.retain(|&p| super::horizontal_dist_sqr(start, p) <= 56 * 56);
+        let clearance = |p| {
+            nearby
+                .iter()
+                .map(|&q| super::horizontal_dist_sqr(p, q))
+                .min()
+        };
+        let initial = clearance(start)?;
+        if initial >= NEW_MOUTH || super::buried(w, start) || !super::return_path::safe(s, w, start)
+        {
+            return None;
+        }
+        let mut best = None;
+        let mut best_score = 0;
+        for (i, &axis) in AXES.iter().enumerate() {
+            for second in [axis, AXES[(i + 1) % 4]] {
+                let mut from = start;
+                let mut route = Vec::new();
+                for step in 0..8 {
+                    let (dx, dz) = if step % 2 == 0 { axis } else { second };
+                    let flat = from.offset(dx, 0, dz);
+                    let Some(m) = dry_step(s, w, from, flat, MoveKind::Traverse)
+                        .or_else(|| dry_step(s, w, from, flat.down(), MoveKind::Descend))
+                    else {
+                        break;
+                    };
+                    let to = m.to;
+                    let back = if to.y == from.y {
+                        MoveKind::Traverse
+                    } else {
+                        MoveKind::Ascend
+                    };
+                    if to.y < 48 || dry_step(s, w, to, from, back).is_none() {
+                        break;
+                    }
+                    route.push(m);
+                    from = to;
+                }
+                if route.len() < 4 || super::buried(w, from) {
+                    continue;
+                }
+                let far = clearance(from)?;
+                if far <= initial {
+                    continue;
+                }
+                // Reward escaping the exclusion radius first. Prefer a
+                // lower route where two bearings make comparable progress.
+                let gain = ((far as f64).sqrt() - (initial as f64).sqrt()).round() as i32;
+                if gain < 3 {
+                    continue;
+                }
+                let score = 32 * i32::from(far >= NEW_MOUTH) + gain + 2 * (start.y - from.y);
+                if score > best_score && safe_heading(s, w, &route) {
+                    best = Some(route);
+                    best_score = score;
+                }
+            }
+        }
+        if best.is_some() {
+            self.departures.push(start);
+            self.decision = "leave_spent_seam";
+        }
+        best
+    }
+
     // A high ridge would overrun the return trail before reaching the
     // target. Prefer a reversible, strictly lower landing over another
     // horizontal sweep. Keep the fan small and reject every unproved edge.
@@ -268,6 +374,9 @@ impl Probe {
         use super::return_path::dry_step;
         use std::collections::{BTreeSet, VecDeque};
         let start = s.feet();
+        if self.done {
+            return self.leave_seam(s, w, stage);
+        }
         if start.y <= MAX_MOUTH
             || self.last_valley == Some(start)
             || !self.surface_ready(s, stage)
@@ -457,6 +566,7 @@ impl Probe {
             .with("stairReturn", self.returned_to_stair)
             .with("relocations", self.relocations)
             .with("freshSurveys", self.fresh_banks.len())
+            .with("seamDepartures", self.departures.len())
             .with("unsafeOpenings", self.rejected.len())
     }
 
@@ -1578,6 +1688,79 @@ mod tests {
             }
             assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
         }
+    }
+
+    #[test]
+    fn spent_bank_leaves_the_gallery_downhill_before_surveying_again() {
+        for (dx, dz) in AXES {
+            let (mut s, mut w, mut p, stage) = surface(73);
+            p.done = true;
+            let f = s.feet();
+            p.columns = (0..40).map(|n| f.offset(-dz * n, -n, dx * n)).collect();
+            for n in 1..=8 {
+                for depth in 1..=(n + 1) / 2 {
+                    w.set(f.offset(dx * n, -depth, dz * n), "air");
+                }
+            }
+            let route = p.downhill(&s, &w, &stage).unwrap();
+            assert_eq!(route.last().unwrap().to, f.offset(8 * dx, -4, 8 * dz));
+            assert_eq!(p.decision, "leave_spent_seam");
+            assert!(
+                route
+                    .iter()
+                    .all(|m| m.breaks.is_empty() && m.place.is_none())
+            );
+            assert!(
+                p.downhill(&s, &w, &stage).is_none(),
+                "do not retry a stalled prefix"
+            );
+            for m in route.iter().rev() {
+                let kind = if m.from.y == m.to.y {
+                    MoveKind::Traverse
+                } else {
+                    MoveKind::Ascend
+                };
+                assert!(super::super::return_path::dry_step(&s, &w, m.to, m.from, kind).is_some());
+            }
+            s.pos = route.last().unwrap().to.bottom_center();
+            p.survey(&s, &w, &stage);
+            assert!(p.fresh_banks.is_empty() && p.done && !p.relocated());
+        }
+    }
+
+    #[test]
+    fn spent_bank_avoids_retired_corridors_and_never_rearms_itself() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        let f = s.feet();
+        p.done = true;
+        p.columns = vec![f];
+        // Going east would head back over another spent tunnel.
+        p.retired_columns.insert((0, 0), vec![f.offset(8, -50, 0)]);
+        for z in [-1, 1] {
+            for x in -1..=1 {
+                w.set(f.offset(x, 0, z), "stone");
+            }
+        }
+        let capped = stage.clone().with("lakeSearchLegs", 12);
+        assert!(p.downhill(&s, &w, &capped).is_none());
+        assert!(
+            p.downhill(&s, &w, &stage.clone().with("allowBreak", false))
+                .is_none()
+        );
+        s.inventory[3] = None;
+        assert!(p.downhill(&s, &w, &stage).is_none());
+        s.inventory[3] = s.inventory[2].clone();
+        w.set(f.offset(-3, 0, 0), "lava");
+        assert!(p.downhill(&s, &w, &stage).is_none());
+        w.set(f.offset(-3, 0, 0), "air");
+        for n in 1..=6 {
+            let route = p.downhill(&s, &w, &stage).unwrap();
+            let end = route.last().unwrap().to;
+            assert_eq!(end, f.offset(-8 * n, 0, 0));
+            s.pos = end.bottom_center();
+        }
+        assert!(p.downhill(&s, &w, &stage).is_none());
+        assert!(p.done && p.fresh_banks.is_empty() && !p.relocated());
     }
 
     #[test]
