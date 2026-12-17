@@ -12,6 +12,8 @@
 //! registry file `<instance>.json` beside it. The `mineagent-horizon` MCP server finds instances
 //! through those files.
 
+mod tick_cache;
+use tick_cache::TickCache;
 use mineagent_core::blocks::{classify, BlockInfo, BlockView};
 use mineagent_core::brain::Brain;
 use mineagent_core::geom::{BlockPos, Vec3};
@@ -219,6 +221,7 @@ struct State {
     /// Cells changed by client prediction, waiting for the server's acknowledgement.
     pending: HashMap<BlockPos, u64>,
     info_cache: RefCell<HashMap<BlockState, BlockInfo>>,
+    tick_cache: TickCache<BlockState>,
     /// Keys the mod holds down (released when the brain goes idle).
     held: HashMap<&'static str, bool>,
     // Last tick and lifetime high-water marks for each client-thread phase.
@@ -360,6 +363,7 @@ impl State {
             known: HashMap::new(),
             pending: HashMap::new(),
             info_cache: RefCell::new(HashMap::new()),
+            tick_cache: TickCache::default(),
             held: HashMap::new(),
             tick_us: [0; 3],
             peak_us: [0; 3],
@@ -413,16 +417,26 @@ struct HostWorld<'a> {
     host: &'a dyn ClientHost,
     level: Option<LevelRef>,
     cache: &'a RefCell<HashMap<BlockState, BlockInfo>>,
+    states: Option<&'a TickCache<BlockState>>,
+}
+
+impl HostWorld<'_> {
+    fn state(&self, p: BlockPos) -> Option<BlockState> {
+        let fetch = || self.level?.block_state(self.host, [p.x, p.y, p.z]);
+        match self.states {
+            Some(cache) => cache.read(p, fetch),
+            None => fetch(),
+        }
+    }
 }
 
 impl BlockView for HostWorld<'_> {
     fn state_string(&self, p:BlockPos) -> Option<String> {
-        let state=self.level?.block_state(self.host,[p.x,p.y,p.z])?;
+        let state = self.state(p)?;
         self.host.block_state_string(state)
     }
     fn block(&self, p: BlockPos) -> Option<BlockInfo> {
-        let level = self.level?;
-        let state = level.block_state(self.host, [p.x, p.y, p.z])?;
+        let state = self.state(p)?;
         if let Some(info) = self.cache.borrow().get(&state) {
             return Some(info.clone());
         }
@@ -679,7 +693,7 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
     // also accept resting vertical velocity with a collision box right under the feet.
     if !s.on_ground && s.vel.y <= 0.0 && s.vel.y > -0.1 {
         if let Some(level) = player.level(host) {
-            let world = HostWorld { host, level: Some(level), cache: &st.info_cache };
+            let world = HostWorld { host, level: Some(level), cache: &st.info_cache, states: None };
             for (dx, dz) in [(-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)] {
                 let below = Vec3::new(s.pos.x + dx, s.pos.y - 0.05, s.pos.z + dz).block();
                 if let Some(b) = world.block(below) {
@@ -1226,7 +1240,7 @@ impl Hooks for Mod {
             let level = host.local_player().and_then(|p| p.level(host));
             let brain_us;
             let controls = {
-                let world = HostWorld { host, level, cache: &st.info_cache };
+                let world = HostWorld { host, level, cache: &st.info_cache, states: None };
                 for line in s.chat.clone() {
                     st.brain.on_chat(&line, &world);
                 }
@@ -1284,6 +1298,10 @@ impl Hooks for Mod {
                     return;
                 }
                 let started = Instant::now();
+                // Only this synchronous planning pass is read-only. Keep the
+                // snapshot, prediction/ack scan, tools and input application
+                // outside its lifetime. A repeated tick number is a new pass.
+                let world = HostWorld { states: Some(st.tick_cache.begin()), ..world };
                 let controls = mineagent_core::path::with_tick_budget(Duration::from_millis(6),
                     || st.brain.tick(&s, &world));
                 brain_us = started.elapsed().as_micros() as u64;
