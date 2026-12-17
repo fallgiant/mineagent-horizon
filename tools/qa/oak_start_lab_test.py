@@ -11,7 +11,7 @@ def trace(contact):
     for i in range(11):
         # Synthetic smooth approach with enough elapsed ticks for each move.
         pos = tuple(a+(b-a)*i/10 for a,b in zip(lab.start(contact),lab.start(True)))
-        rows.append(dict(tick=i*20, pos=pos, items={}, day=1481, hp=20, food=20, wet=False, sleep=None))
+        rows.append(dict(tick=i*20, pos=pos, screen="playing", phase="gathering", job=None, items={}, day=1481, hp=20, food=20, wet=False, sleep=None))
     rows[-1]["items"] = {"oak_planks":4}
     pos = lab.at(4,0,0)
     gain = dict(item="minecraft:oak_planks", requestedGain=4, verifiedGain=4)
@@ -24,6 +24,61 @@ def trace(contact):
 
 
 class OakStart(unittest.TestCase):
+    def test_no_cancellation_during_an_open_followup_craft(self):
+        rows, events = trace(True)
+        for change in (dict(phase="crafting"), dict(job="job-8"), dict(screen="inventory")):
+            row = dict(rows[-1], **change)
+            self.assertFalse(lab.settled(row,events))
+        events.append(dict(type="mission_step_started", id=6, data=dict(tool="crafting.craft")))
+        self.assertFalse(lab.settled(rows[-1],events))
+        with self.assertRaisesRegex(RuntimeError, "Open craft"):
+            lab.verify(rows,events,True)
+
+    def test_pick_consumes_three_boards_only_with_a_full_receipt_chain(self):
+        rows, events = trace(False)
+        for h in (1,2):
+            p = lab.at(4,h,0)
+            events.append(dict(type="mission_step_started", id=len(events)+1,
+                               data=dict(tool="baritone.mine", observedAt=p)))
+            events.append(dict(type="block_mined",id=len(events)+1,data=dict(pos=p)))
+            events.append(dict(events[4],id=len(events)+1))
+        for name,n in (("crafting_table",1), ("stick",4), ("wooden_pickaxe",1)):
+            events.append(dict(type="mission_step_started",id=len(events)+1,
+                               data=dict(tool="crafting.craft")))
+            gain = dict(item="minecraft:"+name, requestedGain=n, verifiedGain=n)
+            events.append(dict(type="crafting_completed",id=len(events)+1,
+                               data=dict(completed=[gain],cleanupComplete=True)))
+        rows[-1]["items"] = dict(oak_planks=3, crafting_table=1, stick=2, wooden_pickaxe=1)
+        self.assertEqual(lab.verify(rows,events,False)["crafted"]["oak_planks"],12)
+        for item in rows[-1]["items"]:
+            rows[-1]["items"][item] -= 1
+            with self.assertRaises(RuntimeError):
+                lab.verify(rows,events,False)
+            rows[-1]["items"][item] += 1
+        events[-1]["data"]["cleanupComplete"] = False
+        with self.assertRaises(RuntimeError):
+            lab.verify(rows,events,False)
+
+    def test_inventory_observed_with_epoch_and_local_guards(self):
+        host = dict(screen="inventory", ticks=77, world=lab.field_lab.WORLD,
+                    dimension=lab.field_lab.lab.credits.OVERWORLD, gamemode="survival",
+                    player=dict(health=20))
+        server = dict(dimension=host["dimension"],address="local",players=["CourseQA2"],name="CourseQA2")
+        bridge = dict(player="CourseQA2",instance=lab.field_lab.NAME,inWorld=True,epoch="e")
+        with patch.object(lab.field_lab.lab,"owns_control",return_value=True), \
+             patch.object(lab.mq,"ctl",side_effect=lambda k,**kw: host if k=="state" else dict(server=server)), \
+             patch.object(lab.mq,"call",return_value=bridge):
+            self.assertEqual(lab.observe(None,"e",lambda:False),(77,"inventory"))
+            with self.assertRaises(RuntimeError):
+                lab.observe(None,"other",lambda:False)
+            server["players"].append("Guest")
+            with self.assertRaises(RuntimeError):
+                lab.observe(None,"e",lambda:False)
+            server["players"].pop()
+            host["screen"]="pause"
+            with self.assertRaises(RuntimeError):
+                lab.observe(None,"e",lambda:False)
+
     def test_approach_excludes_external_crowns_without_changing_logged_crop(self):
         barrier=set()
         for a,b,state in lab.approach_screen():

@@ -31,7 +31,9 @@ Y = 72
 GOAL = dict(goal="credits", freshWorld=True, fastStart=True, autoRespawn=True, maxRespawns=3,
             autoShelter=True, discardSurplus=True, portalCamp=True, seconds=100)
 STATS = dict(os_hit="custom:minecraft.damage_taken", os_mine="mined:minecraft.oak_log",
-             os_pick="picked_up:minecraft.oak_log", os_board="crafted:minecraft.oak_planks")
+             os_pick="picked_up:minecraft.oak_log", os_board="crafted:minecraft.oak_planks",
+             os_table="crafted:minecraft.crafting_table", os_pickaxe="crafted:minecraft.wooden_pickaxe",
+             os_sticks="crafted:minecraft.stick")
 LEGEND = dict(zip("ABCDEFGHIJKLMNOPQ", [
     "andesite", "bush", "coal_ore", "dandelion", "dirt", "grass_block[snowy=false]", "gravel",
     *(f"oak_leaves[distance={i},persistent=false,waterlogged=false]" for i in range(1,4)),
@@ -156,6 +158,44 @@ def pauses(events):
             and e["data"].get("phase")=="prepare_rest"]
 
 
+def observe(proc, epoch, cancelled):
+    # Monitor open inventory screens as well as playing frames. Blocking
+    # until a menu closes can hide a whole craft and leave a gap in safety
+    # evidence. Preserve the disposable session and survival checks.
+    check(not cancelled() and field_lab.lab.owns_control(proc, field_lab.NAME), "Lost field client")
+    host = mq.ctl("state", instance=field_lab.NAME, timeout=5)
+    server = mq.ctl("status", instance=field_lab.NAME, timeout=5)["server"]
+    bridge = mq.call("mineagent.bridge_status", instance=field_lab.NAME, timeout=5)
+    check(host["screen"] in ("playing","inventory") and host["world"] == field_lab.WORLD
+          and host["dimension"] == server["dimension"] == field_lab.lab.credits.OVERWORLD
+          and server["address"] == "local" and server["players"] == ["CourseQA2"]
+          and server["name"] == bridge["player"] == "CourseQA2"
+          and bridge["instance"] == field_lab.NAME and bridge["inWorld"] is True
+          and epoch and bridge["epoch"] == epoch and host["gamemode"] == "survival"
+          and host["player"]["health"] > 0, "Lost oak survival session")
+    return host["ticks"], host["screen"]
+
+
+def settled(row, events):
+    # The next recipe may already have started when the observer sees
+    # six boards. Never cancel a live craft to preserve that count.
+    if row["screen"] != "playing" or row["job"] or row["phase"] == "crafting":
+        return False
+    last_order = last_receipt = 0
+    products = set()
+    for e in events:
+        if e["type"] == "mission_step_started" and e["data"].get("tool") == "crafting.craft":
+            last_order = e["id"]
+        if e["type"] == "crafting_completed" and e["data"]["cleanupComplete"]:
+            last_receipt = e["id"]
+            products.update(g["item"] for g in e["data"]["completed"])
+    items = row["items"]
+    return (last_receipt > last_order and "minecraft:oak_planks" in products
+            and (row["phase"] == "gathering" and items.get("oak_planks",0) >= 4
+                 or "minecraft:wooden_pickaxe" in products
+                 and items.get("wooden_pickaxe") == items.get("crafting_table") == 1))
+
+
 def verify(rows, events, contact):
     cells = fixture()
     check(rows and math.dist(rows[0]["pos"],start(contact))<.03 and not rows[0]["items"],
@@ -171,6 +211,7 @@ def verify(rows, events, contact):
     rest = pauses(events)
     check(len(rest)<=1, ("Repeated prepare_rest before boards", rest))
     logs, attempts, boards = [], Counter(), None
+    gains = Counter()
     for e in events:
         t,d = e["type"],e.get("data") or {}
         check(t not in ("world_left","player_died","damage_taken","player_hurt","disconnected"),
@@ -187,12 +228,29 @@ def verify(rows, events, contact):
             logs.append(p)
         if t == "crafting_completed":
             for g in d["completed"]:
+                item = g["item"].removeprefix("minecraft:")
+                check(item in ("oak_planks","crafting_table","stick","wooden_pickaxe")
+                      and g["verifiedGain"] == g["requestedGain"] > 0 and d["cleanupComplete"],
+                      ("Unaccounted recipe or incomplete cleanup",e))
+                gains[item] += g["verifiedGain"]
                 if g["item"]=="minecraft:oak_planks":
                     check(logs and g["verifiedGain"] == g["requestedGain"] >= 4 and d["cleanupComplete"],
                           "Missing gathered oak or plank receipt")
                     boards = e["id"]
-    check(boards and rows[-1]["items"].get("oak_planks",0)>=4, "No retained plank gain")
-    return dict(contact=contact, restHandoffs=rest, cutLogs=logs, plankReceipt=boards,
+    end = rows[-1]
+    check(settled(end, events), "Open craft or missing plank gain")
+    items = end["items"]
+    # Vanilla oak is the only wood in the verified harvest. If a pick
+    # consumed boards before the next sample, account for every board and
+    # independently verify each product against the server after stopping.
+    spent = 4*gains["crafting_table"] + 2*(gains["stick"]//4) + 3*gains["wooden_pickaxe"]
+    check(boards and gains["stick"]%4 == gains["oak_planks"]%4 == 0
+          and gains["oak_planks"] <= 4*len(logs)
+          and gains["oak_planks"] == items.get("oak_planks",0)+spent
+          and all(items.get(item,0) == gains[item] for item in ("wooden_pickaxe","crafting_table"))
+          and items.get("stick",0) >= gains["stick"] - 2*gains["wooden_pickaxe"],
+          ("Unbalanced oak receipts",gains,items))
+    return dict(contact=contact, restHandoffs=rest, cutLogs=logs, plankReceipt=boards, crafted=dict(gains),
                 ticks=rows[-1]["tick"]-rows[0]["tick"])
 
 
@@ -202,13 +260,14 @@ def trial(proc,epoch,cancelled,contact):
     rows, events = [], []
 
     def snapshot(active):
-        tick = playing_tick(proc, epoch, cancelled)
+        tick, screen = observe(proc, epoch, cancelled)
         state = mq.call("game.get_state",entities=False)
         status = mq.call("agent.campaign_status")
         check(status["active"] is active and state["instance"]==field_lab.NAME and not state["dead"]
               and not state["creative"] and (not active or
               not status["creativeSeen"] and status["respawns"]==0), "Lost survival campaign")
-        row = dict(tick=tick, pos=state["position"], hp=state["health"], food=state["food"],
+        row = dict(tick=tick, screen=screen, job=(status.get("mission") or {}).get("job"),
+                   pos=state["position"], hp=state["health"], food=state["food"],
                    day=status["dayTime"] if active else 0, wet=state["inWater"], sleep=status.get("sleepingHead"),
                    items=dict(stock(state)), phase=status.get("phase"),
                    strategy=(status.get("lastResult") or {}).get("strategy"),
@@ -223,12 +282,14 @@ def trial(proc,epoch,cancelled,contact):
     try:
         deadline = time.monotonic()+90
         while time.monotonic()<deadline:
+            previous = len(events)
             cursor = extend(events, epoch, cursor, snapshot(True))
+            for event in events[previous:]:
+                if event["type"] in ("block_mined", "crafting_completed"):
+                    emit("oak_receipt", record=event)
             audit(cursors)
             check(len(pauses(events))<=1, ("Repeated prepare_rest",pauses(events)))
-            if rows[-1]["items"].get("oak_planks",0)>=4 and any(
-                e["type"]=="crafting_completed" and any(g["item"]=="minecraft:oak_planks"
-                for g in e["data"]["completed"]) for e in events):
+            if settled(rows[-1], events):
                 break
             time.sleep(.05)
         else:
@@ -240,7 +301,10 @@ def trial(proc,epoch,cancelled,contact):
     proof = verify(rows,events,contact)
     for key,count in (("os_hit","0"),("os_mine","1.."),("os_pick","1.."),("os_board","4..")):
         require_test(f"if score @s {key} matches {count}")
-    field.server_items("oak_planks",rows[-1]["items"]["oak_planks"])
+    for stat, item in (("os_board","oak_planks"), ("os_table","crafting_table"),
+                       ("os_pickaxe","wooden_pickaxe"), ("os_sticks","stick")):
+        require_test(f"if score @s {stat} matches {proof['crafted'].get(item,0)}")
+        field.server_items(item, rows[-1]["items"].get(item,0))
     return proof
 
 
