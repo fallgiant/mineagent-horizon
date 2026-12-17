@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-bbd539a6efb0` with bridge SHA-256 `9d5b40d9632bd25c186172ac2a083de02a010f4036a89bb05d635a98accea6a3`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-f1ce8b689e07` with bridge SHA-256 `56d91ef4dafb05e292c77fd9f07e4db302b9153768cfacec1196045f3673d457`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -21,6 +21,9 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 These trials used supplied items or resumed worlds. None counts toward the fresh streak.
 
+* In the [supplied End trial](results/dragon/v158-supplied-zero-observed.jsonl), six beds dealt 213 damage before the first perch. The bot reached credits at 206.77 seconds with all ten crystals intact and no missed tracking intervals. The harness expected a switch to normal combat and stopped before inspecting the save. [Timing and audit details](dragon-timing.md) explain the limits of this result.
+* In a mixed Nether checkpoint the bot collected one pearl from an Enderman between three verified trades. The same piglin retained all 16 health. The trial took 804 server ticks. It tests the handoff between hunting and bartering.
+* The fourth stronghold gallery checkpoint reversed the blind staircase and observed seven open doorways. It stalled at a fountain and timed out after 360 seconds with all 12 eyes.
 * A Nether checkpoint recorded 128 trades, three pearls, five free slots and no damage over 850.70 seconds. The 12-eye objective failed.
 * A stronghold checkpoint passed the iron door at 66 seconds and stalled at a dead end after a spiral ascent. The End checkpoint on the same build placed a bed but lost position before detonation.
 * In the [return and triangulation trial](results/dec17/return-eye-v142.jsonl), the bot crossed back from the Nether in 7.60 seconds, crafted 14 eyes and kept 12 after two throws. It committed to the target at 42.55 seconds. After cancellation the independent location check matched both horizontal coordinates exactly. The trial ended before travel to the stronghold.
@@ -35,6 +38,10 @@ Replay either return trial with `python3 -B tools/qa/return_eye_lab.py --audit P
 World 36 stopped after 2,889 seconds with a full pack. A first replay discarded stone but another pickup filled its slot during the cooldown. The next build waits out the cooldown after a confirmed discard. On a second replay the bot kept the wool, started smelting at 6.42 seconds, cooked mutton and had two free slots by 40.95 seconds. The second replay continued the same save, so it verifies recovery from a full pack without proving the exact timing of the first pickup. A regression test covers the immediate refill.
 
 World 33 ended after 3,203 seconds with no empty slots. A skeleton at 10.21 blocks prevented safe sorting. On a diagnostic replay with build `ec9c2b34b659`, the bot evaded the skeleton, made space and resumed smelting by 29.83 seconds. The inventory showed two free slots, 192 cobblestone and the diamond pickaxe. This replay verifies recovery from the saved situation only.
+
+## December 18 fresh survival trials
+
+The qualifying streak is **0/3**. World 37 reached a diamond pickaxe, then spent 83 retries standing still on a snowy ridge. A replay descended from Y141 to Y124 and then cycled around a lower shelf. Worlds 38–40 ended after prolonged food searches. World 42 made 175 attempts without a single item in the first nine minutes. A replay found sheep and acacia farther inland and crafted a wooden pickaxe. It did not exercise an ocean crossing.
 
 ## December 17 fresh survival trials
 
