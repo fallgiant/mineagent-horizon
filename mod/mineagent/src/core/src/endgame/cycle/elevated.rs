@@ -17,6 +17,7 @@ pub(super) struct Lift {
     fire_replacements: u32,
     fire_picks: u32,
     wing_holds: u32,
+    early_sweep_use: bool,
     sweep_tick: Option<u64>,
     blocked_directions: Option<u32>,
     blocking_kind: Option<String>,
@@ -59,6 +60,7 @@ impl Lift {
             .with("fireReplacementAttempts", self.fire_replacements)
             .with("fireTopPicks", self.fire_picks)
             .with("wingHoldFrames", self.wing_holds)
+            .with("earlySweepUse", self.early_sweep_use)
             .with("blockedCapDirections", self.blocked_directions)
             .with("lastBlockingKind", self.blocking_kind.as_deref())
             .with("wingBraceFrames", self.braces)
@@ -188,6 +190,41 @@ impl Cycle {
         if far > 5.25 || a.y.min(b.y) < center.y + 1. { return false; }
         let power = 0.8 * (1. - (far + 0.45)/10.);
         if (power*power + power)*35. + 1. < hp as f64 + 2. { return false; }
+        Self::open_head_path(w, site, h)
+    }
+
+    // A low wing can dislodge us before the first close pass. The pinned
+    // dragon_contacts suppresses pushes while the boss is hurt. On the
+    // opening only, take an already visible, closing hit instead of waiting
+    // for a tighter angle when a descending wing threatens the stand.
+    fn sweep_pass(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        let Some((h,n)) = parts(s) else { return false; };
+        let center = site.head.center();
+        let closing = |p: &EntityInfo, range: f64| {
+            let now = p.pos.distance(center);
+            p.vel.y < 0. && p.vel.length() < 0.9 && now <= range
+                && p.pos.add(p.vel).distance(center) < now
+        };
+        if s.dragon_phase != Some(3) || !(0.9..=1.1).contains(&h.height)
+            || h.pos.add(h.vel).y < center.y + 1. || !closing(h,4.35) || !closing(n,3.8)
+        { return false; }
+        let threatened = [6,7].into_iter().any(|i| {
+            let Some(wing) = h.id.checked_add(i).and_then(|id| s.entity(id)) else { return false; };
+            if !wing.alive || wing.short_kind() != "ender_dragon" || !wing.vel.is_finite()
+                || !(3.99..=4.01).contains(&wing.width) || !(1.99..=2.01).contains(&wing.height)
+                || !(-0.4..-0.05).contains(&wing.vel.y)
+            { return false; }
+            let d = wing.pos.sub(s.pos);
+            // Four blocks below the 4x2 wing box, including player width.
+            d.x.abs() < 6.3 && d.z.abs() < 6.3 && d.y > 5.8 && d.y + wing.vel.y*12. <= 5.8
+        });
+        threatened && Self::open_head_path(w,site,h)
+    }
+
+    fn open_head_path(w: &dyn BlockView, site: Site, h: &EntityInfo) -> bool {
+        let a = h.pos;
+        let b = a.add(h.vel);
+        let center = site.head.center();
         // Every segment from the blast to either head box lies in this
         // small prism. Both verified halves disappear before the blast.
         let half = h.width * 0.5;
@@ -549,9 +586,12 @@ impl Cycle {
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
                 && matches!(s.dragon_phase, Some(3 | 5..=7))
-                && (close_pass(s, site) || self.finishing_pass(s,w,site))
                 && let Some((h, _)) = parts(s)
             {
+                if !close_pass(s, site) && !self.finishing_pass(s,w,site) {
+                    if self.uses != 0 || !Self::sweep_pass(s,w,site) { return Some(c); }
+                    self.lift.early_sweep_use = true;
+                }
                 self.uses += 1;
                 self.waiting = true;
                 self.use_tick = s.tick;

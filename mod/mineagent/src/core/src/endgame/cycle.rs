@@ -3250,6 +3250,37 @@ mod tests {
     }
 
     #[test]
+    fn a_descending_wing_can_advance_only_a_verified_opening_hit() {
+        for case in ["sweep","ascending","out_of_lane","outbound","blocked","followup","no_pick"] {
+            let (mut c, mut s, mut w, stage) = raised_placed();
+            // V140 tick 4741, north stand rotated to the east. The next
+            // sweep knocked the player off seven ticks after this sample.
+            let turn = |x:f64,y:f64,z:f64| Vec3::new(1.-z,y,x);
+            s.entities[0].pos = turn(2.56107,68.88598,-1.44891);
+            s.entities[0].vel = Vec3::new(-0.51449,-0.12037,0.61873);
+            s.entities[1].pos = turn(1.65428,69.01267,-1.04685);
+            s.entities[1].vel = Vec3::new(-0.41311,-0.12338,0.56198);
+            s.entities.push(EntityInfo {
+                id:s.entities[0].id+6, kind:"minecraft:ender_dragon".into(),
+                alive:true, width:4., height:2., pos:turn(-1.50911,71.09977,5.27824),
+                vel:Vec3::new(-0.11168,-0.11631,-0.211), ..Default::default()
+            });
+            match case {
+                "ascending" => s.entities.last_mut().unwrap().vel.y = 0.12,
+                "out_of_lane" => s.entities.last_mut().unwrap().pos.x -= 2.,
+                "outbound" => s.entities[0].vel.x *= -1.,
+                "blocked" => w.set(c.site.unwrap().head.up(), "end_stone"),
+                "followup" => { c.confirmed = 1; c.uses = 1; },
+                "no_pick" => s.crosshair = None,
+                _ => {}
+            }
+            let action = c.tick(&s,&w,&stage).unwrap();
+            assert_eq!(action.use_click,case=="sweep","{case}");
+            assert_eq!(c.lift.report().b("earlySweepUse"),Some(case=="sweep"));
+        }
+    }
+
+    #[test]
     fn last_bed_can_finish_a_wounded_dragon_only_on_a_clear_same_boss_pass() {
         for cause in ["clear", "stone", "stale", "healed", "fast", "airborne", "no_pick"] {
             let (mut c, mut s, mut w, stage) = raised_placed();
