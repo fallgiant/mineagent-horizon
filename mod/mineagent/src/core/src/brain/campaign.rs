@@ -2613,6 +2613,15 @@ impl Brain {
             .map(|id| id.trim_start_matches("minecraft:"))
             .collect();
         let allow_break = stage.b("allowBreak").unwrap_or(stage.s("goal") == Some("credits"));
+        // A wooden spare can fund the walk out but cannot mine iron. Once
+        // the iron planner spends its tier-specific climb reserve, retain
+        // that decision across higher treads where the budget shrinks.
+        if next.b("returnForHandles") == Some(true) && next.s("kind") == Some("scout")
+            && ids.contains(&"oak_log")
+        {
+            c.return_for_handles = true;
+            c.reserve_return(s, stage); // Recheck scope and any intervening pickup.
+        }
         // Turning the same angle after each equal-length leg traces a
         // bounded polygon. Hold a heading while making progress and choose
         // another only after a blocked leg or an unrelated task.
@@ -6632,6 +6641,33 @@ mod tests {
         sim.selected = 5;
         sim.give(6, "cobblestone", 64);
         sim
+    }
+
+    #[test]
+    fn iron_timber_scout_stays_latched_above_the_climb_boundary_with_a_wooden_spare() {
+        let (mut b, mut s, w) = fixture();
+        s.integrated = true;
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        s.pos.y = 36.;
+        for (slot, id, left) in [(0, "stone_pickaxe", 119), (1, "wooden_pickaxe", 56)] {
+            let mut pick = Item::new(id, 1);
+            pick.damage = pick.max_damage - left;
+            s.inventory[slot] = Some(pick);
+        }
+        s.inventory[2] = Some(Item::new("jungle_planks", 1));
+        c.stair_exit = Some((s.dimension.clone(), BlockPos::new(0, 64, 0)));
+        assert!(!c.reserve_return(&s, &stage), "general climb counts the wooden spare");
+        let timber = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"])
+            .with("returnForHandles", true);
+        b.scout(&mut c, &s, &w, &stage, &timber);
+        s.pos.y = 38.;
+        assert!(c.reserve_return(&s, &stage));
+        c.stair_exit = None;
+        assert!(c.reserve_return(&s, &stage));
+        s.inventory[3] = Some(Item::new("birch_planks", 1));
+        assert!(!c.reserve_return(&s, &stage));
     }
 
     #[test]
