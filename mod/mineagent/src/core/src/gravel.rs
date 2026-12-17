@@ -99,7 +99,26 @@ fn ready(s: &Snapshot) -> bool {
         })
 }
 
-fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
+// A mined seam often leaves the player on other gravel. Only reuse a
+// column whose entire load path is visible. Run::step rechecks the base
+// before every action and only the new block above it may be broken.
+fn footing(w: &dyn BlockView, mut p: BlockPos) -> bool {
+    for _ in 0..4 {
+        let Some(b) = w.block(p.down()) else {
+            return false;
+        };
+        if b.id != "gravel" {
+            break;
+        }
+        if !b.full() || !b.standable() || b.dangerous || b.unsafe_floor || b.fluid != Fluid::None {
+            return false;
+        }
+        p = p.down();
+    }
+    fixed_base(w, p)
+}
+
+fn fixed_base(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p.down()).is_some_and(|b| {
         b.standable()
             && b.full()
@@ -143,10 +162,14 @@ fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
             w.block(q).is_some_and(|b| {
                 b.fluid == Fluid::None
                     && !b.dangerous
-                    && !b.falls
-                    && (b.full()
-                        || w.block(q.down())
-                            .is_some_and(|f| f.full() && f.standable() && !f.falls))
+                    && if b.falls {
+                        b.id == "gravel" && footing(w, q.up())
+                    } else {
+                        b.full()
+                            || w.block(q.down()).is_some_and(|f| {
+                                f.full() && f.standable() && (!f.falls || footing(w, q))
+                            })
+                    }
             })
         })
         && interact::reachable(s, p.down())
@@ -531,8 +554,34 @@ mod tests {
         assert!(g.available(&sim.snapshot(), &sim.world, &next, &stage));
         let floor = sim.snapshot().feet().down();
         sim.world.set(floor, "gravel");
+        sim.world.set(floor.down(), "air");
         assert!(!g.available(&sim.snapshot(), &sim.world, &next, &stage));
         assert!(!g.start(&sim.snapshot(), &sim.world, &next, &stage));
+    }
+
+    #[test]
+    fn shallow_seam_needs_a_solid_base_even_during_recycling() {
+        let (mut sim, next, stage) = fixture();
+        let feet = sim.snapshot().feet();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                for depth in 1..=4 {
+                    sim.world.set(feet.offset(x, -depth, z), "gravel");
+                }
+            }
+        }
+        let mut g = Gravel::default();
+        assert!(g.start(&sim.snapshot(), &sim.world, &next, &stage));
+        let target = g.run.as_ref().unwrap().at;
+        for id in ["air", "water", "lava", "gravel", "sand"] {
+            let mut w = sim.world.clone();
+            w.set(target.offset(0, -5, 0), id);
+            assert!(!safe(&sim.snapshot(), &w, target), "{id}");
+        }
+        sim.world.set(feet.offset(0, -5, 0), "air");
+        let stop = g.tick(&sim.snapshot(), &sim.world).unwrap();
+        assert!(!stop.use_click && !stop.attack_hold && !stop.attack_click);
+        assert!(!g.active());
     }
 
     #[test]
@@ -590,6 +639,9 @@ mod tests {
             let mut w = sim.world.clone();
             for (x, z) in SIDES {
                 w.set(sim.pos.block().offset(x, -1, z), id);
+                if id == "gravel" {
+                    w.set(sim.pos.block().offset(x, -2, z), "air");
+                }
             }
             assert!(
                 !Gravel::default().start(&sim.snapshot(), &w, &next, &stage),
