@@ -10,7 +10,9 @@ use crate::{
 pub(crate) struct Crossing {
     route: Vec<BlockPos>,
     survey: Option<(BlockPos, i32, u64)>,
-    issued: Option<(BlockPos, u64, u8)>,
+    issued: Option<(BlockPos, BlockPos, u8)>,
+    blocked: Option<(BlockPos, u64)>,
+    retreat: bool,
     reached: bool,
 }
 
@@ -75,6 +77,28 @@ fn funded(s: &Snapshot) -> usize {
     (inventory::throwaway_count(s) as usize).saturating_sub(32)
 }
 
+fn vacant(s: &Snapshot, to: BlockPos) -> bool {
+    !s.entities
+        .iter()
+        .any(|e| e.alive && e.short_kind() != "item" && e.pos.distance_sqr(to.center()) < 2.25)
+}
+
+// Same margin as safe() except for the still-air support being placed.
+// Reject fluid flowing in from beside the next tread before clicking.
+fn margin(w: &dyn BlockView, to: BlockPos) -> bool {
+    DIRS.into_iter().chain([(0, 0)]).all(|(x, z)| {
+        (-1..=2).all(|y| {
+            w.block(to.offset(x, y, z)).is_some_and(|b| {
+                b.fluid == Fluid::None
+                    && !b.dangerous
+                    && !b.unsafe_floor
+                    && !b.falls
+                    && b.id != "void_air"
+            })
+        })
+    })
+}
+
 fn step(w: &dyn BlockView, from: BlockPos, to: BlockPos, outbound: bool) -> Option<Move> {
     if !safe(w, from)
         || !clear(w, from)
@@ -87,9 +111,14 @@ fn step(w: &dyn BlockView, from: BlockPos, to: BlockPos, outbound: bool) -> Opti
     let place = !stable(w, to);
     if place
         && (!outbound
+            || !margin(w, to)
             || !clear(w, to.down())
             || !w.block(to.down().down()).is_some_and(|b| {
-                !b.dangerous && !b.unsafe_floor && b.fluid == Fluid::None && !b.falls
+                !b.dangerous
+                    && !b.unsafe_floor
+                    && b.fluid == Fluid::None
+                    && !b.falls
+                    && b.id != "void_air"
             }))
     {
         return None;
@@ -165,9 +194,78 @@ impl Crossing {
 
     // As soon as the first supports appear the generic fortress survey can
     // see a route back to the gate. Keep ownership until the verified shelf.
-    pub(crate) fn underway(&self, s: &Snapshot) -> bool {
-        !self.reached && ready(s) && self.route.contains(&s.feet())
-            && self.route.last() != Some(&s.feet())
+    pub(crate) fn underway(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> bool {
+        let f = s.feet();
+        if !self.route.contains(&f) {
+            return false;
+        }
+        // The final walking tick can hand off straight to a fortress action
+        // without another next(). Remember arrival even on that handoff.
+        if !self.reached
+            && self.route.last() == Some(&f)
+            && s.on_ground
+            && safe(w, f)
+            && clear(w, f)
+            && clear(w, f.up())
+            && (s.pos.y - f.y as f64).abs() < 0.02
+        {
+            self.reached = true;
+            self.blocked = None;
+        }
+        if back && self.route.first() == Some(&f) && s.on_ground && stable(w, f) {
+            self.blocked = None;
+            return false;
+        }
+        ready(s) && (back || !self.reached)
+    }
+
+    // With sneak held the player may still stand on the previous lip even
+    // though the centre has crossed into the empty target cell. Recenter
+    // only on the immediately issued horizontal step, never a guessed tile.
+    pub(crate) fn edge(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let (from, to, _) = self.issued?;
+        if !ready(s)
+            || !s.on_ground
+            || from.y != to.y
+            || from.dist_sqr(to) != 1
+            || s.feet() != to
+            || stable(w, to)
+            || !safe(w, from)
+            || !clear(w, from)
+            || !clear(w, from.up())
+            || !clear(w, to)
+            || !clear(w, to.up())
+            || !vacant(s, from)
+            || (s.pos.y - from.y as f64).abs() > 0.02
+        {
+            return None;
+        }
+        let target = from.bottom_center();
+        let d = target.sub(s.pos);
+        if d.x.abs() >= 0.80 || d.z.abs() >= 0.80 || self.blocked_ticks(s) >= 20 {
+            return None;
+        }
+        Some(Controls {
+            active: true,
+            sneak: true,
+            forward: 1.,
+            yaw: Some(crate::geom::look_angles(s.pos, target).0),
+            pitch: Some(0.),
+            ..Controls::idle()
+        })
+    }
+
+    fn blocked_ticks(&mut self, s: &Snapshot) -> u64 {
+        let at = s.feet();
+        if self.blocked.is_none_or(|(p, _)| p != at) {
+            self.blocked = Some((at, s.tick));
+        }
+        s.tick.saturating_sub(self.blocked.unwrap().1)
+    }
+
+    pub(crate) fn stranded(&self, s: &Snapshot) -> bool {
+        self.blocked
+            .is_some_and(|(p, t)| p == s.feet() && s.tick.saturating_sub(t) >= 180)
     }
 
     pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> Option<Move> {
@@ -181,27 +279,52 @@ impl Crossing {
             }
             self.route = self.survey(s, w)?;
         }
-        let i = self.route.iter().position(|&q| q == from)?;
-        if i + 1 == self.route.len() {
-            self.reached = true;
-        }
-        if self.reached && !back {
+        if !self.underway(s, w, back) {
             return None;
         }
+        let i = self.route.iter().position(|&q| q == from)?;
+        if !back && !self.retreat {
+            if let Some(m) = self.dispatch(s, w, i, false) {
+                return Some(m);
+            }
+            // Allow a moving entity or delayed terrain receipt to clear.
+            // Repeated rejection never authorizes another support.
+            if self.blocked_ticks(s) < 20 {
+                return None;
+            }
+            self.retreat = true;
+            self.issued = None;
+            self.blocked = None;
+        }
+        if i == 0 && stable(w, from) {
+            // Only resume surveying from the original apron. Keep the
+            // survey cursor so the same blocked height isn't retried first.
+            self.route.clear();
+            self.retreat = false;
+            self.issued = None;
+            self.blocked = None;
+            return None;
+        }
+        let m = self.dispatch(s, w, i, true);
+        if m.is_none() {
+            self.blocked_ticks(s);
+        }
+        m
+    }
+
+    fn dispatch(&mut self, s: &Snapshot, w: &dyn BlockView, i: usize, back: bool) -> Option<Move> {
+        let from = s.feet();
         let j = if back { i.checked_sub(1)? } else { i + 1 };
         let to = *self.route.get(j)?;
         if !back && self.route[j..].iter().filter(|&&q| !stable(w, q)).count() > funded(s) {
             return None;
         }
-        if s.entities
-            .iter()
-            .any(|e| e.alive && e.short_kind() != "item" && e.pos.distance_sqr(to.center()) < 2.25)
-        {
+        if !vacant(s, to) {
             return None;
         }
         let m = step(w, from, to, !back)?;
         let n = match self.issued {
-            Some((p, t, n)) if p == from && s.tick.saturating_sub(t) < 180 => {
+            Some((p, q, n)) if p == from && q == to => {
                 if n >= 3 {
                     return None;
                 }
@@ -209,12 +332,22 @@ impl Crossing {
             }
             _ => 1,
         };
-        self.issued = Some((from, s.tick, n));
+        self.issued = Some((from, to, n));
+        self.blocked = None;
         Some(m)
     }
 
     pub(crate) fn valid(&self, s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
-        if !ready(s) || !stable(w, m.from) || !clear(w, m.to) || !clear(w, m.to.up()) {
+        if !ready(s)
+            || !vacant(s, m.to)
+            || !safe(w, m.from)
+            || !clear(w, m.from)
+            || !clear(w, m.from.up())
+            || !clear(w, m.to)
+            || !clear(w, m.to.up())
+            || m.from.y < m.to.y && !clear(w, m.from.up().up())
+            || m.from.y > m.to.y && !clear(w, m.to.up().up())
+        {
             return false;
         }
         if stable(w, m.to) {
@@ -272,6 +405,114 @@ mod tests {
         };
         (s, w)
     }
+    fn straight() -> (Snapshot, GridWorld, Crossing) {
+        let (mut s, w) = setup();
+        let start = BlockPos::new(1, 32, 3);
+        s.pos = start.bottom_center();
+        let c = Crossing {
+            route: (0..4).map(|i| start.offset(i, 0, 0)).collect(),
+            ..Default::default()
+        };
+        (s, w, c)
+    }
+
+    #[test]
+    fn landing_releases_outbound_before_another_dispatch_but_preserves_return() {
+        let (mut s, mut w, mut c) = straight();
+        let end = c.route[3];
+        s.pos = end.bottom_center();
+        s.on_ground = false;
+        assert!(c.underway(&s, &w, false));
+        s.on_ground = true;
+        w.set(end.down(), "air");
+        assert!(c.underway(&s, &w, false));
+        w.set(end.down(), "netherrack");
+        assert!(!c.underway(&s, &w, false));
+        s.pos = c.route[2].bottom_center();
+        assert!(!c.underway(&s, &w, false));
+        assert!(c.underway(&s, &w, true));
+        assert_eq!(c.next(&s, &w, true).unwrap().to, c.route[1]);
+    }
+
+    #[test]
+    fn incomplete_support_rechecks_sides_and_recovers_from_sneaking_edge() {
+        let (mut s, mut w, mut c) = straight();
+        let to = c.route[1];
+        w.set(to.down(), "air");
+        let m = c.next(&s, &w, false).unwrap();
+        assert_eq!(m.place, Some(to.down()));
+        assert!(c.valid(&s, &w, &m));
+        let side = to.offset(0, 0, 1);
+        w.set(side, "lava");
+        assert!(!c.valid(&s, &w, &m));
+        w.set(side, "air");
+        s.pos.x = to.x as f64 + 0.16;
+        let input = c.edge(&s, &w).unwrap();
+        assert!(input.sneak && input.forward > 0. && !input.use_click);
+        w.set(to.down(), "cobblestone");
+        assert!(c.edge(&s, &w).is_none());
+        assert!(c.valid(&s, &w, &m));
+        s.entities.push(crate::snapshot::EntityInfo {
+            alive: true,
+            kind: "minecraft:pig".into(),
+            pos: to.bottom_center(),
+            ..Default::default()
+        });
+        assert!(!c.valid(&s, &w, &m));
+        s.entities.clear();
+        w.set(m.from.up(), "basalt");
+        assert!(!c.valid(&s, &w, &m));
+    }
+
+    #[test]
+    fn depleted_stock_unwinds_only_confirmed_prefix_and_releases_at_apron() {
+        let (mut s, mut w, mut c) = straight();
+        s.pos = c.route[2].bottom_center();
+        w.set(c.route[3].down(), "air");
+        s.inventory.clear();
+        assert!(c.next(&s, &w, false).is_none());
+        s.tick += 21;
+        for j in [1, 0] {
+            let m = c.next(&s, &w, false).unwrap();
+            assert_eq!(m.to, c.route[j]);
+            assert!(m.place.is_none() && m.breaks.is_empty());
+            s.pos = m.to.bottom_center();
+        }
+        assert!(c.next(&s, &w, false).is_none());
+        assert!(c.route.is_empty());
+    }
+
+    #[test]
+    fn retry_cap_unwinds_from_last_tread_instead_of_reissuing_forever() {
+        let (mut s, w, mut c) = straight();
+        s.pos = c.route[1].bottom_center();
+        for _ in 0..3 {
+            assert_eq!(c.next(&s, &w, false).unwrap().to, c.route[2]);
+            s.tick += 10;
+        }
+        assert!(c.next(&s, &w, false).is_none());
+        s.tick += 20;
+        let reverse = c.next(&s, &w, false).unwrap();
+        assert_eq!(reverse.to, c.route[0]);
+        assert!(reverse.place.is_none());
+    }
+
+    #[test]
+    fn missing_return_tread_never_authorizes_edits_or_generic_walk() {
+        let (mut s, mut w, mut c) = straight();
+        s.pos = c.route[3].bottom_center();
+        w.set(c.route[2].down(), "air");
+        assert!(c.underway(&s, &w, true));
+        assert!(c.next(&s, &w, true).is_none());
+        s.tick += 181;
+        assert!(c.underway(&s, &w, true));
+        assert!(c.next(&s, &w, true).is_none());
+        assert!(c.stranded(&s));
+        w.set(c.route[2].down(), "basalt");
+        assert!(c.next(&s, &w, true).unwrap().place.is_none());
+        assert!(!c.stranded(&s));
+    }
+
     #[test]
     fn no_island_of_blind_scaffolding() {
         let (mut s, w) = setup();
@@ -304,7 +545,7 @@ mod tests {
                 .next(&s, &w, false)
                 .unwrap_or_else(|| panic!("stopped at {:?}, route {:?}", s.feet(), a.route));
             assert!(a.valid(&s, &w, &m));
-            assert!(a.underway(&s));
+            assert!(a.underway(&s, &w, false));
             assert!(m.breaks.is_empty());
             s.on_fire = true;
             assert!(!a.valid(&s, &w, &m));
@@ -321,7 +562,7 @@ mod tests {
             }
         }
         assert_eq!(s.feet(), BlockPos::new(10, 40, -2));
-        assert!(!a.underway(&s));
+        assert!(!a.underway(&s, &w, false));
         assert!(a.next(&s, &w, false).is_none());
         for tick in 80..160 {
             s.tick = tick;

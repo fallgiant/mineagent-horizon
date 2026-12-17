@@ -569,6 +569,7 @@ impl Campaign {
         self.survey_pending = None;
         self.lake_recovery = Default::default();
         self.lava_survey = Default::default();
+        self.sea = Default::default();
         self.detour = Default::default();
         self.trail = Default::default();
         self.revisit = Default::default();
@@ -2038,7 +2039,17 @@ impl Brain {
                         let protect = credits && next.s("kind")==Some("fortress")
                             && next.b("freshWorld")==Some(true)
                             && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether");
-                        let crossing = protect && c.sea.underway(s);
+                        let back = next.s("kind")==Some("return");
+                        let crossing = (protect || back) && credits && next.b("freshWorld")==Some(true)
+                            && next.b("allowPlace")==Some(true) && stage.b("explore")!=Some(false)
+                            && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether")
+                            && c.sea.underway(s,w,back);
+                        if crossing && let Some(input) = c.sea.edge(s,w) {
+                            c.campaign_input=Some(input);
+                            c.phase="recovering_bridge_edge";
+                            c.next=s.millis;
+                            return None;
+                        }
                         let route = if crossing {
                             Some(("game.get_state".into(), Json::obj()))
                         } else if protect {
@@ -2072,7 +2083,6 @@ impl Brain {
                         let step = route.or_else(|| c.endgame.next(s, w, &next));
                         // Only replace a passive fortress poll or a return walk on the
                         // recorded crossing. Normal hunting and retreat take priority.
-                        let back = next.s("kind")==Some("return");
                         if credits && next.b("freshWorld")==Some(true)
                             && next.b("allowPlace")==Some(true) && stage.b("explore")!=Some(false)
                             && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether")
@@ -2095,6 +2105,9 @@ impl Brain {
                             c.last=Json::obj().with("strategy","basalt_crossing")
                                 .with("surfaceWalk",true).with("returning",back);
                             return None;
+                        }
+                        if crossing && c.sea.stranded(s) {
+                            return Some("basalt_return_blocked");
                         }
                         c.gateway.guard(s, w, &next, step)
                     };
