@@ -280,6 +280,64 @@ mod tests {
     }
 
     #[test]
+    fn low_stone_gallery_builder_steps_out_before_relighting() {
+        // The builder finished inside the left half of a low gallery
+        // with one layer of scaffold behind the rim and a solid back wall.
+        for axis in AXES {
+            let mut w = GridWorld::flat();
+            w.ground = -40;
+            let site = Site {
+                base: BlockPos::new(0, -40, 0),
+                axis,
+            };
+            for x in -4..=6 {
+                for z in -5..=2 {
+                    for y in 0..=6 {
+                        if z == 2 || (y >= 4 && !matches!((x, y, z), (1 | 2, 4, 0 | 1) | (1, 5, 1)))
+                        {
+                            w.set(site.at(x, y, z), "stone");
+                        }
+                    }
+                }
+            }
+            for p in site.rim() {
+                w.set(p, "obsidian");
+            }
+            for (x, y, z) in SUPPORTS {
+                if y < 4 {
+                    w.set(site.at(x, y, z), "cobblestone");
+                }
+            }
+            let pos = site
+                .at(1, 1, 0)
+                .bottom_center()
+                .add(crate::geom::Vec3::new(0.076, 0., -0.168));
+            let mut sim = Sim::new(w, pos);
+            sim.give(3, "flint_and_steel", 1);
+            let mut memory = Memory::default();
+            let hint = Json::obj().with("portalFoot", site.bottom().arr());
+            let (tool, args) = memory.resume(&sim.snapshot(), &sim.world, &hint).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let to = BlockPos::new(
+                args.i("x").unwrap() as _,
+                args.i("y").unwrap() as _,
+                args.i("z").unwrap() as _,
+            );
+            assert_eq!(to, site.at(1, 0, -1));
+            sim.pos = to.bottom_center();
+            assert_eq!(
+                memory.resume(&sim.snapshot(), &sim.world, &hint).unwrap().0,
+                "inventory.ensure_hotbar"
+            );
+            sim.selected = 3;
+            assert_eq!(
+                memory.resume(&sim.snapshot(), &sim.world, &hint).unwrap().0,
+                "world.use_block"
+            );
+        }
+    }
+
+    #[test]
     fn saved_blueprint_needs_current_evidence_before_reacquisition() {
         let (mut sim, site) = setup((1, 0));
         let mut memory = Memory::default();
