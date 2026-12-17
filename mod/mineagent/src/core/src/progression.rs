@@ -1572,25 +1572,37 @@ impl<'a> Survey<'a> {
             }).any(|e| e.kind == "mission_step_started" && e.data.b(flag) == Some(true))
     }
 
-    // A full chestplate load and only two handles left. Burning them for
-    // one ingot neither equips armor nor funds a shield without boards.
-    // Bring the ordinary fuel pickup forward once, never start a scout.
-    fn armor_fuel(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+    // Burning the last two handles for one ingot cannot finish an armor
+    // recipe from zero. Bring the ordinary local fuel pickup forward once
+    // so a second furnace deployment is unnecessary. Never start a scout.
+    fn armor_fuel(&mut self, next: &Json, events: &EventStore, credits_armor: bool) -> Option<Json> {
         let s = self.s;
         let a = next.get("arguments")?;
         if next.s("tool") != Some("furnace.smelt") || a.s("input") != Some("minecraft:raw_iron")
             || a.s("fuel") != Some("minecraft:stick") || a.i("count") != Some(1)
-            || !self.fast_start || !self.pinned || !self.dig || s.count("stick") != 2
-            || s.count("iron_ingot") != 0 || s.count("iron_chestplate") > 0 || s.count("raw_iron") < 8
-            || self.count("planks") + self.count("log") > 0 || !self.reserve_ready(events, "armorFuel")
+            || !self.pinned || !self.dig || s.count("stick") != 2 || s.count("iron_ingot") != 0
+            || !self.pickup_ready(events, "armorFuel")
         {
             return None;
         }
+        let chest = self.survey_lakes && self.fast_start && s.count("iron_chestplate") == 0
+            && s.count("raw_iron") >= 8 && self.count("planks") + self.count("log") == 0;
+        let conventional = credits_armor && !self.survey_lakes && s.integrated && self.tier >= 3
+            && s.count("raw_iron") >= 2 && s.count("crafting_table") > 0;
+        if !chest && !conventional { return None; }
         let step = self.gather(&["coal_ore", "deepslate_coal_ore"], "coal");
         let [x, y, z] = step.get("observedAt")?.as_array()?.as_slice() else { return None };
         let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
         let f = s.feet();
-        if f.dist_sqr(p) > 16 || (p.x == f.x && p.z == f.z && p.y < f.y) { return None; }
+        if p.x == f.x && p.z == f.z && p.y < f.y { return None; }
+        if conventional {
+            // Also accept a coal face one tread below the end of a short
+            // gallery. A safe drop needs firm support and a dry landing.
+            if p.y.abs_diff(f.y) > 1 || f.dist_sqr(BlockPos::new(p.x, f.y, p.z)) > 16
+                || !self.world.block(p.down()).is_some_and(|b| b.full() && b.standable()
+                    && !b.falls && !b.unsafe_floor && b.fluid == crate::blocks::Fluid::None)
+            { return None; }
+        } else if f.dist_sqr(p) > 16 { return None; }
         let tool = s.item(crate::inventory::best_tool_for(s, &self.world.block(p)?)?)?;
         if pick_tier(tool.short()) == 0 || tool.enchant("silk_touch") != 0
             || tool.durability_left().is_some_and(|n| n < 8)
@@ -1598,7 +1610,7 @@ impl<'a> Survey<'a> {
             return None;
         }
         Some(step.with("armorFuel", true)
-            .with("reason", "Collect nearby coal for eight ingots and keep the last two handles."))
+            .with("reason", "Collect nearby coal for the armor batch and keep the last two handles."))
     }
 
     // Check the ore survey's existing observations only. A pick in hand
@@ -2923,7 +2935,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     if fresh_miner && let Some(step) = survey.recover_ignition(&next,args,events)
         .or_else(|| survey.ignition_reserve(&next, events))
         .or_else(|| survey.coal_reserve(&next, events))
-        .or_else(|| survey.armor_fuel(&next, events))
+        .or_else(|| survey.armor_fuel(&next, events, stage == "armor" && args.b("creditsRun") == Some(true)))
     {
         next = step;
     }
@@ -4315,6 +4327,37 @@ mod tests {
         let args = next(&batch).get("arguments").unwrap();
         assert_eq!(args.s("fuel"), Some("minecraft:coal"));
         assert_eq!(args.i("count"), Some(8));
+    }
+
+    #[test]
+    fn conventional_armor_combines_two_one_ingot_deployments_without_burning_the_last_handles() {
+        let mut s = snapshot(&[("iron_pickaxe",1),("iron_chestplate",1),("crafting_table",1),
+            ("furnace",1),("raw_iron",2),("stick",2),("dark_oak_log",3),("shield",1),
+            ("stone_axe",1),("porkchop",3)]);
+        s.integrated=true;
+        let a=mining("dragon").with("freshWorld",true).with("creditsRun",true).with("surveyLakes",false);
+        let mut w=GridWorld::flat();
+        let mut events=EventStore::new("armor".into());
+        let p=s.feet().offset(-4,-1,0);
+        w.set(p,"coal_ore");
+        let fuel=next(&plan(&s,&w,&events,&a)).clone();
+        assert_eq!(fuel.get("observedAt"),Some(&Json::from(p.arr())),"{fuel}");
+        assert_eq!(fuel.b("armorFuel"),Some(true));
+        for flag in ["creditsRun","freshWorld","allowPlace"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("armorFuel"),Some(true));
+        }
+        for (q,id) in [(p.down(),"air"),(p.offset(0,0,1),"water"),(p.up(),"sand"),(p,"air")] {
+            let mut bad=w.clone();
+            bad.set(q,id);
+            assert_ne!(next(&go(&s,&bad,a.clone())).b("armorFuel"),Some(true),"{q:?} {id}");
+        }
+        events.push("mission_step_started",s.millis,fuel);
+        assert_eq!(next(&plan(&s,&w,&events,&a)).s("kind"),Some("smelt"));
+        s.inventory[10]=Some(Item::new("coal",1));
+        let step=next(&plan(&s,&w,&events,&a)).clone();
+        let args=step.get("arguments").unwrap();
+        assert_eq!(args.s("fuel"),Some("minecraft:coal"),"{step}");
+        assert_eq!(args.i("count"),Some(2));
     }
 
     #[test]
