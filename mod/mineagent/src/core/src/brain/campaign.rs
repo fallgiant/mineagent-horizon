@@ -11,6 +11,8 @@ mod ignition_replay;
 mod shore_replay;
 #[path = "dune.rs"]
 mod dune;
+#[path = "mineral_exit.rs"]
+mod mineral_exit;
 #[path = "vertical.rs"]
 mod vertical;
 #[path = "detour.rs"]
@@ -1338,6 +1340,8 @@ impl Brain {
             && (self.nav.replans > 0
                 || if c.last.s("strategy") == Some("basalt_crossing") {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !c.sea.valid(s,w,m))
+                } else if c.last.b("mineralExit") == Some(true) {
+                    self.nav.moves.get(self.nav.index).is_some_and(|m| !mineral_exit::retain(s,w,m))
                 } else if c.last.b("duneReturn")==Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|!dune::retain(s,w,m))
                 } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
@@ -3845,6 +3849,14 @@ impl Brain {
                     stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
                     && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits")))
             {
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "cut_return_step";
+            } else if allow_break && stage.b("freshWorld") == Some(true)
+                && stage.s("goal") == Some("credits") && stage.b("explore") != Some(false)
+                && let Some(m) = mineral_exit::step(s, w, exit)
+            {
+                c.last.set("mineralExit", true);
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
