@@ -115,7 +115,7 @@ def legacy_end_verdict(events):
     verdict = events.get("verdict", {})
     return (verdict.get("outcome") == "supplied_end_win" and verdict.get("passed") is True
             and "saveAuditRequired" not in verdict
-            and not any(k in events for k in ("end_audit", "minimal_audit", "cycle_audit")))
+            and not any(k in events for k in ("end_audit", "minimal_audit", "arrival_audit", "cycle_audit")))
 
 
 def summarize(rows):
@@ -242,7 +242,7 @@ def summarize(rows):
                 player=dict(start=samples[0]["hp"],minimum=min(r["hp"] for r in samples),end=before["hp"],
                             observedLoss=lost,observedHealing=healing,damageIntervals=drops,riskWindows=warnings),
                 boss=summarize_boss(frames), stock=stock, clearedCapSeconds=clear,
-                beds=dict(statuses=statuses, peakReported=peaks, reported=campaign.get("dragonCycle") or before.get("dragonCycle")),
+                beds=dict(statuses=statuses, peakReported=peaks, arrival=result.get("arrival"), reported=campaign.get("dragonCycle") or before.get("dragonCycle")),
                 witness=summarize_boss(events["cycle_trace"]["trace"],True) if "cycle_trace" in events else None)
 
 
@@ -292,7 +292,9 @@ def replay(rows, partial=False):
     campaign = result.get("campaign",{})
     server = events.get("server_check",{})
     minimal = header.get("minimalKit") is True
-    audit = "cycle_audit" if cycle else "minimal_audit" if minimal else "end_audit"
+    arrival = header.get("arrivalBeds", 0)
+    audit = ("cycle_audit" if cycle else "arrival_audit" if arrival
+             else "minimal_audit" if minimal else "end_audit")
     saved = events.get(audit,{})
     verdict = events.get("verdict",{})
     restored = events.get("restored",{})
@@ -329,11 +331,14 @@ def replay(rows, partial=False):
         noDeathScreen=not any(r.get("screen")=="dead" for r in samples),
         restoredOverworld=restored.get("dimension")==dimension_lab.OVERWORLD,
         childOutcome=raw in (("zero_cycle","one_cycle") if cycle else
+                             ("supplied_bed_arrival_win",) if arrival else
                              ("supplied_minimal_end_win",) if minimal else ("supplied_end_win",)),
         savedDragonKill=saved.get("dragonKilled") is True,
         savedCredits=saved.get("seenCredits") is True,
         savedAuditAtExit=audit_at_exit,
-        matchingKit=verdict.get("minimalKit", False) is minimal,
+        matchingKit=(verdict.get("minimalKit", False) is minimal
+                     and type(verdict.get("arrivalBeds", 0)) is int
+                     and verdict.get("arrivalBeds", 0) == arrival),
         wrapperVerdict=rows[-1]["event"]=="verdict" and verdict.get("passed") is True
                        and bool(verdict.get("version")) and verdict.get("outcome")==raw and raw is not None)
     if cycle:

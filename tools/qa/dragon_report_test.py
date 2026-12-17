@@ -174,6 +174,20 @@ class Replay(unittest.TestCase):
         rows[-1]["minimalKit"] = False
         self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
 
+    def test_arrival_requires_correct_bed_stock_and_dedicated_saved_audit(self):
+        from dimension_lab_test import minimal_rows
+        rows = wrapper("supplied_end_win")
+        for row, data in zip(rows, minimal_rows()):
+            row.update(data)
+        rows[0]["inventory"]["white_bed"] = rows[0]["arrivalBeds"] = 1
+        rows[-1].update(outcome="supplied_bed_arrival_win", minimalKit=True, arrivalBeds=1)
+        self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+        rows[-2]["event"] = "arrival_audit"
+        self.assertEqual(report.replay(rows)["corroboratedSuppliedWin"], "supplied_bed_arrival_win")
+        for wrong in (True, 3, 0):
+            rows[-1]["arrivalBeds"] = wrong
+            self.assertIsNone(report.replay(rows)["corroboratedSuppliedWin"])
+
     def test_kill_without_win_and_dead_player(self):
         rows=wrapper()
         rows[1].update(hp=0,screen="dead")
