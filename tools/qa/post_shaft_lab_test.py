@@ -122,17 +122,29 @@ class Shaft(unittest.TestCase):
                 return page
             def check_server(cmd):
                 self.assertIn("agent.campaign_cancel",calls)
+            def ctl(key, *args):
+                if key == "blocks":
+                    x,y,z = lab.tread(lab.DEPTH)
+                    self.assertEqual(args,(x,y,z,x,y+2,z))
+                    return dict(blocks=next(runoff))
+                return dict(last=0)
+            if not wet:
+                rows.append(dict(rows[-1],tick=rows[-1]["tick"]+4))
+            runoff = iter(([[*lab.tread(lab.DEPTH),"minecraft:water"]], []))
             with patch.object(lab,"setup"),patch.object(lab,"sample",side_effect=rows), \
                  patch.object(lab.field_lab,"session"),patch.object(lab,"emit"), \
-                 patch.object(lab.mq,"ctl",return_value=dict(last=0)), \
+                 patch.object(lab.mq,"ctl",side_effect=ctl), patch.object(lab.field,"counts",return_value={"water_bucket":1}), \
+                 patch.object(lab.field,"server_items") as items, \
                  patch.object(lab.mq,"call",side_effect=call),patch.object(lab.time,"sleep"), \
                  patch.object(lab,"audit") as audit,patch.object(lab.field,"expect"), \
                  patch.object(lab,"require_test",side_effect=check_server) as score:
-                lab.trial(None,"test",lambda:False,wet)
+                proof = lab.trial(None,"test",lambda:False,wet)
                 self.assertTrue(audit.called)
                 score.assert_any_call("if score @s shaft_hurt matches 0")
                 if not wet:
                     score.assert_any_call("if score @s shaft_rock matches 114")
+                    items.assert_called_once_with("water_bucket",1)
+                    self.assertEqual(proof["dryReturnTick"]-proof["coolingTick"],4)
                 self.assertEqual(calls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
 
     def test_wet_pillar_needs_precise_arrival_and_server_support(self):
