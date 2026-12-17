@@ -147,7 +147,7 @@ def check_bed():
     emit("server_bed", head=HEAD, foot=FOOT, table=TABLE, inventory=REMAINDER)
 
 
-def verify(start, rows, craft=False):
+def verify(start, rows, craft=False, *, head=HEAD):
     check(18000 <= start["clock"] % 24000 < 18200 and start["sleeping"] is None,
           "Expected an awake nighttime start")
     dawn = (start["clock"] // 24000 + 1) * 24000
@@ -162,8 +162,8 @@ def verify(start, rows, craft=False):
         check(0 < tick - previous["tick"] <= 25 and tick-start["tick"] <= 400
               and row["active"] is True and row["respawns"] == 0 and row["creativeSeen"] is False,
               "Discontinuous or unsafe sample")
-        check(previous["clock"] <= clock and row["sleeping"] in (None, HEAD)
-              and row["sleepingHead"] in (None, HEAD) and rest["refusals"] == 0
+        check(previous["clock"] <= clock and row["sleeping"] in (None, head)
+              and row["sleepingHead"] in (None, head) and rest["refusals"] == 0
               and 0 <= rest["clicks"] <= 1 and 0 <= row["uses"] - start["uses"] <= expected_uses,
               "Unexpected clock, bed or use action")
         if craft:
@@ -171,7 +171,7 @@ def verify(start, rows, craft=False):
             counts = [supply[k] for k in ("crafts", "clicks", "placements")]
             check(all(type(n) is int and 0 <= n <= 1 for n in counts)
                   and counts[0] >= counts[1] >= counts[2]
-                  and supply["ownedHead"] == (HEAD if supply["placements"] else None)
+                  and supply["ownedHead"] == (head if supply["placements"] else None)
                   and row["cursor"] >= previous["cursor"]
                   and row["uses"] >= previous["uses"]
                   and all(n >= previous.get("bedSupply", {}).get(k, 0)
@@ -190,11 +190,11 @@ def verify(start, rows, craft=False):
                 # never earns wake credit. The next clock must confirm dawn.
                 check(row["sleepingHead"] is None and row["canSleepNow"] is False
                       and type(row["dayTime"]) is int and 0 <= row["dayTime"] <= 10
-                      and rest["status"] == "morning" and rest["head"] == HEAD
+                      and rest["status"] == "morning" and rest["head"] == head
                       and rest["clicks"] == rest["sleeps"] == rest["mornings"] == 1
                       and row["uses"] == start["uses"]+expected_uses, "Premature wake")
                 split = tick
-            if (row["sleeping"] == row["sleepingHead"] == rest["head"] == HEAD
+            if (row["sleeping"] == row["sleepingHead"] == rest["head"] == head
                     and rest["status"] == "sleeping" and row["canSleepNow"] is True
                     and type(row["dayTime"]) is int and abs(row["dayTime"] - clock % 24000) <= 10):
                 check(rest["clicks"] == rest["sleeps"] == 1 and row["uses"]-start["uses"] == expected_uses
@@ -212,7 +212,7 @@ def verify(start, rows, craft=False):
     check(woke is not None and woke == previous["tick"] and len(sleep) >= 4
           and sleep[-1]-sleep[0] >= 60 and 75 <= woke-sleep[0] <= 150,
           "Missing sustained sleep and confirmed natural wake")
-    return dict(head=HEAD, sleepSamples=len(sleep), observedTicks=sleep[-1]-sleep[0],
+    return dict(head=head, sleepSamples=len(sleep), observedTicks=sleep[-1]-sleep[0],
                 wakeTick=woke, morningClock=previous["clock"])
 
 
