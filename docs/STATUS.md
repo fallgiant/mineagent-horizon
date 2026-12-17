@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [persistent fire](results/dec17/edge_approach22.jsonl) on `a42cbce11343` lasted the entire 100-tick watch. The runner issued no use clicks and left the pool untouched. The lab stopped the campaign after observing the native timeout, so this test does not score the fallback route.
+
+The [skeleton retreat](results/dec17/retreat_guard3.jsonl) on `a591d0133229` recorded 29 shield-facing samples and sustained separation after 112 ticks. The server confirmed a projectile and no damage, with no shield absorption recorded. The [fortress patrol](results/dec17/fortress_patrol4.jsonl) on the same build reached the opposite side in 293 ticks without combat or damage. The nearest sampled piglin was 21 blocks away. Both trials used supplied equipment.
+
 The [shore fire trial](results/dec17/edge_approach20.jsonl) on `0cdb94723299` started at the rear of a supplied bank with a flame above the grass. The fixture requested rain, kept scheduled fire and fluid updates, and set random tick speed to zero. Five wait samples and zero use clicks preceded a new bank check. The bot ignited at 42.535 seconds and entered the Nether at 46.701 seconds. This test covers a transient fire.
 
 The [open flock](results/dec17/poultry3.jsonl) and [obstructed flock](results/dec17/poultry4.jsonl) tests on the same version started with one chicken item. The first confirmed two kills and one three-piece furnace load. The second confirmed zero kills and one cooked piece. Both verified furnace cleanup. These are supplied trials.
