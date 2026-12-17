@@ -88,6 +88,7 @@ def sample():
         return sum(i["count"] for i in s["inventory"] if i["item"]=="minecraft:"+kind)
     return dict(tick=s["tick"],cursor=s["cursor"],pos=s["position"],hp=s["health"],food=s["food"],
                 ground=s["onGround"],wet=s["inWater"] or s["eyeInWater"],stone=count("cobblestone"),
+                sand=count("sand"),sandstone=count("sandstone"),
                 rabbit=count("rabbit"),pick=count("stone_pickaxe"),table=count("crafting_table"),
                 rabbits=sum(e["type"]=="minecraft:rabbit" for e in s["entities"]))
 
@@ -135,6 +136,13 @@ def receipts(case):
     field.server_items("crafting_table",1)
 
 
+def decision(state):
+    last=state.get("lastResult") or {}
+    hint=last.get("next") or {}
+    return dict(phase=state["phase"],strategy=last.get("strategy"),duneStair=last.get("duneStair"),
+                destination=last.get("destination"),step=hint.get("kind"),targets=hint.get("lookFor"))
+
+
 def trial(proc,epoch,cancelled,case):
     setup(proc,epoch,cancelled,case)
     cursors={k:mq.ctl(k)["last"] for k in ("input-log","events")}
@@ -154,7 +162,7 @@ def trial(proc,epoch,cancelled,case):
         if len(rows)%4==0 or r["pick"]:
             state=mq.call("agent.campaign_status")
             check(state["active"] and not state["creativeSeen"] and not state["respawns"],"Campaign stopped")
-            emit("sample",**r,phase=state["phase"],strategy=(state.get("last") or {}).get("strategy"))
+            emit("sample",**r,**decision(state))
             audit(cursors)
         if r["pick"] and r["table"] and mq.ctl("state")["screen"]=="playing":
             break

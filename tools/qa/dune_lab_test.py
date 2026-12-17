@@ -18,6 +18,13 @@ def descent(case):
 
 
 class TestDune(unittest.TestCase):
+    def test_native_campaign_decision(self):
+        self.assertIsNone(lab.decision(dict(phase="mission"))["strategy"])
+        sample=lab.decision(dict(phase="exploring",lastResult=dict(strategy="stone_stair",
+            duneStair=True,destination=[0,100,0],next=dict(kind="scout",lookFor=["stone"]))))
+        self.assertEqual(sample,dict(phase="exploring",strategy="stone_stair",duneStair=True,
+                                     destination=[0,100,0],step="scout",targets=["stone"]))
+
     def test_funded_descent(self):
         for case in lab.FOOD:
             proof=lab.verify(case,*descent(case))
