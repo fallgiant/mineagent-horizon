@@ -351,7 +351,7 @@ fn cuts(
                 && mouth.is_some_and(|m| {
                     p.y >= m.y - OPENING_DEPTH
                         && p.y < m.y
-                        && m.dist_sqr(p) <= 2 * OPENING_DEPTH * OPENING_DEPTH
+                        && m.dist_sqr(p) <= 2 * i64::from(OPENING_DEPTH).pow(2)
                 })
                 && w.block(p.up()).is_some_and(|roof| {
                     roof.full()
