@@ -17,6 +17,19 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
+## December 17 replay evidence
+
+Build `native-7ec3f5b-74ce0e256791` passed four [precision landings](results/7ec3f5b-74ce0e256791/course71.jsonl) in a disposable world. Both drift directions and both recovery directions finished at full health.
+
+A survival replay started inside the unlit frame from a failed underground trial. The bot had ignition supplies and no obsidian or diamond pickaxe. The test checked the six portal blocks, ten frame blocks, dimension change, player health and the input log. Each link includes the fixture and observations. All four started with supplies and are excluded from credits scoring.
+
+| Rotation | Ticks to light | Ticks to Nether |
+| --- | ---: | ---: |
+| [Original](results/7ec3f5b-74ce0e256791/portal_recovery1.jsonl) | 65 | 165 |
+| [90°](results/7ec3f5b-74ce0e256791/portal_recovery2.jsonl) | 66 | 167 |
+| [180°](results/7ec3f5b-74ce0e256791/portal_recovery3.jsonl) | 64 | 169 |
+| [270°](results/7ec3f5b-74ce0e256791/portal_recovery4.jsonl) | 64 | 165 |
+
 ## Running the installed build
 
 Run `horizon-multi 5` to open five independent profiles at their title screens. Use `horizon-multi --status` to list responding instances. Each instance has separate saves, trust settings, goals and sockets. Pass `instance` explicitly to tools whenever multiple games are running. A shared online server needs a separate account per player. The launcher reads its build ID from `~/.local/state/horizon-mineagent/native-version`.
