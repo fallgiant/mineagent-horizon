@@ -1637,6 +1637,46 @@ impl<'a> Survey<'a> {
             }).any(|e| e.kind == "mission_step_started" && e.data.b(flag) == Some(true))
     }
 
+    // A lone board makes one ingot and loses 100 burn ticks on cleanup.
+    // When that cannot buy even the cheapest armor piece, bring forward
+    // the fuel trip already required for the remaining ore. Replan after
+    // each receipt, including a log pickup before deploying the furnace.
+    fn armor_refill(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let a = next.get("arguments")?;
+        let s = self.s;
+        if self.survey_lakes || !s.integrated || self.tier != 3 || s.count("shield") == 0
+            || s.count("iron_chestplate") == 0 || s.count("crafting_table") == 0
+            || s.count("raw_iron") < 2 || s.count("iron_ingot") >= 3
+            || self.count("planks") != 1 || s.count("stick") >= 2
+            || next.s("tool") != Some("furnace.smelt") || a.i("count") != Some(1)
+            || a.s("input") != Some("minecraft:raw_iron") || !a.s("fuel")?.ends_with("_planks")
+            || !self.pickup_ready(events, "armorRefill")
+        { return None; }
+        let logs: Vec<_> = LOGS.iter().copied().filter(|id| id.ends_with("_log")).collect();
+        if let Some(log) = self.plank_source(&logs) {
+            let boards = planks(log);
+            let recipe = workshop::find_recipe(s, &boards)?;
+            if !recipe.fits_2x2() || recipe.result_count != 4 || recipe.ingredients.len() != 1
+                || !workshop::can_craft(recipe, &self.stock)
+            { return None; }
+            return Some(self.craft(&boards, false).with("armorRefill", true));
+        }
+        if let Some(coal) = self.adjacent_coal(8) {
+            return Some(coal.with("armorRefill", true));
+        }
+        // Preserve the normal fuel policy's priority for a nearby vein
+        // over a return to the surface. Reuse this pass's ore survey.
+        let coal = self.gather(&["coal_ore", "deepslate_coal_ore"], "coal");
+        if coal.s("tool").is_some() {
+            return Some(coal.with("armorRefill", true));
+        }
+        // A successful log pickup still needs conversion. Keep its retry
+        // marker distinct from the one-shot craft above.
+        if !self.needs_optional_timber(true, events) { return None; }
+        Some(self.gather(&logs, "log").with("optionalTimber", true)
+            .with("reason", "Refuel before placing the armor furnace for a single ingot."))
+    }
+
     // Burning the last two handles for one ingot cannot finish an armor
     // recipe from zero. Bring the ordinary local fuel pickup forward once
     // so a second furnace deployment is unnecessary. Never start a scout.
@@ -3087,6 +3127,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else if fresh_miner && let Some(step) = survey.ignition_reserve(&next, events)
         .or_else(|| survey.coal_reserve(&next, events))
         .or_else(|| survey.armor_fuel(&next, events, stage == "armor" && args.b("creditsRun") == Some(true)))
+        .or_else(|| (stage == "armor" && args.b("creditsRun") == Some(true))
+            .then(|| survey.armor_refill(&next, events)).flatten())
     {
         next = step;
     }
@@ -4774,6 +4816,40 @@ mod tests {
         let args = next(&batch).get("arguments").unwrap();
         assert_eq!(args.s("fuel"), Some("minecraft:coal"));
         assert_eq!(args.i("count"), Some(8));
+    }
+
+    #[test]
+    fn last_board_waits_for_armor_fuel_and_the_recovered_log_pays_for_one_batch() {
+        let mut s = snapshot(&[("iron_pickaxe",1),("iron_chestplate",1),("shield",1),
+            ("crafting_table",1),("furnace",1),("birch_planks",1),("raw_iron",2),
+            ("stone_axe",1),("cooked_porkchop",1),("cooked_chicken",1)]);
+        s.integrated = true;
+        s.recipes = vec![recipe("birch_planks",4,&["birch_log"],1,1)].into();
+        let a = mining("dragon").with("freshWorld",true).with("creditsRun",true).with("surveyLakes",false);
+        let mut w = GridWorld::flat();
+        let see = |s: &Snapshot, w: &GridWorld| next(&go(s,w,a.clone())).clone();
+        let step = see(&s,&w);
+        assert_eq!(step.s("kind"),Some("scout"),"{step}");
+        assert_eq!(step.b("optionalTimber"),Some(true));
+        for flag in ["creditsRun","freshWorld","allowPlace"] {
+            let original = go(&s,&w,a.clone().with(flag,false));
+            assert_eq!(next(&original).s("kind"),Some("smelt"),"{flag} {original}");
+        }
+        let wall = s.feet().offset(1,0,0);
+        w.set(wall, "coal_ore");
+        let coal = see(&s,&w);
+        assert_eq!(coal.get("observedAt"),Some(&Json::from(wall.arr())),"{coal}");
+        assert_eq!(coal.b("noTerrainEdits"),Some(true));
+        w.set(wall, "air");
+        s.inventory[10] = Some(Item::new("iron_ingot",3));
+        assert_eq!(see(&s,&w).s("kind"),Some("smelt"));
+        s.inventory[10] = Some(Item::new("birch_log",1));
+        let boards = see(&s,&w);
+        assert_eq!(boards.s("recipe"),Some("minecraft:birch_planks"),"{boards}");
+        s.inventory[10] = None;
+        s.inventory[5] = Some(Item::new("birch_planks",5));
+        let batch = see(&s,&w);
+        assert_eq!(batch.get("arguments").unwrap().i("count"),Some(2),"{batch}");
     }
 
     #[test]
