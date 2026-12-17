@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-cf16a1098d5c` with bridge SHA-256 `3dcf4e5c7bf3d29723854d20aadd6467087cb84175ddc8835bdf87fa62930273`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-9d349f95093b` with bridge SHA-256 `919702b07d030a0db74ddd0f78878c81c6d66d24ae640d12405761cde132fc9e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `9d349f95093b` the [beach exit](results/dec17/beach_forage1.jsonl) covered 9.22 blocks in 44 ticks without swimming or damage. [Paired forty-block runs](results/dec17/sprint_pair1.jsonl) measured 5.61 blocks per second sprinting and 4.32 walking, saving 1.71 seconds at 20 TPS. The [funded batch](results/dec17/bank_meal1.jsonl) cooked two mutton and recovered the furnace. [Insufficient fuel](results/dec17/bank_meal2.jsonl) and [insufficient food](results/dec17/bank_meal3.jsonl) both skipped cooking. All five are supplied replays.
 
 On `cf16a1098d5c` the [valley replay](results/dec17/horizon_lake2.jsonl) sampled 1,860 distant columns, found a casting site on the first survey and reached the bank in 343 ticks. The pool began 63 blocks from the ridge. With the [same pool hidden](results/dec17/horizon_lake3.jsonl), the scan sampled three sources but rejected all three for lack of visibility. These fixtures stop before construction. The first setup failed its initial terrain check due to inherited gravel, which is now cleared before the test.
 
