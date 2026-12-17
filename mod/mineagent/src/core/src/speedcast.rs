@@ -1,5 +1,6 @@
 //! Cast a frame against a solid mould. Verify every conversion before
 //! fetching another bucket. No diamond pick or pre-existing obsidian needed.
+mod edge;
 mod scaffold;
 mod search;
 pub(crate) const MIN_BLOCKS: u32 = 20;
@@ -382,6 +383,9 @@ pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     hint_with_break(s, w, false)
 }
 pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Json> {
+    if allow_break && let Some(plan) = edge::hint(s, w) {
+        return Some(plan);
+    }
     let site = choose_for(s, w, allow_break)?;
     Some(
         Json::obj()
@@ -402,6 +406,7 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
 pub(crate) struct Speedcast {
     survey: search::Memory,
     run: Option<Run>,
+    edge: Option<edge::Run>,
     // Keep an ambiguous click latched even if the run is abandoned.
     charge: Option<(u64, u32)>,
 }
@@ -417,7 +422,10 @@ struct Run {
 }
 impl Speedcast {
     pub(crate) fn active(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || self.edge.is_some()
+    }
+    pub(crate) fn compact_active(&self) -> bool {
+        self.edge.is_some()
     }
     pub(crate) fn can_light(&self, s: &Snapshot) -> bool {
         igniter(s).is_some_and(|id| id == "flint_and_steel" || self.charge.is_none())
@@ -425,10 +433,20 @@ impl Speedcast {
 
     pub(crate) fn abort(&mut self) {
         self.run = None;
+        self.edge = None;
     }
 
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         if self.active() || !self.can_light(s) { return None; }
+        if plan.b("compactEdge") == Some(true) {
+            if plan.s("kind") != Some("speedcast") || plan.b("allowBreak") != Some(true)
+                || plan.b("allowPlace") != Some(true) || !safe(s)
+            {
+                return None;
+            }
+            self.edge = Some(edge::Run::start(s, w, plan)?);
+            return self.resume(s, w);
+        }
         let site = choose_for(s, w, plan.b("allowBreak") == Some(true))?;
         if plan.s("kind") != Some("speedcast")
             || plan.b("allowPlace") == Some(false)
@@ -452,6 +470,12 @@ impl Speedcast {
         self.resume(s, w)
     }
     pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if let Some(mut run) = self.edge.take() {
+            if !safe(s) { return None; }
+            let step = run.next(s, w)?;
+            self.edge = Some(run);
+            return Some(step);
+        }
         let mut r = self.run.take()?;
         if !safe(s)
             || s.tick < r.started

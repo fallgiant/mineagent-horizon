@@ -1291,11 +1291,28 @@ impl Brain {
     }
 
     fn cast_action(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) {
-        let reply = self.call_inner(tool, args, s, w);
+        let reply = if tool == "edge.break" {
+            // Only the internal compact cast can request a one-tick swing.
+            // Revalidate after each client frame, including after block updates.
+            if c.speedcast.compact_active() && s.on_ground && !s.in_water && !s.screen_open
+                && let Some(p) = pos_arg(args)
+                && p != s.feet().down()
+                && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos, .. }) if pos == p)
+                && s.held().is_some_and(|i| i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone"))
+                && w.block(p).is_some_and(|b| b.id == "dirt")
+            {
+                c.campaign_input = Some(Controls { active: true, attack_hold: true, sneak: true, ..Controls::idle() });
+                Json::obj().with("swing", p.arr())
+            } else {
+                Json::obj().with("error", "temporary rim block changed")
+            }
+        } else {
+            self.call_inner(tool, args, s, w)
+        };
         c.last.set("action", tool);
         c.last.set("reply", reply.clone());
         c.phase = "speedcasting";
-        c.next = s.millis + 50;
+        c.next = if tool == "edge.break" { s.millis } else { s.millis + 50 };
         if let Some(reason) = reply.s("error") {
             c.speedcast.abort();
             c.cast_after = s.millis + 120_000;
