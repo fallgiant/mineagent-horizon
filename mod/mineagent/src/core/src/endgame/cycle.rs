@@ -3051,6 +3051,54 @@ mod tests {
     }
 
     #[test]
+    fn cap_alignment_settles_after_landing_before_a_second_vertical_jump() {
+        // V143 bounced across centre five times at this lateral speed.
+        for sign in [-1.,1.] {
+            let (mut c,mut s,mut w,stage) = cap_fixture();
+            let base = s.feet();
+            let aim = c.tick(&s,&w,&stage).unwrap();
+            pick(&mut s,&w,aim);
+            assert!(c.tick(&s,&w,&stage).unwrap().jump);
+            s.pos.y += 1.17;
+            s.on_ground = false;
+            s.tick += 5;
+            assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+            w.set(base,"cobblestone");
+            s.inventory[6] = Some(Item::new("cobblestone",63));
+            s.on_ground = true;
+            s.crosshair = None;
+            s.tick += 5;
+            let center = base.up().bottom_center();
+            s.pos = center.add(Vec3::new(0.117*sign,0.,-0.129*sign));
+            s.vel = Vec3::new(0.004*sign,-0.078,-0.004*sign);
+            let coast = c.tick(&s,&w,&stage).unwrap();
+            assert!(!coast.moving() && !coast.jump && !coast.use_click);
+            s.vel = Vec3::ZERO;
+            s.tick += 1;
+            let prime = c.tick(&s,&w,&stage).unwrap();
+            assert!(prime.sneak && prime.forward == 0. && !prime.jump);
+            s.sneaking = true;
+            s.tick += 1;
+            let pulse = c.tick(&s,&w,&stage).unwrap();
+            assert!(pulse.sneak && pulse.forward > 0. && !pulse.jump);
+            let toward = crate::geom::view_vector(pulse.yaw.unwrap(),0.);
+            s.pos = s.pos.add(toward.scale(0.09));
+            s.vel = toward.scale(0.012);
+            s.sneaking = false;
+            s.crosshair = Some(Crosshair::Block { pos:base, face:interact::UP });
+            s.tick += 1;
+            assert!(!c.tick(&s,&w,&stage).unwrap().jump);
+            s.vel = Vec3::ZERO;
+            s.tick += 1;
+            assert!(c.tick(&s,&w,&stage).unwrap().jump);
+            s.on_ground = false;
+            s.pos.y += 1.17;
+            s.tick += 5;
+            assert!(c.tick(&s,&w,&stage).unwrap().use_click);
+        }
+    }
+
+    #[test]
     fn elevated_support_needs_real_inventory_and_block_receipts() {
         let (mut c, mut s, mut w, stage) = cap_fixture();
         let p = s.feet();

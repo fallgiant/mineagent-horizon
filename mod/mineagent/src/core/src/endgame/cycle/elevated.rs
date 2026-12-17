@@ -482,12 +482,21 @@ impl Cycle {
                 return None;
             }
             self.status = Some("raising_support");
+            // Let approach/landing momentum settle before correcting or
+            // jumping. A combined sneak + forward can still move at walking
+            // speed on the first frame. Prime the pose, then use a single
+            // short pulse and coast before aiming down. A small residual
+            // velocity at takeoff otherwise misses the next support on
+            // every apex and alternates sides until setup times out.
+            if s.on_ground && s.vel.horizontal_length() > 0.004 {
+                return Some(hold());
+            }
             if s.on_ground && delta.length() > 0.115 {
                 let (yaw, _) = look_angles(s.pos, site.stand.bottom_center());
                 return Some(Controls {
                     yaw: Some(yaw),
                     sneak: true,
-                    forward: 1.,
+                    forward: if s.sneaking { 1. } else { 0. },
                     ..hold()
                 });
             }
