@@ -4819,14 +4819,17 @@ mod tests {
 
     #[test]
     fn clear_landing_can_preempt_only_a_tagged_staging_orbit() {
-        for strategy in ["cycle_orbit", "cycle_approach", "breath_escape", "other"] {
+        // Only an exposed axial landing exists here. Iron must keep
+        // staging, even when the dragon begins its approach.
+        for (strategy,armor) in [("cycle_orbit","iron"), ("cycle_orbit","diamond"),
+            ("cycle_approach","diamond"), ("breath_escape","diamond"), ("other","diamond")] {
             let (mut b,mut s,mut w)=fixture();
             s.integrated=true;
             s.dimension="minecraft:the_end".into();
             s.pos=Vec3::new(12.5,64.,0.5);
             s.inventory[0]=Some(Item::new("red_bed",1));
             for (i,part) in ["boots","leggings","chestplate","helmet"].iter().enumerate() {
-                s.inventory[36+i]=Some(Item::new(&format!("iron_{part}"),1));
+                s.inventory[36+i]=Some(Item::new(&format!("{armor}_{part}"),1));
             }
             for y in 64..68 {w.set(BlockPos::new(0,y,0),"bedrock");}
             w.set(BlockPos::new(2,63,0),"bedrock");
@@ -4847,7 +4850,7 @@ mod tests {
             s.dragon_phase=Some(2);
             b.campaign_tick(&s,&w);
             assert_eq!(matches!(b.nav.goal,Some(Goal::Block(p)) if p==target),
-                strategy!="cycle_orbit","{strategy}");
+                strategy!="cycle_orbit" || armor=="iron","{strategy} {armor}");
         }
     }
 
