@@ -959,7 +959,10 @@ impl Cycle {
         })?;
         let at = BlockPos::new(0, y, 0);
         let mut sites = Vec::new();
-        let sustained = self.site.is_some_and(Site::corner)
+        // A short stack does not make an exposed blast cheaper. The supplied
+        // three-bed iron arrival lost 11 HP on its first axial hit, then had
+        // to disengage under the jaw. Prefer pillar cover even for one bed.
+        let sustained = inventory::armor_total(s) < 20 || self.site.is_some_and(Site::corner)
             || s.inventory
                 .iter()
                 .take(36)
@@ -2168,6 +2171,26 @@ mod tests {
         s.tick += 1;
         assert!(c.tick(&s, &w, &stage).unwrap().use_click);
         assert_eq!((c.confirmed, c.uses, c.placed), (1, 2, 2));
+    }
+
+    #[test]
+    fn short_iron_arrivals_prefer_pillar_cover_even_when_the_axial_site_is_closer() {
+        for count in [1, 3] {
+            let (mut s, _, stage) = fixture();
+            let w = podium();
+            s.pos = Vec3::new(0.5, 62., -1.7);
+            for (n, part) in ["boots", "leggings", "chestplate", "helmet"].iter().enumerate() {
+                s.inventory[36 + n] = Some(Item::new(&format!("iron_{part}"), 1));
+            }
+            s.inventory[0..9].fill(None);
+            for i in 9..9 + count {
+                s.inventory[i] = Some(Item::new("white_bed", 1));
+            }
+            let mut c = Cycle::default();
+            c.tick(&s, &w, &stage);
+            assert!(c.approach(&s, &w).is_some());
+            assert!(c.site.unwrap().corner());
+        }
     }
 
     #[test]
