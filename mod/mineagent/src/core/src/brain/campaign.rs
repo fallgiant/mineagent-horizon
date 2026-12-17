@@ -1639,6 +1639,9 @@ impl Brain {
         if credits && !c.awaiting && c.phase == "foraging"
             && let Some((action, args)) = c.forage.kitchen_pickup(s,w)
         {
+            if args.i("chickenLoad").is_some() {
+                self.event("poultry_collected",args.clone());
+            }
             c.last.set("strategy","collect_poultry");
             c.last.set("action",action.as_str());
             if action == "baritone.goto" {

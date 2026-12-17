@@ -18,6 +18,8 @@ def trace(case):
         for index, bird in enumerate(birds, 1):
             add("mission_ended", next=dict(batchChicken=index))
             add("combat_technique", attack=True, targetId=bird)
+    if case == "packed":
+        add("poultry_collected", before=1, chickenLoad=2, animal="c", tick=8)
     load = dict(cursor=len(events), raw=count)
     if case in ("flock", "blocked"):
         add("mission_step_started", tool=lab.field.CRAFT, arguments=dict(item="minecraft:furnace", count=1))
@@ -63,6 +65,29 @@ class PoultryProof(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     lab.verify(*args)
 
+    def test_native_receipt_requires_target_delta_and_preload_order(self):
+        for change in ("missing", "extra", "wrong_bird", "before", "raw", "late", "premature"):
+            with self.subTest(change=change):
+                args = trace("packed")
+                events = args[2]
+                receipt = events[3]
+                if change == "missing":
+                    events.remove(receipt)
+                elif change == "extra":
+                    events.insert(3, receipt)
+                elif change == "wrong_bird":
+                    receipt["data"]["animal"] = "unrelated"
+                elif change == "before":
+                    receipt["data"]["before"] = 0
+                elif change == "raw":
+                    receipt["data"]["chickenLoad"] = 1
+                elif change == "late":
+                    events[3], events[4] = events[4], events[3]
+                elif change == "premature":
+                    events[2], events[3] = events[3], events[2]
+                with self.assertRaises(RuntimeError):
+                    lab.verify(*args)
+
     def test_scarce_rejects_any_batch_or_attack(self):
         self.assertEqual(lab.kit("packed"), dict(lab.kit("scarce"), oak_planks=3))
         self.assertEqual(lab.kit("scarce")["oak_planks"], 1)
@@ -84,7 +109,9 @@ class PoultryProof(unittest.TestCase):
                 if tool == "agent.campaign_status":
                     return dict(active=True, creativeSeen=False, respawns=0)
                 if tool == "game.get_state":
-                    return dict(cursor=load["cursor"], inventory=[dict(item=lab.RAW, count=n)])
+                    # The first QA poll sees the post-cook inventory. Only
+                    # the ordered native stack receipt proves a prior pickup.
+                    return dict(cursor=len(events), inventory=[])
                 if tool == "agent.wait":
                     return dict(events=events, epoch="trial", truncated=False)
                 self.assertEqual(tool, "agent.campaign_cancel")

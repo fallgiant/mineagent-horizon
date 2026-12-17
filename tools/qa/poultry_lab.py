@@ -98,8 +98,12 @@ def extend(events, epoch, cursor, until):
             check(e["id"] == cursor <= until, "Discontinuous history")
             events.append(e)
             if e["type"] in ("mission_step_started", "furnace_completed", "target_defeated",
-                             "crafting_failed", "furnace_failed"):
+                             "crafting_failed", "furnace_failed", "poultry_collected"):
                 emit("receipt", record=e)
+            elif e["type"] == "mission_ended":
+                n = (e["data"].get("next") or {}).get("batchChicken")
+                if n is not None:
+                    emit("batch_decision", cursor=e["id"], before=n)
     return cursor
 
 
@@ -111,8 +115,16 @@ def verify(case, birds, events, load):
           ("world_left", "player_died", "disconnected", "block_mined", "campaign_ended")
           for t in types), ("Interrupted campaign", types))
     attacks, decisions, crafts, smelts, done = set(), [], [], [], []
+    pickups = []
     for e in events:
         t, d = e["type"], e["data"]
+        if t == "poultry_collected":
+            check(case == "packed" and not smelts and not pickups and len(attacks) == 1
+                  and d.get("before") == 1 and d.get("chickenLoad") == 2
+                  and d.get("animal") == birds[next(iter(attacks))]
+                  and isinstance(d.get("tick"), int) and d["tick"] >= 0,
+                  ("Invalid inventory receipt", e))
+            pickups.append(e["id"])
         if t == "mission_ended":
             n = (d.get("next") or {}).get("batchChicken")
             if n is not None:
@@ -120,8 +132,8 @@ def verify(case, birds, events, load):
         if t == "combat_technique" and d.get("attack"):
             check(d["targetId"] in birds and not crafts and not smelts, "Unrelated or late attack")
             if case in PACKED:
-                check(load and decisions and decisions[0][0] < e["id"] <= load["cursor"],
-                      "Missing batch decision or late attack")
+                check(decisions and decisions[0][0] < e["id"], "Missing batch decision before attack")
+                check(load and e["id"] <= load["cursor"], "Attack without a later raw pickup receipt")
             attacks.add(d["targetId"])
         if t == "mission_step_started":
             a = d.get("arguments", {})
@@ -142,6 +154,8 @@ def verify(case, birds, events, load):
     check(len(smelts) == len(done) == 1 and smelts[0] < done[0], "Expected one cleaned cook")
     if case in PACKED:
         check(not crafts and len(decisions) == kills, "Repeated hunt or replacement furnace")
+        check(len(pickups) == kills and all(i < smelts[0] for i in pickups),
+              "Missing native pickup receipt before cooking")
     else:
         check(len(crafts) == 1 and crafts[0] < smelts[0], "Expected one furnace craft before cooking")
     check(load and load["raw"] == count and load["cursor"] < smelts[0]
@@ -183,7 +197,15 @@ def trial(proc, epoch, cancelled, case):
                 load = dict(raw=raw, tick=row["tick"], cursor=state["cursor"])
                 emit("load", **load)
         audit(cursors)
+        previous = len(events)
         cursor = extend(events, epoch, cursor, row["cursor"])
+        # A sampled cursor can already include the next mission. The native
+        # inventory delta is sequenced with the attack and smelt events.
+        for event in events[previous:]:
+            if case == "packed" and event["type"] == "poultry_collected":
+                d = event["data"]
+                load = dict(raw=d["chickenLoad"], tick=d["tick"], cursor=event["id"])
+                emit("load", source="native", **load)
         if any(e["type"] == "furnace_completed" for e in events):
             break
     else:

@@ -1084,7 +1084,10 @@ impl Forage {
             animal,
             emergency_start: None,
             food_drop,
-            chicken_before: (self.allow_kitchen && food_drop == "chicken" && s.count("furnace") == 0)
+            // A packed kitchen normally cooks immediately. Only the
+            // explicitly funded second bird owns a pending pickup.
+            chicken_before: (self.allow_kitchen && food_drop == "chicken"
+                && (s.count("furnace") == 0 || self.chicken_trip == Some((s.tick,1,true))))
                 .then(|| s.count("chicken")),
             pickup_since: None,
             attempts: 0,
@@ -1155,13 +1158,23 @@ impl Forage {
             || s.vehicle.is_some() || s.gliding || s.using_item || s.menu.is_some() || s.screen_open
             || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
             || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
-            || near_threat(s, s.pos) || s.count("chicken") != before
-            || s.count("furnace") > 0 || !workshop::can_accept(s, &Item::new("chicken",1))
+            || near_threat(s, s.pos)
             || s.entities.iter().any(|e| Some(&e.uuid) == source.animal.as_ref()
                 && e.alive && e.health != Some(0.))
         {
             self.source = None;
             return None;
+        }
+        let raw = s.count("chicken");
+        if raw != before || !workshop::can_accept(s, &Item::new("chicken",1)) {
+            // Emit the actual stack on the pickup tick. An external poll
+            // may first see it after the next mission has loaded the furnace.
+            let receipt = (before == 1 && raw == 2 && s.count("furnace") > 0)
+                .then(|| ("game.get_state".into(), Json::obj().with("chickenLoad",raw)
+                    .with("before",before).with("tick",s.tick)
+                    .with("animal",source.animal.as_deref().unwrap_or_default())));
+            self.source = None;
+            return receipt;
         }
         let since = *source.pickup_since.get_or_insert(s.tick);
         if s.tick.saturating_sub(since) >= 40 {
@@ -1186,7 +1199,8 @@ impl Forage {
         let source = self.source.as_ref()?;
         if s.entities
             .iter()
-            .any(|e| e.alive && Some(&e.uuid) == source.animal.as_ref())
+            .any(|e| e.alive && Some(&e.uuid) == source.animal.as_ref()
+                && !(source.chicken_before.is_some() && e.health == Some(0.)))
         {
             return None;
         }
@@ -2100,7 +2114,26 @@ mod tests {
         assert_eq!(attack.0,"combat.start_entity");
         assert_eq!(attack.1.i("seconds"),Some(3));
         assert!(f.next_chicken(&s,&w).is_none());
+        s.entities[0].health = Some(0.);
+        s.tick += 1;
+        f.observe(&s);
+        assert_eq!(f.kitchen_pickup(&s,&w).unwrap().0,"game.get_state");
+        // The zero-health bird may still be in its death animation.
+        s.entities.push(entity("item",10,4));
+        s.tick += 3;
+        let (action,args) = f.kitchen_pickup(&s,&w).unwrap();
+        assert_eq!(action,"baritone.goto");
+        assert_eq!(args.b("allowBreak"),Some(false));
+        s.inventory[5] = Some(Item::new("feather",1));
+        assert!(f.kitchen_pickup(&s,&w).unwrap().1.get("chickenLoad").is_none());
         s.inventory[3] = Some(Item::new("chicken",2));
+        let (action,receipt) = f.kitchen_pickup(&s,&w).unwrap();
+        assert_eq!(action,"game.get_state");
+        assert_eq!(receipt.i("chickenLoad"),Some(2));
+        assert_eq!(receipt.i("before"),Some(1));
+        assert_eq!(receipt.s("animal"),Some("9"));
+        assert!(f.kitchen_pickup(&s,&w).is_none());
+        s.entities = vec![EntityInfo { height:0.7, width:0.4, ..entity("chicken",11,2) }];
         assert!(batch_chicken(&s,&w).is_none());
         assert_eq!(cook(&s).unwrap().1.i("count"),Some(2));
     }
