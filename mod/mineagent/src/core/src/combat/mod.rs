@@ -373,7 +373,7 @@ impl Combat {
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
         let previous = self.tactics.action;
         let shoreline = self.order.as_ref().and_then(|o|o.request_id.as_deref())
-            .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE));
+            .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE) || id.starts_with(crate::endgame::BLAZE_BANK));
         let hold_bank = self.survival.hold_bank && self.order.is_none() && self.guard.is_none()
             && self.survival.walker_this_tick(s).is_some();
         let rim = hold_bank && self.survival.walker_this_tick(s)
@@ -467,6 +467,21 @@ impl Combat {
         {
             self.stop(true,"rabbit_run_changed");
             return None;
+        }
+        if let Some(o)=self.order.as_ref()
+            && o.request_id.as_deref().is_some_and(|id|id.starts_with(crate::endgame::BLAZE_BANK))
+        {
+            let valid=target.as_ref().filter(|e| !self.paused && self.self_defense && self.shield_enabled
+                && !o.allow_aerial && !o.continuous && o.target.matches(e)
+                && o.request_id==Some(format!("{}{}-{}",crate::endgame::BLAZE_BANK,e.id,o.started_ms))
+                && o.deadline_ms==o.started_ms.checked_add(8000) && crate::endgame::blaze_bank(s,world,e));
+            self.nav.stop();
+            let Some(e)=valid else {
+                self.stop(true,"blaze_bank_changed");
+                return None;
+            };
+            self.target_id=Some(e.id);
+            return Some(self.bank_counter(s,world,e));
         }
         if let Some(o)=self.order.as_ref()
             && o.request_id.as_deref().is_some_and(|id|id.starts_with(crate::forage::fish::SHORE))

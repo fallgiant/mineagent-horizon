@@ -166,6 +166,42 @@ fn isolated(s: &Snapshot, e: &EntityInfo) -> bool {
 }
 
 impl Combat {
+    // A bank order holds its verified footing even through a hover,
+    // missed crosshair or cooldown. It cannot fall through to pursuit.
+    pub(in crate::combat) fn bank_counter(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        e: &EntityInfo,
+    ) -> Controls {
+        let mut c = Controls {
+            active: true,
+            sneak: true,
+            ..Controls::idle()
+        };
+        self.movement = "blaze_bank";
+        let shot = incoming(s, w);
+        if shot.is_some() {
+            self.volley.last_seen = Some(s.tick);
+        }
+        if self
+            .volley
+            .last_seen
+            .is_none_or(|t| s.tick.saturating_sub(t) > 8)
+            && self.burn_counter(s, w, e, &mut c)
+        {
+            self.state = if c.attack_click {
+                "bank_counter"
+            } else {
+                "bank_aim"
+            };
+        } else {
+            self.cover_wait(s, w, &mut c, shot.unwrap_or_else(|| e.eye()));
+            self.state = "bank_guard";
+        }
+        c
+    }
+
     // Fire owns arbitration, so ordinary combat cannot swing until the
     // burn ends. When boxed in between salvos, use the already-held melee
     // weapon against the one exposed shooter. Never pursue or jump here.
@@ -208,9 +244,15 @@ impl Combat {
         };
         // A hovering blaze can expose its lower body within reach while
         // its eyes remain above reach. Aim inside the box, above the cage.
-        let Some(aim) = [0.45, 0.2, 0.9]
+        let Some(aim) = [0.45, 0.2, 0.9, 1.65]
             .into_iter()
             .map(|dy| e.pos.add(Vec3::new(0., dy, 0.)))
+            .chain(std::iter::once(
+                e.aabb()
+                    .clamp(eye)
+                    .scale(0.80)
+                    .add(e.aabb().center().scale(0.20)),
+            ))
             .find(|p| {
                 p.distance(eye) <= reach - 0.05
                     && line_of_sight(w, eye, *p)

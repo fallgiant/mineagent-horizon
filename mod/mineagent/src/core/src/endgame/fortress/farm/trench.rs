@@ -1,0 +1,336 @@
+//! A lone blaze floating over a trench may occupy the entire local spawn
+//! allowance. Prefer dry kills and the usual screened wait. Only after
+//! both have failed, try a short stationary exchange from a broad bank.
+use super::*;
+use crate::snapshot::EntityInfo;
+
+pub(crate) const BANK: &str = "fortress-bank-";
+
+fn apron(w: &dyn BlockView, p: BlockPos) -> bool {
+    (-1..=1).all(|x| {
+        (-1..=1).all(|z| {
+            let q = p.offset(x, 0, z);
+            dry(w, q)
+                && w.block(q.down())
+                    .is_some_and(|b| b.full() && !b.falls && b.standable() && !b.unsafe_floor)
+        })
+    })
+}
+
+fn over_lava(w: &dyn BlockView, e: &EntityInfo) -> bool {
+    for depth in 0..=5 {
+        let Some(b) = w.block(e.pos.block().offset(0, -depth, 0)) else {
+            return false;
+        };
+        if b.is_lava() {
+            return true;
+        }
+        if !b.is_air() {
+            return false;
+        }
+    }
+    false
+}
+
+fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    s.integrated
+        && s.in_world
+        && !s.dead
+        && !s.creative
+        && !s.gliding
+        && !s.screen_open
+        && s.menu.is_none()
+        && !s.inventory_pending
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+        && s.health >= 16.
+        && s.food >= 16
+        && !s.in_lava
+        && !s.in_water
+        && !s.on_fire
+        && s.on_ground
+        && s.pos.is_finite()
+        && !s.offhand_cooldown
+        && s.held().is_some_and(|i| {
+            i.count > 0
+                && i.short().ends_with("_sword")
+                && i.durability_left().is_none_or(|d| d > 4)
+        })
+        && s.offhand().is_some_and(|i| {
+            i.count > 0 && i.short() == "shield" && i.durability_left().is_none_or(|d| d > 8)
+        })
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && e.short_kind() == "blaze"
+        && s.automatic_threat(e)
+        && e.health != Some(0.)
+        && !e.uuid.is_empty()
+        && e.pos.is_finite()
+        && e.vel.is_finite()
+        && e.vel.horizontal_length() < 0.14
+        && (0.5..=0.8).contains(&e.width)
+        && (1.6..=2.).contains(&e.height)
+        && !s.entities.iter().any(|o| {
+            o.is_player
+                || o.short_kind() == "player"
+                || o.id != e.id
+                    && o.alive
+                    && (o.hostile
+                        || o.targeting_me
+                        || o.fuse_lit
+                        || o.tamed
+                        || o.custom_named
+                        || o.short_kind() == "piglin")
+                    && (!o.pos.is_finite()
+                        || o.pos.distance_sqr(s.pos) < 400.
+                        || o.pos.distance_sqr(e.pos) < 400.)
+        })
+        && over_lava(w, e)
+}
+
+pub(crate) fn stationary(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    eligible(s, w, e)
+        && deck(w, s.feet())
+        && apron(w, s.feet())
+        && e.pos.sub(s.pos).horizontal_length() <= 3.1
+        && sight(w, s.eye(), e.eye(), None)
+}
+
+impl Farm {
+    pub(in crate::endgame) fn trench(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        skip: Option<&str>,
+    ) -> Option<Step> {
+        if !self.screen_only
+            || skip == Some(self.uuid.as_str())
+            || self.bank_orders >= 2
+            || !s
+                .tick
+                .checked_sub(self.engaged)
+                .is_some_and(|age| (240..=1800).contains(&age))
+            || s.tick < self.bank_next
+            || s.health < 18.
+            || s.food < 17
+            || s.damage_taken > 0.
+            || s.hurt_time > 0
+            || s.using_item && !s.blocking
+            || !supported(w, self.cage)
+        {
+            return None;
+        }
+        let e = s.entity_by_uuid(&self.uuid)?;
+        if !eligible(s, w, e)
+            || e.pos.distance_sqr(self.cage.center()) > 64.
+            || e.pos.distance_sqr(s.pos) > 21. * 21.
+            || !sight(w, s.eye(), e.eye(), None)
+            || !apron(w, s.feet())
+            || s.entities.iter().any(|o| {
+                o.alive && matches!(o.short_kind(), "small_fireball" | "fireball" | "arrow")
+            })
+        {
+            return None;
+        }
+        if stationary(s, w, e) {
+            let mut action = fight(s, "blaze", Some(&e.uuid), None)?;
+            action
+                .1
+                .set("requestId", format!("{BANK}{}-{}", e.id, s.millis));
+            action.1.set("allowAerial", false);
+            action.1.set("seconds", 8);
+            self.bank_orders += 1;
+            self.bank_next = s.tick.saturating_add(180);
+            return Some(action);
+        }
+        if self.bank_walks >= 2 {
+            return None;
+        }
+        self.bank_next = s.tick.saturating_add(20);
+        let mut cells = Vec::new();
+        let feet = s.feet();
+        let reach = if s.entity_reach > 0. {
+            s.entity_reach.min(3.)
+        } else {
+            3.
+        };
+        for x in -3..=3 {
+            for z in -3..=3 {
+                let p = BlockPos::new(e.pos.block().x + x, feet.y, e.pos.block().z + z);
+                let eye = p.bottom_center().add(Vec3::new(0., 1.62, 0.));
+                let gap = e.aabb().distance_sqr(eye);
+                if gap > (reach - 0.18).powi(2)
+                    || p.dist_sqr(feet) > 18 * 18
+                    || !deck(w, p)
+                    || !apron(w, p)
+                    || !sight(w, eye, e.eye(), None)
+                {
+                    continue;
+                }
+                let push = e.pos.sub(p.bottom_center()).horizontal().normalize();
+                let spill = [1., 2.]
+                    .into_iter()
+                    .filter(|&d| {
+                        let col = e.pos.add(push.scale(d)).block();
+                        !(-2..=2).any(|dy| dry(w, col.offset(0, dy, 0)))
+                    })
+                    .count();
+                cells.push((spill, (gap * 100.) as i32, p.dist_sqr(feet), p));
+            }
+        }
+        cells.sort_unstable();
+        for (_, _, _, p) in cells.into_iter().take(3) {
+            if let Some(step) = checked_leg(s, w, p, false, |route| {
+                route.moves.len() <= 18
+                    && route
+                        .moves
+                        .iter()
+                        .all(|m| m.to.y == feet.y && apron(w, m.to) && !near_piglin(s, m.to, false))
+            }) {
+                self.bank_walks += 1;
+                return Some(step);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::Brain;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::{Crosshair, Item, OFFHAND};
+
+    fn approach() -> (Snapshot, GridWorld, Farm) {
+        // Deck ends at z=0. Shooter hangs over the first row of a
+        // four-block-wide trench, with a dry flank on the right.
+        let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., -5.5));
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[0] = Some(Item::new("iron_sword", 1));
+        s.inventory[OFFHAND] = Some(Item::new("shield", 1));
+        let mut w = sim.world;
+        for x in -6..=6 {
+            for z in -11..=0 {
+                w.set(BlockPos::new(x, 63, z), "nether_bricks");
+            }
+        }
+        for x in -6..=0 {
+            for z in 1..=4 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let cage = BlockPos::new(-2, 65, -2);
+        w.set(cage.down(), "nether_bricks");
+        w.set(cage, "spawner");
+        s.entities.push(EntityInfo {
+            id: 41,
+            kind: "minecraft:blaze".into(),
+            uuid: "41".into(),
+            width: 0.6,
+            height: 1.8,
+            alive: true,
+            hostile: true,
+            pos: Vec3::new(-0.188, 63., 1.30),
+            health: Some(20.),
+            ..Default::default()
+        });
+        let farm = Farm::sighted(&s, &w, None).unwrap();
+        s.pos = Vec3::new(5.26, 64., -14.73);
+        s.food = 17;
+        s.tick = 890;
+        s.millis = 44500;
+        (s, w, farm)
+    }
+
+    #[test]
+    fn a_stranded_shooter_gets_a_checked_bank_order_and_no_lava_pursuit() {
+        let (mut s, mut w, mut farm) = approach();
+        let (tool, args) = farm.trench(&s, &w, None).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        let p = BlockPos::new(
+            args.i("x").unwrap() as i32,
+            args.i("y").unwrap() as i32,
+            args.i("z").unwrap() as i32,
+        );
+        assert!(apron(&w, p) && deck(&w, p));
+        s.pos = p.bottom_center();
+        s.tick += 110;
+        s.millis += 5500;
+        assert!(!safe_chase(&s, &w, &s.entities[0]));
+        let mut policy = Endgame::default();
+        policy.blaze_farm = Some(farm);
+        let (tool, args) = policy.acquire(&s, &w, "blaze").unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"), Some(8));
+        let mut b = Brain::new("trial", "trench".into());
+        let reply = b.call(&tool, &args, &s, &w);
+        assert!(reply.s("error").is_none(), "{reply}");
+        let guard = b.tick(&s, &w);
+        assert!(!guard.moving() && !guard.attack_click);
+        s.tick += 1;
+        s.millis += 50;
+        let aim = b.tick(&s, &w);
+        assert!(!aim.moving() && !aim.jump && !aim.use_hold && !aim.attack_click);
+        s.yaw = aim.yaw.unwrap();
+        s.pitch = aim.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Entity { id: 41 });
+        s.tick += 1;
+        s.millis += 50;
+        let hit = b.tick(&s, &w);
+        assert!(hit.attack_click && !hit.moving() && !hit.jump && !hit.sprint);
+        s.tick += 1;
+        s.millis += 50;
+        w.set(p.offset(1, -1, 0), "lava");
+        let stop = b.tick(&s, &w);
+        assert!(!stop.attack_click && !stop.moving());
+        assert!(b.combat.order.is_none());
+    }
+
+    #[test]
+    fn no_bank_exception_for_a_gap_active_salvo_or_unfunded_watch() {
+        for case in [
+            "age", "late", "used", "skip", "shield", "hungry", "health", "gap", "dried", "second",
+            "fireball", "unseen",
+        ] {
+            let (mut s, mut w, mut farm) = approach();
+            match case {
+                "age" => s.tick = 239,
+                "late" => s.tick = 1801,
+                "used" => farm.bank_walks = 2,
+                "shield" => s.inventory[OFFHAND] = None,
+                "hungry" => s.food = 16,
+                "health" => s.health = 17.,
+                "gap" => {
+                    for x in -20..=20 {
+                        w.set(BlockPos::new(x, 63, -7), "lava");
+                    }
+                }
+                "dried" => w.set(s.entities[0].pos.block(), "nether_bricks"),
+                "second" => {
+                    let mut other = s.entities[0].clone();
+                    other.id = 42;
+                    s.entities.push(other);
+                }
+                "fireball" => s.entities.push(EntityInfo {
+                    id: 42,
+                    alive: true,
+                    kind: "minecraft:small_fireball".into(),
+                    ..Default::default()
+                }),
+                "unseen" => w.set(farm.cage, "air"),
+                _ => {}
+            }
+            assert!(
+                farm.trench(&s, &w, (case == "skip").then_some("41"))
+                    .is_none(),
+                "{case}"
+            );
+        }
+    }
+}

@@ -4,6 +4,7 @@ pub(crate) mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
+pub(crate) use fortress::farm::trench::{BANK as BLAZE_BANK, stationary as blaze_bank};
 mod gallery;
 pub(crate) use fortress::outbound_leg;
 mod food_return;
@@ -3136,6 +3137,14 @@ impl Endgame {
             && let Some((p, step)) = self.blaze_landing(s, w, skip)
         {
             self.visit(p);
+            return Some(step);
+        }
+        if kind == "blaze" && let Some(farm) = self.blaze_farm.as_mut()
+            && let Some(step) = farm.trench(s, w, skip)
+        {
+            if step.0 == "combat.start_entity" {
+                self.record_hunt(s, kind, &step)?;
+            }
             return Some(step);
         }
         if kind == "blaze" && self.blaze_farm.is_none() && s.tick >= self.next_cage_probe {

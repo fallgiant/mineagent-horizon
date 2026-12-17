@@ -1,6 +1,7 @@
 //! A missing drop does not make a working fortress spawner a spent landmark.
 //! A sighting near a visible cage can start a screened watch but never renew it.
 use super::*;
+pub(in crate::endgame) mod trench;
 
 pub(in crate::endgame) struct Farm {
     cage: BlockPos,
@@ -12,6 +13,9 @@ pub(in crate::endgame) struct Farm {
     screen_only: bool,
     walks: u8,
     angles: Vec<BlockPos>,
+    bank_orders: u8,
+    bank_walks: u8,
+    bank_next: u64,
     next_angle: u64,
 }
 
@@ -295,6 +299,9 @@ impl Farm {
                             screen_only,
                             walks: 0,
                             angles: Vec::new(),
+                            bank_orders: 0,
+                            bank_walks: 0,
+                            bank_next: 0,
                             next_angle: 0,
                         });
                     }
