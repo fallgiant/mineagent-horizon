@@ -480,7 +480,8 @@ impl Campaign {
     // A visible or revalidated remembered bank always gets first refusal.
     fn charge_lake_leg(&mut self, s: &Snapshot, stage: &Json, lava: bool, strategy: &str, goal: &Goal) -> bool {
         if self.lake_recovery.charged
-            || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley" | "leave_sand_shelf")
+            || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel"
+                | "survey_gravel_valley" | "leave_sand_shelf" | "leave_bank_pocket")
         {
             return true;
         }
@@ -3528,6 +3529,19 @@ impl Brain {
                 .as_ref()
                 .filter(|(dim, p)| dim == &s.dimension && p.y > origin.y)
                 .map(|(_, p)| *p);
+            // A fully supplied lava search can lose every local retry on
+            // an empty riverbank even when the next iron scout immediately
+            // walks out. Try the same reversible exit before switching
+            // goals. Direct approaches still get the first two attempts.
+            let stalled_cast_bank = recover_lake && ids.as_slice() == ["lava"]
+                && stage.s("goal") == Some("credits") && stage.b("speedcast") != Some(false)
+                && stage.b("allowPlace") != Some(false) && s.integrated && !s.creative
+                && s.health >= 16. && s.food >= 16 && s.hurt_time == 0 && s.damage_taken == 0.
+                && s.count("water_bucket") > 0 && s.count("bucket") > 0
+                && crate::speedcast::igniter(s).is_some()
+                && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+                && !s.entities.iter().any(|e| e.is_player || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 144.);
             // A vertical descent consumes the floor of its own mouth.
             // Surfacing on a lower riverbank does not cross the saved Y.
             // Retire that marker only for a verified dry surface walk,
@@ -3540,7 +3554,7 @@ impl Brain {
                 goal=Goal::Block(moves.last().unwrap().to);
                 surface_walk=Some(moves);
                 strategy="leave_stone_stair";
-            } else if seek_bank && fresh_scout && c.stationary_surveys >= 2
+            } else if (seek_bank || stalled_cast_bank) && fresh_scout && c.stationary_surveys >= 2
                 && stage.b("explore") != Some(false)
                 && exit.is_none_or(|mouth| w.block(mouth.down()).is_some_and(|b| b.is_air())
                     && (2..=7).all(|y| w.block(origin.offset(0,y,0)).is_some_and(|b| b.is_air())))
@@ -6701,6 +6715,80 @@ mod tests {
             assert!(end.y <= origin.y - 2);
             assert!(c.surface_surveys.iter().any(|&(p,_)| p == end));
         }
+    }
+
+    #[test]
+    fn equipped_lava_scout_escapes_an_empty_dry_bend_without_restarting_budgets() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w) = fixture();
+            let f = s.feet();
+            s.integrated = true;
+            s.food = 17;
+            for (slot,id) in ["water_bucket","bucket","flint_and_steel"].into_iter().enumerate() {
+                s.inventory[slot] = Some(Item::new(id,1));
+            }
+            // A dry peninsula above water, with no visible lava.
+            for x in -9..=9 {
+                for z in -9..=9 {
+                    w.set(f.offset(x,-2,z),"water");
+                    w.set(f.offset(x,-1,z),if x*dx+z*dz >= 0 && (x*dz-z*dx).abs() <= 1 {
+                        "grass_block"
+                    } else { "water" });
+                }
+            }
+            let stage = goal("credits").with("freshWorld",true).with("lakeSearchLegs",22);
+            let hint = Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["lava"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.lava_start = Some(4);
+            c.lake_legs = 21;
+            c.lava_survey.sample(s.tick,f,true);
+            c.last_survey = Some(f);
+            c.stationary_surveys = 1;
+            for _ in 0..2 { c.lake_recovery.revisit(f,&s); }
+            crate::path::with_tick_budget(std::time::Duration::ZERO,||b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("leave_bank_pocket"),"{}",c.last);
+            assert_eq!((c.lake_legs,c.lava_start,c.lake_recovery.retries),(22,Some(4),2));
+            assert!(!c.survey_lakes(&stage));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert!(b.nav.moves.last().unwrap().to.dist_sqr(f)>=4);
+            for m in &b.nav.moves {
+                assert!(m.breaks.is_empty() && m.place.is_none());
+                assert!(return_path::surface_step(&s,&w,m.from,m.to,m.kind).is_some());
+                assert!(return_path::surface_step(&s,&w,m.to,m.from,m.kind).is_some());
+            }
+            let first=&b.nav.moves[0];
+            w.set(first.to.down(),"water");
+            assert!(return_path::surface_step(&s,&w,first.from,first.to,first.kind).is_none());
+        }
+    }
+
+    #[test]
+    fn blocked_cast_bank_still_stops_after_local_retry_limit() {
+        let (mut b,mut s,mut w) = fixture();
+        s.integrated = true;
+        for (slot,id) in ["water_bucket","bucket","flint_and_steel"].into_iter().enumerate() {
+            s.inventory[slot] = Some(Item::new(id,1));
+        }
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for y in 0..=3 { w.set(s.feet().offset(dx,y,dz),"bedrock"); }
+        }
+        let stage = goal("credits").with("freshWorld",true);
+        let hint = Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["lava"]);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lava_start = Some(4);
+        c.lake_legs = 21;
+        for _ in 0..=LakeRecovery::LIMIT {
+            c.last = Json::obj();
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_ne!(c.last.s("strategy"),Some("leave_bank_pocket"));
+        }
+        assert_eq!(c.last.s("strategy"),Some("lake_search_exhausted"));
+        assert_eq!((c.lake_legs,c.lava_start),(21,Some(4)));
+        assert!(!c.survey_lakes(&stage));
+        assert!(b.nav_task.is_none());
     }
 
     #[test]
