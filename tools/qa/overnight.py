@@ -36,14 +36,25 @@ class Plateau:
         nav = row.get("navigation") or {}
         goal = row.get("lastNext") or {}
         plan = row.get("previousPlanSnapshot") or {}
-        if not (row["event"] == "campaign" and row["phase"] == "retrying"
+        retry = row.get("phase") == "retrying"
+        # A mine survey is offered to the mission between failed retries.
+        # An unchanged, idle offer can bridge samples but cannot retire a run.
+        mine = (goal.get("kind") == "scout" and plan.get("stage") == "iron"
+                and goal.get("lookFor") == ["iron_ore", "deepslate_iron_ore"]
+                and goal.get("nearbyMatches") == 0 and row.get("lastPhase") == "needs_assistance")
+        offered = row.get("planSnapshot")
+        handoff = (mine and row.get("phase") == "mission" and row.get("next") == goal
+                   and isinstance(offered, dict)
+                   and {k:v for k,v in offered.items() if k != "tick"}
+                       == {k:v for k,v in plan.items() if k != "tick"})
+        if not (row["event"] == "campaign" and (retry or handoff)
                 and row["strategy"] in ("no_dry_survey_route", "no_dry_forage_route")
                 and row["active"] is True and row["complete"] is False
                 and row["screen"] == "playing" and row["onGround"] is True
-                and row["planSnapshot"] is None and not row.get("deepLakeProbe")
+                and (handoff or (row["planSnapshot"] is None and row["next"] is None)) and not row.get("deepLakeProbe")
                 and row["combat"] == "idle" and row["threats"] == []
                 and all(row[k] is False for k in ("inWater", "eyeInWater", "usingItem", "blocking"))
-                and all(row[k] is None for k in ("destination", "next", "action", "jobFailure"))
+                and all(row[k] is None for k in ("destination", "action", "jobFailure"))
                 and nav.get("state") == "idle" and nav["task"] is None and nav["planning"] is False
                 and nav["pathLength"] == 0 and goal.get("kind") in ("scout", "forage")
                 and plan.get("stage") and plan.get("block") == row["position"]
@@ -59,13 +70,22 @@ class Plateau:
             self.key = None
             return False
         stable = {k: row[k] for k in keys}
+        if mine and isinstance(row["foodAnimals"], dict):
+            # Distant livestock moving above the mine is irrelevant to this
+            # search. Retain all nearby animals and all non-mining telemetry.
+            stable["foodAnimals"] = {k:v for k,v in row["foodAnimals"].items()
+                                     if not isinstance(v, dict) or not isinstance(v.get("nearest"), (float, int))
+                                     or not v["nearest"] > 24}
         stable["plan"] = {k: v for k, v in plan.items() if k != "tick"}
         now, attempts, tick = row["seconds"], row["attempts"], row["observedTick"]
         if (self.key != stable or not 0 <= now - self.last[0] <= 15
                 or attempts < self.last[1] or tick <= self.last[2]):
+            if handoff:
+                self.key = None
+                return False
             self.first = now, attempts, tick
         self.key, self.last = stable, (now, attempts, tick)
-        return (now - self.first[0] >= 600 and attempts - self.first[1] >= 40
+        return (retry and now - self.first[0] >= 600 and attempts - self.first[1] >= 40
                 and tick - self.first[2] >= 6000)
 
 

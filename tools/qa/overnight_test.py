@@ -24,6 +24,27 @@ def retry(n, **changes):
 
 
 class Stall(unittest.TestCase):
+    def test_idle_iron_reoffers_and_distant_livestock(self):
+        goal = dict(kind="scout", lookFor=["iron_ore", "deepslate_iron_ore"], nearbyMatches=0)
+        for fault in ("normal", "near", "changed", "active", "route"):
+            plateau = o.Plateau()
+            for n in range(63):
+                row = retry(n, lastNext=goal, foodAnimals={"chicken": {"nearest": 35+n%3}})
+                plan = row["previousPlanSnapshot"]
+                plan["stage"] = "iron"
+                if n % 4 == 0:
+                    row.update(phase="mission", planSnapshot=dict(plan, tick=plan["tick"]+1), next=goal)
+                    if n == 32:
+                        if fault == "near":
+                            row["foodAnimals"]["chicken"]["nearest"] = 12
+                        elif fault == "changed":
+                            row["planSnapshot"]["block"] = [1, 60, 3]
+                        elif fault == "active":
+                            row["action"] = "baritone.mine"
+                        elif fault == "route":
+                            row["navigation"]["planning"] = True
+                self.assertEqual(plateau.observe(row), fault == "normal" and n >= 61)
+
     def test_duration_attempts_simulation_ticks_and_sampling(self):
         for stride, tick, interval in ((1,200,10),(2,200,10),(1,50,10),(1,200,16)):
             p = o.Plateau()
