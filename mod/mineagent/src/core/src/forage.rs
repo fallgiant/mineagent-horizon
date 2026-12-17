@@ -79,6 +79,11 @@ fn walk(p: BlockPos, radius: f64) -> Action {
     )
 }
 
+fn herd_walk(p: BlockPos, radius: f64) -> Action {
+    let (tool, args) = walk(p, radius);
+    (tool, args.with("herdWalk", true))
+}
+
 fn near_threat(s: &Snapshot, at: Vec3) -> bool {
     s.entities
         .iter()
@@ -564,6 +569,23 @@ impl Forage {
             && (engaged || e.pos.distance(s.pos)>5.)
         { return None; }
         Some(e)
+    }
+
+    // A herd detour may take hundreds of ticks. Interrupt it only for a
+    // live, close-range opportunity. Do not start another path search or
+    // authorize a hit here. next() rechecks the food order and target.
+    pub(crate) fn close_prey(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.gliding || s.using_item
+            || s.creative || s.menu.is_some() || s.health <= 6. || !s.health.is_finite()
+            || near_threat(s, s.pos) || !safe(w, s.feet())
+            || !s.entities.iter().any(|e| e.alive && e.pos.distance_sqr(s.pos) <= 25.
+                && matches!(e.short_kind(), "cow" | "sheep" | "pig" | "rabbit" | "chicken"))
+        {
+            return false;
+        }
+        hunt_candidates(s, w, 0.0..=5.0, self.can_cook_chicken(s))
+            .into_iter().take(8).any(|(e, _, _)|
+                line_of_sight(w, s.eye(), e.eye()) && approach(s, w, e.pos))
     }
 
     pub(crate) fn hunt_available(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
@@ -1440,7 +1462,7 @@ impl Forage {
 
     fn hunt_order(&mut self, s:&Snapshot, animal:&EntityInfo, drop:&'static str, seconds:i32) -> Action {
         if animal.pos.distance(s.pos) > 5. {
-            return walk(animal.pos.block(), 3.);
+            return herd_walk(animal.pos.block(), 3.);
         }
         self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
         (
@@ -1483,6 +1505,33 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    #[test]
+    fn herd_resurvey_requires_a_visible_eligible_local_animal_and_safe_ground() {
+        let (mut s, mut w) = fixture();
+        s.food = 20;
+        let mut f = Forage::default();
+        s.entities = vec![entity("cow", 1, 16)];
+        let (tool, args) = f.next(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("herdWalk"), Some(true));
+        assert!(!f.close_prey(&s, &w));
+        s.entities.push(entity("sheep", 2, 2));
+        assert!(f.close_prey(&s, &w));
+        s.entities[1].custom_named = true;
+        assert!(!f.close_prey(&s, &w));
+        s.entities[1].custom_named = false;
+        s.entities.push(EntityInfo {hostile: true, ..entity("creeper", 3, 7)});
+        assert!(!f.close_prey(&s, &w));
+        s.entities.pop();
+        w.set(s.feet().offset(1, 1, 0), "stone");
+        assert!(!f.close_prey(&s, &w));
+        w.set(s.feet().offset(1, 1, 0), "air");
+        let (tool, args) = f.next(&s, &w).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.s("uuid"), Some("2"));
+        assert!(walk(s.feet(), 0.).1.get("herdWalk").is_none());
     }
 
     #[test]

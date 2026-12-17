@@ -184,7 +184,7 @@ impl Detour {
                 && !roofed(w, e.pos.block())
         });
         // Use the same flat-ground cost as the A* heuristic on long surveys.
-        // Parkour stays disabled and walk() executes only the first short leg.
+        // Parkour stays disabled and herd_walk() executes only the first short leg.
         let ctx = dry_context(w);
         let mut plans = 0;
         for &(animal, _, _) in &herd {
@@ -224,7 +224,7 @@ impl Detour {
                 continue;
             };
             self.legs.push_back((s.tick, s.feet()));
-            return Some(walk(step.to, 0.));
+            return Some(herd_walk(step.to, 0.));
         }
         None
     }

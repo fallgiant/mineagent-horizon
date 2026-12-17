@@ -1315,6 +1315,11 @@ impl Brain {
             {
                 found = true;
             }
+            if c.phase == "foraging" && c.last.s("strategy") == Some("approach_herd")
+                && c.last.s("action") == Some("baritone.goto") && c.forage.close_prey(s, w)
+            {
+                found = true;
+            }
             // Keep resurveying for exposed ore during the longer walk back.
             // A checked gallery can cross a long landing between flights.
             // Keep the movement watchdog and replan limit active throughout.
@@ -1919,7 +1924,10 @@ impl Brain {
                             c.portal_memory.building(&args);
                         }
                         c.last.set("action", t);
-                        if args.b("foodReturn") == Some(true) {
+                        if t == "baritone.goto" && args.b("herdWalk") == Some(true) {
+                            c.last.set("strategy", "approach_herd");
+                            c.resurvey = s.millis + 600;
+                        } else if args.b("foodReturn") == Some(true) {
                             c.last.set("strategy", "return_for_food");
                         } else if args.b("breathEscape") == Some(true) {
                             c.last.set("strategy", "breath_escape");
@@ -7949,6 +7957,41 @@ mod tests {
             b.campaign_tick(&s, &w);
             assert_eq!(b.nav_task.is_none(), stop, "{surface} over {below}");
             s.millis += 600;
+        }
+    }
+
+    #[test]
+    fn herd_walk_stops_for_close_sheep_without_interrupting_pickups() {
+        for (pickup, threatened) in [(false, false), (true, false), (false, true)] {
+            let (mut b, mut s, w) = fixture();
+            s.food = 20;
+            start(&mut b, &s, &w, goal("credits"));
+            let mut c = b.campaign.take().unwrap();
+            c.awaiting = true;
+            b.mission_result = Json::obj().with("phase", "needs_assistance")
+                .with("next", Json::obj().with("kind", "forage"));
+            s.entities.push(EntityInfo {
+                id: 21, uuid: "21".into(), kind: "minecraft:cow".into(), alive: true,
+                width: 0.9, height: 1.4, pos: s.pos.add(Vec3::new(16., 0., 0.)), ..Default::default()
+            });
+            assert!(b.campaign_plan(&mut c, &s, &w).is_none());
+            assert_eq!(c.last.s("strategy"), Some("approach_herd"), "{}", c.last);
+            if pickup { c.last.set("strategy", "collect_poultry"); }
+            s.millis = c.resurvey;
+            c.next = s.millis + 2000;
+            b.campaign = Some(c);
+            s.entities.push(EntityInfo {
+                id: 22, uuid: "22".into(), kind: "minecraft:sheep".into(), alive: true,
+                width: 0.9, height: 1.3, pos: s.pos.add(Vec3::new(2.3, 0., 0.)), ..Default::default()
+            });
+            if threatened {
+                s.entities.push(EntityInfo {
+                    id: 23, uuid: "23".into(), kind: "minecraft:creeper".into(), alive: true,
+                    hostile: true, pos: s.pos.add(Vec3::new(9., 0., 0.)), ..Default::default()
+                });
+            }
+            b.campaign_tick(&s, &w);
+            assert_eq!(b.nav_task.is_none(), !pickup && !threatened);
         }
     }
 
