@@ -1056,9 +1056,17 @@ fn survey(
     // look never competes with an already-visible bank.
     if result.is_none() && stats.visible == 0 && !rays.is_empty() {
         let stop = w.seen.borrow().len() + 768;
-        if let Some(p) = lateral_sight(s, w, &rays) {
+        let mut strips = Vec::new();
+        if let Some(p) = lateral_sight(s, w, &rays, &mut strips) {
             result = route(s,w,purpose,(vec![p], visible),failed,&mut compact_probes,&mut stats);
-        } else if let Some(p) = grazing_sight(s, w, &rays, stop) {
+        } else if let Some(p) = grazing_sight(s, w, &rays, stop)
+            .or_else(|| {
+                // grazing_sight iterates in reverse. Lateral candidates
+                // were collected from the back of the pool first.
+                strips.reverse();
+                grazing_sight(s, w, &strips, stop)
+            })
+        {
             result = route(s,w,purpose,(vec![p], far_surface),failed,&mut compact_probes,&mut stats);
         }
     }
@@ -1124,7 +1132,12 @@ fn grazing_sight(s: &Snapshot, w: &Survey<'_>, rays: &[BlockPos], stop: usize) -
 // surface remains visible. Check either side of a continuous row,
 // conservatively retaining the full vertical clearance requirement.
 // Never return an occluded probe, a height guess or a stale bearing.
-fn lateral_sight(s: &Snapshot, w: &Survey<'_>, rays: &[BlockPos]) -> Option<BlockPos> {
+fn lateral_sight(
+    s: &Snapshot,
+    w: &Survey<'_>,
+    rays: &[BlockPos],
+    strips: &mut Vec<BlockPos>,
+) -> Option<BlockPos> {
     let allowance = w.limit.min(LIMIT).saturating_sub(w.seen.borrow().len() + 1800).min(768);
     if allowance == 0 { return None; }
     let view = Survey::new(w, allowance);
@@ -1142,9 +1155,12 @@ fn lateral_sight(s: &Snapshot, w: &Survey<'_>, rays: &[BlockPos]) -> Option<Bloc
                 let depth = f.y-p.y;
                 if (0..=18).contains(&depth)
                     && (2..=depth.max(4)).all(|y| air(&view,p.offset(0,y,0)))
-                    && visible(s,&view,p)
                 {
-                    return Some(p);
+                    if visible(s,&view,p) { return Some(p); }
+                    // A trunk may mask the sampled row while the bank lip
+                    // hides the neighbouring centres. Keep the first twelve
+                    // open strips for the same bounded edge-ray pass.
+                    if strips.len() < 12 { strips.push(p); }
                 }
                 if view.denied.get() {return None;}
             }
@@ -2865,7 +2881,7 @@ mod tests {
             let rays=horizon(&s,&view,Purpose::CastFrame,level,&mut Scan::default());
             assert!(!rays.is_empty() && rays.iter().all(|&p| !visible(&s,&view,p)));
             let before=view.seen.borrow().len();
-            let seed=lateral_sight(&s,&view,&rays).expect("visible strip beside the trunk");
+            let seed=lateral_sight(&s,&view,&rays,&mut Vec::new()).expect("visible strip beside the trunk");
             assert!(view.seen.borrow().len() <= before+768);
             assert!(visible(&s,&view,seed));
             let mut policy=Speedcast::default();
@@ -2880,7 +2896,7 @@ mod tests {
                 for y in 64..=68 {sim.world.set(at(25,y,side),"oak_log");}
             }
             let sealed=Survey::new(&sim.world,LIMIT);
-            assert!(lateral_sight(&s,&sealed,&rays).is_none());
+            assert!(lateral_sight(&s,&sealed,&rays,&mut Vec::new()).is_none());
             assert!(approach_bank(&s,&sim.world).is_none());
         }
     }
@@ -2923,17 +2939,51 @@ mod tests {
     }
 
     #[test]
+    fn a_bank_lip_and_a_trunk_require_a_grazing_ray_beside_the_sample_row() {
+        for d in DIR {
+            let mut sim = prep();
+            pond(&mut sim.world, d, 63, "lava");
+            let at = |r,y,t| BlockPos::new(d.0*r+d.1*t,y,d.1*r-d.0*t);
+            let s = sim.snapshot();
+            for y in 64..=66 { sim.world.set(at(45,y,0),"oak_log"); }
+            let view = Survey::new(&sim.world,LIMIT);
+            let (_, level) = leads(&s,&view,false);
+            let rays = horizon(&s,&view,Purpose::CastFrame,level,&mut Scan::default());
+            assert!(!rays.is_empty() && rays.iter().all(|&p| !visible(&s,&view,p)));
+            let stop = view.seen.borrow().len()+768;
+            let mut strips = Vec::new();
+            assert_eq!(lateral_sight(&s,&view,&rays,&mut strips),None);
+            assert_eq!(grazing_sight(&s,&view,&rays,stop),None);
+            let p = grazing_sight(&s,&view,&strips,stop).expect("exposed back strip");
+            assert!(!rays.contains(&p) && far_surface(&s,&view,p));
+            assert!(view.seen.borrow().len() <= stop);
+            let mut policy = Speedcast::default();
+            let _ = policy.approach_bank(&s,&sim.world);
+            let trace = policy.lava_report();
+            assert_eq!(trace.i("largestOpenPool"),Some(25),"{d:?} {trace}");
+            assert!(trace.i("routesTested").unwrap() > 0);
+            assert!(trace.i("reads").unwrap() <= LIMIT as i64);
+            for t in -2..=2 {
+                for y in 64..=66 { sim.world.set(at(45,y,t),"oak_log"); }
+            }
+            let mut hidden = Speedcast::default();
+            assert!(hidden.approach_bank(&s,&sim.world).is_none());
+            assert_eq!(hidden.lava_report().i("visibleSeeds"),Some(0));
+        }
+    }
+
+    #[test]
     fn lateral_sight_needs_real_open_sources_and_preserves_the_route_reserve() {
         let mut sim=compact_pool((1,0),42);
         let s=sim.snapshot();
         let rays=[BlockPos::new(47,63,0)];
         let reserve=Survey::new(&sim.world,1800);
-        assert!(lateral_sight(&s,&reserve,&rays).is_none());
+        assert!(lateral_sight(&s,&reserve,&rays,&mut Vec::new()).is_none());
         assert!(reserve.seen.borrow().is_empty());
         // compact_pool((1,0),..) maps positive cross offsets toward
         // negative Z. Cover the actual row, including the second strip.
         let at = |y,side:i32| BlockPos::new(47,y,-side);
-        let probe = |world: &GridWorld| lateral_sight(&s,&Survey::new(world,LIMIT),&rays);
+        let probe = |world: &GridWorld| lateral_sight(&s,&Survey::new(world,LIMIT),&rays,&mut Vec::new());
         assert!(probe(&sim.world).is_some());
         for side in -1..=2 {
             assert!(source(&sim.world,at(63,side),false));
