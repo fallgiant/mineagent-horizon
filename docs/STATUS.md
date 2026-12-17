@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [dry obsidian pickup](results/dec17/obsidian_fringe1.jsonl) on `bcdb1241cd99` used a supplied diamond pick to reach the first safe block 13 blocks away. The server recorded one mined block, one obsidian in inventory, a sealed nearby lava source and no damage in 294 ticks. A [second nine-donor portal](results/dec17/edge_cast10.jsonl) on `9f02921defa4` took 882 ticks to enter, compared with 877 previously. These trials show successful transit but no demonstrated speed gain.
+
 The [paired shaft replay](results/dec17/shaft_return2.jsonl) failed its baseline checks. Candidate `9f02921defa4` ascended 28 levels in 858 ticks using one lateral offset (0.994 blocks measured), preserving all 12 cap blocks. Baseline `6e70971be453` made four iron mining requests and changed four cap blocks. The baseline took a different task, so the time difference cannot establish a speedup. The replay uses a scaled terrain reconstruction.
 
 The [nine-donor bank](results/dec17/compact_salvage.jsonl) on `eacff7bb7c8d` recovered the center lava bucket before placing water and entered the Nether in 43.865 seconds. The [rotated deep bank](results/dec17/compact_deep.jsonl) verified conversion below the second drain and entered in 45.163 seconds. Each supplied trial required ten distinct lava pickups. The timings include transit but exclude discovery and gathering. Neither trial measures the success rate on natural lakes.
