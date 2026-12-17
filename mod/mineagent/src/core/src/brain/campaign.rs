@@ -1203,6 +1203,10 @@ impl Brain {
                         } else {
                             return_path::surface_step(s,w,m.from,m.to,m.kind).is_none()
                         })
+                } else if c.last.s("strategy") == Some("rejoin_ore_shaft") {
+                    self.nav.moves.get(self.nav.index).is_some_and(|m|
+                        return_path::dry_step(s,w,m.from,m.to,m.kind).is_none()
+                            || return_path::dry_step(s,w,m.to,m.from,crate::path::MoveKind::Descend).is_none())
                 } else if c.last.s("strategy") == Some("rejoin_lake_probe")
                     || (c.last.s("strategy") == Some("leave_stone_stair") && c.trail.from_surface_probe()) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
@@ -3911,6 +3915,18 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             strategy = "shaft_up";
+        }
+        // A single sideways tread can separate the stalled survey from
+        // its shaft. An ordinary stair branch needs two rising steps.
+        if strategy == "change_bearing" && ore_escape && s.integrated
+            && let Some((step, mouth)) = vertical::rejoin_shaft(s, w)
+            && c.stair_exit.as_ref().is_none_or(|(dim,p)|
+                dim == &s.dimension && mouth.y <= p.y && within_mine(mouth,*p))
+        {
+            c.ore_mouth = Some(mouth);
+            goal = Goal::Block(step.to);
+            surface_walk = Some(vec![step]);
+            strategy = "rejoin_ore_shaft";
         }
         // Repeated short river crossings never leave the long-range
         // overlap detector's radius. Only use actual grounded lava scans,
@@ -9449,6 +9465,83 @@ mod tests {
                     assert!(b.nav.moves.iter().all(|m|m.breaks.is_empty() && m.place==Some(m.from)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spent_iron_step_rejoins_the_funded_open_shaft_above_a_dry_cave() {
+        // Translated overnight terrain. A thin stone shelf over a cavern,
+        // then one open stair back to the original vertical probe. Preserve
+        // the real supporting cells in the central nine-by-nine footprint.
+        for (dx,dz) in [(0,-1),(1,0),(0,1),(-1,0)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.pos.y=59.;
+            w.ground=72;
+            let p=s.feet();
+            let rot=|x:i32,y:i32,z:i32|p.offset(-dz*x-dx*z,y,dx*x-dz*z);
+            let roof=[".........",".........",".........","#..###...","#######..",
+                "########.","#########","#########","#########"];
+            for (z,row) in roof.iter().enumerate() {
+                for (x,cell) in row.bytes().enumerate() {
+                    for y in -7..=if cell==b'.' {-1} else {-2} {
+                        w.set(rot(x as i32-4,y,z as i32-4),"air");
+                    }
+                }
+            }
+            for dy in 0..=2 {w.set(p.offset(0,dy,0),"air");}
+            for dy in 1..=7 {w.set(rot(0,dy,-1),"air");}
+            let base=rot(0,1,-1);
+            let mouth=rot(0,6,-1);
+            let side=rot(-1,6,-1);
+            for q in [side,side.up(),rot(-2,7,-1)] {w.set(q,"air");}
+            s.inventory[0]=Some(Item::new("iron_pickaxe",1));
+            s.inventory[1]=Some(Item::new("cobblestone",5));
+            for (q,id) in [(p.up().up(),"stone"),(base.down(),"air"),(base.up(),"lava"),
+                (mouth.down(),"stone"),(side.down(),"gravel"),(side.up(),"water")] {
+                let mut changed=w.clone();
+                changed.set(q,id);
+                assert!(vertical::rejoin_shaft(&s,&changed).is_none(),"{q:?} {id}");
+            }
+            let mut short=s.clone();
+            short.inventory[1]=Some(Item::new("cobblestone",4));
+            assert!(vertical::rejoin_shaft(&short,&w).is_none());
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.ore_surveys=vec![rot(0,5,-1),base,p];
+            c.last_survey=Some(p);
+            c.stationary_surveys=3;
+            c.stair_exit=Some((s.dimension.clone(),rot(-3,8,-1)));
+            let next=Json::obj().with("kind","scout").with("nearbyMatches",0)
+                .with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+            for (strategy,n) in [("rejoin_ore_shaft",1),("shaft_up",4),("shaft_up",1),("change_stair_origin",1)] {
+                c.last=Json::obj();
+                b.scout(&mut c,&s,&w,&stage,&next);
+                assert_eq!(c.last.s("strategy"),Some(strategy),"{}",c.last);
+                assert_eq!(c.ore_mouth,Some(mouth));
+                assert_eq!(b.nav.moves.len(),n);
+                for m in &b.nav.moves {
+                    assert!(m.breaks.is_empty());
+                    assert_eq!(m.from,s.feet());
+                    if strategy=="shaft_up" {
+                        assert_eq!(m.place,Some(m.from));
+                        w.set(m.from,"cobblestone");
+                        s.inventory[1].as_mut().unwrap().count-=1;
+                    } else {
+                        assert!(m.place.is_none());
+                        if m.from==p {
+                            assert_eq!(m.to,base);
+                            assert!(return_path::dry_step(&s,&w,base,p,crate::path::MoveKind::Descend).is_some());
+                            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+                        }
+                    }
+                    s.pos=m.to.bottom_center();
+                }
+                b.nav_task=None;
+            }
+            assert_eq!(s.feet(),side);
+            assert!(w.block(p.down()).unwrap().standable());
         }
     }
 

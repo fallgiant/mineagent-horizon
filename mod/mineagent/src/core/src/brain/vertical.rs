@@ -595,6 +595,10 @@ pub(super) fn open_mouth(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
     {
         return None;
     }
+    first_landing(w, origin)
+}
+
+fn first_landing(w: &dyn BlockView, origin: BlockPos) -> Option<BlockPos> {
     for dy in 1..=16 {
         let to = origin.offset(0, dy, 0);
         if !clear(w, to.up()) || !safe_ring(w, to) || !safe_ring(w, to.up()) {
@@ -608,6 +612,41 @@ pub(super) fn open_mouth(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
         }
     }
     None
+}
+
+// One step below the foot of a vertical probe, the ceiling no longer
+// leads to its mouth. Only rejoin a narrow open column with a paid,
+// cut-free climb and a dry step off the top. Commit the stair alone.
+pub(super) fn rejoin_shaft(s: &Snapshot, w: &dyn BlockView) -> Option<(Move, BlockPos)> {
+    if !s.integrated || !ready(s, w) {
+        return None;
+    }
+    let from = s.feet();
+    let mut arrival = s.clone();
+    SIDES.into_iter().find_map(|(dx, dz)| {
+        let to = from.offset(dx, 1, dz);
+        let step = super::return_path::dry_step(s, w, from, to, MoveKind::Ascend)?;
+        super::return_path::dry_step(s, w, to, from, MoveKind::Descend)?;
+        if !SIDES.into_iter().all(|(x, z)| {
+            let q = to.offset(x, 0, z);
+            q == from.up() || [q, q.up()].into_iter().all(|p| w.block(p).is_some_and(|b| stable(&b)))
+        }) {
+            return None;
+        }
+        arrival.pos = to.bottom_center();
+        let mouth = first_landing(w, to)?;
+        ore_return(&arrival, w, mouth)?;
+        Some((step, mouth))
+    })
+}
+
+fn can_disembark(s: &Snapshot, w: &dyn BlockView, mouth: BlockPos) -> bool {
+    SIDES.into_iter().any(|(x, z)| {
+        let q = mouth.offset(x, 0, z);
+        w.block(q.down()).is_some_and(|b| stable(&b))
+            && super::return_path::dry_step(s, w, mouth, q, MoveKind::Traverse).is_some()
+            && !super::super::prospect::cave_exposure(s, w, q)
+    })
 }
 
 // Ore probes can bottom out above water. Honor the entire observed
@@ -626,6 +665,11 @@ pub(super) fn ore_return(s: &Snapshot, w: &dyn BlockView, mouth: BlockPos) -> Op
         return None;
     }
     if p != mouth {
+        // Recheck the actual landing and remaining column before each
+        // pillar leg, including after a lateral handoff.
+        if !can_disembark(s, w, mouth) {
+            return None;
+        }
         return up(s, w, Some(mouth));
     }
     if !w.block(p.down()).is_some_and(|b| stable(&b)) {
