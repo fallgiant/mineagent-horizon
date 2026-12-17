@@ -416,13 +416,19 @@ impl Brain {
         let needs_step = low_timber || low_stone;
         let at_stance = if cooled { obsidian::stance(world,t,s.feet()) }
             else { !needs_step || pickup_reach(world,t,s.feet()) };
-        // The feet cell can match the single valid quarry stance several
-        // ticks before the descending player's box lands. Do not prune it
-        // as an already visited failure, or keep driving over the far edge.
-        // The ordinary approach watchdog still bounds an unconfirmed landing.
-        if (low_stone || cooled) && !s.on_ground && s.vel.y <= 0. && at_stance
-        {
-            return Controls::idle();
+        // Arrival is cell-based. On the last stair we can be beside the
+        // pinned face for several ticks before ground contact. Don't discard
+        // that sole stance as already tried. Recheck the actual ray and
+        // support on landing; stalled() above still bounds the wait.
+        if !s.on_ground && s.vel.y <= 0. && at_stance {
+            let feet = s.feet();
+            let settling_beside_face = feet.y == t.y && feet.dist_sqr(t) == 1
+                && world.block(support).is_some_and(|b| b.full() && b.standable()
+                    && !b.unsafe_floor && b.fluid == crate::blocks::Fluid::None)
+                && exposed_hit(world, Vec3::new(s.pos.x, feet.y as f64 + 1.62, s.pos.z), t).is_some();
+            if low_stone || cooled || settling_beside_face {
+                return Controls::idle();
+            }
         }
         if !walking_to_stance
             && at_stance
@@ -968,6 +974,49 @@ mod tests {
             assert!(b.mine_block(&s,&sim.world,t).attack_hold);
             sim.world.set(t.down(),"air");
             assert!(!b.mine_block(&s,&sim.world,t).attack_hold);
+        }
+    }
+
+    #[test]
+    fn stair_landing_preserves_the_only_adjacent_gravel_face_in_each_direction() {
+        let side = BlockPos::new(-7, 64, 3);
+        for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let t = side.offset(dx, 0, dz);
+            let mut w = GridWorld::flat();
+            w.ground = 67;
+            for dy in 0..3 {
+                w.set(side.offset(0, dy, 0), "air");
+            }
+            w.set(t, "gravel");
+            w.set(t.down(), "gravel");
+            w.set(t.up(), "dirt");
+            w.set(t.up().up(), "grass_block");
+            let goals = stances(&w, t, false);
+            assert_eq!(goals.len(), 1);
+            assert!(goals[0].is_in_goal(side));
+            let pos = side.bottom_center().add(Vec3::new(dx as f64 * 0.2, 0., dz as f64 * 0.2));
+            let sim = Sim::new(w, pos);
+            let mut b = start(&sim, "minecraft:gravel", false);
+            b.nav.start(Goal::GetTo(t), NavSettings::default());
+            let mut s = sim.snapshot();
+            s.on_ground = false;
+            s.vel.y = -0.26;
+            s.crosshair = Some(Crosshair::Block { pos: t, face: [0,1,0] });
+            for h in [0.76, 0.42, 0.04] {
+                s.pos.y = pos.y + h;
+                let c = b.mine_block(&s, &sim.world, t);
+                assert!(!c.attack_hold && c.forward == 0.);
+                assert!(b.mining.rejected.is_empty());
+                assert!(matches!(b.nav.goal, Some(Goal::GetTo(p)) if p == t));
+            }
+            s.pos = pos;
+            s.on_ground = true;
+            assert!(b.mine_block(&s, &sim.world, t).attack_hold);
+            // A flood between arrival and contact still vetoes the swing.
+            let mut wet = sim.world.clone();
+            wet.set(t.offset(dz, 0, -dx), "water");
+            assert!(!b.mine_block(&s, &wet, t).attack_hold);
+            assert!(b.mining.rejected.contains(&t));
         }
     }
 
