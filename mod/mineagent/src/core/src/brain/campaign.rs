@@ -1556,6 +1556,17 @@ impl Brain {
         if self.shelter_if_needed(c, s, w) {
             return None;
         }
+        if credits && !c.awaiting && c.phase == "foraging"
+            && let Some((action, args)) = c.forage.kitchen_pickup(s,w)
+        {
+            c.last.set("strategy","collect_poultry");
+            c.last.set("action",action.as_str());
+            if action == "baritone.goto" {
+                c.last.set("reply",self.call_inner(&action,&args,s,w));
+            }
+            c.next = s.millis + 100;
+            return None;
+        }
         if c.awaiting {
             c.awaiting = false;
             c.last = self.mission_status();

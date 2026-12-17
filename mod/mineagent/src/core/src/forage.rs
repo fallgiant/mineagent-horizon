@@ -53,6 +53,8 @@ struct Source {
     animal: Option<String>,
     emergency_start: Option<(i32, f32, Vec3)>,
     food_drop: &'static str,
+    chicken_before: Option<u32>,
+    pickup_since: Option<u64>,
     old_drops: Vec<i32>,
     attempts: u8,
     uses: u8,
@@ -1077,6 +1079,9 @@ impl Forage {
             animal,
             emergency_start: None,
             food_drop,
+            chicken_before: (self.allow_kitchen && food_drop == "chicken" && s.count("furnace") == 0)
+                .then(|| s.count("chicken")),
+            pickup_since: None,
             attempts: 0,
             uses: 0,
             old_drops: s
@@ -1131,6 +1136,39 @@ impl Forage {
             // disappeared entity, even if a numeric ID is reused.
             source.emergency_start = None;
         }
+    }
+
+    // With raw chicken already carried, the mission can start crafting on
+    // the very tick combat ends. Let the last drop arrive before starting a
+    // new mission, even when no further prey would trigger another forage.
+    pub(crate) fn kitchen_pickup(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Action> {
+        let source = self.source.as_mut()?;
+        let before = source.chicken_before?;
+        if !self.allow_kitchen || !s.integrated || s.creative || s.dead || !s.in_world
+            || s.dimension != source.dimension || s.food < 15 || s.health < 14.
+            || s.in_water || s.in_lava || s.on_fire || s.hurt_time > 0 || s.damage_taken > 0.
+            || s.vehicle.is_some() || s.gliding || s.using_item || s.menu.is_some() || s.screen_open
+            || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            || near_threat(s, s.pos) || s.count("chicken") != before
+            || s.count("furnace") > 0 || !workshop::can_accept(s, &Item::new("chicken",1))
+            || s.entities.iter().any(|e| Some(&e.uuid) == source.animal.as_ref()
+                && e.alive && e.health != Some(0.))
+        {
+            self.source = None;
+            return None;
+        }
+        let since = *source.pickup_since.get_or_insert(s.tick);
+        if s.tick.saturating_sub(since) >= 40 {
+            self.source = None;
+            return None;
+        }
+        if s.on_ground && safe(w, s.feet()) && let Some(order) = self.collect(s,w) {
+            return Some(order);
+        }
+        // Death, drop spawn and pickup receipts can arrive separately.
+        // Do not path to an inferred position or count a feather as food.
+        Some(("game.get_state".into(), Json::obj()))
     }
 
     fn collect(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Action> {
@@ -1954,6 +1992,42 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "furnace.smelt");
         s.inventory[0] = None;
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+    }
+
+    #[test]
+    fn final_bird_does_not_yield_to_the_furnace_before_pickup_or_timeout() {
+        let (mut s,w) = fixture();
+        s.integrated = true;
+        s.food = 20;
+        s.inventory[0] = Some(Item::new("chicken",2));
+        let mut f = Forage::default();
+        f.allow_kitchen = true;
+        let bird = entity("chicken",9,3);
+        s.entities = vec![entity("item",7,3)];
+        f.remember(&s,bird.pos,Some(bird.uuid.clone()),"chicken");
+        assert_eq!(f.kitchen_pickup(&s,&w).unwrap().0,"game.get_state");
+        s.tick += 3;
+        s.entities.push(entity("item",8,4));
+        let (action,args) = f.kitchen_pickup(&s,&w).unwrap();
+        assert_eq!(action,"baritone.goto");
+        assert_eq!(args.i("x"),Some(4));
+        assert_eq!(args.b("allowBreak"),Some(false));
+        s.inventory[1] = Some(Item::new("feather",1));
+        assert!(f.kitchen_pickup(&s,&w).is_some());
+        s.inventory[0] = Some(Item::new("chicken",3));
+        assert!(f.kitchen_pickup(&s,&w).is_none());
+        assert!(f.source.is_none());
+        for threat in [false,true] {
+            f.remember(&s,bird.pos,Some(bird.uuid.clone()),"chicken");
+            assert_eq!(f.kitchen_pickup(&s,&w).unwrap().0,"game.get_state");
+            if threat {
+                s.entities.push(EntityInfo { hostile:true,..entity("zombie",12,5) });
+            } else {
+                s.tick += 40;
+            }
+            assert!(f.kitchen_pickup(&s,&w).is_none());
+            assert!(f.source.is_none());
+        }
     }
 
     #[test]
