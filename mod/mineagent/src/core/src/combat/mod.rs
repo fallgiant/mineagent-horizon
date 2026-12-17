@@ -370,8 +370,10 @@ impl Combat {
     /// One combat tick. Returns None when there is nothing to fight (other controllers run).
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
         let previous = self.tactics.action;
+        let shoreline = self.order.as_ref().and_then(|o|o.request_id.as_deref())
+            .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE));
         let mut c = self.decide(s, world, trust)?;
-        self.volley.apply(s, world, &mut c);
+        if !shoreline { self.volley.apply(s, world, &mut c); }
         // Log input and observed flight separately from damage and victory.
         // A short technique can begin and end between two status requests.
         if c.attack_click
@@ -440,6 +442,24 @@ impl Combat {
         {
             self.stop(true,"rabbit_run_changed");
             return None;
+        }
+        if let Some(o)=self.order.as_ref()
+            && o.request_id.as_deref().is_some_and(|id|id.starts_with(crate::forage::fish::SHORE))
+        {
+            let control = target.as_ref().filter(|e| !self.paused && !o.allow_aerial && !o.continuous
+                && self.tactics.style==Style::Sword && self.tactics.mode==Mode::Legit
+                && o.request_id==Some(format!("{}{}-{}",crate::forage::fish::SHORE,e.id,o.started_ms))
+                && o.deadline_ms==o.started_ms.checked_add(2000) && o.target.matches(e))
+                .and_then(|e| crate::forage::fish::controls(s,world,e));
+            self.nav.stop();
+            let Some(c)=control else {
+                self.stop(true,"shore_changed");
+                return None;
+            };
+            self.movement="forage_hold";
+            self.target_id=target.as_ref().map(|e|e.id);
+            if c.attack_click { self.attacks+=1; }
+            return Some(c);
         }
         // A hungry, wounded survivor may take a stationary meal opportunity.
         // Never turn this into a pursuit or use the last known position.
@@ -1383,6 +1403,30 @@ mod tests {
             let c=combat.tick(&s,&w,&NoTrust).unwrap();
             assert!(c.forward>0. && !c.use_hold && !c.attack_click);
         }
+    }
+
+    #[test]
+    fn shoreline_combat_cannot_chase_a_fish_or_switch_targets() {
+        let (mut combat,mut s)=receipt_fixture(false);
+        let mut w=GridWorld::flat();
+        s.integrated=true;
+        s.food=8;
+        s.inventory[0]=Some(crate::snapshot::Item::new("stone_axe",1));
+        s.entities[0]=EntityInfo {id:7,uuid:"z-7".into(),kind:"cod".into(),alive:true,
+            pos:Vec3::new(1.45,63.55,0.5),width:0.5,height:0.3,health:Some(3.),..Default::default()};
+        w.set(s.feet().offset(1,-1,0),"water[level=0]");
+        let mut forage=crate::forage::Forage::default();
+        forage.allow_kitchen=true;
+        let (_,args)=forage.next(&s,&w).unwrap();
+        let order=combat.order.as_mut().unwrap();
+        order.request_id=Some(args.s("requestId").unwrap().into());
+        order.deadline_ms=Some(2000);
+        combat.configure(Some("legit"),Some("sword")).unwrap();
+        let c=combat.tick(&s,&w,&NoTrust).unwrap();
+        assert!(!c.jump && !c.sprint && !c.attack_click && c.forward==0. && c.strafe==0.);
+        s.entities[0].pos.x=2.2;
+        assert!(combat.tick(&s,&w,&NoTrust).is_none());
+        assert!(combat.order.is_none());
     }
 
     #[test]

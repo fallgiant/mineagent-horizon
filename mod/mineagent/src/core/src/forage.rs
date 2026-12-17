@@ -14,6 +14,7 @@ mod banks;
 mod critical;
 mod desert;
 mod fields;
+pub(crate) mod fish;
 mod frontier;
 mod herds;
 pub(crate) mod rabbit;
@@ -33,6 +34,7 @@ pub struct Forage {
     timber: trees::Memory,
     desert: desert::Survey,
     herd: herds::Detour,
+    angler: fish::Angler,
     herd_probe: Option<(u64, u64)>,
     cover_probe: Option<u64>,
     food_miss: Option<u64>,
@@ -646,6 +648,7 @@ impl Forage {
         if !s.health.is_finite() || near_threat(s, s.pos) {
             return false;
         }
+        if self.allow_kitchen && self.angler.passing(s,w) { return true; }
         // A second drop can still be airborne when the food search resumes.
         // Recheck a recent local source before walking away, without spending
         // a pickup attempt until next() revalidates and dispatches the route.
@@ -1518,6 +1521,7 @@ impl Forage {
             .max()
             .unwrap_or(0);
         if edible > 0 { self.empty_ground.clear(); }
+        else if self.allow_kitchen && let Some(wait)=self.angler.wait(s,w) {return Some(wait);}
         if s.food < 18 && edible > 0 && (s.health <= 6. || s.food <= 6 || edible >= 4) {
             return Some(("player.eat".into(), Json::obj()));
         }
@@ -1613,6 +1617,7 @@ impl Forage {
             return Some(step);
         }
         let Some((animal, drop)) = choice else {
+            if self.allow_kitchen && edible==0 && let Some(action)=self.angler.next(s,w) { return Some(action); }
             let detour = self.herd.approach(s, w, can_cook);
             if detour.is_none() && edible == 0 {
                 self.food_miss = Some(s.tick);
