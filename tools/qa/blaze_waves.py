@@ -79,6 +79,21 @@ class Waves(Trial):
             self.command(f"setblock {13+n} 112 {z} redstone_block", NETHER)
         self.summon("blaze", 6)
 
+    def cancel_audited(self, cursors):
+        # Trial.stop() starts a control-socket "wait" task. Horizon records
+        # that task as agent input. Observe the clock instead and keep the
+        # original input audit active through confirmed cancellation.
+        self.guard(NETHER)
+        check(call("agent.campaign_cancel")["active"] is False, "Campaign did not cancel")
+        end = self.guard(NETHER)["ticks"] + 5
+        deadline = time.monotonic() + 10
+        while self.guard(NETHER)["ticks"] < end:
+            check(time.monotonic() < deadline, "Client stalled during cancellation")
+            time.sleep(.05)
+        check(call("agent.campaign_status")["active"] is False, "Campaign still active")
+        audit(cursors)
+        self.playing = False
+
     def fight(self, seconds):
         self.playing = True
         cursors = {k: ctl(k)["last"] for k in ("input-log","events")}
@@ -118,8 +133,7 @@ class Waves(Trial):
         else:
             emit("wave_timeout", observed=sorted(seen), items=sorted(items))
             raise RuntimeError("Missing kills or pickup")
-        self.stop()
-        audit(cursors)
+        self.cancel_audited(cursors)
         def test(predicate):
             return self.command("execute " + predicate, NETHER)
         inventory = counts()

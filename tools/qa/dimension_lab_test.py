@@ -436,6 +436,34 @@ class DimensionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Missing saved credits"):
                 self.simulate("end")
 
+    def test_waves_audit_through_cancel_without_control_wait(self):
+        waves = lab.blaze_waves
+        for intrusion in (False, True):
+            with patch.object(nether, "INSTANCE", lab.NETHER):
+                trial = waves.Waves("session")
+            trial.playing = True
+            cursors = {"input-log": 57, "events": 22}
+            def audit(history):
+                self.assertTrue(trial.playing)
+                self.assertIs(history, cursors)
+                self.assertEqual(guard.call_count, 4)
+                if intrusion:
+                    raise RuntimeError("External input or command")
+            with patch.object(trial,"guard",side_effect=[dict(ticks=t) for t in (1264,1272,1274,1277)]) as guard, \
+                 patch.object(waves.time,"sleep"), patch.object(waves,"audit",side_effect=audit) as watch, \
+                 patch.object(waves,"call",return_value=dict(active=False)) as call, \
+                 patch.object(nether,"ticks",side_effect=AssertionError("control wait")), \
+                 patch.object(waves,"ctl",side_effect=AssertionError("unexpected control")):
+                if intrusion:
+                    with self.assertRaisesRegex(RuntimeError, "External input"):
+                        trial.cancel_audited(cursors)
+                else:
+                    trial.cancel_audited(cursors)
+                self.assertEqual(trial.playing, intrusion)
+                watch.assert_called_once()
+                self.assertEqual([r.args[0] for r in call.call_args_list],
+                                 ["agent.campaign_cancel", "agent.campaign_status"])
+
     def test_delayed_waves_with_one_campaign_and_no_live_commands(self):
         waves = lab.blaze_waves
         with patch.object(nether, "INSTANCE", lab.NETHER):
@@ -464,7 +492,7 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(kw["stages"],[dict(goal="eyes", count=10)])
             controls.append(tool)
             return dict(active=True)
-        def stop():
+        def stop(cursors):
             trial.playing = False
             controls.append("stop")
         def command(text, dimension):
@@ -473,7 +501,7 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(dimension, nether.NETHER)
             return ["Test passed. Count: 1"] if "items entity" in text else ["Test passed"]
         emitted = []
-        with patch.object(trial,"guard",side_effect=observe), patch.object(trial,"stop",side_effect=stop), \
+        with patch.object(trial,"guard",side_effect=observe), patch.object(trial,"cancel_audited",side_effect=stop), \
              patch.object(trial,"command",side_effect=command),patch.object(waves.time,"sleep"), \
              patch.object(waves,"call",side_effect=call),patch.object(waves,"audit") as audit, \
              patch.object(waves,"counts",return_value=dict(blaze_rod=1)), \
