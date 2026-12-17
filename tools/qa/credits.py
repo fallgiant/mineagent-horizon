@@ -48,6 +48,17 @@ def survey_receipt(campaign, previous, fluid="lava"):
     return previous
 
 
+def basalt_telemetry(campaign):
+    """Keep compact diagnostics in existing samples without new audit events or probes."""
+    trace = campaign.get("basaltCrossing")
+    if not isinstance(trace, dict):
+        return {}
+    keys = ("apron", "height", "maxRise", "shoreAttempts", "reason", "attempts",
+            "pathLength", "offset", "retreat", "reached", "repeats")
+    sample = {k: trace[k] for k in keys if k in trace and type(trace[k]) in (int, bool, str)}
+    return {"basaltCrossing": sample} if sample else {}
+
+
 def forage_telemetry(observed):
     """Report observations only. Native prey checks also use size, taming and other hidden data."""
     inventory = observed.get("inventory")
@@ -552,6 +563,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
                      conventionalBankMisses=campaign.get("conventionalBankMisses"),
                      island=campaign.get("island"), boat=campaign.get("boat"),
+                     **basalt_telemetry(campaign),
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),

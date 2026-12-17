@@ -30,6 +30,24 @@ class SurveyReceiptTests(unittest.TestCase):
             call.assert_not_called()
 
 
+class BasaltTelemetryTests(unittest.TestCase):
+    def test_no_new_events_probes_or_location_fields(self):
+        trace = dict(apron=True, height=8, maxRise=6, shoreAttempts=11, reason="no_shore",
+                     attempts=0, pathLength=0, offset=1, retreat=False, reached=False, repeats=5)
+        with patch.object(credits, "emit") as emit, patch.object(credits, "native") as native, \
+                patch.object(credits, "control") as control:
+            for value in (None, {}, [], {"position": [0, 0, 0]}, {"height": [1, 2, 3]}):
+                self.assertEqual(credits.basalt_telemetry({"basaltCrossing": value}), {})
+            self.assertEqual(credits.basalt_telemetry({}), {})
+            campaign = dict(basaltCrossing=dict(trace, route=[[1, 2, 3]], x=234))
+            self.assertEqual(credits.basalt_telemetry(campaign), dict(basaltCrossing=trace))
+            campaign["basaltCrossing"]["attempts"] = 3
+            self.assertEqual(credits.basalt_telemetry(campaign)["basaltCrossing"]["attempts"], 3)
+            emit.assert_not_called()
+            control.assert_not_called()
+            native.assert_not_called()
+
+
 class ForageTelemetryTests(unittest.TestCase):
     def test_missing_snapshot_is_not_empty(self):
         self.assertEqual(credits.forage_telemetry({}),

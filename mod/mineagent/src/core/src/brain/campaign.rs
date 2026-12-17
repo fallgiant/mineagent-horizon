@@ -690,6 +690,9 @@ impl Campaign {
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
             .with("dragonCycle", self.endgame.cycle_report())
             .with("stronghold", self.endgame.stronghold_report())
+            .with("basaltCrossing", (s.in_world && s.dimension == self.dimension
+                && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether"))
+                .then(|| self.sea.report()))
             .with("compactEdgeTrace", self.speedcast.edge_report())
             .with("lavaSurvey", self.speedcast.lava_report())
             .with("waterSurvey", self.speedcast.water_report())
@@ -8268,6 +8271,26 @@ mod tests {
                 assert!(c.gold_controls(&s, &w).is_none());
             }
         }
+    }
+
+    #[test]
+    fn basalt_diagnostics_only_follow_the_current_nether_session() {
+        let (mut b, mut s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits").with("freshWorld", true));
+        let c = b.campaign.as_mut().unwrap();
+        assert_eq!(c.report(&s).get("basaltCrossing"), Some(&Json::Null));
+        s.dimension = "minecraft:the_nether".into();
+        // A snapshot may precede the campaign's dimension reset.
+        assert_eq!(c.report(&s).get("basaltCrossing"), Some(&Json::Null));
+        c.dimension.clone_from(&s.dimension);
+        s.integrated = true;
+        let _ = c.sea.next(&s, &w, false);
+        let baseline = c.sea.report();
+        assert_eq!(baseline.b("apron"), Some(false));
+        assert_eq!(c.report(&s).get("basaltCrossing"), Some(&baseline));
+        assert_eq!(c.sea.report(), baseline);
+        s.in_world = false;
+        assert_eq!(c.report(&s).get("basaltCrossing"), Some(&Json::Null));
     }
 
     #[test]
