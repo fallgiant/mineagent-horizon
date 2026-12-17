@@ -368,6 +368,7 @@ pub(super) struct Cycle {
     start: Option<u64>,
     descent: Option<u64>,
     perched: bool,
+    first_perch: Option<(u64, i32)>,
     window_ended: bool,
     growl_since: Option<u64>,
     turn_step: Option<(u64, Site, Step)>,
@@ -405,6 +406,7 @@ impl Cycle {
             .with("status", self.status.unwrap_or("idle"))
             .with("terminal", self.done)
             .with("perchSeen", self.perched)
+            .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
             .with("liftTurn", self.lift_turn)
             .with("lastHazard", self.last_hazard.map(|(reason, _)| reason))
@@ -461,11 +463,25 @@ impl Cycle {
         // A pending use may straddle the landing or takeoff. Preserve
         // the click phase for attribution, but never reopen the first window.
         if matches!(s.dragon_phase, Some(5..=7)) {
+            // A gap in the phase or a different dragon disqualifies the
+            // extension permanently, without changing normal cycle timing.
+            let boss = s
+                .entities
+                .iter()
+                .find(|e| e.hostile && e.alive && e.short_kind() == "ender_dragon")
+                .map(|e| e.id);
+            if !self.perched {
+                self.first_perch = boss.map(|id| (s.tick, id));
+            } else if self.first_perch.map(|(_, id)| id) != boss {
+                self.first_perch = None;
+            }
             self.perched = true;
         } else if matches!(s.dragon_phase, Some(4 | 9))
             || self.perched && matches!(s.dragon_phase, Some(0..=3 | 8))
         {
             self.window_ended = true;
+        } else if self.perched {
+            self.first_perch = None;
         }
         if self.observe_displaced_cap(s, w) { return; }
         if self.waiting && s.tick.checked_sub(self.use_tick).is_none_or(|age| age > 8) {
@@ -520,6 +536,46 @@ impl Cycle {
         }
     }
 
+    // A long descent can consume most of the first perch's scan and
+    // breath interval. Allow at most 12 more seconds after a verified hit,
+    // never more than 20 seconds from landing. Later hits cannot renew it.
+    fn within_window(&self, s: &Snapshot, tick: u64) -> bool {
+        let Some(start) = self.descent else {
+            return true;
+        };
+        if tick.saturating_sub(start) <= 400 {
+            return true;
+        }
+        let Some((landed, boss)) = self.first_perch else {
+            return false;
+        };
+        !self.window_ended
+            && self.confirmed > 0
+            && self.confirmed == self.uses
+            && self.after.is_some_and(|hp| hp > 0.)
+            && matches!(s.dragon_phase, Some(5..=7))
+            && (start..=start.saturating_add(400)).contains(&landed)
+            && tick.saturating_sub(start) <= 640
+            && tick.saturating_sub(landed) <= 400
+            && self.boss == Some(boss)
+            && parts(s).is_some_and(|(head, _)| head.id == boss)
+    }
+
+    fn followup_range(&self, s: &Snapshot, site: Site, use_at: u64) -> bool {
+        if self.descent.is_none_or(|t| use_at.saturating_sub(t) <= 400) {
+            return true;
+        }
+        // Neither a projected flyby nor an earlier close pass is enough.
+        // Check the same hitbox now and one tick ahead at both clicks.
+        let center = site.head.center();
+        parts(s).is_some_and(|(head, neck)| {
+            Some(head.id) == self.boss
+                && [head, neck].into_iter().any(|e| {
+                    e.pos.distance(center) <= 4.2 && e.pos.add(e.vel).distance(center) <= 4.2
+                })
+        })
+    }
+
     fn safe_site(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
         site.covered(w)
             && !s.entities.iter().any(|e| {
@@ -549,7 +605,7 @@ impl Cycle {
             || s.eye_in_water
             || threat(s)
             || !matches!(s.dragon_phase, Some(3 | 5..=7))
-            || self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400)
+            || !self.within_window(s, s.tick)
         {
             return None;
         }
@@ -687,6 +743,7 @@ impl Cycle {
     // crystals intact, but never hold normal combat hostage to bad luck.
     pub(super) fn staging(&self, s: &Snapshot) -> bool {
         !self.done
+            && (self.waiting || self.within_window(s, s.tick))
             && self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
             && solo(s, self.lab)
             && equipped(s)
@@ -696,6 +753,7 @@ impl Cycle {
 
     fn can_approach(&self, s: &Snapshot) -> bool {
         !self.done
+            && self.within_window(s, s.tick)
             && !self.lift.active()
             && (!self.lift.lost_cap() || s.health >= 16. && s.hurt_time == 0 && s.damage_taken == 0.)
             && self.staging_since.is_some()
@@ -1017,7 +1075,7 @@ impl Cycle {
         if matches!(s.dragon_phase, Some(3 | 5..=7)) {
             self.descent.get_or_insert(s.tick);
         }
-        if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 400) {
+        if !self.within_window(s, s.tick) {
             self.stop("budget");
             return None;
         }
@@ -1180,6 +1238,7 @@ impl Cycle {
             if s.tick.saturating_sub(t) >= 3
                 && (self.uses == 0 || s.tick.saturating_sub(self.use_tick) >= 11)
                 && opportunity(s, site, false)
+                && self.followup_range(s, site, s.tick)
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
                 && let Some((h, _)) = parts(s)
@@ -1241,6 +1300,9 @@ impl Cycle {
             .is_some_and(|yaw| wrap_degrees(yaw - s.yaw).abs() < 4.)
             && interact::reachable(s, site.foot.down())
             && opportunity(s, site, true)
+            // A placement receipt and three settled ticks must still fit.
+            && self.within_window(s, s.tick.saturating_add(4))
+            && self.followup_range(s, site, s.tick.saturating_add(4))
             && !s
                 .entities
                 .iter()

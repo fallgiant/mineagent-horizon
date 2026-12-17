@@ -180,3 +180,120 @@ fn fast_early_landing_waits_for_cooldown_and_takeoff_closes_the_window() {
     assert!(c.tick(&s, &w, &stage).is_none());
     assert_eq!(c.status, Some("window_closed"));
 }
+
+// A zero-cycle hit followed by the first observed landing and a breath.
+// Keep the original placement, consumption and damage receipts intact.
+fn landed_after_hit(delay: u64) -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut s, mut w, stage) = fixture();
+    let mut c = place(&mut s, &mut w, &stage);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    let site = c.site.unwrap();
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    s.entities[0].health = Some(157.);
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert_eq!((c.uses, c.confirmed), (1, 1));
+    s.selected = 1;
+    s.crosshair = Some(Crosshair::Block {
+        pos: site.foot.down(),
+        face: interact::UP,
+    });
+    s.tick = c.descent.unwrap() + delay;
+    s.dragon_phase = Some(6);
+    c.observe(&s, &w);
+    s.tick += 20;
+    s.dragon_phase = Some(5);
+    c.observe(&s, &w);
+    (c, s, w, stage)
+}
+
+#[test]
+fn same_perch_followup_rechecks_range_at_placement_and_detonation() {
+    let (mut c, mut s, mut w, stage) = landed_after_hit(200);
+    let site = c.site.unwrap();
+    s.tick = c.descent.unwrap() + 480;
+    s.dragon_phase = Some(6);
+    let near = [s.entities[0].pos, s.entities[1].pos];
+    let far = [5.6, 4.6].map(|x| site.head.center().add(Vec3::new(x, 0., 0.)));
+    for (i, pos) in far.into_iter().enumerate() {
+        s.entities[i].pos = pos;
+    }
+    c.observe(&s, &w);
+    assert!(opportunity(&s, site, true));
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    for (i, pos) in near.into_iter().enumerate() {
+        s.entities[i].pos = pos;
+    }
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    w.set(site.foot, "red_bed[facing=east,part=foot]");
+    w.set(site.head, "red_bed[facing=east,part=head]");
+    s.inventory[1] = None;
+    s.crosshair = Some(Crosshair::Block {
+        pos: site.foot,
+        face: [-1, 0, 0],
+    });
+    s.tick += 1;
+    c.observe(&s, &w);
+    s.tick += 3;
+    for (i, pos) in far.into_iter().enumerate() {
+        s.entities[i].pos = pos;
+        s.entities[i].vel = Vec3::new(-0.6, 0., 0.);
+    }
+    c.observe(&s, &w);
+    assert!(opportunity(&s, site, false)); // projected only
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    for (i, pos) in near.into_iter().enumerate() {
+        s.entities[i].pos = pos;
+        s.entities[i].vel = Vec3::ZERO;
+    }
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (2, 2, 1));
+}
+
+#[test]
+fn followup_never_reopens_after_missing_phase_takeoff_or_changed_dragon() {
+    for event in 0..4 {
+        let (mut c, mut s, w, stage) = landed_after_hit(200);
+        match event {
+            0 => s.dragon_phase = None,
+            1 => s.dragon_phase = Some(4),
+            2 => s.entities[0].id = 900,
+            _ => c.confirmed = 0,
+        }
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.entities[0].id = 100;
+        s.dragon_phase = Some(6);
+        s.tick = c.descent.unwrap() + 401;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.done);
+    }
+}
+
+#[test]
+fn dimension_scan_timings_fit_first_perch_only_and_have_a_fixed_deadline() {
+    // Approximate 20 TPS offsets from supplied runs 9, 17 and 23.
+    // Timing eligibility only. The samples cannot prove range or a hit.
+    for (landing, scan, end) in [(202, 480, 602), (166, 444, 566), (302, 588, 640)] {
+        let (mut c, mut s, w, stage) = landed_after_hit(landing);
+        let start = c.descent.unwrap();
+        s.tick = start + scan;
+        s.dragon_phase = Some(6);
+        c.observe(&s, &w);
+        assert!(c.within_window(&s, s.tick));
+        s.tick = start + end;
+        c.observe(&s, &w);
+        assert!(c.within_window(&s, s.tick));
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.tick += 1;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.status, Some("budget"));
+    }
+}
