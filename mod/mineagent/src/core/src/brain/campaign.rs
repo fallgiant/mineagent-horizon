@@ -2561,10 +2561,10 @@ impl Brain {
         if c.melee_runner.is_some_and(|(_,until)| s.millis >= until.saturating_add(4000)) {
             c.melee_runner = None;
         }
-        let solo = s.integrated && stage.s("goal")==Some("credits")
-            && stage.b("freshWorld")==Some(true)
+        let solo_world = s.integrated && stage.b("freshWorld")==Some(true)
             && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
             && !s.entities.iter().any(|e| e.is_player);
+        let solo = solo_world && stage.s("goal")==Some("credits");
         // At 14 hunger a cooked ration still fits. Waiting for armor to
         // fail before making a meal gap can spend the entire sprint bar.
         let hungry_chase = solo && s.food <= 14;
@@ -2663,7 +2663,8 @@ impl Brain {
         }
         // Mixed melee pressure used to drop the escape at eight blocks
         // whenever hunger was too high to qualify for a retreat meal.
-        let pack = c.pack.observe(s,w,solo,self.eating.is_some());
+        let pack_scope = solo_world && matches!(stage.s("goal"),Some("credits"|"dragon"));
+        let pack = c.pack.observe(s,w,pack_scope,self.eating.is_some());
         let emergency = !pack.is_empty() && !ranged && !shooter_present;
         if emergency {
             for &(_,p) in &pack {
@@ -2880,6 +2881,11 @@ impl Brain {
         } else {
             c.evade.tick_escape(s, w)
         };
+        let controls = if (emergency || coast && !shooter_present) && self.eating.is_none()
+            && c.pack.redirect(s,w,&mut c.evade,&controls)
+        {
+            c.evade.tick_escape(s,w)
+        } else { controls };
         // The navigator measures full blocks. It can arrive just inside
         // the continuous tracking radius. Hand off on this same tick so
         // a paused child cannot start a generic meal without the gap checks.
