@@ -941,6 +941,9 @@ fn survey(
     if !water && nearby.is_empty() && w.seen.borrow().len() < LIMIT - 4000 {
         nearby = valley_infill(s, w);
     }
+    let recheck = !water && s.feet().y >= 48;
+    let mut rays = Vec::new();
+    if recheck { rays.extend(nearby.iter().copied().take(12)); }
     let mut result = route(s, w, purpose, nearby, failed, &mut compact_probes, &mut stats);
     if result.is_none() {
         if w.seen.borrow().len() > LIMIT - 4000 {
@@ -948,14 +951,56 @@ fn survey(
         } else {
             stats.horizon = true;
             let distant = horizon(s, w, purpose, level, &mut stats);
+            if recheck { rays.extend(distant.iter().copied().take(12)); }
             result = route(s, w, purpose, distant, failed, &mut compact_probes, &mut stats);
         }
+    }
+    // Preserve the first pass and its entire route budget. A second
+    // look never competes with an already-visible bank.
+    if result.is_none() && stats.visible == 0 && !rays.is_empty()
+        && let Some(p) = lateral_sight(s, w, &rays)
+    {
+        result = route(s,w,purpose,vec![p],failed,&mut compact_probes,&mut stats);
     }
     stats.reads = w.seen.borrow().len();
     stats.denied = w.denied.get();
     stats.missing = w.missing.get();
     log.finish(s, purpose, &stats, result);
     (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0)
+}
+
+// The three-block horizon grid extends a sample along its radius.
+// A tree can mask every point on that line while the neighboring
+// surface remains visible. Check either side of a continuous row,
+// conservatively retaining the full vertical clearance requirement.
+// Never return an occluded probe, a height guess or a stale bearing.
+fn lateral_sight(s: &Snapshot, w: &Survey<'_>, rays: &[BlockPos]) -> Option<BlockPos> {
+    let allowance = w.limit.min(LIMIT).saturating_sub(w.seen.borrow().len() + 1800).min(768);
+    if allowance == 0 { return None; }
+    let view = Survey::new(w, allowance);
+    let f = s.feet();
+    let mut tested = HashSet::new();
+    // Start at the far side. At shallow viewing angles the near edge
+    // of the lava is itself hidden behind the last solid bank block.
+    for &seed in rays.iter().rev() {
+        let (a,b) = if (seed.x-f.x).abs() >= (seed.z-f.z).abs() {(0,1)} else {(1,0)};
+        for dir in [-1,1] {
+            for i in 1..=2 {
+                let p = seed.offset(a*dir*i,0,b*dir*i);
+                if p.dist_sqr(f) > 80*80 || !source(&view,p,false) || !air(&view,p.up()) {break;}
+                if !tested.insert(p) || rays.contains(&p) {continue;}
+                let depth = f.y-p.y;
+                if (0..=18).contains(&depth)
+                    && (2..=depth.max(4)).all(|y| air(&view,p.offset(0,y,0)))
+                    && visible(s,&view,p)
+                {
+                    return Some(p);
+                }
+                if view.denied.get() {return None;}
+            }
+        }
+    }
+    None
 }
 
 // The nine-deep horizon cannot see even an unobstructed valley floor
@@ -2547,6 +2592,59 @@ mod tests {
             assert_eq!(edge::hint(&s, &sim.world).unwrap().b("compactEdge"), Some(true));
             assert!(policy.approach_bank(&s, &sim.world).is_none());
         }
+    }
+
+    #[test]
+    fn a_tree_can_mask_the_sample_grid_without_hiding_the_whole_lake() {
+        for d in DIR {
+            let mut sim=compact_pool(d,42);
+            let mut s=sim.snapshot();
+            s.integrated=true;
+            let at=|r,y,t| BlockPos::new(d.0*r+d.1*t,y,d.1*r-d.0*t);
+            for y in 64..=68 {sim.world.set(at(25,y,0),"oak_log");}
+            let view=Survey::new(&sim.world,LIMIT);
+            let (near,level)=leads(&s,&view,false);
+            assert!(near.is_empty());
+            let rays=horizon(&s,&view,Purpose::CastFrame,level,&mut Scan::default());
+            assert!(!rays.is_empty() && rays.iter().all(|&p| !visible(&s,&view,p)));
+            let before=view.seen.borrow().len();
+            let seed=lateral_sight(&s,&view,&rays).expect("visible strip beside the trunk");
+            assert!(view.seen.borrow().len() <= before+768);
+            assert!(visible(&s,&view,seed));
+            let mut policy=Speedcast::default();
+            let step=policy.approach_bank(&s,&sim.world);
+            let report=policy.lava_report();
+            assert!(report.i("visibleSeeds").unwrap()>0);
+            assert!(report.i("routesTested").unwrap()>0);
+            if let Some(q)=step {assert!(solid(&sim.world,q.down()));}
+            assert_eq!(report.i("largestOpenPool"),Some(24));
+            assert!(report.i("reads").unwrap()<=LIMIT as i64);
+            for side in -3..=3 {
+                for y in 64..=68 {sim.world.set(at(25,y,side),"oak_log");}
+            }
+            let sealed=Survey::new(&sim.world,LIMIT);
+            assert!(lateral_sight(&s,&sealed,&rays).is_none());
+            assert!(approach_bank(&s,&sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn lateral_sight_needs_real_open_sources_and_preserves_the_route_reserve() {
+        let mut sim=compact_pool((1,0),42);
+        let s=sim.snapshot();
+        let rays=[BlockPos::new(47,63,0)];
+        let reserve=Survey::new(&sim.world,1800);
+        assert!(lateral_sight(&s,&reserve,&rays).is_none());
+        assert!(reserve.seen.borrow().is_empty());
+        for side in -1..=2 {
+            sim.world.set(BlockPos::new(47,66,side),"stone");
+        }
+        assert!(lateral_sight(&s,&Survey::new(&sim.world,LIMIT),&rays).is_none());
+        for side in -1..=2 {
+            sim.world.set(BlockPos::new(47,66,side),"air");
+            sim.world.set(BlockPos::new(47,63,side),"lava[level=1]");
+        }
+        assert!(lateral_sight(&s,&Survey::new(&sim.world,LIMIT),&rays).is_none());
     }
 
     #[test]
