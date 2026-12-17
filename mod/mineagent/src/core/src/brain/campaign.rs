@@ -316,6 +316,7 @@ pub(super) struct Campaign {
     return_for_handles: bool,
     ore_surveys: Vec<BlockPos>,
     ore_mouth: Option<BlockPos>,
+    wet_probe: Option<(BlockPos, u64)>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     last_survey: Option<BlockPos>,
     stationary_surveys: u32,
@@ -907,6 +908,7 @@ impl Brain {
             return_for_handles: false,
             ore_surveys: Vec::new(),
             ore_mouth: None,
+            wet_probe: None,
             surface_surveys: VecDeque::new(),
             last_survey: None,
             stationary_surveys: 0,
@@ -1018,6 +1020,7 @@ impl Brain {
             c.travel = Default::default();
             c.entry = None;
             c.ore_surveys.clear();
+            c.wet_probe = None;
             c.ore_mouth = None;
             c.last_survey = None;
             c.evade.stop();
@@ -1100,7 +1103,7 @@ impl Brain {
         {
             c.forage.observe_bank(s,w);
         }
-        if s.dead { c.ore_mouth = None; }
+        if s.dead { c.ore_mouth = None; c.wet_probe = None; }
         if c.stair_exit.as_ref().is_some_and(|(dim, p)| {
             dim != &s.dimension
                 || s.dead
@@ -2913,6 +2916,7 @@ impl Brain {
         let origin = s.feet();
         if !ids.iter().any(|id| id.ends_with("_ore")) {
             c.ore_surveys.clear();
+            c.wet_probe = None;
             c.ore_mouth = None;
         } else if c.ore_surveys.last() != Some(&origin) {
             if c.ore_surveys.len() >= 12 { c.ore_surveys.remove(0); }
@@ -3041,11 +3045,19 @@ impl Brain {
         // After a failed iron descent above a flooded cave, an open
         // single tread can be the only way out. Keep the water seal and
         // continue rising while the spent probe is in recent history.
-        let above_water = ore_escape && s.integrated && ids.contains(&"iron_ore")
+        let safe_iron_scout = ore_escape && s.integrated && ids.contains(&"iron_ore")
             && s.on_ground && !s.creative && !s.in_water && !s.in_lava && !s.on_fire
             && !s.entities.iter().any(|e|e.is_player || e.alive && e.hostile && e.pos.distance_sqr(s.pos)<144.)
             && s.players.iter().all(|(id,_)|!id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
-            && origin.y>=48 && next.i("nearbyMatches").unwrap_or(0)==0
+            && origin.y>=48 && next.i("nearbyMatches").unwrap_or(0)==0;
+        // A long ascent evicts the bottom from the 12-entry survey ring.
+        // Retain a witnessed wet floor only to bias dry surface relocation.
+        c.wet_probe = c.wet_probe.filter(|&(p,t)| s.tick.checked_sub(t).is_some_and(|dt| dt<2400)
+            && horizontal_dist_sqr(p,origin)<256 && w.block(p.down().down()).is_some_and(|b| b.is_water()));
+        if safe_iron_scout && w.block(origin.down().down()).is_some_and(|b| b.is_water()) {
+            c.wet_probe=Some((origin,s.tick));
+        }
+        let above_water = safe_iron_scout
             && c.ore_surveys.iter().any(|&p| (p.y<origin.y || p==origin && c.stationary_surveys>=2)
                 && p.y>=origin.y-12 && horizontal_dist_sqr(p,origin)<=144
                 && w.block(p.down().down()).is_some_and(|b| b.is_water()))
@@ -3071,6 +3083,15 @@ impl Brain {
             goal=Goal::Block(m.to);
             return_step=Some(m);
             strategy="cut_return_step";
+        } else if safe_iron_scout && c.stationary_surveys < 2
+            && let Some((floor,_))=c.wet_probe
+            && origin.y>=floor.y+3 && !buried(w,origin)
+            && let Some(moves)=forage_exit::leave_aquifer(s,w,span,&c.surface_surveys,floor)
+        {
+            c.remember_surface(origin,s.tick);
+            goal=Goal::Block(moves.last().unwrap().to);
+            surface_walk=Some(moves);
+            strategy="leave_bank_pocket";
         } else if above_water && !buried(w,origin)
             && let Some(moves)=forage_exit::bank_route(s,w,span,&c.surface_surveys)
         {
@@ -8840,6 +8861,31 @@ mod tests {
             b.campaign_tick(&s, &w);
             assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
             assert!(b.nav_task.is_some());
+        }
+    }
+
+    #[test]
+    fn wet_probe_clearance_survives_a_long_climb_without_forcing_edits() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            let floor=s.feet().offset(-dx*6,-11,-dz*6);
+            w.set(floor.down().down(),"water");
+            c.wet_probe=Some((floor,s.tick));
+            c.last=Json::obj();
+            let next=Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]);
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy"),Some("leave_bank_pocket"),"{}",c.last);
+            assert!(b.nav.moves.iter().all(|m|m.breaks.is_empty() && m.place.is_none()));
+            assert!(horizontal_dist_sqr(floor,b.nav.moves.last().unwrap().to)>36);
+            b.nav_task=None;
+            s.tick+=2400;
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert!(c.wet_probe.is_none());
         }
     }
 

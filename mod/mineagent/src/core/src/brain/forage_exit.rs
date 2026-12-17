@@ -40,7 +40,7 @@ pub(super) fn bank_route(
         .take(3)
         .count()
         == 3;
-    search(s, w, span, recent, false, repeated)
+    search(s, w, span, recent, false, repeated, None)
 }
 
 // A one-block lip often leads onto a broad sand shelf *two* lower.
@@ -68,7 +68,7 @@ pub(super) fn sand_shelf(
     {
         return None;
     }
-    search(s, w, span, recent, false, true)
+    search(s, w, span, recent, false, true, None)
 }
 
 // The ordinary bearing search can reject every distant survey waypoint on
@@ -87,7 +87,7 @@ pub(super) fn ridge_route(
     {
         return None;
     }
-    search(s, w, span, recent, true, false)
+    search(s, w, span, recent, true, false, None)
 }
 
 // The mixed grass/sand perimeter at a beach needs the same load proof
@@ -159,6 +159,16 @@ fn wood_tread(w: &dyn BlockView, p: BlockPos, sand: bool) -> bool {
         })
 }
 
+pub(super) fn leave_aquifer(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    span: f64,
+    recent: &VecDeque<(BlockPos, u64)>,
+    floor: BlockPos,
+) -> Option<Vec<Move>> {
+    search(s, w, span, recent, false, true, Some(floor))
+}
+
 fn search(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -166,6 +176,7 @@ fn search(
     recent: &VecDeque<(BlockPos, u64)>,
     wood: bool,
     widen: bool,
+    floor: Option<BlockPos>,
 ) -> Option<Vec<Move>> {
     let start = s.feet();
     let descending = wood && start.y >= 96;
@@ -244,6 +255,7 @@ fn search(
                 // Require a genuinely new stance, open overhead for the next
                 // climb. Do not bounce back to a recently failed shoulder.
                 if distance >= 4
+                    && floor.is_none_or(|p| horizontal_dist_sqr(p,to)>horizontal_dist_sqr(p,start))
                     && !buried(w, to)
                     && w.block(to.up().up())
                         .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None)
@@ -263,7 +275,8 @@ fn search(
                     } else {
                         0
                     };
-                    let rank = distance + novelty + vertical - leg.len() as i64;
+                    let clearance = floor.map_or(0, |p| horizontal_dist_sqr(p,to));
+                    let rank = distance + novelty + vertical + clearance - leg.len() as i64;
                     if best.as_ref().is_none_or(|(old, _)| rank > *old) {
                         best = Some((rank, leg.clone()));
                     }
