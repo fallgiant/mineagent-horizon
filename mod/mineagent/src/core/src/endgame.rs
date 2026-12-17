@@ -1859,6 +1859,48 @@ impl Endgame {
         Some(step)
     }
 
+    // A breath dodge can leave the next survey sector on the far side of
+    // a sitting dragon. The straight chord then runs through its body.
+    // Only replace such survey legs, after all combat orders have yielded.
+    fn crosses_perch(s: &Snapshot, target: Vec3) -> bool {
+        let from = s.pos.horizontal();
+        if !matches!(s.dragon_phase, Some(5..=7)) || from.length() < 8. {
+            return false;
+        }
+        let delta = target.horizontal().sub(from);
+        let t = (-from.dot(delta) / delta.length_sqr().max(0.001)).clamp(0., 1.);
+        from.add(delta.scale(t)).length() < from.length().min(10.) - 0.25
+    }
+
+    fn skirt_perch(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let here = s.pos.horizontal();
+        let radius = here.length();
+        let out = here.normalize();
+        let side = Vec3::new(-out.z, 0., out.x);
+        for offset in [7., -7., 0.] {
+            let p = out.scale(radius.clamp(14., 24.)).add(side.scale(offset));
+            let col = Vec3::new(p.x, s.pos.y, p.z).block();
+            let Some(q) = [0, 1, -1, 2, -2, 3, -3].into_iter()
+                .map(|dy| col.offset(0, dy, 0))
+                .find(|&q| dry(w, q) && w.block(q.down()).is_some_and(|b| b.id == "end_stone"))
+            else { continue; };
+            if !(4..=196).contains(&q.dist_sqr(s.feet())) { continue; }
+            if let Some((tool, args)) = checked_leg(s, w, q, false, |route| {
+                route.moves.len() <= 15 && route.moves.iter().all(|m| {
+                    let at = m.to.bottom_center();
+                    at.horizontal_length() >= radius.min(10.) - 0.75
+                        && w.block(m.to.down()).is_some_and(|b| b.id == "end_stone")
+                        && !self.interrupt_for_breath(s, m.to)
+                        && !s.entities.iter().any(|e| e.alive && (e.hostile
+                            || e.short_kind() == "area_effect_cloud") && at.distance_sqr(e.pos) < 25.)
+                })
+            }) {
+                return Some((tool, args.with("perchBypass", true)));
+            }
+        }
+        None
+    }
+
     fn advance_sector(&mut self) {
         self.sector = if self.sector >= 19 {
             10
@@ -1966,6 +2008,10 @@ impl Endgame {
                 return Some(observe());
             }
             return attack.or_else(|| Some(observe()));
+        }
+        if survey && !staging && Self::crosses_perch(s, to) {
+            self.advance_sector();
+            return self.skirt_perch(s, w).or_else(|| Some(observe()));
         }
         let target = s
             .pos
@@ -4637,6 +4683,41 @@ mod tests {
         s.dragon_phase = Some(8);
         s.tick += 101;
         assert!(policy.outer_perch_leg(&s,&w,&plan).is_none());
+    }
+
+    #[test]
+    fn stale_sector_after_a_dodge_cannot_cross_a_perched_dragon() {
+        // V161. After the breath escape the old sector sent the player
+        // from radius 11 through radius 3, losing eleven HP in three seconds.
+        for (i, (x, z)) in [(-8.5, 7.5), (-7.5, -8.5), (8.5, -7.5), (7.5, 8.5)]
+            .into_iter().enumerate()
+        {
+            let (mut s, w, plan) = surplus_perch();
+            s.health = 17.;
+            s.pos = Vec3::new(x, 64., z);
+            s.entities[0].health = Some(151.);
+            let mut policy = Endgame { sector: [19, 11, 14, 16][i], ..Default::default() };
+            let (tool, args) = policy.arena(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("perchBypass"), Some(true), "{args}");
+            let q = checked_destination(&args);
+            assert!(!Endgame::crosses_perch(&s, q.bottom_center()));
+            assert!(q.bottom_center().horizontal_length() > 13.);
+            s.dragon_phase = Some(0);
+            assert!(!Endgame::crosses_perch(&s, s.pos.scale(-1.)));
+        }
+    }
+
+    #[test]
+    fn blocked_perch_bypass_resurveys_without_an_unsafe_direct_chord() {
+        let (mut s, _, plan) = surplus_perch();
+        let mut w = GridWorld::flat();
+        s.pos = Vec3::new(-8.5, 64., 7.5);
+        s.health = 16.;
+        w.set(s.feet().down(), "end_stone");
+        let mut policy = Endgame { sector: 19, ..Default::default() };
+        assert_eq!(policy.arena(&s, &w, &plan).unwrap().0, "game.get_state");
+        assert_eq!(policy.sector, 10);
     }
 
     #[test]
