@@ -1558,7 +1558,11 @@ impl<'a> Survey<'a> {
         let ore = stock("raw_iron");
         let coal = stock("coal") + stock("charcoal");
         let spare = deep && self.tier >= 4 && coal.saturating_sub(1) >= ore.div_ceil(8);
-        if ready >= target || !self.can_cast || stock("furnace") == 0 || (ore > 0 && !spare)
+        // A late probe may carry one loose ore and no coal. Four boards
+        // fund two cold starts and still leave a pair for handles. Never
+        // combine unlike wood or spend a partial coal reserve in this case.
+        let board_reserve = deep && self.tier >= 4 && ore == 1 && coal == 0;
+        if ready >= target || !self.can_cast || stock("furnace") == 0 || (ore > 0 && !spare && !board_reserve)
             || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
         {
             return None;
@@ -1570,6 +1574,10 @@ impl<'a> Survey<'a> {
             let capacity = match short(id) {
                 "coal" | "charcoal" if n > 0 => 8,
                 name if name.ends_with("_planks") && workshop::burn_ticks(id) == Some(300) => {
+                    if board_reserve {
+                        return s.inventory.iter().take(36).flatten()
+                            .any(|it| it.id==*id && it.count>=4).then(||(id.clone(),1));
+                    }
                     let other_pair = self.stock.iter().any(|(other, &m)|
                         other != id && other.ends_with("_planks") && m >= 2);
                     let reserve = 2 * u32::from(stock("stick") < 2 && !other_pair);
@@ -1615,7 +1623,7 @@ impl<'a> Survey<'a> {
         // the remaining pair cooks three items. Require a complete meal,
         // room for the boards and the same safe furnace site as a real job.
         if deep && fuel.as_ref().is_none_or(|(_,n)| batch(*n).is_none())
-            && batch(3).is_some() && self.pickup_ready(events,"deepMealBoards")
+            && batch(if board_reserve {1} else {3}).is_some() && self.pickup_ready(events,"deepMealBoards")
             && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 3
         {
             let log = LOGS.iter().copied().find(|id| stock(id) > 0 && self.usable_meal_log(id))?;

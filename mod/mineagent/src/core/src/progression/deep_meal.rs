@@ -313,6 +313,41 @@ mod tests {
     }
 
     #[test]
+    fn loose_ore_and_a_log_fund_separate_meal_and_iron_starts() {
+        let (mut s, _, args) = setup();
+        s.pos = BlockPos::new(0, 64, 0).bottom_center();
+        let w = GridWorld::flat();
+        let args = args.with("prepareSurfaceProbe", true);
+        s.inventory[9] = Some(Item::new("beef", 3));
+        s.inventory[10] = Some(Item::new("spruce_log", 1));
+        s.inventory[15] = Some(Item::new("cooked_rabbit", 1));
+        s.inventory[16] = Some(Item::new("raw_iron", 1));
+        s.recipes = vec![crate::snapshot::RecipeInfo {
+            id: "minecraft:spruce_planks".into(), result: "minecraft:spruce_planks".into(),
+            result_count: 4, width: 1, height: 1,
+            ingredients: vec![vec!["minecraft:spruce_log".into()]],
+        }].into();
+        let step = |s: &Snapshot| plan(s, &w, &EventStore::new("qa".into()), &args)
+            .get("next").unwrap().clone();
+        let boards = step(&s);
+        assert_eq!(boards.b("deepMealBoards"), Some(true), "{boards}");
+        assert_eq!(boards.s("recipe"), Some("minecraft:spruce_planks"));
+        s.inventory[10] = Some(Item::new("spruce_planks", 4));
+        let meal = step(&s);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{meal}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("input"), Some("minecraft:beef"));
+        assert_eq!(job.s("fuel"), Some("minecraft:spruce_planks"));
+        assert_eq!(job.i("count"), Some(1));
+        for (boards, ore) in [(3, 1), (4, 2)] {
+            s.inventory[10] = Some(Item::new("spruce_planks", boards));
+            s.inventory[16] = Some(Item::new("raw_iron", ore));
+            s.inventory[17] = Some(Item::new("oak_planks", 1));
+            assert_ne!(step(&s).b("portalMeal"), Some(true));
+        }
+    }
+
+    #[test]
     fn conventional_scout_cooks_one_pork_then_requires_a_receipt() {
         let (mut s, w, a) = setup();
         let mut history = EventStore::new("qa".into());
