@@ -95,16 +95,25 @@ def slopes(case):
             yield (x, y, z), (x, y+1, z), "air"
 
 
+def clearance():
+    # FleetLab contains old stone courses and flowing water above spawn.
+    # Replace fluids and their sources before opening the air volume. Leave
+    # the reset platform and player at Y124 intact until the final teleport.
+    for name in ("stone", "air"):
+        for y in range(-29, 16, 5):
+            yield (-27, y, -22), (27, y+4, 77), name
+
+
 def setup(proc, epoch, cancelled, case):
     field_lab.session(proc, epoch)
     field.reset()
     field.cmd("gamerule minecraft:spawn_mobs false")
     field.cmd("weather clear")
-    region = f"{X-25} {Z-20} {X+25} {Z+75}"
+    region = f"{X-27} {Z-22} {X+27} {Z+77}"
     field.cmd("forceload add "+region)
     field.ticks(10)
     cells = crop(case)
-    commands = [(at(*a), at(*b), name) for a, b, name in slopes(case)]
+    commands = [(at(*a), at(*b), name) for a, b, name in (*clearance(), *slopes(case))]
     commands.extend(boxes(cells))
     for n, (a, b, name) in enumerate(commands):
         if n % 40 == 0:
@@ -112,6 +121,7 @@ def setup(proc, epoch, cancelled, case):
         field.cmd(f"fill {field.xyz(a)} {field.xyz(b)} minecraft:{name}")
     for x, z in TREES:
         field.expect(at(x, base(case), z), "spruce_log")
+    field.cmd(f"kill @e[type=minecraft:item,x={X-27},y={Y-29},z={Z-22},dx=54,dy=45,dz=99]")
     field.tp(*at(0, 0, 0))
     field.cmd("difficulty normal")
     if case == "summit":

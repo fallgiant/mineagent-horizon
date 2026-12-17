@@ -68,6 +68,18 @@ def example(case):
 
 
 class Highland(unittest.TestCase):
+    def test_clearance_replaces_existing_fleetlab_obstacles(self):
+        # Include the flowing water and cobble observed in the failed setup.
+        contaminated = [(-30, 156, 7), (-28, 154, 0), lab.at(-25, -28, 75), lab.at(25, 6, -20)]
+        changes = {p: [] for p in contaminated}
+        for a, b, name in lab.clearance():
+            self.assertLessEqual((b[0]-a[0]+1)*(b[1]-a[1]+1)*(b[2]-a[2]+1), 32768)
+            self.assertGreater(lab.at(*a)[1], 125)
+            for p in contaminated:
+                if all(i <= j <= k for i, j, k in zip(lab.at(*a), p, lab.at(*b))):
+                    changes[p].append(name)
+        self.assertTrue(all(seq == ["stone", "air"] for seq in changes.values()))
+
     def test_crops_reconstruct_original_materials(self):
         self.assertEqual(Counter(lab.crop("ridge").values()), {
             "stone":1995, "packed_ice":1457, "snow_block":161, "snow[layers=1]":112,
