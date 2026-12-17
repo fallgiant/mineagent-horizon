@@ -42,11 +42,13 @@ def summarize(path):
             row["steps"] = e.get("steps", 0)
             row["strategy"] = e.get("strategy")
             inv = e.get("inventory", {})
-            for item in ("crafting_table", "stone_pickaxe", "iron_ingot", "iron_pickaxe", "shield", "bucket",
-                         "water_bucket", "flint_and_steel", "diamond", "obsidian", "blaze_rod",
+            for item in ("crafting_table", "wooden_pickaxe", "stone_pickaxe", "iron_ingot", "iron_pickaxe", "shield", "bucket",
+                         "water_bucket", "flint_and_steel", "diamond", "diamond_pickaxe", "obsidian", "blaze_rod",
                          "ender_pearl", "ender_eye"):
                 if inv.get("minecraft:"+item, 0):
                     marks.setdefault(item, t)
+            if inv.get("minecraft:obsidian", 0) >= 10:
+                marks.setdefault("ten_obsidian", t)
             if all(inv.get("minecraft:iron_"+piece, 0) for piece in ("helmet","chestplate","leggings","boots")):
                 marks.setdefault("iron_set", t)
         elif kind == "death":

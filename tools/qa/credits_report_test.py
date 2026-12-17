@@ -31,6 +31,18 @@ class Evidence(unittest.TestCase):
         r = self.read(self.events)
         self.assertEqual((r["result"],r["deaths"],r["milestones"]["shield"]),("credits",1,30))
 
+    def test_first_obsidian_and_frame_stock_are_distinct(self):
+        def bag(t, n):
+            return dict(event="campaign", seconds=t, inventory={
+                "minecraft:diamond_pickaxe":1,"minecraft:obsidian":n})
+        events = self.events[:4]+[bag(45,1),bag(65,8)]
+        self.assertNotIn("ten_obsidian",self.read(events)["milestones"])
+        row = self.read(events+[bag(90,10),bag(100,11),bag(105,0)])
+        self.assertEqual(row["result"],"unfinished")
+        self.assertEqual(row["milestones"]["diamond_pickaxe"],45)
+        self.assertEqual(row["milestones"]["obsidian"],45)
+        self.assertEqual(row["milestones"]["ten_obsidian"],90)
+
     def test_missing_events_and_changed_players(self):
         for index in (1,2,5,6,7):
             self.assertNotEqual(self.read(self.events[:index]+self.events[index+1:])["result"],"credits")

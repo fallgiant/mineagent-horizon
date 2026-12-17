@@ -17,6 +17,18 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
+## December 17 fresh survival trials
+
+No three-win streak has been verified. The table uses first observed inventory and dimension events in seconds since launch. A dash means the item or dimension was never recorded.
+
+| Trial | Stone pick | Diamond pick | First obsidian | Ten obsidian | Nether | Reason stopped |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 26 | 53.70 | 1429.86 | — | — | — | Over an hour elapsed with no obsidian |
+| 28 | 81.74 | 1460.33 | 1636.36 | 1730.46 | 1748.79 | 307 retries at a suspended Nether portal |
+| 29 | 122.91 | — | — | — | — | 96 retries above a flooded cave |
+
+All three were stopped by the test coordinator and recorded as failures. Trial 28 reached the Nether on `e3f29839af80` with full iron armor, full health and no respawns. Its portal opened above a drop against a canopy of Nether wart blocks. Diagnostic continuations cannot contribute to the streak.
+
 ## December 17 replay evidence
 
 The [healthy desert replay](results/dec17/dune-v131-healthy-1.jsonl) on `83e04889a35b` reached stone beneath four layers of sand and twelve of sandstone. Starting with a wooden pick, it made the first descent in 42 ticks and completed the stone pickaxe and table recovery in 1,566 ticks without damage.
