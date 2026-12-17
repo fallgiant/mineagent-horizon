@@ -2842,10 +2842,9 @@ impl<'a> Survey<'a> {
             // a recipe-book pick, then one verified pickup at a time.
             let mut step = self.need("obsidian", s.count("obsidian") + (10 - obsidian));
             if self.can_cast && self.tier >= 4 && step.s("kind") == Some("scout") {
-                // A shallow rim can continue across a deeper, unusable centre.
-                // Keep the same pinned gather and receipt checks beyond the
-                // local survey before returning upstairs to find another lake.
-                if obsidian > 0 && self.near("obsidian").is_none() {
+                // A local crust over lava can hide a dry rim farther along
+                // the same shore, even before the first verified pickup.
+                if self.pinned && self.dig && (obsidian > 0 || self.near("obsidian").is_some()) {
                     let fringe = obsidian::fringe(s, self.world);
                     if !fringe.is_empty() {
                         self.sources.insert("obsidian".into(), fringe);

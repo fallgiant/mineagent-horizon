@@ -104,19 +104,16 @@ pub(super) fn fringe(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
     {
         return Vec::new();
     }
+    // One chunk along either shore. Bound the expensive checks even on
+    // an entirely cooled flat, where most cells can have lava below.
+    const RADIUS: i32 = 16;
     let mut found = Vec::new();
-    for dx in -10..=10 {
-        for dz in -10..=10 {
+    for dx in -RADIUS..=RADIUS {
+        for dz in -RADIUS..=RADIUS {
             for dy in [-1, 0] {
                 let p = f.offset(dx, dy, dz);
-                if (37..=100).contains(&f.dist_sqr(p))
-                    && w.block(p)
-                        .is_some_and(|b| b.id == "obsidian" && b.breakable())
-                    && safe(w, p)
-                    && SIDES.iter().all(|&(x, z)| {
-                        w.block(p.offset(x, 1, z))
-                            .is_some_and(|b| !matches!(b.id.as_str(), "nether_portal" | "obsidian"))
-                    })
+                if (37..=i64::from(RADIUS * RADIUS)).contains(&f.dist_sqr(p))
+                    && w.block(p).is_some_and(|b| b.id == "obsidian" && b.breakable())
                 {
                     found.push(p);
                 }
@@ -126,6 +123,14 @@ pub(super) fn fringe(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
     found.sort_by_key(|p| f.dist_sqr(*p));
     found
         .into_iter()
+        .take(96)
+        .filter(|&p| {
+            safe(w, p)
+                && SIDES.iter().all(|&(x, z)| {
+                    w.block(p.offset(x, 1, z))
+                        .is_some_and(|b| !matches!(b.id.as_str(), "nether_portal" | "obsidian"))
+                })
+        })
         .take(8)
         .filter(|p| {
             crate::combat::line_of_sight(
@@ -212,6 +217,77 @@ mod tests {
             sim.world.set(s.feet().offset(4, dy, 0), "stone");
         }
         assert_eq!(plan(&sim.world).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn unsafe_local_crust_cannot_hide_the_first_or_last_pickup_on_a_long_bank() {
+        for (dx, dz) in SIDES {
+            let mut w = GridWorld::flat();
+            w.ground = -54;
+            let f = BlockPos::new(0, -54, 0);
+            // One continuous strip cooled over deep lava. Only its far end
+            // rests on stone. The dry parallel bank is available for travel.
+            let cell = |i| f.offset(i * dx, -1, i * dz);
+            for i in 2..=13 {
+                w.set(cell(i), "obsidian");
+                if i != 13 {
+                    w.set(cell(i).down(), "lava");
+                }
+            }
+            let mut sim = Sim::new(w, f.bottom_center());
+            sim.give(0, "diamond_pickaxe", 1);
+            sim.give(1, "water_bucket", 1);
+            for count in [0, 9] {
+                if count > 0 {
+                    sim.give(2, "obsidian", count);
+                }
+                let mut s = sim.snapshot();
+                s.integrated = true;
+                let plan = |world: &GridWorld| {
+                    let mut survey = super::super::Survey::new(&s, world);
+                    survey.pinned = true;
+                    survey.dig = true;
+                    survey.can_cast = true;
+                    survey.portal()
+                };
+                let step = plan(&sim.world);
+                assert_eq!(step.s("kind"), Some("gather"), "{step}");
+                assert_eq!(step.get("observedAt"), Some(&crate::Json::from(cell(13).arr())));
+                assert_eq!(step.b("noTerrainEdits"), Some(true));
+                sim.world.set(cell(13).down(), "lava");
+                assert_eq!(plan(&sim.world).s("kind"), Some("scout"));
+                sim.world.set(cell(13).down(), "stone");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_fringe_bounds_reads_on_a_solid_or_flooded_obsidian_field() {
+        use std::cell::Cell;
+        struct Counter(GridWorld, Cell<usize>);
+        impl BlockView for Counter {
+            fn block(&self, pos: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(pos)
+            }
+        }
+        let f = BlockPos::new(0, -54, 0);
+        let mut s = Sim::new(GridWorld::flat(), f.bottom_center()).snapshot();
+        s.integrated = true;
+        for floor in ["stone", "lava"] {
+            let mut w = GridWorld::flat();
+            w.ground = -54;
+            for x in -16..=16 {
+                for z in -16..=16 {
+                    w.set(f.offset(x, -1, z), "obsidian");
+                    w.set(f.offset(x, -2, z), floor);
+                }
+            }
+            let view = Counter(w, Cell::new(0));
+            let candidates = fringe(&s, &view);
+            assert_eq!(candidates.is_empty(), floor == "lava");
+            assert!(candidates.len() <= 4 && view.1.get() <= 4000);
+        }
     }
 
     #[test]
