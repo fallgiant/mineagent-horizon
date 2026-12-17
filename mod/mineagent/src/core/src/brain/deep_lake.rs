@@ -8,6 +8,8 @@ use crate::{
 };
 
 use crate::progression::deep_meal::{self, BANK_Y, FLAT_LEGS, FLIGHT};
+#[path = "deep_lake/cave.rs"]
+mod cave;
 const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
 // Twelve distinct conventional surveys cover at least a dozen different
@@ -44,6 +46,7 @@ pub(super) struct Probe {
     departures: Vec<BlockPos>,
     mouth: Option<BlockPos>,
     flat: u32,
+    look: cave::Look,
     first_gallery: u32,
     done: bool,
     end: Option<BlockPos>,
@@ -696,6 +699,7 @@ impl Probe {
             .with("tick", tick)
             .with("decision", self.decision)
             .with("galleryLegs", self.flat)
+            .with("caveLook", self.look.spent())
             .with("firstGalleryLegs", self.first_gallery)
             .with("rejoins", u32::from(self.rejoins))
             .with("stairReturn", self.returned_to_stair)
@@ -886,6 +890,12 @@ impl Probe {
         heading: u32,
     ) -> Option<Vec<Move>> {
         self.attempted = Some((s.feet(), s.tick));
+        if let Some(walk) = self.cave_walk(s, w, stage, trail) {
+            return Some(walk);
+        }
+        if self.done && self.look.active() {
+            return None;
+        }
         let direct = self.direct(s, w, stage, trail, heading);
         if direct.is_none() && matches!(self.decision, "leg_budget" | "no_safe_flight")
             && let Some(back) = self.gallery_return(s, w, stage, trail)
@@ -2849,6 +2859,92 @@ mod tests {
         s.tick += 10;
         s.pos = m.to.bottom_center();
         trail.observe(s, w, true);
+    }
+
+    fn cavern(side: i32) -> (Snapshot, GridWorld, ReturnPath, Json, Probe) {
+        let (mut s, mut w, mut trail, stage) = mine_at(BANK_Y + 4);
+        let mut probe = Probe::default();
+        for m in probe.leg(&s, &w, &stage, &trail, 0).unwrap() {
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        assert_eq!(s.feet().y, BANK_Y);
+        for n in 1..=6 {
+            for x in -1..=1 {
+                for y in 0..=2 {
+                    w.set(s.feet().offset(x, y, side * n), "air");
+                }
+            }
+        }
+        (s, w, trail, stage, probe)
+    }
+
+    #[test]
+    fn open_cavern_gets_one_reversible_look_without_spending_a_cut() {
+        for side in [-1, 1] {
+            let (mut s, mut w, mut trail, stage, mut p) = cavern(side);
+            let origin = s.feet();
+            let columns = p.columns.clone();
+            for (decision, end) in [("cave_sightline", origin.offset(0, 0, side * 6)),
+                                     ("return_cave", origin)] {
+                let path = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+                assert_eq!(p.decision, decision);
+                assert!(p.rejoining);
+                assert_eq!(path.len(), 6);
+                for m in path {
+                    assert!(m.kind == MoveKind::Traverse && !m.sprint);
+                    assert!(m.breaks.is_empty() && m.place.is_none());
+                    land(&mut s, &mut w, &mut trail, &m);
+                }
+                assert_eq!(s.feet(), end);
+                assert_eq!(p.columns, columns);
+                assert_eq!((p.legs, p.flat), (1, 0));
+            }
+            assert!(trail.route(&s, &w).is_some());
+            assert!(p.cave_walk(&s, &w, &stage, &trail).is_none());
+            assert!(!p.rejoining);
+            assert!(p.cave_walk(&s, &w, &stage, &trail).is_none());
+        }
+    }
+
+    #[test]
+    fn blocked_views_unsafe_shoulders_and_opt_outs_never_start_a_look() {
+        for (x, y, block) in [(0, 1, "stone"), (1, -1, "air"), (-1, 0, "lava"),
+                              (0, 2, "gravel")] {
+            let (s, mut w, trail, stage, mut p) = cavern(1);
+            w.set(s.feet().offset(x, y, 2), block);
+            assert!(p.cave_walk(&s, &w, &stage, &trail).is_none());
+            assert!(!p.look.spent());
+        }
+        let (s, mut w, trail, stage, mut p) = cavern(1);
+        assert!(p.cave_walk(&s, &w, &stage.clone().with("explore", false), &trail).is_none());
+        for n in 1..=6 {
+            w.set(s.feet().offset(0, 2, n), "stone");
+        }
+        w.set(s.feet().offset(0, 3, 4), "lava");
+        assert!(p.cave_walk(&s, &w, &stage, &trail).is_none());
+    }
+
+    #[test]
+    fn cave_return_rechecks_recorded_prefix_and_never_digs_from_a_detour() {
+        for flooded in [false, true] {
+            let (mut s, mut w, mut trail, stage, mut p) = cavern(1);
+            let start = s.feet();
+            let path = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in &path[..3] {
+                land(&mut s, &mut w, &mut trail, m);
+            }
+            if flooded { w.set(start.offset(0, 0, 1), "water"); }
+            let back = p.leg(&s, &w, &stage, &trail, 0);
+            if flooded {
+                assert!(back.is_none() && p.done);
+                assert_eq!(p.decision, "cave_interrupted");
+            } else {
+                let back = back.unwrap();
+                assert_eq!(back.len(), 3);
+                assert_eq!(back.last().unwrap().to, start);
+            }
+            assert_eq!((p.legs, p.flat), (1, 0));
+        }
     }
 
     #[test]
