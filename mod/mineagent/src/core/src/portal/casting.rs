@@ -208,9 +208,6 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                         && crate::combat::line_of_sight(w, s.eye(), point)
                         && s.pos.sub(bank.bottom_center()).horizontal_length() >= 0.8;
                     let stand = if here { feet } else { bank.offset(x, 0, z) };
-                    if !here && (stand == feet || !dry(w, stand) || occupied(s, stand)) {
-                        continue;
-                    }
                     // A shallow cluster gives usable edges even after
                     // nearby deep sources cool above a second lava layer.
                     let yield_penalty = SIDES
@@ -223,7 +220,25 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                         * 3;
                     let score = cost + yield_penalty + if here { 0 } else { 100 + stand.dist_sqr(feet) };
                     let site = Site { source: p, bank: Some(bank), stand };
-                    if !here {
+                    if !here && (stand == feet || !dry(w, stand) || occupied(s, stand)) {
+                        // A low cave roof can block the approach directly
+                        // behind a usable lip. Stand beside it instead. Both
+                        // columns must be entirely clear to eye height, so
+                        // the top-face and recovery rays stay in those two
+                        // cells even if the roof continues over the player.
+                        for (a, b) in [(z, -x), (-z, x)] {
+                            let side = bank.offset(a, 0, b);
+                            if side == feet || !dry(w, side) || occupied(s, side) {
+                                continue;
+                            }
+                            let eye = side.bottom_center().add(Vec3::new(0., 1.62, 0.));
+                            if eye.distance(point) + 0.25 > reach {
+                                continue;
+                            }
+                            let score = cost + yield_penalty + 100 + side.dist_sqr(feet);
+                            approaches.push((score, Site { stand: side, ..site }));
+                        }
+                    } else if !here {
                         approaches.push((score, site));
                     } else if best.is_none_or(|(old, _)| score < old) {
                         best = Some((score, site));
@@ -767,6 +782,55 @@ mod tests {
         assert!(1.5 / (x - s.pos.x) < 1.5 / (z - s.pos.z), "{aim}");
         sim.world.set(s.feet().down(), "gravel");
         assert!(cast.resume(&s, &sim.world).is_none());
+    }
+
+    #[test]
+    fn deep_cave_lip_uses_a_dry_side_approach_under_a_low_roof() {
+        for (x, z) in SIDES {
+            let mut sim = setup();
+            sim.world = GridWorld::flat();
+            sim.world.ground = -54;
+            sim.pos.y = -54.;
+            sim.give(3, "water_bucket", 1);
+            sim.selected = 3;
+            let lava = BlockPos::new(7 * x, -55, 7 * z);
+            let bank = lava.offset(-x, 1, -z);
+            let side = bank.offset(z, 0, -x);
+            sim.world.set(lava, "lava");
+            for (a, b) in SIDES {
+                let q = lava.offset(a, 1, b);
+                if q != bank {
+                    sim.world.set(q, "deepslate");
+                }
+            }
+            // The only pour has a one-high passage behind it and a
+            // two-high shelf on one side. No terrain edits are needed.
+            sim.world.set(bank.offset(-x, 1, -z), "deepslate");
+            sim.world.set(bank.offset(-z, 1, x), "deepslate");
+            sim.world.set(side.offset(0, 2, 0), "deepslate");
+            sim.world.set(bank.offset(0, 2, 0), "deepslate");
+            let start = sim.snapshot();
+            let plan = hint(&start, &sim.world).expect("side shelf");
+            assert_eq!(plan.get("stand"), Some(&Json::from(side.arr())));
+            let mut cast = Casting::default();
+            let (tool, args) = cast.start(&start, &sim.world, &plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            for flag in ["allowBreak", "allowPlace", "allowWater", "allowParkour"] {
+                assert_eq!(args.b(flag), Some(false));
+            }
+            sim.pos = side.bottom_center();
+            let arrived = sim.snapshot();
+            assert!(pour_aim(&arrived, &sim.world, bank).is_some());
+            sim.world.set(bank, "water");
+            assert!(water_ray(arrived.eye(), &sim.world, bank, 4.5).is_some());
+            sim.world.set(bank, "air");
+            sim.world.set(lava.down(), "lava");
+            assert!(cast.resume(&arrived, &sim.world).is_none());
+            assert!(hint(&start, &sim.world).is_none());
+            sim.world.set(lava.down(), "deepslate");
+            sim.world.set(side.up(), "deepslate");
+            assert!(hint(&start, &sim.world).is_none());
+        }
     }
 
     #[test]
