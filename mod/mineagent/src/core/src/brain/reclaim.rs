@@ -16,6 +16,8 @@ pub(super) struct Reclaim {
     progress: u64,
     arrived: Option<u64>,
     route: VecDeque<Move>,
+    detours: u8,
+    confirm: Option<(u64, usize)>,
     previous_count: Option<u64>,
     gain: u64,
     outcome: Option<&'static str>,
@@ -116,12 +118,95 @@ impl Reclaim {
             )
             .with("site", self.site.map(BlockPos::arr))
             .with("inventoryGain", self.gain)
+            .with("detours", self.detours)
     }
 
     fn finish(&mut self, reason: &'static str) -> Option<Controls> {
         self.outcome = Some(reason);
         self.route.clear();
         None
+    }
+
+    // A* can allow a diagonal with only one open shoulder. Reclaim
+    // requires both; split it into dry cardinal steps or reconnect from
+    // a small grounded overshoot. Never mask an unsafe endpoint, change
+    // the site or reset the stall clock. At most four level moves.
+    fn reconnect(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let Some(first) = self.route.front() else {
+            return false;
+        };
+        let f = s.feet();
+        if self.detours >= 2
+            || !s.on_ground
+            || !s.vel.is_finite()
+            || first.from.dist_sqr(f) > 4
+            || f.y != first.from.y
+            || f.y != first.to.y
+            || !matches!(first.kind, MoveKind::Traverse | MoveKind::Diagonal)
+            || !first.breaks.is_empty()
+            || first.place.is_some()
+            || !dry(w, f)
+            || !dry(w, first.from)
+            || !dry(w, first.to)
+            || threat(s, first.from.center())
+            || threat(s, first.to.center())
+        {
+            return false;
+        }
+        // A solid shoulder is a routing problem. Unknown, fluid or
+        // hazardous cells in the old sweep are a reason to abandon.
+        if first.kind == MoveKind::Diagonal {
+            for p in [
+                BlockPos::new(first.from.x, f.y, first.to.z),
+                BlockPos::new(first.to.x, f.y, first.from.z),
+            ] {
+                if ![p.down(), p, p.up()].into_iter().all(|q| {
+                    w.block(q).is_some_and(|b| {
+                        !b.dangerous && !b.unsafe_floor && !b.falls && b.fluid == Fluid::None
+                    })
+                }) || threat(s, p.center())
+                {
+                    return false;
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::from([f]);
+        let mut queue = VecDeque::from([(f, Vec::<Move>::new())]);
+        while let Some((from, path)) = queue.pop_front() {
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let to = from.offset(x, 0, z);
+                if path.is_empty() && to == first.to
+                    || !seen.insert(to)
+                    || !dry(w, to)
+                    || threat(s, to.center())
+                {
+                    continue;
+                }
+                let mut next = path.clone();
+                next.push(Move {
+                    from,
+                    to,
+                    kind: MoveKind::Traverse,
+                    cost: crate::path::cost::WALK_ONE_BLOCK,
+                    breaks: vec![],
+                    place: None,
+                    sprint: false,
+                });
+                if let Some(i) = self.route.iter().take(4).position(|m| m.to == to) {
+                    self.detours += 1;
+                    self.confirm = Some((s.tick, next.len()));
+                    self.route.drain(..=i);
+                    for m in next.into_iter().rev() {
+                        self.route.push_front(m);
+                    }
+                    return true;
+                }
+                if next.len() < 4 {
+                    queue.push_back((to, next));
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
@@ -183,6 +268,25 @@ impl Reclaim {
         }
 
         let feet = s.feet();
+        if let Some((tick, len)) = self.confirm {
+            if !s.on_ground
+                || self.route.front().is_none_or(|m| m.from != feet)
+                || self
+                    .route
+                    .iter()
+                    .take(len)
+                    .any(|m| !safe_step(w, m) || threat(s, m.to.center()))
+            {
+                return self.finish("unsafe_step");
+            }
+            if s.tick <= tick {
+                return Some(Controls {
+                    active: true,
+                    ..Controls::idle()
+                });
+            }
+            self.confirm = None;
+        }
         if s.on_ground && feet == site && (self.route.is_empty() || distance < 0.28) {
             if !dry(w, feet) {
                 return self.finish("unsafe_site");
@@ -232,6 +336,12 @@ impl Reclaim {
             || feet.y < m.from.y.min(m.to.y)
             || feet.y > m.from.y.max(m.to.y) + 1
         {
+            if self.reconnect(s, w) {
+                return Some(Controls {
+                    active: true,
+                    ..Controls::idle()
+                });
+            }
             return self.finish("unsafe_step");
         }
         Some(Controls {
@@ -329,6 +439,95 @@ mod tests {
         assert!(r.tick(&sim.snapshot(), &sim.world).is_some());
         sim.world.limit = 0;
         assert!(r.tick(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn dry_diagonal_shoulder_needs_a_confirmed_orthogonal_return() {
+        for (x, z) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let (mut r, mut sim) = setup(x, z);
+            let s = sim.snapshot();
+            let f = s.feet();
+            assert!(r.tick(&s, &sim.world).unwrap().moving());
+            assert_eq!(r.route.front().unwrap().kind, MoveKind::Diagonal);
+            sim.world.set(f.offset(x, 0, 0), "stone");
+            assert!(!r.tick(&s, &sim.world).unwrap().moving());
+            assert!(
+                !r.tick(&s, &sim.world).unwrap().moving(),
+                "no same-tick confirmation"
+            );
+            assert_eq!(r.detours, 1);
+            assert_eq!(r.route.len(), 2);
+            assert_eq!(r.route[0].to, f.offset(0, 0, z));
+            assert!(
+                r.route
+                    .iter()
+                    .all(|m| m.kind == MoveKind::Traverse && safe_step(&sim.world, m))
+            );
+            sim.tick += 1;
+            assert!(r.tick(&sim.snapshot(), &sim.world).unwrap().moving());
+            for _ in 0..120 {
+                let Some(c) = r.tick(&sim.snapshot(), &sim.world) else {
+                    break;
+                };
+                sim.apply(&c);
+            }
+            assert_eq!(sim.snapshot().feet(), f.offset(x, 0, z));
+            assert_eq!((sim.broken, sim.placed), (0, 0));
+            assert_eq!(r.report().s("status"), Some("no_pickup"));
+        }
+    }
+
+    #[test]
+    fn blocked_corner_without_a_short_dry_rejoin_is_terminal() {
+        let (mut r, mut sim) = setup(1, 1);
+        let s = sim.snapshot();
+        assert!(r.tick(&s, &sim.world).unwrap().moving());
+        sim.world.set(s.feet().offset(1, 0, 0), "stone");
+        sim.world.set(s.feet().offset(0, 0, 1), "stone");
+        assert!(r.tick(&s, &sim.world).is_none());
+        assert_eq!(r.detours, 0);
+        assert_eq!(r.report().s("status"), Some("unsafe_step"));
+    }
+
+    #[test]
+    fn grounded_drift_is_bounded_and_rechecks_the_whole_new_leg() {
+        for mode in ["ok", "flood", "danger", "exhausted", "airborne", "stall"] {
+            let (mut r, mut sim) = setup(12, 0);
+            let mut s = sim.snapshot();
+            assert!(r.tick(&s, &sim.world).is_some());
+            s.pos.z += 1.;
+            if mode == "exhausted" {
+                r.detours = 2;
+            }
+            if mode == "airborne" {
+                s.on_ground = false;
+            }
+            let first = r.tick(&s, &sim.world);
+            if matches!(mode, "exhausted" | "airborne") {
+                assert!(first.is_none() && !r.active());
+                continue;
+            }
+            assert!(!first.unwrap().moving());
+            assert_eq!(r.route[0].from, s.feet());
+            s.tick += 1;
+            match mode {
+                "flood" => sim.world.set(r.route[1].to, "water"),
+                "danger" => s.entities.push(EntityInfo {
+                    alive: true,
+                    hostile: true,
+                    pos: s.pos.add(Vec3::new(8., 0., 0.)),
+                    ..Default::default()
+                }),
+                "stall" => s.millis = STALL_MS,
+                _ => {}
+            }
+            let action = r.tick(&s, &sim.world);
+            if mode == "ok" {
+                assert!(action.unwrap().moving());
+            } else {
+                assert!(action.is_none() && !r.active());
+            }
+        }
     }
 
     #[test]
