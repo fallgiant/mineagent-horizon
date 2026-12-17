@@ -4,6 +4,7 @@ pub(crate) mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
+pub(crate) use fortress::ranged::{HUNT_BOW, kit as blaze_kit, route as blaze_route};
 pub(crate) use fortress::farm::trench::{BANK as BLAZE_BANK, stationary as blaze_bank};
 mod gallery;
 pub(crate) use fortress::outbound_leg;
@@ -1095,6 +1096,7 @@ pub struct Endgame {
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
+    next_blaze_bow: u64,
     next_cage_probe: u64,
     next_deck_defense: u64,
     nether_coverage: fortress::Coverage,
@@ -3092,6 +3094,9 @@ impl Endgame {
             if kind == "blaze" {
                 self.finish_blaze(s, w, &old);
             }
+        }
+        if kind == "blaze" && let Some(step) = self.bow_hunt(s,w) {
+            return Some(step);
         }
         let skip = self
             .cooldown

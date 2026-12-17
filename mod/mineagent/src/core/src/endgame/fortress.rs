@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod egress;
 mod frontier;
+pub(super) mod ranged;
 pub(super) mod farm;
 
 // Outbound coverage is independent of the reversible route to the gate.
@@ -504,6 +505,9 @@ impl Endgame {
                 .any(|i| i.short().ends_with("_axe") || i.short().ends_with("_sword"))
         {
             return None;
+        }
+        if let Some(step) = self.bow_hunt(s, w) {
+            return Some(step);
         }
         let target = s
             .entities

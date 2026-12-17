@@ -3,7 +3,7 @@
 //! applies drag and gravity after each segment. Spread remains random.
 use super::*;
 
-pub(super) fn aim(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Vec3> {
+pub(crate) fn aim(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView) -> Option<Vec3> {
     if matches!(s.dragon_phase, Some(5..=7 | 9))
         || !t.alive
         || !t.pos.is_finite()

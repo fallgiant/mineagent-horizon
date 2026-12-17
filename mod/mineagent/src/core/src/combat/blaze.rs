@@ -1,6 +1,7 @@
 //! Dodge in combat and cover stationary waits between campaign actions.
 use super::*;
 mod burn;
+mod bow;
 
 #[derive(Default)]
 pub(super) struct Volley {
@@ -17,6 +18,7 @@ pub(super) struct Volley {
     guard_request: Option<(u64, u8)>,
     idle_blocks: u64,
     burn: burn::Escape,
+    hunt: bow::HuntBow,
 }
 
 fn incoming(s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
@@ -156,7 +158,12 @@ impl Combat {
     }
 
     fn cover_wait(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls, aim: Vec3) {
-        if !Self::guard_hand(s, c) {
+        // An axe can strip logs, but this guard only uses the offhand
+        // against air or the checked inert ceiling blocks below.
+        let axe = self.order.as_ref().and_then(|o|o.request_id.as_deref())
+            .is_some_and(|id|id.starts_with(crate::endgame::HUNT_BOW))
+            && s.held().is_some_and(|it|it.short().ends_with("_axe"));
+        if !axe && !Self::guard_hand(s, c) {
             c.active = c.select.is_some();
             return;
         }

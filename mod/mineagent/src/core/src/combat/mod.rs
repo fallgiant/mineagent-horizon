@@ -11,6 +11,7 @@ mod survival;
 pub(crate) use survival::incoming;
 pub mod policy;
 mod tactics;
+pub(crate) use tactics::dragon_bow::aim as blaze_aim;
 use tactics::{Mode, Style, Tactics, clear_entity_ray, safe_step};
 
 use crate::blocks::BlockView;
@@ -373,7 +374,7 @@ impl Combat {
     pub fn tick(&mut self, s: &Snapshot, world: &dyn BlockView, trust: &dyn Trust) -> Option<Controls> {
         let previous = self.tactics.action;
         let shoreline = self.order.as_ref().and_then(|o|o.request_id.as_deref())
-            .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE) || id.starts_with(crate::endgame::BLAZE_BANK));
+            .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE) || id.starts_with(crate::endgame::BLAZE_BANK) || id.starts_with(crate::endgame::HUNT_BOW));
         let hold_bank = self.survival.hold_bank && self.order.is_none() && self.guard.is_none()
             && self.survival.walker_this_tick(s).is_some();
         let rim = hold_bank && self.survival.walker_this_tick(s)
@@ -458,6 +459,11 @@ impl Combat {
         }
         let interceptor = self.survival.walker_this_tick(s);
         let target = self.choose_target(s, trust).cloned();
+        if self.order.as_ref().and_then(|o|o.request_id.as_deref())
+            .is_some_and(|id|id.starts_with(crate::endgame::HUNT_BOW))
+        {
+            return self.bow_hunt_tick(s,world,target.as_ref());
+        }
         if let Some(o)=self.order.as_ref()
             && o.request_id.as_deref().is_some_and(|id|id.starts_with(crate::forage::rabbit::SPRINT))
             && (self.paused || o.continuous || o.allow_aerial || self.tactics.style!=Style::Sword

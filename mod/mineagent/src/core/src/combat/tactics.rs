@@ -1,6 +1,6 @@
 //! Minecraft combat profiles. Both modes issue ordinary Controls, keeping
 //! inventory, reach, terrain and cooldown checks in the same controller.
-mod dragon_bow;
+pub(super) mod dragon_bow;
 use super::*;
 use crate::geom::{Aabb, approach_angle, wrap_degrees};
 
