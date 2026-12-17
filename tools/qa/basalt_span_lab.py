@@ -130,10 +130,11 @@ def verify(rows, before, after):
 
 
 class BasaltSpan(gate.BasaltGate):
+    def prepare_shore(self):
+        self.command("fill " + " ".join(map(str, SHORE)) + " netherrack", NETHER)
+
     def setup(self):
         super().setup()
-        self.command("fill " + " ".join(map(str, SHORE)) + " netherrack", NETHER)
-        gate.inspect()
         check(not read_blocks(), "Prebuilt route")
         self.before = counts()
 

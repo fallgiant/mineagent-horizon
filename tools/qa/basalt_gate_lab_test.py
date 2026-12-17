@@ -31,6 +31,23 @@ class BasaltTests(unittest.TestCase):
                     b.inspect()
                 row[3] = initial
 
+    def test_only_setup_may_wait_for_missing_aperture(self):
+        cells = [[*p, v] for p, v in b.EXPECTED.items()]
+        pending = {"blocks": [c for c in cells if c[3] != b.PORTAL]}
+        partial = {"blocks": pending["blocks"] + [next(c for c in cells if c[3] == b.PORTAL)]}
+        with patch.object(b, "ticks") as wait, patch.object(b.mq, "ctl") as read:
+            read.side_effect = [pending, partial, {"blocks": cells}]
+            b.inspect(awaiting_portal=True)
+            self.assertEqual(wait.call_count, 2)
+            for initial, count, reply in [(False, 1, pending), (True, 4, pending),
+                                          (True, 1, {"blocks": pending["blocks"][1:]}),
+                                          (True, 1, {"blocks": cells+[[0, 32, 0, "stone"]]})]:
+                read.reset_mock()
+                read.side_effect = [reply]*count
+                with self.assertRaises(RuntimeError):
+                    b.inspect(awaiting_portal=initial)
+                self.assertEqual(read.call_count, count)
+
     def test_sustained_staging(self):
         self.assertEqual(b.verify(self.rows)["exitTicks"], 8)
         self.assertEqual(b.verify(self.rows)["settledTicks"], 8)

@@ -72,12 +72,21 @@ def crop():
 EXPECTED = crop()
 
 
-def inspect(bounds=BOUND):
+def inspect(bounds=BOUND, *, awaiting_portal=False):
     a, b, c, d, e, f = bounds
     expected = {p: v for p, v in EXPECTED.items()
                 if a <= p[0] <= d and b <= p[1] <= e and c <= p[2] <= f}
-    observed = {tuple(v[:3]): v[3].removeprefix("minecraft:")
-                for v in mq.ctl("blocks", *bounds)["blocks"]}
+    # Initial block updates can trail the integrated server's fill reply.
+    # Only missing aperture cells may be retried, never a changed gate.
+    for attempt in range(4):
+        raw = mq.ctl("blocks", *bounds)["blocks"]
+        observed = {tuple(v[:3]): v[3].removeprefix("minecraft:") for v in raw}
+        check(len(raw) == len(observed), "Duplicate gate cells")
+        if (not awaiting_portal or observed == expected or attempt == 3
+                or not observed.items() <= expected.items()
+                or any(expected[p] != PORTAL for p in expected.keys() - observed.keys())):
+            break
+        ticks(1)
     check(observed == expected, ("Changed gate or bank", len(observed),
                                  sorted(observed.items() ^ expected.items())[:4]))
 
@@ -111,6 +120,9 @@ def verify(rows):
 
 
 class BasaltGate(Arrival):
+    def prepare_shore(self):
+        pass
+
     def setup(self):
         self.command("gamerule minecraft:spawn_mobs false", OVER)
         self.command("gamemode spectator @s", OVER)
@@ -119,6 +131,7 @@ class BasaltGate(Arrival):
         terrain = list(fills())
         for box in terrain[:-1]:
             self.command("fill " + " ".join(map(str, box)), NETHER)
+        self.prepare_shore()
         for cmd in ("kill @e[type=item,distance=..32]", "difficulty normal",
                     "tp @s 0.5 32 0.5 0 0", "gamemode survival @s", "clear @s", "effect clear @s",
                     "effect give @s instant_health 1 10 true", "effect give @s saturation 1 20 true"):
@@ -136,7 +149,7 @@ class BasaltGate(Arrival):
         check(self.command("data get entity @s PortalCooldown", NETHER)[-1].endswith(": 0"),
               "Residual portal cooldown")
         self.command("fill " + " ".join(map(str, terrain[-1])), NETHER)
-        inspect()
+        inspect(awaiting_portal=True)
 
     def fight(self, seconds):
         self.playing = True
