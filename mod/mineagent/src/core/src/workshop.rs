@@ -547,6 +547,30 @@ fn pickup_path(world: &dyn BlockView, from: BlockPos, to: BlockPos, occupied: bo
         .into_iter().all(|mid| dry_stance(world, mid))
 }
 
+// While stepping down, the centre enters the lower column before the
+// trailing 0.3 blocks of the player's box clear the upper lip. The cell
+// under the centre is then air and walk_to's 0.4 stop radius is too wide.
+// Accept only actual contact with a single cardinal tread, and recheck
+// the same reversible one-step descent as before the station was broken.
+fn pickup_lip(s: &Snapshot, w: &dyn BlockView, pos: BlockPos) -> Option<Controls> {
+    if s.feet() != pos.up() || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+        || s.gliding || s.vehicle_id.is_some() || !s.pos.is_finite()
+        || (s.pos.y - (pos.y + 1) as f64).abs() > 0.001
+    { return None; }
+    let offset = s.pos.sub(pos.bottom_center()).horizontal();
+    for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+        let heel = offset.x*x as f64 + offset.z*z as f64;
+        let side = offset.x*z as f64 - offset.z*x as f64;
+        if heel <= 0.2 || side.abs() > 0.2
+            || !pickup_path(w,pos.offset(x,1,z),pos,false)
+        { continue; }
+        let mut c = interact::walk_to(s,pos.bottom_center());
+        c.forward = 0.5;
+        return Some(c);
+    }
+    None
+}
+
 // The centre ray may clip the lip of a stair. Try inset points on the
 // same support, preserving the exact confirmed pick through the click.
 fn place_station(s: &Snapshot, pos: BlockPos, age: u64) -> Controls {
@@ -1214,6 +1238,9 @@ impl StationJob {
                 }
                 if self.since() > 120 {
                     return self.fail(s, world, ledger, "station_broken_but_pickup_not_verified");
+                }
+                if s.feet() == pos.up() {
+                    return pickup_lip(s,world,pos).map_or(Step::Wait,Step::Run);
                 }
                 if !s.on_ground || s.in_water || s.in_lava || !pickup_path(world, s.feet(), pos, false) {
                     return Step::Wait;
@@ -3278,6 +3305,62 @@ pub(crate) mod tests {
             assert_eq!(job.pos.unwrap() == first, consumed);
             assert!(ledger.owned.is_empty());
         }
+    }
+
+    #[test]
+    fn pickup_finishes_a_lower_tread_after_the_centre_crosses_its_lip() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for id in [TABLE,"minecraft:furnace"] {
+                let mut b=Bench::new();
+                let mut s=b.snapshot();
+                let site=s.feet();
+                let high=site.offset(dx,1,dz);
+                b.sim.world.set(high.down(),"stone");
+                let w=&b.sim.world;
+                let mut job=StationJob::base(Operation::Open,&s,id);
+                job.pos=Some(site);
+                job.starting_station_count=1;
+                job.enter("pickup");
+                let mut ledger=Ledger::default();
+                s.pos=high.bottom_center();
+                assert!(pickup_path(w,s.feet(),site,false));
+                for d in [0.48,0.36,0.23] {
+                    s.pos=site.bottom_center().add(Vec3::new(dx as f64*d,1.,dz as f64*d));
+                    assert_eq!(s.feet(),site.up());
+                    assert!(!pickup_path(w,s.feet(),site,false));
+                    let Step::Run(c)=job.tick(&s,w,&mut ledger) else {panic!("stalled at {d}")};
+                    assert!(c.forward>0. && !c.jump && !c.sprint && !c.attack_hold && !c.use_click);
+                    assert_eq!(c.yaw,Some(crate::geom::yaw_of(site.bottom_center().sub(s.pos).horizontal())));
+                }
+                s.pos=site.bottom_center();
+                job.tick(&s,w,&mut ledger);
+                assert_eq!(job.phase,"pickup");
+                s.inventory[7]=Some(Item::new(id,1));
+                job.tick(&s,w,&mut ledger);
+                assert_eq!(job.phase,"done");
+            }
+        }
+    }
+
+    #[test]
+    fn pickup_lip_stops_on_changed_support_headroom_or_uncertain_contact() {
+        let mut b=Bench::new();
+        let mut s=b.snapshot();
+        let p=s.feet();
+        let mut w=b.sim.world.clone();
+        w.set(p.offset(1,0,0),"stone");
+        s.pos=p.bottom_center().add(Vec3::new(0.28,1.,0.));
+        assert!(pickup_lip(&s,&w,p).is_some());
+        for (q,id) in [(p.down(),"air"),(p,"water"),(p,"lava"),(p,"dirt"),
+            (p.up().up(),"stone"),(p.offset(1,0,0),"air"),(p.offset(1,2,0),"stone")] {
+            let mut changed=w.clone();
+            changed.set(q,id);
+            assert!(pickup_lip(&s,&changed,p).is_none(),"{q:?} {id}");
+        }
+        s.pos.z+=0.26;
+        assert!(pickup_lip(&s,&w,p).is_none());
+        s.pos=p.bottom_center().add(Vec3::new(0.14,1.,0.));
+        assert!(pickup_lip(&s,&w,p).is_none());
     }
 
     #[test]
