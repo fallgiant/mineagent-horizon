@@ -2,6 +2,8 @@
 
 The December 18 fleet selector was updated to `native-7ec3f5b-ac81cbaaeeb2` with bridge SHA-256 `b372edec5dcbd39faa05ef5773bcedbb768ea2fc4b5e8232732f42a6240303a1`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
+The [interrupted portal test](results/dec18/interrupted-cast-v188.jsonl) on build 188 added a stationary zombie after seven casts. The controller paused and retained the original seven blocks. It resumed progress 72 ticks after the fixture removed the threat, ignited the ten-block frame after 136.246 seconds and entered the Nether after 144.963 seconds at full health. The kit, lava pool and mob were supplied. The fresh streak excludes this result.
+
 The [packed inventory trial](results/dec18/full-pack-v184.jsonl) on build 184 started with every slot occupied. The bot crossed a supplied bastion bridge and moved the sole ingot from storage to its selected hand before payment. The trade returned two leather in 13.091 seconds. This verifies collection with a full pack, without establishing pearl supply or a natural bastion route.
 
 Build 183 comes from `d39c831`. All 1,895 Rust and 1,044 Python tests passed. A fresh run on build 181 failed after 232 unchanged retries over 630 seconds. The [gravel replay](results/dec18/gravel-v183.jsonl) reached a solid foothold within 30 observed ticks and moved 83 blocks horizontally by 43.59 seconds with full health. The replay began with a water survey. Iron acquisition and an unaided win remain unverified by this test.
