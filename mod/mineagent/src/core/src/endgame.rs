@@ -3255,6 +3255,9 @@ impl Endgame {
                 self.visit(f);
                 return Some(step);
             }
+            if !self.gallery.limited && let Some(step) = self.doors.return_from_dead_end(s, w) {
+                return Some(step);
+            }
             self.gallery.exhausted(s);
         }
         let anchor = anchor?;

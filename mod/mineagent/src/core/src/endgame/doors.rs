@@ -16,6 +16,7 @@ pub(super) struct Doors {
     attempt: Option<Attempt>,
     alignment: Option<(BlockPos, u64)>,
     crossing: Option<(BlockPos, BlockPos, u64)>,
+    arrival: Option<(BlockPos, BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
@@ -90,10 +91,42 @@ fn buttons(w: &dyn BlockView, door: BlockPos, x: i32, z: i32) -> Option<BlockPos
 impl Doors {
     fn pause(&mut self, p: BlockPos, tick: u64) {
         self.attempt = None;
+        if self.arrival.is_some_and(|(q, _, _)| q == p) { self.arrival = None; }
         if self.recent.len() >= 12 {
             self.recent.pop_front();
         }
         self.recent.push_back((p, tick));
+    }
+
+    // A successful button crossing can end in a short blind stair. The
+    // normal pause prevents a bounce, but need not strand us on the far
+    // side after checking the other legs. Never reopen a failed attempt.
+    pub(super) fn return_from_dead_end(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let (p, exit, tick) = self.arrival?;
+        let (dx, dz) = (exit.x-p.x, exit.z-p.z);
+        if !(60..400).contains(&s.tick.checked_sub(tick)?)
+            || self.crossing.is_some() || self.attempt.is_some()
+            || ![exit, exit.offset(dx, 0, dz)].contains(&s.feet())
+            || !self.recent.contains(&(p,tick))
+            || ![p, p.up()].into_iter().all(|q| {
+                w.block(q).is_some_and(|b| b.id == "iron_door")
+                    && w.state_string(q).is_some_and(|v| property(&v,"open") == Some("false"))
+            })
+            || buttons(w,p,-dx,-dz).is_none()
+        {
+            return None;
+        }
+        self.recent.retain(|&v| v != (p,tick));
+        // Delegate to the ordinary controller, including its live safety,
+        // look, click, and subsequent open-pulse checks.
+        if let Some(step) = self.next(s,w) {
+            self.arrival = None;
+            return Some(step);
+        }
+        if self.arrival.is_some() {
+            self.recent.push_back((p,tick));
+        }
+        None
     }
 
     pub(super) fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
@@ -445,6 +478,7 @@ impl Endgame {
         if f==exit {
             self.doors.crossing=None;
             self.doors.pause(p,s.tick);
+            self.doors.arrival=Some((p,exit,s.tick));
             return None;
         }
         if !dry(w,p) || ![(p,"lower"),(p.up(),"upper")].into_iter().all(|(q,half)|
@@ -668,6 +702,46 @@ mod tests {
         policy.doors.crossing=Some((p,exit,s.tick));
         w.set(exit.down(),"lava");
         assert!(policy.door_crossing(&s,&w).is_none());
+    }
+
+    #[test]
+    fn blind_stair_releases_only_the_successful_reverse_side_after_exploration() {
+        let (mut s,mut w,p) = corridor("iron");
+        let mut policy = Endgame::default();
+        let exit = p.offset(1,0,0);
+        let jamb = p.offset(0,1,1);
+        w.set(exit.offset(1,-1,0),"stone_bricks");
+        w.set(jamb,"stone_bricks");
+        w.set(jamb.offset(-1,0,0),"stone_button[face=wall,facing=west,powered=false]");
+        w.set(jamb.offset(1,0,0),"stone_button[face=wall,facing=east,powered=false]");
+        policy.doors.crossing = Some((p,exit,s.tick));
+        door(&mut w,p,"iron",true);
+        assert!(policy.door_crossing(&s,&w).is_some());
+        s.pos=exit.bottom_center();
+        assert!(policy.door_crossing(&s,&w).is_none());
+        door(&mut w,p,"iron",false);
+        let d = &mut policy.doors;
+        s.tick+=59;
+        assert!(d.return_from_dead_end(&s,&w).is_none());
+        s.tick+=100;
+        s.pos=p.offset(-1,0,0).bottom_center();
+        assert!(d.return_from_dead_end(&s,&w).is_none());
+        s.pos=exit.bottom_center();
+        assert!(d.next(&s,&w).is_none());
+        w.set(jamb.offset(-1,0,0),"air");
+        assert!(d.return_from_dead_end(&s,&w).is_none());
+        w.set(jamb.offset(-1,0,0),"stone_button[face=wall,facing=west,powered=false]");
+        w.set(p.offset(-1,-1,0),"lava");
+        assert!(d.return_from_dead_end(&s,&w).is_none());
+        w.set(p.offset(-1,-1,0),"stone_bricks");
+        assert!(d.next(&s,&w).is_none());
+        let (tool,args)=d.return_from_dead_end(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.i("x"),Some(4));
+        d.pause(p,s.tick);
+        s.tick+=120;
+        assert!(d.return_from_dead_end(&s,&w).is_none());
+        assert!(d.next(&s,&w).is_none());
     }
 
     #[test]
