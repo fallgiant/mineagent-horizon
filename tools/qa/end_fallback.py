@@ -22,7 +22,7 @@ def pair(beds):
     return a[1] == b[1] and abs(a[0]-b[0]) + abs(a[2]-b[2]) == 1
 
 
-def measure(rows):
+def measure(rows, *, mixed=False):
     """Return observed milestones, including partial progress on a failed trial.
 
     A crystal needs a matching post-terminal draw, ammunition decrement
@@ -35,6 +35,14 @@ def measure(rows):
     trace = witness["trace"]
     check(trace and all(a["tick"] <= b["tick"] for a,b in zip(trace,trace[1:])),
           "Invalid boss witness")
+    if mixed:
+        # Cold arrival starts before the boss is tracked. Retain every
+        # observation from the first sighting, even if it is invalid.
+        check(rows[0].get("mixedFight") is True, "Missing mixed declaration")
+        first_seen = next((i for i,r in enumerate(trace)
+                           if r["boss"] is not None or r["hp"] is not None or r["beds"]), None)
+        check(first_seen is not None, "No mixed boss witness")
+        trace = trace[first_seen:]
     boss = trace[0]["boss"]
     check(type(boss) is int and trace[0]["hp"] == 200
           and all(r["boss"] in (None, boss) and (r["hp"] is None or r["boss"] == boss
@@ -80,9 +88,12 @@ def measure(rows):
     check((first.get("dragon") or {}).get("id") == boss and first["dragon"]["health"] > 0,
           "No live boss at handoff")
     tail = tail[tail.index(first):]
-    check(all(r["beds"] == first["beds"] and r["dragonCycle"]["uses"] == state["uses"]
-              and r["dragonCycle"]["placed"] == state["placed"] for r in tail),
-          "Bed work resumed after handoff")
+    if mixed:
+        report.update(mixed_beds(trace, tail, state, result, start))
+    else:
+        check(all(r["beds"] == first["beds"] and r["dragonCycle"]["uses"] == state["uses"]
+                  and r["dragonCycle"]["placed"] == state["placed"] for r in tail),
+              "Bed work resumed after handoff")
     draws = {}
     cleared_at = None
     receipts = {r["seconds"]: [] for r in rows if r["event"] == "cleared_cap"}
@@ -135,3 +146,44 @@ def measure(rows):
                 report.update(firstDamageTick=b["tick"], evidence=evidence)
             report["afterClearDamage"] += a["hp"]-b["hp"]
     return report
+
+
+def mixed_beds(trace, tail, state, result, start):
+    # Native counters are insufficient on their own. Look for a witnessed
+    # two-piece bed followed by observed empty cells and an HP decrease.
+    check(state["confirmed"] > 0 and state["placed"] >= state["uses"] >= state["confirmed"],
+          "Missing native first hit")
+    hit = death = None
+    for a,b in zip(trace, trace[1:]):
+        if b["hp"] == 0 and b["dying"] > 0:
+            death = b["tick"]
+        if hit or b["tick"] >= start or a["phase"] not in (3,5,6,7) or not pair(a["beds"]):
+            continue
+        if (b["beds"] == [] and a["hp"] is not None and b["hp"] is not None
+                and 0 < b["tick"]-a["tick"] <= 8 and 0 < b["hp"] < a["hp"]):
+            hit = b["tick"]
+    # A block update may reach the client one observation before health.
+    if hit is None:
+        for a,b,c in zip(trace,trace[1:],trace[2:]):
+            if (c["tick"] < start and a["phase"] in (3,5,6,7) and pair(a["beds"])
+                    and b["beds"] == c["beds"] == [] and a["hp"] == b["hp"]
+                    and a["hp"] is not None and c["hp"] is not None
+                    and 0 < c["tick"]-a["tick"] <= 8 and 0 < c["hp"] < a["hp"]):
+                hit = c["tick"]
+                break
+    check(hit and death and death > start, "Missing witnessed bed damage or boss death")
+    frozen = ("uses","placed","confirmed","status","terminal")
+    check(all(all(r["dragonCycle"][k] == state[k] for k in frozen) for r in tail)
+          and all(result["campaign"]["dragonCycle"][k] == state[k] for k in frozen),
+          "Changed first bed verdict")
+    check(all(type(r["beds"]) is int and r["beds"] >= 0 for r in tail)
+          and all(a["beds"] >= b["beds"] for a,b in zip(tail,tail[1:])),
+          "Unexpected bed stock increase")
+    extra = tail[0]["beds"] - tail[-1]["beds"]
+    later = result["campaign"]["dragonCycle"].get("laterPerch")
+    if extra or later:
+        check(later and later["priorUses"] >= state["uses"]
+              and later["priorUses"] + later["placed"] == state["placed"] + extra
+              and any(r["tick"] > start and r["phase"] in (0,1) for r in trace),
+              "Missing later bed receipts or independent orbit")
+    return dict(bedHitTick=hit, laterBeds=extra, deathTick=death)

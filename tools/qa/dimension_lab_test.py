@@ -292,7 +292,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0, warm=False, fallback=False):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0, warm=False, fallback=False, mixed=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -319,6 +319,7 @@ class DimensionTests(unittest.TestCase):
                              + (["--arrival-beds", str(arrival)] if arrival else [])
                              + (["--iron-kit"] if iron else [])
                              + (["--elevated-cycle"] if elevated else [])
+                             + (["--mixed-fight"] if mixed else [])
                              + (["--warm-start"] if warm else [])
                              + (["--stop-failed-cycle"] if quick else []))
             stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
@@ -334,7 +335,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival, warm_start=warm, require_fallback=fallback)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival, warm_start=warm, require_fallback=fallback, require_mixed=mixed)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)

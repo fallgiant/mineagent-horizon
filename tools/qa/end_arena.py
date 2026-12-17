@@ -398,7 +398,8 @@ def verify_warm(data):
     return last
 
 
-def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False):
+def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False, mixed=False):
+    check(not mixed or cycle and iron_kit and not warm_start and not elevated, 'Wrong mixed kit')
     check(not warm_start or cycle, '--warm-start requires --bed-cycle')
     check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or not cycle, '--minimal-kit requires ordinary End')
@@ -469,6 +470,7 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False,
     if minimal_kit:
         verify_minimal_stock(stock, arrival_beds)
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+         **({'mixedFight': True} if mixed else {}),
          **({'warmStart': warm} if warm_start else {}),
          **({'arrivalBeds': arrival_beds} if arrival_beds else {}),
          **({'minimalKit': True} if minimal_kit else {}),
@@ -861,6 +863,7 @@ def main():
     parser.add_argument('--arrival-beds', type=int, choices=ARRIVAL_BEDS, default=0,
                         help='Add stored beds to a minimal End kit and allow normal combat fallback.')
     parser.add_argument('--warm-start', action='store_true', help='Supplied cycle from a stationary loaded platform.')
+    parser.add_argument('--mixed-fight', action='store_true')
     parser.add_argument('--bed-cycle', action='store_true')
     parser.add_argument('--elevated-cycle', action='store_true')
     parser.add_argument('--minimal-kit', action='store_true',
@@ -897,7 +900,7 @@ def main():
     won = False
     started = False
     try:
-        prepared = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start)
+        prepared = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start, **(dict(mixed=True) if args.mixed_fight else {}))
         if args.warm_start:
             warm, baseline = prepared
             handoff = dict(warm_seq=warm['inputSeq'])
