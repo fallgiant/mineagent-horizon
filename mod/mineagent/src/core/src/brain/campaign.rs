@@ -2171,9 +2171,10 @@ impl Brain {
             // During the last part of a verified bite the tracked spider
             // can cross the ordinary eight-block alert radius. Keep holding
             // use for one extra block only against that same pursuer.
-            let finishing = solo && e.short_kind() == "spider" && s.using_item
+            let finishing = solo && e.short_kind() == "spider"
                 && s.hurt_time == 0 && s.damage_taken == 0.
                 && self.eating.is_some_and(|(since,before,_)| before <= 14
+                    && (s.using_item || s.food > before)
                     && (1000..=2300).contains(&s.millis.saturating_sub(since)))
                 && c.melee_runner.is_some_and(|(id,until)| id == e.id && s.millis < until);
             let radius_sq = if finishing { 7. * 7. }

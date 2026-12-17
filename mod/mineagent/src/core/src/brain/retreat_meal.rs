@@ -2,6 +2,19 @@
 //! Start food here, but leave the actual use and receipt to Brain::arbitrate.
 use super::*;
 
+// Use horizontal range so a drop from a ledge cannot erase the margin.
+// This early handoff is deliberately limited to an all-melee pursuit.
+// A second spider, even concealed behind a tree, needs the same clearance.
+pub(super) fn pack_gap(s: &Snapshot) -> bool {
+    s.entities.iter().filter(|e| e.alive && e.hostile).all(|e| {
+        let distance = e.pos.sub(s.pos).horizontal_length();
+        e.pos.is_finite() && match e.short_kind() {
+            "spider" | "zombie" | "husk" | "zombie_villager" => distance >= 14.,
+            _ => distance >= 24.,
+        }
+    })
+}
+
 impl Brain {
     pub(super) fn retreat_meal(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let c = self.campaign.as_ref()?;
@@ -283,6 +296,69 @@ mod tests {
         s.millis+=50;
         b.campaign_escape(&s,&w);
         assert!(b.eating.is_some());
+    }
+
+    #[test]
+    fn takes_the_spider_gap_before_a_forced_turn_and_finishes_one_bite() {
+        let (mut b,mut s,w) = gap();
+        s.health=20.;
+        s.food=10;
+        s.inventory[0]=Some(Item::new("cooked_beef",2));
+        s.inventory[3]=None;
+        b.campaign.as_mut().unwrap().work_after=0;
+        for (id,x) in [(41,3.8),(42,6.)] {
+            s.entities.push(EntityInfo{id,kind:"minecraft:spider".into(),alive:true,hostile:true,
+                pos:Vec3::new(x,64.,0.5),height:0.9,..Default::default()});
+        }
+        b.tick(&s,&w);
+        assert!(b.campaign.as_ref().unwrap().evade.active());
+        // Both pursuers are on the same side of a bounded clearing.
+        // The runner must not wait for the unreachable 16-block endpoint.
+        for (delta,first,other) in [(1200,6.,8.),(1100,9.,11.),(1500,13.6,15.1),(300,14.2,13.9)] {
+            s.millis+=delta;
+            s.tick+=delta/50;
+            s.entities[0].pos.x=s.pos.x+first;
+            s.entities[1].pos.x=s.pos.x+other;
+            b.tick(&s,&w);
+            assert!(b.eating.is_none());
+        }
+        s.entities[1].pos.x=s.pos.x+16.3;
+        s.food=9;
+        s.pitch=-65.;
+        s.tick+=1;
+        s.millis+=50;
+        assert!(b.tick(&s,&w).use_hold);
+        s.using_item=true;
+        for i in 1..=32 {
+            s.tick+=1;
+            s.millis+=50;
+            s.entities[0].pos.x-=0.2;
+            s.entities[1].pos.x-=0.17;
+            assert!(b.tick(&s,&w).use_hold,"interrupted on bite tick {i}");
+        }
+        s.using_item=false;
+        s.tick+=1;
+        s.millis+=50;
+        s.food=17;
+        b.tick(&s,&w);
+        assert!(b.eating.is_none());
+        assert_eq!(b.events.events.iter().filter(|e|e.kind=="ate").count(),1);
+        assert_eq!(b.events.events.iter().filter(|e|e.kind=="retreat_meal").count(),1);
+    }
+
+    #[test]
+    fn spider_gap_uses_the_closest_horizontal_threat_even_on_a_hidden_ledge() {
+        let (_,mut s,_)=gap();
+        let mob=|id,kind:&str,x|EntityInfo{id,kind:kind.into(),alive:true,hostile:true,
+            pos:Vec3::new(x,72.,0.5),..Default::default()};
+        s.entities.push(mob(1,"spider",14.7));
+        assert!(pack_gap(&s));
+        s.entities.push(mob(2,"spider",14.1));
+        assert!(!pack_gap(&s));
+        s.entities[1]=mob(2,"skeleton",21.5);
+        assert!(!pack_gap(&s));
+        s.entities[1]=mob(2,"zombie",16.5);
+        assert!(pack_gap(&s));
     }
 
     #[test]
