@@ -45,6 +45,7 @@ struct LakeRecovery {
     retries: u8,
     charged: bool,
     stalled_kit: Option<LakeKit>,
+    underground_exit: bool,
 }
 
 // Include worn armor and offhand stock so moving a shield or equipping
@@ -82,6 +83,21 @@ impl LakeKit {
 
 impl LakeRecovery {
     const LIMIT: u8 = 8;
+
+    // An exhausted local escape is not an exhausted surface search.
+    // Preserve the local stop while stationary, including during a jump.
+    // Only a higher dry landing may restore the existing, unspent budget.
+    fn landed_above_trap(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if self.underground_exit && self.retries >= Self::LIMIT
+            && s.in_world && s.integrated && !s.dead && !s.creative && s.on_ground
+            && !s.in_water && !s.in_lava && !s.on_fire && !s.screen_open
+            && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            && self.origin.is_some_and(|p| s.feet().y >= p.y + 2)
+            && footing(w, s.feet())
+        {
+            *self = Self::default();
+        }
+    }
 
     fn revisit(&mut self, p: BlockPos, s: &Snapshot) {
         if self.origin.is_some_and(|q| p.y == q.y && p.dist_sqr(q) < 4) {
@@ -1970,6 +1986,7 @@ impl Brain {
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {
             c.observe_lava_supplies(s, &args);
+            c.lake_recovery.landed_above_trap(s, w);
             c.retry_lake_after_progress(s, &args);
             if self.finish_ignition(c, s, w, &args) { return None; }
             self.watch_ignition(c,s,&mut args);
@@ -2782,7 +2799,12 @@ impl Brain {
         if seek_lake {
             c.lake_recovery.revisit(origin, s);
             if !c.survey_lakes(stage) {
-                c.last.set("strategy", "lake_search_exhausted");
+                let paused = c.lake_recovery.retries >= LakeRecovery::LIMIT
+                    && c.survey_budget_available(stage) && !c.lava_survey.exhausted
+                    && stage.b("freshWorld") == Some(true) && allow_break
+                    && (origin.y < 48 || buried(w, origin));
+                c.lake_recovery.underground_exit = paused;
+                c.last.set("strategy", if paused { "lake_exit_blocked" } else { "lake_search_exhausted" });
                 c.phase = "retrying";
                 return;
             }
@@ -5916,6 +5938,39 @@ mod tests {
         }
         assert_eq!(c.lake_recovery.retries, LakeRecovery::LIMIT);
         assert!(c.lake_recovery.stalled_kit.is_some());
+    }
+
+    #[test]
+    fn underground_water_stalls_resume_only_on_a_new_dry_landing() {
+        let (mut b, mut s, mut w) = fixture();
+        let stage = goal("credits").with("freshWorld", true).with("lakeSearchLegs", 3);
+        s.integrated = true;
+        s.pos.y = 39.;
+        for h in 0..=4 { w.set(s.feet().offset(0,h,0), "air"); }
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        c.lake_legs = 2;
+        let water = Json::obj().with("kind", "scout").with("seekLake", true)
+            .with("lookFor", vec!["water"]);
+        for _ in 0..=LakeRecovery::LIMIT { c.lake_recovery.revisit(s.feet(), &s); }
+        b.scout(&mut c, &s, &w, &stage, &water);
+        assert_eq!(c.last.s("strategy"), Some("lake_exit_blocked"));
+        c.lake_recovery.landed_above_trap(&s,&w);
+        assert!(!c.survey_lakes(&stage));
+        s.pos.y += 2.;
+        s.on_ground = false;
+        w.set(s.feet().down(),"cobblestone");
+        c.lake_recovery.landed_above_trap(&s,&w);
+        assert!(!c.survey_lakes(&stage));
+        s.on_ground = true;
+        s.in_water = true;
+        c.lake_recovery.landed_above_trap(&s,&w);
+        assert!(!c.survey_lakes(&stage));
+        s.in_water = false;
+        c.lake_recovery.landed_above_trap(&s,&w);
+        assert!(c.survey_lakes(&stage) && !c.lake_rearmed);
+        assert_eq!(c.lake_legs, 2);
+        assert!(!c.survey_lakes(&stage.with("lakeSearchLegs", 2)));
     }
 
     #[test]
