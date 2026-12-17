@@ -1,8 +1,8 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-89d9495f6dee` with bridge SHA-256 `75e1877a932d60f39e792a20e7271e15c6ccc829c8c08c532fb870d6216f3e3c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-3e75b082c4d0` with bridge SHA-256 `0eaa2f509af0d0de2d64ed78241fd5df542a925619504916319b8e943d260887`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
-Build 201 comes from `d0396ec`. The integrated suite passed 2,018 Rust and 1,076 Python tests. This build includes guarded Nether healing, short-range defense after rod pickup, a second deep mining direction within the original budget, and checks for a visible corridor after leaving a recessed stronghold doorway.
+Build 203 comes from `131a7a5`. The integrated suite passed 2,044 Rust and 1,080 Python tests. Changes include gate recovery within 192 blocks, emergency food and phantom defense, shield warmup, alternate bed angles and limited extra attempts at the last healing crystal.
 
 The [low-ceiling lava trial](results/dec18/shelf-v201.jsonl) passed in 285.849 seconds on build 201. The server recorded ten obsidian mined and zero damage. MineAgent lit the portal and entered the Nether without mining the roof or floor. This supplied test is ineligible for the streak.
 
