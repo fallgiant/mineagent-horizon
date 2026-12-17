@@ -52,6 +52,7 @@ pub(super) struct Probe {
     pocket_legs: [Option<u32>; 2],
     pub(super) rejoining: bool,
     columns: Vec<BlockPos>,
+    exit_len: usize,
     shaft_checks: Vec<BlockPos>,
     approached_shaft: bool,
     meal_attempted: bool,
@@ -969,7 +970,8 @@ impl Probe {
             self.decision = "no_return";
             if extend {
                 let remaining = (deep_meal::LONG_GALLERY - self.flat) as usize * FLIGHT as usize;
-                if !trail.gallery_spine(s, w, self.columns[0], remaining) {
+                let departure = self.columns.get(..=self.exit_len)?;
+                if !trail.gallery_spine(s, w, departure, remaining) {
                     return None;
                 }
             }
@@ -998,6 +1000,7 @@ impl Probe {
                     return None;
                 }
                 self.columns.push(start);
+                self.exit_len = exit.len();
                 self.columns.extend(exit.iter().map(|m| m.to));
             }
         }
@@ -2144,6 +2147,58 @@ mod tests {
             }
             assert_eq!(expected, vec![top]);
         }
+    }
+
+    #[test]
+    fn diamond_workbench_ledge_keeps_a_reversible_exit_through_the_ore_pocket() {
+        let (mut s, mut w, mut trail, stage) = mine_at(-19);
+        let join = s.feet();
+        let origin = join.offset(1, 1, 0);
+        for p in [origin, origin.up(), origin.up().up()] {
+            w.set(p, "air");
+        }
+        s.pos = origin.bottom_center();
+        s.tick += 40;
+        trail.observe(&s, &w, false);
+        let exit = trail.route(&s, &w).unwrap();
+        assert_eq!(exit[0].to, join);
+        assert_eq!(exit[0].kind, MoveKind::Descend);
+        let mut probe = Probe::default();
+        for i in 0..9 + deep_meal::LONG_GALLERY {
+            if i == 9 + FLAT_LEGS {
+                assert_eq!(s.feet().y, BANK_Y);
+                for (point, block) in [
+                    (join, "water"),
+                    (join.up().up(), "stone"),
+                    (join.offset(-2, 2, 0).down(), "air"),
+                ] {
+                    let mut changed = w.clone();
+                    changed.set(point, block);
+                    let mut denied = probe.clone();
+                    assert!(denied.leg(&s, &changed, &stage, &trail, 0).is_none());
+                    assert_eq!(denied.decision, "no_return");
+                }
+            }
+            let moves = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            trail.observe(&s, &w, true);
+            for m in moves {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+        }
+        assert_eq!(probe.flat, deep_meal::LONG_GALLERY);
+        for _ in 0..5 {
+            if s.feet() == origin { break; }
+            let back = trail.route(&s, &w).unwrap();
+            for m in back {
+                assert!(m.breaks.is_empty() && m.place.is_none());
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+        }
+        assert_eq!(s.feet(), origin);
+        trail.observe(&s, &w, false);
+        let back = trail.route(&s, &w).unwrap();
+        assert_eq!(back.first().unwrap().to, join);
+        assert_eq!(back.last().unwrap().to, exit.last().unwrap().to);
     }
 
     #[test]

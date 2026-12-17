@@ -249,9 +249,10 @@ impl ReturnPath {
         &self,
         s: &Snapshot,
         w: &dyn BlockView,
-        origin: BlockPos,
+        departure: &[BlockPos],
         remaining: usize,
     ) -> bool {
+        let Some(&origin) = departure.first() else { return false; };
         if self.trail.back() != Some(&s.feet())
             || self.dimension != s.dimension
             || self.tick > s.tick
@@ -278,7 +279,51 @@ impl ReturnPath {
             found |= to == origin;
             from = to;
         }
-        false
+        // A workstation on a one-block ledge starts a new tape. Only
+        // reconnect at that exact mouth, never across a missing mine step.
+        found && from == origin
+            && self.trail.len() + remaining + departure.len() - 1 <= CAPACITY
+            && self.pocket_exit(s, w, departure)
+    }
+
+    // Recheck the short connector chosen by nearby() at departure, including
+    // the exact archived stair tail. No search or new cuts at this handoff.
+    fn pocket_exit(&self, s: &Snapshot, w: &dyn BlockView, path: &[BlockPos]) -> bool {
+        if path.len() < 4 || path.len() > LEG + 1 { return false; }
+        let start = path[0];
+        let end = path[path.len() - 1];
+        if end.y < start.y + 2 || !path.iter().any(|p| p.y < start.y)
+            || !self.stairs.iter().any(|flight| {
+                (1..=CONNECT.min(path.len() - 3)).any(|i| {
+                    let join = path[i];
+                    end.y >= join.y + 2 && flight.iter().rposition(|&p| p == join)
+                        .is_some_and(|k| flight.range(..=k).rev().take(path.len() - i)
+                            .eq(path[i..].iter()))
+                })
+            })
+        {
+            return false;
+        }
+        let mut dipped = false;
+        for (index, pair) in path.windows(2).enumerate() {
+            let (from, to) = (pair[0], pair[1]);
+            if path[..=index].contains(&to) { return false; }
+            let kind = if to.y < from.y {
+                if dipped || to.y != start.y - 1 || reverse_kind(to, from) != Some(MoveKind::Ascend) {
+                    return false;
+                }
+                dipped = true;
+                MoveKind::Descend
+            } else if let Some(kind) = reverse_kind(from, to) {
+                kind
+            } else {
+                return false;
+            };
+            // dry_step verifies the lower tread's third air cell in
+            // either direction. All prior treads already passed safe().
+            if dry_step(s, w, from, to, kind).is_none() { return false; }
+        }
+        true
     }
 
     // Only the return phase may look for a new connection. Recording
