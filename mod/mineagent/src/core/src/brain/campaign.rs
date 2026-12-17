@@ -3858,6 +3858,13 @@ impl Brain {
                 goal=Goal::Block(last.to);
                 surface_walk=Some(moves);
                 strategy="leave_ridge_shelf";
+            } else if food_search && allow_break && stage.s("goal") == Some("credits")
+                && stage.b("freshWorld") == Some(true) && stage.b("explore") != Some(false)
+                && let Some(m) = super::canopy::pasture_exit(s, w, self.extra.settings.max_fall)
+            {
+                goal = Goal::Block(m.to);
+                return_step = Some(m);
+                strategy = "leave_canopy";
             } else {
                 // Open sky can fool the underground check in a narrow
                 // pit. After two failed walks, try one supported step.

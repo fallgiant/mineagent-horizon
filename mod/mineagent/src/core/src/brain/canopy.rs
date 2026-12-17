@@ -81,7 +81,7 @@ fn pass(b: &BlockInfo) -> bool {
         && (b.is_air()
             || matches!(
                 b.id.as_str(),
-                "short_grass" | "tall_grass" | "short_dry_grass" | "tall_dry_grass" | "fern"
+                "short_grass" | "tall_grass" | "short_dry_grass" | "tall_dry_grass" | "fern" | "leaf_litter"
             ))
 }
 
@@ -694,6 +694,108 @@ pub(super) fn shore_step(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     None
 }
 
+// Neighbouring treads share most of their anchor proof. Cache only this
+// observation, and fail closed on an unexpectedly dense crown.
+struct CrownView<'a> {
+    world: &'a dyn BlockView,
+    cells: std::cell::RefCell<std::collections::HashMap<BlockPos, Option<BlockInfo>>>,
+    states: std::cell::RefCell<std::collections::HashMap<BlockPos, Option<String>>>,
+}
+
+impl BlockView for CrownView<'_> {
+    fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+        let mut cells = self.cells.borrow_mut();
+        if cells.len() >= 512 && !cells.contains_key(&p) {
+            return None;
+        }
+        cells.entry(p).or_insert_with(|| self.world.block(p)).clone()
+    }
+
+    fn state_string(&self, p: BlockPos) -> Option<String> {
+        self.block(p)?;
+        self.states.borrow_mut().entry(p).or_insert_with(|| self.world.state_string(p)).clone()
+    }
+}
+
+// A herd on the ground can be close enough to see but too far below to
+// reach directly. Preview a short staircase through the crown, committing
+// just its first tread. Each subsequent move needs a fresh anchor and exit.
+pub(super) fn pasture_exit(s: &Snapshot, w: &dyn BlockView, max_fall: i32) -> Option<Move> {
+    let start = origin(s, w, false)?;
+    if !s.integrated
+        || max_fall < 1
+        || s.health < 12.
+        || s.hurt_time > 0
+        || s.damage_taken > 0.
+        || s.using_item
+        || natural(w, start.down()).is_none()
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) <= 64.
+        })
+    {
+        return None;
+    }
+    let w = &CrownView {
+        world: w,
+        cells: Default::default(),
+        states: Default::default(),
+    };
+    let heels = Aabb::entity(s.pos.sub(crate::geom::Vec3::new(0., 0.1, 0.)), 0.6, 0.1);
+    let mut seen = vec![start];
+    let mut queue = std::collections::VecDeque::from([(start, None::<Move>, Vec::new(), 0)]);
+    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+        let view = Cleared(w, &cuts);
+        for (x, z) in SIDES {
+            // Require soil under both the landing and a full runout
+            // block. A sheep on either square is an obstruction.
+            for drop in 1..=max_fall.min(3) {
+                let floor = at.offset(x, -drop - 1, z);
+                if !view.block(floor).is_some_and(|b| soil(&b)) {
+                    continue;
+                }
+                if let Some((_, land)) = tread(s, &view, at, (x, z), drop, Route::Shore)
+                    && land.breaks.is_empty()
+                    && anchored(&view, at.down(), &[])
+                    && let Some((_, beyond)) = tread(s, &view, land.to, (x, z), 0, Route::Shore)
+                    && beyond.breaks.is_empty()
+                {
+                    return Some(first.unwrap_or(land));
+                }
+            }
+        }
+        if depth >= 5 {
+            continue;
+        }
+        for dir in SIDES {
+            for drop in 0..=1 {
+                let q = at.offset(dir.0, -drop, dir.1);
+                if seen.len() >= 36 || seen.contains(&q) || natural(&view, q.down()).is_none() {
+                    continue;
+                }
+                // No pillar cuts, underfoot mining or free falls between
+                // branches. An edit must be a single exposed natural leaf.
+                let Some((true, m)) = tread(s, &view, at, dir, drop, Route::Trunk) else {
+                    continue;
+                };
+                if m.breaks.len() > 1
+                    || cuts.len() + m.breaks.len() > 3
+                    || m.breaks.iter().any(|&p| heels.intersects(&Aabb::block(p)))
+                {
+                    continue;
+                }
+                let mut next = cuts.clone();
+                next.extend_from_slice(&m.breaks);
+                seen.push(q);
+                queue.push_back((q, first.clone().or(Some(m)), next, depth + 1));
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn descent(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
     let from = origin(s, w, false)?;
     if s.health >= 12.
@@ -891,6 +993,109 @@ mod tests {
             let mut blocked = w.clone();
             blocked.set(p, id);
             assert!(shore_step(&s, &blocked).is_none(), "{p:?} {id}");
+        }
+    }
+
+    // Translated and rotated from a two-layer oak above a herd. The
+    // original stance straddles two leaves. Walking straight off the
+    // near lip would fall five blocks; the dry shelf is around a corner.
+    #[test]
+    fn pasture_exit_descends_around_the_crown_without_dropping_on_the_herd() {
+        for (dx, dz) in SIDES {
+            let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 85., 0.5));
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let mut w = sim.world;
+            let start = s.feet();
+            let cell = |u: i32, v: i32, h: i32| start.offset(u * dx - v * dz, h, u * dz + v * dx);
+            s.pos = s.pos.add(Vec3::new(
+                0.199 * dx as f64 + 0.237 * dz as f64,
+                0.,
+                0.199 * dz as f64 - 0.237 * dx as f64,
+            ));
+            for y in -5..=0 {
+                w.set(cell(1, -2, y), "oak_log[axis=y]");
+            }
+            for (u, v, d) in [
+                (0, 0, 3),
+                (1, 0, 2),
+                (2, 0, 3),
+                (0, -1, 2),
+                (1, -1, 1),
+                (2, -1, 2),
+                (3, -1, 3),
+                (2, -2, 1),
+                (3, -2, 2),
+            ] {
+                for h in [-1, -2] {
+                    w.set(
+                        cell(u, v, h),
+                        &format!("oak_leaves[distance={d},persistent=false,waterlogged=false]"),
+                    );
+                }
+            }
+            for (u, v, d) in [(1, -1, 1), (2, -1, 2), (2, -2, 1)] {
+                w.set(
+                    cell(u, v, 0),
+                    &format!("oak_leaves[distance={d},persistent=false,waterlogged=false]"),
+                );
+            }
+            w.set(
+                cell(1, -1, 1),
+                "oak_leaves[distance=2,persistent=false,waterlogged=false]",
+            );
+            for u in 0..=5 {
+                w.set(cell(u, 0, -6), "grass_block");
+                w.set(cell(u, -1, if u < 4 { -6 } else { -5 }), "grass_block");
+            }
+            w.set(cell(5, -1, -4), "leaf_litter");
+            let landing = cell(4, -1, -4);
+            s.entities.push(crate::snapshot::EntityInfo {
+                kind: "minecraft:sheep".into(),
+                alive: true,
+                width: 0.9,
+                height: 1.3,
+                pos: cell(0, 0, -5).bottom_center(),
+                ..Default::default()
+            });
+            s.entities.push(crate::snapshot::EntityInfo {
+                kind: "minecraft:zombie".into(),
+                alive: true,
+                hostile: true,
+                width: 0.6,
+                height: 1.9,
+                pos: cell(5, -10, -4).bottom_center(),
+                ..Default::default()
+            });
+            assert!(pasture_exit(&s, &w, 2).is_none());
+            let mut occupied = s.clone();
+            occupied.entities[0].pos = landing.bottom_center();
+            assert!(pasture_exit(&occupied, &w, 3).is_none());
+            let mut danger = s.clone();
+            danger.entities[1].pos = cell(5, -7, -4).bottom_center();
+            assert!(pasture_exit(&danger, &w, 3).is_none());
+            w.set(cell(5, -1, -5), "lava");
+            assert!(pasture_exit(&s, &w, 3).is_none());
+            w.set(cell(5, -1, -5), "grass_block");
+            let mut cuts = 0;
+            for _ in 0..6 {
+                let m = pasture_exit(&s, &w, 3).expect("connected lower pasture");
+                assert_eq!(m.from, s.feet());
+                assert!((0..=3).contains(&(m.from.y - m.to.y)) && m.place.is_none() && !m.sprint);
+                for cut in m.breaks {
+                    assert_ne!(cut, m.from.down());
+                    assert_ne!(cut, m.to.down());
+                    assert!(natural(&w, cut).is_some());
+                    w.set(cut, "air");
+                    cuts += 1;
+                }
+                s.pos = m.to.bottom_center();
+                if s.feet() == landing {
+                    break;
+                }
+            }
+            assert_eq!(s.feet(), landing);
+            assert_eq!(cuts, 2);
         }
     }
 
