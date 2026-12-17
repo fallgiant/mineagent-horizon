@@ -416,7 +416,16 @@ impl Doors {
                 let p=f.offset(dx,0,dz);
                 let Some(b)=w.block(p) else {continue;};
                 let iron=b.id=="iron_door";
-                if !(iron || b.id=="oak_door") || f.dist_sqr(p)<=4
+                if !(iron || b.id=="oak_door") {continue;}
+                // From a raised gallery or fountain rim our feet can line
+                // up with the top half. Normalize the paired blocks before
+                // testing the visible jamb and the lower operating stance.
+                let p = if w.block(p.down()).is_some_and(|lo| lo.id == b.id) {
+                    p.down()
+                } else {
+                    p
+                };
+                if f.dist_sqr(p)<=4
                     || iron && self.toured(p,f,s.tick)
                     || self.recent.iter().any(|(q,_)|*q==p)
                     || self.alignment.is_some_and(|(q,t)|q==p && s.tick.saturating_sub(t)<120)
@@ -715,6 +724,50 @@ mod tests {
         assert_eq!((go.i("x"),go.i("y")),(Some(3),Some(63)));
         assert_eq!(go.b("allowBreak"),Some(false));
         assert_eq!(go.i("maxFall"),Some(1));
+    }
+
+    #[test]
+    fn raised_rim_sees_the_upper_half_of_a_recessed_gallery_door() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let p = BlockPos::new(0,64,0);
+            let at = |u,v| p.offset(dx*u-dz*v,0,dz*u+dx*v);
+            let mut w = GridWorld::flat();
+            for u in -6..=2 {
+                for v in -3..=3 {
+                    w.set(at(u,v).down(),"stone_bricks");
+                }
+            }
+            for sign in [-1,1] {
+                w.set(at(sign,0).down(),"air");
+                w.set(at(sign,0).down().down(),"deepslate");
+                for y in 0..=2 { w.set(at(0,sign).offset(0,y,0),"stone_bricks"); }
+            }
+            let facing = face(dx,dz);
+            let half = |h| format!("oak_door[facing={facing},half={h},hinge=left,open=false,powered=false]");
+            w.set(p,&half("lower"));
+            w.set(p.up(),&half("upper"));
+            w.set(at(-4,-2),"stone_bricks");
+            let s = Sim::new(GridWorld::flat(),at(-4,-2).up().bottom_center()).snapshot();
+            let stance = at(-2,0);
+            assert!(stronghold_visible(&s,&w,p.up()));
+            assert!(stronghold_visible(&s,&w,stance.down()));
+            let (tool,args)=Doors::default().approach(&s,&w).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.i("x"),Some(stance.x.into()));
+            assert_eq!(args.i("z"),Some(stance.z.into()));
+            assert_eq!(args.i("y"),Some(stance.y.into()));
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert_eq!(args.b("allowPlace"),Some(false));
+            assert_eq!(args.i("maxFall"),Some(1));
+            w.set(at(1,0).down(),"water");
+            assert!(Doors::default().approach(&s,&w).is_none());
+            w.set(at(1,0).down(),"air");
+            w.set(p,&half("upper"));
+            assert!(Doors::default().approach(&s,&w).is_none());
+            w.set(p,&half("lower"));
+            for y in 0..=3 { for v in -3..=3 { w.set(at(-3,v).offset(0,y,0),"stone_bricks"); } }
+            assert!(Doors::default().approach(&s,&w).is_none());
+        }
     }
 
     #[test]
