@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-dd0d950ea750` with bridge SHA-256 `bed5a9a0c608362c4824316dc0307342000c58cd00554fe17959e4dab4111a1e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-a42cbce11343` with bridge SHA-256 `c83c3d6ec779f3fe029f81e11d2535738eb5f33d91785760c79cf2432e13c580`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [repeat late lake trial](results/dec17/edge_approach23.jsonl) on `a42cbce11343` entered the Nether after 49.975 seconds. The older trial took 48.142 seconds. The two runs do not demonstrate a speed gain from reusing dry stances. Use [edge_pace.py](../tools/qa/edge_pace.py) on the JSONL files to compare each stage.
 
 The [persistent fire](results/dec17/edge_approach22.jsonl) on `a42cbce11343` lasted the entire 100-tick watch. The runner issued no use clicks and left the pool untouched. The lab stopped the campaign after observing the native timeout, so this test does not score the fallback route.
 
