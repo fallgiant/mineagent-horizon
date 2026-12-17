@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [two-log first bed](results/dec17/night_cover2.jsonl) on `6f88e08f1838` confirmed eight new birch planks, one white bed, sleep through dawn and retained equipment. A [riverbank replay](results/dec17/herd_bank1.jsonl) on `a42cbce11343` used a terrain sample from a fresh game and supplied pigs. It recorded a kill and one pork pickup in 387 ticks.
+
+The [revised upper pillar sequence](results/dec17/edge_approach24.jsonl) on `6f88e08f1838` took 47.694 seconds to enter the Nether. The sampled interval from frame block one to nine fell from 18.128 to 16.014 seconds compared with the prior build. A single pair cannot establish typical performance.
+
 The [repeat late lake trial](results/dec17/edge_approach23.jsonl) on `a42cbce11343` entered the Nether after 49.975 seconds. The older trial took 48.142 seconds. The two runs do not demonstrate a speed gain from reusing dry stances. Use [edge_pace.py](../tools/qa/edge_pace.py) on the JSONL files to compare each stage.
 
 The [persistent fire](results/dec17/edge_approach22.jsonl) on `a42cbce11343` lasted the entire 100-tick watch. The runner issued no use clicks and left the pool untouched. The lab stopped the campaign after observing the native timeout, so this test does not score the fallback route.
