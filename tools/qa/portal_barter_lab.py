@@ -7,7 +7,11 @@ Opt-in two earned batches (separate from the original --case all):
 python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 390 -- \
   python3 -B -u tools/qa/portal_barter_lab.py VERSION --case resupply --seconds 240
 
-Supplied linked gates, tools, boots and powder. No gold currency, destination
+Opt-in fortress to bastion handoff, with neither powder nor pearls supplied:
+python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 510 -- \
+  python3 -B -u tools/qa/portal_barter_lab.py VERSION --case chain --seconds 360
+
+Supplied linked gates, tools, boots and (except chain) powder. No gold currency, destination
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
 """
@@ -34,6 +38,10 @@ from portal_spring import scan
 CASES = {"west": (-1, 46), "east": (1, 51), "empty": (1, None)}
 SINGLE_CASES = tuple(CASES)
 CASES["resupply"] = (1, 46)
+CASES["chain"] = (1, 51)
+CAGE = (-2, 113, 18)
+CHAIN_STATS = dict(kills="killed:minecraft.blaze", rods="picked_up:minecraft.blaze_rod",
+                   powder="crafted:minecraft.blaze_powder")
 STAGES = [dict(goal="portal"), dict(goal="eyes", count=1, freshWorld=True, allowBreak=True, allowPlace=True)]
 GEAR = {**KIT, "hotbar.3": "iron_pickaxe", "hotbar.4": "crafting_table"}
 STAT = dict(hurt="custom:minecraft.damage_taken", dealt="custom:minecraft.damage_dealt",
@@ -44,6 +52,8 @@ GATE = ["fill -1 111 0 2 115 0 obsidian", "fill 0 112 0 1 114 0 air",
 
 
 def gear(case):
+    if case == "chain":
+        return {k: v for k, v in GEAR.items() if v != "blaze_powder"}
     return {**GEAR, "hotbar.2": "blaze_powder 12"} if case == "resupply" else GEAR
 
 
@@ -142,6 +152,14 @@ def terrain(case):
             "fill -6 112 32 -6 117 57 blackstone",
             "fill 6 112 32 6 117 57 blackstone",
             f"fill {-5*d} 112 39 {-4*d} 115 40 chiseled_polished_blackstone"]
+    if case == "chain":
+        # The approach is outside activation range at the aperture. A normal
+        # spawner can reroll a zero-drop kill. There is no summoned blaze.
+        from fortress_hunt_lab import SPAWNER
+        commands.extend(["fill -6 111 9 6 111 20 nether_bricks",
+                         "fill -6 118 9 6 118 20 nether_bricks",
+                         "setblock -2 112 18 nether_bricks",
+                         f"setblock {' '.join(map(str, CAGE))} {SPAWNER}"])
     if case == "resupply":
         # Open the far wall onto a second deposit outside the 24-block
         # piglin exclusion radius. Keep the merchant mobile throughout.
@@ -165,10 +183,45 @@ def audit_vein(case, cells):
     return sorted(expected-exposed)
 
 
+def chain_evidence(rows):
+    spawned = rod = None
+    ids = set()
+    approach = False
+    for row in rows:
+        inv = Counter(row["inv"])
+        if row["dim"] == OVER:
+            check(not any(inv[k] for k in ("blaze_rod", "blaze_powder", "ender_eye", "ender_pearl")),
+                  "Supplied ingredient")
+            continue
+        if rod is None and row.get("kind") == "fortress" and row["action"] == "baritone.goto":
+            approach = True
+        if row["blazes"] and spawned is None:
+            check(math.dist(row["pos"], CAGE) < 17
+                  and min(math.dist(pos, CAGE) for _, pos in row["blazes"]) < 8,
+                  "Unexpected blaze origin")
+            spawned = row["seconds"]
+        ids.update(identity for identity, _ in row["blazes"])
+        if rod is None:
+            check(not any(inv[k] for k in ("blaze_powder", "ender_eye", "gold_ingot", "gold_nugget")),
+                  "Skipped fortress handoff")
+            if inv["blaze_rod"]:
+                check(spawned is not None and spawned < row["seconds"] and row["pos"][2] < 21,
+                      "Rod before hunting")
+                rod = row["seconds"]
+    check(approach and rod is not None, "No autonomous fortress approach or rod before trading")
+    final = Counter(rows[-1]["inv"])
+    powder = final["blaze_powder"] + final["ender_eye"]
+    rods = final["blaze_rod"] + powder // 2
+    check(powder % 2 == 0 and 1 <= rods <= len(ids), "Unreconciled rod balance")
+    return dict(spawned=spawned, rodPickup=rod, rods=rods, powder=powder, observedBlazes=len(ids),
+                minimumHealth=min(r["hp"] for r in rows))
+
+
 def verify(case, rows, transitions):
     d, target = CASES[case]
     check(len(transitions) == 1 and rows[0]["dim"] == OVER and rows[-1]["dim"] == NETHER,
           "Portal crossing missing")
+    hunt = chain_evidence(rows) if case == "chain" else {}
     contact, arrived, flank, found, offer, receipt = (None,)*6
     last = None
     peak = 0
@@ -176,7 +229,8 @@ def verify(case, rows, transitions):
     for row in rows:
         x, y, z = map(math.floor, row["pos"])
         inv = Counter(row["inv"])
-        check(row["hp"] == 20 and not row["dead"], "Unsafe passage")
+        check((8 <= row["hp"] <= 20 if hunt and row["dim"] == NETHER else row["hp"] == 20)
+              and not row["dead"], "Unsafe passage")
         if last and last["dim"] == row["dim"]:
             dt = row["tick"] - last["tick"]
             check(0 <= dt <= 28 and math.dist(row["pos"], last["pos"]) <= 1.5+.6*dt, "Telemetry gap")
@@ -191,7 +245,7 @@ def verify(case, rows, transitions):
             check(contact is not None and x in (0, 1) and y == 112 and abs(z) <= 1,
                   "Wrong arrival gate")
             arrived = row["seconds"]
-        check(y == 112 and abs(x) <= 6 and -1 <= z <= (91 if ledger else 57), "Escaped the supplied course")
+        check((y == 112 or (hunt and z < 21 and 112 < y <= 114)) and abs(x) <= 6 and -1 <= z <= (91 if ledger else 57), "Escaped the supplied course")
         if 21 <= z <= 26:
             check(d*x >= 1 and (z < 25 or d*x >= 3), "Wrong flank or lava crossing")
             flank = row["seconds"]
@@ -226,11 +280,11 @@ def verify(case, rows, transitions):
           "Missing mined currency, crossing or pickup")
     eye = bool(receipt and receipt["ender_pearl"])
     check(bool(receipt) == bool(target) and inv["gold_ingot"] == int(not target)
-          and inv["ender_eye"] == int(eye) and inv["blaze_powder"] == int(not eye)
+          and inv["ender_eye"] == int(eye) and (hunt or inv["blaze_powder"] == int(not eye))
           and rows[-1]["completed"] == eye, "Unverified outcome")
     return dict(case=case, seconds=rows[-1]["seconds"], entered=arrived, crafted=found, flank=flank,
                 nuggets=picked, peakCarried=peak, spent=int(bool(target)), pickups=dict(receipt or {}), eye=eye,
-                outcome="eye" if eye else "non_pearl" if receipt else "no_trader")
+                outcome="eye" if eye else "non_pearl" if receipt else "no_trader", **hunt)
 
 
 class Passage(Arrival):
@@ -253,6 +307,9 @@ class Passage(Arrival):
         self.command("execute unless entity @e[type=piglin,distance=..64]", NETHER, "Test passed")
         self.command("execute if block 0 112 0 nether_portal[axis=x]", NETHER, "Test passed")
         self.command("execute if block 0 113 25 basalt", NETHER, "Test passed")
+        if self.case == "chain":
+            self.command("execute if block -2 113 18 spawner", NETHER, "Test passed")
+            self.command("execute unless entity @e[type=blaze,distance=..60]", NETHER, "Test passed")
         check(not audit_vein(self.case, vein_cells(self.case)), "Missing ore before handoff")
         self.trader = None
         if target:
@@ -270,7 +327,8 @@ class Passage(Arrival):
             self.command(cmd, OVER)
         for slot, stack in gear(self.case).items():
             self.command(f"item replace entity @s {slot} with {stack}", OVER)
-        for i, (stat, criterion) in enumerate({**STAT, **{k: f"picked_up:minecraft.{k}" for k in REWARDS}}.items()):
+        extra = CHAIN_STATS if self.case == "chain" else {}
+        for i, (stat, criterion) in enumerate({**STAT, **extra, **{k: f"picked_up:minecraft.{k}" for k in REWARDS}}.items()):
             name = self.tag + str(i)
             chat = self.command(f"scoreboard objectives add {name} minecraft.{criterion}", OVER)
             check(chat and "Created" in chat[-1], chat)
@@ -319,6 +377,11 @@ class Passage(Arrival):
                        action=(status.get("lastResult") or {}).get("action"), screen=host["screen"],
                        drops=[(e["name"],e["pos"]) for e in game["entities"] if e["type"] == "minecraft:item"],
                        completed=bool(status.get("complete") and not status["active"]))
+            if self.case == "chain":
+                check(not game.get("inLava") and not game.get("creative") and not host["paused"],
+                      "Unsafe fortress trial")
+                row["blazes"] = [(e["id"], e["pos"]) for e in game["entities"] if e["type"] == "minecraft:blaze"]
+                row["kind"] = ((status.get("lastResult") or {}).get("next") or {}).get("kind")
             rows.append(row)
             report("step", case=self.case, **row)
             if len(rows) == 1:
@@ -349,6 +412,16 @@ class Passage(Arrival):
         self.metrics["vein"] = vein
         scores = dict(hurt=0, dealt=0, ore=count, ingot=2 if ledger else 1, nuggets=self.metrics["nuggets"],
                       eye=int(self.metrics["eye"]))
+        if self.case == "chain":
+            # Reconcile the carried supply against actual server pickup and
+            # crafting stats. Zero-drop kills count only as combat evidence.
+            for n in range(self.metrics["rods"], self.metrics["observedBlazes"] + 1):
+                if self.command(f"execute if score @s {self.stats['kills']} matches {n}", NETHER)[-1:] == ["Test passed"]:
+                    self.metrics["kills"] = n
+                    break
+            check("kills" in self.metrics, "Missing server blaze kills")
+            scores.update({k: self.metrics[k] for k in CHAIN_STATS}, dealt="1..", hurt="0..200")
+            self.command("execute if block -2 113 18 spawner", NETHER, "Test passed")
         for k, name in self.stats.items():
             n = scores.get(k, self.metrics["pickups"].get(k, 0))
             self.command(f"execute if score @s {name} matches {n}", NETHER, "Test passed")

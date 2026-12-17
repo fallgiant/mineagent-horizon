@@ -174,5 +174,67 @@ class ResupplyTrial(unittest.TestCase):
         self.assertIn("fill 4 112 77 4 113 87 nether_gold_ore", lab.terrain("resupply"))
 
 
+def chain_trace(eye=False):
+    rows = trace("chain", eye)
+    for i, row in enumerate(rows):
+        row.update(blazes=[], kind=None, action=None)
+        if i >= 4:
+            row["inv"].pop("blaze_powder", None)
+            if row["inv"].get("ender_eye"):
+                row["inv"]["blaze_powder"] = 1
+            else:
+                row["inv"]["blaze_rod"] = 1
+            row["tick"] += 65
+            row["seconds"] += 65/20
+
+    def leg(tick, z, blazes, **items):
+        return dict(rows[3], tick=tick, seconds=tick/20, pos=[.5,112,z+.5],
+                    blazes=blazes, inv=items, hp=17.5, kind="fortress", action="baritone.goto")
+
+    rows[4:4] = [leg(104, 6, []), leg(123, 12, [(91, lab.CAGE)]),
+                 leg(144, 14, [(91, (-1,112,14))]), leg(160, 14, [], blaze_rod=1)]
+    return rows
+
+
+class FortressChain(unittest.TestCase):
+    def test_new_course_has_no_supplied_ingredient_or_waypoint(self):
+        self.assertNotIn("chain", lab.SINGLE_CASES)
+        self.assertEqual(lab.stages("chain"), lab.STAGES)
+        self.assertEqual(lab.gear("chain"), {k:v for k,v in lab.GEAR.items() if k != "hotbar.2"})
+        commands = lab.terrain("chain")
+        cages = [line for line in commands if "spawner{" in line]
+        self.assertEqual(len(cages), 1)
+        self.assertIn('id:"minecraft:blaze"', cages[0])
+        self.assertFalse(any("summon" in line for line in commands))
+
+    def test_real_rod_can_be_carried_or_consumed(self):
+        for eye in (False, True):
+            result = lab.verify("chain", chain_trace(eye), [1])
+            self.assertEqual((result["rods"], result["powder"], result["eye"]), (1, 2*int(eye), eye))
+            self.assertLess(result["spawned"], result["rodPickup"])
+            self.assertLess(result["rodPickup"], result["crafted"])
+            self.assertEqual(result["minimumHealth"], 17.5)
+
+    def test_reject_unearned_trade_or_unsafe_hunt(self):
+        for i, change in [(0, dict(inv={"blaze_powder":1})),
+                          (5, dict(blazes=[(91, (0,112,3))])),
+                          (5, dict(inv={"gold_nugget":9})),
+                          (6, dict(hp=7)), (6, dict(inv={"ender_eye":1})),
+                          (-1, dict(inv={"blaze_rod":2, "gold_nugget":2, "leather":3})),
+                          (-1, dict(inv={"blaze_powder":1, "gold_nugget":2, "leather":3}))]:
+            rows = chain_trace()
+            rows[i].update(change)
+            with self.subTest(i=i, change=change), self.assertRaises(RuntimeError):
+                lab.verify("chain", rows, [1])
+
+    def test_reject_missing_handoff_evidence(self):
+        for field, replacement in (("kind", None), ("blazes", []), ("inv", {})):
+            rows = chain_trace()
+            for row in rows[4:8]:
+                row[field] = replacement
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                lab.verify("chain", rows, [1])
+
+
 if __name__ == "__main__":
     unittest.main()
