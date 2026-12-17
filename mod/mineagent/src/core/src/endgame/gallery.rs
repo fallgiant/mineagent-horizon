@@ -265,7 +265,11 @@ impl Trail {
                     || !w
                         .block(q.down())
                         .is_some_and(|b| b.full() && b.id.ends_with("stone_bricks"))
-                    || !stronghold_visible(s, w, q.down())
+                    // From an off-centre door exit the first half slab can
+                    // hide both centre rays. Require a real, unobstructed
+                    // ray to the same landing, even at the exposed edge.
+                    || (!stronghold_visible(s, w, q.down())
+                        && crate::interact::exposed_hit(w, s.eye(), q.down()).is_none())
                     || ![mid, q].into_iter().all(|p| {
                         w.block(p).is_some_and(|b| b.is_air())
                             && !s.entities.iter().any(|e| {
@@ -871,6 +875,45 @@ mod tests {
             policy.gallery.mark(lower);
             s.pos = mid.bottom_center();
             assert!(policy.gallery.spiral_down(&s, &w).is_none());
+        }
+    }
+
+    #[test]
+    fn off_center_threshold_checks_the_visible_edge_of_the_lower_spiral() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(0, 64, 0);
+            let mid = f.offset(x, 0, z);
+            let lower = mid.offset(z, -1, -x);
+            w.set(f.down(), "stone_bricks");
+            w.set(
+                mid.down(),
+                "smooth_stone_slab[type=bottom,waterlogged=false]",
+            );
+            w.set(lower, "air");
+            w.set(lower.down(), "stone_bricks");
+            for h in -4..=0 {
+                w.set(f.offset(z, h, -x), "air");
+            }
+            let s = Snapshot {
+                pos: f
+                    .bottom_center()
+                    .add(Vec3::new(-0.414 * z as f64, 0., 0.414 * x as f64)),
+                on_ground: true,
+                ..Default::default()
+            };
+            let mut policy = Endgame::default();
+            policy.gallery.observe(&s, &w);
+            assert!(stronghold_visible(&s, &w, mid.down()));
+            assert!(!stronghold_visible(&s, &w, lower.down()));
+            w.set(lower, "lava");
+            assert!(policy.gallery.spiral_down(&s, &w).is_none());
+            w.set(lower, "air");
+            let (_, args) = policy.gallery.spiral_down(&s, &w).unwrap();
+            assert_eq!(args.b("gallerySpiral"), Some(true));
+            assert_eq!(args.i("y"), Some(63));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
         }
     }
 
