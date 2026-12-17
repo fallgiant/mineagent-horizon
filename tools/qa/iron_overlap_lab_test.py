@@ -12,14 +12,16 @@ def evidence(fuel="coal"):
                 dict(tick=150, position=SITE, ore="air", raw=3)]
     args = dict(input="minecraft:raw_iron", output="minecraft:iron_ingot", count=2,
                 fuel="minecraft:"+fuel, privateFurnace=True, cleanupAfter=True)
-    result = dict(requestedOutput=3, collectedOutput=3, placedByHelper=True,
+    result = dict(requestedOutput=3, collectedOutput=3, placedByHelper=True, phase="cleaned", ownedStations=[],
                   position=", ".join(map(str, SITE)))
     events = [("campaign_started", {}), ("mission_started", {}),
               ("job_started", dict(id="job-1", tool=lab.field.SMELT)),
               ("mission_step_started", dict(tool=lab.field.SMELT, mineWhileLit=lab.ORE, arguments=args)),
               ("iron_overlap_started", lab.ORE), ("iron_overlap_loaded", dict(extra=1)),
               ("furnace_completed", result), ("job_completed", dict(id="job-1", result=result))]
-    page = dict(epoch="qa", truncated=False, cursor=28,
+    events.extend([("mission_step_verified", events[3][1]), ("mission_ended", dict(steps=1)),
+                   ("campaign_ended", dict(steps=1, phase="attempt_limit"))])
+    page = dict(epoch="qa", truncated=False, cursor=20+len(events),
                 events=[dict(id=21+i, type=t, data=d) for i, (t, d) in enumerate(events)])
     return page, receipts
 
@@ -56,7 +58,7 @@ class Overlap(unittest.TestCase):
                       dict(page, events=page["events"][1:]), dict(page, cursor=29)]:
             with self.assertRaises(RuntimeError):
                 lab.verify("qa", 20, other, receipts, "coal")
-        for i in range(8):
+        for i in range(len(page["events"])):
             page, receipts = evidence()
             page["events"][i]["type"] = "other"
             with self.assertRaises(RuntimeError):

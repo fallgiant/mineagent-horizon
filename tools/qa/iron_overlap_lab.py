@@ -90,13 +90,17 @@ def verify(epoch, cursor, page, receipts, fuel):
           and [e["id"] for e in events] == list(range(cursor+1, page["cursor"]+1)),
           "Discontinuous campaign history")
     order = ["campaign_started", "mission_started", "job_started", "mission_step_started",
-             "iron_overlap_started", "iron_overlap_loaded", "furnace_completed", "job_completed"]
+             "iron_overlap_started", "iron_overlap_loaded", "furnace_completed", "job_completed",
+             "mission_step_verified", "mission_ended", "campaign_ended"]
     check([e["type"] for e in events if e["type"] in order] == order
           and not any(e["type"] in ("block_mined", "job_failed", "player_died", "disconnected",
                                      "world_left", "navigation_started", "furnace_failed") for e in events),
           ("Missing overlap or independent job", [e["type"] for e in events]))
     data = {e["type"]: e["data"] for e in events if e["type"] in order}
     step = data["mission_step_started"]
+    check(step == data["mission_step_verified"] and data["mission_ended"]["steps"] == 1
+          and data["campaign_ended"]["steps"] == 1 and data["campaign_ended"]["phase"] == "attempt_limit",
+          "Expected one verified step and the configured campaign boundary")
     args = step["arguments"]
     job = data["job_started"]
     done = data["job_completed"]
@@ -109,6 +113,7 @@ def verify(epoch, cursor, page, receipts, fuel):
           and data["iron_overlap_loaded"]["extra"] == 1 and result == data["furnace_completed"]
           and result["requestedOutput"] == result["collectedOutput"] == 3
           and result["position"] == ", ".join(map(str, a["position"]))
+          and result["phase"] == "cleaned" and result["ownedStations"] == []
           and result["placedByHelper"] is True and not result.get("failure"),
           ("Wrong station, order or output", data))
     return dict(fuel=fuel, job=job["id"], reloadTicks=b["tick"]-a["tick"],
