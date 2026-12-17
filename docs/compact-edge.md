@@ -4,7 +4,7 @@ The [controller](../mod/mineagent/src/core/src/speedcast/edge.rs) uses the class
 
 ## What counts as a site
 
-The controller requires integrated solo Overworld survival, placement and breaking permission, a stable bank, flint and steel, a water bucket, an empty bucket, two spare inventory slots, one dirt and nine cobblestone. The runner prefers a shovel for the dirt plug. Without one it holds a spare building block and digs at hand speed. A forty-tick limit on that cut triggers an attempt to retrieve the water. The frame needs a four-source straight edge with two more sources behind its center and a solid floor below the two central rim cells. Ten additional exposed sources must be reachable from adjacent dry shoreline. It checks all four rotations. A deeper central hole, slow flowing lava, blocked upper work area or inadequate stock leaves the existing mould selector available.
+The controller requires integrated solo Overworld survival, placement and breaking permission, a stable bank, flint and steel, a water bucket, an empty bucket, two spare inventory slots, two dirt and twelve cobblestone. The runner prefers a shovel for the dirt plug. Without one it holds a spare building block or the recovered water bucket and digs at hand speed. A forty-tick limit on that cut triggers an attempt to retrieve the water. The frame needs a four-source straight edge with two more sources behind its center and a solid floor below the two central rim cells. Ten additional exposed sources must be reachable from adjacent dry shoreline. It checks all four rotations. Before a water pickup, a preview requires two empty buckets, no water bucket, three spare slots and the same site checks. A deeper central hole, slow flowing lava, blocked upper work area or inadequate stock leaves the existing mould selector available.
 
 ## Geometry
 
@@ -20,16 +20,22 @@ start     z = 1    ~ ~ ~ ~       ~  lava
 after cut z = 1    ~ O O ~       O  confirmed obsidian
           z = 0    O w W O       w  flowing water
 
-side view of work layers, looking into lake
-           front z=0    rear z=1     bank z=-2
-    y=4      . O O .      . # # #      . . . .
-    y=3      O . . O      . # . .      . . . .
-    y=2      O . . O      . # . .      . # . .
-    y=1      O . . O      . # . .      . # # .
-    y=0      O O O O      ~ O O ~      . . . .
+water feed before casting, looking into lake
+           bank z=-2     guard z=-1    frame z=0    rear z=1
+    y=4      . . . .      # D . .       # W w .      # # # .
+    y=3      . . . .      . . . .       . w w .      . # . .
+    y=2      . # . .      . . . .       . w w .      . # . .
+    y=1      . # # .      . . . .       . w w .      . # # .
+    y=0      . . . .      . . . .       O w w O      ~ O O ~
 ```
 
-The two outside obsidian blocks are corner supports. The two rear obsidian blocks support the work area. The two central holes remain open as drains until the side columns are complete. The controller places the water against the upper rear beam, first at x = 1 for the left post, then x = 2 for the right post and first lintel cell. It fetches two lava loads before filling the drains. It fetches the final lava before placing the last water at x = 3 above the right post. This last source can spread sideways, so it is recovered as soon as the lintel placement is confirmed. Only a dry, empty 2 × 3 aperture with all ten required obsidian cells and recovered water allows ignition.
+The two outside obsidian blocks are corner supports. Two rear obsidian blocks support the tower and a low backstop. The two central holes stay open while the sides set. The upper source at (1,4,0) has only one horizontal outlet, over the second drain. Every side pour requires observed adjacent water, including on the secondary column.
+
+After the second column is capped at (2,4,0), the runner checks the falling water underneath has drained. It casts the second drain, then collects both remaining lava loads before sealing the first one. This leaves a bucket free for immediate source retrieval. The runner removes its own front guard at (1,4,-1), replaces it with the final water, and pours the last lintel cell against the rear support. This brief front pour can run onto the bank, so the last lava is already in hand and the runner stays within pickup reach. Only a dry, empty 2 × 3 aperture with all ten required obsidian cells and recovered water allows ignition.
+
+### Containment evidence
+
+In supplied trial `edge_cast2`, the previous unguarded source appeared at tick 427. At tick 437 the controller observed water above the outside post, forward over the bank and over the second drain. By tick 491 no lava remained. That trial motivated the upper guards. A changed guard, unexpected lateral water or prolonged wait during the main pour cancels the remaining work and requests source recovery when an empty bucket is available. The controller cannot guarantee retrieval if interrupted or both buckets are full.
 
 ## Why each click needs confirmation
 
