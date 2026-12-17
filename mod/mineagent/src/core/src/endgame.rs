@@ -341,6 +341,26 @@ fn socket_args(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Json> {
     // Utility aims at a unit cube's face centre. An empty frame is only
     // 13/16 high, so a grazing top ray can sail over the far edge. Ask
     // for a reachable side or change stance rather than retry that ray.
+    // A ray aimed at the unit-cube top can actually pick the frame's
+    // side. Accept that live face only if utility would click that exact
+    // socket now, including its independent reach and visibility checks.
+    if let Some(crate::snapshot::Crosshair::Block { pos, face }) = &s.crosshair
+        && *pos == p
+        && let Some(side) = match *face {
+            [0, 1, 0] => Some("up"),
+            [0, -1, 0] => Some("down"),
+            [1, 0, 0] => Some("east"),
+            [-1, 0, 0] => Some("west"),
+            [0, 0, 1] => Some("south"),
+            [0, 0, -1] => Some("north"),
+            _ => None,
+        }
+    {
+        let args = xyz(p).with("face", side);
+        if crate::utility::command("world.use_block", &args, s, w).is_some_and(|(_, c)| c.use_click) {
+            return Some(args);
+        }
+    }
     let eye = s.eye();
     let offset = eye.sub(p.center());
     let rise = offset.y - 0.501;
@@ -359,7 +379,13 @@ fn socket_args(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Json> {
     None
 }
 
-fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+#[derive(Default)]
+struct SocketWatch {
+    pending: Option<(BlockPos, BlockPos, u64, u8)>,
+    missed: Vec<(BlockPos, BlockPos)>,
+}
+
+fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json, watch: &mut SocketWatch) -> Option<Step> {
     let sockets = plan.get("emptySockets")?.as_array()?;
     if sockets.is_empty() || s.count("ender_eye") < sockets.len() as u32 {
         return None;
@@ -384,19 +410,42 @@ fn fill(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
     if cells.len() != sockets.len() {
         return None;
     }
-    if let Some(args) = cells.iter().find_map(|&p| socket_args(s, w, p)) {
-        return Some(ready_eye(s).unwrap_or_else(|| ("world.use_block".into(), args)));
+    // A successful handoff may have requested aim only. Progress means
+    // a changed socket, never simply another world.use_block dispatch.
+    let feet = portal_feet(s, w)?;
+    watch.missed.retain(|(_, p)| cells.contains(p));
+    if let Some((from, p, tick, tries)) = watch.pending
+        && from == feet && tries >= 3 && s.tick.saturating_sub(tick) >= 12 && cells.contains(&p)
+    {
+        if watch.missed.len() == 12 {
+            watch.missed.remove(0);
+        }
+        watch.missed.push((feet, p));
+        watch.pending = None;
+    }
+    for &p in &cells {
+        if watch.missed.contains(&(feet, p)) { continue; }
+        if let Some(args) = socket_args(s, w, p) {
+            if let Some(step) = ready_eye(s) { return Some(step); }
+            watch.pending = Some(match watch.pending {
+                Some((at, target, start, n)) if at == feet && target == p && start <= s.tick =>
+                    (at, target, start, n.saturating_add(1)),
+                _ => (feet, p, s.tick, 1),
+            });
+            return Some(("world.use_block".into(), args));
+        }
     }
     // Approach from a position with a verified usable face. A radius
     // around the frame can terminate behind a wall or above the lava.
     let mut stance = s.clone();
+    stance.crosshair = None;
     let mut stops = Vec::new();
     for p in cells {
         for dx in -2..=2 {
             for dz in -2..=2 {
                 for dy in 0..=1 {
                     let q = p.offset(dx, dy, dz);
-                    if !dry(w, q) {
+                    if q == feet || watch.missed.contains(&(q, p)) || !dry(w, q) {
                         continue;
                     }
                     stance.pos = q.bottom_center();
@@ -950,18 +999,60 @@ impl Hunt {
 
 struct FrameView {
     perch: BlockPos,
+    retreat: Vec<BlockPos>,
     seen: u64,
     retry_at: u64,
     attempts: u8,
 }
 
 impl FrameView {
-    fn nearby(&self, s: &Snapshot) -> bool {
+    fn current(&self, s: &Snapshot) -> bool {
         s.in_world && !s.dead && s.pos.is_finite()
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && s.tick.checked_sub(self.seen).is_some_and(|age| age <= 60 * 20)
-            && s.feet().dist_sqr(self.perch) <= 24 * 24
+            && s.feet().dist_sqr(self.perch) <= 48 * 48
             && self.attempts < 12
+    }
+
+    fn nearby(&self, s: &Snapshot) -> bool {
+        self.current(s) && (s.feet().dist_sqr(self.perch) <= 24 * 24
+            || self.retreat.iter().any(|p| p.dist_sqr(s.feet()) <= 8 * 8))
+    }
+
+    // Silverfish can chase well past the local 24-block return radius.
+    // A detached sighting cannot extend it. Keep only an unbroken chain
+    // of actually occupied dry stops, never arbitrary escape goals.
+    fn record(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if !self.current(s) || !s.on_ground || s.in_water || s.in_lava || s.on_fire { return; }
+        let f = s.feet();
+        if f.dist_sqr(self.perch) < 4 {
+            self.retreat.clear();
+            return;
+        }
+        let last = self.retreat.last().copied().unwrap_or(self.perch);
+        if let Some(index) = self.retreat.iter().position(|p| p.dist_sqr(f) < 4) {
+            self.retreat.truncate(index + 1);
+        } else if self.retreat.len() < 20 && (9..=36).contains(&last.dist_sqr(f))
+            && portal_feet(s, w) == Some(f) && gallery::steady_tread(w, f)
+        {
+            self.retreat.push(f);
+        }
+    }
+
+    fn step(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if f.dist_sqr(self.perch) <= 24 * 24
+            && let Some(step) = portal_walk(s, w, vec![self.perch])
+        {
+            return Some(step);
+        }
+        // Skip the furthest few bends only if a complete route is
+        // revalidated now. Never use return memory as a frame receipt.
+        let index = self.retreat.iter().rposition(|p| p.dist_sqr(f) <= 8 * 8)?;
+        self.retreat[..index].iter().copied()
+            .filter(|q| (9..=12 * 12).contains(&f.dist_sqr(*q)))
+            .take(2)
+            .find_map(|q| gallery::branch_leg(s, w, q))
     }
 }
 
@@ -1018,6 +1109,7 @@ pub struct Endgame {
     eye_aim: Option<(BlockPos, u8)>,
     frame_views: Vec<BlockPos>,
     frame_return: Option<FrameView>,
+    socket_watch: SocketWatch,
     old_eye_drops: std::collections::BTreeSet<i32>,
     destination: Option<Vec3>,
     triangulated: bool,
@@ -2636,9 +2728,13 @@ impl Endgame {
             self.gallery = Default::default();
             self.doors = Default::default();
             self.frame_return = None;
+            self.socket_watch = SocketWatch::default();
             self.frame_views.clear();
-        } else if self.sight_corridor && self.roof_edge.is_none() {
-            self.gallery.observe(s, w);
+        } else {
+            if let Some(view) = &mut self.frame_return { view.record(s, w); }
+            if self.sight_corridor && self.roof_edge.is_none() {
+                self.gallery.observe(s, w);
+            }
         }
         if self.rearm.observe(s,w) {
             // Never carry a partially executed cut or its spent latch across dimensions.
@@ -4031,7 +4127,7 @@ impl Endgame {
             w, center.offset(-1, 0, -2), |p| stronghold_visible(s, w, p),
         ) else { return };
         if observed == center && !empty.is_empty() && empty.len() <= s.count("ender_eye") as usize {
-            self.frame_return = Some(FrameView { perch, seen: s.tick, retry_at: 0, attempts: 0 });
+            self.frame_return = Some(FrameView { perch, retreat: Vec::new(), seen: s.tick, retry_at: 0, attempts: 0 });
         }
     }
 
@@ -4052,7 +4148,7 @@ impl Endgame {
         // normal danger checks run again between attempts.
         view.retry_at = s.tick + 20;
         view.attempts += 1;
-        portal_walk(s, w, vec![view.perch]).unwrap_or_else(observe)
+        view.step(s, w).unwrap_or_else(observe)
     }
 
     fn inspect_frames(
@@ -4353,6 +4449,7 @@ impl Endgame {
                     &plan
                         .clone()
                         .with("sightLimitedStronghold", self.sight_survey),
+                    &mut self.socket_watch,
                 )
             }
             ("overworld", "inspect_frames") => {
@@ -7318,7 +7415,7 @@ mod tests {
         w.ground = 64;
         let perch = s.feet().offset(0, 0, 9);
         let mut policy = sight_policy(&s);
-        policy.frame_return = Some(FrameView { perch, seen: 0, retry_at: 0, attempts: 0 });
+        policy.frame_return = Some(FrameView { perch, retreat: Vec::new(), seen: 0, retry_at: 0, attempts: 0 });
         w.set(perch, "lava");
         for _ in 0..5 {
             assert_eq!(policy.revisit_frames(&s, &w).0, "game.get_state");
@@ -7431,6 +7528,95 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_socket_aim_repositions_only_after_repeated_unchanged_observations() {
+        let mut s = player("overworld");
+        let mut w = GridWorld::flat();
+        s.pos = s.feet().bottom_center();
+        s.inventory[0] = Some(Item::new("ender_eye", 2));
+        let f = s.feet();
+        let mut policy = Endgame::default();
+        let p = f.offset(2, 0, 0);
+        let q = f.offset(2, 0, 1);
+        for target in [p, q] {
+            w.set(target, "minecraft:end_portal_frame[eye=false,facing=west]");
+        }
+        let plan = hint("activate_portal").with("emptySockets", vec![p.arr(), q.arr()]);
+        for tick in [0, 4, 8, 12, 16, 20] {
+            s.tick = tick;
+            let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+            assert_eq!(tool, "world.use_block");
+            assert_eq!(args.i("z"), Some(if tick < 12 { 0 } else { 1 }));
+        }
+        s.tick = 24;
+        let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        let new = checked_destination(&args);
+        assert_ne!(new, f);
+        s.pos = new.bottom_center();
+        s.tick += 20;
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "world.use_block");
+        w.set(q, "minecraft:end_portal_frame[eye=true,facing=west]");
+        assert!(policy.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn verified_side_pick_wins_over_an_unconfirmed_top_aim() {
+        let mut s = player("overworld");
+        let mut w = GridWorld::flat();
+        s.pos = s.feet().bottom_center();
+        let p = s.feet().offset(1, 0, 0);
+        w.set(p, "minecraft:end_portal_frame[eye=false,facing=west]");
+        assert_eq!(socket_args(&s, &w, p).unwrap().s("face"), Some("up"));
+        for (target, expected) in [(p, "west"), (p.up(), "up")] {
+            s.crosshair = Some(crate::snapshot::Crosshair::Block {
+                pos: target,
+                face: [-1, 0, 0],
+            });
+            let args = socket_args(&s, &w, p).unwrap();
+            assert_eq!(args.s("face"), Some(expected));
+            let (_, c) = crate::utility::command("world.use_block", &args, &s, &w).unwrap();
+            assert_eq!(c.use_click, target == p);
+        }
+    }
+
+    #[test]
+    fn long_portal_retreat_requires_dry_witnesses_and_rechecks_the_join() {
+        let mut s = player("overworld");
+        let mut w = GridWorld::flat();
+        let perch = s.feet();
+        let mut policy = sight_policy(&s);
+        policy.frame_return = Some(FrameView {
+            perch, retreat: Vec::new(), seen: 0, retry_at: 0, attempts: 0,
+        });
+        let mut args = Json::obj().with("goal", "dragon");
+        s.pos = perch.offset(36, 0, 0).bottom_center();
+        policy.observe(&s, &w);
+        policy.frame_hint(&s, &mut args);
+        assert_eq!(args.b("returnFrames"), Some(false));
+        for i in 1..=36 {
+            s.tick += 4;
+            s.pos = perch.offset(i, 0, 0).bottom_center();
+            policy.observe(&s, &w);
+        }
+        policy.frame_hint(&s, &mut args);
+        assert_eq!(args.b("returnFrames"), Some(true));
+        let (tool, route) = policy.revisit_frames(&s, &w);
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(checked_destination(&route), perch.offset(24, 0, 0));
+        assert_eq!(route.b("allowBreak"), Some(false));
+        for i in 21..=33 {
+            w.set(perch.offset(i, 0, 0), "lava");
+        }
+        s.tick += 21;
+        assert_eq!(policy.revisit_frames(&s, &w).0, "game.get_state");
+        s.tick = 1201;
+        policy.frame_hint(&s, &mut args);
+        assert_eq!(args.b("returnFrames"), Some(false));
+    }
+
+    #[test]
     fn socket_approach_checks_use_reach_and_rejects_changed_plan() {
         let mut s = player("overworld");
         s.pos = Vec3::new(0.5, 64., 0.5);
@@ -7443,12 +7629,12 @@ mod tests {
         let plan = hint("activate_portal")
             .with("emptySockets", vec![p.arr(), q.arr()])
             .with("sightLimitedStronghold", true);
-        let (tool, args) = fill(&s, &w, &plan).unwrap();
+        let (tool, args) = fill(&s, &w, &plan, &mut SocketWatch::default()).unwrap();
         assert_eq!(tool, "baritone.goto");
         s.pos = checked_destination(&args).bottom_center();
-        assert_eq!(fill(&s, &w, &plan).unwrap().0, "world.use_block");
+        assert_eq!(fill(&s, &w, &plan, &mut SocketWatch::default()).unwrap().0, "world.use_block");
         w.set(q, "stone");
-        assert!(fill(&s, &w, &plan).is_none());
+        assert!(fill(&s, &w, &plan, &mut SocketWatch::default()).is_none());
     }
 
     #[test]
