@@ -714,32 +714,69 @@ impl Run {
         let &(q, id) = self.plan.trim.first()?;
         let r = self.plan.rim;
         let at = r.p(1, 1, -1);
+        let rear = r.p(1, 1, -2);
+        self.trace.stage = "trimSafety";
         if !eligible(s) || s.eye_in_water {
             return None;
         }
         if let Some(sent) = self.trim_sent {
-            if air(w, q) {
-                self.plan.trim.remove(0);
-                self.trim_sent = None;
-                self.progress = s.tick;
-                let checked = r.plan(s, w)?;
-                if checked.trim != self.plan.trim {
+            self.trace.stage = "trimReceipt";
+            let block = w.block(q)?;
+            if let Some(record) = self.trace.clicks.last_mut() {
+                record.set("observedTick", s.tick);
+                record.set("observedFeet", s.pos.arr());
+                record.set("observedEyeHeight", s.eye_height);
+                record.set("observedBlock", block.id.as_str());
+            }
+            let age = s.tick.checked_sub(sent)?;
+            if !block.is_air() {
+                if age >= 12 {
+                    self.trace.stage = "trimTimeout";
                     return None;
                 }
-                self.plan = checked;
-                return Some(pause());
+                return (plant(w, q) == Some(id)).then(pause);
             }
-            return (plant(w, q) == Some(id) && s.tick.checked_sub(sent)? < 12).then(pause);
+            // edge.trim sneaks during the swing. Rim::plan uses the live eye
+            // height for every prospective bucket ray. At crouching height a
+            // second-row ray can hit the nearer source first. Wait for an
+            // actual standing snapshot, never manufacture a higher eye.
+            if s.sneaking || (s.eye_height > 0. && s.eye_height < 1.5) {
+                self.trace.stage = "trimStand";
+                return (age < 12).then(pause);
+            }
+            self.trace.stage = "trimRecheck";
+            let checked = r.plan(s, w)?;
+            if checked.trim != self.plan.trim[1..] {
+                self.trace.stage = "trimChanged";
+                return None;
+            }
+            if let Some(record) = self.trace.clicks.last_mut() {
+                record.set("confirmed", true);
+            }
+            self.plan = checked;
+            self.trim_sent = None;
+            self.progress = s.tick;
+            self.trace.stage = "trimConfirmed";
+            return Some(pause());
         }
+        self.trace.stage = "trimTarget";
         if plant(w, q) != Some(id) || !bank(w, q.down()) || !r.dry(w, 1, -1) {
             return None;
         }
-        if s.feet() != at {
+        // A survey normally ends one block behind the lip. Trim from that
+        // dry stance if possible. Fall back to the original stand if the
+        // plant shape cannot be picked from here.
+        if s.feet() != at
+            && !(s.feet() == rear && r.dry(w, 1, -2) && s.tick - self.progress < 24)
+        {
+            self.trace.stage = "trimApproach";
             return Some(walk(at));
         }
+        self.trace.stage = "trimEquip";
         if !held(s, "cobblestone") {
             return Some(ready("cobblestone"));
         }
+        self.trace.stage = "trimReach";
         if !crate::interact::reachable(s, q)
             || s.entities.iter().any(|e| {
                 e.alive && e.short_kind() != "item" && e.aabb().intersects(&Aabb::block(q))
@@ -747,6 +784,7 @@ impl Run {
         {
             return None;
         }
+        self.trace.stage = "trimAim";
         if !matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==q) {
             if s.tick - self.progress > 100 {
                 return None;
@@ -760,9 +798,24 @@ impl Run {
                     .with("z", aim.z),
             ));
         }
+        self.trace.stage = "trimPreflight";
         if r.plan(s, w)?.trim != self.plan.trim {
             return None;
         }
+        self.trace.stage = "trimSwing";
+        if self.trace.clicks.len() == 3 {
+            self.trace.clicks.remove(0);
+        }
+        self.trace.clicks.push(
+            Json::obj()
+                .with("kind", "trim")
+                .with("target", q.arr())
+                .with("expected", id)
+                .with("feet", s.pos.arr())
+                .with("eyeHeight", s.eye_height)
+                .with("tick", s.tick)
+                .with("confirmed", false),
+        );
         self.trim_sent = Some(s.tick);
         Some(("edge.trim".into(), xyz(q).with("expected", id)))
     }
@@ -862,9 +915,10 @@ impl Run {
             return None;
         }
         self.trace.stage = "settling";
-        let reclaim = self.water.is_some_and(|src| {
+        let source_in_reach = self.water.is_some_and(|src| {
             can_collect(s, w, src) || header_aim(self.plan.rim, s, w, src).is_some()
-        }) && matches!(self.jobs.get(self.i), Some((_, Act::Scoop(_, true))));
+        });
+        let reclaim = source_in_reach && matches!(self.jobs.get(self.i), Some((_, Act::Scoop(_, true))));
         if s.screen_open
             || s.menu.is_some()
             || !reclaim && (!s.on_ground || s.vel.horizontal_length() > 0.08)
@@ -963,7 +1017,10 @@ impl Run {
             self.jobs.push((stand, act));
             self.progress = s.tick;
         }
-        if matches!(act, Act::Scoop(_, true)) && reclaim {
+        // Confirming a cast can advance to a pickup in this very tick.
+        // Reuse the verified source ray, not the previous job's kind, or
+        // we step down into the runoff before trying the raised pickup.
+        if source_in_reach && matches!(act, Act::Scoop(src, true) if self.water == Some(src)) {
             stand = s.feet();
         }
         self.trace.stage = "footings";
@@ -1012,6 +1069,15 @@ impl Run {
                 return Some(pause());
             }
             return Some(walk(stand));
+        }
+        // A descent from the ledge may leave the player's collision box
+        // over one sill. Both cells light the same checked aperture. Choose
+        // the free one before calculating the face, aim and click receipt.
+        if let Act::Ignite(q) = act {
+            if Aabb::block(q).intersects(&Aabb::entity(s.pos, 0.6, 1.8)) {
+                act = Act::Ignite(p(1, 1, 0));
+                self.trace.selected = Some(act);
+            }
         }
         self.trace.stage = "validateAction";
         let (id, step) = match act {
@@ -1164,8 +1230,12 @@ impl Run {
                     }
                     _ => unreachable!(),
                 };
+                self.trace.stage = "occupied";
+                if occupied(s, q) {
+                    return None;
+                }
                 self.trace.stage = "supportOrStock";
-                if occupied(s, q) || !bank(w, support) || s.count(id) == 0 {
+                if !bank(w, support) || s.count(id) == 0 {
                     return None;
                 }
                 if !held(s, id) {
@@ -1263,6 +1333,32 @@ mod tests {
             .with("allowPlace", true);
         Run::start(&s, &sim.world, &j).unwrap()
     }
+    #[test]
+    fn ignition_uses_the_free_sill_after_a_close_landing() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            run.i = run.jobs.len() - 1;
+            for (x, y, _) in CAST {
+                sim.world.set(r.p(x, y, 0), "obsidian");
+            }
+            for (x, z) in [(0, 0), (3, 0), (1, 1), (2, 1)] {
+                sim.world.set(r.p(x, 0, z), "obsidian");
+            }
+            let near = r.p(2, 1, 0);
+            let other = r.p(1, 1, 0);
+            sim.pos = r.p(2, 1, -1).bottom_center().add(Vec3::new(
+                f64::from(dir.0) * 0.35, 0., f64::from(dir.1) * 0.35,
+            ));
+            let s = snapshot(&sim);
+            assert!(occupied(&s, near) && !occupied(&s, other));
+            assert_eq!(run.next(&s, &sim.world).unwrap().0, "inventory.ensure_hotbar");
+            assert!(matches!(run.trace.selected, Some(Act::Ignite(q)) if q == other));
+            sim.world.set(other, "stone");
+            assert_ne!(run.next(&s, &sim.world).unwrap().0, "world.use_block");
+        }
+    }
+
     #[test]
     fn diagnostics_keep_both_pickups_and_label_unloaded_cells_separately() {
         let (r, mut sim) = fixture((0, 1));
@@ -1368,6 +1464,71 @@ mod tests {
         assert!(run.plan.trim.is_empty());
         assert_eq!(plant(&sim.world, transit_only), Some("fern"));
         assert!(run.next(&snapshot(&sim), &sim.world).is_some());
+    }
+
+    #[test]
+    fn mixed_shore_keeps_the_first_trim_pending_until_standing_scoop_rays_return() {
+        for d in DIR {
+            let (r, mut sim) = fixture(d);
+            for (x, z) in [(0, 4), (0, 5), (1, 5)] {
+                sim.world.set(r.p(x, 0, z), "andesite");
+            }
+            let work = [(r.p(1, 1, -1), "short_grass"), (r.p(2, 1, -2), "fern")];
+            for (q, id) in work {
+                sim.world.set(q, id);
+            }
+            sim.world.set(r.p(0, 1, -2), "fern");
+            sim.world.set(r.p(3, 1, -2), "short_grass");
+            let mut run = launch(&sim);
+            let mut s = snapshot(&sim);
+            s.selected = 1;
+            assert_eq!(s.feet(), r.p(1, 1, -2));
+            for (q, id) in work {
+                s.crosshair = Some(Crosshair::Block { pos: q, face: [0, 1, 0] });
+                assert_eq!(run.next(&s, &sim.world).unwrap(), ("edge.trim".into(), xyz(q).with("expected", id)));
+                sim.world.set(q, "air");
+                s.tick += 1;
+                s.eye_height = 1.27;
+                assert!(r.plan(&s, &sim.world).is_none());
+                assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+                assert_eq!(run.trace.stage, "trimStand");
+                assert_eq!(run.plan.trim[0].0, q);
+                s.tick += 1;
+                s.eye_height = 1.62;
+                assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+                assert_eq!(run.trace.stage, "trimConfirmed");
+                assert_eq!(run.trace.clicks.last().unwrap().b("confirmed"), Some(true));
+            }
+            assert!(run.plan.trim.is_empty());
+            assert_eq!(run.next(&s, &sim.world).unwrap().0, "baritone.goto");
+        }
+    }
+
+    #[test]
+    fn trim_recheck_never_accepts_a_changed_site_or_unbounded_crouch() {
+        for changed in [false, true] {
+            let (r, mut sim) = fixture((0, 1));
+            let q = r.p(1, 1, -1);
+            sim.world.set(q, "fern");
+            let mut run = launch(&sim);
+            let mut s = snapshot(&sim);
+            s.selected = 1;
+            s.crosshair = Some(Crosshair::Block { pos: q, face: [0, 1, 0] });
+            assert_eq!(run.next(&s, &sim.world).unwrap().0, "edge.trim");
+            sim.world.set(q, "air");
+            s.tick += 1;
+            s.eye_height = 1.27;
+            assert!(run.next(&s, &sim.world).is_some());
+            if changed {
+                sim.world.set(r.p(2, 1, -1), "short_grass");
+                s.eye_height = 1.62;
+            }
+            s.tick += 12;
+            assert!(run.next(&s, &sim.world).is_none());
+            assert_eq!(run.i, 0);
+            assert_eq!(run.trace.clicks.len(), 1);
+            assert_eq!(run.trace.clicks[0].b("confirmed"), Some(false));
+        }
     }
 
     #[test]
