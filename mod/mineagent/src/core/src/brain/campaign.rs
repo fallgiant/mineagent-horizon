@@ -2879,6 +2879,20 @@ impl Brain {
                 return_step = Some(m);
                 strategy = "cut_return_step";
             } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
+                && let Some(m) = upwards_step(s, w, c.heading, None)
+            {
+                // approach_ascent proves a rising step from its destination.
+                // Recheck and use it on arrival. Looking for another stance
+                // first can alternate between the two sides of an open pit.
+                goal = Goal::Block(m.to);
+                if m.breaks.is_empty() {
+                    surface_walk = Some(vec![m]);
+                    strategy = "leave_stone_stair";
+                } else {
+                    return_step = Some(m);
+                    strategy = "cut_return_step";
+                }
+            } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
                 && let Some(p) = approach_ascent(s, w, c.heading)
             {
                 // A gravel pocket may be open overhead yet too narrow for
@@ -5259,6 +5273,57 @@ mod tests {
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
         assert_eq!(c.lake_legs, 37);
         assert!(c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn lake_recovery_climbs_from_a_verified_stance_instead_of_swapping_sides() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = soil_lane(5);
+            let at = BlockPos::new(0, 59, 0);
+            let other = at.offset(dx, 0, dz);
+            for p in [at, other] {
+                for y in 0..=7 {
+                    sim.world.set(p.offset(0, y, 0), "air");
+                }
+            }
+            sim.pos = at.bottom_center();
+            let mut s = sim.snapshot();
+            // Each end is a valid approach to a rising cut from the other.
+            assert_eq!(approach_ascent(&s, &sim.world, 1), Some(other));
+            s.pos = other.bottom_center();
+            assert_eq!(approach_ascent(&s, &sim.world, 2), Some(at));
+            let mut b = Brain::new("qa", "session".into());
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &sim.world, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.lake_legs = 44;
+            c.lava_start = Some(18);
+            c.lake_recovery.revisit(at, &s);
+            c.lake_recovery.revisit(at, &s);
+            let lava = Json::obj().with("kind", "scout").with("seekLake", true)
+                .with("lookFor", vec!["lava"]);
+            b.scout(&mut c, &s, &sim.world, &stage, &lava);
+            assert_eq!(c.last.s("strategy"), Some("cut_return_step"));
+            assert_eq!(b.nav.moves.len(), 1);
+            let m = &b.nav.moves[0];
+            assert_eq!(m.from, other);
+            assert_eq!(m.to.y, at.y + 1);
+            assert!(!m.breaks.is_empty() && !m.breaks.contains(&m.to.down()));
+            assert!(!b.nav.settings.allow_water && !b.nav.settings.allow_place);
+            assert_eq!((c.lake_legs, c.lava_start, c.lake_recovery.retries), (44, Some(18), 2));
+
+            // If the wall opens before the next check, walk up without
+            // retaining permission to dig or placing a support block.
+            let step = m.to;
+            sim.world.set(step, "air");
+            sim.world.set(step.up(), "air");
+            b.scout(&mut c, &s, &sim.world, &stage, &lava);
+            assert_eq!(c.last.s("strategy"), Some("leave_stone_stair"));
+            assert_eq!(b.nav.goal, Some(Goal::Block(step)));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            assert_eq!(c.lake_recovery.retries, 3);
+        }
     }
 
     #[test]
