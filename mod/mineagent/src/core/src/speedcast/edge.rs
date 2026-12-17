@@ -781,6 +781,9 @@ pub(super) struct Run {
     owned: Option<BlockPos>,
     cut: Option<u64>,
     opening_return: Option<u64>,
+    opening_ready: Option<u64>,
+    opening_gap: Option<u64>,
+    opening_recut: bool,
     trim_sent: Option<u64>,
     ledge_rejected: bool,
     ledge_requested: bool,
@@ -806,6 +809,9 @@ impl Run {
             .with("selected", self.trace.selected.map(Act::describe))
             .with("openingSwings", self.trace.opening_swings)
             .with("openingReturnTick", self.opening_return)
+            .with("openingReadyTick", self.opening_ready)
+            .with("openingGapTick", self.opening_gap)
+            .with("openingRecut", self.opening_recut)
             .with("clicks", self.trace.clicks.clone())
     }
 
@@ -845,6 +851,9 @@ impl Run {
             water: None,
             cut: None,
             opening_return: None,
+            opening_ready: None,
+            opening_gap: None,
+            opening_recut: false,
             trim_sent: None,
             ledge_rejected: false,
             ledge_requested: false,
@@ -1140,6 +1149,35 @@ impl Run {
         best
     }
 
+    // Horizon 7ec3f5b level/fluids.rs: neighborChanged queues lava
+    // after 30 Overworld ticks. Opening the plug just before that update
+    // lets lava beat the five-tick water flow and form cobble. Keep the
+    // plug until the queued update has passed. Never infer cooling by age.
+    fn settle_opening(&mut self, tick: u64) {
+        self.opening_ready = Some(tick.saturating_add(31));
+    }
+
+    fn cut_material(&self) -> &'static str {
+        if self.i == 2 && self.opening_recut { "cobblestone" } else { self.plug }
+    }
+
+    // Only the exact dirt plug can be repaired. The first swing must
+    // have exposed an actual gap before a new server-reported cobble
+    // appears next to our water and the still-live left lava sources.
+    fn refill_intact(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let r = self.plan.rim;
+        let src = r.p(2, 0, 0);
+        let q = r.p(1, 0, 0);
+        self.plug == "dirt" && self.water == Some(src) && source(w, src, true)
+            && s.count("bucket") > 0 && pick(s, 1).is_some()
+            && bank(w, q.down()) && air(w, q.up()) && !occupied(s, q)
+            && w.block(q).is_some_and(|b| b.id == "cobblestone")
+            && [(0,0),(1,1)].into_iter().all(|(x,z)| source(w, r.p(x,0,z), false))
+            && [(3,0),(2,1)].into_iter().all(|(x,z)| obs(w, r.p(x,0,z)))
+            && [1,2].into_iter().all(|x| r.dry(w, x, -1))
+            && self.plan.donors_intact(w)
+    }
+
     // Stay on the dry opening-water stance for the cut, the pickup
     // and the low mould. Reprove each ray at the observed offset. If
     // it clips the growing mould, the normal first-column route resumes.
@@ -1158,7 +1196,7 @@ impl Run {
                 if self.water != Some(src) || !source(w, src, true) {
                     return false;
                 }
-                if !w.block(q).is_some_and(|b| b.id == self.plug) {
+                if !w.block(q).is_some_and(|b| b.id == self.cut_material()) {
                     // The cut succeeded. Observe cooling here, even if
                     // fluid propagation takes longer than a shovel swing.
                     return self.cut.is_some();
@@ -1173,7 +1211,7 @@ impl Run {
                 };
                 self.owned == Some(q)
                     && self.opening_return.is_none()
-                    && self.cut.map_or_else(|| s.tick.saturating_sub(self.progress) < 12,
+                    && self.cut.map_or_else(|| s.tick.saturating_sub(self.opening_ready.unwrap_or(self.progress).max(self.progress)) < 12,
                         |t| s.tick.saturating_sub(t) < limit)
                     && crate::interact::exposed_hit(w, s.eye(), q).is_some()
             }
@@ -1324,7 +1362,10 @@ impl Run {
                     if id == self.plug
                         && (p == self.plan.rim.p(1, 0, 0) || p == self.plan.rim.p(1, 4, -1)) =>
                 {
-                    self.owned = Some(p)
+                    self.owned = Some(p);
+                    if self.i == 0 {
+                        self.settle_opening(s.tick);
+                    }
                 }
                 Act::Scoop(_, true) => self.water = None,
                 Act::Scoop(q, false) if q == self.plan.rim.p(2, 0, 0) => {
@@ -1379,6 +1420,33 @@ impl Run {
                 }
                 self.jobs.truncate(3);
                 self.jobs[2] = (p(2, 1, -1), Act::Scoop(src, true));
+            }
+        }
+        if self.i == 2 && matches!(self.jobs.get(2), Some((_, Act::Remove(_)))) {
+            let q = p(1,0,0);
+            if self.opening_recut {
+                // A second gap is success pending the four cooling receipts.
+                // Any other change before the swing cancels the repair.
+                if self.owned == Some(q)
+                    && !(self.cut.is_some() && w.block(q).is_some_and(|b| b.is_air() || b.is_water()))
+                    && !self.refill_intact(s, w)
+                {
+                    self.jobs.truncate(3);
+                    self.jobs[2] = (p(2,1,-1), Act::Scoop(p(2,0,0), true));
+                }
+            } else if self.cut.is_some() && self.opening_ready.is_some() && self.plug == "dirt" {
+                if air(w, q) && self.owned == Some(q) {
+                    self.opening_gap = Some(s.tick);
+                } else if self.opening_gap.is_some_and(|tick| (1..=8).contains(&s.tick.saturating_sub(tick)))
+                    && s.block_updates.iter().any(|(pos,id)| *pos == q
+                        && matches!(id.as_str(), "minecraft:cobblestone" | "cobblestone"))
+                    && self.refill_intact(s,w)
+                {
+                    self.opening_recut = true;
+                    self.owned = Some(q);
+                    self.cut = None;
+                    self.settle_opening(s.tick);
+                }
             }
         }
         // If the plug won't break or its replacement never wets both sides,
@@ -1534,7 +1602,7 @@ impl Run {
         let (id, step) = match act {
             Act::Remove(q) => {
                 self.trace.stage = "removePlug";
-                if !w.block(q).is_some_and(|b| b.id == self.plug) {
+                if !w.block(q).is_some_and(|b| b.id == self.cut_material()) {
                     self.owned = None;
                     if self.cut.is_none() {
                         return None;
@@ -1564,8 +1632,9 @@ impl Run {
                 if self.owned != Some(q) {
                     return None;
                 }
-                let tool = if self.plug == "cobblestone" {
-                    pick(s, if q.y == r.origin.y { 2 } else { 1 })?
+                let material = self.cut_material();
+                let tool = if material == "cobblestone" {
+                    pick(s, if q.y == r.origin.y && !self.opening_recut { 2 } else { 1 })?
                 } else {
                     plug_hand(s)?
                 };
@@ -1590,10 +1659,14 @@ impl Run {
                     ));
                 }
                 if self.i == 2 {
+                    if self.opening_ready.is_some_and(|tick| s.tick < tick) {
+                        self.trace.stage = "settleOpening";
+                        return Some(pause());
+                    }
                     self.trace.opening_swings += 1;
                 }
                 self.cut.get_or_insert(s.tick);
-                return Some(("edge.break".into(), xyz(q).with("expected", self.plug)));
+                return Some(("edge.break".into(), xyz(q).with("expected", material)));
             }
             Act::Scoop(q, water) => {
                 self.trace.stage = "scoopRay";
@@ -3048,6 +3121,9 @@ mod tests {
             pos: q,
             face: [0, 1, 0],
         });
+        assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+        assert_eq!(run.trace.stage, "settleOpening");
+        s.tick = 36;
         let (tool, args) = run.next(&s, &sim.world).unwrap();
         assert_eq!(tool, "edge.break");
         assert_eq!(args.s("expected"), Some("cobblestone"));
@@ -3056,6 +3132,106 @@ mod tests {
         run.next(&s, &sim.world).unwrap();
         sim.world.set(q, "cobblestone");
         assert!(run.next(&s, &sim.world).is_none());
+    }
+
+    fn opening_race(dir: (i32, i32)) -> (Rim, Sim, Run) {
+        let (r, mut sim) = fixture(dir);
+        sim.give(6, "iron_pickaxe", 1);
+        let mut run = launch(&sim);
+        let q = r.p(1,0,0);
+        sim.world.set(q, "dirt");
+        sim.give(0, "dirt", 1);
+        sim.pos = r.p(1,1,-1).bottom_center();
+        run.receipt = Some(Receipt {
+            nearby: vec![], act: run.jobs[0].1, clicked: 228, before: 2, empty: 1,
+        });
+        sim.tick = 232;
+        run.next(&snapshot(&sim), &sim.world).unwrap();
+        assert_eq!(run.owned, Some(q));
+        assert_eq!(run.opening_ready, Some(263));
+        sim.inventory[2] = None;
+        sim.give(3, "bucket", 2);
+        sim.selected = 4;
+        sim.world.set(r.p(2,0,0), "water");
+        for (x,z) in [(3,0),(2,1)] { sim.world.set(r.p(x,0,z), "obsidian"); }
+        run.receipt = Some(Receipt {
+            nearby: vec![], act: run.jobs[1].1, clicked: 242, before: 1, empty: 1,
+        });
+        sim.pos = r.p(2,1,-1).bottom_center();
+        (sim.yaw,sim.pitch) = crate::geom::look_angles(snapshot(&sim).eye(), q.bottom_center().add(Vec3::new(0.,0.9,0.)));
+        for tick in [246,251,255,258,262] {
+            sim.tick = tick;
+            assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0,"game.get_state");
+            assert_eq!(run.trace.stage, "settleOpening");
+            assert!(run.cut.is_none());
+        }
+        sim.tick = 263;
+        assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0,"edge.break");
+        (r,sim,run)
+    }
+
+    #[test]
+    fn observed_lava_refill_permits_one_new_cut_then_requires_wet_footings() {
+        for dir in DIR {
+            let (r,mut sim,mut run) = opening_race(dir);
+            let q = r.p(1,0,0);
+            sim.tick += 4;
+            sim.world.set(q,"air");
+            run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(run.opening_gap, Some(sim.tick));
+            sim.world.set(q,"cobblestone");
+            sim.tick += 2;
+            let mut s = block_pick(&sim);
+            s.block_updates.push((q,"minecraft:cobblestone".into()));
+            let (tool,args) = run.next(&s,&sim.world).unwrap();
+            assert_eq!(tool,"inventory.ensure_hotbar");
+            assert_eq!(args.s("item"),Some("iron_pickaxe"));
+            assert!(run.opening_recut);
+            assert_eq!(run.plug, "dirt");
+            sim.selected = 6;
+            sim.tick += 30;
+            assert_eq!(run.next(&block_pick(&sim),&sim.world).unwrap().0,"game.get_state");
+            sim.tick += 1;
+            let (tool,args) = run.next(&block_pick(&sim),&sim.world).unwrap();
+            assert_eq!(tool,"edge.break");
+            assert_eq!(args.s("expected"),Some("cobblestone"));
+            sim.tick += 8;
+            sim.world.set(q,"water[level=1]");
+            run.next(&snapshot(&sim),&sim.world).unwrap();
+            assert_eq!(run.i,2);
+            for (x,z) in [(0,0),(1,1)] { sim.world.set(r.p(x,0,z),"obsidian"); }
+            sim.tick += 1;
+            run.next(&snapshot(&sim),&sim.world).unwrap();
+            assert_eq!(run.i,3);
+            assert_eq!(run.cut_material(),"dirt");
+        }
+    }
+
+    #[test]
+    fn no_opening_recut_on_ambiguous_replacement_or_unsafe_bank() {
+        for case in ["noGap","late","wrongUpdate","wrongBlock","floor","left","right","pick"] {
+            let (r,mut sim,mut run) = opening_race((0,1));
+            let q = r.p(1,0,0);
+            if case != "noGap" {
+                sim.tick += 4;
+                sim.world.set(q,"air");
+                run.next(&snapshot(&sim),&sim.world).unwrap();
+            }
+            sim.tick += if case=="late" { 9 } else { 1 };
+            sim.world.set(q,if case=="wrongBlock" { "stone" } else { "cobblestone" });
+            match case {
+                "pick" => sim.inventory[6] = None,
+                "floor" => sim.world.set(q.down(),"lava"),
+                "left" => sim.world.set(r.p(1,0,1),"air"),
+                "right" => sim.world.set(r.p(3,0,0),"air"),
+                _ => {}
+            }
+            let mut s = block_pick(&sim);
+            s.block_updates.push((if case=="wrongUpdate" { q.up() } else { q }, "minecraft:cobblestone".into()));
+            let step = run.next(&s,&sim.world).unwrap();
+            assert_ne!(step.0,"edge.break","{case}");
+            assert!(!run.opening_recut,"{case}");
+        }
     }
 
     #[test]
