@@ -173,7 +173,11 @@ impl Detour {
             && !s.inventory.iter().take(36).flatten().any(|i| {
                 i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some()
             });
-        let mut herd = hunt_candidates(s, w, 22.0..=limit, can_cook);
+        // Direct pursuit ends at 18 blocks. Local A* checks only three
+        // animals with 420 nodes each. Let the larger detour search also
+        // consider nearer animals when hungry, without authorizing combat.
+        let minimum = if hungry && s.integrated { 8. } else { 22. };
+        let mut herd = hunt_candidates(s, w, minimum..=limit, can_cook);
         herd.retain(|(e, _, _)| {
             (matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken")
                 || (hungry
@@ -183,6 +187,11 @@ impl Detour {
                 && (e.pos.y - s.pos.y).abs() <= if hungry { 16. } else { 8. }
                 && !roofed(w, e.pos.block())
         });
+        // Give one candidate beyond the first three a chance when a
+        // cluster on the far side of a ravine dominates the local ranking.
+        if hungry && s.integrated && herd.len() > 3 {
+            herd.swap(1, 3);
+        }
         // Use the same flat-ground cost as the A* heuristic on long surveys.
         // Parkour stays disabled and herd_walk() executes only the first short leg.
         let ctx = dry_context(w);
@@ -217,8 +226,12 @@ impl Detour {
             {
                 continue;
             }
+            let start = s.pos.distance(animal.pos);
+            let local = start < 22.;
+            let gain = if local { 4. } else { 7. };
             let Some(step) = route.moves.iter().take(14).rev().find(|m| {
-                m.to.bottom_center().distance(animal.pos) + 7. <= s.pos.distance(animal.pos)
+                let remaining = m.to.bottom_center().distance(animal.pos);
+                (!local || remaining >= 2.) && remaining + gain <= start
                     && !roofed(w, m.to)
             }) else {
                 continue;
@@ -261,6 +274,54 @@ mod tests {
             s,
             sim.world,
         )
+    }
+
+    #[test]
+    fn unreachable_group_does_not_hide_a_nearer_dry_detour() {
+        let (mut f, mut s, mut w) = fixture();
+        s.food = 10;
+        s.inventory[0] = None;
+        let p = s.feet();
+        let pig = s.entities[0].clone();
+        s.entities.clear();
+        for (id,x,z) in [(1,10,0),(2,10,3),(3,10,-3),(4,-16,0)] {
+            s.entities.push(EntityInfo {
+                id, uuid:format!("pig{id}"), pos:p.offset(x,0,z).bottom_center(),
+                ..pig.clone()
+            });
+        }
+        for z in -40..=40 { w.set(p.offset(5, -1, z), "lava"); }
+        for y in 0..3 { w.set(p.offset(-8,y,0), "stone"); }
+        assert!(hunt(&s,&w,false,false).is_none());
+        let (tool,args)=f.herd.approach(&s,&w,false).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert!(args.i("x").unwrap()<0);
+        assert_eq!(args.b("allowBreak"),Some(false));
+    }
+
+    #[test]
+    fn hungry_detour_closes_the_middle_distance_without_authorizing_a_swing() {
+        for dx in [-20, -10, 10, 20] {
+            let (mut f, mut s, mut w) = fixture();
+            s.entities.truncate(1);
+            s.entities[0].pos = s.feet().offset(dx, 0, 0).bottom_center();
+            s.food = 10;
+            s.inventory[0] = None;
+            let p = s.feet();
+            // Low ridge obscures the animal. The dry path around it is short.
+            for y in 0..3 { w.set(p.offset(dx/2, y, 0), "stone"); }
+            assert!(!line_of_sight(&w, s.eye(), s.entities[0].eye()));
+            let (tool, args) = f.herd.approach(&s, &w, false).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("herdWalk"), Some(true));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert!(f.herd.approach(&s, &w, false).is_none());
+            for z in -32..=32 { w.set(p.offset(dx/2, -1, z), "lava"); }
+            assert!(Detour::default().approach(&s, &w, false).is_none());
+            w.blocks.clear();
+            s.entities[0].custom_named = true;
+            assert!(Detour::default().approach(&s, &w, false).is_none());
+        }
     }
 
     #[test]
