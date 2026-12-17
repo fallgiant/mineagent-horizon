@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [housing checkpoint](results/dec17/bastion_checkpoint6.jsonl) on `9234cdefeff9` confirmed the crossing and four receipts in 34.30 seconds. The first offer took 7.10 seconds. No pearls dropped. Two other attempts failed the route audit, one with a missing bridge pickup and one where a moving trader came to the player before the stable crossing.
+
 The [buried dirt replay](results/dec17/deep_lake4.jsonl) on `922bb422f3f0` crossed two dirt cuts in a sealed staircase, reached the negative-Y lava bank, cooled and collected one obsidian with zero damage. The walls stayed intact. This supplied trial tests a four-step descent, not discovery from the surface.
 
 The [raised End checkpoint](results/dec17/end-checkpoint-B5Vi7sTR.jsonl) on `0bd37be803aa` failed the bed-only audit. After five explosions, the dragon had zero health at 84.66 seconds and the player had 20. The client spent an arrow during the death animation by 86.73 seconds. The trial stopped before credits and does not count as a win.
