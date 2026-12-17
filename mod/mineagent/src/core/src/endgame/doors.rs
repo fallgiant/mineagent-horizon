@@ -19,6 +19,7 @@ pub(super) struct Doors {
     alignment: Option<(BlockPos, u64)>,
     crossing: Option<(BlockPos, BlockPos, u64)>,
     arrival: Option<(BlockPos, BlockPos, u64)>,
+    recess: Option<(BlockPos, BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
     // First successful exit and timestamp of a completed round trip.
     passages: std::collections::VecDeque<(BlockPos, BlockPos, Option<u64>)>,
@@ -250,8 +251,10 @@ impl Doors {
                     self.pause(p, s.tick);
                     if step_in || step_out {
                         let to=if step_out {exit.down()} else {exit};
-                        return checked_leg(s,w,to,false,|r| r.moves.len()==(distance + 1) as usize
-                            && r.moves.iter().any(|m|m.to==p));
+                        let step = checked_leg(s,w,to,false,|r| r.moves.len()==(distance + 1) as usize
+                            && r.moves.iter().any(|m|m.to==p))?;
+                        self.recess = step_out.then_some((p, to, s.tick));
+                        return Some(step);
                     }
                     let (tool, args) = travel(exit);
                     return Some((tool, args.with("allowSprint", false)));
@@ -381,6 +384,31 @@ impl Doors {
         }
         if on_stair {return None;}
         self.align_threshold(s,w)
+    }
+
+    // The ordinary room scan excludes the adjacent upper tread as too
+    // close. At an undercut threshold this can send us back through the
+    // door before the new room is visible from floor level. Spend the
+    // crossing receipt once, only on a witnessed rise straight ahead.
+    pub(super) fn leave_recess(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let (door, low, tick) = self.recess.take()?;
+        let dx = low.x - door.x;
+        let dz = low.z - door.z;
+        let rim = low.offset(dx, 1, dz);
+        if s.feet() != low || !s.on_ground || s.tick.checked_sub(tick)? > 120
+            || s.health < 12. || s.hurt_time > 0 || s.using_item || s.menu.is_some() || s.screen_open
+            || !recessed_tread(w, low.up()) || !footing(w, rim.down()) || !dry(w, rim)
+            || !stronghold_visible(s, w, rim.down()) || !dry(w, door)
+            || ![door, door.up()].into_iter().all(|p| {
+                w.block(p).is_some_and(|b| b.id == "oak_door")
+                    && w.state_string(p).is_some_and(|state| property(&state,"open") == Some("true"))
+            })
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && (e.pos.distance_sqr(rim.center()) < 49. || e.pos.distance_sqr(s.pos) < 49.))
+        {
+            return None;
+        }
+        checked_leg(s, w, rim, false, |r| r.moves.len() == 1)
     }
 
     // Stepping out of an iron door often reveals an open room and a
@@ -724,6 +752,57 @@ mod tests {
         assert_eq!((go.i("x"),go.i("y")),(Some(3),Some(63)));
         assert_eq!(go.b("allowBreak"),Some(false));
         assert_eq!(go.i("maxFall"),Some(1));
+        assert_eq!(doors.recess, Some((p, p.offset(1,-1,0), s.tick)));
+    }
+
+    #[test]
+    fn an_open_recess_finishes_the_crossing_before_an_old_branch() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for case in ["clear","late","wet","closed","missing","threat","frame","headroom","lintel"] {
+                let mut w = GridWorld::flat();
+                let door = BlockPos::new(0,64,0);
+                let low = door.offset(dx,-1,dz);
+                let rim = door.offset(2*dx,0,2*dz);
+                let old = door.offset(-9*dx,0,-9*dz);
+                let mut s = Snapshot {
+                    pos: low.bottom_center(), tick: 50, on_ground: true, health: 20.,
+                    ..Default::default()
+                };
+                let mut policy = Endgame {
+                    sight_corridor: true, room_branches: vec![old], ..Default::default()
+                };
+                for p in [rim, door, old] { w.set(p.down(),"stone_bricks"); }
+                w.set(low, "air");
+                for (p,half) in [(door,"lower"), (door.up(),"upper")] {
+                    w.set(p, &format!("oak_door[facing={},half={half},hinge=left,open={},powered=false]",
+                        face(dx,dz),case!="closed"));
+                }
+                policy.doors.recess = Some((door,low,1));
+                let frame = low.offset(-5*dz,1,5*dx);
+                match case {
+                    "late" => s.tick=122,
+                    "headroom" => w.set(rim.up(),"stone_bricks"),
+                    "lintel" => w.set(low.up().up(),"stone_bricks"),
+                    "wet" => w.set(rim,"water"),
+                    "missing" => w.set(rim.down(),"air"),
+                    "threat" => s.entities.push(crate::snapshot::EntityInfo {
+                        alive:true, hostile:true, pos:rim.center(), ..Default::default()
+                    }),
+                    "frame" => w.set(frame.down(),"end_portal_frame"),
+                    _ => {}
+                }
+                if matches!(case,"clear"|"frame") {
+                    let (_,args) = policy.sight_room(&s,&w,false).unwrap();
+                    let to = if case=="frame" {frame} else {rim};
+                    assert_eq!((args.i("x"),args.i("z")),(Some(to.x.into()),Some(to.z.into())));
+                    assert_eq!(args.b("allowPlace"),Some(false));
+                    assert_eq!(args.b("allowBreak"),Some(false));
+                    if case=="clear" { assert!(policy.doors.leave_recess(&s,&w).is_none()); }
+                } else {
+                    assert!(policy.doors.leave_recess(&s,&w).is_none(),"{case}");
+                }
+            }
+        }
     }
 
     #[test]

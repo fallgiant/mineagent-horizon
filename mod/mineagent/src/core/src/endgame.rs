@@ -3659,6 +3659,10 @@ impl Endgame {
         if self.sight_corridor && self.roof_edge.is_none()
             && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
         {
+            if let Some(step) = self.doors.leave_recess(s, w) {
+                self.remember_wings(alternatives, f);
+                return Some(step);
+            }
             if let Some(step) = self.gallery.spiral_down(s, w) {
                 self.remember_wings(alternatives, f);
                 return Some(step);
