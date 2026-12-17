@@ -93,9 +93,6 @@ impl Totals {
         scan: &Scan,
         result: Option<(BlockPos, BlockPos)>,
     ) {
-        if purpose == Purpose::FillBucket {
-            return;
-        }
         let outcome = match result {
             Some((bank, _)) if bank == s.feet() => "at_bank",
             Some(_) => "approach",
@@ -103,6 +100,7 @@ impl Totals {
         };
         let distance = |n: i64| (n as f64).sqrt();
         let mode = match purpose {
+            Purpose::FillBucket => "fill",
             Purpose::CastFrame => "cast",
             Purpose::CastOrCool => "cast_or_cool",
             _ => "cool",

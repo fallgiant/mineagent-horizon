@@ -246,6 +246,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
 #[derive(Default)]
 pub(super) struct Memory {
     lava: Totals,
+    water: Totals,
     old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
     glanced: Option<(BlockPos, u64)>,
@@ -534,7 +535,12 @@ impl Speedcast {
     }
 
     pub(crate) fn survey_mining_bank(&mut self, s: &Snapshot, w: &dyn BlockView, compact: bool) -> Option<BlockPos> {
-        Self::survey_for(s, w, compact, &mut self.survey.lava)
+        let log = if s.count("water_bucket") == 0 { &mut self.survey.water } else { &mut self.survey.lava };
+        Self::survey_for(s, w, compact, log)
+    }
+
+    pub(crate) fn water_report(&self) -> Json {
+        self.survey.water.report()
     }
 
     pub(crate) fn lava_report(&self) -> Json {
@@ -544,10 +550,11 @@ impl Speedcast {
     fn survey_for(s: &Snapshot, world: &dyn BlockView, allow_compact: bool, log: &mut Totals) -> Option<BlockPos> {
         let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open {
-            if !water { log.skip(s, "not_ready"); }
+            log.skip(s, "not_ready");
             return None;
         }
         if water && s.count("bucket") == 0 {
+            log.skip(s, "no_empty_bucket");
             return None;
         }
         let purpose = if water {
@@ -623,7 +630,8 @@ impl Speedcast {
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
         let water = s.count("water_bucket") == 0;
         if !safe(s) || !s.on_ground || s.in_water || s.screen_open || s.count("bucket") == 0 {
-            if !water { self.survey.lava.skip(s, "not_ready"); }
+            if water { self.survey.water.skip(s, "not_ready"); }
+            else { self.survey.lava.skip(s, "not_ready"); }
             return None;
         }
         let memory = &mut self.survey;
@@ -632,7 +640,8 @@ impl Speedcast {
                 *memory = Memory::default();
             } else if water == kind && from.dist_sqr(s.feet()) < 16 {
                 if s.tick - tick < 60 {
-                    if !water { memory.lava.skip(s, "throttled"); }
+                    if water { memory.water.skip(s, "throttled"); }
+                    else { memory.lava.skip(s, "throttled"); }
                     return None;
                 }
                 // A failed approach must not keep stealing all 18 scout legs.
@@ -658,7 +667,8 @@ impl Speedcast {
             && crate::progression::deep_meal::reserve(s) >= 8
             && igniter(s).is_some())
         .then_some(&memory.sightings);
-        let route = survey(s, w, &memory.failed, purpose, recalled, &mut memory.lava);
+        let log = if water { &mut memory.water } else { &mut memory.lava };
+        let route = survey(s, w, &memory.failed, purpose, recalled, log);
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
@@ -1221,6 +1231,44 @@ mod tests {
         sim.give(1, "bucket", 1);
         policy.survey_mining_bank(&sim.snapshot(), &sim.world, false);
         assert_eq!(policy.lava_report(), trace);
+        assert_eq!(policy.water_report().s("outcome"), Some("no_sampled_source"));
+    }
+
+    #[test]
+    fn bucket_surveys_distinguish_dry_terrain_hidden_sources_and_reachable_water() {
+        let mut sim = prep();
+        sim.give(1, "bucket", 1);
+        let mut policy = Speedcast::default();
+        let w = Survey::new(&sim.world, LIMIT + 1);
+        let s = sim.snapshot();
+        assert!(policy.approach_bank(&s, &w).is_none());
+        let blank = policy.water_report();
+        assert_eq!(blank.s("mode"), Some("fill"));
+        assert_eq!(blank.s("outcome"), Some("no_sampled_source"));
+        assert_eq!(blank.i("reads"), Some(w.seen.borrow().len() as i64));
+        let reads = w.seen.borrow().len();
+        assert!(policy.approach_bank(&s, &w).is_none());
+        assert_eq!(policy.water_report().s("outcome"), Some("throttled"));
+        assert_eq!(w.seen.borrow().len(), reads);
+        sim.tick += 100;
+        pond(&mut sim.world, (1, 0), 20, "water");
+        for z in -5..=5 {
+            for y in 64..=67 { sim.world.set(BlockPos::new(10, y, z), "stone"); }
+        }
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_none());
+        let hidden = policy.water_report();
+        assert!(hidden.i("seeds").unwrap() > 0);
+        assert_eq!(hidden.s("outcome"), Some("no_visible_source"));
+        sim.tick += 100;
+        for z in -5..=5 {
+            for y in 64..=67 { sim.world.set(BlockPos::new(10, y, z), "air"); }
+        }
+        assert!(policy.approach_bank(&sim.snapshot(), &sim.world).is_some());
+        let clear = policy.water_report();
+        assert_eq!(clear.s("outcome"), Some("approach"));
+        assert!(clear.i("dryRoutes").unwrap() > 0);
+        assert_eq!(clear.get("totals").unwrap().i("no_visible_source"), Some(1));
+        assert!(policy.lava_report().is_null());
     }
 
     #[test]

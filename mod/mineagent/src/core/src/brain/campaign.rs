@@ -662,6 +662,7 @@ impl Campaign {
             .with("stronghold", self.endgame.stronghold_report())
             .with("compactEdgeTrace", self.speedcast.edge_report())
             .with("lavaSurvey", self.speedcast.lava_report())
+            .with("waterSurvey", self.speedcast.water_report())
             .with("boat", self.boat.report())
             .with("stage", self.index)
             .with("stageCount", self.stages.len())

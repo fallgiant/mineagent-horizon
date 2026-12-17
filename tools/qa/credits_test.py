@@ -4,16 +4,29 @@ from unittest.mock import patch
 import credits
 
 
-class LavaReceiptTests(unittest.TestCase):
+class SurveyReceiptTests(unittest.TestCase):
     def test_optional_trace_is_emitted_once_per_observed_scan_without_calls(self):
         first = dict(sequence=1, tick=80, outcome="no_sampled_source", seeds=0)
         second = dict(sequence=3, tick=101, outcome="no_bank", totals={"no_bank":2})
         with patch.object(credits, "emit") as emit, patch.object(credits, "call") as call:
             key = None
             for trace in (None, {}, first, first, None, second):
-                key = credits.lava_receipt(dict(lavaSurvey=trace), key)
+                key = credits.survey_receipt(dict(lavaSurvey=trace), key)
             self.assertEqual(key, (101, 3))
             self.assertEqual([args.kwargs["trace"] for args in emit.call_args_list],[first,second])
+            call.assert_not_called()
+
+
+    def test_water_and_lava_can_have_the_same_tick_and_sequence(self):
+        water = dict(sequence=1, tick=80, outcome="no_visible_source", seeds=8)
+        lava = dict(sequence=1, tick=80, outcome="no_sampled_source", seeds=0)
+        with patch.object(credits, "emit") as emit, patch.object(credits, "call") as call:
+            wk = lk = None
+            for state in ({}, dict(waterSurvey=water, lavaSurvey=lava), dict(waterSurvey=water)):
+                wk = credits.survey_receipt(state, wk, "water")
+                lk = credits.survey_receipt(state, lk)
+            self.assertEqual([args.args[0] for args in emit.call_args_list], ["water_survey", "lava_survey"])
+            self.assertEqual([args.kwargs["trace"] for args in emit.call_args_list], [water, lava])
             call.assert_not_called()
 
 
