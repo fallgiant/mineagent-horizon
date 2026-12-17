@@ -320,6 +320,13 @@ impl Cycle {
         let Some(old) = self.site.filter(|q| q.corner() && q.stand == s.feet()) else {
             return;
         };
+        // A bystander vetoed the first descent frame. During an early
+        // retry require positive flight evidence even if the blocker
+        // disappears from the entity list. Never postpone a ground action.
+        if s.dragon_phase == Some(3) && self.lift.bystander_nearby()
+            && self.descent.is_some_and(|t| s.tick.saturating_sub(t) <= 64)
+            && !self.high_approach(s)
+        { return; }
         let site = match self.lift_site(s, w, old) {
             Ok(site) => site,
             Err(reason) => {
@@ -340,11 +347,13 @@ impl Cycle {
                                 && e.pos.distance_sqr(head) < 144.)
                         }).count() as u32);
                 }
-                if s.dragon_phase != Some(2)
-                    || !matches!(reason, "near_entity" | "near_enderman" | "near_dragon")
-                {
-                    self.lift.failure = Some(reason);
-                }
+                let transient = match s.dragon_phase {
+                    Some(2) => matches!(reason, "near_entity" | "near_enderman" | "near_dragon"),
+                    Some(3) => reason == "near_enderman"
+                        && self.descent.is_some_and(|t| s.tick.checked_sub(t).is_some_and(|dt| dt < 64)),
+                    _ => false,
+                };
+                if !transient { self.lift.failure = Some(reason); }
                 return;
             }
         };

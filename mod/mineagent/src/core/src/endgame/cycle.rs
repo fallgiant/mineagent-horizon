@@ -939,6 +939,28 @@ impl Cycle {
         self.status = Some("avoiding_hazard");
     }
 
+    // A standard perch only tolerated two bed hits before the forced
+    // takeoff (>50 sitting damage). In the supplied iron trial the first
+    // descent frame vetoed the cap, yet the jaw was still forty blocks
+    // above it 60 ticks later. Recheck the high part of this same descent.
+    fn high_approach(&self, s: &Snapshot) -> bool {
+        let Some(site) = self.site else { return false; };
+        if s.dragon_phase != Some(3) || s.hurt_time != 0 || s.damage_taken != 0.
+            || !self.descent.is_some_and(|t| s.tick.checked_sub(t).is_some_and(|dt| dt <= 64))
+        { return false; }
+        let Some((h,n)) = parts(s) else { return false; };
+        let cap = site.stand.y as f64 + 4.5;
+        h.health == n.health && [h,n].into_iter().all(|e| {
+            (-0.25..=0.).contains(&e.vel.y)
+                && e.pos.y + e.vel.y * 64. >= cap + 16.
+        })
+    }
+
+    fn lift_turn_window(&self, s: &Snapshot) -> bool {
+        s.dragon_phase == Some(2) || self.high_approach(s)
+            && self.descent.is_some_and(|t| s.tick.saturating_sub(t) <= 40)
+    }
+
     pub(super) fn approach(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if !self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16) || !self.can_approach(s) {
             return None;
@@ -951,13 +973,13 @@ impl Cycle {
             return None;
         }
         if let Some((_, site, step)) = self.turn_step.take().filter(|(at, _, _)| *at == s.tick)
-            && matches!(s.dragon_phase, Some(2 | 7))
+            && (self.lift_turn_window(s) || s.dragon_phase == Some(7))
         {
             self.site = Some(site);
             self.spent = None;
             self.centers = 0;
             self.fine_prep = None;
-            if s.dragon_phase == Some(2) {
+            if s.dragon_phase != Some(7) {
                 self.lift_turn = true;
             } else {
                 self.turns += 1;
@@ -1342,7 +1364,7 @@ impl Cycle {
         // zone during the walk. Revalidate a different corner once, while
         // the dragon is still distant. Never relax the original clearance.
         if elevated && !self.lift_turn && self.walks < 4 && site.corner()
-            && s.dragon_phase == Some(2) && self.uses == 0 && self.can_approach(s)
+            && self.lift_turn_window(s) && self.uses == 0 && self.can_approach(s)
             && self.lift.bystander_nearby() && s.hurt_time == 0 && s.damage_taken == 0.
             && let Some((other, step)) = self.adjacent_corner(s,w,site,true)
         {
@@ -2866,6 +2888,72 @@ mod tests {
         c.tick(&s, &w, &stage);
         assert!(!c.lift.active());
         assert_eq!(c.lift.report().i("blockedCapDirections"), Some(4));
+    }
+
+    #[test]
+    fn high_descent_rechecks_a_transient_cap_veto_without_delaying_ground_work() {
+        for fault in ["clear", "occupied", "late", "low", "fast", "missing", "ground", "damage"] {
+            let (mut c, mut s, mut w, stage) = cap_fixture();
+            let old = c.site.unwrap();
+            s.dragon_phase = Some(3);
+            s.tick += 1;
+            s.entities.push(EntityInfo {
+                kind: "minecraft:enderman".into(), id: 202, alive: true,
+                pos: Vec3::new(7.33,64.,2.33), ..Default::default()
+            });
+            c.tick(&s,&w,&stage);
+            assert!(c.lift.bystander_nearby());
+            assert_eq!(c.lift.report().i("blockedCapDirections"),Some(4));
+            assert!(c.turn_step.is_none());
+            if fault != "occupied" { s.entities.pop(); }
+            // The supplied iron trial at descent +61. A second close
+            // approach should remain possible only on observed clearance.
+            s.tick += if fault == "late" { 65 } else { 61 };
+            for (i,e) in s.entities.iter_mut().take(2).enumerate() {
+                e.pos = Vec3::new(-0.7-i as f64,105.7,0.4);
+                e.vel = Vec3::new(1.07,-0.16,0.03);
+            }
+            match fault {
+                "low" => for e in &mut s.entities { e.pos.y=86.; },
+                "fast" => s.entities[0].vel.y=-0.35,
+                "missing" => { s.entities.pop(); }
+                "ground" => w.set(old.stand.offset(0,5,0),"end_stone"),
+                "damage" => s.hurt_time=4,
+                _ => {}
+            }
+            c.tick(&s,&w,&stage);
+            assert_eq!(c.lift.active(),fault=="clear","{fault}");
+            assert_eq!((c.uses,c.confirmed),(0,0));
+            if fault!="clear" { assert_eq!(c.site.unwrap().stand,old.stand); }
+        }
+    }
+
+    #[test]
+    fn early_descent_turn_leaves_time_for_arrival_and_rechecks_the_cap() {
+        for age in [34,41] {
+            let (mut c,mut s,w,stage)=cap_fixture();
+            s.dragon_phase=Some(3);
+            c.descent=Some(s.tick);
+            s.tick+=age;
+            for e in &mut s.entities { e.pos.y=109.; e.vel.y=-0.12; }
+            s.entities.push(EntityInfo {
+                kind:"minecraft:enderman".into(), id:202, alive:true,
+                pos:Vec3::new(0.5,66.5,12.3), ..Default::default()
+            });
+            c.tick(&s,&w,&stage);
+            if age==41 { assert!(c.turn_step.is_none()); continue; }
+            assert!(c.turn_step.is_some());
+            let (tool,args)=c.approach(&s,&w).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.b("allowSprint"),Some(false));
+            assert!(c.lift_turn && !c.lift.active());
+            assert_eq!(c.site.unwrap().stand,BlockPos::new(0,62,1));
+            s.pos=c.site.unwrap().stand.bottom_center();
+            s.tick+=16;
+            s.entities.last_mut().unwrap().pos.z=9.;
+            c.tick(&s,&w,&stage);
+            assert!(!c.lift.active() && c.turn_step.is_none());
+        }
     }
 
     #[test]
