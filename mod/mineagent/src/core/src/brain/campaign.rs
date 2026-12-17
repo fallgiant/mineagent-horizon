@@ -2256,6 +2256,10 @@ impl Brain {
             c.retry_lake_after_progress(s, w, &args);
             if self.finish_ignition(c, s, w, &args) { return None; }
             self.watch_ignition(c,s,&mut args);
+            // A spent probe may need new bank sightings before its next descent.
+            args.set("conventionalSurvey", credits && args.b("surveyLakes") != Some(false)
+                && args.b("explore") != Some(false) && args.get("lakeSearchLegs").is_none()
+                && c.deep_lake.total_legs() > 0);
             args.set("surveyLakes", c.survey_lakes(&args));
         }
         if s.millis < c.cast_after {
