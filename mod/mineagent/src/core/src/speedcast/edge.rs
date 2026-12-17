@@ -960,6 +960,15 @@ impl Run {
         {
             return None;
         }
+        // A second-tier pour can leave us at the scoop site with one
+        // bucket already filled for the upper pillar. Spend it from the
+        // raised step before choosing another source. Topping up here
+        // splits the lintel / first drain pair and strands a single pour
+        // behind another trip across the rim.
+        let r = self.plan.rim;
+        if matches!(act, Act::Cast(q, _, _) if q == r.p(0, 3, 0) || q == r.p(3, 3, 0)) {
+            return None;
+        }
         let (x, z) = self.bank_xz(s.feet());
         if !matches!(x, -1 | 4) || z < 0 {
             return None;
@@ -2039,6 +2048,35 @@ mod tests {
             &sim.world,
             Act::Cast(coolant, coolant.down(), coolant.up())
         ));
+    }
+
+    #[test]
+    fn lateral_scoop_pairs_the_two_pillar_pours_but_never_tops_up_before_the_step() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            sim.give(2, "lava_bucket", 1);
+            for (side, x) in [(0, -1), (3, 4)] {
+                let stand = r.p(x, 1, 2);
+                let source = r.p(side, 0, 2);
+                run.plan.supply = vec![(stand, source)];
+                sim.pos = stand.bottom_center();
+                let s = snapshot(&sim);
+                for y in [2, 3] {
+                    run.i = run
+                        .jobs
+                        .iter()
+                        .position(
+                            |(_, act)| matches!(act, Act::Cast(q, _, _) if *q == r.p(side, y, 0)),
+                        )
+                        .unwrap();
+                    // The source is still reachable for both decisions.
+                    assert_eq!(run.scoop(&s, &sim.world).unwrap().0, stand);
+                    let extra = run.pair(&s, &sim.world, run.jobs[run.i].1);
+                    assert_eq!(extra.is_some(), y == 2, "{dir:?} side {side} y {y}");
+                }
+            }
+        }
     }
 
     #[test]
