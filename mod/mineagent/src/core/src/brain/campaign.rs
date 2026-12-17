@@ -1245,6 +1245,8 @@ impl Brain {
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if c.last.b("gravelHeel")==Some(true) {
+                    !vertical::retain_heel_exit(s,w,&self.nav.moves)
                 } else if c.last.s("strategy")==Some("rejoin_gravel_gallery") {
                     !vertical::retain_gallery(s,w,&self.nav.moves,self.nav.index)
                 } else if c.last.b("gravelRamp") == Some(true) {
@@ -3317,6 +3319,7 @@ impl Brain {
         let continuing_ramp = c.last.b("gravelRamp")==Some(true);
         if continuing_ramp { c.last.set("gravelRamp",false); }
         if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
+        if c.last.get("gravelHeel").is_some() { c.last.set("gravelHeel",false); }
         if c.last.get("gravelWalk").is_some() { c.last.set("gravelWalk",false); }
         let ore_escape = fresh_scout && stage.s("goal") == Some("credits")
             && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
@@ -3407,6 +3410,15 @@ impl Brain {
             }
         } else if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
+            strategy = "recover_footing";
+        } else if stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && self.extra.settings.max_fall>=1
+            && (food_search || next.s("kind")==Some("scout"))
+            && let Some(moves)=vertical::heel_exit(s,w)
+        {
+            c.last.set("gravelHeel",true);
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
             strategy = "recover_footing";
         } else if fresh_scout && ids.contains(&"stone") && c.stationary_surveys < 2
             && next.i("nearbyMatches").unwrap_or(0)==0 && c.stair_exit.is_none()
@@ -8465,6 +8477,71 @@ mod tests {
                     assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn iron_survey_can_leave_a_gravel_heel_without_mining_its_support() {
+        for (x,z) in [(0,-1), (0,1), (1,0), (-1,0)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(
+                0.5+x as f64*0.241+z as f64*0.069, 64.,
+                0.5+z as f64*0.241-x as f64*0.069,
+            ));
+            sim.give(0,"stone_pickaxe",1);
+            let f = sim.snapshot().feet();
+            let heel = f.offset(x,0,z);
+            let lip = f.offset(z,0,-x);
+            sim.world.set(f.down(),"air");
+            sim.world.set(heel.down(),"gravel");
+            sim.world.set(heel.up().up(),"dirt");
+            for p in [f.offset(-x,0,-z),f.offset(-z,0,x)] {
+                sim.world.set(p,"dirt");
+                sim.world.set(p.up(),"grass_block");
+            }
+            for i in [3,4] {
+                sim.world.set(f.offset(3*z-i*x,-2,-3*x-i*z),"iron_ore");
+            }
+            let mut s=sim.snapshot();
+            s.integrated=true;
+            assert!(crate::forage::ledge_support(&s,&sim.world).is_none());
+            let stage=goal("credits").with("freshWorld",true);
+            let scout=Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"])
+                .with("nearbyMatches",2);
+            let mut b=Brain::new("qa","session".into());
+            start(&mut b,&s,&sim.world,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last=Json::obj();
+            c.last_survey=Some(f);
+            c.stationary_surveys=35;
+            b.scout(&mut c,&s,&sim.world,&stage,&scout);
+            assert_eq!(c.last.b("gravelHeel"),Some(true));
+            assert_eq!(b.nav.moves.len(),2);
+            assert_eq!(b.nav.moves[0].to,f.down());
+            assert_eq!(b.nav.moves[1].to,lip);
+            assert!(b.nav.segment_complete && !b.nav.settings.allow_break && !b.nav.settings.allow_place
+                && !b.nav.settings.allow_sprint && !b.nav.settings.allow_parkour);
+            assert!(vertical::retain_heel_exit(&s,&sim.world,&b.nav.moves));
+            for (p,id) in [(f.down().down(),"air"),(f.down(),"water"),(lip.up(),"dirt"),
+                (lip.down(),"sand"),(lip.offset(z,0,-x),"lava")] {
+                let mut changed=sim.world.clone();
+                changed.set(p,id);
+                assert!(vertical::heel_exit(&s,&changed).is_none(),"{p:?} {id}");
+                assert!(!vertical::retain_heel_exit(&s,&changed,&b.nav.moves));
+            }
+            let mut unsupported=s.clone();
+            unsupported.pos=f.bottom_center();
+            assert!(vertical::heel_exit(&unsupported,&sim.world).is_none());
+            for _ in 0..45 {
+                let controls=b.nav.tick(&sim.snapshot(),&sim.world);
+                assert!(!controls.attack_hold && !controls.use_click && !controls.sprint);
+                sim.apply(&controls);
+                if sim.on_ground && sim.snapshot().feet()==lip {break;}
+            }
+            assert!(sim.on_ground && sim.snapshot().feet()==lip,"{:?}",sim.pos);
+            assert_eq!(b.nav.replans,0);
+            s=sim.snapshot();
+            s.integrated=true;
+            assert!(survey_direction(&s,&sim.world,&["iron_ore"],true,0,&[f,lip]).is_some());
         }
     }
 

@@ -421,6 +421,42 @@ fn gallery_step(s: &Snapshot, w: &dyn BlockView, from: BlockPos, to: BlockPos) -
     Some(Move{from,to,kind,cost:cost::WALK_ONE_BLOCK+extra,breaks:vec![],place:None,sprint:false})
 }
 
+// Gravel extraction can leave only a heel on the old face. The cell
+// under the centre is already open, so neither standing on that gravel
+// nor mining it is necessary. Prove a separate solid exit before moving.
+pub(super) fn heel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    let from = s.feet();
+    let to = from.down();
+    if !quiet_gravel(s) || !ready(s, w) || !s.vel.is_finite()
+        || s.vel.horizontal_length() > 0.055
+        || !SIDES.into_iter().any(|(x,z)| heel(s,w,from.offset(x,0,z)))
+        || !gallery_tread(s,w,to) || !w.block(to.down()).is_some_and(|b|stable(&b))
+    { return None; }
+    let exit = SIDES.into_iter().filter_map(|(x,z)| {
+        let lip = from.offset(x,0,z);
+        if !w.block(lip.down()).is_some_and(|b|stable(&b)) {return None;}
+        let step = gallery_step(s,w,to,lip)?;
+        // Prefer a lip with another clear walk beyond this shallow pocket.
+        let options = SIDES.into_iter().filter(|&(dx,dz)| {
+            let p = lip.offset(dx,0,dz);
+            p != from && w.block(p.down()).is_some_and(|b|stable(&b)) && gallery_tread(s,w,p)
+        }).count();
+        Some((options,step))
+    }).max_by_key(|(options,_)|*options)?.1;
+    Some(vec![Move { from, to, kind:MoveKind::Descend,
+        cost:cost::WALK_ONE_BLOCK + cost::fall_ticks(1.), breaks:vec![], place:None, sprint:false }, exit])
+}
+
+pub(super) fn retain_heel_exit(s:&Snapshot,w:&dyn BlockView,moves:&[Move])->bool {
+    let [drop,exit] = moves else {return false;};
+    quiet_gravel(s) && drop.kind==MoveKind::Descend && drop.to==drop.from.down()
+        && exit.from==drop.to && exit.kind==MoveKind::Ascend
+        && moves.iter().all(|m|m.breaks.is_empty() && m.place.is_none() && !m.sprint
+            && w.block(m.to.down()).is_some_and(|b|stable(&b)))
+        && gallery_tread(s,w,drop.to)
+        && gallery_step(s,w,exit.from,exit.to).is_some_and(|m|m.kind==MoveKind::Ascend)
+}
+
 // A two-block lip into an old shaft needs one cut from stable rock.
 // The entire ascent remains reversible. Never cut the gravel, its base,
 // the ceiling or a supporting cell under a falling block.
