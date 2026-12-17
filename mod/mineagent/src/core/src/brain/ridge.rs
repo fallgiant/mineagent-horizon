@@ -227,7 +227,12 @@ pub(super) fn retain(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
         MoveKind::Traverse => shelf_step(s, w, m.from, m.to)
             .is_some_and(|step| step.breaks.iter().all(|p| m.breaks.contains(p))),
         MoveKind::Descend => {
-            return_path::still_safe(s, w, m) && w.block(m.to.down()).is_some_and(|b| natural(&b))
+            // still_safe checks reverse ascent trails, which exclude descents.
+            m.from.y == m.to.y + 1
+                && m.from.dist_sqr(m.to) == 2
+                && m.breaks.is_empty()
+                && return_path::dry_step(s, w, m.from, m.to, m.kind).is_some()
+                && w.block(m.to.down()).is_some_and(|b| natural(&b))
         }
         _ => false,
     }
@@ -447,6 +452,9 @@ mod shelf_tests {
                 assert!(route.iter().any(|m| !retain(&s, &blocked, m)));
             }
         }
+        let mut invalid = route.last().unwrap().clone();
+        invalid.from = invalid.from.offset(0, 0, 1);
+        assert!(!retain(&s, &w, &invalid));
         let mut changed = w.clone();
         changed.set(route[1].to, "stone");
         assert!(
