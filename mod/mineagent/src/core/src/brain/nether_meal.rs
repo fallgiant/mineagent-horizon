@@ -1,9 +1,12 @@
 //! Recover regeneration during a passive Nether poll, never during an offer,
 //! pursuit, or active volley. Recheck the entire gap until hunger increases.
 use super::*;
+#[path = "crossfire.rs"]
+mod crossfire;
 
 #[derive(Default)]
 pub(super) struct Window {
+    flank: crossfire::Flank,
     caster: Option<i32>,
     shots: [(i32, u64); 3],
     count: usize,
@@ -32,10 +35,14 @@ fn screened(s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) ->
     {
         return false;
     }
-    let f = s.feet();
+    solid_screen(s.pos, w, e)
+}
+
+fn solid_screen(pos: Vec3, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
+    let f = pos.block();
     for x_axis in [true, false] {
         let local = |p: Vec3| if x_axis { (p.x, p.z) } else { (p.z, p.x) };
-        let (a, b) = local(s.pos);
+        let (a, b) = local(pos);
         let (u, v) = local(e.pos);
         if (u - a).abs() < 4. {
             continue;
@@ -52,7 +59,10 @@ fn screened(s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) ->
                 low = low.min((center - 0.4).floor() as i32);
                 high = high.max((center + 0.4).floor() as i32);
             }
-            if high - low <= 3
+            let fraction = (mid - a) / (u - a);
+            let y = pos.y + 1.8 + fraction * (e.eye().y - pos.y - 1.8);
+            if y <= f.y as f64 + 1.98
+                && high - low <= 3
                 && (low..=high).all(|side| {
                     let p = if x_axis {
                         BlockPos::new(wall, f.y, side)
@@ -184,10 +194,9 @@ impl Brain {
             *gap = Window::default();
             return;
         }
-        let quiet = gap.clear(s, w);
+        let mut quiet = gap.clear(s, w);
         let previous = gap.departure.take();
-        let available = (quiet || gap.reload.is_some())
-            && c.phase == "endgame"
+        let available = c.phase == "endgame"
             && !c.awaiting
             && c.last.s("action") == Some("game.get_state")
             && matches!(
@@ -225,6 +234,40 @@ impl Brain {
                 .iter()
                 .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
             && retreat_meal::dry(w, s.feet());
+        if available
+            && c.last.get("next").and_then(|n| n.s("kind")) == Some("pearls")
+            && s.count("blaze_rod") + s.count("blaze_powder") > 0
+            && self.combat.self_defense
+            && self.combat.shield_enabled
+            && self.combat.guard.is_none()
+            && !s.inventory_pending
+            && self.pending_inventory.is_empty()
+            && self.pending_select.is_none()
+            && self.pending_look.is_none()
+            && !s.offhand_cooldown
+            && s.offhand().is_some_and(|i| {
+                i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|n| n > 0)
+            })
+        {
+            if !quiet && gap.flank.meal(s, w) {
+                quiet = true;
+            }
+            if !quiet
+                && s.blocking
+                && s.entities
+                    .iter()
+                    .filter(|e| e.alive && e.short_kind() == "blaze")
+                    .nth(1)
+                    .is_some()
+                && gap.bite.is_none()
+                && self.eating.is_none()
+                && let Some(input) = gap.flank.tick(s, w, c.endgame.hunted_spawner(w))
+            {
+                c.campaign_input = Some(input);
+                c.next = s.millis.saturating_add(100);
+                return;
+            }
+        }
         if available
             && !quiet
             && gap.bite.is_none()

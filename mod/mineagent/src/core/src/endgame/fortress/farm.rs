@@ -41,6 +41,14 @@ fn deck(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 impl Endgame {
+    // Only previously observed, still supported spawners may constrain a
+    // post-hunt route. Do not scan hidden blocks for an unseen landmark.
+    pub(crate) fn hunted_spawner(&self, w: &dyn BlockView) -> Option<BlockPos> {
+        let cage = self.blaze_farm.as_ref()?.cage;
+        supported(w, cage).then_some(cage)
+    }
+
+
     // A moving blaze can leave the spawner's search square between
     // observation and engagement. A second order on the same mob must
     // neither erase this evidence nor restart a spent watch.
