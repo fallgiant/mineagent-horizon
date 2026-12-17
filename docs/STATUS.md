@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-a42cbce11343` with bridge SHA-256 `c83c3d6ec779f3fe029f81e11d2535738eb5f33d91785760c79cf2432e13c580`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-d2c7510e3be1` with bridge SHA-256 `696f587d15c881e003bd9eff3f19168b2247bd14719e438cb5c746711909544e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [emergency night shelter](results/dec17/night_cover3.jsonl) on `d2c7510e3be1` began with 10.2 health, two wool and insufficient food for healing. The runner centered itself, dug three blocks down, spent 1,698 ticks sealed inside and returned to surface level after dawn without taking damage. The supplied scenario did not contain attacking mobs.
 
 The [two-log first bed](results/dec17/night_cover2.jsonl) on `6f88e08f1838` confirmed eight new birch planks, one white bed, sleep through dawn and retained equipment. A [riverbank replay](results/dec17/herd_bank1.jsonl) on `a42cbce11343` used a terrain sample from a fresh game and supplied pigs. It recorded a kill and one pork pickup in 387 ticks.
 
