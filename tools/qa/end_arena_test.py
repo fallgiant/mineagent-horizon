@@ -10,6 +10,34 @@ def damage(hits):
 
 
 class CycleSetup(unittest.TestCase):
+    def test_warm_checkpoint_stops_at_first_threshold_without_control_writes(self):
+        def frame(t, n, dragon):
+            return dict(dimension=arena.END, creative=False, render_distance=10, ticks=t,
+                        server=dict(address='local', players=['owner'], name='owner'),
+                        chunks=n, fight=dict(dragon=dragon))
+        boss = dict(id=23, health=200, phase=0)
+        st = dict(gamemode='survival', dimension=arena.END, screen='playing',
+                  player=dict(effects=[], block_pos=[100,49,0], health=20, food=20))
+        for final, seq in [(boss,12), (None,12), (boss,13)]:
+            replies = [dict(last=12), frame(1,359,None), frame(4,360,final), dict(last=seq)]
+            with patch.multiple(arena, ctl=Mock(side_effect=replies), verify=Mock(return_value=st),
+                                cmd=Mock(), call=Mock()), patch.object(arena.time,'sleep'):
+                if final and seq == 12:
+                    receipt = arena.warm_platform('e')
+                    self.assertEqual(receipt['inputSeq'],12)
+                    self.assertEqual([r['hp'] for r in receipt['samples']], [None,200])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        arena.warm_platform('e')
+                self.assertEqual([c.args[0] for c in arena.ctl.call_args_list],
+                                 ['input-log','status','status','input-log'])
+                arena.cmd.assert_not_called()
+                arena.call.assert_not_called()
+        with patch.multiple(arena, ctl=Mock(return_value=dict(last=13)), verify=Mock(), call=Mock()):
+            with self.assertRaisesRegex(RuntimeError, 'warm handoff'):
+                arena.score('e', 90, True, warm_seq=12)
+            arena.call.assert_not_called()
+
     def test_iron_requires_cycle_before_any_control(self):
         with patch.object(arena, 'verify') as verify:
             with self.assertRaisesRegex(RuntimeError, 'requires --bed-cycle'):

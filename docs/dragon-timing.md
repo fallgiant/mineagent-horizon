@@ -37,3 +37,11 @@ Keep a lower, pillar-covered fallback. Evaluate it separately from raised setups
 **The strict cycle verdict is `observation_gap`.** Between ticks 1340 and 1375 the client lost sight of the dragon during its approach. Five recorded hits preceded any observed perch, but the independent classifier requires tracking gaps of at most eight ticks. This supplied checkpoint cannot count as a fresh-world completion.
 
 The archive retains every fight witness timestamp, including all missing boss readings, with phase, boss ID, health, death animation, bed cells and player height. It omits player identifiers, the live session epoch, detailed navigation, fire cells and auxiliary entity samples. The opening row includes the original file's SHA-256. Replay the strict classification from the repository root with `python3 -B -m unittest discover -s tools/qa -p end_archive_test.py`.
+
+## Loaded platform checkpoint
+
+The ordinary supplied cycle begins immediately after platform setup. In v146, the observer lost the dragon for 12, 20 and 14 ticks while the client streamed chunks near the entry platform. Later it tracked the dragon continuously even at a greater horizontal distance. These missing readings still invalidate the ordinary cycle verdict.
+
+For a separate **supplied** measurement, use `--warm-start` with `dimension_lab.py VERSION --suite cycle`. The player stays on the original obsidian platform until the first status sample with at least 360 loaded chunks at render distance 10. Setup times out after 45 seconds. The runner sends no commands during the wait and records elapsed time, loaded chunks, ticks and dragon readings including absences under `platform.warmStart`. It checks that the player stayed healthy at the platform, the input sequence stayed unchanged and no observed dragon took damage or entered landing. A missing dragon at handoff fails the checkpoint immediately.
+
+The first fight reading must track the same full-health dragon within eight ticks. Subsequent gaps, fallbacks, bed receipts, crystal counts, survival, input history, saved kill and saved credits use the ordinary strict rules. Compare warm and immediate-start times separately. Both are ineligible for the fresh survival streak.

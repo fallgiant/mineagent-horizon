@@ -292,7 +292,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0, warm=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -319,6 +319,7 @@ class DimensionTests(unittest.TestCase):
                              + (["--arrival-beds", str(arrival)] if arrival else [])
                              + (["--iron-kit"] if iron else [])
                              + (["--elevated-cycle"] if elevated else [])
+                             + (["--warm-start"] if warm else [])
                              + (["--stop-failed-cycle"] if quick else []))
             stdout.write(b"".join(json.dumps(row).encode()+b"\n" for row in (events or evidence(suite)))+tail)
             stdout.flush()
@@ -333,7 +334,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival, warm_start=warm)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
@@ -343,6 +344,37 @@ class DimensionTests(unittest.TestCase):
                 if code or tail or cancel or exit_code:
                     self.assertNotIn('"verdict"', out.getvalue())
         return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_warm_cycle_scope_inputs_handoff_and_tracking(self):
+        with self.assertRaisesRegex(RuntimeError, "requires --suite cycle"):
+            lab.run("version", lambda: False, "end", warm_start=True)
+        with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)):
+            rows = iron_rows(True)
+            for r in rows[-3]['trace']:
+                r['tick'] += 401
+            rows[-4]['initialInputSeq'] = 36
+            rows[0]['warmStart'] = dict(inputSeq=36, seconds=19.5, samples=[
+                dict(tick=230, chunks=100, hp=None, phase=None, boss=None),
+                dict(tick=399, chunks=360, hp=200, phase=0, boss=51)])
+            trial = self.simulate("cycle", events=rows, warm=True, iron=True)
+            self.assertTrue(trial[-1]["warmStart"] and trial[-2]["warmStart"])
+            self.assertEqual(trial[-1]["outcome"], "zero_cycle")
+            with self.assertRaisesRegex(RuntimeError, "Unexpected warm"):
+                self.simulate("cycle", events=rows, iron=True)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected warm"):
+                self.simulate("cycle", events=iron_rows(), warm=True, iron=True)
+            for change in [dict(tick=390),dict(chunks=359),dict(boss=53),dict(phase=3),dict(hp=199)]:
+                last = rows[0]['warmStart']['samples'][-1]
+                rows[0]['warmStart']['samples'][-1] = dict(last, **change)
+                with self.assertRaises(RuntimeError):
+                    lab.verify_cycle(rows, "session")
+                rows[0]['warmStart']['samples'][-1] = last
+            rows[-4]['initialInputSeq'] = 37
+            with self.assertRaisesRegex(RuntimeError, "warm handoff"):
+                lab.verify_cycle(rows, "session")
+            rows[-4]['initialInputSeq'] = 36
+            rows[-3]['trace'][2]['tick'] += 2
+            self.assertEqual(lab.verify_cycle(rows, "session"), "observation_gap")
 
     def test_elevated_is_explicit_and_only_for_supplied_cycles(self):
         with self.assertRaisesRegex(RuntimeError, "requires --suite cycle"):

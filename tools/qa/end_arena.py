@@ -350,7 +350,56 @@ def verify_crystals(epoch, remaining):
     emit('server_check', crystals=receipt, absent=absent, spectatorProbe=probe, beds=remaining)
 
 
-def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0):
+# Distinct supplied checkpoint. The cold-start trial still hands over as
+# soon as the platform is confirmed. Never wait for a favorable fight phase.
+WARM_CHUNKS = 360
+
+
+def warm_platform(epoch):
+    start = time.monotonic()
+    seq = ctl('input-log')['last']
+    samples = []
+    while time.monotonic() - start <= 45:
+        st = ctl('status')
+        check(st['dimension'] == END and not st['creative'] and st['render_distance'] == 10
+              and st['server']['address'] == 'local'
+              and st['server']['players'] == [st['server']['name']], 'Invalid warm checkpoint')
+        boss = st['fight'].get('dragon') or {}
+        samples.append(dict(tick=st['ticks'], chunks=st['chunks'], boss=boss.get('id'),
+                            hp=boss.get('health'), phase=boss.get('phase')))
+        if st['chunks'] >= WARM_CHUNKS:
+            # No retries for an unseen dragon or a disturbed platform.
+            player = verify(epoch)
+            check(player['gamemode'] == 'survival' and player['dimension'] == END
+                  and player['screen'] == 'playing' and not player['player']['effects']
+                  and player['player']['block_pos'] in ([100,49,0], [100,50,0])
+                  and player['player']['health'] == player['player']['food'] == 20
+                  and ctl('input-log')['last'] == seq, 'Disturbed warm checkpoint')
+            data = dict(inputSeq=seq, seconds=round(time.monotonic()-start, 3), samples=samples)
+            verify_warm(data)
+            return data
+        time.sleep(.15)
+    raise RuntimeError('Timed out warming the End platform')
+
+
+def verify_warm(data):
+    check(isinstance(data, dict) and type(data.get('inputSeq')) is int
+          and type(data.get('seconds')) in (int,float) and 0 <= data['seconds'] <= 46,
+          'Invalid warm receipt')
+    samples = data.get('samples')
+    check(isinstance(samples, list) and 1 <= len(samples) <= 310, 'Missing warm samples')
+    last = samples[-1]
+    check(type(last['boss']) is int and last['hp'] == 200 and last['chunks'] >= WARM_CHUNKS
+          and all(r['chunks'] < WARM_CHUNKS for r in samples[:-1])
+          and all(a['tick'] <= b['tick'] for a,b in zip(samples, samples[1:]))
+          and all((r['boss'] is None and r['hp'] is None and r['phase'] is None)
+                  or (r['boss'] == last['boss'] and r['hp'] == 200 and r['phase'] in (0,1))
+                  for r in samples), 'Invalid warm dragon or terrain')
+    return last
+
+
+def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False):
+    check(not warm_start or cycle, '--warm-start requires --bed-cycle')
     check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or not cycle, '--minimal-kit requires ordinary End')
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
@@ -409,15 +458,18 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False,
     check(st['gamemode'] == 'survival' and not p['effects'] and p['health'] == 20
           and p['food'] == 20 and p['block_pos'] in ([100, 49, 0], [100, 50, 0]), p)
     expect((100, p['block_pos'][1]-1, 0), 'obsidian')
+    warm = warm_platform(epoch) if warm_start else None
     stock = counts()
     if iron_kit:
         verify_iron_stock(stock)
     if minimal_kit:
         verify_minimal_stock(stock, arrival_beds)
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+         **({'warmStart': warm} if warm_start else {}),
          **({'arrivalBeds': arrival_beds} if arrival_beds else {}),
          **({'minimalKit': True} if minimal_kit else {}),
          **({'ironKit': True} if iron_kit else {}), **({'elevatedRequested': True} if elevated else {}))
+    return warm
 
 
 def server_tick():
@@ -669,12 +721,13 @@ def arrival_sample(metrics, elapsed, island, hp, stock, report):
             metrics[key] = report[key]
 
 
-def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival_beds=0):
+def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival_beds=0, warm_seq=None):
     check_arrival(arrival_beds, not cycle)
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(stop_failed is None or cycle, '--stop-failed-cycle requires --bed-cycle')
     verify(epoch)
     first_input = inputs = ctl('input-log')['last']
+    check(warm_seq is None or first_input == warm_seq, 'Input during warm handoff')
     events = ctl('events')['last']
     win_screen = False
     settling = None
@@ -803,6 +856,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arrival-beds', type=int, choices=ARRIVAL_BEDS, default=0,
                         help='Add stored beds to a minimal End kit and allow normal combat fallback.')
+    parser.add_argument('--warm-start', action='store_true', help='Supplied cycle from a stationary loaded platform.')
     parser.add_argument('--bed-cycle', action='store_true')
     parser.add_argument('--elevated-cycle', action='store_true')
     parser.add_argument('--minimal-kit', action='store_true',
@@ -815,6 +869,8 @@ def main():
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
     check_arrival(args.arrival_beds, args.minimal_kit)
+    if args.warm_start and not args.bed_cycle:
+        parser.error('--warm-start requires --bed-cycle')
     if args.minimal_kit and args.bed_cycle:
         parser.error('--minimal-kit requires ordinary End')
     if args.elevated_cycle and not args.bed_cycle:
@@ -837,7 +893,8 @@ def main():
     won = False
     started = False
     try:
-        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds)
+        warm = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start)
+        handoff = dict(warm_seq=warm['inputSeq']) if args.warm_start else {}
         baseline = damage_baseline(epoch)
         started = True
         if not args.bed_cycle:
@@ -848,9 +905,9 @@ def main():
             observer = pool.submit(witness, stop, recorder)
             try:
                 if args.stop_failed_cycle:
-                    won = score(epoch, args.seconds, True, CycleStop(recorder), elevated=args.elevated_cycle)
+                    won = score(epoch, args.seconds, True, CycleStop(recorder), elevated=args.elevated_cycle, **handoff)
                 else:
-                    won = score(epoch, args.seconds, True, elevated=args.elevated_cycle)
+                    won = score(epoch, args.seconds, True, elevated=args.elevated_cycle, **handoff)
             finally:
                 stop.set()
             trace = observer.result()
