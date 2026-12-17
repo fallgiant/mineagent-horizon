@@ -1171,6 +1171,50 @@ mod tests {
     }
 
     #[test]
+    fn a_prior_fork_survives_distance_and_budget_vetoes_but_not_a_lost_floor() {
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        let mut s = Snapshot {
+            pos: f.bottom_center(),
+            on_ground: true,
+            tick: 12,
+            ..Default::default()
+        };
+        let branch = f.offset(19, 0, 0);
+        w.set(f.down(), "stone_bricks");
+        w.set(branch.down(), "cracked_stone_bricks");
+        let mut policy = Endgame {
+            sight_corridor: true,
+            room_branches: vec![branch],
+            ..Default::default()
+        };
+        assert!(policy.sight_room(&s, &w, false).is_none());
+        assert_eq!(policy.room_branches, vec![branch]);
+        s.pos = f.offset(5, 0, 0).bottom_center();
+        w.set(f.down(), "stone");
+        s.tick += 30;
+        let miss = crate::path::with_tick_budget(std::time::Duration::ZERO, || {
+            policy.sight_room(&s, &w, false)
+        });
+        assert!(miss.is_none());
+        assert_eq!(policy.room_branches, vec![branch]);
+        s.tick += 1;
+        let (_, args) = policy.sight_room(&s, &w, false).unwrap();
+        assert_eq!(args.i("x"), Some(19));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert!(policy.room_branches.is_empty());
+        let mut lost = Endgame {
+            sight_corridor: true,
+            room_branches: vec![branch],
+            ..Default::default()
+        };
+        w.set(f.down(), "stone");
+        w.set(branch.down(), "lava");
+        assert!(lost.sight_room(&s, &w, false).is_none());
+        assert!(lost.room_branches.is_empty());
+    }
+
+    #[test]
     fn fresh_retrace_handoff_requires_evidence_and_cannot_repeat_when_stranded() {
         let s = Snapshot {
             on_ground: true,

@@ -1,6 +1,7 @@
 //! Follow a dry corridor through an observed stronghold doorway. A click
 //! does not authorize walking through a closed door.
 use super::*;
+mod entrances;
 
 #[derive(Clone, Copy)]
 struct Attempt {
@@ -14,6 +15,7 @@ struct Attempt {
 #[derive(Default)]
 pub(super) struct Doors {
     attempt: Option<Attempt>,
+    entrances: Vec<entrances::Entrance>,
     alignment: Option<(BlockPos, u64)>,
     crossing: Option<(BlockPos, BlockPos, u64)>,
     arrival: Option<(BlockPos, BlockPos, u64)>,
@@ -106,6 +108,7 @@ fn buttons(w: &dyn BlockView, door: BlockPos, x: i32, z: i32) -> Option<BlockPos
 impl Doors {
     fn pause(&mut self, p: BlockPos, tick: u64) {
         self.attempt = None;
+        self.forget(p);
         if self.arrival.is_some_and(|(q, _, _)| q == p) { self.arrival = None; }
         if self.recent.len() >= 12 {
             self.recent.pop_front();
@@ -166,6 +169,7 @@ impl Doors {
         {
             return None;
         }
+        if self.crossing.is_none() && self.attempt.is_some_and(|a|a.door.dist_sqr(f)>9) { self.attempt=None; }
         self.recent
             .retain(|&(_, t)| s.tick >= t && s.tick - t < 400);
         // Only operate from the threshold, with a brick floor and a clear,
@@ -385,6 +389,7 @@ impl Doors {
                             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                                 && e.pos.distance_sqr(q.center())<49.)) {continue;}
                     if stronghold_visible(s,w,click.down()) {
+                        self.remember(p,iron,click,click);
                         choices.push((false,f.dist_sqr(click),p,click));
                     } else if f.dist_sqr(click)>9 {
                         // A fountain rim may hide the operating tile while
@@ -395,8 +400,8 @@ impl Doors {
                             if f.dist_sqr(side)<4 || !dry(w,side) || !footing(w,side.down())
                                 || !stronghold_visible(s,w,side.down()) {continue;}
                             let eye=side.bottom_center().add(Vec3::new(0.,1.62,0.));
-                            if crate::interact::clear_pick_in_reach(w,eye,p.up(),p.up().center(),6.)
-                                && crate::interact::clear_pick_in_reach(w,eye,click.down(),click.bottom_center().sub(Vec3::new(0.,0.001,0.)),6.) {
+                            if crate::interact::clear_pick_in_reach(w,eye,click.down(),click.bottom_center().sub(Vec3::new(0.,0.001,0.)),6.) {
+                                self.remember(p,iron,side,click);
                                 choices.push((true,f.dist_sqr(side),p,side));
                                 break;
                             }
@@ -617,6 +622,42 @@ mod tests {
         assert_eq!((go.i("x"),go.i("y")),(Some(3),Some(63)));
         assert_eq!(go.b("allowBreak"),Some(false));
         assert_eq!(go.i("maxFall"),Some(1));
+    }
+
+    #[test]
+    fn fountain_witness_reaches_the_operating_tile_after_the_jamb_hides_the_door() {
+        let (mut s,mut w,p)=corridor("oak");
+        for x in -9..=3 {
+            for z in -3..=5 {w.set(p.offset(x,-1,z),"stone_bricks");}
+        }
+        for sign in [-1,1] {
+            for h in 0..=2 {w.set(p.offset(0,h,sign),"stone_bricks");}
+            w.set(p.offset(sign,-1,0),"air");
+            w.set(p.offset(sign,-2,0),"deepslate");
+        }
+        for x in -8..=-4 {w.set(p.offset(x,0,2),"stone_bricks");}
+        s.pos=p.offset(-9,0,4).bottom_center().add(Vec3::new(-0.29,0.,-0.24));
+        let mut d=Doors::default();
+        let stance=p.offset(-2,0,0);
+        assert!(stronghold_visible(&s,&w,p.up()));
+        assert!(!stronghold_visible(&s,&w,stance.down()));
+        let (_,side)=d.approach(&s,&w).unwrap();
+        assert_eq!(side.i("z"),Some(3));
+        s.pos=stance.offset(0,0,3).bottom_center();
+        assert!(!stronghold_visible(&s,&w,p.up()));
+        assert!(Doors::default().revisit(&s,&w).is_none());
+        w.set(p.offset(1,-1,0),"lava");
+        assert!(d.revisit(&s,&w).is_none());
+        w.set(p.offset(1,-1,0),"air");
+        let (tool,args)=d.revisit(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.i("x"),Some(stance.x.into()));
+        assert_eq!(args.i("z"),Some(stance.z.into()));
+        assert_eq!(args.b("allowBreak"),Some(false));
+        assert!(d.revisit(&s,&w).is_none());
+        s.pos=stance.bottom_center();
+        door(&mut w,p,"oak",true);
+        assert!(d.next(&s,&w).is_none());
     }
 
     #[test]

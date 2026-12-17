@@ -2106,6 +2106,7 @@ impl Endgame {
         self.cycle.observe(s, w);
         if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") {
             self.gallery = Default::default();
+            self.doors = Default::default();
         } else if self.sight_corridor && self.roof_edge.is_none() {
             self.gallery.observe(s, w);
         }
@@ -3188,6 +3189,7 @@ impl Endgame {
             // shared search slice before even a four-step return. On the
             // next observation spend that slice on the nearest actual tread.
             let retries = self.gallery.retries(s);
+            if retries > 0 && let Some(step) = self.doors.revisit(s,w) {return Some(step);}
             if retries > 0 && let Some(step) = self.gallery.retrace(s,w,true) {
                 self.visit(f);
                 return Some(step);
@@ -3197,6 +3199,7 @@ impl Endgame {
                 seen.rotate_left(shift);
             }
             if let Some(step) = self.doors.approach(s,w) { return Some(step); }
+            if retries==0 && let Some(step)=self.doors.revisit(s,w){return Some(step);}
         }
         // Keep a few distinct, witnessed floor patches at a fork. Walking
         // around a corner hides the other exits from the next sight scan.
@@ -3232,11 +3235,15 @@ impl Endgame {
                 return Some(step);
             }
         }
-        // No new local exit. Consume each witness once, rechecking the
-        // complete walk. Occluded blocks may veto a route, never supply a
-        // new destination. No partial walk toward an unreachable branch.
+        // Never discard a witnessed branch solely because today's search
+        // ran out of time or the fork is more than one full leg away.
+        // Rotate blocked witnesses behind the other candidates. Arrival
+        // or a changed floor removes the witness, never a partial path.
+        let mut deferred = Vec::new();
         for _ in 0..6 {
-            let Some(q) = self.room_branches.pop() else { break };
+            if self.gallery.limited { break; }
+            let Some(i)=self.room_branches.iter().rposition(|p|p.dist_sqr(f)<=18*18) else {break;};
+            let q=self.room_branches.remove(i);
             if Self::room_cue(w, q) != Some(1) {
                 continue;
             }
@@ -3248,11 +3255,14 @@ impl Endgame {
                     })
                 })
             }) {
+                self.room_branches.splice(0..0,deferred);
                 self.visit(f);
                 self.visit(q);
                 return Some(step);
             }
+            deferred.push(q);
         }
+        self.room_branches.splice(0..0,deferred);
         if self.sight_corridor && self.roof_edge.is_none() {
             if let Some(step) = self.gallery.stair_step(s, w) {
                 return Some(step);
