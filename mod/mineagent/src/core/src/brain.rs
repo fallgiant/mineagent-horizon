@@ -19,6 +19,8 @@ pub(crate) use campaign::bed_craft;
 mod modules;
 mod extra;
 mod work;
+mod overlay;
+pub use overlay::OverlayLine;
 use crate::workshop::Workshop;
 use crate::flight::Flight;
 use crate::agent::goals::Goals;

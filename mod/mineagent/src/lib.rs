@@ -17,7 +17,7 @@ use mineagent_core::brain::Brain;
 use mineagent_core::geom::{BlockPos, Vec3};
 use mineagent_core::snapshot::{Action, ChatLine, Controls, Crosshair, EntityInfo, InvOp, Item, MenuView, RecipeInfo, Snapshot};
 use mineagent_core::Json;
-use mod_api::{BlockState, ClientChatReceivedEvent, ClientHost, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, ItemStack, LevelRef, MenuClick, MouseButton, ServerboundPlayPacket, SwapWith};
+use mod_api::{BlockState, ClientChatReceivedEvent, ClientHost, ClientPacketEvent, ClientTickPreEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext, KeyRegistration, Registrar, RegistrationContext, Identifier, ItemStack, LevelRef, MenuClick, MouseButton, ServerboundPlayPacket, SwapWith};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -184,6 +184,45 @@ struct Request {
 #[derive(Default)]
 struct Mod {
     state: Mutex<Option<State>>,
+    overlay: Mutex<Overlay>,
+}
+
+/// The in-game debug overlay: toggled with the `debug_overlay` key mapping (F8 by default,
+/// rebindable under Options > Controls > MineAgent) or the `mineagent.debug_overlay` socket tool.
+/// Lines are rebuilt on the game thread every few ticks and only drawn in `gui_render_post`.
+#[derive(Default)]
+struct Overlay {
+    enabled: bool,
+    /// (label, text, colour) rows.
+    lines: Vec<(String, String, u32)>,
+    ticks: u64,
+    /// Diagnostics: bound-key presses heard and toggles made.
+    presses: u64,
+}
+
+const MOD_ID: &str = "mineagent";
+const OVERLAY_KEY: &str = "debug_overlay";
+
+fn overlay_rows(st: &State, s: &Snapshot) -> Vec<(String, String, u32)> {
+    let mut rows: Vec<(String, String, u32)> = st
+        .brain
+        .overlay_lines(s, 5)
+        .into_iter()
+        .map(|l| {
+            let colour = match l.label {
+                "bot" => 0xFF55FFFF,
+                "campaign" | "mission" | "goal" | "job" => 0xFFFFFF55,
+                "combat" | "reflex" => 0xFFFF5555,
+                "trace" => 0xFFAAAAAA,
+                _ => 0xFFFFFFFF,
+            };
+            (l.label.to_string(), l.text, colour)
+        })
+        .collect();
+    let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| k.trim_start_matches("key.")).collect();
+    let insert_at = rows.iter().position(|r| r.0 == "trace").unwrap_or(rows.len());
+    rows.insert(insert_at, ("keys".into(), if held.is_empty() { "-".into() } else { held.join(" ") }, 0xFFFFFFFF));
+    rows
 }
 
 struct State {
@@ -357,6 +396,24 @@ impl State {
             last: None,
         })
     }
+}
+
+/// `text` cut with an ellipsis to fit `max` GUI pixels.
+fn fit_text(width: impl Fn(&str) -> f32, text: &str, max: f32) -> String {
+    if width(text) <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.to_string();
+    while !out.is_empty() && width(&out) + 6.0 > max {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+/// The overlay's current binding as Controls names it (`key.keyboard.f8`).
+fn host_key_name(host: &dyn ClientHost) -> String {
+    host.mod_key(MOD_ID, OVERLAY_KEY).map(|(k, _)| k).unwrap_or_else(|| "unbound".into())
 }
 
 fn game_dir() -> PathBuf {
@@ -1080,6 +1137,79 @@ impl Mod {
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        r.register_key_mapping(
+            KeyRegistration::new(OVERLAY_KEY, "key.keyboard.f8")
+                .label("MineAgent debug overlay")
+                .category("MineAgent")
+                .context(KeyConflictContext::InGame),
+        );
+    }
+
+    fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut mod_api::RegisterClientCommandsEvent<'_>) {
+        event.commands.push(mod_api::Command::new("mineagent-overlay"));
+    }
+
+    /// `/mineagent-overlay` toggles the debug overlay from chat, for keyboards where F8 is taken.
+    fn command(&self, _: &mut dyn ClientHost, event: &mut mod_api::CommandEvent<'_>) -> Flow {
+        if event.command.trim() != "mineagent-overlay" {
+            return Flow::Continue;
+        }
+        if let Ok(mut o) = self.overlay.lock() {
+            o.enabled = !o.enabled;
+            o.ticks = 0;
+        }
+        Flow::Cancel
+    }
+
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut mod_api::InputKeyEvent<'_>) {
+        if event.action != mod_api::KeyAction::Press || !host.playing() {
+            return;
+        }
+        let Some((bound, modifiers)) = host.mod_key(MOD_ID, OVERLAY_KEY) else { return };
+        let want = modifiers.bits;
+        if event.key != bound || event.modifiers & want != want {
+            return;
+        }
+        if let Ok(mut o) = self.overlay.lock() {
+            o.presses += 1;
+            o.enabled = !o.enabled;
+            o.ticks = 0;
+        }
+    }
+
+    fn gui_render_post(&self, _host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+        if event.gui_hidden {
+            return;
+        }
+        let Ok(o) = self.overlay.lock() else { return };
+        if !o.enabled || o.lines.is_empty() {
+            return;
+        }
+        let [w, h] = event.batch.size();
+        // Right edge, below where F3's right-hand column ends, clear of the crosshair.
+        let max_w = (w * 0.42).max(160.0);
+        let label_w = o.lines.iter().map(|(l, _, _)| event.batch.text_width(l)).fold(0.0_f32, f32::max) + 4.0;
+        let rows: Vec<(String, String, u32)> = o
+            .lines
+            .iter()
+            .map(|(l, t, c)| (l.clone(), fit_text(|x| event.batch.text_width(x), t, max_w - label_w), *c))
+            .collect();
+        let text_w = rows.iter().map(|(_, t, _)| event.batch.text_width(t)).fold(0.0_f32, f32::max);
+        let panel_w = label_w + text_w + 8.0;
+        let line_h = 10.0;
+        let x0 = (w - panel_w - 4.0).max(0.0);
+        let y0 = (h * 0.36).round();
+        let draw = &mut event.batch;
+        draw.fill([x0, y0, panel_w, rows.len() as f32 * line_h + 14.0], 0xA0000000);
+        draw.text("MineAgent debug", [x0 + 4.0, y0 + 3.0], 0xFF55FF55, true);
+        for (i, (label, text, colour)) in rows.iter().enumerate() {
+            let y = y0 + 14.0 + i as f32 * line_h;
+            draw.text(label, [x0 + 4.0, y], 0xFFFFAA00, true);
+            draw.text(text, [x0 + 4.0 + label_w, y], *colour, true);
+        }
+    }
+
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut mod_api::ClientDisconnectingEvent) {
         self.with_state(|st| {
             let _ = feed::course("stop");
@@ -1093,9 +1223,22 @@ impl Hooks for Mod {
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        // The toggle itself happens in `input_key`, which hears the window's and the control
+        // socket's keys alike; drain the mapping's clicks so none pile up.
+        while host.consume_click(MOD_ID, OVERLAY_KEY) {}
         self.with_state(|st| {
             let prior_epoch = st.recipe_epoch;
             let s = snapshot(st, host);
+            if let Ok(mut o) = self.overlay.lock() {
+                if o.enabled {
+                    if o.ticks % 5 == 0 {
+                        o.lines = overlay_rows(st, &s);
+                    }
+                    o.ticks += 1;
+                } else if !o.lines.is_empty() {
+                    o.lines.clear();
+                }
+            }
             if !s.in_world || prior_epoch != st.recipe_epoch {
                 let _ = feed::course("stop");
             }
@@ -1107,6 +1250,19 @@ impl Hooks for Mod {
                     st.brain.on_chat(&line, &world);
                 }
                 while let Ok(req) = st.requests.try_recv() {
+                    if req.tool == "mineagent.debug_overlay" {
+                        // {"enabled": true|false} sets it; no argument toggles. Returns the rows shown.
+                        let r = match self.overlay.lock() {
+                            Ok(mut o) => {
+                                o.enabled = req.args.b("enabled").unwrap_or(!o.enabled);
+                                o.ticks = 0;
+                                Json::obj().with("enabled", o.enabled).with("key", host_key_name(world.host)).with("keyPresses", o.presses)
+                            }
+                            Err(_) => Json::obj().with("error", "overlay_unavailable"),
+                        };
+                        let _ = req.reply.send(r);
+                        continue;
+                    }
                     let mut r = st.brain.call(&req.tool, &req.args, &s, &world);
                     if matches!(req.tool.as_str(),"agent.stop"|"agent.campaign_cancel"|"agent.mission_cancel") || req.tool=="agent.job_cancel" && r.s("state")==Some("cancelled") {
                         st.inv_queue.clear();
