@@ -120,7 +120,19 @@ fn candidate(
     level: bool,
     route: Route,
 ) -> Option<(bool, Move)> {
-    let to = from.offset(dx, if level { 0 } else { -1 }, dz);
+    tread(s, w, from, (dx, dz), i32::from(!level), route)
+}
+
+fn tread(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    from: BlockPos,
+    (dx, dz): (i32, i32),
+    drop: i32,
+    route: Route,
+) -> Option<(bool, Move)> {
+    let level = drop == 0;
+    let to = from.offset(dx, -drop, dz);
     let floor = to.down();
     let b = w.block(floor)?;
     if !dry(&b) || !b.full() || !b.standable() {
@@ -155,8 +167,14 @@ fn candidate(
     {
         return None;
     }
-    let column = [to.up().up(), to.up(), to];
-    let swept = if level { &column[1..] } else { &column[..] };
+    let column = [
+        to.offset(0, 4, 0),
+        to.offset(0, 3, 0),
+        to.up().up(),
+        to.up(),
+        to,
+    ];
+    let swept = &column[3 - drop as usize..];
     if s.entities.iter().any(|e| {
         e.alive
             && ((e.hostile || e.targeting_me || e.fuse_lit)
@@ -168,7 +186,12 @@ fn candidate(
     let ticks = |b: &BlockInfo| inventory::route_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &ticks);
     ctx.allow_water = false;
-    let mut cost = cost::WALK_ONE_BLOCK + if level { 0. } else { cost::fall_ticks(1.) };
+    let mut cost = cost::WALK_ONE_BLOCK
+        + if level {
+            0.
+        } else {
+            cost::fall_ticks(drop as f64)
+        };
     let mut breaks = Vec::new();
     let eye = if from == s.feet() {
         s.eye()
@@ -221,6 +244,8 @@ fn candidate(
             to,
             kind: if level {
                 MoveKind::Traverse
+            } else if drop > 1 {
+                MoveKind::Fall
             } else {
                 MoveKind::Descend
             },
@@ -382,7 +407,54 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
             }
         }
     }
-    None
+    bank_exit(s, w, start, heels)
+}
+
+// A harvested trunk can leave the player on a hollow leaf shelf above
+// shallow water. Look one open tread ahead for a dry bank. Dispatch only
+// the approach, then price and ray-check the cuts from the actual stance.
+fn bank_exit(s: &Snapshot, w: &dyn BlockView, start: BlockPos, heels: Aabb) -> Option<Move> {
+    if s.health < 14. || s.food < 12 || s.hurt_time > 0 || s.damage_taken > 0. {
+        return None;
+    }
+    let supported =
+        |p, cuts: &[BlockPos]| w.block(p).is_some_and(|b| branch(&b)) || anchored(w, p, cuts);
+    if !supported(start.down(), &[]) {
+        return None;
+    }
+    let drop_at = |at: BlockPos| {
+        SIDES
+            .into_iter()
+            .filter_map(|(x, z)| {
+                for drop in 2..=3 {
+                    let Some((_, m)) = tread(s, w, at, (x, z), drop, Route::Shore) else {
+                        continue;
+                    };
+                    let beyond = m.to.offset(x, 0, z);
+                    if m.breaks.len() <= 3
+                        && !m.breaks.iter().any(|&p| heels.intersects(&Aabb::block(p)))
+                        && supported(at.down(), &m.breaks)
+                        && w.block(beyond.down()).is_some_and(|b| soil(&b))
+                        && [beyond, beyond.up()]
+                            .into_iter()
+                            .all(|p| w.block(p).is_some_and(|b| pass(&b)))
+                    {
+                        return Some(m);
+                    }
+                }
+                None
+            })
+            .min_by_key(|m| (m.breaks.len(), at.y - m.to.y))
+    };
+    drop_at(start).or_else(|| {
+        SIDES.into_iter().find_map(|dir| {
+            let (_, m) = candidate(s, w, start, dir, true, Route::Trunk)?;
+            if !m.breaks.is_empty() || drop_at(m.to).is_none() {
+                return None;
+            }
+            Some(m)
+        })
+    })
 }
 
 fn upright_spruce(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -576,6 +648,94 @@ mod tests {
     const NEEDLE: &str = "spruce_leaves[distance=1,persistent=false,waterlogged=false]";
 
     const DECAY: &str = "minecraft:spruce_leaves[distance=7,persistent=false,waterlogged=false]";
+
+    // Swamp oak with the trunk harvested one cell below the only
+    // remaining crown anchor. The first open shoulder is above water.
+    fn swamp(dx: i32, dz: i32) -> (Snapshot, GridWorld, BlockPos, BlockPos) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 66., 0.5));
+        let s = sim.snapshot();
+        let w = &mut sim.world;
+        w.ground = 61;
+        let at = |n, h, side| s.feet().offset(dx * n - dz * side, h, dz * n + dx * side);
+        for x in -3..=4 {
+            for z in -3..=3 {
+                w.set(at(x, -4, z), "water");
+            }
+        }
+        for d in [-1, -3, -4] {
+            w.set(at(0, d, -1), "oak_log[axis=y]");
+        }
+        for i in 0..=2 {
+            w.set(
+                at(i, -1, 0),
+                &format!(
+                    "oak_leaves[distance={},persistent=false,waterlogged=false]",
+                    i + 1
+                ),
+            );
+        }
+        for i in 0..=1 {
+            w.set(
+                at(2, i, 0),
+                &format!(
+                    "oak_leaves[distance={},persistent=false,waterlogged=false]",
+                    i + 4
+                ),
+            );
+        }
+        w.set(at(2, -4, 0), "grass_block");
+        w.set(at(3, -4, 0), "grass_block");
+        w.set(at(3, -3, 0), "short_grass");
+        w.set(at(3, 0, 0), "vine[west=true]");
+        let shoulder = at(1, 0, 0);
+        let landing = at(2, -3, 0);
+        (s, sim.world, shoulder, landing)
+    }
+
+    #[test]
+    fn harvested_swamp_oak_reaches_a_dry_bank_without_tools() {
+        for (dx, dz) in SIDES {
+            let (mut s, w, shoulder, landing) = swamp(dx, dz);
+            assert!(s.inventory.iter().all(Option::is_none));
+            let step = trunk_step(&s, &w, &["oak_log"]).unwrap();
+            assert!(step.kind == MoveKind::Traverse && step.breaks.is_empty());
+            assert_eq!(step.to, shoulder);
+            s.pos = shoulder.bottom_center();
+            let m = trunk_step(&s, &w, &["oak_log"]).unwrap();
+            assert_eq!(m.kind, MoveKind::Fall);
+            assert_eq!(m.to, landing);
+            assert_eq!(m.breaks, [4, 3, 2].map(|h| landing.offset(0, h, 0)));
+            assert!(m.place.is_none() && !m.sprint);
+        }
+    }
+
+    #[test]
+    fn swamp_approach_and_actual_drop_require_a_safe_exit() {
+        let (s, w, shoulder, landing) = swamp(1, 0);
+        for (p, id) in [
+            (landing.down(), "water"),
+            (landing.offset(1, -1, 0), "air"),
+            (landing.up(), "vine"),
+            (
+                landing.offset(0, 2, 0),
+                "oak_leaves[distance=3,persistent=true,waterlogged=false]",
+            ),
+            (landing.offset(0, 3, 1), "lava"),
+            (landing.offset(0, 5, 0), "gravel"),
+            (shoulder.down(), "air"),
+        ] {
+            let mut world = w.clone();
+            world.set(p, id);
+            for at in [s.feet(), shoulder] {
+                let mut player = s.clone();
+                player.pos = at.bottom_center();
+                assert!(
+                    trunk_step(&player, &world, &["oak_log"]).is_none(),
+                    "{id} at {at:?}"
+                );
+            }
+        }
+    }
 
     fn stump(direction: i32) -> (Snapshot, GridWorld) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.574, 64., 0.69999));
