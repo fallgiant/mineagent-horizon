@@ -3489,6 +3489,11 @@ impl Brain {
             strategy = action;
             if blind_descent && action == "stone_stair" && fresh_scout && c.stationary_surveys < 2
                 && c.ore_mouth.is_none()
+                // Refilling a shaft does not make the aquifer underneath
+                // it a fresh target. Keep the angled survey for nearby
+                // columns until the next probe clears the old footprint.
+                && !c.ore_surveys.iter().any(|p| p.y + 3 <= origin.y
+                    && horizontal_dist_sqr(*p,origin) <= 25)
                 && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
                 && let Goal::Block(end) = goal
                 && let Some(moves) = vertical::down(s, w, end,
@@ -3787,8 +3792,14 @@ impl Brain {
             },
         );
         if allow_break && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
-            && ids.contains(&"diamond_ore")
-            && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "descend_in_segments")
+            && (ids.contains(&"diamond_ore")
+                && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "descend_in_segments")
+                // Preserve the last iron pick on the return for handles.
+                // Replacing it would require another iron and fuel trip.
+                || matches!(strategy, "shaft_up" | "cut_return_step")
+                    && ids.iter().any(|id|id.ends_with("_log") || id.ends_with("_stem"))
+                    && s.count("iron_ingot")<3 && s.count("iron_pickaxe")==1
+                    && s.count("stone_pickaxe")>0 && s.count("diamond_pickaxe")==0)
         {
             self.nav.mark_diamond_survey();
         }
@@ -8883,6 +8894,23 @@ mod tests {
             assert_eq!(b.nav.moves[0].to,side);
             assert!(b.nav.moves[0].breaks.is_empty() && b.nav.moves[0].place.is_none());
             assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+        }
+    }
+
+    #[test]
+    fn withdrawing_from_a_spent_shaft_keeps_adjacent_stairs_instead_of_redigging() {
+        for delta in [1,4,10] {
+            let (mut b,mut s,w)=fixture();
+            s.inventory[0]=Some(Item::new("iron_pickaxe",1));
+            s.inventory[1]=Some(Item::new("cobblestone",24));
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.ore_surveys.push(s.feet().offset(delta,-5,0));
+            c.last=Json::obj();
+            let next=Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]);
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy"),Some(if delta<=5 {"stone_stair"} else {"shaft_down"}),"{}",c.last);
         }
     }
 
