@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+Series 18 on `dd0d950ea750` failed. The runner died once, rebuilt its equipment and crafted a diamond pick at 3,550.54 seconds. After ascending from Y−16 it stopped on a riverbank, reporting no dry route for over 191 seconds and 71 more attempts. I stopped the test at 3,902 seconds. The [supplied bank replay](results/dec17/diamond_shore1.jsonl) on `6c0036cea237` cleared 10.1 blocks in 80 ticks via the normal survey route. It did not reproduce the search history. The [dense grass test](results/dec17/grass_stair1.jsonl) verified plant removal, a four-block descent and one cobblestone pickup in 349 ticks.
+
+On the [dry shaft replay](results/dec17/post_shaft4.jsonl), the same build descended 38 levels in 2,481 ticks, cooled eight observed lava sources and recovered water. The server verified the open return stair. The [wet variant](results/dec17/post_shaft3.jsonl) refused the deep probe and gained one block on a confirmed cobblestone pillar. Neither supplied trial required mining the entire pool or entering the Nether.
+
 The [meal interruption](results/dec17/meal_guard2.jsonl) on `d2c7510e3be1` recorded food use at tick 6, a skeleton drawing at tick 26, release at 27 and active shield at 32 relative to the start of observation. The server confirmed shield absorption, no damage and a single food use. The same meal job resumed at tick 178 and ended at 20 hunger. This was a supplied scenario against a skeleton.
 
 The [emergency night shelter](results/dec17/night_cover3.jsonl) on `d2c7510e3be1` began with 10.2 health, two wool and insufficient food for healing. The runner centered itself, dug three blocks down, spent 1,698 ticks sealed inside and returned to surface level after dawn without taking damage. The supplied scenario did not contain attacking mobs.
