@@ -16,6 +16,16 @@ const PEARL: &str = "ender_pearl";
 pub(crate) struct Barter {
     session: Option<Session>,
     retry_after: u64,
+    last_market: Option<Market>,
+}
+
+struct Market {
+    stance: BlockPos,
+    trader: String,
+    paid_at: u64,
+    previous: Option<BlockPos>,
+    via: Option<BlockPos>,
+    legs: u8,
 }
 
 struct Session {
@@ -31,6 +41,7 @@ struct Session {
 }
 
 struct Offer {
+    stance: BlockPos,
     merchant: Vec3,
     sent: u64,
     gold: u32,
@@ -357,6 +368,50 @@ impl Barter {
         self.session.is_some()
     }
 
+    // The usual frontier avoids already visited terrain. After replenishing
+    // an empty wallet, revisit a *paid* offer stance instead. Never target an
+    // unseen entity or bypass the current sight and interaction checks.
+    fn revisit(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let mut market = self.last_market.take()?;
+        let distance = market.stance.dist_sqr(s.feet());
+        if !(9..=64 * 64).contains(&distance)
+            || s.tick.checked_sub(market.paid_at)? > 2400
+            || market.legs >= 4
+            || market
+                .previous
+                .is_some_and(|prev| prev.dist_sqr(s.feet()) < 4)
+            || !safe(w, market.stance)
+            || !safe(w, s.feet())
+        {
+            return None;
+        }
+        let actor = s.entities.iter().find(|e| e.uuid == market.trader)?;
+        if !candidate(s, w, actor)
+            || actor.pos.distance(market.stance.bottom_center()) > 16.
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && e.id != actor.id
+                    && (e.hostile || e.is_player || e.targeting_me)
+                    && (e.pos.distance(s.pos) < 16.
+                        || e.pos.distance(market.stance.bottom_center()) < 16.)
+            })
+        {
+            return None;
+        }
+        // Prefer a known bend when a long return would cut straight
+        // across intervening lava. Bound this to one route search per call.
+        let target = market
+            .via
+            .take()
+            .filter(|p| distance > 18 * 18 && p.dist_sqr(s.feet()) + 16 < distance && safe(w, *p))
+            .unwrap_or(market.stance);
+        let step = crate::endgame::outbound_leg(s, w, target)?;
+        market.previous = Some(s.feet());
+        market.legs += 1;
+        self.last_market = Some(market);
+        Some(step)
+    }
+
     pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
         let old = self.session.take();
         if old.is_some() {
@@ -387,14 +442,26 @@ impl Barter {
         let mut session = if let Some(session) = old {
             session
         } else {
-            if s.tick < self.retry_after || !room(s) || s.count(GOLD) == 0 {
+            if s.count(GOLD) == 0 {
+                if let Some(market) = self.last_market.as_mut()
+                    && (9 * 9..=18 * 18).contains(&s.feet().dist_sqr(market.stance))
+                    && safe(w, s.feet())
+                {
+                    market.via = Some(s.feet());
+                }
+                return None;
+            }
+            if s.tick < self.retry_after || !room(s) {
                 return None;
             }
             let required = u32::try_from(plan.i("required").unwrap_or(14)).ok()?;
             if s.count(PEARL) >= required {
                 return None;
             }
-            let e = s.entities.iter().find(|e| reachable(s, w, e))?;
+            let Some(e) = s.entities.iter().find(|e| reachable(s, w, e)) else {
+                return self.revisit(s, w);
+            };
+            self.last_market = None;
             Session {
                 id: e.id,
                 uuid: e.uuid.clone(),
@@ -420,6 +487,22 @@ impl Barter {
         // the adult, identity and threat checks. No new offer from that state.
         if e.uuid != session.uuid || !candidate(s, w, e) {
             return None;
+        }
+        if let Some(o) = &session.offer
+            && o.gold == 1
+            && s.count(GOLD) == 0
+            && o.accepted.is_none()
+            && s.tick.saturating_sub(o.sent) < 32
+            && !e.uuid.is_empty()
+        {
+            self.last_market = Some(Market {
+                stance: o.stance,
+                trader: e.uuid.clone(),
+                paid_at: s.tick,
+                previous: None,
+                via: None,
+                legs: 0,
+            });
         }
         let step = session.advance(s, w, e)?;
         self.session = Some(session);
@@ -546,6 +629,7 @@ impl Session {
         }
         self.spent += 1;
         self.offer = Some(Offer {
+            stance: s.feet(),
             merchant: e.pos,
             sent: s.tick,
             gold,
@@ -596,6 +680,71 @@ mod tests {
         });
         s.crosshair = Some(Crosshair::Entity { id: 7 });
         (s, w, Json::obj().with("required", 2))
+    }
+
+    fn resupplied() -> (Snapshot, GridWorld, Json, Barter) {
+        let (mut s, w, plan) = scene();
+        let mut b = Barter::default();
+        s.inventory[0] = Some(Item::new(GOLD, 1));
+        assert_eq!(
+            b.next(&s, &w, &plan).unwrap().0,
+            "player.interact_crosshair"
+        );
+        s.tick += 5;
+        s.inventory[0] = None;
+        assert_eq!(b.next(&s, &w, &plan).unwrap().0, "game.get_state");
+        s.tick += 130;
+        s.inventory[1] = Some(Item::new("quartz", 8));
+        assert!(b.next(&s, &w, &plan).is_none());
+        s.pos = Vec3::new(0.5, 64., 34.5);
+        s.tick += 650;
+        assert!(b.next(&s, &w, &plan).is_none());
+        s.inventory[0] = Some(Item::new(GOLD, 1));
+        (s, w, plan, b)
+    }
+
+    #[test]
+    fn new_gold_reopens_a_validated_route_to_the_last_real_trade() {
+        let (mut s, w, p, mut b) = resupplied();
+        let (tool, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert_eq!(args.i("z"), Some(16));
+        s.pos.z = 16.5;
+        assert_eq!(b.next(&s, &w, &p).unwrap().1.i("z"), Some(0));
+        assert!(b.next(&s, &w, &p).is_none());
+        assert!(b.last_market.is_none());
+    }
+
+    #[test]
+    fn recheck_a_known_bend_when_returning_with_fresh_gold() {
+        let (mut s, w, p, mut b) = resupplied();
+        s.inventory[0] = None;
+        s.pos = Vec3::new(2.5, 64., 16.5);
+        assert!(b.next(&s, &w, &p).is_none());
+        s.pos = Vec3::new(2.5, 64., 31.5);
+        s.inventory[0] = Some(Item::new(GOLD, 1));
+        let (_, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(args.i("x"), Some(2));
+        assert_eq!(args.i("z"), Some(16));
+        assert!(b.last_market.as_ref().unwrap().via.is_none());
+    }
+
+    #[test]
+    fn refuse_a_stale_blocked_or_unconfirmed_market() {
+        for change in 0..5 {
+            let (mut s, mut w, p, mut b) = resupplied();
+            match change {
+                0 => s.entities[0].targeting_me = true,
+                1 => s.entities.clear(),
+                2 => s.tick += 2500,
+                3 => w.set(BlockPos::new(0, 63, 0), "lava"),
+                _ => s.entities[0].uuid = "other".into(),
+            }
+            assert!(b.next(&s, &w, &p).is_none());
+            assert!(b.last_market.is_none());
+        }
     }
 
     #[test]

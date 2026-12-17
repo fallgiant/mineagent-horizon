@@ -266,7 +266,7 @@ fn protected_deck(w: &dyn BlockView, p: BlockPos) -> bool {
             == 3
 }
 
-pub(super) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+pub(crate) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     checked_leg(s, w, p, false, |route| {
         let Some(dest) = route.moves.iter().take(18).last().map(|m| m.to) else {
             return false;

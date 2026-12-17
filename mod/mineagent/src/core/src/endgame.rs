@@ -4,6 +4,7 @@ mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
+pub(crate) use fortress::outbound_leg;
 mod food_return;
 pub(crate) mod ocean;
 mod triangulation;
