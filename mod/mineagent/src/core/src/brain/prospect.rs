@@ -417,9 +417,24 @@ fn iron_corner(
                     // Two blocks per level step, one landing cut, one ore,
                     // and the three ordinary reserved tool uses.
                     if remaining < (2*(i+j)+5) as u32
-                        || recent.iter().any(|&p|p!=f && p.dist_sqr(ore)<=36)
+                        || recent.iter().any(|&p| p != f && p != last && p.dist_sqr(ore) <= 36)
                         || !mineable(ore)
-                        || !(1..=i).all(|n| tread(f.offset(dx*n,0,dz*n)))
+                    { continue; }
+                    // A short level approach can expose the far half of a
+                    // cluster. The near face is cheaper than tunnelling all
+                    // the way past it. Require newly observed backing ore,
+                    // continued forward progress and a one-step side lip.
+                    if last.dist_sqr(ore) <= 36 {
+                        let backing = ore.offset(dx,0,dz);
+                        if j != 2 || (f.x-last.x)*dx + (f.z-last.z)*dz <= 0
+                            || f.dist_sqr(backing) > 36
+                            || recent.iter().any(|&p| p != f && p.dist_sqr(backing) <= 36)
+                            || !iron(backing) || cave_exposure(s,w,ore)
+                            || (1..=i).map(|n| f.offset(dx*n,0,dz*n)).chain([at(1)]).any(|p|
+                                cave_exposure(s,w,p) || recent.iter().any(|v| v.down()==p || v.down()==p.up()))
+                        { continue; }
+                    }
+                    if !(1..=i).all(|n| tread(f.offset(dx*n,0,dz*n)))
                         || !(1..j).all(|n| tread(at(n)))
                         || !clear(at(j-1).down()) || !footing(w,at(j-1).down().down())
                     { continue; }
@@ -1138,6 +1153,48 @@ mod tests {
             let next=plan.get("next").unwrap();
             assert_eq!(next.s("tool"),Some("baritone.mine"),"{plan}");
             assert!(vein.iter().any(|p| next.get("observedAt")==Some(&Json::from(p.arr()))));
+        }
+    }
+
+    #[test]
+    fn newly_exposed_backing_iron_allows_a_shorter_turn_after_a_level_survey() {
+        for (dx,dz) in AXES {
+            let mut sim=miner();
+            sim.pos.y=62.;
+            let mut s=sim.snapshot();
+            let f=s.feet();
+            let at=|i:i32,y:i32,j:i32|f.offset(dx*i+dz*j,y,dz*i-dx*j);
+            let last=at(-2,0,0);
+            for i in -2..=0 {
+                for y in 0..=1 {sim.world.set(at(i,y,0),"air");}
+            }
+            let face=at(3,-1,2);
+            let backing=at(4,-1,2);
+            assert!(last.dist_sqr(face)<=36 && last.dist_sqr(backing)>36);
+            for p in [face,backing,at(3,-1,3),at(4,-1,3)] {sim.world.set(p,"iron_ore");}
+            let cost=|b:&crate::blocks::BlockInfo|inventory::best_break_ticks(&s,b);
+            let check=|w:&GridWorld,h:&[BlockPos],uses| {
+                let mut ctx=PathContext::new(w,&cost);
+                ctx.allow_water=false;
+                iron_corner(&s,&ctx,IRON,h,uses)
+            };
+            let history=[last,f];
+            assert_eq!(check(&sim.world,&history,15),Some(at(3,0,0)));
+            assert_eq!(check(&sim.world,&history,14),None);
+            assert_eq!(check(&sim.world,&[at(1,0,1),last,f],15),None);
+            for (p,id) in [(backing,"stone"),(at(3,0,1),"water"),(at(2,1,0),"gravel")] {
+                let mut changed=sim.world.clone();
+                changed.set(p,id);
+                assert_eq!(check(&changed,&history,15),None,"{p:?} {id}");
+            }
+            for i in 1..=3 {
+                for y in 0..=1 {sim.world.set(at(i,y,0),"air");}
+            }
+            s.pos=at(3,0,0).bottom_center();
+            let args=Json::obj().with("goal","resource").with("item","raw_iron")
+                .with("pinnedGather",true).with("allowBreak",true);
+            let plan=crate::progression::plan(&s,&sim.world,&EventStore::new("qa".into()),&args);
+            assert_eq!(plan.get("next").and_then(|n|n.s("tool")),Some("baritone.mine"),"{plan}");
         }
     }
 
