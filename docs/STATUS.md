@@ -17,6 +17,14 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
+## December 18 checkpoint results
+
+These trials used supplied items or resumed worlds. None counts toward the fresh streak.
+
+* In the [return and triangulation trial](results/dec17/return-eye-v142.jsonl), the bot crossed back from the Nether in 7.60 seconds, crafted 14 eyes and kept 12 after two throws. It committed to the target at 42.55 seconds. After cancellation the independent location check matched both horizontal coordinates exactly. The trial ended before travel to the stronghold.
+* In the [supplied dragon trial](results/dragon/v140-supplied-win-gap.jsonl), the bot reached credits in 118.41 seconds. A gap in observations prevents certification of the cycle timing.
+* The first replay of world 35 climbed out through sandstone by 99.81 seconds. The subsequent surface search still encountered repeated route failures.
+
 ## December 17 fresh survival trials
 
 No three-win streak has been verified. The table uses first observed inventory and dimension events in seconds since launch. A dash means the item or dimension was never recorded.
