@@ -125,6 +125,9 @@ pub(super) struct Trail {
     last_fork: Option<usize>,
     fork_turns: usize,
     open_exits: Vec<BlockPos>,
+    repeated: std::collections::VecDeque<BlockPos>,
+    loop_exits: usize,
+    loop_checked: bool,
 }
 
 impl Trail {
@@ -134,6 +137,7 @@ impl Trail {
     pub(super) fn mark(&mut self, at: BlockPos) {
         if self.surveyed.len() < HISTORY_LIMIT && !self.surveyed.contains(&at) {
             self.surveyed.push(at);
+            self.repeated.clear();
             // Credit a region only on physical survey. Neither button
             // retries nor walking the same corridor can renew the budget.
             if self.regions.len() < REGION_LIMIT
@@ -142,6 +146,76 @@ impl Trail {
                 self.regions.push(at);
             }
         }
+        // Ignore in-place look, click and wait actions. A new survey clears
+        // the window even when it did not earn another region credit.
+        if self.repeated.back() != Some(&at) {
+            if self.repeated.len() >= 6 {
+                self.repeated.pop_front();
+            }
+            self.repeated.push_back(at);
+            self.loop_checked = false;
+        }
+    }
+
+    // At a blind threshold a successful return can be followed by a
+    // one-tread retry that re-arms the very same door from the other side.
+    // Require a compact circuit with two recurring stations. A single
+    // out-and-back, an ordinary retrace or a turn in place does not count.
+    pub(super) fn break_loop(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        branches: &mut Vec<BlockPos>,
+        survey: usize,
+    ) -> Option<Step> {
+        let f = s.feet();
+        if self.loop_checked
+            || self.repeated.len() < 6
+            || self.repeated.back() != Some(&f)
+            || self.repeated.iter().any(|p| p.dist_sqr(f) > 36)
+            || self.returning.is_some()
+            || self.floors.last() != Some(&f)
+        {
+            return None;
+        }
+        let repeats = |p: &BlockPos| self.repeated.iter().filter(|q| *q == p).count() >= 2;
+        if !repeats(&f) || !self.repeated.iter().any(|p| *p != f && repeats(p)) {
+            return None;
+        }
+
+        // Never consume another planning slice while the normal retry
+        // is waiting on the same tile, including the blind side.
+        self.loop_checked = true;
+        // Spend at most one path attempt on an unwalked witness. A failed
+        // approach rotates behind the other exits as for a normal fork.
+        if let Some((i, _)) = branches.iter().enumerate().find(|&(_, &q)| {
+            f.dist_sqr(q) <= 18 * 18
+                && !self.walked_near(w, q)
+                && !self.known(w, q)
+                && self.repeated.iter().all(|p| p.dist_sqr(q) >= 9)
+        }) && let Some((tool, args)) = self.try_fork(s, w, branches, i, survey) {
+            self.repeated.clear();
+            self.loop_exits += 1;
+            self.failed = None;
+            return Some((tool, args.with("galleryLoopExit", true)));
+        }
+
+        // From the reachable side of the threshold, rejoin an older
+        // witnessed aisle outside the loop. Use the ordinary complete,
+        // dry branch check, which also rejects a fading iron door pulse.
+        let q = self.floors.iter().rev().take(12).rev().copied().find(|&q| {
+            f.dist_sqr(q) <= 16 * 16
+                && self.repeated.iter().all(|p| p.dist_sqr(q) >= 16)
+                && Endgame::room_cue(w, q) == Some(1)
+        })?;
+        let (tool, args) = branch_leg(s, w, q)?;
+        self.repeated.clear();
+        self.loop_exits += 1;
+        self.failed = None;
+        self.short_origin = None;
+        self.last_short = None;
+        self.returning = Some((q, s.tick));
+        Some((tool, args.with("galleryReturn", true).with("galleryLoopExit", true)))
     }
     // Wide, branching structures spend multiple handoffs looking, opening
     // and passing each door. Fund at most four more per new six-block
@@ -281,6 +355,7 @@ impl Trail {
         Json::obj()
             .with("treads", self.floors.len())
             .with("forkTurns", self.fork_turns)
+            .with("loopExits", self.loop_exits)
             .with("openExits", self.open_exits.len())
             .with("surveyed", self.surveyed.len())
             .with("regions", self.regions.len())
@@ -1128,6 +1203,81 @@ mod tests {
             assert!(!nearby(&w, old, side));
             assert!(!nearby(&w, side, old));
             assert!(trail.known(&w, old) && trail.walked_near(&w, old));
+        }
+    }
+
+    #[test]
+    fn repeated_threshold_chooses_a_witnessed_fork_or_an_older_dry_aisle() {
+        let at = BlockPos::new(0, 64, 0);
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let p = |i| at.offset(dx * i, 0, dz * i);
+            for case in ["fork", "back", "wet", "new", "first", "clicks"] {
+                let s = Snapshot {
+                    pos: at.bottom_center(),
+                    on_ground: true,
+                    ..Default::default()
+                };
+                let mut w = GridWorld::flat();
+                let mut trail = Trail::default();
+                for i in -8..=3 {
+                    w.set(p(i).down(), "stone_bricks");
+                    if i <= 0 {
+                        trail.floors.push(p(i));
+                        trail.walked.push_back(p(i));
+                    }
+                    trail.mark(p(i));
+                }
+                let fork = at.offset(-5 * dz, 0, 5 * dx);
+                w.set(fork.down(), "mossy_stone_bricks");
+                let mut branches = vec![fork];
+                // Alternating threshold and alignment tiles, separated
+                // by one iron door. Only the near side has the old aisle.
+                let budget = trail.search_budget(true);
+                trail.repeated.clear();
+                for i in [3, 2, -1, 0, 3, 2, -1, 0] {
+                    trail.mark(p(i));
+                    if case == "first" && i == 0 {
+                        break;
+                    }
+                }
+                match case {
+                    "wet" => {
+                        w.set(fork, "water");
+                        for i in -8..=-3 {
+                            w.set(p(i), "water");
+                        }
+                    }
+                    "back" => trail.walked.push_back(fork),
+                    "new" => {
+                        trail.mark(at.offset(dz, 0, -dx));
+                        trail.mark(at);
+                    }
+                    "clicks" => {
+                        trail.repeated.clear();
+                        for _ in 0..12 {
+                            trail.mark(at);
+                        }
+                    }
+                    _ => {}
+                }
+                let result = trail.break_loop(&s, &w, &mut branches, 20);
+                assert_eq!(trail.search_budget(true), budget);
+                if matches!(case, "fork" | "back") {
+                    let (_, args) = result.unwrap();
+                    let to = if case == "fork" { fork } else { p(-8) };
+                    assert_eq!(args.i("x"), Some(to.x as i64));
+                    assert_eq!(args.i("z"), Some(to.z as i64));
+                    assert_eq!(args.b("allowBreak"), Some(false));
+                    assert_eq!(args.b("allowPlace"), Some(false));
+                    assert_eq!(args.b("galleryLoopExit"), Some(true));
+                    assert_eq!(trail.returning.is_some(), case == "back");
+                    assert_eq!(trail.floors.last(), Some(&at));
+                    assert!(trail.break_loop(&s, &w, &mut branches, 21).is_none());
+                } else {
+                    assert!(result.is_none(), "{case}");
+                    assert_eq!(trail.loop_exits, 0);
+                }
+            }
         }
     }
 

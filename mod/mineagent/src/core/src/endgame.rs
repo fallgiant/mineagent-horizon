@@ -3752,6 +3752,11 @@ impl Endgame {
                 self.remember_wings(w, alternatives, f);
                 return Some(step);
             }
+            if let Some(step) = self.gallery.break_loop(s, w, &mut self.room_branches, self.room_search) {
+                self.visit(f);
+                self.remember_wings(w, alternatives, f);
+                return Some(step);
+            }
             // Six distant visible floors across a chasm can exhaust the
             // shared search slice before even a four-step return. On the
             // next observation spend that slice on the nearest actual tread.
