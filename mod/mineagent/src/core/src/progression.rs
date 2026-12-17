@@ -2717,6 +2717,16 @@ impl<'a> Survey<'a> {
             return Some(self.need("flint_and_steel", self.s.count("flint_and_steel") + 1));
         }
         if crate::inventory::throwaway_count(s) < crate::speedcast::MIN_BLOCKS {
+            // A fed compact expedition can lose sight of its bank by
+            // quarrying the ridge for a larger mould. Seek the actual
+            // shore first. If a nearby pool rejects the compact preview,
+            // leave the ordinary scaffold and ignition requirements intact.
+            if searching && self.fast_credits && water && s.feet().y >= 48
+                && s.hurt_time == 0 && self.near("lava").is_none()
+                && crate::speedcast::Speedcast::funded_cast(s)
+            {
+                return Some(Self::lake_scout(true));
+            }
             let blocks = self.gather(&["stone", "cobblestone", "andesite", "granite", "diorite"], "scaffold");
             if blocks.s("tool").is_some() {
                 return Some(blocks);
@@ -4104,6 +4114,51 @@ mod tests {
         w.set(s.feet().offset(1, 0, 0), "stone");
         w.set(s.feet().offset(1, -1, 0), "dirt");
         assert_eq!(check(&s, &w, true).unwrap().s("tool"), Some("baritone.mine"));
+    }
+
+    #[test]
+    fn a_funded_compact_food_trip_skips_quarrying_until_a_rim_is_checked() {
+        let mut s = snapshot(&[("iron_pickaxe",1),("bucket",1),("water_bucket",1),
+            ("cobblestone",12),("dirt",2),("flint_and_steel",1),("shield",1),
+            ("bread",3),("stone_axe",1),("iron_chestplate",1),("crafting_table",1)]);
+        s.integrated = true;
+        let mut w = GridWorld::flat();
+        w.set(s.feet().offset(1,0,0), "stone");
+        let check = |s: &Snapshot, w: &GridWorld, credits: bool| {
+            let mut survey = Survey::new(s,w);
+            survey.pinned=true;
+            survey.dig=true;
+            survey.speedcast=true;
+            survey.can_cast=true;
+            survey.survey_lakes=true;
+            survey.fast_start=true;
+            survey.fast_credits=credits;
+            survey.direct_frame().unwrap()
+        };
+        let trip = check(&s,&w,true);
+        assert_eq!(trip.b("seekLake"),Some(true),"{trip}");
+        assert_eq!(trip.get("lookFor"),Some(&Json::from(vec!["lava"])));
+        assert_eq!(check(&s,&w,false).s("tool"),Some("baritone.mine"));
+        for fault in ["short","hurt","food","shield","wear","pool"] {
+            let mut test = s.clone();
+            let mut local = w.clone();
+            match fault {
+                "short" => test.inventory[3].as_mut().unwrap().count = 11,
+                "hurt" => test.hurt_time = 10,
+                "food" => test.inventory[7] = None,
+                "shield" => test.inventory[6] = None,
+                "wear" => {
+                    test.inventory[4] = None;
+                    test.inventory[3].as_mut().unwrap().count = 14;
+                    test.inventory[11] = Some(Item::new("iron_pickaxe",1));
+                    let pick = test.inventory[11].as_mut().unwrap();
+                    pick.damage = pick.max_damage-1;
+                }
+                _ => local.set(s.feet().offset(-4,-1,0),"lava"),
+            }
+            let step = check(&test,&local,true);
+            assert_eq!(step.s("tool"),Some("baritone.mine"),"{fault}: {step}");
+        }
     }
 
     #[test]

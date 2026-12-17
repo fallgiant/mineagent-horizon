@@ -171,23 +171,54 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
     ctx.allow_water = false;
     ctx.allow_parkour = false;
     ctx.max_fall = 1;
+    let safe = |to: BlockPos| {
+        solid(w, to.down())
+            && !s.entities.iter().any(|e| {
+                e.alive && e.hostile && e.pos.distance(to.bottom_center()) < 5.
+            })
+            && DIR.iter().all(|&(dx, dz)| {
+                w.block(to.offset(dx, 0, dz))
+                    .is_some_and(|b| !b.dangerous && !b.is_lava())
+                    && (!rear_row || w.block(to.offset(dx, -1, dz))
+                        .is_some_and(|b| !b.dangerous && !b.is_lava()))
+            })
+    };
+    // A long, open downhill terrace fans out beyond the A* expansion
+    // budget. For a previewed rim, prove a narrow approach using the same
+    // movement rules all the way to the back row before releasing a leg.
+    let direct = || -> Option<BlockPos> {
+        use crate::path::MoveKind;
+        let mut from = s.feet();
+        let dx = (p.x - from.x).abs();
+        let dz = (p.z - from.z).abs();
+        if !(28..=72).contains(&dx.max(dz)) || dx.min(dz) > 4 || from.y <= p.y {
+            return None;
+        }
+        let mut moves = Vec::new();
+        let mut leg = p;
+        for i in 1..=dx + dz {
+            let x_first = if dx < dz { from.x != p.x } else { from.z == p.z };
+            let (x, z) = if x_first {
+                ((p.x - from.x).signum(), 0)
+            } else {
+                (0, (p.z - from.z).signum())
+            };
+            ctx.neighbours(from, &mut moves);
+            from = moves.iter().find(|m| {
+                m.to.x == from.x + x && m.to.z == from.z + z
+                    && matches!(m.kind, MoveKind::Traverse | MoveKind::Descend)
+                    && m.breaks.is_empty() && m.place.is_none() && safe(m.to)
+            })?.to;
+            if i == 32 { leg = from; }
+        }
+        (from == p).then_some(leg)
+    };
+    if rear_row && let Some(q) = direct() {
+        return Some(q);
+    }
     let path = plan(&ctx, s.feet(), &Goal::Block(p), 360);
-    (path.complete
-        && path.moves.len() <= 110
-        && path.moves.iter().all(|m| {
-            solid(w, m.to.down())
-                && !s
-                    .entities
-                    .iter()
-                    .any(|e| e.alive && e.hostile && e.pos.distance(m.to.bottom_center()) < 5.)
-                && DIR.iter().all(|&(dx, dz)| {
-                    w.block(m.to.offset(dx, 0, dz))
-                        .is_some_and(|b| !b.dangerous && !b.is_lava())
-                        && (!rear_row || w.block(m.to.offset(dx, -1, dz))
-                            .is_some_and(|b| !b.dangerous && !b.is_lava()))
-                })
-        }))
-    .then(|| path.moves.get(31).map_or(p, |step| step.to))
+    (path.complete && path.moves.len() <= 110 && path.moves.iter().all(|m| safe(m.to)))
+        .then(|| path.moves.get(31).map_or(p, |step| step.to))
 }
 
 // One survey per decision, shared read budget for short and long ranges.
@@ -1415,6 +1446,53 @@ mod tests {
         assert_eq!(dry_route(&s, &sim.world, bank), Some(bank));
         s.pos = bank.bottom_center();
         assert!(hint(&s, &sim.world).is_some());
+    }
+
+    #[test]
+    fn distant_hay_terrace_recalls_the_visible_edge_under_a_shelf() {
+        let mut sim = compact_pool((0,1), 10);
+        for (dy, end) in [2, -4, -11, -19, -27, -38].into_iter().enumerate() {
+            for x in -11..=9 {
+                for z in -46..=end {
+                    sim.world.set(BlockPos::new(x, 64 + dy as i32, z), "stone");
+                }
+            }
+        }
+        for x in -2..=3 {
+            for z in 10..=21 {
+                sim.world.set(BlockPos::new(x,69,z), "stone");
+            }
+        }
+        sim.pos.y = 65.;
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut policy = Speedcast::default();
+        policy.remember_bank(&s, &sim.world);
+        assert_eq!(policy.survey.sightings.len(), 1);
+        let sight = policy.survey.sightings[0];
+        sim.give(5,"bread",3);
+        let mut loaded = sim.snapshot();
+        loaded.integrated = true;
+        loaded.tick += 300;
+        loaded.pos = Vec3::new(2.5,70.,-40.5);
+        assert!(sight.current(&loaded, &sim.world));
+        assert!(approach_bank(&loaded, &sim.world).is_none());
+        let rear = BlockPos::new(0,64,8);
+        let mut arrival = loaded.clone();
+        arrival.pos = rear.bottom_center();
+        let preview = edge::preview(&arrival,&sim.world).expect("eligible rim");
+        assert_eq!(preview.get("observedAt"), Some(&Json::from(rear.offset(0,0,1).arr())));
+        assert!(checked_leg(&loaded,&sim.world,rear,true).is_some());
+        let leg = policy.approach_bank(&loaded, &sim.world).expect("direct recall");
+        assert!(leg.z >= -17 && leg.y < 70, "{leg:?}");
+        // An impassable cut after the first waypoint must reject the leg.
+        for x in -100..=100 {
+            for y in 60..=63 {
+                sim.world.set(BlockPos::new(x,y,5),"air");
+            }
+        }
+        assert!(sight.current(&loaded, &sim.world));
+        assert!(checked_leg(&loaded,&sim.world,rear,true).is_none());
     }
 
     #[test]
