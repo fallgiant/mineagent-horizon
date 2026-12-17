@@ -111,6 +111,12 @@ class Arrival(BastionVariant):
         for name in self.stats.values():
             self.command(f"execute unless score @s {name} matches 1..", NETHER, "Test passed")
         self.command(f"execute if entity @e[tag={self.tag},type=piglin]", NETHER, "Test passed. Count: 1")
+        if self.result == "missing_receipt":
+            source = f"@e[tag={self.tag},type=piglin,limit=1]"
+            data = {key: self.command(f"data get entity {source} {key}", NETHER)[-1:]
+                    for key in ["Inventory", "equipment.mainhand", "equipment.offhand"]}
+            report("missing_receipt", case=self.case, merchant=data,
+                   remainingDrops=self.command("execute if entity @e[type=item,distance=..10]", NETHER)[-1:])
         self.metrics = score(self.case, self.gold, seconds, self.rows)
 
 
