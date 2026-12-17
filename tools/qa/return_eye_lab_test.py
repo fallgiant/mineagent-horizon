@@ -122,3 +122,17 @@ class ReturnTests(unittest.TestCase):
             bad[idx] = dict(rows[idx],**change)
             with self.assertRaises(RuntimeError):
                 lab.audit_result(bad)
+
+    def test_equip_menu_only_during_approach(self):
+        state = self.state(lab.NETHER,[.5,112,.5])
+        state["screen"] = "inventory"
+        lab.traveler(state,"approach",inventory=True)
+        for stage in ("handoff","arrival"):
+            with self.assertRaises(RuntimeError):
+                lab.traveler(state,stage)
+        for screen in ("creative","gamemode-switcher","container"):
+            with self.assertRaises(RuntimeError):
+                lab.traveler(dict(state,screen=screen),"approach",inventory=True)
+        state["player"]["flying"] = True
+        with self.assertRaises(RuntimeError):
+            lab.traveler(state,"approach",inventory=True)

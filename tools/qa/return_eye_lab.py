@@ -29,6 +29,15 @@ def gate(y):
             f"execute if block 0 {y} 0 nether_portal[axis=x]"]
 
 
+def traveler(state, stage, *, inventory=False):
+    player = state["player"]
+    check(state["gamemode"] == "survival" and player["health"] > 0
+          and player["flying"] is False and (state["screen"] == "playing"
+          or inventory and state["screen"] == "inventory"),
+          ("Invalid traveler",stage,state["gamemode"],state["screen"],player["health"],player["flying"]))
+    return eye.point(player["position"], 3)
+
+
 class Return(eye.Trial):
     kit = GEAR
     header = dict(supplied=True, creditsEligible=False, departure=NETHER)
@@ -57,7 +66,7 @@ class Return(eye.Trial):
         self.control("wait", 15)
         state = self.nether_guard()
         check(state["gamemode"] == "survival" and self.counts() == GEAR
-              and math.dist(eye.verified_player(state), [.5,112,7.5]) < .2, "Wrong starting kit or position")
+              and math.dist(traveler(state,"handoff"), [.5,112,7.5]) < .2, "Wrong starting kit or position")
         self.contact = self.crossed = False
 
     def command(self, cmd):
@@ -93,13 +102,14 @@ class Return(eye.Trial):
             cursors[stream] = cursor
 
     def departure(self, start, seconds, cursors):
+        menu_start = None
         while time.monotonic() - start < min(60,seconds):
             state = self.control("state")
             self.transit_audit(cursors)
             if state["dimension"] == OVER and self.crossed:
                 if self.control("status")["server"]["dimension"] != OVER:
                     continue
-                arrived = eye.verified_player(self.guard())
+                arrived = traveler(self.guard(),"arrival")
                 check(math.dist(arrived,[.5,66,.5]) <= 3, "Wrong return gate")
                 status = self.native("agent.campaign_status")
                 check(status["active"] and not status.get("respawns") and not status.get("creativeSeen"),
@@ -107,7 +117,13 @@ class Return(eye.Trial):
                 eye.emit("returned", elapsed=time.monotonic()-start, player=arrived, trace=dict(cursors))
                 return
             if not self.crossed and state["dimension"] == NETHER and state.get("player"):
-                pos = eye.verified_player(state)
+                pos = traveler(state,"approach", inventory=True)
+                if state["screen"] == "inventory":
+                    menu_start = menu_start or time.monotonic()
+                    check(time.monotonic()-menu_start < 4, "Persistent inventory before crossing")
+                    time.sleep(.1)
+                    continue
+                menu_start = None
                 if math.floor(pos[0]) in (0,1) and math.floor(pos[2]) == 0 and pos[1] == 112:
                     if not self.contact:
                         self.nether_guard()
