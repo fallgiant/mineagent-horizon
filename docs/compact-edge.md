@@ -31,13 +31,15 @@ water feed before casting, looking into lake
 
 The two outside obsidian blocks are corner supports. Two rear obsidian blocks support the tower and a low backstop. The two central holes stay open while the sides set. The upper source at (1,4,0) has only one horizontal outlet, over the second drain. Every side pour requires observed adjacent water, including on the secondary column.
 
-After the second column is capped at (2,4,0), the runner checks that the backstop is intact and the chute contains only air or flowing water. It casts the second drain, then collects both remaining lava loads before sealing the first one. This leaves a bucket free for immediate source retrieval. The runner removes its own front guard at (1,4,-1), replaces it with the final water, and pours the last lintel cell against the rear support. This brief front pour can run onto the bank, so the last lava is already in hand and the runner stays within pickup reach. Only a dry, empty 2 × 3 aperture with all ten required obsidian cells and recovered water allows ignition.
+After the second column is capped at (2,4,0), the runner checks that the backstop is intact and the chute contains only air or flowing water. It casts the second drain, then collects both remaining lava loads before sealing the first one. This leaves a bucket free for immediate source retrieval. The runner waits for both columns and the immediate bank to drain before climbing onto the lower work step. It removes its own front guard at (1,4,-1), replaces it with the final water, and pours the last lintel cell against the left shoulder. This brief front pour can run onto the bank, so the last lava is already in hand and the runner stays on the raised block within pickup reach. Only a dry, empty 2 × 3 aperture with all ten required obsidian cells and recovered water allows ignition.
 
 ### Containment evidence
 
 In supplied trial `edge_cast2`, the previous unguarded source appeared at tick 427. At tick 437 the controller observed water above the outside post, forward over the bank and over the second drain. By tick 491 no lava remained. That trial motivated the upper guards. A changed guard, unexpected lateral water or prolonged wait during the main pour cancels the remaining work and requests source recovery when an empty bucket is available. The controller cannot guarantee retrieval if interrupted or both buckets are full.
 
 In supplied trial `edge_cast3`, the two chutes stayed inside the frame through six side casts and the first lintel cast. The secondary chute continued receiving water across the side after its top was sealed, causing an unnecessary stop and water recovery. This is why the floor pour checks the remaining stream instead of waiting for dry air.
+
+In supplied trial `edge_cast4`, the first nine frame cells set. The runner recovered water at tick 891, but residual flow still covered the bank at tick 906 and interrupted the second plug cut. It cleared at tick 985. The controller now waits for observed drainage before both the final cut and ignition, with a 180-tick limit.
 
 ## Why each click needs confirmation
 

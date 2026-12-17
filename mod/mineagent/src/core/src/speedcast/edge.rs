@@ -230,7 +230,10 @@ pub(super) fn ready_after_fill(s: &Snapshot, w: &dyn BlockView) -> bool {
 fn choose(s: &Snapshot, w: &dyn BlockView) -> Option<Plan> {
     choose_for(s, w, false)
 }
-fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan> {
+pub(super) fn stocked(s: &Snapshot) -> bool {
+    kit(s, false).is_some()
+}
+fn kit(s: &Snapshot, before_fill: bool) -> Option<()> {
     if !eligible(s)
         || igniter(s) != Some("flint_and_steel")
         || plug_hand(s).is_none()
@@ -256,6 +259,10 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan
     {
         return None;
     }
+    Some(())
+}
+fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan> {
+    kit(s, before_fill)?;
     let f = s.feet();
     let mut candidates = Vec::new();
     for dx in -5..=5 {
@@ -376,10 +383,13 @@ fn program(r: Rim, material: &'static str) -> Vec<Job> {
         (edge(1), Act::Cast(p(2, 0, 0), p(2, -1, 0), p(1, 0, 0))),
         (edge(1), Act::Cast(p(1, 0, 0), p(1, -1, 0), p(1, 1, 0))),
         (edge(1), Act::Scoop(src, true)),
-        (edge(1), Act::Remove(corner)),
-        (edge(2), Act::Place(corner, p(0, 4, -1), "water_bucket")),
-        (edge(2), Act::Cast(src, p(1, 4, 1), corner)),
-        (edge(2), Act::Scoop(corner, true)),
+        // Keep the player on the raised bank while the final pour runs.
+        // Use the left shoulder so the finished right lintel cannot clip
+        // an oblique ray aimed through the aperture at the rear beam.
+        (low, Act::Remove(corner)),
+        (low, Act::Place(corner, p(0, 4, -1), "water_bucket")),
+        (low, Act::Cast(src, p(0, 4, 0), corner)),
+        (low, Act::Scoop(corner, true)),
     ]);
     v.push((edge(2), Act::Ignite(p(2, 1, 0))));
     v
@@ -564,6 +574,16 @@ impl Run {
             self.jobs[2] = (p(2, 1, -1), Act::Scoop(p(2, 0, 0), true));
         }
         let (mut stand, mut act) = *self.jobs.get(self.i)?;
+        // A source pickup does not immediately clear falling columns.
+        // Wait through the actual runoff before requesting a dry route,
+        // starting an overhead cut, or walking down to light the frame.
+        if (matches!(act,Act::Remove(q) if q==p(1,4,-1)) || matches!(act, Act::Ignite(_)))
+            && (s.in_water
+                || s.eye_in_water
+                || !(1..=2).all(|x| (1..=3).all(|y| air(w, p(x, y, 0)) && air(w, p(x, y, -1)))))
+        {
+            return (s.tick - self.progress < 180).then(pause);
+        }
         // A changed guard or unexpected lateral flow invalidates the lake
         // route. Keep only retrieval of this run's observed source.
         if let Some(src) = self.water
@@ -980,6 +1000,47 @@ mod tests {
         assert_eq!(tool, "inventory.ensure_hotbar");
         assert_eq!(args.s("item"), Some("bucket"));
         assert_eq!(run.i + 1, run.jobs.len());
+    }
+
+    #[test]
+    fn delayed_runoff_prevents_landing_in_the_cut_or_ignition_window() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut run = launch(&sim);
+        let front = r.p(1, 4, -1);
+        sim.world.set(front, "dirt");
+        sim.world.set(r.p(2, 1, -2), "cobblestone");
+        sim.pos = r.p(1, 1, -1).bottom_center();
+        for ignition in [false, true] {
+            run.i = run
+                .jobs
+                .iter()
+                .position(|(_, act)| {
+                    if ignition {
+                        matches!(act, Act::Ignite(_))
+                    } else {
+                        matches!(act,Act::Remove(q) if *q==front)
+                    }
+                })
+                .unwrap();
+            for q in [r.p(1, 1, -1), r.p(2, 1, -1), r.p(2, 3, 0)] {
+                sim.world.set(q, "water[level=2]");
+                let s = snapshot(&sim);
+                assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
+                assert!(run.cut.is_none());
+                sim.world.set(q, "air");
+            }
+        }
+        for (x, z) in [(0, 0), (3, 0), (1, 1), (2, 1)] {
+            sim.world.set(r.p(x, 0, z), "obsidian");
+        }
+        run.i = run
+            .jobs
+            .iter()
+            .position(|(_, act)| matches!(act,Act::Remove(q) if *q==front))
+            .unwrap();
+        let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.i("y"), Some(65));
     }
 
     #[test]
