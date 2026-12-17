@@ -2,6 +2,7 @@
 //! A sighting near a visible cage can start a screened watch but never renew it.
 use super::*;
 pub(in crate::endgame) mod trench;
+mod withdraw;
 
 pub(in crate::endgame) struct Farm {
     cage: BlockPos,
@@ -16,6 +17,7 @@ pub(in crate::endgame) struct Farm {
     bank_orders: u8,
     bank_walks: u8,
     bank_next: u64,
+    withdrawal: withdraw::Exit,
     next_angle: u64,
 }
 
@@ -130,8 +132,11 @@ impl Endgame {
             || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
             || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
             || self.hunt.as_ref().is_some_and(|h| h.kind == "enderman")
-            || !deck(w, s.feet())
         { return None; }
+        if let Some(step) = self.leave_cage(s, w) {
+            return Some(step);
+        }
+        if !deck(w, s.feet()) { return None; }
         let mut hostiles = s.entities.iter().filter(|e| e.alive && (e.hostile || e.targeting_me)
             && e.pos.distance_sqr(s.pos) <= 12. * 12.);
         let e = hostiles.next()?;
@@ -302,6 +307,7 @@ impl Farm {
                             bank_orders: 0,
                             bank_walks: 0,
                             bank_next: 0,
+                            withdrawal: Default::default(),
                             next_angle: 0,
                         });
                     }
