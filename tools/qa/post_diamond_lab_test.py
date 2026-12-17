@@ -22,7 +22,96 @@ def evidence():
     return rows, page
 
 
+def transition(ascend=False):
+    pickup = evidence()[0][-1]
+    rows = []
+    tick = pickup["tick"]
+    path = [lab.tread(d) for d in range(lab.DEPTH, -1, -4)] if ascend else [lab.tread(lab.DEPTH)]
+    for p in path:
+        tick += 16
+        rows.append(dict(tick=tick, pos=list(p), hp=20, cursor=pickup["cursor"],
+                         dim=lab.stair.OVER, screen="playing", obsidian=10, flint_and_steel=1))
+    x,y,z = path[-1]
+    cells = {(x+i,y+h,z+2): "nether_portal" if i in (0,1) and h in range(3) else "obsidian"
+             for i in range(-1,3) for h in range(-1,4) if h in range(3) or i in (0,1)}
+    rows.append(dict(rows[-1], tick=tick+20, obsidian=0, gate=lab.stair.gate(cells),
+                     cursor=pickup["cursor"]+1))
+    for dt in (30, 60, 90):
+        rows.append(dict(rows[-1], tick=tick+dt, pos=[x,y,z+2], gate=None))
+    rows.append(dict(rows[-1], tick=tick+120, pos=[-4,68,1], dim=lab.stair.NETHER))
+    changes = [dict(event="dimension", tick=tick+105, to=lab.stair.NETHER, **{"from":lab.stair.OVER})]
+    events = [dict(id=pickup["cursor"]+1, type="mission_step_verified")]
+    return pickup, rows, changes, events
+
+
 class TestDeepMine(unittest.TestCase):
+    def test_transit_allows_mine_side_build_or_actual_return(self):
+        for ascend in (False, True):
+            proof = lab.verify_transit(*transition(ascend))
+            self.assertEqual(proof["highestReturnY"], lab.TOP if ascend else lab.BANK)
+            self.assertLess(proof["entryTick"], proof["transition"]["tick"])
+            self.assertEqual(len(proof["gate"]["frame"]), 10)
+
+    def test_reject_unaudited_or_pretend_transit(self):
+        for fault in ("hp","events","gain","port","never_entered","jump","arrival","early","death","extra"):
+            pickup, rows, changes, events = transition(True)
+            if fault == "hp":
+                rows[2]["hp"] = 19
+            elif fault == "events":
+                events.clear()
+            elif fault == "gain":
+                rows[1]["obsidian"] = 9
+            elif fault == "port":
+                rows[-5]["gate"]["frame"].pop()
+            elif fault == "never_entered":
+                for r in rows[-4:-1]:
+                    r["pos"] = rows[-5]["pos"]
+            elif fault == "jump":
+                del rows[3:10]
+            elif fault == "arrival":
+                rows[-1]["dim"] = lab.stair.OVER
+            elif fault == "early":
+                changes[0]["tick"] = rows[-5]["tick"]
+            elif fault == "death":
+                events[0]["type"] = "player_died"
+            elif fault == "extra":
+                changes.extend(changes)
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                lab.verify_transit(pickup, rows, changes, events)
+
+    def test_follow_only_checks_server_after_cancellation(self):
+        pickup, rows, changes, events = transition()
+        gate = rows[-5].pop("gate")
+        calls = []
+
+        def call(tool, **args):
+            calls.append(tool)
+            if tool == "agent.wait":
+                return dict(epoch="test", truncated=False, events=events, cursor=events[-1]["id"])
+            self.assertEqual(tool, "agent.campaign_cancel")
+            return dict(active=False)
+
+        def score(predicate):
+            self.assertEqual(calls[-1], "agent.campaign_cancel")
+
+        def audit(cursors, recorded):
+            if calls and not recorded:
+                recorded.extend(changes)
+
+        with patch.object(lab.stair, "sample", side_effect=rows+[rows[-1]]), \
+             patch.object(lab.stair, "audit", side_effect=audit), \
+             patch.object(lab.mq, "call", side_effect=call), \
+             patch.object(lab, "observe_gate", return_value=gate), \
+             patch.object(lab, "require_test", side_effect=score) as scores, \
+             patch.object(lab.field, "server_items") as items, \
+             patch.object(lab, "emit"), patch.object(lab.time,"sleep"):
+            proof = lab.follow(None, "test", lambda:False, {}, pickup, float("inf"))
+        self.assertEqual(calls, ["agent.wait","agent.campaign_cancel"])
+        self.assertEqual(scores.call_count, 3)
+        items.assert_called_once_with("obsidian",0)
+        self.assertEqual(proof["arrival"], rows[-1]["pos"])
+
+
     def test_enclosed_start_without_a_predug_descent(self):
         cells = {}
         for low, high, value in lab.layout():

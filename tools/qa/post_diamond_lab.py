@@ -3,11 +3,14 @@
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 840 -- python3 -B -u tools/qa/post_diamond_lab.py VERSION
 
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 1140 -- python3 -B -u tools/qa/post_diamond_lab.py VERSION --nether
+
 The pick is supplied, as in the post-crafting snapshot. No destination, trail
-or mining task is supplied. Server checks after cancellation establish a dry
-walk back to the old mine, not that the bot elected to walk back.
+or mining task is supplied. Default checks a dry return path after pickup.
+--nether keeps the same campaign active through construction and transit.
 """
 import argparse
+import math
 import os
 import signal
 import sys
@@ -17,6 +20,7 @@ if __name__ == "__main__":
     os.environ["MQ_INSTANCE"] = "mineagent-lab-2"
 
 import deep_lake_lab as deep
+import ignition_stair_lab as stair
 from deep_lake_lab import X, Z, BANK, VEIN, field, field_lab, check, mq, playing_tick, audit, emit, require_test
 
 TOP = -6
@@ -57,7 +61,7 @@ def check_stairs(opened):
                               for h,b in enumerate(cells, -1)))
 
 
-def setup(proc, epoch, cancelled):
+def setup(proc, epoch, cancelled, goal=GOAL):
     field_lab.session(proc, epoch)
     field.reset()
     playing_tick(proc, epoch, cancelled)
@@ -83,10 +87,10 @@ def setup(proc, epoch, cancelled):
         require_test(f"if score @s {name} matches 0")
     field_lab.session(proc, epoch)
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
-    plan = mq.call("agent.progression", **dict(GOAL, goal="dragon", pinnedGather=True))["next"]
+    plan = mq.call("agent.progression", **dict(goal, goal="dragon", pinnedGather=True))["next"]
     check(plan.get("kind") == "scout" and set(plan["lookFor"]) == {"lava", "obsidian"},
           ("Not a conventional post-diamond scout", plan))
-    emit("fixture", epoch=epoch, start=START, kit=KIT, goal=GOAL, plan=plan, vein=VEIN,
+    emit("fixture", epoch=epoch, start=START, kit=KIT, goal=goal, plan=plan, vein=VEIN,
          priorStair=[tread(d) for d in range(-6,1)])
 
 
@@ -138,14 +142,102 @@ def verify(rows, epoch, page):
                 legs=len(probes), groundContacts=len(arrivals), obsidian=end["count"], receipts=receipts)
 
 
-def trial(proc, epoch, cancelled):
-    setup(proc, epoch, cancelled)
+def nether_session(proc, epoch):
+    row = stair.sample(proc, epoch, False)
+    check(row and row["dim"] == stair.NETHER and row["hp"] == 20, "Lost clean Nether arrival")
+
+
+def observe_gate(pos):
+    x, y, z = pos
+    cells = mq.ctl("blocks", x-7, max(-64, y-7), z-7, x+7, min(319, y+7), z+7)["blocks"]
+    return stair.gate({tuple(c[:3]): c[3].split("[")[0].removeprefix("minecraft:") for c in cells})
+
+
+def verify_transit(pickup, rows, changes, events):
+    check(rows and len(changes) == 1, "Missing unique transition")
+    change, arrival = changes[0], rows[-1]
+    check(change["event"] == "dimension" and change["from"] == stair.OVER and change["to"] == stair.NETHER
+          and arrival["dim"] == stair.NETHER and arrival["obsidian"] == 0
+          and all(r["dim"] == stair.OVER for r in rows[:-1]), "Wrong dimension sequence")
+    check([e["id"] for e in events] == list(range(pickup["cursor"]+1, arrival["cursor"]+1))
+          and all(e["type"] not in ("player_died","player_hurt","damage_taken","disconnected","world_left")
+                  for e in events), "Lost or unsafe return history")
+    previous = dict(pickup, obsidian=pickup["count"])
+    lit = entered = None
+    for r in rows:
+        dt = r["tick"]-previous["tick"]
+        check(r["hp"] == 20 and r["screen"] == "playing" and r["cursor"] >= previous["cursor"]
+              and 0 <= r["obsidian"] <= previous["obsidian"] and dt >= 0
+              and len(r["pos"]) == 3 and all(type(x) is int for x in r["pos"]), "Unsafe return")
+        if r["dim"] == stair.NETHER:
+            break
+        check(dt <= 60 and math.dist(previous["pos"], r["pos"]) <= min(12, 2 + .55*dt),
+              "Discontinuous return")
+        if not lit and r.get("gate"):
+            gate = r["gate"]
+            check(r["obsidian"] == 0 and r["flint_and_steel"] == 1 and stair.gate(
+                {tuple(p): name for key, name in (("frame", "obsidian"), ("portal", "nether_portal"))
+                 for p in gate[key]}), "Incomplete or unfunded gate")
+            lit = dict(gate, tick=r["tick"])
+        if lit and tuple(r["pos"]) in map(tuple, lit["portal"]):
+            entered = r["tick"]
+        previous = r
+    check(lit and entered and pickup["tick"] < lit["tick"] <= entered < change["tick"] <= arrival["tick"]
+          and previous["tick"] < change["tick"] and change["tick"]-entered <= 60,
+          "Missing lit frame and observed entry before transit")
+    return dict(gate=lit, entryTick=entered, transition=change, arrival=arrival["pos"],
+                highestReturnY=max(r["pos"][1] for r in rows[:-1]),
+                pickupToNetherTicks=change["tick"]-pickup["tick"])
+
+
+def follow(proc, epoch, cancelled, cursors, pickup, deadline):
+    changes, rows, events = [], [], []
+    after = pickup["cursor"]
+    lit = False
+    while time.monotonic() < deadline:
+        check(not cancelled(), "Interrupted")
+        time.sleep(.08)
+        row = stair.sample(proc, epoch, True)
+        stair.audit(cursors, changes)
+        if row is None:
+            continue
+        rows.append(row)
+        if row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
+            page = mq.call("agent.wait", after=after, all=True, limit=128)
+            check(page["epoch"] == epoch and not page["truncated"] and page["cursor"] >= row["cursor"],
+                  "Lost return events")
+            events.extend(e for e in page["events"] if e["id"] <= row["cursor"])
+            after = row["cursor"]
+        if row["dim"] == stair.NETHER:
+            break
+        if not lit and row["obsidian"] == 0:
+            row["gate"] = observe_gate(row["pos"])
+            if row["gate"]:
+                lit = True
+                emit("ignited", tick=row["tick"], **row["gate"])
+    else:
+        raise RuntimeError(("No Nether transit after pickup", rows[-1:] or pickup))
+    check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
+    stair.audit(cursors, changes)
+    nether_session(proc, epoch)
+    emit("return_history", events=events, changes=changes)
+    proof = verify_transit(pickup, rows, changes, events)
+    require_test("if score @s pd_hurt matches 0")
+    require_test(f"if score @s pd_mined matches {len(VEIN)}")
+    require_test(f"if score @s pd_rock matches {3*DEPTH}..")
+    field.server_items("obsidian", 0)
+    return proof
+
+
+def trial(proc, epoch, cancelled, nether=False):
+    goal = dict(GOAL, seconds=960) if nether else GOAL
+    setup(proc, epoch, cancelled, goal)
     cursors = {k:mq.ctl(k)["last"] for k in ("input-log","events")}
     rows = [deep.sample(proc, epoch, cancelled, False, True)]
     history = []
     after = rows[0]["cursor"]
     began = time.monotonic()
-    check(mq.call("agent.campaign_start", **GOAL)["active"] is True, "Campaign refused")
+    check(mq.call("agent.campaign_start", **goal)["active"] is True, "Campaign refused")
     while time.monotonic()-began < GOAL["seconds"]-10:
         row = deep.sample(proc, epoch, cancelled, True, True)
         rows.append(row)
@@ -164,6 +256,19 @@ def trial(proc, epoch, cancelled):
     else:
         raise RuntimeError("No dry full obsidian pickup before timeout")
     elapsed = time.monotonic()-began
+    if nether:
+        # Keep one campaign and both audit streams live across the handoff.
+        # No server commands until after cancellation in the Nether.
+        audit(cursors)
+        page = mq.call("agent.wait", after=after, all=True, limit=128)
+        check(page["cursor"] >= row["cursor"], "Missing pickup history")
+        page["cursor"] = row["cursor"]
+        page["events"] = [e for e in history + page["events"] if e["id"] <= row["cursor"]]
+        emit("history", page=page)
+        proof = verify(rows, epoch, page)
+        transit = follow(proc, epoch, cancelled, cursors, row, began+goal["seconds"]-10)
+        return dict(proof, **transit, serverDamageTenths=0, serverMined=len(VEIN),
+                    elapsedSeconds=round(time.monotonic()-began, 3))
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
     field_lab.session(proc, epoch)
     audit(cursors)
@@ -193,6 +298,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--nether", action="store_true", help="Continue through autonomous Nether entry")
     interrupted = False
 
     def cancel(signum, frame):
@@ -202,7 +308,11 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        result = deep.run(parser.parse_args().version, lambda: interrupted, scenario=trial)
+        args = parser.parse_args()
+        def scenario(proc, epoch, cancelled):
+            return trial(proc, epoch, cancelled, args.nether)
+        result = deep.run(args.version, lambda: interrupted, scenario=scenario,
+                          final_session=nether_session if args.nether else None)
         emit("verdict", **{k:v for k,v in result.items() if k not in ("event","supplied","creditsEligible")})
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
