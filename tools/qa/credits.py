@@ -501,8 +501,12 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
               "Loaded a different save")
         trace.end |= initial["dimension"] == END
     emit("spawn" if resume is None else "resume_start", world=name, **start)
-    check(not native("agent.campaign_status")["active"], "Campaign already active")
-    guard(name, epoch)
+    status = native("agent.campaign_status")
+    check(not status["active"], "Campaign already active")
+    current = guard(name, epoch)
+    search = {}
+    if resume is not None and resume.get("searchReceipt") and status.get("resumeLakeCapability"):
+        search = credits_resume.search_args(resume, status, current, control("inventory"))
     previous = None
     last_cast = None
     last_survey = last_water = None
@@ -515,11 +519,16 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     witness = Observer(game if lab_game_dir is not None and resume is None else None,
                        name, INSTANCE, epoch, START, control)
     try:
-        native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
+        receipt = native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
                autoShelter=True, autoRespawn=recovery and remaining > 0,
                portalCamp=bool(lab_game_dir is not None and resume is None and recovery and remaining > 0),
-               maxRespawns=max(remaining, 1), fastStart=fast_start)
+               maxRespawns=max(remaining, 1), fastStart=fast_start, **search)
         started = True
+        if search:
+            expected = (48, 0) if search["resumeLake"] == "spent48" else (0, 8)
+            check(receipt.get("resumeLake") == search["resumeLake"]
+                  and (receipt.get("lakeLegs"), receipt.get("lakeStalls")) == expected,
+                  "Native resume search receipt mismatch")
         while True:
             state = guard(name, epoch)
             trace.poll(name, observed=state)
@@ -559,6 +568,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      eyeInWater=observed.get("eyeInWater"), air=observed.get("air"),
                      dragonCycle=campaign.get("dragonCycle"), dragonPhase=campaign.get("dragonPhase"),
                      fleece=campaign.get("fleece"), bedSupply=campaign.get("bedSupply"),
+                     **({"resumeLake": search["resumeLake"]} if search else {}),
                      lakeLegs=campaign.get("lakeLegs"), lakeStalls=campaign.get("lakeStalls"),
                      deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
                      conventionalBankMisses=campaign.get("conventionalBankMisses"),

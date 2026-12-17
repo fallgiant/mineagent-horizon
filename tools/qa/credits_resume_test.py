@@ -77,6 +77,117 @@ class ResumeTests(unittest.TestCase):
             return dict(data=self.gen)
         return self.data[p.name]
 
+    def search_history(self, key):
+        self.data[self.owner]["Inventory"] = [dict(id="minecraft:bucket",count=2)]
+        self.data[self.owner]["equipment"] = dict(offhand=dict(id="minecraft:flint_and_steel",count=1))
+        pair = (48, 0) if key == "spent48" else (0, 8)
+        base = dict(event="campaign", active=True, respawns=0, screen="playing",
+                    dimension=credits.OVERWORLD, position=[1, 64, 3], onGround=True, inWater=False,
+                    lakeLegs=pair[0], lakeStalls=pair[1],
+                    inventory={"minecraft:bucket": 2, "minecraft:flint_and_steel": 1})
+        plan = dict(block=[1, 64, 3], tick=920, onGround=True, inWater=False, surveyLakes=False)
+        return [dict(base, lakeLegs=47 if pair[0] else 0, lakeStalls=7 if pair[1] else 0),
+                dict(base, observedTick=930, planSnapshot=plan),
+                dict(base, observedTick=981, planSnapshot=None, previousPlanSnapshot=dict(plan, tick=966))]
+
+    def test_only_validated_stops_reach_a_matching_capable_client(self):
+        for key in ("spent48", "stalled8"):
+            rows = self.search_history(key)
+            self.events[3:-2] = rows
+            self.write()
+            self.assertNotIn("searchReceipt", resume.history(self.game, self.name))
+            info = resume.history(self.game, self.name, continuation=True)
+            self.assertEqual(info["searchReceipt"]["marker"], key)
+            inv = dict(counts=rows[-1]["inventory"], carried=None)
+            state = dict(dimension=credits.OVERWORLD, screen="playing", player=dict(block_pos=[1,64,3]))
+            status = dict(resumeLakeCapability=key)
+            self.assertEqual(resume.search_args(info, status, state, inv), {"resumeLake":key})
+            for which, replacement in [(0, {}), (1, {}), (1, dict(resumeLakeCapability=True)),
+                    (2, dict(state, dimension=credits.END)), (2, dict(state, player=dict(block_pos=[1,65,3]))),
+                    (3, dict(inv, counts={})), (3, dict(inv, carried="stone"))]:
+                inputs = [info, status, state, inv]
+                inputs[which] = replacement
+                self.assertEqual(resume.search_args(*inputs), {})
+            for field, changed in [("lakeLegs", False), ("lakeStalls", 3), ("respawns", 1),
+                    ("lakeLegs", 49), ("observedTick", 2048), ("inWater", True),
+                    ("position", [2,64,3]), ("inventory", {}), ("onGround", False),
+                    ("planSnapshot", dict(rows[-1]["previousPlanSnapshot"], surveyLakes=True)),
+                    ("previousPlanSnapshot", dict(rows[-1]["previousPlanSnapshot"], tick=920))]:
+                self.assertIsNone(resume.search_receipt([*rows[:-1], dict(rows[-1], **{field: changed})]),field)
+            self.assertIsNone(resume.search_receipt(rows+[dict(event="death")]))
+            self.assertIsNone(resume.search_receipt(rows+[dict(event="campaign")]))
+
+    def test_campaign_start_requires_capability_and_verified_native_echo(self):
+        self.events[3:-2] = self.search_history("stalled8")
+        self.write()
+        _, info = resume.prepare(self.game, self.name)
+        state = dict(dimension=credits.OVERWORLD, screen="playing",
+                     player=dict(position=[1,64,3], block_pos=[1,64,3], health=20, food=19))
+        def ctl(tool,*args,**kwargs):
+            if tool == "state":
+                return dict(screen="title", world=None)
+            if tool == "worlds":
+                return dict(worlds=[dict(folder=self.world)])
+            if tool == "inventory":
+                return dict(counts=info["searchReceipt"]["counts"], carried=None)
+            return {}
+        for capability in ("stalled8", "old", "bad_echo"):
+            calls = []
+            def native(tool, **kw):
+                calls.append((tool, kw))
+                if tool == "mineagent.bridge_status":
+                    return dict(epoch=1)
+                if tool == "agent.campaign_status":
+                    return dict(active=any(k=="agent.campaign_start" for k,_ in calls),
+                                resumeLakeCapability=None if capability=="old" else "stalled8")
+                if tool == "agent.campaign_start":
+                    if capability == "old":
+                        self.assertNotIn("resumeLake",kw)
+                    else:
+                        self.assertEqual(kw["resumeLake"],"stalled8")
+                    self.assertNotIn("lakeSearchLegs",kw)
+                    self.assertNotIn("surveyLakes",kw)
+                    return dict(resumeLake="stalled8",lakeLegs=0,lakeStalls=7 if capability=="bad_echo" else 8)
+                return {}
+            def guarded(*args):
+                if calls[-1][0]=="agent.campaign_start" and capability!="bad_echo":
+                    calls.append(("stop_test",{}))
+                    raise RuntimeError("stop after verified start")
+                return state
+            reason = "receipt mismatch" if capability == "bad_echo" else "stop after verified start"
+            with patch.object(credits,"control",side_effect=ctl), patch.object(credits,"native",side_effect=native), \
+                    patch.object(credits,"Trace") as trace, patch.object(credits,"guard",side_effect=guarded), \
+                    redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError,reason):
+                trace.return_value.opened = True
+                credits.run(10,lab_game_dir=self.game,resume=info)
+            self.assertEqual(calls[-1][0],"agent.campaign_cancel")
+
+    def test_changed_equipment_discards_marker_before_launch(self):
+        self.events[3:-2] = self.search_history("stalled8")
+        self.write()
+        self.data[self.owner]["equipment"] = {}
+        _, info = resume.prepare(self.game, self.name)
+        self.assertNotIn("searchReceipt", info)
+
+    def test_relocated_checkpoint_discards_marker_before_launch(self):
+        self.events[3:-2] = self.search_history("spent48")
+        self.write()
+        self.data[self.owner]["Pos"] = [2,64,3]
+        _, info = resume.prepare(self.game, self.name)
+        self.assertNotIn("searchReceipt", info)
+
+    def test_eligible_resume_launch_keeps_replay_marker_private(self):
+        self.events[3:-2] = self.search_history("stalled8")
+        self.write()
+        folder, info = resume.prepare(self.game, self.name)
+        with patch.object(lab.subprocess, "Popen") as proc:
+            lab.launch(self.base, self.game, self.name, Path("/tmp"), folder, info)
+            self.assertEqual(proc.call_args.kwargs["env"]["MINEAGENT_RESUME_LAKE"], "stalled8")
+            fresh = lab.trial_directory(self.name)
+            with patch.dict("os.environ", MINEAGENT_RESUME_LAKE="spent48"):
+                lab.launch(self.base, fresh, self.name, Path("/tmp"), fresh, None)
+            self.assertNotIn("MINEAGENT_RESUME_LAKE", proc.call_args.kwargs["env"])
+
     def test_passive_surveys_preserve_history_but_cannot_replace_or_hide_gameplay(self):
         trace = dict(event="lava_survey", seconds=8, trace=dict(sequence=1, outcome="no_sampled_source"))
         self.events[4:4] = [trace, dict(trace,event="water_survey"),

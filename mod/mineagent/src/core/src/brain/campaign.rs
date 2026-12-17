@@ -717,7 +717,49 @@ impl Campaign {
             .with("deadline", self.deadline)
     }
 }
+// Private credits replay handshake. A fresh launcher never sets the marker.
+// The only accepted input is a previously exhausted counter, never a goal,
+// position, inventory item, or a new policy override.
+fn replay_marker(instance: &str, s: &Snapshot, marker: Option<&str>) -> Option<&'static str> {
+    if !instance.strip_prefix("mineagent-credits-").is_some_and(|n|
+        n.len()==1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        || !s.integrated || s.fleet_lab || !s.in_world || s.dead || s.creative || !s.on_ground
+        || s.in_water || s.in_lava || s.on_fire || s.screen_open || s.menu.is_some()
+        || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player")
+        || s.count("bucket") < 2 || s.count("water_bucket") != 0 || s.count("flint_and_steel")==0
+    { return None; }
+    match marker {
+        Some("spent48") => Some("spent48"),
+        Some("stalled8") => Some("stalled8"),
+        _ => None,
+    }
+}
+
+fn apply_replay(c: &mut Campaign, s: &Snapshot, a: &Json, marker: Option<&str>) -> bool {
+    if marker.is_none() || marker != a.s("resumeLake") || a.s("goal") != Some("credits")
+        || a.b("freshWorld") != Some(true) || a.b("portalCamp") != Some(false)
+        || ["stages","lakeSearchLegs","surveyLakes","speedcast","explore"].iter().any(|k|a.get(k).is_some())
+    { return false; }
+    match marker {
+        Some("spent48") => c.lake_legs = Campaign::DEFAULT_LAKE_LEGS,
+        Some("stalled8") => c.lake_recovery = LakeRecovery {
+            origin: Some(s.feet()), retries: LakeRecovery::LIMIT,
+            stalled_kit: Some(LakeKit::observed(s)), ..Default::default()
+        },
+        _ => return false,
+    }
+    true
+}
+
 impl Brain {
+    fn replay_capability(&self, s: &Snapshot) -> Option<&'static str> {
+        if self.campaign_result.s("phase") != Some("idle") { return None; }
+        let marker = std::env::var("MINEAGENT_RESUME_LAKE").ok()?;
+        replay_marker(&self.instance, s, Some(&marker))
+    }
+
     pub(super) fn campaign_start(&mut self, a: &Json, s: &Snapshot, w: &dyn BlockView) -> Json {
         if self.campaign.is_some()
             || self.nav_task.is_some()
@@ -831,7 +873,7 @@ impl Brain {
                 }
             }
         }
-        let c = Campaign {
+        let mut c = Campaign {
             stages,
             index: 0,
             attempts: 0,
@@ -933,7 +975,12 @@ impl Brain {
             trunk_attempt: None,
             dimension: s.dimension.clone(),
         };
-        let r = c.report(s);
+        let replay = a.get("resumeLake").is_some();
+        if replay && !apply_replay(&mut c, s, a, self.replay_capability(s)) {
+            return err("invalid_arguments", "Unsupported credits continuation");
+        }
+        let mut r = c.report(s);
+        if replay { r.set("resumeLake", a.s("resumeLake")); }
         self.campaign = Some(c);
         self.loop_stopped = false;
         self.extra.paused = false;
@@ -996,7 +1043,13 @@ impl Brain {
                 }
                 r
             }
-            None => self.campaign_result.clone(),
+            None => {
+                let mut r = self.campaign_result.clone();
+                if let Some(marker) = self.replay_capability(s) {
+                    r.set("resumeLakeCapability", marker);
+                }
+                r
+            }
         }
     }
     pub(super) fn end_campaign(&mut self, reason: &str, s: &Snapshot) {
@@ -5262,6 +5315,69 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn replay_budget_does_not_override_permissions_or_disable_future_rearming() {
+        for (key, legs, stalls) in [("spent48", 48, 0), ("stalled8", 0, 8)] {
+            let (mut b, mut s, w) = fixture();
+            s.integrated = true;
+            s.fleet_lab = false;
+            s.on_ground = true;
+            s.inventory[0] = Some(Item::new("bucket", 2));
+            s.inventory[1] = Some(Item::new("flint_and_steel", 1));
+            let marker = replay_marker("mineagent-credits-8", &s, Some(key));
+            assert_eq!(marker, Some(key));
+            assert!(replay_marker("mineagent-credits-8", &s, None).is_none());
+            assert!(replay_marker("mineagent-lab-2", &s, Some(key)).is_none());
+            assert!(replay_marker("mineagent-credits-10", &s, Some(key)).is_none());
+            let args = goal("credits")
+                .with("freshWorld", true)
+                .with("portalCamp", false);
+            let replay = args.clone().with("resumeLake", key);
+            assert_eq!(
+                b.campaign_start(&replay, &s, &w).s("error"),
+                Some("invalid_arguments")
+            );
+            start(&mut b, &s, &w, args.clone());
+            let c = b.campaign.as_mut().unwrap();
+            assert!(!apply_replay(c, &s, &replay, None));
+            assert!(!apply_replay(
+                c,
+                &s,
+                &replay.clone().with("lakeSearchLegs", 12),
+                marker
+            ));
+            assert!(!apply_replay(
+                c,
+                &s,
+                &replay.clone().with("surveyLakes", true),
+                marker
+            ));
+            assert!(!apply_replay(
+                c,
+                &s,
+                &replay.clone().with("portalCamp", true),
+                marker
+            ));
+            assert_eq!((c.lake_legs, c.lake_recovery.retries), (0, 0));
+            assert!(apply_replay(c, &s, &replay, marker));
+            assert_eq!((c.lake_legs, c.lake_recovery.retries), (legs, stalls));
+            assert!(!c.survey_lakes(&args));
+            assert!(!c.lake_rearmed);
+            assert_eq!(
+                c.lake_recovery.origin,
+                (key == "stalled8").then_some(s.feet())
+            );
+            assert_eq!(c.lake_recovery.stalled_kit.is_some(), key == "stalled8");
+            assert!(c.lava_start.is_none());
+            s.inventory[0] = Some(Item::new("bucket", 1));
+            s.inventory[2] = Some(Item::new("water_bucket", 1));
+            assert!(replay_marker("mineagent-credits-8", &s, Some(key)).is_none());
+            c.observe_lava_supplies(&s, &args);
+            assert_eq!(c.lava_start, Some(legs));
+            assert_eq!(c.survey_lakes(&args), key == "spent48");
+        }
+    }
+
     #[test]
     fn timing_preserves_entry_task_across_a_campaign_handoff() {
         let (mut b, s, w) = fixture();

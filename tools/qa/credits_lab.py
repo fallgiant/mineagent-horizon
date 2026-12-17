@@ -74,6 +74,9 @@ def launch(folder, game, name, runtime, evidence, resume, agent_display=False):
     env = dict(HOME=str(game), INST_DIR=str(game), HORIZON_HOME=str(game),
                XDG_RUNTIME_DIR=str(runtime), MINEAGENT_INSTANCE=name,
                LD_LIBRARY_PATH=str(folder), PATH="/usr/bin", LANG="C.UTF-8")
+    # Fresh launches (including every overnight attempt) never inherit this.
+    if resume is not None and "searchReceipt" in resume:
+        env["MINEAGENT_RESUME_LAKE"] = resume["searchReceipt"]["marker"]
     graphics = ["--headless"]
     if agent_display:
         env.update(private_display(USER_RUNTIME))

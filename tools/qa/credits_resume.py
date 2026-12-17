@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -141,7 +142,71 @@ def passive_trace(row):
             and isinstance(trace.get("outcome"), str) and bool(trace["outcome"]))
 
 
-def history(game, instance):
+def search_receipt(events):
+    """Only two unambiguous pre-water stops. Never infer a route or restore a target."""
+    rows = [r for r in events if r["event"] == "campaign"]
+    if len(rows) < 3 or events[-1]["event"] in ("death", "dimension"):
+        return None
+    last = rows[-1]
+    block, counts = last.get("position"), last.get("inventory")
+    if not (isinstance(block, list) and len(block) == 3 and all(type(v) is int for v in block)
+            and isinstance(counts, dict) and all(type(v) is int and v > 0 for v in counts.values())
+            and counts.get("minecraft:bucket", 0) >= 2 and counts.get("minecraft:flint_and_steel")):
+        return None
+    # Missing older observations cannot establish the original automatic cap.
+    prev = -1
+    for r in rows:
+        legs, stalls = r.get("lakeLegs"), r.get("lakeStalls")
+        inv = r.get("inventory")
+        if not (type(legs) is int and prev <= legs <= 48 and legs >= 0
+                and type(stalls) is int and 0 <= stalls <= 8
+                and r.get("dimension") == credits.OVERWORLD and r.get("respawns") == 0
+                and isinstance(inv, dict) and "minecraft:water_bucket" not in inv):
+            return None
+        prev = legs
+    pair = last["lakeLegs"], last["lakeStalls"]
+    marker = {(48, 0): "spent48", (0, 8): "stalled8"}.get(pair)
+    if not marker or any(r["event"] in ("dimension", "death") for r in events):
+        return None
+    if marker == "stalled8":
+        # Reconstruct the baseline only at the original stall, before any kit gains.
+        first = next(i for i, r in enumerate(rows) if r["lakeStalls"] == 8)
+        if not any(r["lakeStalls"] in range(1, 8) for r in rows[:first]) or any(
+                r["lakeStalls"] != 8 or r.get("position") != block or r["inventory"] != counts
+                for r in rows[first:]):
+            return None
+    elif not any(0 < r["lakeLegs"] < 48 for r in rows):
+        return None
+    tick = -1
+    for r in rows[-2:]:
+        plan = r.get("planSnapshot")
+        if plan is None:
+            plan = r.get("previousPlanSnapshot")
+        now = r.get("observedTick")
+        if not (r.get("active") is True and r.get("screen") == "playing"
+                and r.get("onGround") is True and r.get("inWater") is False
+                and r.get("position") == block and r["inventory"] == counts
+                and (r["lakeLegs"], r["lakeStalls"]) == pair
+                and isinstance(plan, dict) and plan.get("surveyLakes") is False
+                and plan.get("block") == block and plan.get("onGround") is True
+                and plan.get("inWater") is False and type(plan.get("tick")) is int
+                and type(now) is int and tick < plan["tick"] <= now <= plan["tick"] + 60):
+            return None
+        tick = plan["tick"]
+    return dict(marker=marker, block=block, counts=counts, planTick=tick)
+
+
+def search_args(info, status, state, inventory):
+    receipt = info.get("searchReceipt")
+    if (not receipt or status.get("resumeLakeCapability") != receipt["marker"]
+            or state.get("dimension") != credits.OVERWORLD or state.get("screen") != "playing"
+            or state["player"].get("block_pos") != receipt["block"]
+            or inventory.get("counts") != receipt["counts"] or inventory.get("carried") is not None):
+        return {}
+    return {"resumeLake": receipt["marker"]}
+
+
+def history(game, instance, *, continuation=False):
     managed(game, instance)
     resumes = game/"resumes"
     if resumes.exists() or resumes.is_symlink():
@@ -216,6 +281,11 @@ def history(game, instance):
               and create.get("recovery", False) is info["recovery"] and create.get("fastStart", False) is info["fastStart"]
               and all(spawn[k] is False for k in ("commands", "bonusChest", "seenCredits", "dragonKilled")),
               "Changed identity, policy or game mode")
+        # No inherited proof from a different attempt. A pre-start profile retry
+        # has no new campaign, so only the most recent real audit is considered.
+        info.pop("searchReceipt", None)
+        if continuation and info["used"] == 0 and (receipt := search_receipt(middle)):
+            info["searchReceipt"] = receipt
         spent = max(sum(e["event"] == "death" for e in middle), max(e.get("respawns", 0) for e in middle))
         info.update(used=info["used"]+spent, ticks=spawn["ticks"],
                     previous={k: digest(folder/k) for k in ("audit.jsonl", "client.log", "config.json")})
@@ -223,8 +293,24 @@ def history(game, instance):
     return info
 
 
+def same_loadout(player, receipt):
+    # 26.3 persists worn armor and offhand separately from storage.
+    counts = {}
+    equipment = player.get("equipment", {})
+    if not isinstance(equipment, dict) or not isinstance(player.get("Inventory"), list):
+        return False
+    for stack in [*player["Inventory"], *equipment.values()]:
+        if not isinstance(stack, dict) or not isinstance(stack.get("id"), str):
+            return False
+        amount = stack.get("count", 1)
+        if type(amount) is not int or amount <= 0:
+            return False
+        counts[stack["id"]] = counts.get(stack["id"], 0) + amount
+    return counts == receipt["counts"]
+
+
 def prepare(game, instance):
-    info = history(game, instance)
+    info = history(game, instance, continuation=True)
     # Horizon writes its settings and logs in this home. Never let a
     # redirected top-level entry point at somebody else's client.
     for entry in game.iterdir():
@@ -251,4 +337,8 @@ def prepare(game, instance):
         copy = folder/path.name
         shutil.copyfile(regular(path), copy)
         info["checkpoint"][copy.name] = digest(copy)
+    if "searchReceipt" in info and (saved["dimension"] != credits.OVERWORLD
+            or list(map(math.floor, saved["position"])) != info["searchReceipt"]["block"]
+            or not same_loadout(credits.read_dat(folder/info["ownerFile"]), info["searchReceipt"])):
+        del info["searchReceipt"]
     return folder, info
