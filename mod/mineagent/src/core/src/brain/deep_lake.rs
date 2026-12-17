@@ -179,6 +179,16 @@ pub(super) fn funded_mine(
             || super::vertical::gravel_branch(s, w, recent).is_some())
 }
 
+impl super::Campaign {
+    // Only consider freeing space if the exact post-discard inventory
+    // unlocks a real, dry continuation. Never commit the preview: the
+    // live inventory and every movement are checked again after receipt.
+    pub(in super::super) fn gallery_room(&self, after: &Snapshot, w: &dyn BlockView) -> bool {
+        self.stages.get(self.index).is_some_and(|stage|
+            self.deep_lake.gallery_preview(after, w, stage, &self.trail))
+    }
+}
+
 impl Probe {
     pub(super) fn total_legs(&self) -> u32 {
         self.retired_legs + self.legs
@@ -945,6 +955,31 @@ impl Probe {
         None
     }
 
+    // A higher mine departure can leave room for part of the long
+    // gallery. Reserve the original stair and exit, including the mouth,
+    // before counting whole flights. This is a ceiling only: gallery_spine
+    // still checks every witnessed step and remaining capacity on each leg.
+    fn gallery_limit(&self) -> u32 {
+        let Some(origin) = self.columns.first() else { return FLAT_LEGS; };
+        if origin.y <= BANK_Y { return FLAT_LEGS; }
+        let reserved = 1 + self.exit_len.max(2) + origin.y.abs_diff(BANK_Y) as usize;
+        let slots = super::return_path::CAPACITY.saturating_sub(reserved);
+        (slots as u32 / FLIGHT as u32).clamp(FLAT_LEGS, deep_meal::LONG_GALLERY)
+    }
+
+    fn gallery_preview(&self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath) -> bool {
+        if self.done || self.rejoining || self.mouth.is_some() || self.shaft
+            || self.end != Some(after.feet()) || self.flat < FLAT_LEGS
+            || self.flat >= self.gallery_limit() || stage.get("lakeSearchLegs").is_some()
+            || !authorized(stage) || !deep_meal::gallery_ready(after, self.flat)
+        {
+            return false;
+        }
+        let mut test = self.clone();
+        test.direct(after, w, stage, trail, 0).is_some_and(|moves|
+            test.decision == "gallery" && !moves.is_empty())
+    }
+
     fn direct(
         &mut self,
         s: &Snapshot,
@@ -1016,18 +1051,16 @@ impl Probe {
                 .div_ceil(FLIGHT as u32)
                 .max(12)
         };
+        let gallery_limit = self.gallery_limit();
         let extend = self.flat >= FLAT_LEGS
             && !surface
             && !self.shaft
             && self.end == Some(start)
             && stage.get("lakeSearchLegs").is_none()
-            && self
-                .columns
-                .first()
-                .is_some_and(|p| p.y <= 0 && p.y > BANK_Y)
+            && self.flat < gallery_limit
             && deep_meal::gallery_ready(s, self.flat);
         let budget = if extend {
-            deep_meal::LONG_GALLERY
+            gallery_limit
         } else {
             FLAT_LEGS
         };
@@ -1084,7 +1117,7 @@ impl Probe {
         if !opening {
             self.decision = "no_return";
             if extend {
-                let remaining = (deep_meal::LONG_GALLERY - self.flat) as usize * FLIGHT as usize;
+                let remaining = (gallery_limit - self.flat) as usize * FLIGHT as usize;
                 let departure = self.columns.get(..=self.exit_len)?;
                 if !trail.gallery_spine(s, w, departure, remaining, self.witnessed_exit) {
                     return None;
@@ -2160,6 +2193,45 @@ mod tests {
             assert_eq!(probe.flat, FLAT_LEGS);
             assert_eq!(cuts, (level - BANK_Y) * 3 + 20 * 2);
             assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn higher_mine_spends_only_the_gallery_that_fits_its_verified_return() {
+        for axis in 0..4 {
+            let (mut s, mut w, mut trail, stage) = mine_at(27);
+            let mouth = s.feet();
+            let mut probe = Probe::default();
+            while probe.flat < FLAT_LEGS {
+                let moves = probe.leg(&s,&w,&stage,&trail,axis).unwrap();
+                for m in moves { land(&mut s,&mut w,&mut trail,&m); }
+            }
+            let cap = probe.gallery_limit();
+            assert!(cap > FLAT_LEGS && cap < deep_meal::LONG_GALLERY);
+            let reserved = probe.exit_len + 1 + 81;
+            assert!(reserved + (cap * FLIGHT as u32) as usize <= super::return_path::CAPACITY);
+            assert!(reserved + ((cap + 1) * FLIGHT as u32) as usize > super::return_path::CAPACITY);
+            let mut explicit = stage.clone();
+            explicit.set("lakeSearchLegs", 80);
+            assert!(!probe.gallery_preview(&s,&w,&explicit,&trail));
+            let mut wet = w.clone();
+            wet.set(mouth, "water");
+            assert!(!probe.gallery_preview(&s,&wet,&stage,&trail));
+            let mut packed = s.clone();
+            packed.inventory[4..35].fill(Some(crate::snapshot::Item::new("cobblestone",64)));
+            assert!(!probe.gallery_preview(&packed,&w,&stage,&trail));
+            packed.inventory[4] = None;
+            assert!(probe.gallery_preview(&packed,&w,&stage,&trail));
+            assert_eq!(probe.flat, FLAT_LEGS);
+            for _ in FLAT_LEGS..cap {
+                let moves = probe.leg(&s,&w,&stage,&trail,axis).unwrap();
+                for m in moves { land(&mut s,&mut w,&mut trail,&m); }
+                assert!(trail.route(&s,&w).is_some());
+            }
+            assert!(probe.leg(&s,&w,&stage,&trail,axis).is_none());
+            assert_eq!(probe.decision,"leg_budget");
+            assert_eq!(probe.flat,cap);
+            assert!(trail.recorded(mouth));
         }
     }
 
