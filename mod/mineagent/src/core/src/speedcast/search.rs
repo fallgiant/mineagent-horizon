@@ -136,6 +136,10 @@ fn water_stance(
 }
 
 fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
+    checked_leg(s, w, p, false)
+}
+
+fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> Option<BlockPos> {
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_place = false;
     ctx.allow_break = false;
@@ -154,6 +158,8 @@ fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
                 && DIR.iter().all(|&(dx, dz)| {
                     w.block(m.to.offset(dx, 0, dz))
                         .is_some_and(|b| !b.dangerous && !b.is_lava())
+                        && (!rear_row || w.block(m.to.offset(dx, -1, dz))
+                            .is_some_and(|b| !b.dangerous && !b.is_lava()))
                 })
         }))
     .then(|| path.moves.get(31).map_or(p, |step| step.to))
@@ -204,6 +210,10 @@ fn water_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>)
 }
 
 impl Speedcast {
+    pub(crate) fn compact_stock(s: &Snapshot) -> bool {
+        edge::stocked(s)
+    }
+
     // A visible stream or a deep source is not a cooling opportunity.
     // Keep the current route until a potentially useful edge comes into view.
     pub(crate) fn mining_source(w: &dyn BlockView, p: BlockPos, water: bool) -> bool {
@@ -351,6 +361,7 @@ fn survey(
         world,
         seen: RefCell::new(HashMap::new()),
     };
+    let mut compact_probes = if purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let mut nearby = leads(s, w, water);
     // A single row of shallow sources is useful with a diamond pick.
     // Even/even sampling misses every odd row or column. Interleave a
@@ -374,14 +385,14 @@ fn survey(
         }
         nearby.sort_by_key(|p| p.dist_sqr(f));
     }
-    if let Some(route) = route(s, w, purpose, nearby, failed) {
+    if let Some(route) = route(s, w, purpose, nearby, failed, &mut compact_probes) {
         return (route.0 != s.feet()).then_some(route);
     }
     if w.seen.borrow().len() > LIMIT - 4000 {
         return None;
     }
     let distant = horizon(s, w, purpose);
-    route(s, w, purpose, distant, failed).filter(|r| r.0 != s.feet())
+    route(s, w, purpose, distant, failed, &mut compact_probes).filter(|r| r.0 != s.feet())
 }
 
 // Sweep square rings in every cardinal direction, leaving at least a
@@ -449,10 +460,12 @@ fn route(
     purpose: Purpose,
     seeds: Vec<BlockPos>,
     failed: &VecDeque<(BlockPos, u64, bool)>,
+    compact_probes: &mut usize,
 ) -> Option<(BlockPos, BlockPos)> {
     let water = purpose == Purpose::FillBucket;
     let mut tried = HashSet::new();
     let mut banks: Vec<Bank> = vec![];
+    let mut rims = Vec::new();
     let mut regions = 0;
     for seed in seeds.into_iter().take(96) {
         if tried.contains(&seed) || !visible(s, w, seed) {
@@ -506,6 +519,23 @@ fn route(
             // Try at least one bank per pool before more expensive alternate
             // routes. A nearby ravine should not consume the whole search.
             candidates.sort_by_key(|v| v.0);
+            // The nearest point on a lake need not be the centre of
+            // a four-cell edge. Keep up to two distinct orientations
+            // before the conventional position sampler drops them.
+            if *compact_probes > 0 && size >= 16 {
+                let mut faces = HashSet::new();
+                for &(cost, at, (a, b)) in &candidates {
+                    if faces.len() == 2 { break; }
+                    let back = at.offset(a, 0, b);
+                    if faces.contains(&(a,b))
+                        || failed.iter().any(|(p, _, kind)| !*kind && p.dist_sqr(back) <= 100)
+                        || ![-1, 1, 2].into_iter().all(|i| source(w, at.offset(-a-b*i, -1, -b+a*i), false))
+                        || !solid(w, at.offset(-a, -2, -b))
+                    { continue; }
+                    faces.insert((a,b));
+                    rims.push((cost, at, back));
+                }
+            }
             // The nearest six cells can all lie on one unusable slope.
             // Try another side before repeating a failed orientation.
             if !water {
@@ -524,6 +554,22 @@ fn route(
             for (rank, (cost, p, d)) in candidates.into_iter().take(6).enumerate() {
                 banks.push((cost + rank as i64 * 2048, p, d));
             }
+        }
+    }
+    // Preview from the rear dry row, never the lava lip. The compact
+    // controller validates both centre floors, a continuous supply shore,
+    // enough scoopable sources and the exact working volume. Only a route
+    // to that same rim counts. Recheck the actual cast after arrival.
+    rims.sort_by_key(|r| r.0);
+    for (_, at, back) in rims {
+        if *compact_probes == 0 { break; }
+        *compact_probes -= 1;
+        let mut arrival = s.clone();
+        arrival.pos = back.bottom_center();
+        if edge::hint(&arrival, w).is_some_and(|h| h.get("observedAt") == Some(&Json::from(at.arr())))
+            && let Some(leg) = checked_leg(s, w, back, true)
+        {
+            return Some((back, leg));
         }
     }
     banks.sort_by_key(|v| v.0);
@@ -907,6 +953,96 @@ mod tests {
             }
         }
         assert_eq!(Speedcast::mining_bank(&sim.snapshot(), &sim.world), None);
+    }
+
+    fn compact_pool(d: (i32, i32), range: i32) -> Sim {
+        let mut sim = prep();
+        sim.give(2, "cobblestone", 12);
+        sim.give(4, "dirt", 2);
+        for z in range..range + 6 {
+            for x in -1..=2 {
+                sim.world.set(BlockPos::new(d.0*z + d.1*x, 63, d.1*z - d.0*x), "lava");
+            }
+        }
+        sim
+    }
+
+    #[test]
+    fn distant_compact_rim_uses_rear_row_across_a_dry_descent() {
+        for d in DIR {
+            let mut sim = compact_pool(d, 18);
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    sim.world.set(BlockPos::new(x,64,z), "stone");
+                }
+            }
+            sim.pos.y += 1.;
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let back = BlockPos::new(16*d.0,64,16*d.1);
+            let mut policy = Speedcast::default();
+            assert_eq!(policy.approach_bank(&s, &sim.world), Some(back), "{d:?}");
+            assert!(policy.approach_bank(&s, &sim.world).is_none());
+            s.pos = back.bottom_center();
+            assert_eq!(edge::hint(&s, &sim.world).unwrap().b("compactEdge"), Some(true));
+            assert!(policy.approach_bank(&s, &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn compact_horizon_reuses_one_read_budget_then_rechecks_after_32_moves() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let sim = compact_pool((0, 1), 42);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut w = Count(sim.world, Cell::new(0));
+        let mut policy = Speedcast::default();
+        let step = policy.approach_bank(&s, &w).unwrap();
+        assert!((30..=32).contains(&step.z), "{step:?}");
+        let reads = w.1.get();
+        assert!(reads <= LIMIT);
+        assert!(policy.approach_bank(&s, &w).is_none());
+        assert_eq!(w.1.get(), reads);
+        s.pos = step.bottom_center();
+        s.tick += 160;
+        for x in -1..=2 {
+            for z in 42..48 {
+                w.0.set(BlockPos::new(x,63,z), "stone");
+            }
+        }
+        assert!(policy.approach_bank(&s, &w).is_none());
+        assert!(w.1.get() <= reads + LIMIT);
+    }
+
+    #[test]
+    fn compact_survey_refuses_hidden_or_unreachable_edges_and_rechecks_the_kit() {
+        for case in ["wall", "trench", "low_stock", "no_plug", "remote", "threat"] {
+            let mut sim = compact_pool((0,1), 18);
+            match case {
+                "wall" => for x in -8..=8 {
+                    for y in 64..=67 { sim.world.set(BlockPos::new(x,y,7), "stone"); }
+                },
+                "trench" => for x in -64..=64 {
+                    for y in 58..=63 { sim.world.set(BlockPos::new(x,y,7), "air"); }
+                },
+                "low_stock" => sim.give(2, "cobblestone", 11),
+                "no_plug" => sim.inventory[4] = None,
+                "threat" => sim.entities.push(EntityInfo {
+                    alive: true, hostile: true, pos: Vec3::new(0.5,64.,18.5), ..Default::default()
+                }),
+                _ => {}
+            }
+            let mut s = sim.snapshot();
+            s.integrated = case != "remote";
+            assert!(approach_bank(&s, &sim.world).is_none(), "{case}");
+        }
     }
 
     #[test]

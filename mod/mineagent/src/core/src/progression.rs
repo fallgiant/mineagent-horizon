@@ -2509,6 +2509,16 @@ impl<'a> Survey<'a> {
             if blocks.s("tool").is_some() {
                 return Some(blocks);
             }
+            // On soil or dunes there may be no local mould material.
+            // A stocked edge kit still merits the normal bounded survey.
+            // Keep local scaffold acquisition and any rejected nearby
+            // pool on their original fallback instead of circling them.
+            if searching && self.dig && s.feet().y >= 48
+                && self.near("lava").is_none()
+                && crate::speedcast::Speedcast::compact_stock(s)
+            {
+                return Some(Self::lake_scout(true));
+            }
         }
         None
     }
@@ -3817,6 +3827,36 @@ mod tests {
     }
     fn mining(goal: &str) -> Json {
         args(goal).with("pinnedGather", true).with("allowBreak", true)
+    }
+
+    #[test]
+    fn compact_stock_can_survey_without_local_scaffolding_but_keeps_fallbacks() {
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("bucket", 1), ("water_bucket", 1),
+            ("dirt", 2), ("cobblestone", 12), ("flint_and_steel", 1)]);
+        s.integrated = true;
+        let mut w = GridWorld::flat();
+        w.ground = 48;
+        w.set(s.feet().down(), "grass_block");
+        let check = |s: &Snapshot, w: &GridWorld, enabled: bool| {
+            let mut survey = Survey::new(s, w);
+            survey.pinned = true;
+            survey.dig = true;
+            survey.speedcast = true;
+            survey.can_cast = true;
+            survey.survey_lakes = enabled;
+            survey.direct_frame()
+        };
+        assert_eq!(check(&s, &w, true).unwrap().b("seekLake"), Some(true));
+        assert!(check(&s, &w, false).is_none());
+        s.inventory[4].as_mut().unwrap().count = 11;
+        assert!(check(&s, &w, true).is_none());
+        s.inventory[4].as_mut().unwrap().count = 12;
+        w.set(s.feet().offset(4, -1, 0), "lava");
+        assert!(check(&s, &w, true).is_none());
+        w.set(s.feet().offset(4, -1, 0), "air");
+        w.set(s.feet().offset(1, 0, 0), "stone");
+        w.set(s.feet().offset(1, -1, 0), "dirt");
+        assert_eq!(check(&s, &w, true).unwrap().s("tool"), Some("baritone.mine"));
     }
 
     #[test]
