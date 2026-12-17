@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+On `5b2941e50f2c` the [shallow course](results/dec17/surface_parkour4.jsonl) took 35 ticks with a jump, compared with 47 for the [walking control](results/dec17/surface_parkour6.jsonl). The [deeper course](results/dec17/surface_parkour5.jsonl) took 44 ticks along a dry detour. These are single supplied crossings.
+
 The [full inventory replay](results/dec17/probe_pack4.jsonl) on `5b2941e50f2c` verified 24 cuts, a single dropped stack of 64 on the return stair, 333 cobblestone still carried, one slot free on landing and zero damage. Earlier tests found immediate pickup, an unconfirmed drop counter and a second unnecessary throw. The final verifier counts the matching server item entity and the carried inventory directly. The [fortress stairs replay](results/dec17/dimension36.jsonl) confirmed ascent, intact terrain and a server-credited kill of a stationary blaze. This isolates pursuit geometry. Moving blaze combat is tested separately.
 
 Three supplied trials on `d9a4f49bee32` checked recovery around trees. The [rooted canopy](results/dec17/canopy_table1.jsonl) produced a wooden pick and one cobblestone in 352 ticks after a failed crafting site. The [plank control](results/dec17/canopy_table2.jsonl) refused four times over 101 ticks without cutting through planks. The [poplar bank replay](results/dec17/poplar_bank1.jsonl) moved 14.43 blocks from the trapped position in 74 ticks with the kit intact. It started with a fresh search history, centered stance, no live enemy and a reconstructed perimeter.
