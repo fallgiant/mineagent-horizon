@@ -197,6 +197,9 @@ def veins(case):
 
 def terrain(case):
     d, _ = CASES[case]
+    # The normal west-side buttress at z39–40 would replace four
+    # withdrawal ore cells. Keep it beyond the entire mining alcove.
+    buttress = 50 if case == "withdrawal" else 39
     commands = [
             "fill -7 110 -4 7 119 58 netherrack hollow",
             "fill -6 111 -3 6 111 57 netherrack",
@@ -209,7 +212,7 @@ def terrain(case):
             "fill -6 111 32 6 111 57 polished_blackstone_bricks",
             "fill -6 112 32 -6 117 57 blackstone",
             "fill 6 112 32 6 117 57 blackstone",
-            f"fill {-5*d} 112 39 {-4*d} 115 40 chiseled_polished_blackstone"]
+            f"fill {-5*d} 112 {buttress} {-4*d} 115 {buttress+1} chiseled_polished_blackstone"]
     if case in HUNTS:
         # The approach is outside activation range at the aperture. A normal
         # spawner can reroll a zero-drop kill. There is no summoned blaze.

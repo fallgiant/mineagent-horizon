@@ -319,6 +319,31 @@ class Withdrawal(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify_yield(dict(nuggets=13),cuts)
 
+    def test_ordered_fixture_fills_leave_all_ore_cells_intact(self):
+        # Reconstruct the actual server fill order, including decorations
+        # placed AFTER ore. Defining expected ore alone cannot catch this.
+        for case in lab.CASES:
+            cells = {}
+            for line in lab.terrain(case):
+                fields = line.split()
+                if fields[0] != "fill":
+                    continue
+                x,y,z,u,v,t = map(int,fields[1:7])
+                block = fields[7]
+                for i in range(min(x,u),max(x,u)+1):
+                    for j in range(min(y,v),max(y,v)+1):
+                        for k in range(min(z,t),max(z,t)+1):
+                            inside = i not in (x,u) and j not in (y,v) and k not in (z,t)
+                            cells[i,j,k] = "air" if inside and fields[8:] == ["hollow"] else block
+            with self.subTest(case=case):
+                self.assertEqual(lab.audit_vein(case,cells), [])
+                if case == "withdrawal":
+                    self.assertEqual(cells[-4,112,39], "nether_gold_ore")
+                    self.assertEqual(cells[-4,113,50], "chiseled_polished_blackstone")
+                    cells[-4,112,39] = "chiseled_polished_blackstone"
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected vein edits"):
+                        lab.audit_vein(case,cells)
+
     def test_both_real_receipt_variants(self):
         for eye in (False,True):
             result = lab.verify("withdrawal",withdrawal_trace(eye),[1])
