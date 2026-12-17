@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-d2c7510e3be1` with bridge SHA-256 `696f587d15c881e003bd9eff3f19168b2247bd14719e438cb5c746711909544e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-eacff7bb7c8d` with bridge SHA-256 `87c72e103ff81d53080184fea1f380a14d23ec139702c10ddc12eb90043575e7`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+The [nine-donor bank](results/dec17/compact_salvage.jsonl) on `eacff7bb7c8d` recovered the center lava bucket before placing water and entered the Nether in 43.865 seconds. The [rotated deep bank](results/dec17/compact_deep.jsonl) verified conversion below the second drain and entered in 45.163 seconds. Each supplied trial required ten distinct lava pickups. The timings include transit but exclude discovery and gathering. Neither trial measures the success rate on natural lakes.
 
 On `3b0707006c37`, two supplied trials verified post-diamond cooking. The [mine trial](results/dec17/deep_meal3.jsonl) converted one log, cooked a steak, recovered its furnace and descended four levels below the starting position with 15 confirmed cuts. The first two attempts were rejected by checks that mistook a pickup jump for climbing out and required a single compass direction. The verifier now checks the mined route against the original terrain and server state. The [surface trial](results/dec17/deep_meal5.jsonl) visited 12 distinct dry survey points before cooking one steak, keeping seven coal and one raw iron, and descending four levels. Its first attempt left the prepared area, which was expanded for the rerun.
 
