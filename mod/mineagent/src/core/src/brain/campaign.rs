@@ -7024,6 +7024,61 @@ mod tests {
     }
 
     #[test]
+    fn grounded_heel_above_water_rejoins_supported_beach_before_spending_lava_legs() {
+        // Series 21. After a water fill, the centre was over a source
+        // while the adjacent dry shore was four layers of supported sand.
+        for (x,z) in [(0,-1), (0,1), (1,0), (-1,0)] {
+            // The four sampled mob distances fit a centre 0.11 blocks
+            // beyond the edge and 0.07 blocks off the shore tile's axis.
+            let mut sim = Sim::new(GridWorld::flat(),Vec3::new(
+                0.5 + x as f64 * 0.39 - z as f64 * 0.07, 64.,
+                0.5 + z as f64 * 0.39 + x as f64 * 0.07,
+            ));
+            let f=sim.snapshot().feet();
+            let lip=f.offset(x,0,z);
+            for i in -4..=4 {
+                for j in -4..=0 {
+                    sim.world.set(f.offset(x*j-z*i,-1,z*j+x*i),"water");
+                }
+            }
+            for i in 1..=4 { sim.world.set(lip.offset(0,-i,0),"sand"); }
+            sim.world.set(lip.offset(0,-5,0),"sandstone");
+            sim.give(0,"water_bucket",1);
+            let s=sim.snapshot();
+            assert!(s.on_ground && !s.in_water && !crate::forage::safe(&sim.world,f));
+            let mut b=Brain::new("qa","session".into());
+            let stage=goal("credits");
+            start(&mut b,&s,&sim.world,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.lake_legs=40;
+            c.last=Json::obj();
+            let scout=Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["lava"]);
+            b.scout(&mut c,&s,&sim.world,&stage,&scout);
+            assert_eq!(c.last.s("strategy"),Some("recover_footing"));
+            assert_eq!(c.lake_legs,40);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place
+                && !b.nav.settings.allow_water && !b.nav.settings.allow_sprint);
+            for _ in 0..15 {
+                let controls=b.tick(&sim.snapshot(),&sim.world);
+                assert!(!controls.attack_hold && !controls.use_click);
+                sim.apply(&controls);
+                assert!(!sim.snapshot().in_water);
+                if sim.snapshot().feet()==lip {break;}
+            }
+            assert_eq!(sim.snapshot().feet(),lip);
+            assert!(crate::forage::safe(&sim.world,lip));
+            let mut no_contact=s.clone();
+            no_contact.pos=f.bottom_center();
+            assert!(crate::forage::ledge_support(&no_contact,&sim.world).is_none());
+            let mut wet=s.clone();
+            wet.in_water=true;
+            assert!(crate::forage::ledge_support(&wet,&sim.world).is_none());
+            sim.world.set(lip.offset(0,-5,0),"air");
+            assert!(crate::forage::ledge_support(&s,&sim.world).is_none());
+        }
+    }
+
+    #[test]
     fn escape_a_mud_ceiling_from_partial_mud_footing() {
         let (mut b, mut s, mut w) = fixture();
         s.health = 8.;

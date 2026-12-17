@@ -120,16 +120,22 @@ pub(crate) fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
         && supported(w, p.down())
 }
 
-/// The player can stop with the center above air and the heel still on
-/// a ledge. Recenter over the block actually bearing the player's weight.
+/// A heel can remain on a ledge while the centre is over air or the
+/// surface of a pond. Recenter on the existing support without swimming.
 pub(crate) fn ledge_support(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
     let f = s.feet();
     if !s.on_ground || s.in_water || s.in_lava || !s.pos.is_finite()
         || (s.pos.y - f.y as f64).abs() > 0.01
-        || !w.block(f.down()).is_some_and(|b| b.is_air())
     {
         return None;
     }
+    let under = w.block(f.down())?;
+    let shore = under.id == "water" && matches!(under.fluid, Fluid::Water { source: true, .. });
+    if !under.is_air() && !shore { return None; }
+    if shore && (s.eye_in_water || s.on_fire || s.vehicle_id.is_some() || s.gliding
+        || !s.vel.is_finite() || s.vel.horizontal_length() > 0.055
+        || ![f, f.up()].iter().all(|&p| w.block(p).is_some_and(|b| b.is_air())))
+    { return None; }
     let mut best = None;
     for dx in -1..=1 {
         for dz in -1..=1 {
@@ -137,6 +143,9 @@ pub(crate) fn ledge_support(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos>
             let delta = q.bottom_center().sub(s.pos);
             if q == f || delta.x.abs() >= 0.799 || delta.z.abs() >= 0.799
                 || !safe(w,q) || near_threat(s,q.center())
+                // Require contact with a full dry bank, not a neighbouring
+                // slab or a diagonal shortcut across two water columns.
+                || shore && (dx != 0 && dz != 0 || !w.block(q.down()).is_some_and(|b| b.full()))
             {
                 continue;
             }
