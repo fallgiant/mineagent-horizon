@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The first fresh trial in this batch stopped at step 156 after more than three minutes in a gravel pit with ten obsidian and flint and steel. The [supplied replay](results/dec17/portal_pit2.jsonl) on `25100dc72528` reproduced the local terrain and inventory, with a centered start, normalized foliage and mob spawning off. It escaped in 1.55 seconds, lit a new frame in 10.296 seconds and entered the Nether in 16.133 seconds. The original run remains a failed attempt.
+
 On `e20bf12b11b6`, the bot [jumped a shallow gap in 35 ticks](results/dec17/surface_parkour1.jsonl), [walked the same course in 47](results/dec17/surface_parkour2.jsonl) with jumping disabled and [routed around a deeper trench](results/dec17/surface_parkour3.jsonl). The [chestplate and axe](results/dec17/walker5.jsonl) and [full iron and sword](results/dec17/walker2.jsonl) intercepts recorded a server kill, zero damage and completed travel. The sword trial used `c37eb6aa3754`. The axe kit also had a zero-damage kill that missed the required lateral approach by 0.10 blocks. It remains a failed trial.
 
 On `fba3487cc084`, a [supplied lake trial](results/dec17/portal78.jsonl) with water, three empty buckets, 20 cobblestone, food, an iron pickaxe and ignition supplies lit the portal in 67.895 seconds and entered the Nether in 79.432 seconds. A [rotated low gallery](results/dec17/portal_recovery78.jsonl) confirmed reuse of an existing unlit frame. Neither measures natural lava discovery. On `664720e1a670`, [the flooded gravel fixture](results/dec17/shallow_gravel3.jsonl) left the wet seam intact and collected the dry gravel in 162 ticks after the landing fix.
