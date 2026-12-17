@@ -556,6 +556,7 @@ impl Campaign {
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
             .with("deepLakeLegs", self.deep_lake.legs)
+            .with("conventionalBankMisses", self.deep_lake.misses())
             .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
             .with("lakeStalls", self.lake_recovery.retries)
             .with("lakeRearmed", self.lake_rearmed)
@@ -2761,8 +2762,18 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "deep_lake_probe";
+                if c.deep_lake.legs == 1 && origin.y >= 48 {
+                    c.stair_exit = Some((s.dimension.clone(), origin));
+                }
                 if stage.i("lakeSearchLegs").is_some() { c.lake_legs += 1; }
                 c.trail.observe(s, w, true);
+            } else if seek_bank && fresh_scout && ids.contains(&"lava") && c.stationary_surveys < 2
+                && exit.is_none() && let Some(moves) = c.deep_lake.downhill(s, w, stage)
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "descend_bank_valley";
             } else if c.stationary_surveys < 2 && (exit.is_some() || buried(w, origin) || origin.y < 48)
                 && let Some(moves) = c.trail.route(s,w).or_else(|| {
                     (seek_flint || seek_bank && origin.y <= -8).then(|| return_path::branch_ascent(s, w, &[])).flatten()
@@ -3017,6 +3028,11 @@ impl Brain {
             }
         }
         c.last.set("surfaceWalk", surface_walk.is_some());
+        if strategy == "survey_bank" && fresh_scout && ids.contains(&"lava") && !seek_lake
+            && s.count("water_bucket") > 0 && !buried(w, origin)
+        {
+            c.deep_lake.missed_bank(origin);
+        }
         // Digging back to daylight isn't a failed survey of a lake.
         if seek_lake && !c.lake_recovery.charged
             && matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel" | "survey_gravel_valley")

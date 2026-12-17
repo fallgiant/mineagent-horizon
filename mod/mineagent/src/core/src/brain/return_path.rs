@@ -6,7 +6,7 @@ use crate::path::{Move, MoveKind, cost};
 use crate::snapshot::Snapshot;
 use std::collections::{BTreeSet, VecDeque};
 
-const CAPACITY: usize = 128;
+pub(super) const CAPACITY: usize = 128;
 const LEG: usize = 24;
 const SEGMENTS: usize = 4;
 const MIN_FLIGHT: i32 = 3;
@@ -45,7 +45,7 @@ fn tread(w: &dyn BlockView, p: BlockPos) -> bool {
         && !b.climbable && b.fluid == Fluid::None) && clear(w, p) && clear(w, p.up())
 }
 
-fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+pub(super) fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     tread(w, p)
         && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
             && e.pos.distance_sqr(p.center()) < 36.)
@@ -250,7 +250,7 @@ pub(super) fn still_safe(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
         && dry_step(s,w,m.from,m.to,m.kind).is_some()
 }
 
-fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+pub(super) fn dry_step(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
     if !safe(s,w,to) {return None;}
     let cost=match kind {
         MoveKind::Ascend if clear(w,from.up().up()) => cost::WALK_ONE_BLOCK+cost::jump_one_block(),

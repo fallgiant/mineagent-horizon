@@ -34,6 +34,12 @@ pub(crate) fn reserve(s: &Snapshot) -> u32 {
 }
 
 pub(crate) fn ready_except_food(s: &Snapshot, flat: u32) -> bool {
+    s.feet().y <= -8 && equipped(s, flat)
+}
+
+// The common budget includes every cut from the actual departure level.
+// The caller chooses between extending a mine and a new surface descent.
+pub(crate) fn equipped(s: &Snapshot, flat: u32) -> bool {
     if !s.integrated
         || !s.in_world
         || s.dead
@@ -49,7 +55,8 @@ pub(crate) fn ready_except_food(s: &Snapshot, flat: u32) -> bool {
         || s.vehicle.is_some()
         || s.vehicle_id.is_some()
         || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
-        || !(BANK_Y..=-8).contains(&s.feet().y)
+        || !(BANK_Y..=320).contains(&s.feet().y)
+        || flat > FLAT_LEGS
         || s.health < 18.
         || s.food < 18
         || s.count("water_bucket") == 0

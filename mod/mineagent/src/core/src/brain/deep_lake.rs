@@ -1,4 +1,4 @@
-//! One bounded extension of an existing mine. Only try the deep aquifer
+//! One bounded probe from an existing mine or a spent surface search. Try the deep aquifer
 //! horizon if we already have the tool and water for conventional cooling.
 use super::{BlockPos, BlockView, Json, Snapshot, return_path::ReturnPath};
 use crate::{
@@ -10,26 +10,124 @@ use crate::{
 use crate::progression::deep_meal::{self, BANK_Y, FLAT_LEGS, FLIGHT};
 const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
+// Twelve distinct conventional surveys cover at least a dozen different
+// banks. Do not charge retries from one cell or the optional speedcast legs.
+const MISSES: usize = 12;
+const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
+
 #[derive(Default)]
 pub(super) struct Probe {
     pub(super) legs: u32,
+    misses: Vec<BlockPos>,
+    rejected: Vec<BlockPos>,
+    last_valley: Option<BlockPos>,
+    mouth: Option<BlockPos>,
     flat: u32,
     done: bool,
     end: Option<BlockPos>,
     columns: Vec<BlockPos>,
 }
 
-fn ready(s: &Snapshot, stage: &Json, flat: u32) -> bool {
+fn authorized(stage: &Json) -> bool {
     stage.s("goal") == Some("credits")
         && stage.b("freshWorld") == Some(true)
         && ["allowBreak", "allowPlace", "surveyLakes", "explore"]
             .iter()
             .all(|k| stage.b(k) != Some(false))
-        && deep_meal::ready_except_food(s, flat)
-        && deep_meal::reserve(s) >= 8
 }
 
 impl Probe {
+    pub(super) fn missed_bank(&mut self, p: BlockPos) {
+        if self.untried()
+            && p.y >= 48
+            && self.misses.len() < MISSES
+            && !self
+                .misses
+                .iter()
+                .any(|q| super::horizontal_dist_sqr(*q, p) <= 36)
+        {
+            self.misses.push(p);
+        }
+    }
+
+    pub(super) fn misses(&self) -> usize {
+        self.misses.len()
+    }
+
+    fn surface_ready(&self, s: &Snapshot, stage: &Json) -> bool {
+        self.untried()
+            && self.misses.len() == MISSES
+            && authorized(stage)
+            && stage.i("lakeSearchLegs").is_none()
+            && deep_meal::equipped(s, 0)
+            && deep_meal::reserve(s) >= 8
+            && !s.using_item
+            && s.damage_taken <= 0.
+            && !self
+                .rejected
+                .iter()
+                .any(|p| super::horizontal_dist_sqr(*p, s.feet()) <= 36)
+    }
+
+    // A high ridge would overrun the return trail before reaching the
+    // target. Prefer a reversible, strictly lower landing over another
+    // horizontal sweep. Keep the fan small and reject every unproved edge.
+    pub(super) fn downhill(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+    ) -> Option<Vec<Move>> {
+        use super::return_path::dry_step;
+        use std::collections::{BTreeSet, VecDeque};
+        let start = s.feet();
+        if start.y <= MAX_MOUTH
+            || self.last_valley == Some(start)
+            || !self.surface_ready(s, stage)
+            || super::buried(w, start)
+        {
+            return None;
+        }
+        let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
+        let mut seen = BTreeSet::from([start]);
+        let mut best = None;
+        let mut low = start.y;
+        while let Some((from, path)) = queue.pop_front() {
+            if path.len() >= 8 || seen.len() >= 64 {
+                continue;
+            }
+            for (dx, dz) in AXES {
+                for (dy, kind, reverse) in [
+                    (-1, MoveKind::Descend, MoveKind::Ascend),
+                    (0, MoveKind::Traverse, MoveKind::Traverse),
+                ] {
+                    let to = from.offset(dx, dy, dz);
+                    if seen.contains(&to) || to.y < MAX_MOUTH {
+                        continue;
+                    }
+                    let Some(step) = dry_step(s, w, from, to, kind) else {
+                        continue;
+                    };
+                    if dry_step(s, w, to, from, reverse).is_none() {
+                        continue;
+                    }
+                    seen.insert(to);
+                    let mut next = path.clone();
+                    next.push(step);
+                    if to.y < low {
+                        low = to.y;
+                        best = Some(next.clone());
+                    }
+                    queue.push_back((to, next));
+                }
+            }
+        }
+        if best.is_some() {
+            self.last_valley = Some(start);
+        }
+        best
+    }
+
     pub(super) fn untried(&self) -> bool {
         !self.done && self.legs == 0
     }
@@ -45,27 +143,70 @@ impl Probe {
         if self.done {
             return None;
         }
-        self.done = true; // failure or interrupted flight hands back to the conventional exit
         let start = s.feet();
-        if self.legs >= 12 + FLAT_LEGS
+        let opening = self.legs == 0 && start.y > -8;
+        if opening {
+            if !(48..=MAX_MOUTH).contains(&start.y)
+                || !self.surface_ready(s, stage)
+                || w.min_y() > BANK_Y - 2
+                || !super::return_path::safe(s, w, start)
+                || !(0..=6).all(|y| w.block(start.offset(0, y, 0)).is_some_and(|b| b.is_air()))
+                || !w.block(start.down()).is_some_and(|b| {
+                    b.full()
+                        && !b.unsafe_floor
+                        && !b.falls
+                        && matches!(
+                            b.id.as_str(),
+                            "stone"
+                                | "grass_block"
+                                | "dirt"
+                                | "coarse_dirt"
+                                | "granite"
+                                | "andesite"
+                                | "diorite"
+                        )
+                })
+            {
+                return None;
+            }
+            self.mouth = Some(start);
+            self.columns.push(start);
+        }
+        let surface = self.mouth.is_some();
+        let limit = if surface {
+            (super::return_path::CAPACITY as u32).div_ceil(FLIGHT as u32) + 4
+        } else {
+            12
+        };
+        if self.legs >= limit + FLAT_LEGS
             || self.flat >= FLAT_LEGS
             || self.end.is_some_and(|end| end != start)
             || w.min_y() > BANK_Y - 2
-            || !ready(s, stage, self.flat)
+            || !authorized(stage)
+            || !(if surface {
+                deep_meal::equipped(s, self.flat)
+            } else {
+                deep_meal::ready_except_food(s, self.flat)
+            })
+            || deep_meal::reserve(s) < 8
         {
+            self.done = self.legs > 0;
             return None;
         }
-        // A resumed campaign may have no trail. Reuse the same verified
-        // dry ascent as the exit fallback, never a guessed surface bearing.
-        let exit = trail
-            .route(s, w)
-            .or_else(|| super::return_path::branch_ascent(s, w, &[]))?;
-        if exit.last()?.to.y <= start.y {
-            return None;
-        }
-        if self.columns.is_empty() {
-            self.columns.push(start);
-            self.columns.extend(exit.iter().map(|m| m.to));
+        // From the second handoff on, breaking is conditional on observing
+        // a real ascent. A failed/interrupted flight returns to the exit.
+        self.done = true;
+        if !opening {
+            let exit = trail
+                .route(s, w)
+                .or_else(|| super::return_path::branch_ascent(s, w, &[]))?;
+            if exit.last()?.to.y <= start.y {
+                return None;
+            }
+            if self.columns.is_empty() {
+                self.columns.push(start);
+                self.columns.extend(exit.iter().map(|m| m.to));
+            }
         }
         let cost = |b: &BlockInfo| inventory::route_break_ticks(s, b);
         let mut ctx = PathContext::new(w, &cost);
@@ -78,8 +219,20 @@ impl Probe {
             FLIGHT
         };
         let mut best = Vec::new();
+        // Keep a successful heading across campaign handoffs. Turning on
+        // every four-step segment soon runs the probe into its own stair.
+        let bearing = self
+            .columns
+            .windows(2)
+            .last()
+            .filter(|pair| surface && pair[1] == start)
+            .and_then(|pair| {
+                AXES.iter()
+                    .position(|&(x, z)| pair[0].x + x == start.x && pair[0].z + z == start.z)
+            })
+            .unwrap_or(heading as usize);
         for k in 0..4 {
-            let (dx, dz) = AXES[(heading as usize + k) % 4];
+            let (dx, dz) = AXES[(bearing + k) % 4];
             let mut moves = Vec::new();
             let mut from = start;
             for _ in 0..length {
@@ -89,6 +242,7 @@ impl Probe {
                         b.full()
                             && b.standable()
                             && !b.unsafe_floor
+                            && !b.avoid_break
                             && !b.falls
                             && !b.climbable
                             && b.fluid == Fluid::None
@@ -101,7 +255,7 @@ impl Probe {
                 {
                     break;
                 }
-                let Some(breaks) = cuts(&ctx, w, to, descending) else {
+                let Some(breaks) = cuts(&ctx, w, to, descending, self.mouth) else {
                     break;
                 };
                 moves.push(Move {
@@ -126,6 +280,15 @@ impl Probe {
                 break;
             }
         }
+        if opening && best.len() < FLIGHT as usize {
+            // No safe first flight. Spend no cuts here and try a different
+            // area instead of retrying this mouth after every handoff.
+            self.mouth = None;
+            self.columns.clear();
+            self.rejected.push(start);
+            self.done = self.rejected.len() >= 8;
+            return None;
+        }
         self.end = Some(best.last()?.to);
         self.columns.extend(best.iter().map(|m| m.to));
         self.legs += 1;
@@ -142,6 +305,7 @@ fn cuts(
     w: &dyn BlockView,
     to: BlockPos,
     descending: bool,
+    mouth: Option<BlockPos>,
 ) -> Option<Vec<BlockPos>> {
     let mut breaks = Vec::new();
     for p in [to.up().up(), to.up(), to]
@@ -164,12 +328,21 @@ fn cuts(
         if b.is_air() {
             continue;
         }
+        let collar = mouth.is_some_and(|m| p.y >= m.y - 4 && p.y <= m.y && m.dist_sqr(p) <= 32);
+        let soil = collar && matches!(b.id.as_str(), "grass_block" | "dirt" | "coarse_dirt");
+        let exposed = w.block(p.up())?.is_air() && w.block(p.up().up())?.is_air();
         if b.avoid_break
-            || !matches!(
-                b.id.as_str(),
-                "stone" | "deepslate" | "tuff" | "granite" | "diorite" | "andesite"
-            )
-            || (w.block(p.up())?.is_air() && w.block(p.up().up())?.is_air())
+            || (!soil
+                && !matches!(
+                    b.id.as_str(),
+                    "stone" | "deepslate" | "tuff" | "granite" | "diorite" | "andesite"
+                ))
+            || (exposed
+                && !(collar
+                    && (3..=7).all(|dy| {
+                        w.block(p.offset(0, dy, 0))
+                            .is_some_and(|roof| roof.is_air())
+                    })))
         {
             return None;
         } // never remove an existing open gallery's support
@@ -211,6 +384,124 @@ mod tests {
             trail,
             Json::obj().with("goal", "credits").with("freshWorld", true),
         )
+    }
+
+    fn surface(y: i32) -> (Snapshot, GridWorld, Probe, Json) {
+        let (mut s, _, _, stage) = mine();
+        let mut w = GridWorld::flat();
+        w.ground = y;
+        s.pos = BlockPos::new(0, y, 0).bottom_center();
+        let mut probe = Probe::default();
+        for i in 0..MISSES {
+            probe.missed_bank(s.feet().offset(-8 * (i as i32 + 1), 0, 0));
+        }
+        (s, w, probe, stage)
+    }
+
+    #[test]
+    fn surface_bank_counter_ignores_retries_and_preserves_the_probe_until_funded() {
+        let (mut s, w, _, stage) = surface(64);
+        let mut p = Probe::default();
+        let trail = ReturnPath::default();
+        for i in 0..20 {
+            p.missed_bank(s.feet().offset(i % 6, 0, 0));
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+            assert!(p.untried());
+        }
+        assert_eq!(p.misses(), 1);
+        for i in 1..MISSES {
+            p.missed_bank(s.feet().offset(8 * i as i32, 0, 0));
+        }
+        for bad in [
+            stage.clone().with("lakeSearchLegs", 0),
+            stage.clone().with("allowBreak", false),
+            stage.clone().with("surveyLakes", false),
+            stage.clone().with("freshWorld", false),
+        ] {
+            assert!(p.leg(&s, &w, &bad, &trail, 0).is_none());
+        }
+        s.food = 17;
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        s.food = 20;
+        s.inventory[0].as_mut().unwrap().damage = 1300;
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        s.inventory[0].as_mut().unwrap().damage = 0;
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_some());
+    }
+
+    #[test]
+    fn surface_probe_crosses_the_soil_once_and_preserves_an_observed_stair() {
+        let (mut s, mut w, mut p, stage) = surface(64);
+        for x in -5..=5 {
+            for z in -5..=5 {
+                w.set(BlockPos::new(x, 63, z), "grass_block");
+                w.set(BlockPos::new(x, 62, z), "dirt");
+            }
+        }
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        for n in 0..30 {
+            let path = p.leg(&s, &w, &stage, &trail, n).expect("a dry flight");
+            for m in path {
+                assert_eq!(m.kind, MoveKind::Descend);
+                assert!(m.to.x > s.feet().x);
+                for cut in m.breaks {
+                    assert_ne!(cut, m.from.down());
+                    w.set(cut, "air");
+                    s.inventory[0].as_mut().unwrap().damage += 1;
+                }
+                s.pos = m.to.bottom_center();
+                s.tick += 15;
+                trail.observe(&s, &w, true);
+            }
+            assert!(trail.route(&s, &w).is_some());
+        }
+        assert_eq!(s.feet().y, BANK_Y);
+        assert_eq!(p.legs, 30);
+    }
+
+    #[test]
+    fn no_commit_to_a_flooded_or_unsupported_surface_collar() {
+        for hazard in ["water", "lava", "gravel", "air", "chest"] {
+            let (s, mut w, mut p, stage) = surface(64);
+            for (x, z) in AXES {
+                w.set(s.feet().offset(x, -2, z), hazard);
+            }
+            let trail = ReturnPath::default();
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none(), "{hazard}");
+            assert_eq!(p.legs, 0);
+            assert_eq!(p.rejected.len(), 1);
+            for (x, z) in AXES {
+                w.set(s.feet().offset(x, -2, z), "stone");
+            }
+            assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn high_bank_search_uses_reversible_dry_steps_instead_of_a_mountain_shaft() {
+        let (s, mut w, mut p, stage) = surface(116);
+        let trail = ReturnPath::default();
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert!(p.downhill(&s, &w, &stage).is_none());
+        for x in 1..=5 {
+            for dy in 1..=x {
+                w.set(s.feet().offset(x, -dy, 0), "air");
+            }
+        }
+        let path = p.downhill(&s, &w, &stage).unwrap();
+        assert!(path.last().unwrap().to.y < s.feet().y);
+        assert!(
+            path.iter()
+                .all(|m| m.breaks.is_empty() && m.place.is_none())
+        );
+        assert!(
+            p.downhill(&s, &w, &stage).is_none(),
+            "do not replay a stuck downhill prefix"
+        );
+        p.last_valley = None;
+        w.set(s.feet().offset(1, -1, 0), "lava");
+        assert!(p.downhill(&s, &w, &stage).is_none());
     }
 
     #[test]
