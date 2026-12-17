@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [two-empty-bucket trial](results/dec17/edge_approach8.jsonl) on `4024dce33fd7` began 34 blocks from a lake with 14 cobblestone, no shovel and no dirt. The campaign collected water from the spring at 5.261 seconds and started the compact cast at 12.582 seconds. After the cast stopped at the final ignition check, the ordinary portal controller reused the frame. The gate was lit at 53.725 seconds. The bot reached the Nether at full health at 59.066 seconds with a water bucket and an empty bucket. The short test supplied equipment and terrain.
+
 The [post-diamond test](results/dec17/post_diamond1.jsonl) on `5c11bf56acd0` supplied equipment at Y −6 without a route or a mining destination. The bot descended to Y −54 in 3,127 ticks, cooled ten lava sources and collected all ten obsidian in 267.81 seconds total. The server confirmed 144 deepslate blocks mined, zero damage, water recovered and a dry return route across 54 steps. The trial stopped after pickup. It did not test walking back or reaching the Nether.
 
 On `3a7f8144ccd6`, the [ridge cast](results/dec17/edge_approach3.jsonl) started 20 blocks away, two blocks above the lake, with 14 cobblestone, no shovel and no dirt. The campaign chose its own bank, began casting in 6.878 seconds and entered the Nether in 53.656 seconds. An earlier test reached the Nether but its scaffold check failed because it counted naturally cooled cobble. The new trial required the native use counter to stay unchanged across wet lake cells when a recovered plug remained in inventory. The 44-block gully test on this build reached the lake but abandoned its incomplete frame.
