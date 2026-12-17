@@ -1233,6 +1233,9 @@ impl Brain {
                         self.nav.stop();
                         return Controls::idle();
                     }
+                    if let Some(mission) = &mut self.mission {
+                        mission.observe_prior_drops(s, t);
+                    }
                     return self.mine_block(s, world, t);
                 }
                 // Between targets and before finishing, pick up the drops of the blocks it broke,
@@ -1241,7 +1244,11 @@ impl Brain {
                 // check waits 600 ms; collecting gives up after 15 s.
                 let finishing = mined >= quantity;
                 let (since, walking_to) = collecting.unwrap_or((now, None));
-                let drop = nearest_drop(s, &mined_at);
+                // Keep the spawn grace and all newly observed drops. Only
+                // a pinned, verified gain can exclude a pre-break pile.
+                let ignore = self.mission.as_ref().filter(|_| finishing && quantity == 1)
+                    .map_or(&[][..], |m| m.verified_prior_drops(s, world, &self.events, &mined_at));
+                let drop = nearest_drop(s, &mined_at, ignore);
                 let gave_up = now.saturating_sub(since) > 15_000;
                 if let Some(d) = drop.filter(|_| !gave_up) {
                     // The item cell can be too low to stand in (a log under a
@@ -1321,10 +1328,10 @@ fn is_drop_near(e: &crate::snapshot::EntityInfo, mined_at: &[BlockPos]) -> bool 
 }
 
 /// The nearest drop of the mined blocks within 24 blocks of the player.
-fn nearest_drop<'a>(s: &'a Snapshot, mined_at: &[BlockPos]) -> Option<&'a crate::snapshot::EntityInfo> {
+fn nearest_drop<'a>(s: &'a Snapshot, mined_at: &[BlockPos], ignore: &[i32]) -> Option<&'a crate::snapshot::EntityInfo> {
     s.entities
         .iter()
-        .filter(|e| is_drop_near(e, mined_at) && e.pos.distance(s.pos) <= 24.0)
+        .filter(|e| is_drop_near(e, mined_at) && e.pos.distance(s.pos) <= 24.0 && !ignore.contains(&e.id))
         .min_by(|a, b| a.pos.distance(s.pos).total_cmp(&b.pos.distance(s.pos)))
 }
 

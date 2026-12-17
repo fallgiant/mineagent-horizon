@@ -19,6 +19,8 @@ pub(super) struct Mission {
     danger_until: u64,
     safety_since: Option<u64>,
     observed: Option<BlockPos>,
+    prior_drops: Vec<i32>,
+    before_gather: Option<(String, u32)>,
     failed_log_stance: Option<BlockPos>,
     job: Option<String>,
     phase: &'static str,
@@ -30,6 +32,31 @@ pub(super) struct Mission {
 }
 
 impl Mission {
+    // Snapshot item IDs while the pinned source is still present. An
+    // unrelated stack thrown down a narrow shaft can stay next to the ore
+    // throughout the pickup window. Never infer its contents from position.
+    pub(super) fn observe_prior_drops(&mut self, s: &Snapshot, pin: BlockPos) {
+        if self.observed != Some(pin) || self.before_gather.is_none() { return; }
+        for e in &s.entities {
+            if self.prior_drops.len() >= 16 { break; }
+            if e.id > 0 && is_drop_near(e, &[pin]) && !self.prior_drops.contains(&e.id) {
+                self.prior_drops.push(e.id);
+            }
+        }
+    }
+
+    pub(super) fn verified_prior_drops(&self, s: &Snapshot, w: &dyn BlockView,
+        events: &EventStore, mined_at: &[BlockPos]) -> &[i32]
+    {
+        if self.prior_drops.is_empty() || self.dimension != s.dimension || self.phase != "gathering"
+            || mined_at.len() != 1 || self.observed != Some(mined_at[0])
+            || !self.before_gather.as_ref().is_some_and(|(id, n)| s.count(id) > *n)
+            || !self.next.get("verify").and_then(Json::as_array).is_some_and(|tests|
+                evaluate(s,w,events,tests).is_ok_and(|j| j.b("passed") == Some(true)))
+        { return &[]; }
+        &self.prior_drops
+    }
+
     // Only pause a credits campaign's own idle planner. Do not interrupt
     // explicit missions, timed steps, pickups, or a committed escape.
     pub(super) fn can_pause_for_meal(&self, s: &Snapshot) -> bool {
@@ -151,6 +178,8 @@ impl Brain {
             danger_until: 0,
             safety_since: None,
             observed: None,
+            prior_drops: Vec::new(),
+            before_gather: None,
             failed_log_stance: None,
             job: None,
             phase: "planning",
@@ -850,6 +879,17 @@ impl Brain {
                         && !s.entities.iter().any(|e| is_drop_near(e, &[p]))
                     {
                         m.next.set("gravelBefore", s.count("gravel"));
+                    }
+                    m.prior_drops.clear();
+                    m.before_gather = None;
+                    if m.args.b("pinnedGather") == Some(true) && m.next.s("kind") == Some("gather")
+                        && let Some([test]) = m.next.get("verify").and_then(Json::as_array).map(|v| v.as_slice())
+                        && test.s("kind") == Some("inventory")
+                        && let Some(id) = test.s("item")
+                        && test.i("count").is_some_and(|n| n > i64::from(s.count(id)))
+                    {
+                        m.before_gather = Some((id.to_string(), s.count(id)));
+                        m.observe_prior_drops(s, p);
                     }
                     self.mining.reset_progress();
                     self.nav.start(
@@ -1883,6 +1923,47 @@ mod tests {
                     assert_eq!(m.observed, Some(first), "{mode}");
                     assert_eq!(m.safe_ticks, 1, "{mode}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_pickup_ignores_only_verified_prebreak_piles_after_spawn_grace() {
+        for case in ["verified", "missing", "new_drop", "unknown_id", "wrong_item", "wrong_pin"] {
+            let (mut b, mut sim, _, pin) = pinned_iron(false);
+            let old = crate::snapshot::EntityInfo {
+                kind: "minecraft:item".into(),
+                id: if case == "unknown_id" { 0 } else { 77 },
+                alive: true,
+                pos: sim.pos,
+                ..Default::default()
+            };
+            sim.entities.push(old.clone());
+            b.nav_task = Some(NavTask::Mine {
+                blocks: vec!["minecraft:iron_ore".into()], quantity: 1, mined: 0,
+                target: Some(pin), mined_at: Vec::new(), collecting: None,
+            });
+            b.navigate(&sim.snapshot(), &sim.world);
+            sim.world.set(pin, "air");
+            sim.tick += 1;
+            b.navigate(&sim.snapshot(), &sim.world);
+            if case == "wrong_pin" { b.mission.as_mut().unwrap().observed = Some(pin.up()); }
+            if case == "new_drop" {
+                sim.entities.push(crate::snapshot::EntityInfo { id: 78, pos: pin.bottom_center(), ..old });
+            }
+            if case != "missing" {
+                sim.give(1, if case == "wrong_item" { "cobblestone" } else { "raw_iron" }, 1);
+            }
+            sim.tick += 1;
+            b.navigate(&sim.snapshot(), &sim.world);
+            assert!(b.nav_task.is_some(), "keep spawn grace for {case}");
+            sim.tick += 13;
+            b.navigate(&sim.snapshot(), &sim.world);
+            assert_eq!(b.nav_task.is_none(), case == "verified", "{case}");
+            if case == "verified" {
+                b.mission_tick(&sim.snapshot(), &sim.world);
+                assert_eq!(b.mission_status().s("phase"), Some("completed"));
+                assert_eq!(b.events.events.iter().filter(|e| e.kind=="mission_step_verified").count(), 1);
             }
         }
     }
