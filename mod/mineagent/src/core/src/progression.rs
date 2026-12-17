@@ -2803,7 +2803,9 @@ impl<'a> Survey<'a> {
         // Fast-start travel needs 16 hunger, while general survival only
         // interrupts at 14. At 15, eat before recalculating the armor bill
         // or a funded surface search can turn into an unrelated iron mine.
-        if self.fast_start && lake && self.lake_iron() == 0 && s.health >= 16.
+        // lake_iron is a recipe cost, not a deficit. A carried ingot
+        // already pays for ignition while we are looking for gravel.
+        if self.fast_start && lake && s.count("iron_ingot") >= self.lake_iron() && s.health >= 16.
             && s.food == 15 && self.nutrition > 0
         {
             return Some(("food", self.provision()));
@@ -5220,6 +5222,46 @@ mod tests {
             }
             assert_ne!(next(&go(&b,&world,a.clone())).b("departureWater"),Some(true),"{case}");
         }
+    }
+
+    #[test]
+    fn funded_gravel_scout_eats_at_fifteen_then_resumes_ignition() {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("iron_ingot", 1), ("cooked_porkchop", 1),
+            ("iron_chestplate", 1), ("shield", 1), ("stone_axe", 1), ("bucket", 1),
+            ("water_bucket", 1), ("crafting_table", 1), ("cobblestone", 66),
+            ("spruce_log", 2), ("stick", 2), ("cooked_chicken", 1), ("furnace", 2),
+        ]);
+        s.integrated = true;
+        s.health = 17.7;
+        s.food = 15;
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("surveyLakes", true).with("fastStart", true)
+            .with("freshWorld", true).with("creditsRun", true).with("allowPlace", true);
+        let meal = go(&s, &w, a.clone());
+        assert_eq!(next(&meal).s("tool"), Some("player.eat"), "{meal}");
+        for fault in ["ingot", "bucket", "meal", "expired"] {
+            let mut other = s.clone();
+            let mut args = a.clone();
+            match fault {
+                "ingot" => other.inventory[1] = None,
+                "bucket" => other.inventory[6] = None,
+                "meal" => { other.inventory[2] = None; other.inventory[12] = None; }
+                _ => args.set("surveyLakes", false),
+            }
+            let step = go(&other, &w, args);
+            assert_ne!(next(&step).s("tool"), Some("player.eat"), "{fault}: {step}");
+        }
+        s.food = 20;
+        s.inventory[12] = None;
+        let scout = go(&s, &w, a.clone());
+        assert_eq!(next(&scout).get("lookFor"), Some(&Json::from(vec!["gravel"])), "{scout}");
+        assert_eq!(next(&scout).b("seekLake"), Some(true));
+        s.inventory[12] = Some(Item::new("flint", 1));
+        s.recipes = vec![recipe("flint_and_steel", 1, &["iron_ingot", "flint"], 0, 0)].into();
+        let craft = go(&s, &w, a);
+        assert_eq!(next(&craft).get("arguments").and_then(|j| j.s("item")),
+            Some("minecraft:flint_and_steel"), "{craft}");
     }
 
     #[test]
