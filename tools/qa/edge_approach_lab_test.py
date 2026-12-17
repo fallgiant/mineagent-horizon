@@ -215,6 +215,62 @@ class Approach(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(RuntimeError):
                 qa.verify("gully", bad, changes, events)
 
+    def test_gully_mission_only_at_observed_leg_end(self):
+        # Relative cells from the two physical arrivals in the gully run.
+        # At 329 the second status read already named the new bank goal.
+        scout = qa.at(-1, 2, -28)
+        bank = qa.at(1, 0, -2)
+        rows = [
+            dict(tick=214, phase="idle", pos=qa.start("gully")),
+            dict(tick=250, phase="exploring", strategy="surface_forage",
+                 destination=scout, pos=qa.start("gully")),
+            dict(tick=316, phase="exploring", strategy="surface_forage",
+                 destination=scout, pos=qa.at(-2,2,-31)),
+            dict(tick=329, phase="mission", strategy="approach_bank",
+                 destination=bank, pos=scout),
+            dict(tick=341, phase="exploring", strategy="approach_bank",
+                 destination=bank, pos=qa.at(-1,2,-27)),
+            dict(tick=447, phase="exploring", strategy="approach_bank",
+                 destination=bank, pos=qa.at(-1,0,-5)),
+            dict(tick=459, phase="mission", strategy="approach_bank",
+                 destination=bank, pos=qa.at(0,0,-3)),
+            dict(tick=472, phase="speedcasting", pos=qa.at(1,0,-1)),
+        ]
+        qa.verify_handoffs("gully", rows)
+        rows[3].update(strategy="surface_forage", destination=scout)
+        qa.verify_handoffs("gully", rows)
+        for index, key, value in [(2,"phase","mission"), (3,"pos",qa.at(0,2,-30)),
+                                  (3,"phase","idle"), (3,"destination",bank),
+                                  (4,"destination",scout), (6,"pos",qa.at(0,1,-3)),
+                                  (6,"phase","replanning"), (6,"destination",None)]:
+            bad = deepcopy(rows)
+            bad[index][key] = value
+            with self.subTest(index=index,key=key,value=value), self.assertRaises(RuntimeError):
+                qa.verify_handoffs("gully", bad)
+
+    def test_dry_handoff_distinguishes_refill_from_unsupervised_travel(self):
+        rows, changes, events = trace("dry")
+        i = next(i for i, r in enumerate(rows) if r["items"].get("water_bucket"))
+        rows[i-1]["phase"] = "mission"
+        rows[i].update(phase="endgame", strategy=None, destination=None,
+                       plan=dict(operation="fill_bucket", kind="cast_obsidian"))
+        qa.verify("dry", rows, changes, events)
+        for index, changeset in [(i,dict(plan={})), (i,dict(phase="idle")),
+                                 (i+3,dict(phase="mission")), (i+4,dict(phase="replanning")),
+                                 (i+3,dict(phase="endgame",plan=dict(operation="fill_bucket")))]:
+            bad = deepcopy(rows)
+            bad[index].update(**changeset)
+            with self.subTest(index=index, changeset=changeset), self.assertRaises(RuntimeError):
+                qa.verify("dry", bad, changes, events)
+
+    def test_complete_gully_permits_terminal_mission_but_not_midbank_mission(self):
+        rows, changes, events = trace("gully")
+        rows[-4].update(pos=list(qa.at(0,0,-3)),phase="mission")
+        qa.verify("gully",rows,changes,events)
+        rows[-5]["phase"]="mission"
+        with self.assertRaises(RuntimeError):
+            qa.verify("gully",rows,changes,events)
+
     def test_require_bank_strategy_and_real_detour(self):
         for fault in ("strategy", "straight", "one_leg", "precast"):
             rows, changes, events = trace("gully")

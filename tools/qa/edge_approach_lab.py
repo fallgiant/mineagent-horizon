@@ -187,6 +187,47 @@ def verify_trim(frames, cast):
     return dict(trimSeconds=cleared, trimmed=expected)
 
 
+def verify_handoffs(case, walk):
+    # Positions and campaign status are sampled on separate calls. At arrival,
+    # the previous destination can still be present, or the next one can
+    # already be published. Anchor the handoff to the last exploring sample.
+    previous = None
+    moving = set()
+    for i, row in enumerate(walk[:-1]):
+        pos, phase = row["pos"], row["phase"]
+        if previous is None and not row.get("strategy") and pos == walk[0]["pos"]:
+            continue
+        if phase == "exploring":
+            check(row.get("strategy") in ("surface_forage", "survey_bank", "approach_bank")
+                  and row.get("destination") and len(row["destination"]) == 3,
+                  "Missing active travel evidence")
+            previous = row
+            if row["strategy"] == "approach_bank":
+                moving.add(tuple(pos))
+            continue
+        check(previous is not None, "No exploring sample before handoff")
+        target = previous["destination"]
+        # The game reports integer feet cells, including diagonal arrivals.
+        check(pos[1] == target[1] and max(abs(pos[j]-target[j]) for j in (0,2)) <= 1,
+              "Non-travel phase away from the observed destination")
+        if case == "dry" and any(math.dist(pos, p) <= 5 for p in SPRING):
+            check(phase in ("mission", "settling_at_bank", "endgame", "replanning")
+                  and row.get("strategy") in (None, "approach_bank", "surface_forage", "survey_bank")
+                  and (phase != "endgame" or row.get("plan", {}).get("operation") == "fill_bucket"),
+                  "Unexpected refill handoff")
+            continue
+        following = walk[i+1]
+        check(phase == "mission" and row.get("destination")
+              and walk[i-1]["phase"] == "exploring"
+              and (following["phase"] == "speedcasting" and previous["strategy"] == "approach_bank"
+                   or following["phase"] == "exploring" and following.get("destination") != target)
+              and (row["strategy"], row["destination"]) in (
+                  (previous["strategy"], target),
+                  (following.get("strategy"), following.get("destination"))),
+              "Mission outside a verified approach handoff")
+    check(len(moving) >= 2, "No observed movement on bank approach")
+
+
 def verify_refill(walk):
     first, cast = walk[0], walk[-1]
     before = walk[:-1]
@@ -260,6 +301,7 @@ def verify(case, rows, changes, events):
     route = [r for r in walk[:-1] if r.get("strategy")]
     check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
           and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
+    verify_handoffs(case, walk)
     if case == "dry":
         extra = verify_refill(walk)
     else:
@@ -267,7 +309,6 @@ def verify(case, rows, changes, events):
         scouts = [r for r in walk[:split] if r.get("strategy")]
         check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
               and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
-              and all(r["phase"] == "exploring" and r.get("destination") for r in route)
               and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
               "Unverified survey to bank handoff")
     check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
@@ -339,6 +380,7 @@ def trial(proc, epoch, case):
                 continue
             row.update(seconds=round(time.monotonic()-began, 3), items=field.counts())
             if row["dim"] == stair.OVER:
+                row.update(samplePhase=row["phase"], sampleStrategy=row["strategy"])
                 status = mq.call("agent.campaign_status")
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
@@ -349,8 +391,9 @@ def trial(proc, epoch, case):
                     row["spring"] = spring()
                 row["afterClicks"] = clicks(epoch)
                 if row["strategy"] in ("surface_forage", "survey_bank", "approach_bank"):
-                    emit("approach", case=case, strategy=row["strategy"], pos=row["pos"], destination=row["destination"],
-                         tick=row["tick"], elapsed=row["seconds"])
+                    emit("approach", case=case, phase=row["phase"], strategy=row["strategy"],
+                         samplePhase=row["samplePhase"], sampleStrategy=row["sampleStrategy"],
+                         pos=row["pos"], destination=row["destination"], tick=row["tick"], elapsed=row["seconds"])
                 if row["phase"] == "speedcasting":
                     edge.check_plan(row["plan"])
                 if any(row.get(k) != rows[-1].get(k) for k in
