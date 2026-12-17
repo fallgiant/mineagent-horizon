@@ -138,7 +138,7 @@ impl Boat {
             || !s.vehicle_observed
             || s.vehicle.is_some()
             || s.health < 16.
-            || s.food < 12
+            || s.food < 10
             || s.hurt_time > 0
             || s.damage_taken > 0.
             || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
@@ -235,7 +235,8 @@ mod tests {
     #[test]
     fn observed_food_coast_hands_off_to_normal_boat_launch() {
         for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
-            let (s, w, p) = channel(52, dx, dz);
+            let (mut s, w, p) = channel(52, dx, dz);
+            s.food = 10;
             let mut b = Boat::default();
             let goal = b.forage_target(&s, &w, &VecDeque::new(), false).unwrap();
             assert_eq!(goal, p.bottom_center());

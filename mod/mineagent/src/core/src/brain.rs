@@ -14,6 +14,7 @@ mod prospect;
 pub(crate) use prospect::cave_exposure;
 mod reclaim;
 mod shore;
+mod channel;
 mod canopy;
 mod campaign;
 pub(crate) use campaign::bed_craft;

@@ -291,6 +291,7 @@ pub(super) struct Campaign {
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
+    channel: super::channel::Channel,
     boat: crate::boat::Boat,
     boat_probe: u64,
     timber_probe: u64,
@@ -570,6 +571,7 @@ impl Campaign {
         self.rest = Default::default();
         self.bed_supply = Default::default();
         self.fleece = Default::default();
+        self.channel = Default::default();
         self.boat = Default::default();
         self.boat_probe = 0;
         self.timber_probe = 0;
@@ -883,6 +885,7 @@ impl Brain {
             gravel: Default::default(),
             endgame: Default::default(),
             travel: Default::default(),
+            channel: Default::default(),
             boat: Default::default(),
             boat_probe: 0,
             timber_probe: 0,
@@ -1480,6 +1483,13 @@ impl Brain {
             || self.reflexes.active.is_some()
         {
             None
+        } else if c.phase=="crossing_channel" && !c.awaiting && !c.reclaim.active()
+            && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
+            && let Some(input)=c.channel.tick(s,w)
+        {
+            c.campaign_input=Some(input);
+            c.next=s.millis;
+            None
         } else if !c.awaiting && !c.creative && !c.reclaim.active()
             && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
             && let Some(input) = c.endgame.door_crossing(s,w)
@@ -1717,7 +1727,17 @@ impl Brain {
             }
             c.entered = true;
         }
-        if !c.awaiting && let Some(target) = c.ocean_target(s) && !c.shore_entry(s,w) {
+        let crossing = if c.awaiting { None } else {
+            c.ocean_target(s).or_else(|| {
+                if !credits || stage.b("freshWorld")!=Some(true) || stage.b("allowPlace")==Some(false)
+                    || stage.b("explore")==Some(false) || c.last.s("strategy")!=Some("forage_coast")
+                    || s.players.iter().any(|(id,_)|id.is_empty()||!id.eq_ignore_ascii_case(&s.player_uuid))
+                    || s.entities.iter().any(|e|e.is_player || e.short_kind()=="player")
+                {return None;}
+                c.boat.forage_target(s,w,&c.surface_surveys,stage.b("allowBreak").unwrap_or(true))
+            })
+        };
+        if let Some(target) = crossing && !c.shore_entry(s,w) {
             let gather = stage.b("freshWorld") == Some(true)
                 && stage.b("allowBreak").unwrap_or(credits);
             let mut reserve = false;
@@ -3036,6 +3056,33 @@ impl Brain {
         };
         let mut strategy = "change_bearing";
         let food_search = matches!(next.s("kind"), Some("forage" | "select_food"));
+        if food_search && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && (62..=70).contains(&origin.y)
+            && s.on_ground && !s.in_water && s.integrated && !s.creative
+            && matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
+        {
+            c.remember_surface(origin,s.tick);
+            if c.surface_surveys.len()>=5 && c.ocean_target(s).is_none() {
+                if let Some(to)=c.channel.start(s,w,&c.surface_surveys) {
+                    c.phase="crossing_channel";
+                    c.last.set("strategy","crossing_channel");
+                    c.last.set("destination",to.arr());
+                    c.next=s.millis;
+                    return;
+                }
+                if stage.b("allowPlace")!=Some(false)
+                    && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+                    && !s.entities.iter().any(|e|e.is_player || e.short_kind()=="player")
+                    && let Some(to)=c.boat.forage_target(s,w,&c.surface_surveys,allow_break)
+                {
+                    c.last.set("strategy","forage_coast");
+                    c.last.set("destination",to.block().arr());
+                    c.phase="replanning";
+                    c.next=s.millis;
+                    return;
+                }
+            }
+        }
         let seek_lake = next.b("seekLake") == Some(true) && next.s("kind") == Some("scout")
             && matches!(stage.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
             && matches!(ids.as_slice(), ["gravel" | "water" | "lava"])

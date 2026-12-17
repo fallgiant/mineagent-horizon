@@ -7,7 +7,7 @@ fn clear(w: &dyn BlockView, p: BlockPos) -> bool {
         .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == Fluid::None)
 }
 
-fn landing(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+pub(super) fn landing(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p.down()).is_some_and(|b| {
         b.full()
             && b.standable()
