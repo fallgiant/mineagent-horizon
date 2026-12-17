@@ -485,7 +485,26 @@ fn mixed_stone_surplus(s: &Snapshot, tail: usize) -> Option<usize> {
             partial = true;
         }
     }
-    if full >= 4 && partial { release } else { None }
+    if full >= 4 && partial {
+        return release;
+    }
+    // When both primary stone reserves are down to three stacks, the
+    // first new deepslate is the only place to receive the next flight.
+    // Dropping it can look just like picking it back up after four steps.
+    // Keep that receiving stack by releasing a duplicate incidental tail
+    // instead. Require a full matching stack and leave both 192 reserves.
+    if full < 3 { return None; }
+    (9..36).filter_map(|slot| {
+        let it = s.item(slot)?;
+        if !regular(it) || it.count >= 64
+            || !matches!(it.short(), "granite" | "andesite" | "diorite" | "tuff")
+            || !s.inventory.iter().take(36).flatten()
+                .any(|v| regular(v) && v.id == it.id && v.count == 64)
+        {
+            return None;
+        }
+        Some((it.count,slot))
+    }).min().map(|(_,slot)|slot)
 }
 
 // The first deepslate can consume the only free slot even with a
@@ -1159,6 +1178,51 @@ mod tests {
                 assert!(!b.pack_supplies(&args, &landed, &w));
             }
         }
+    }
+
+    #[test]
+    fn first_deepslate_survives_the_next_flight_with_no_fourth_full_stack() {
+        let (mut s,args)=credits_spoil();
+        s.pos.y=-10.;
+        s.inventory[..36].fill(Some(Item::new("stone_pickaxe",1)));
+        for (slot,(id,n)) in [
+            (0,("diamond_pickaxe",1)),(1,("water_bucket",1)),(2,("cooked_chicken",2)),
+            (9,("cobblestone",64)),(10,("cobblestone",64)),(11,("cobblestone",64)),
+            (12,("cobblestone",62)),(13,("cobbled_deepslate",64)),(14,("cobbled_deepslate",64)),
+            (15,("cobbled_deepslate",64)),(16,("cobbled_deepslate",10)),
+            (17,("andesite",64)),(18,("andesite",14)),(19,("granite",64)),(20,("granite",10)),
+            (21,("diorite",63)),(22,("tuff",16)),
+        ] {s.inventory[slot]=Some(Item::new(id,n));}
+        let mut w=GridWorld::flat();
+        let mut b=Brain::new("test","epoch".into());
+        assert_eq!(b.packing.spoil_candidate(&args,&s,0),Some((20,true)));
+        let mut short=s.clone();
+        short.inventory[11]=Some(Item::new("cobblestone",63));
+        assert_eq!(b.packing.spoil_candidate(&args,&short,0),Some((16,true)));
+        let mut protected=s.clone();
+        protected.inventory[20].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        protected.inventory[17]=Some(Item::new("dirt",64));
+        assert_eq!(b.packing.spoil_candidate(&args,&protected,0),Some((16,true)));
+        assert!(!b.pack_supplies(&args,&s,&w),"no safe throw path");
+        for d in 0..=2 {
+            for h in 0..3 {w.set(s.feet().offset(d,d+h,0),"air");}
+        }
+        assert!(b.pack_supplies(&args,&s,&w));
+        (s.yaw,s.pitch)=b.pending_look.take().unwrap();
+        s.millis+=100;
+        assert!(!b.pack_supplies(&args.clone().with("discardSurplus",false),&s,&w));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:20,all:true}));
+        s.inventory[20]=None;
+        s.inventory[16].as_mut().unwrap().count+=12;
+        s.pos.y-=4.;
+        s.millis+=10000;
+        assert_eq!(s.count("cobblestone"),254);
+        assert_eq!(s.count("cobbled_deepslate"),214);
+        assert_eq!(s.count("granite"),64);
+        assert!(crate::progression::deep_meal::equipped(&s,0));
+        assert!(crate::workshop::can_accept(&s,&Item::new("obsidian",10)));
+        assert!(!b.pack_supplies(&args,&s,&w));
     }
 
     #[test]
