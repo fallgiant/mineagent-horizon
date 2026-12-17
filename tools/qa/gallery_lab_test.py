@@ -36,6 +36,19 @@ class Tests(TestCase):
         with self.assertRaises(RuntimeError):
             g.landing([q for q in cells if q[1]==-19])
 
+    def test_room_cannot_count_as_discovery(self):
+        rows=evidence()
+        rows[0]["case"]="portal_room"
+        rows[2]["player"]=[-295.5,-21,-1378.5]
+        self.assertEqual(g.audit(rows,True)["eyesUsed"],10)
+        self.assertRaises(RuntimeError,g.audit,rows)
+        self.assertRaises(RuntimeError,g.audit,evidence(),True)
+        floor=[[0,1,-6,"minecraft:stone_bricks"]]
+        self.assertEqual(g.room_landing(ring(0)+floor),[.5,2,-5.5])
+        self.assertRaises(RuntimeError,g.room_landing,ring(12)+floor)
+        for extra in [[0,3,-6,"stone"],[1,2,-6,"lava"]]:
+            self.assertRaises(RuntimeError,g.room_landing,ring(0)+floor+[extra])
+
     def test_necessary_receipts(self):
         self.assertEqual(g.audit(evidence())["eyesUsed"],10)
         for i,change in [(0,dict(creditsEligible=True)),(1,dict(slots={})),(2,dict(eyes=11)),

@@ -2,6 +2,9 @@
 
 python3 -B tools/qa/gallery_lab.py VERSION --agent-display > gallery.jsonl
 python3 -B tools/qa/gallery_lab.py --audit gallery.jsonl
+
+--portal-room isolates the final activation and crossing, excluding discovery.
+Use the same flag for its audit. No checkpoint data goes into the campaign.
 """
 import argparse
 import math
@@ -64,6 +67,24 @@ def ring(cells):
         if all(q in frames for q in rim):
             return dict(center=[x,y,z+2], filled=sum(frames[q] for q in rim),
                         active=sum((x+i,y,z+2+j) in portals for i in range(-1,2) for j in range(-1,2)))
+
+
+def room_landing(cells):
+    """Select an ordinary dry floor in the approach aisle of the fixture."""
+    frame = ring(cells)
+    check(frame and not frame["active"] and frame["filled"] < 12, "Missing inactive ring")
+    x, y, z = frame["center"]
+    blocks = {tuple(q[:3]): q[3].split("[")[0].removeprefix("minecraft:") for q in cells}
+    for offset in (6, 7, 5, 4):
+        for dx in (0, 1, -1):
+            for dy in (-1, -2, 0, 1):
+                a, b, c = x + dx, y + dy, z - offset
+                if (blocks.get((a,b-1,c)) in {"stone_bricks","cracked_stone_bricks","mossy_stone_bricks"}
+                        and all((a,b+i,c) not in blocks for i in range(2))
+                        and not any(blocks.get((a+j,b+i,c+k)) in {"lava","water","fire"}
+                                    for i in (-1,0,1) for j in (-1,0,1) for k in (-1,0,1))):
+                    return [a+.5,b,c+.5]
+    raise RuntimeError("No dry portal approach")
 
 
 class Exhaustion:
@@ -139,13 +160,16 @@ class Gallery(ocean.ArmoredOcean):
                   sightLimitedStronghold=True, eyeReserve=0)
     header = dict(case="gallery", campaign=policy, supplied=True, creditsEligible=False)
 
+    def checkpoint(self):
+        return landing(self.control("blocks",-339,-27,-1381,-329,-18,-1371)["blocks"])
+
     def setup(self):
         super().setup()
         for command in ("gamemode creative @s", "tp @s " + " ".join(map(str, START))):
             self.guard()
             self.control("command", command)
         self.control("wait", 60)
-        point = landing(self.control("blocks",-339,-27,-1381,-329,-18,-1371)["blocks"])
+        point = self.checkpoint()
         self.guard()
         self.control("command","tp @s "+" ".join(map(str,point)))
         self.control("wait",8)
@@ -260,18 +284,29 @@ class Gallery(ocean.ArmoredOcean):
         return 0
 
 
-def audit(rows):
+class PortalRoom(Gallery):
+    # Private fixture only. The autonomous controller sees the same goal as
+    # Gallery, no socket positions or room navigation hints.
+    header = dict(Gallery.header, case="portal_room")
+
+    def checkpoint(self):
+        return room_landing(self.control("blocks",-302,-25,-1382,-290,-15,-1368)["blocks"])
+
+
+def audit(rows, portal_room=False):
     check(len(rows)>=8,"Incomplete trial")
     trial,equip,start,*steps,end,shutdown,passed=rows
     check(trial["event"]=="trial" and trial["seed"]==str(SEED) and trial["version"]
           and trial["kit"]==Gallery.kit and all(type(v) is int for v in trial["kit"].values())
           and trial["supplied"] is True and trial["creditsEligible"] is False
-          and trial["case"]=="gallery" and trial["campaign"]==Gallery.policy
+          and trial["case"]==("portal_room" if portal_room else "gallery") and trial["campaign"]==Gallery.policy
           and all(type(v)==type(Gallery.policy[k]) for k,v in trial["campaign"].items()),
           "Wrong trial policy")
     check(equip==dict(event="equipped",slots={slot:item for slot,(_,item) in Gallery.gear.items()})
           and start["event"]=="handoff" and start["piece"] is True and start["eyes"]==12
-          and math.dist(eye.point(start["player"],3),START)<10 and -26<=start["player"][1]<=-20,"Missing verified handoff")
+          and (math.dist(eye.point(start["player"],3),[-295.5,-21,-1378.5])<4 if portal_room else
+               math.dist(eye.point(start["player"],3),START)<10 and -26<=start["player"][1]<=-20),
+          "Missing verified handoff")
     proof=Proof()
     for row in steps:
         check(row["event"]=="step","Unexpected event")
@@ -290,16 +325,17 @@ def main():
     parser.add_argument("version",nargs="?")
     parser.add_argument("--audit",type=Path)
     parser.add_argument("--seconds",type=int,default=360)
+    parser.add_argument("--portal-room",action="store_true")
     parser.add_argument("--agent-display",action="store_true")
     parser.set_defaults(seed=SEED, reach=False, max_error=0)
     args=parser.parse_args()
     if args.audit:
-        eye.emit("verified",supplied=True,creditsEligible=False,**audit(ocean.boat.read(args.audit)))
+        eye.emit("verified",supplied=True,creditsEligible=False,**audit(ocean.boat.read(args.audit),args.portal_room))
         return
     check(args.version and 30<=args.seconds<=1200,"Expected version and 30–1200s")
     signal.signal(signal.SIGTERM,eye.interrupt)
 
-    class Trial(Gallery):
+    class Trial(PortalRoom if args.portal_room else Gallery):
         def measure(self,*a):
             value=super().measure(*a)
             Trial.score=self.result
