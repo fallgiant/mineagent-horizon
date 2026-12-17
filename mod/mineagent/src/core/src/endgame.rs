@@ -1460,6 +1460,28 @@ impl Endgame {
             && Self::bow_covers(s, arrows)
     }
 
+    // Enough for repeated ordinary open-flight shots, even when we cannot
+    // cover a whole fight at the more conservative long-range budget.
+    fn flight_surplus(&self, s: &Snapshot, health: Option<f32>, arrows: u32) -> bool {
+        self.shots.len() >= 10 && s.tick >= self.wait_for_arrow
+            && arrows >= 64
+            && health.is_some_and(|hp| hp > 0. && arrows as f32 >= hp * 0.75 + 20.)
+            && Self::bow_covers(s, arrows)
+    }
+
+    // A long series of failed approaches inside the scan radius can
+    // repeatedly feed the sitting dragon another flame. Spend at most ten
+    // seconds per thirty-second damage plateau inviting a takeoff instead.
+    // This grants no arrow release, and direct contact is checked first.
+    fn stalled_perch(&self, s: &Snapshot, head: &crate::snapshot::EntityInfo) -> bool {
+        let Some((id, hp, since)) = self.steady_dragon else { return false };
+        let elapsed = s.tick.saturating_sub(since);
+        matches!(s.dragon_phase, Some(5..=7))
+            && head.id == id && head.health == Some(hp)
+            && elapsed >= 600 && elapsed % 600 < 200
+            && self.flight_surplus(s, head.health, s.count("arrow"))
+    }
+
     // A stone axe satisfies the survival gear plan and the ordinary
     // combat controller can equip it. Match its main inventory and wear
     // checks rather than requiring a sword that may never have been made.
@@ -1594,9 +1616,7 @@ impl Endgame {
         // only adjusts the recheck time. A reappearing crystal preempts
         // the next draw, and the full reserve still governs risky passes.
         let repeat_flight = ordinary && !outside && matches!(s.dragon_phase, Some(0..=2))
-            && self.shots.len() >= 10 && s.tick >= self.wait_for_arrow
-            && arrows >= 64 && head.health.is_some_and(|hp| hp > 0. && arrows as f32 >= hp * 0.75 + 20.)
-            && Self::bow_covers(s, arrows) && s.health >= 18. && s.food >= 16
+            && self.flight_surplus(s, head.health, arrows) && s.health >= 18. && s.food >= 16
             && s.damage_taken == 0. && !s.entities.iter().any(|e| Self::incoming_fireball(s, e));
         let cooldown = if (Self::bow_reserve(s, head.health) || repeat_flight) && s.hurt_time == 0 {
             40
@@ -1629,7 +1649,8 @@ impl Endgame {
             // Only extend our own recent arc. A different charge may have
             // an unrelated bearing and must not inherit a stale direction.
             turn?;
-        } else if !Self::bow_reserve(s, h.health) || h.pos.horizontal_length() >= 12.
+        } else if !(Self::bow_reserve(s, h.health) || self.stalled_perch(s, h))
+            || h.pos.horizontal_length() >= 12.
             || h.pos.y >= s.pos.y + 14.
         { return None; }
         let radius = s.pos.horizontal_length();
@@ -1985,8 +2006,8 @@ impl Endgame {
         if !staging && perched
             && (ranged || melee)
             && let Some(step) = self.flank(s, w, plan)
-                .or_else(|| self.perch_chord(s,w,plan))
                 .or_else(|| self.outer_perch_leg(s,w,plan))
+                .or_else(|| self.perch_chord(s,w,plan))
         {
             return Some(step);
         }
@@ -4699,6 +4720,63 @@ mod tests {
             assert!(next.dot(tangent) > 8., "{args}");
             assert!(next.horizontal_length() > 24.);
             s.pos = next;
+        }
+    }
+
+    #[test]
+    fn stalled_flame_orbit_tries_a_bounded_reset_and_still_takes_contact() {
+        // Supplied follow-up had 161 arrows and 130 HP left on the dragon.
+        // No attacks for 51 seconds despite repeated approaches at 13–20m.
+        let (mut s, w, plan) = surplus_perch();
+        s.pos = Vec3::new(-17.5, 64., 0.5);
+        s.entities[0].health = Some(130.);
+        s.inventory[4] = Some(Item::new("arrow", 161));
+        s.dragon_phase = Some(5);
+        let mut policy = Endgame::default();
+        for id in 0..10 { policy.shots.insert(id.to_string(), 1); }
+        policy.observe(&s, &w);
+        s.tick = 599;
+        assert!(policy.outer_perch_leg(&s, &w, &plan).is_none());
+        s.tick = 600;
+        assert!(policy.perch_chord(&s, &w, &plan).is_some());
+        let (tool, args) = policy.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("outerPerch"), Some(true));
+        assert!(checked_destination(&args).bottom_center().horizontal_length() > 24.);
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.pos = Vec3::new(7.5, 64., 2.5);
+        assert_eq!(policy.next(&s, &w, &plan).unwrap().0, "combat.start_entity");
+        s.pos = Vec3::new(18.5, 64., 0.5);
+        s.tick = 800;
+        assert!(policy.outer_perch_leg(&s, &w, &plan).is_none());
+        s.tick = 1200;
+        assert!(policy.outer_perch_leg(&s, &w, &plan).is_some());
+        s.entities[0].health = Some(129.);
+        policy.observe(&s,&w);
+        assert!(policy.outer_perch_leg(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn stalled_perch_preserves_arrow_and_threat_guards() {
+        for case in ["scarce", "worn", "pending", "tower", "unknown", "crystal", "hurt", "different"] {
+            let (mut s, w, plan) = surplus_perch();
+            s.entities[0].health = Some(130.);
+            s.inventory[4] = Some(Item::new("arrow", 161));
+            let mut policy = Endgame::default();
+            for id in 0..10 { policy.shots.insert(id.to_string(), 1); }
+            policy.observe(&s, &w);
+            s.tick = 601;
+            match case {
+                "scarce" => s.inventory[4] = Some(Item::new("arrow", 117)),
+                "worn" => s.inventory[3].as_mut().unwrap().max_damage = 160,
+                "pending" => policy.wait_for_arrow = 650,
+                "tower" => { policy.shots.remove("1"); }
+                "unknown" => s.entities[0].health = None,
+                "crystal" => s.entities.push(mob("end_crystal", 300)),
+                "hurt" => s.damage_taken = 2.,
+                _ => s.entities[0].id += 1,
+            }
+            assert!(policy.outer_perch_leg(&s, &w, &plan).is_none(), "{case}");
         }
     }
 
