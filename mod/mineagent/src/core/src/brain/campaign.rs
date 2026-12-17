@@ -1329,7 +1329,8 @@ impl Brain {
     }
 
     fn cast_action(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) {
-        let reply = if tool == "edge.break" {
+        let cut = matches!(tool, "edge.break" | "edge.trim");
+        let reply = if cut {
             // Only the internal compact cast can request a one-tick swing.
             // Revalidate after each client frame, including after block updates.
             if c.speedcast.compact_active() && s.on_ground && !s.in_water && !s.screen_open
@@ -1338,9 +1339,10 @@ impl Brain {
                 && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos, .. }) if pos == p)
                 && let Some(expected) = args.s("expected")
                 && w.block(p).is_some_and(|b| b.id == expected)
-                && s.held().is_some_and(|i| match expected {
-                    "dirt" => i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"),
-                    "cobblestone" => matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+                && s.held().is_some_and(|i| match (tool, expected) {
+                    ("edge.trim", "short_grass" | "fern") => i.short() == "cobblestone",
+                    ("edge.break", "dirt") => i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"),
+                    ("edge.break", "cobblestone") => matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
                         && i.durability_left().is_some_and(|n| n > 0),
                     _ => false,
                 })
@@ -1356,7 +1358,7 @@ impl Brain {
         c.last.set("action", tool);
         c.last.set("reply", reply.clone());
         c.phase = "speedcasting";
-        c.next = if tool == "edge.break" { s.millis } else { s.millis + 50 };
+        c.next = if cut { s.millis } else { s.millis + 50 };
         if let Some(reason) = reply.s("error") {
             c.speedcast.abort();
             c.cast_after = s.millis + 120_000;
