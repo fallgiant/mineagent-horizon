@@ -4180,7 +4180,8 @@ impl Brain {
             let conserve = wood_only && strategy == "change_bearing"
                 && stage.s("goal") == Some("credits") && s.integrated
                 && next.i("nearbyMatches") == Some(0)
-                && s.inventory.iter().flatten().all(|i| i.count == 0)
+                && s.inventory.iter().flatten().all(|i| i.count == 0
+                    || matches!(i.short(), "rabbit_hide" | "rabbit_foot" | "leather" | "feather"))
                 && (s.food < 20 || c.surface_surveys.iter().any(|&(p,_)| p != origin));
             sprint &= !conserve;
             let downhill = wood_only && strategy == "change_bearing"
@@ -11144,6 +11145,7 @@ mod tests {
             s.food = hunger;
             s.pos.y = 113.;
             if stocked { s.inventory[0] = Some(Item::new("cooked_beef",1)); }
+            else if hunger < 20 { s.inventory[0] = Some(Item::new("rabbit_hide",1)); }
             let here = s.feet();
             w.ground = here.y;
             w.set(here.down(),ground);

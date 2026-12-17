@@ -1908,6 +1908,40 @@ impl<'a> Survey<'a> {
         None
     }
 
+    // After the first meal, a distant rabbit is not a reason to walk
+    // past every tree. Keep the normal hunt for close prey and larger herds.
+    // Use only the existing pinned gather and crafting policy, never open
+    // a new shaft to look for stone on this hunger budget.
+    fn hunting_tool(&mut self) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || self.tier > 1 || !(11..=14).contains(&s.food)
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.hurt_time > 0
+            || s.damage_taken > 0. || s.health < 16. || s.using_item || s.menu.is_some()
+            || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
+            || s.inventory.iter().flatten().any(|i| i.short().ends_with("_axe") || i.short().ends_with("_sword"))
+            || s.entities.iter().any(|e| e.alive && (matches!(e.short_kind(), "cow" | "pig" | "sheep" | "chicken")
+                || (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) < 100.))
+            || crate::forage::Forage::default().close_prey(s, self.world)
+        { return None; }
+        let step = if self.tier == 0 {
+            self.need("wooden_pickaxe", 1)
+        } else {
+            self.need("stone_axe", 1)
+        };
+        match step.s("kind") {
+            Some("craft") => Some(step),
+            Some("gather") => {
+                let [x,y,z] = step.get("observedAt")?.as_array()?.as_slice() else { return None };
+                let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+                crate::clear_area::visible_target(self.world, s.eye(), p)
+                    .then(|| step.with("noTerrainEdits",true))
+            }
+            Some("scout") if self.tier == 0 && step.get("lookFor")?.as_array()?.iter().all(|id|
+                id.as_str().is_some_and(|v| v.ends_with("_log") || v.ends_with("_stem"))) => Some(step),
+            _ => None,
+        }
+    }
+
     fn provision(&mut self) -> Json {
         let s = self.s;
         if s.food < 18 && self.nutrition > 0 {
@@ -3737,7 +3771,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         let meal = survey.provision();
         // Do not walk away from a reachable vein or a ready craft on a full
         // stomach. Reserve long scouting trips for food until provisioned.
-        if dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
+        if meal.s("kind") == Some("forage") && let Some(step) = survey.hunting_tool() {
+            ("tools", step)
+        } else if dim == "overworld" && survey.dig && args.b("freshWorld") == Some(true)
             && s.health >= 16. && s.food > 10 && survey.tier == 0
             && survey.count("log") + survey.count("planks") == 0
             && meal.s("kind") == Some("forage")
@@ -4330,6 +4366,58 @@ mod tests {
         s.inventory[0] = None;
         s.food = 10;
         assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn rabbit_desert_rearms_after_a_meal_without_opening_a_stone_mine() {
+        let a = args("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("creditsRun",true).with("pinnedGather",true).with("allowBreak",true).with("allowPlace",true);
+        let mut s = snapshot(&[("rabbit_hide",1)]);
+        s.integrated = true;
+        s.food = 13;
+        s.block_reach = 4.5;
+        s.entities.push(EntityInfo { kind:"rabbit".into(), uuid:"rabbit1".into(), alive:true,
+            pos:Vec3::new(18.5,64.,0.5),width:0.4,height:0.5,..Default::default() });
+        let mut w = GridWorld::flat();
+        let step = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(step.s("kind"),Some("scout"),"{step}");
+        assert!(step.get("lookFor").unwrap().as_array().unwrap().iter().any(|id|id.as_str()==Some("oak_log")));
+        w.set(s.feet().offset(-2,0,0),"oak_log");
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"), Some("gather"));
+        for case in ["urgent","injured","close","explicit","danger","permission","equipped"] {
+            let mut t = s.clone();
+            let mut settings = a.clone();
+            match case {
+                "urgent" => t.food=10,
+                "injured" => t.health=12.,
+                "close" => t.entities[0].pos.x=2.5,
+                "explicit" => settings.set("creditsRun",false),
+                "danger" => t.entities.push(EntityInfo {kind:"zombie".into(),alive:true,hostile:true,
+                    pos:Vec3::new(8.5,64.,0.5),..Default::default()}),
+                "permission" => settings.set("allowBreak",false),
+                _ => t.inventory[1]=Some(Item::new("stone_axe",1)),
+            }
+            let result = go(&t,&w,settings);
+            assert_eq!(next(&result).s("kind"),Some("forage"),"{case} {result}");
+        }
+        s.inventory[1]=Some(Item::new("oak_log",1));
+        s.recipes=vec![recipe("oak_planks",4,&["oak_log"],0,0)].into();
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("craft"));
+        s.inventory[1]=Some(Item::new("wooden_pickaxe",1));
+        s.inventory[2]=Some(Item::new("crafting_table",1));
+        s.inventory[3]=Some(Item::new("stick",2));
+        let mut desert = GridWorld::flat();
+        desert.ground=50;
+        desert.set(s.feet().down(),"sandstone");
+        assert_eq!(next(&go(&s,&desert,a.clone())).s("kind"),Some("forage"));
+        desert.set(s.feet().offset(1,0,0),"stone");
+        desert.set(s.feet().offset(1,-1,0),"stone");
+        let nearby = go(&s,&desert,a.clone());
+        assert_eq!(next(&nearby).b("noTerrainEdits"),Some(true),"{nearby}");
+        s.inventory[4]=Some(Item::new("cobblestone",3));
+        s.recipes=vec![recipe("stone_axe",1,&["cobblestone","cobblestone","cobblestone","stick","stick"],2,3)].into();
+        let out = go(&s,&w,a);
+        assert_eq!(next(&out).get("arguments").unwrap().s("item"),Some("minecraft:stone_axe"),"{out}");
     }
 
     #[test]
