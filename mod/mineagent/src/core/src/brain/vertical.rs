@@ -197,6 +197,76 @@ pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Opt
     None
 }
 
+fn walk_through(b: &BlockInfo) -> bool {
+    b.passable()
+        && !b.is_water()
+        && (b.is_air()
+            || matches!(
+                b.id.as_str(),
+                "leaf_litter"
+                    | "short_grass"
+                    | "tall_grass"
+                    | "fern"
+                    | "large_fern"
+                    | "pink_petals"
+                    | "wildflowers"
+            ))
+}
+
+// Below the crown, anchored foliage is no longer visible beside a trunk.
+// Require an uninterrupted upright column rooted in soil and a dry way off
+// it. Only cut one log, then test the shorter side drop on the next survey.
+pub(super) fn trunk(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let from = s.feet();
+    let first = from.down();
+    let log = w.block(first)?;
+    if !log.id.ends_with("_log") || !ready(s, w) {
+        return None;
+    }
+    for depth in 1..=32 {
+        let p = from.offset(0, -depth, 0);
+        let b = w.block(p)?;
+        if b.id != log.id
+            || !stable(&b)
+            || !b.breakable()
+            || !safe_ring(w, p)
+            || !w.state_string(p)?.contains("axis=y")
+            || super::super::prospect::cave_exposure(s, w, p)
+        {
+            return None;
+        }
+        let under = w.block(p.down())?;
+        if under.id == log.id {
+            continue;
+        }
+        if !stable(&under)
+            || !matches!(
+                under.id.as_str(),
+                "dirt" | "grass_block" | "coarse_dirt" | "podzol" | "rooted_dirt" | "mycelium"
+            )
+            || !SIDES.into_iter().any(|(x, z)| {
+                let q = p.offset(x, 0, z);
+                w.block(q.down()).is_some_and(|b| stable(&b))
+                    && [q, q.up()]
+                        .into_iter()
+                        .all(|v| w.block(v).is_some_and(|b| walk_through(&b)))
+            })
+        {
+            return None;
+        }
+        return Some(Move {
+            from,
+            to: first,
+            kind: MoveKind::Downward,
+            cost: inventory::route_break_ticks(s, &log)? + cost::fall_ticks(1.),
+            breaks: vec![first],
+            place: None,
+            sprint: false,
+        });
+    }
+    None
+}
+
 // A tree spawn can have no other connected tread. Check the entire drop
 // and the ground one block beyond it, including digital movement overshoot.
 pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Move> {
@@ -219,7 +289,7 @@ pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Optio
             for dy in (-3..=1).rev() {
                 let p = next.offset(0, dy, 0);
                 let b = w.block(p)?;
-                if !b.is_air() {
+                if !walk_through(&b) {
                     if !allow_break
                         || !b.id.ends_with("_leaves")
                         || !breaks.is_empty()
@@ -238,8 +308,8 @@ pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Optio
                     continue;
                 }
                 let runout = p.offset(x, 0, z);
-                if !clear(w, runout)
-                    || !clear(w, runout.up())
+                if !w.block(runout).is_some_and(|b| walk_through(&b))
+                    || !w.block(runout.up()).is_some_and(|b| walk_through(&b))
                     || !w.block(runout.down()).is_some_and(|b| stable(&b))
                     || !safe_ring(w, p)
                 {
@@ -262,6 +332,7 @@ pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Optio
             None
         })
         .min_by_key(|m| (m.breaks.len(), from.y - m.to.y))
+        .or_else(|| allow_break.then(|| trunk(s, w)).flatten())
 }
 
 #[cfg(test)]
@@ -379,6 +450,56 @@ mod tests {
             );
             sim.world.set(q.offset(x, -1, z), "air");
             assert!(crown(&sim.snapshot(), &sim.world, true).is_none());
+        }
+    }
+
+    #[test]
+    fn grounded_trunk_switches_to_short_drop_at_first_dry_litter_landing() {
+        for (x, z) in SIDES {
+            let mut sim = rig(68);
+            let p = sim.snapshot().feet();
+            for i in 1..=4 {
+                sim.world.set(p.offset(0, -i, 0), "dark_oak_log[axis=y]")
+            }
+            sim.world.set(p.offset(0, -5, 0), "dirt");
+            for (a, b) in SIDES {
+                if (a, b) != (x, z) {
+                    sim.world.set(p.offset(a, -4, b), "dark_oak_log[axis=y]")
+                }
+            }
+            sim.world.set(
+                p.offset(x, -4, z),
+                "leaf_litter[facing=west,segment_amount=2]",
+            );
+            assert!(crown(&sim.snapshot(), &sim.world, false).is_none());
+            let m = crown(&sim.snapshot(), &sim.world, true).unwrap();
+            assert_eq!(m.kind, MoveKind::Downward);
+            sim.pos.x += 0.32;
+            execute(&mut sim, vec![m]);
+            let drop = crown(&sim.snapshot(), &sim.world, true).unwrap();
+            assert_eq!(drop.to, p.offset(x, -4, z));
+            assert_eq!(drop.kind, MoveKind::Fall);
+            assert!(drop.breaks.is_empty());
+        }
+    }
+
+    #[test]
+    fn never_hollow_an_unsupported_or_horizontal_trunk() {
+        for (dy, id) in [
+            (-2, "oak_log[axis=x]"),
+            (-3, "air"),
+            (-3, "water"),
+            (-3, "gravel"),
+            (-3, "chest"),
+        ] {
+            let mut sim = rig(66);
+            let p = sim.snapshot().feet();
+            for i in 1..=2 {
+                sim.world.set(p.offset(0, -i, 0), "oak_log[axis=y]")
+            }
+            sim.world.set(p.offset(0, -3, 0), "dirt");
+            sim.world.set(p.offset(0, dy, 0), id);
+            assert!(trunk(&sim.snapshot(), &sim.world).is_none(), "{id}");
         }
     }
 

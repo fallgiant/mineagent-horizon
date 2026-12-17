@@ -478,6 +478,20 @@ impl Navigator {
         }
         let mut c = Controls { active: true, ..Controls::idle() };
         match phase {
+            Phase::Break(b) if m.kind == MoveKind::Downward => {
+                // A player straddling two blocks can mine the target yet
+                // stay perched on its neighbour. Move to the middle first.
+                let correction = m.from.bottom_center().sub(s.pos);
+                c.sneak = s.on_ground;
+                if s.on_ground && feet == m.from && b == feet.down() {
+                    if correction.horizontal_length() > 0.16 {
+                        c.yaw = Some(yaw_of(correction));
+                        c.forward = 1.;
+                    } else if s.vel.horizontal_length() < 0.035 {
+                        self.mine(s, world, b, &mut c);
+                    }
+                }
+            }
             Phase::Break(b) => self.mine(s, world, b, &mut c),
             Phase::Place(p) => self.place(s, world, &m, p, &mut c),
             Phase::Walk => walk(s, world, &m, &mut c),

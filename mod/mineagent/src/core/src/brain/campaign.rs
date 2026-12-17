@@ -960,6 +960,9 @@ impl Brain {
                 } else {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| {
                         m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())
+                            && !(c.last.s("strategy") == Some("leave_canopy")
+                                && m.kind == crate::path::MoveKind::Downward
+                                && vertical::trunk(s,w).is_some_and(|checked| checked.to == m.to))
                     })
                 })
         {
