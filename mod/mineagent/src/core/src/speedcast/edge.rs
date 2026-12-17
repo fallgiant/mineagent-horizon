@@ -161,7 +161,17 @@ impl Rim {
             }
         }
         trim.sort_by_key(|(q, _)| q.dist_sqr(start));
-        (supply.len() >= 10).then_some(Plan {
+        // A narrow pool can still fund all ten pours. After the plug is
+        // set, the second center is about to be replaced by water. Save
+        // that source first, from the same dry stance as the water click.
+        if supply.len() == 9 {
+            let mut preview = s.clone();
+            preview.pos = self.p(2, 1, -1).bottom_center();
+            if !can_collect(&preview, w, self.p(2, 0, 0)) {
+                return Err("rimRay");
+            }
+        }
+        (supply.len() >= 9).then_some(Plan {
             rim: self,
             supply,
             trim,
@@ -289,6 +299,17 @@ struct Plan {
     trim: Vec<(BlockPos, &'static str)>,
 }
 impl Plan {
+    fn salvage(&self) -> bool {
+        self.supply.len() == 9
+    }
+
+    fn donors_intact(&self, w: &dyn BlockView) -> bool {
+        self.supply.iter().all(|&(stand, q)| {
+            source(w, q, false) && air(w, q.up()) && bank(w, stand.down())
+                && transit(w, stand) && air(w, stand.up())
+        })
+    }
+
     fn trim_json(&self) -> Json {
         Json::from(
             self.trim
@@ -388,7 +409,8 @@ pub(super) fn preview(s: &Snapshot, w: &dyn BlockView) -> Result<Json, &'static 
             .with("base", plan.rim.origin.arr())
             .with("blocksNeeded", 14)
             .with("trim", plan.trim_json())
-            .with("sources", plan.supply.len()),
+            .with("salvageRim", plan.salvage())
+            .with("sources", plan.supply.len() + usize::from(plan.salvage())),
     )
 }
 
@@ -458,7 +480,10 @@ impl Trace {
             record.set("normal", face);
         }
         self.pool.clear();
-        if matches!(act, Act::Scoop(_, false)) {
+        if let Act::Scoop(q, false) = act {
+            if q == r.p(2, 0, 0) {
+                self.pool.push(q);
+            }
             for x in 0..4 {
                 for z in 1..=8 {
                     let p = r.p(x, 0, z);
@@ -694,6 +719,7 @@ pub(super) struct Run {
     cut: Option<u64>,
     trim_sent: Option<u64>,
     ledge_rejected: bool,
+    salvaged: bool,
 }
 impl Run {
     pub(super) fn report(&self, status: &str) -> Json {
@@ -704,6 +730,8 @@ impl Run {
             .with("tick", self.trace.tick)
             .with("stage", self.trace.stage)
             .with("index", self.i)
+            .with("salvageRim", self.plan.salvage())
+            .with("salvaged", self.salvaged)
             .with("started", self.started)
             .with("job", self.jobs.get(self.i).map(|(_, act)| act.describe()))
             .with("selected", self.trace.selected.map(Act::describe))
@@ -747,6 +775,7 @@ impl Run {
             cut: None,
             trim_sent: None,
             ledge_rejected: false,
+            salvaged: false,
         }
     }
 
@@ -1047,6 +1076,9 @@ impl Run {
                     self.owned = Some(p)
                 }
                 Act::Scoop(_, true) => self.water = None,
+                Act::Scoop(q, false) if q == self.plan.rim.p(2, 0, 0) => {
+                    self.salvaged = true;
+                }
                 _ => {}
             }
             if !matches!(receipt.act, Act::Scoop(_, false)) {
@@ -1135,6 +1167,33 @@ impl Run {
             Act::Place(q, _, "water_bucket") if q == p(1, 4, -1) => 1,
             _ => 0,
         };
+        // Keep the normal schedule on larger lakes. Salvage has its own
+        // exact receipt; a neighbouring loss can never fund a tenth cast.
+        if self.i == 1 && self.plan.salvage() {
+            self.trace.stage = "salvageRim";
+            let plug = p(1, 0, 0);
+            let donor = p(2, 0, 0);
+            if self.owned != Some(plug)
+                || !w.block(plug).is_some_and(|b| b.id == self.plug)
+                || !self.plan.donors_intact(w)
+                || ![p(0, 0, 0), p(3, 0, 0), p(1, 0, 1), p(2, 0, 1)]
+                    .into_iter().all(|q| source(w, q, false))
+            {
+                return None;
+            }
+            if !self.salvaged {
+                if s.count("lava_bucket") != 0 {
+                    return None;
+                }
+                act = Act::Scoop(donor, false);
+            } else if s.count("lava_bucket") != 1
+                || !w.block(donor).is_some_and(|b| {
+                    b.is_air() || matches!(b.fluid, Fluid::Lava { source: false })
+                })
+            {
+                return None;
+            }
+        }
         self.trace.stage = "supply";
         if s.count("lava_bucket") < want {
             if s.count("bucket") == 0 {
@@ -1270,7 +1329,7 @@ impl Run {
                             return None;
                         }
                         if q == p(1, 0, 0) || q == p(2, 0, 0) {
-                            if !source(w, q, false) {
+                            if !(self.salvaged && q == p(2, 0, 0)) && !source(w, q, false) {
                                 return None;
                             }
                         } else if !air(w, q) {
@@ -1366,7 +1425,7 @@ impl Run {
         self.trace.click(s, w, r, act);
         self.receipt = Some(Receipt {
             nearby: match act {
-                Act::Scoop(q, false) => scoop_neighbours(r, s, w, q),
+                Act::Scoop(q, false) if q != r.p(2, 0, 0) => scoop_neighbours(r, s, w, q),
                 _ => Vec::new(),
             },
             act,
@@ -1429,6 +1488,69 @@ mod tests {
             .with("allowPlace", true);
         Run::start(&s, &sim.world, &j).unwrap()
     }
+    fn narrow(inward: (i32, i32)) -> (Rim, Sim) {
+        let (r, mut sim) = fixture(inward);
+        for x in 0..4 {
+            for z in 4..6 {
+                sim.world.set(r.p(x, 0, z), "stone");
+            }
+        }
+        sim.world.set(r.p(3, 0, 3), "stone");
+        (r, sim)
+    }
+
+    #[test]
+    fn nine_external_donors_need_an_exact_center_pickup_in_each_rotation() {
+        for d in DIR {
+            let (r, mut sim) = narrow(d);
+            let mut run = launch(&sim);
+            assert_eq!(run.plan.supply.len(), 9);
+            let plug = r.p(1, 0, 0);
+            let donor = r.p(2, 0, 0);
+            run.i = 1;
+            run.owned = Some(plug);
+            sim.world.set(plug, "dirt");
+            sim.pos = r.p(2, 1, -1).bottom_center();
+            sim.selected = 3;
+            (sim.yaw, sim.pitch) = crate::geom::look_angles(snapshot(&sim).eye(), point(donor));
+            assert_eq!(run.next(&snapshot(&sim), &sim.world).unwrap().0, "player.use_item");
+            assert!(run.receipt.as_ref().unwrap().nearby.is_empty());
+
+            sim.tick = 5;
+            sim.give(3, "lava_bucket", 1);
+            assert_eq!(run.next(&snapshot(&sim), &sim.world).unwrap().0, "game.get_state");
+            assert!(!run.salvaged);
+            sim.world.set(donor, "air");
+            sim.give(3, "bucket", 1);
+            assert_eq!(run.next(&snapshot(&sim), &sim.world).unwrap().0, "game.get_state");
+            assert!(!run.salvaged);
+            sim.give(3, "lava_bucket", 1);
+            let step = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(step.0, "inventory.ensure_hotbar");
+            assert_eq!(step.1.s("item"), Some("water_bucket"));
+            assert!(run.salvaged);
+            assert_eq!(run.i, 1);
+            sim.world.set(donor, "lava");
+            assert!(run.next(&snapshot(&sim), &sim.world).is_none());
+            sim.world.set(donor, "air");
+            sim.world.set(run.plan.supply[0].1, "stone");
+            assert!(run.next(&snapshot(&sim), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn a_tenth_external_source_keeps_the_standard_opening_and_eight_are_short() {
+        for d in DIR {
+            let (r, mut sim) = narrow(d);
+            sim.world.set(r.p(3, 0, 3), "lava");
+            assert!(!r.plan(&snapshot(&sim), &sim.world).unwrap().salvage());
+            for x in 2..4 {
+                sim.world.set(r.p(x, 0, 3), "stone");
+            }
+            assert!(matches!(r.inspect(&snapshot(&sim), &sim.world), Err("supplyRays")));
+        }
+    }
+
     #[test]
     fn confirmed_rear_step_does_not_need_another_path_search() {
         for d in DIR {
