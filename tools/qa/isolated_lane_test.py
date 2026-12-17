@@ -13,7 +13,8 @@ import isolated_lane as lane
 
 class LaneTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        # Bounded QA job paths can exceed the AF_UNIX address limit.
+        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="lane-")
         self.addCleanup(tmp.cleanup)
         runtime = Path(tmp.name)
         self.directory = runtime / "agentdesk" / "8"
