@@ -76,6 +76,30 @@ pub(super) fn stair_center(w: &dyn BlockView, p: BlockPos) -> bool {
         })
 }
 
+// Only compare observed destinations. A two-high divider vetoes
+// proximity across adjacent aisles, but never creates a destination.
+// Unknown blocks and partial walls leave the original radius intact.
+pub(super) fn nearby(w: &dyn BlockView, a: BlockPos, b: BlockPos) -> bool {
+    let d = a.dist_sqr(b);
+    if d >= 9 {
+        return false;
+    }
+    if d < 4 || a.y != b.y {
+        return true;
+    }
+    let wall = |p: BlockPos| {
+        [p, p.up()].into_iter().all(|q| {
+            w.block(q)
+                .is_some_and(|v| !v.passable() && v.collision >= 1.)
+        })
+    };
+    let dx = b.x - a.x;
+    let dz = b.z - a.z;
+    // Difference of (2,1) has two equally close intermediate cells.
+    // Treat it as separated only if neither is open.
+    !wall(a.offset(dx / 2, 0, dz / 2)) || d == 5 && !wall(b.offset(-dx / 2, 0, -dz / 2))
+}
+
 // A long branch can cross many more tiles than the recent-visit queue
 // can hold. Keep one confirmed tread and survey per potential handoff;
 // route validation still considers at most the last twelve treads.
@@ -130,21 +154,19 @@ impl Trail {
         }
     }
 
-    pub(super) fn known(&self, p: BlockPos) -> bool {
-        self.surveyed
-            .iter()
-            .any(|q| p.y == q.y && p.dist_sqr(*q) < 9)
+    pub(super) fn known(&self, w: &dyn BlockView, p: BlockPos) -> bool {
+        self.surveyed.iter().any(|q| p.y == q.y && nearby(w, p, *q))
     }
 
     // A ten-block walk through a hall usually produces a survey only at
     // its ends. The middle remains a legal return path, but it is a poor
     // first choice when a visibly fresh branch is also reachable. Never
     // let one floor discredit a gallery directly above or below it.
-    pub(super) fn walked_near(&self, p: BlockPos) -> bool {
+    pub(super) fn walked_near(&self, w: &dyn BlockView, p: BlockPos) -> bool {
         self.walked
             .iter()
             .rev()
-            .any(|q| q.y == p.y && q.dist_sqr(p) <= 4)
+            .any(|q| q.y == p.y && q.dist_sqr(p) <= 4 && nearby(w, p, *q))
     }
 
     // A short side door should not always win over a broad gallery.
@@ -174,7 +196,7 @@ impl Trail {
             if priority != 1
                 || q.y != f.y
                 || f.dist_sqr(q) < 49
-                || self.walked_near(q)
+                || self.walked_near(w, q)
                 || q.dist_sqr(door) <= f.dist_sqr(door)
                 || !seen.iter().any(|&(v, _, p)| {
                     v == 1 && p.y == q.y && (1..=8).contains(&p.dist_sqr(q)) && p.dist_sqr(f) >= 25
@@ -214,6 +236,7 @@ impl Trail {
     // Never split a fresh local run just to visit a neighbouring floor tile.
     pub(super) fn due_fork(
         &self,
+        w: &dyn BlockView,
         branches: &[BlockPos],
         at: BlockPos,
         next: BlockPos,
@@ -222,12 +245,12 @@ impl Trail {
         if self.last_fork.is_some_and(|n| survey.saturating_sub(n) < 4) {
             return None;
         }
-        let stale = self.walked_near(next);
+        let stale = self.walked_near(w, next);
         branches.iter().position(|&p| {
             let distance = at.dist_sqr(p);
             (6 * 6..=18 * 18).contains(&distance)
-                && !self.walked_near(p)
-                && !self.known(p)
+                && !self.walked_near(w, p)
+                && !self.known(w, p)
                 && p.dist_sqr(next) > if stale { distance } else { 18 * 18 }
         })
     }
@@ -401,7 +424,7 @@ impl Trail {
                         let side = q.offset(0, dy, 0);
                         match Endgame::room_cue(w, side) {
                             Some(0) => true,
-                            Some(1) => !self.known(side) && !self.floors.contains(&side),
+                            Some(1) => !self.known(w, side) && !self.floors.contains(&side),
                             _ => false,
                         }
                     })
@@ -909,7 +932,7 @@ mod tests {
             }
             let mut trail = Trail::default();
             trail.mark(f);
-            assert!(trail.known(side));
+            assert!(trail.known(&w, side));
             w.set(side, "water");
             assert!(trail.around_slab(&s, &w).is_none());
             w.set(side, "air");
@@ -1028,9 +1051,9 @@ mod tests {
                     policy.gallery.observe(&s, &w);
                 }
                 assert_eq!(policy.gallery.floors, vec![f]);
-                assert!(policy.gallery.walked_near(hall(9)));
-                assert!(!policy.gallery.walked_near(hall(9).down()));
-                assert!(!policy.gallery.known(hall(9)));
+                assert!(policy.gallery.walked_near(&w, hall(9)));
+                assert!(!policy.gallery.walked_near(&w, hall(9).down()));
+                assert!(!policy.gallery.known(&w, hall(9)));
                 if outcome == "blocked" {
                     w.set(turn.down(), "lava");
                 } else if outcome == "portal" {
@@ -1055,6 +1078,38 @@ mod tests {
                 assert_eq!(args.b("allowBreak"), Some(false));
                 assert_eq!(args.b("allowPlace"), Some(false));
             }
+        }
+    }
+
+    #[test]
+    fn an_observed_parallel_aisle_keeps_its_turn_across_a_wall() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let mut trail = Trail::default();
+            let f = BlockPos::new(0, 64, 0);
+            let next = f.offset(10 * dx, 0, 10 * dz);
+            let fork = f.offset(-10 * dx, 0, -10 * dz);
+            let old = fork.offset(-2 * dz, 0, 2 * dx);
+            let middle = fork.offset(-dz, 0, dx);
+            trail.mark(old);
+            trail.walked.push_back(old);
+            for q in [old, fork, next] {
+                w.set(q.down(), "stone_bricks");
+            }
+            assert!(trail.known(&w, fork) && trail.walked_near(&w, fork));
+            w.set(middle, "stone_bricks");
+            assert!(trail.known(&w, fork));
+            w.set(middle.up(), "stone_bricks");
+            assert!(!trail.known(&w, fork) && !trail.walked_near(&w, fork));
+            assert_eq!(trail.due_fork(&w, &[fork], f, next, 1), Some(0));
+            let side = fork.offset(dx, 0, dz);
+            assert!(nearby(&w, old, side));
+            for h in 0..=1 {
+                w.set(middle.offset(dx, h, dz), "stone_bricks");
+            }
+            assert!(!nearby(&w, old, side));
+            assert!(!nearby(&w, side, old));
+            assert!(trail.known(&w, old) && trail.walked_near(&w, old));
         }
     }
 
@@ -1115,16 +1170,19 @@ mod tests {
         let mut branches = vec![older, recent];
         let mut trail = Trail::default();
         w.set(older.down(), "stone_bricks");
-        assert_eq!(trail.due_fork(&branches, at, next, 4), Some(0));
+        assert_eq!(trail.due_fork(&w, &branches, at, next, 4), Some(0));
         let miss = crate::path::with_tick_budget(std::time::Duration::ZERO, || {
             trail.try_fork(&s, &w, &mut branches, 0, 4)
         });
         assert!(miss.is_none());
         assert_eq!(branches, vec![recent, older]);
-        assert!(!trail.known(older));
-        assert_eq!(trail.due_fork(&branches, at, next, 7), None);
-        assert_eq!(trail.due_fork(&branches, at, next, 8), Some(0));
-        assert_eq!(trail.due_fork(&branches, at, at.offset(4, 0, 0), 8), None);
+        assert!(!trail.known(&w, older));
+        assert_eq!(trail.due_fork(&w, &branches, at, next, 7), None);
+        assert_eq!(trail.due_fork(&w, &branches, at, next, 8), Some(0));
+        assert_eq!(
+            trail.due_fork(&w, &branches, at, at.offset(4, 0, 0), 8),
+            None
+        );
     }
 
     #[test]
@@ -1167,13 +1225,14 @@ mod tests {
     #[test]
     fn survey_memory_outlives_the_shared_queue_but_not_on_other_floors() {
         let mut trail = Trail::default();
+        let w = GridWorld::flat();
         let first = BlockPos::new(0, 64, 0);
         for i in 0..40 {
             trail.mark(first.offset(4 * i, 0, 0));
         }
-        assert!(trail.known(first.offset(1, 0, 1)));
-        assert!(!trail.known(first.offset(0, 2, 0)));
-        assert!(!trail.known(first.offset(0, 0, 4)));
+        assert!(trail.known(&w, first.offset(1, 0, 1)));
+        assert!(!trail.known(&w, first.offset(0, 2, 0)));
+        assert!(!trail.known(&w, first.offset(0, 0, 4)));
     }
 
     #[test]
@@ -1223,7 +1282,7 @@ mod tests {
         assert_eq!(trail.surveyed.len(), HISTORY_LIMIT);
         assert_eq!(trail.floors.len(), HISTORY_LIMIT);
         assert_eq!(trail.walked.len(), HISTORY_LIMIT);
-        assert!(!trail.walked_near(BlockPos::new(0, 64, 0)));
+        assert!(!trail.walked_near(&w, BlockPos::new(0, 64, 0)));
         assert_eq!(trail.floors[0], BlockPos::new(5, 64, 0));
     }
 
