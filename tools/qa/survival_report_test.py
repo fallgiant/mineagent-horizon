@@ -70,6 +70,26 @@ class Comparison(unittest.TestCase):
         self.trial(4,17,budget=300)
         self.assertFalse(report.report(self.root,version=BUILD)["repeatedFreshWins"]["passed"])
 
+    def test_portal_receipts_only_between_spawn_and_credits(self):
+        path, events = self.trial(1,15)
+        rows = [dict(event=k, seconds=31+i, instance=INSTANCE,
+                     trace=dict(sequence=i+1,outcome="observed"))
+                for i,k in enumerate(("compact_cast","water_survey","lava_survey"))]
+        self.write(path,events[:4]+rows+events[4:])
+        self.assertEqual(report.attempt(path)["result"],"credits")
+        self.persisted.assert_called_once()
+        for bad in (dict(rows[0],trace={"tick":12}),dict(rows[1],trace={}),
+                    dict(rows[2],instance="other"),dict(rows[0],event="command"),
+                    dict(rows[2],command="give"),dict(rows[1],trace=dict(sequence=True,outcome="ok"))):
+            self.write(path,events[:4]+[bad]+events[4:])
+            self.assertNotEqual(report.attempt(path)["result"],"credits",bad)
+        for bad_order in (events[:3]+rows+events[5:],
+                          events[:2]+[dict(rows[1],seconds=19)]+events[2:],
+                          events[:-1]+[dict(rows[2],seconds=62)]+events[-1:]):
+            self.write(path,bad_order)
+            self.assertNotEqual(report.attempt(path)["result"],"credits")
+        self.persisted.assert_called_once()
+
     def test_winning_markers_alone_and_interrupted_runs_are_not_wins(self):
         path,events=self.trial(1,15)
         for i, values in [(0,dict(version=BUILD+"2")), (1,dict(seed="015")), (2,dict(commands=True)),

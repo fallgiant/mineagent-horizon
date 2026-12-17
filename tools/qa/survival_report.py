@@ -44,7 +44,8 @@ def verify_win(path, events, config, run):
     check(kinds[:2] == (["resume_launch","resuming"] if resumed else ["launch","creating"])
           and kinds[-2:] == ["resumed_credits" if resumed else "credits","shutdown"]
           and all(k == "dimension" for k in kinds[2:first])
-          and all(e["event"] in ("dimension","campaign","death") for e in middle)
+          and all(e["event"] in ("dimension","campaign","death") or resume.passive_trace(e)
+                  for e in middle)
           and any(e["event"] == "campaign" for e in middle), "Invalid audit order")
     check((resumed and start["dimension"] == credits.END) or
           any(e["event"] == "dimension" and e["dimension"] == credits.END for e in middle),
