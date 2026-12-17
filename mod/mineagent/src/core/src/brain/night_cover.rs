@@ -278,8 +278,15 @@ impl Trip {
                 }
                 let center = s.feet().bottom_center();
                 if s.pos.sub(center).horizontal_length() > 0.15 {
-                    let mut c = interact::walk_to(s, center);
-                    c.sneak = true;
+                    // walk_to stops within 0.4 blocks. A one-wide shaft needs
+                    // finer alignment before we can safely remove our floor.
+                    let c = Controls {
+                        yaw: Some(crate::geom::yaw_of(center.sub(s.pos).horizontal())),
+                        pitch: Some(20.),
+                        sneak: true,
+                        forward: 1.,
+                        ..still()
+                    };
                     return Some((c, "cover_centering"));
                 }
                 if s.vel.horizontal_length() > 0.035 {
@@ -437,6 +444,35 @@ mod tests {
         s.day_time = Some(20300);
         s.can_sleep_now = Some(true);
         s
+    }
+
+    #[test]
+    fn fine_centering_reaches_a_settled_stance_before_breaking_the_floor() {
+        for (dx, dz) in [(0.17, -0.03), (-0.17, 0.03), (0.03, 0.35), (0., -0.16)] {
+            let (mut sim, stage) = fixture();
+            let center = sim.pos;
+            sim.pos = center.add(Vec3::new(dx, 0., dz));
+            let mut cover = Cover::default();
+            let mut status = None;
+            let mut attacked = false;
+            for _ in 0..20 {
+                let s = snapshot(&sim);
+                let c = cover.tick(&s, &sim.world, &stage, &mut status).unwrap();
+                let offset = s.pos.sub(center).horizontal_length();
+                if offset > 0.15 {
+                    assert!(c.sneak && c.forward > 0. && !c.attack_hold && !c.use_click);
+                }
+                if c.attack_hold {
+                    assert!(offset <= 0.15 && s.vel.horizontal_length() <= 0.035);
+                    attacked = true;
+                    break;
+                }
+                sim.apply(&c);
+            }
+            assert!(attacked);
+            assert_eq!(status, Some("cover_digging"), "offset {dx}, {dz}");
+            assert_eq!(sim.pos.block(), center.block());
+        }
     }
 
     #[test]
