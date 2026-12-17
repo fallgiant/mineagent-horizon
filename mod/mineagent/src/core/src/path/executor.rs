@@ -613,13 +613,18 @@ impl Navigator {
             || !matches!(block.id.as_str(), "stone" | "deepslate" | "granite" | "andesite" | "diorite" | "tuff" | "calcite")
             || !crate::progression::deep_supply::conserve(s)
         { return None; }
+        // When a deep survey is short of space, finish a plain stone
+        // pick on ordinary rock. conserve() already verified a working
+        // higher tier pick, so a broken tool cannot strand the next cut.
+        let packed = s.inventory.iter().take(36).flatten().count() >= 34;
         s.inventory.iter().take(36).enumerate().filter_map(|(slot, item)| {
             let pick = item.as_ref()?;
             let left = pick.durability_left()?;
-            (pick.short() == "stone_pickaxe" && pick.count == 1 && left > 3
+            let finish = packed && (1..=3).contains(&left);
+            (pick.short() == "stone_pickaxe" && pick.count == 1 && (finish || left > 3)
                 && pick.plain_pick && pick.enchantments.is_empty())
-                .then_some((slot != s.selected as usize, left, slot))
-        }).min().map(|(_, _, slot)| slot)
+                .then_some((!finish, slot != s.selected as usize, left, slot))
+        }).min().map(|(_, _, _, slot)| slot)
     }
 
     // A ray to the next tread can hit grass within our own cell before
@@ -1075,6 +1080,37 @@ mod tests {
         s.inventory[14].as_mut().unwrap().damage = 0;
         nav.start(Goal::Block(s.feet().offset(1,0,0)),NavSettings::default());
         assert_eq!(nav.tunnel_pick(&s,&rock),None);
+    }
+
+    #[test]
+    fn packed_survey_finishes_plain_stone_on_rock_only_with_a_backup() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, -21., 0.5));
+        for i in 0..34 {
+            sim.give(i, "cobblestone", 64);
+        }
+        sim.give(2, "iron_pickaxe", 1);
+        sim.give(14, "stone_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.on_ground = true;
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(s.feet().offset(4,-4,0)), NavSettings::default());
+        nav.mark_diamond_survey();
+        let rock = crate::blocks::classify("deepslate");
+        let iron = s.inventory[2].as_mut().unwrap();
+        iron.damage = iron.max_damage - 72;
+        for left in 1..=3 {
+            let stone = s.inventory[14].as_mut().unwrap();
+            stone.damage = stone.max_damage - left;
+            assert_eq!(nav.tunnel_pick(&s, &rock), Some(14));
+            assert_eq!(nav.tunnel_pick(&s, &crate::blocks::classify("diamond_ore")), None);
+        }
+        s.inventory[14].as_mut().unwrap().plain_pick = false;
+        assert_eq!(nav.tunnel_pick(&s, &rock), None);
+        s.inventory[14].as_mut().unwrap().plain_pick = true;
+        let iron = s.inventory[2].as_mut().unwrap();
+        iron.damage = iron.max_damage - 3;
+        assert_eq!(nav.tunnel_pick(&s, &rock), None);
     }
 
     #[test]
