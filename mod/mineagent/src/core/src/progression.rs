@@ -1439,6 +1439,25 @@ impl<'a> Survey<'a> {
             (count > 0 && (!deep || ready + count * value >= target))
                 .then_some((raw, cooked, count, value))
         }).max_by_key(|&(_, _, n, value)| (n * value, value));
+        // A long survey can reach the next meal stop under mob pressure.
+        // If a dry site is already available, use loose leaf litter for a
+        // complete load before moving on. Split stacks or a single underfunded
+        // meal must not displace the usual coal/board plan or a live bank.
+        let leaves = normalize("leaf_litter");
+        if !deep && next.b("seekLake") == Some(true) && s.hurt_time == 0 && s.damage_taken == 0.
+            && s.food >= 18 && s.health >= 18.
+            && let Some((raw,cooked,count,value)) = batch(8)
+            && ready + count * value >= target
+            && let Some(burn) = workshop::burn_ticks(&leaves)
+            && s.inventory.iter().take(36).flatten()
+                .any(|it| it.id == leaves && it.count.saturating_mul(burn) >= count * 200)
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) <= 256.)
+        {
+            workshop::station_site(s, self.world, &[])?;
+            return Some(self.smelt_job(raw, cooked, count, Some(leaves))
+                .with("reason", "Use carried leaf litter for a full food reserve before surveying the next bank."));
+        }
         // One log yields four boards. Even with two reserved for handles
         // the remaining pair cooks three items. Require a complete meal,
         // room for the boards and the same safe furnace site as a real job.
@@ -4486,6 +4505,40 @@ mod tests {
         let top_up = go(&s, &w, a);
         assert_eq!(next(&top_up).get("arguments").unwrap().i("count"), Some(1));
         assert_eq!(next(&top_up).get("verify").unwrap().as_array().unwrap()[0].i("count"), Some(2));
+    }
+
+    #[test]
+    fn quiet_bank_cooks_the_full_mutton_reserve_before_the_last_travel_meal_is_spent() {
+        // Series 21 had two mutton and twelve litter, but the survey
+        // ignored the fuel until a later, interrupted emergency cook.
+        let mut s = lake_runner();
+        s.inventory[1] = Some(Item::new("iron_pickaxe", 1));
+        s.inventory[2] = Some(Item::new("cooked_beef", 1));
+        for (i, (id,n)) in [("bucket",1),("water_bucket",1),("flint_and_steel",1),
+            ("furnace",1),("mutton",2),("leaf_litter",12),("birch_log",2)].into_iter().enumerate(){
+            s.inventory[12+i]=Some(Item::new(id,n));
+        }
+        let w=GridWorld::flat();
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("allowPlace",true);
+        let proposed=go(&s,&w,a.clone());
+        let meal=next(&proposed);
+        assert_eq!(meal.b("portalMeal"),Some(true),"{proposed}");
+        let job=meal.get("arguments").unwrap();
+        assert_eq!(job.s("fuel"),Some("minecraft:leaf_litter"));
+        assert_eq!(job.s("output"),Some("minecraft:cooked_mutton"));
+        assert_eq!(job.i("count"),Some(2));
+        assert_eq!(job.b("cleanupAfter"),Some(true));
+        assert_eq!(meal.get("verify").unwrap().as_array().unwrap()[0].i("count"),Some(2));
+        for (idx,id,n) in [(17,"leaf_litter",3),(16,"mutton",1),(19,"raw_iron",1)] {
+            let mut other=s.clone();
+            other.inventory[idx]=Some(Item::new(id,n));
+            assert_ne!(next(&go(&other,&w,a.clone())).b("portalMeal"),Some(true),"{id}");
+        }
+        s.inventory[17]=Some(Item::new("leaf_litter",4));
+        assert_eq!(next(&go(&s,&w,a.clone())).b("portalMeal"),Some(true));
+        s.hurt_time=3;
+        assert_ne!(next(&go(&s,&w,a)).b("portalMeal"),Some(true));
     }
 
     fn pork_bank() -> (Snapshot, GridWorld, Json) {
