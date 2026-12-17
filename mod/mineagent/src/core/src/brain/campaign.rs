@@ -695,6 +695,7 @@ impl Campaign {
                 && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether"))
                 .then(|| self.sea.report()))
             .with("compactEdgeTrace", self.speedcast.edge_report())
+            .with("speedcastTrace", self.speedcast.mould_report())
             .with("lavaSurvey", self.speedcast.lava_report())
             .with("waterSurvey", self.speedcast.water_report())
             .with("boat", self.boat.report())

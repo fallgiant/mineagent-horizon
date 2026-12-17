@@ -73,7 +73,7 @@ pub(crate) fn igniter(s: &Snapshot) -> Option<&'static str> {
     (charges(s) >= 2).then_some("fire_charge")
 }
 
-fn safe(s: &Snapshot) -> bool {
+fn fit_to_cast(s: &Snapshot) -> bool {
     s.in_world
         && !s.dead
         && !s.creative
@@ -82,6 +82,9 @@ fn safe(s: &Snapshot) -> bool {
         && s.health > 10.
         && s.pos.is_finite()
         && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+}
+fn safe(s: &Snapshot) -> bool {
+    fit_to_cast(s)
         && !s
             .entities
             .iter()
@@ -426,6 +429,8 @@ pub(crate) fn hint_with_break(s: &Snapshot, w: &dyn BlockView, allow_break: bool
 pub(crate) struct Speedcast {
     survey: search::Memory,
     run: Option<Run>,
+    suspended: Option<u64>,
+    interruptions: u32,
     edge: Option<edge::Run>,
     last_edge: Json,
     shore_watch: Option<edge::fire::Watch>,
@@ -459,6 +464,15 @@ impl Speedcast {
         igniter(s).is_some_and(|id| id == "flint_and_steel" || self.charge.is_none())
     }
 
+    pub(crate) fn mould_report(&self) -> Json {
+        self.run.as_ref().map_or(Json::Null, |r| Json::obj()
+            .with("confirmed", r.index)
+            .with("suspended", self.suspended.is_some())
+            .with("interruptions", self.interruptions)
+            .with("waterRecovered", r.water.is_none() && r.index > 0)
+            .with("pending", r.pending.is_some()))
+    }
+
     pub(crate) fn edge_report(&self) -> Json {
         if let Some(g) = &self.grade { return g.report("gradingRear"); }
         if let Some(watch) = &self.shore_watch {
@@ -469,6 +483,7 @@ impl Speedcast {
     pub(crate) fn abort(&mut self) {
         if let Some(g) = self.grade.take() { self.last_edge = g.report("gradeRejected"); }
         self.run = None;
+        self.suspended = None;
         if let Some(watch) = self.shore_watch.take() {
             self.last_edge = watch.report("actionRejected");
         }
@@ -530,6 +545,8 @@ impl Speedcast {
             return None;
         }
         self.charge = None;
+        self.suspended = None;
+        self.interruptions = 0;
         self.run = Some(Run {
             site,
             started: s.tick,
@@ -583,12 +600,42 @@ impl Speedcast {
             return Some(step);
         }
         let mut r = self.run.take()?;
-        if !safe(s)
+        let interrupted = self.suspended.take();
+        if !fit_to_cast(s)
             || s.tick < r.started
             || s.tick - r.started > 5600
             || s.tick.saturating_sub(r.progress) > 1300
         {
             return None;
+        }
+        // Only a closed transaction may survive a fight. Never keep a
+        // water source flowing unattended or replay an ambiguous click.
+        let danger = !safe(s);
+        if danger || interrupted.is_some() {
+            let since = interrupted.unwrap_or(s.tick);
+            if s.tick.checked_sub(since)? > 20 * 15 || s.food <= 10 || s.in_water
+                || s.vehicle.is_some() || s.feet().dist_sqr(r.site.base) > 16 * 16
+                || self.charge.is_some() || r.pending.is_some() || r.water.is_some()
+                || r.index == 0 || r.index >= CAST.len()
+                || s.count("water_bucket") == 0 || s.count("bucket") + s.count("lava_bucket") == 0
+            {
+                return None;
+            }
+            if danger || !s.on_ground || s.hurt_time > 0 || s.using_item || s.screen_open || s.menu.is_some() {
+                if interrupted.is_none() { self.interruptions += 1; }
+                self.suspended = Some(since);
+                self.run = Some(r);
+                return Some(pause());
+            }
+            if !self.can_light(s) || !solid(w, s.feet().down())
+                || CAST[..r.index].iter().any(|&(x,y,_)| !obs(w,r.site.p(x,y,0)))
+                || (s.count("lava_bucket") as usize
+                    + r.site.pool.iter().filter(|&&p| source(w,p,false)).count() < CAST.len() - r.index)
+            {
+                return None;
+            }
+            // Run::next rechecks the mould, supports, target and bucket
+            // before it can request any action from the new position.
         }
         if let Some((tick, before)) = self.charge {
             let age = s.tick.checked_sub(tick)?;
@@ -942,6 +989,79 @@ mod tests {
         }
         sim
     }
+    fn interrupted_mould() -> (Sim, Speedcast, Site) {
+        let mut sim = fixture((1, 0));
+        sim.give(0, "cobblestone", 20);
+        let mut policy = Speedcast::default();
+        let s = sim.snapshot();
+        let plan = hint(&s, &sim.world).unwrap();
+        policy.start(&s, &sim.world, &plan).unwrap();
+        let run = policy.run.as_mut().unwrap();
+        let site = run.site.clone();
+        for p in site.mould() {
+            sim.world.set(p, "cobblestone");
+        }
+        for &(x, y, _) in &CAST[..7] {
+            sim.world.set(site.p(x, y, 0), "obsidian");
+        }
+        for q in site.pool.iter().skip(2) {
+            sim.world.set(*q, "lava[level=2]");
+        }
+        run.index = 7;
+        sim.give(1, "lava_bucket", 1);
+        sim.pos = site.p(2, 2, -2).bottom_center();
+        let mut threat = sim.snapshot();
+        threat.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:spider".into(),
+            alive: true,
+            hostile: true,
+            pos: threat.pos.add(Vec3::new(5.6, 0., 0.)),
+            ..Default::default()
+        });
+        for t in [10, 15, 20] {
+            threat.tick = t;
+            assert_eq!(policy.resume(&threat, &sim.world).unwrap().0, "game.get_state");
+        }
+        assert_eq!(policy.mould_report().i("interruptions"), Some(1));
+        assert_eq!(policy.mould_report().b("suspended"), Some(true));
+        sim.tick = 120;
+        (sim, policy, site)
+    }
+
+    #[test]
+    fn seven_casts_and_carried_lava_survive_a_brief_spider_fight() {
+        let (mut sim, mut policy, site) = interrupted_mould();
+        sim.pos = site.bank.bottom_center();
+        let (tool, args) = policy.resume(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let stand = site.p(2, 2, -2);
+        assert_eq!(args, walk(stand).1);
+        assert_eq!(policy.mould_report().i("confirmed"), Some(7));
+        assert_eq!(policy.mould_report().b("suspended"), Some(false));
+        sim.pos = stand.bottom_center();
+        let (tool, args) = policy.resume(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(tool, "inventory.ensure_hotbar");
+        assert_eq!(args.s("item"), Some("water_bucket"));
+    }
+
+    #[test]
+    fn suspended_mould_aborts_when_receipts_supply_or_safety_change() {
+        for case in 0..6 {
+            let (mut sim, mut policy, site) = interrupted_mould();
+            let mut s = sim.snapshot();
+            match case {
+                0 => sim.world.set(site.p(1, 0, 0), "air"),
+                1 => sim.world.set(site.pool[0], "lava[level=2]"),
+                2 => sim.world.set(site.mould()[0], "air"),
+                3 => s.tick = 311,
+                4 => s.inventory[1] = None,
+                _ => s.on_fire = true,
+            }
+            assert!(policy.resume(&s, &sim.world).is_none(), "{case}");
+            assert!(!policy.active());
+        }
+    }
+
     #[test]
     fn charge_reserve_only_counts_selectable_stock_and_prefers_usable_steel() {
         let mut sim = fixture((1,0));
