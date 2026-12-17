@@ -584,6 +584,7 @@ impl Endgame {
             .with("backtracks", a.map_or(0, |a| a.retreats as u32))
             .with("cuts", self.ocean_cuts + a.map_or(0, |a| a.dead_ends.len()))
             .with("roomSearch", self.room_search)
+            .with("gallery", self.gallery.report())
     }
 
     // Only the exact dispatch frame may install the prevalidated edge.

@@ -44,6 +44,17 @@ fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
     ))
 }
 
+// Strongholds can intersect a mineshaft that cuts the last floor
+// block on either side of an oak door. Require a reversible one-step
+// descent onto dry stone and standing headroom for the jump back.
+fn recessed_tread(w:&dyn BlockView, p:BlockPos)->bool {
+    dry(w,p.down())
+        && w.block(p.down().down()).is_some_and(|b| matches!(b.id.as_str(),"stone"|"deepslate"|"tuff"))
+        && w.block(p.up()).is_some_and(|b| b.passable() && b.fluid==Fluid::None)
+        && [(1,0),(-1,0),(0,1),(0,-1)].into_iter().all(|(dx,dz)|
+            (-1..=1).all(|dy|w.block(p.offset(dx,dy,dz)).is_some_and(|b| !b.dangerous && b.fluid==Fluid::None)))
+}
+
 fn face(x: i32, z: i32) -> &'static str {
     match (x, z) {
         (1, 0) => "east",
@@ -114,14 +125,11 @@ impl Doors {
         for distance in [1, 2] {
             for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let p = f.offset(x * distance, 0, z * distance);
-                if distance == 2 && !dry(w, p.offset(-x, 0, -z)) {
-                    continue;
-                }
+                let near = p.offset(-x,0,-z);
                 let exit = p.offset(x, 0, z);
                 if self.recent.iter().any(|&(q, _)| q == p)
                     || !footing(w, p.down())
-                    || !dry(w, exit)
-                    || !footing(w, exit.down())
+                    || !w.block(p).is_some_and(|b| matches!(b.id.as_str(),"oak_door"|"iron_door"))
                     || !stronghold_visible(s, w, p.up())
                 {
                     continue;
@@ -134,6 +142,14 @@ impl Doors {
                 {
                     continue;
                 }
+                let step_in = distance == 2 && !dry(w, near);
+                let step_out = !dry(w, exit);
+                if step_in && !recessed_tread(w,near)
+                    || step_out && !recessed_tread(w,exit)
+                    || !step_out && !footing(w,exit.down())
+                    || (step_in || step_out) && (door.id!="oak_door"
+                        || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                            && e.pos.distance_sqr(exit.center()) <49.)) {continue;}
                 let (Some(lo), Some(hi)) = (w.state_string(p), w.state_string(p.up())) else {
                     continue;
                 };
@@ -151,6 +167,11 @@ impl Doors {
                         continue;
                     }
                     self.pause(p, s.tick);
+                    if step_in || step_out {
+                        let to=if step_out {exit.down()} else {exit};
+                        return checked_leg(s,w,to,false,|r| r.moves.len()==(distance + 1) as usize
+                            && r.moves.iter().any(|m|m.to==p));
+                    }
                     let (tool, args) = travel(exit);
                     return Some((tool, args.with("allowSprint", false)));
                 }
@@ -287,8 +308,8 @@ impl Doors {
         if !footing(w,f.down()) || s.using_item || s.screen_open || s.menu.is_some()
             || self.attempt.is_some() {return None;}
         let mut choices=Vec::new();
-        for dx in -7..=7 {
-            for dz in -7..=7 {
+        for dx in -10..=10 {
+            for dz in -10..=10 {
                 let p=f.offset(dx,0,dz);
                 let Some(b)=w.block(p) else {continue;};
                 let iron=b.id=="iron_door";
@@ -304,24 +325,41 @@ impl Doors {
                 for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
                     if dx*x+dz*z<=0 || ![Some(face(x,z)),Some(face(-x,-z))].contains(&property(&lo,"facing"))
                         || iron && buttons(w,p,x,z).is_none() {continue;}
-                    let click = if iron {p.offset(-2*x,0,-2*z)} else {p.offset(-x,0,-z)};
-                    if [click,p.offset(x,0,z),p.offset(-x,0,-z)].iter().all(|&q|
-                        dry(w,q) && footing(w,q.down()) && !s.entities.iter().any(|e| e.alive
-                            && (e.hostile || e.targeting_me || e.fuse_lit)
-                            && e.pos.distance_sqr(q.center())<49.))
-                        && stronghold_visible(s,w,click.down()) {
-                        choices.push((f.dist_sqr(click),p,click));
+                    let near=p.offset(-x,0,-z);
+                    let click = if iron || !dry(w,near) {p.offset(-2*x,0,-2*z)} else {near};
+                    if !dry(w,click) || !footing(w,click.down())
+                        || ![click,p.offset(x,0,z),near].iter().all(|&q|
+                        (dry(w,q) && footing(w,q.down()) || !iron && recessed_tread(w,q))
+                            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                                && e.pos.distance_sqr(q.center())<49.)) {continue;}
+                    if stronghold_visible(s,w,click.down()) {
+                        choices.push((false,f.dist_sqr(click),p,click));
+                    } else if f.dist_sqr(click)>9 {
+                        // A fountain rim may hide the operating tile while
+                        // leaving the door visible. Move around it on seen
+                        // floor, then reacquire both surfaces before use.
+                        for offset in [1,-1,2,-2,3,-3] {
+                            let side=click.offset(z*offset,0,-x*offset);
+                            if f.dist_sqr(side)<4 || !dry(w,side) || !footing(w,side.down())
+                                || !stronghold_visible(s,w,side.down()) {continue;}
+                            let eye=side.bottom_center().add(Vec3::new(0.,1.62,0.));
+                            if crate::interact::clear_pick_in_reach(w,eye,p.up(),p.up().center(),6.)
+                                && crate::interact::clear_pick_in_reach(w,eye,click.down(),click.bottom_center().sub(Vec3::new(0.,0.001,0.)),6.) {
+                                choices.push((true,f.dist_sqr(side),p,side));
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
         choices.sort_unstable();
-        for (_,door,click) in choices.into_iter().take(2) {
+        for (lookout,_,door,click) in choices.into_iter().take(2) {
             if let Some(step)=checked_leg(s,w,click,false,|r| r.moves.len()<=10 && r.moves.iter().all(|m|
                 !s.entities.iter().any(|e|e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                     && e.pos.distance_sqr(m.to.center())<49.)))
             {
-                self.alignment=Some((door,s.tick));
+                if !lookout {self.alignment=Some((door,s.tick));}
                 return Some(step);
             }
         }
@@ -480,6 +518,47 @@ mod tests {
                 assert_eq!(doors.next(&s,&w).unwrap().0,"inventory.ensure_hotbar");
             }
         }
+    }
+
+    #[test]
+    fn undercut_gallery_door_uses_visible_side_before_press_and_safe_one_step_descent() {
+        let (mut s,mut w,p)=corridor("oak");
+        for x in -8..=3 {
+            for z in -2..=5 {w.set(p.offset(x,-1,z),"stone_bricks");}
+        }
+        s.pos=p.offset(-9,0,4).bottom_center().add(Vec3::new(-0.29,0.,-0.24));
+        w.set(s.feet().down(),"stone_bricks");
+        for x in -8..=-4 {
+            w.set(p.offset(x,0,2),"stone_bricks");
+        }
+        for dx in [-1,1] {
+            w.set(p.offset(dx,-1,0),"air");
+            w.set(p.offset(dx,-2,0),"deepslate");
+        }
+        let mut doors=Doors::default();
+        let stance=p.offset(-2,0,0);
+        assert!(stronghold_visible(&s,&w,p.up()));
+        assert!(!stronghold_visible(&s,&w,stance.down()));
+        w.set(p.offset(1,-1,0),"water");
+        assert!(doors.approach(&s,&w).is_none());
+        w.set(p.offset(1,-1,0),"air");
+        let (_,side)=doors.approach(&s,&w).unwrap();
+        assert_eq!(side.i("z"),Some(3));
+        s.pos=stance.offset(0,0,3).bottom_center();
+        let (_,approach)=doors.approach(&s,&w).unwrap();
+        assert_eq!(approach.i("z"),Some(0));
+        s.pos=stance.bottom_center();
+        s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+        s.crosshair=Some(Crosshair::Block {pos:p.up(),face:[-1,0,0]});
+        assert_eq!(doors.next(&s,&w).unwrap().0,"world.use_block");
+        door(&mut w,p,"oak",true);
+        w.set(p.offset(1,-2,0),"air");
+        assert!(doors.next(&s,&w).is_none());
+        w.set(p.offset(1,-2,0),"deepslate");
+        let (_,go)=doors.next(&s,&w).unwrap();
+        assert_eq!((go.i("x"),go.i("y")),(Some(3),Some(63)));
+        assert_eq!(go.b("allowBreak"),Some(false));
+        assert_eq!(go.i("maxFall"),Some(1));
     }
 
     #[test]

@@ -23,6 +23,14 @@ impl Trail {
             .any(|q| p.y == q.y && p.dist_sqr(*q) < 9)
     }
 
+    pub(super) fn report(&self) -> Json {
+        Json::obj()
+            .with("treads", self.floors.len())
+            .with("surveyed", self.surveyed.len())
+            .with("returning", self.returning.map(|(p, _)| p.arr()))
+            .with("previous", self.floors.iter().rev().nth(1).map(|p| p.arr()))
+    }
+
     pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if !s.on_ground || s.in_water || s.in_lava || s.vehicle.is_some() || !s.pos.is_finite() {
             return;
