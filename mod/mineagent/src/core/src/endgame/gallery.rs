@@ -531,7 +531,7 @@ mod tests {
         }
         assert!(goal.i("y").unwrap() < 64);
         assert_eq!(goal.b("allowBreak"), Some(false));
-        assert_eq!(goal.b("maxFall"), Some(1));
+        assert_eq!(goal.i("maxFall"), Some(1));
     }
 
     #[test]
