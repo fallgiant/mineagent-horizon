@@ -58,13 +58,14 @@ fn safe_ring(w: &dyn BlockView, p: BlockPos) -> bool {
     })
 }
 
-// Rechecked before every swing, including after a knockback or inventory swap.
+// Rechecked before every swing. Digital movement often arrives near the
+// leading edge of a stair. The downward executor sneaks back to center and
+// waits for a stationary stance before swinging, so accept ordinary drift
+// here while still aborting rapid displacement or a change of support.
 pub(super) fn can_cut(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
-    let offset = s.pos.sub(s.feet().bottom_center());
     p == s.feet().down()
         && ready(s, w)
-        && offset.horizontal_length() < 0.19
-        && s.vel.horizontal_length() < 0.035
+        && s.vel.horizontal_length() < 0.3
         && w.block(p)
             .is_some_and(|b| stable(&b) && soil_or_rock(&b.id) && b.breakable())
         && w.block(p.down())
@@ -396,11 +397,46 @@ mod tests {
         let mut sim = rig(64);
         let p = sim.snapshot().feet().down();
         assert!(can_cut(&sim.snapshot(), &sim.world, p));
-        sim.pos.x += 0.22;
+        sim.vel.x = 0.42;
         assert!(!can_cut(&sim.snapshot(), &sim.world, p));
-        sim.pos.x -= 0.22;
+        sim.vel.x = 0.;
         sim.world.set(p.down(), "magma_block");
         assert!(!can_cut(&sim.snapshot(), &sim.world, p));
+    }
+
+    #[test]
+    fn off_center_stair_arrival_recenters_before_digging() {
+        let mut sim = rig(64);
+        sim.pos.x += 0.38;
+        sim.vel.x = 0.12;
+        let moves = descent(&sim).unwrap();
+        let mut nav = Navigator::default();
+        nav.start(
+            Goal::Block(moves.last().unwrap().to),
+            NavSettings {
+                allow_water: false,
+                ..Default::default()
+            },
+        );
+        nav.moves = moves;
+        nav.segment_complete = true;
+        let c = nav.tick(&sim.snapshot(), &sim.world);
+        assert!(!c.attack_hold && c.sneak && c.forward > 0.);
+        for _ in 0..80 {
+            let c = nav.tick(&sim.snapshot(), &sim.world);
+            if c.attack_hold {
+                assert!(
+                    sim.pos
+                        .sub(sim.snapshot().feet().bottom_center())
+                        .horizontal_length()
+                        <= 0.16
+                );
+                assert!(sim.vel.horizontal_length() < 0.035);
+                return;
+            }
+            sim.apply(&c);
+        }
+        panic!("never reached a valid centered dig stance");
     }
 
     #[test]
