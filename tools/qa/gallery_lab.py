@@ -137,6 +137,7 @@ class Gallery(ocean.ArmoredOcean):
         check(self.native("agent.campaign_status")["active"] is False, "Existing campaign")
         eye.emit("handoff", player=pos, piece=True, eyes=self.count())
         self.crossings = 0
+        self.last_guard = 0.
 
     def count(self):
         inv = self.control("inventory")
@@ -180,6 +181,11 @@ class Gallery(ocean.ArmoredOcean):
                 if self.crossings:
                     time.sleep(.1)
                     continue
+                if time.monotonic() - self.last_guard >= 2:
+                    if self.control("status")["server"]["dimension"] != GROUND:
+                        continue
+                    self.guard()
+                    self.last_guard = time.monotonic()
                 check(state["dimension"]==GROUND and state["gamemode"]=="survival","Left survival")
                 s = self.native("game.get_state",entities=True)
                 if s["dimension"]!=GROUND:
@@ -191,10 +197,16 @@ class Gallery(ocean.ArmoredOcean):
                 cells=self.control("blocks",x-9,y-5,z-9,x+9,y+5,z+9)["blocks"]
                 if self.control("state")["dimension"]!=GROUND:
                     continue
+                last = status.get("lastResult") or {}
                 row=dict(elapsed=time.monotonic()-start,player=s["position"],health=s["health"],
+                         survival=s.get("survival"), navigation=s.get("navigation"), food=s.get("food"),
+                         failures=status.get("failureCount"), attempts=status.get("attempts"),
+                         goal=(last.get("reply") or {}).get("goal"), plan=(last.get("next") or {}).get("kind"),
+                         doorway=[b for b in cells if b[3].split("[")[0].endswith("_door")
+                                  and b[1] in (y,y+1) and max(abs(b[0]-x),abs(b[2]-z))<=2],
                          eyes=sum(i["count"] for i in s["inventory"]
                                   if i["item"].removeprefix("minecraft:")=="ender_eye"),
-                         phase=status.get("phase"), action=(status.get("lastResult") or {}).get("action"),
+                         phase=status.get("phase"), action=last.get("action"),
                          room=(status.get("stronghold") or {}).get("ocean"),ring=ring(cells),
                          combat=s.get("combat"),blocking=s.get("blocking"),
                          threats=[[e["type"],e["distance"]] for e in s["entities"] if e["hostile"]])
