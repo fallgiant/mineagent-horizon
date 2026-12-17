@@ -1298,7 +1298,7 @@ impl Brain {
                 && let Some(p) = pos_arg(args)
                 && p != s.feet().down()
                 && matches!(s.crosshair, Some(crate::snapshot::Crosshair::Block { pos, .. }) if pos == p)
-                && s.held().is_some_and(|i| i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone"))
+                && s.held().is_some_and(|i| i.short().ends_with("_shovel") || matches!(i.short(), "dirt" | "cobblestone" | "water_bucket"))
                 && w.block(p).is_some_and(|b| b.id == "dirt")
             {
                 c.campaign_input = Some(Controls { active: true, attack_hold: true, sneak: true, ..Controls::idle() });
