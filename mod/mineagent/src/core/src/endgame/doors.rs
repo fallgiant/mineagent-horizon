@@ -395,7 +395,12 @@ impl Doors {
                         // A fountain rim may hide the operating tile while
                         // leaving the door visible. Move around it on seen
                         // floor, then reacquire both surfaces before use.
-                        for offset in [1,-1,2,-2,3,-3] {
+                        // A fixed clockwise order can send us across the
+                        // fountain when both rims are visible. Save the
+                        // closest verified lookout for this doorway.
+                        let mut offsets = [1,-1,2,-2,3,-3];
+                        offsets.sort_by_key(|&offset| f.dist_sqr(click.offset(z*offset,0,-x*offset)));
+                        for offset in offsets {
                             let side=click.offset(z*offset,0,-x*offset);
                             if f.dist_sqr(side)<4 || !dry(w,side) || !footing(w,side.down())
                                 || !stronghold_visible(s,w,side.down()) {continue;}
@@ -626,38 +631,40 @@ mod tests {
 
     #[test]
     fn fountain_witness_reaches_the_operating_tile_after_the_jamb_hides_the_door() {
-        let (mut s,mut w,p)=corridor("oak");
-        for x in -9..=3 {
-            for z in -3..=5 {w.set(p.offset(x,-1,z),"stone_bricks");}
+        for bank in [-1,1] {
+            let (mut s,mut w,p)=corridor("oak");
+            for x in -9..=3 {
+                for z in -5..=5 {w.set(p.offset(x,-1,z),"stone_bricks");}
+            }
+            for sign in [-1,1] {
+                for h in 0..=2 {w.set(p.offset(0,h,sign),"stone_bricks");}
+                w.set(p.offset(sign,-1,0),"air");
+                w.set(p.offset(sign,-2,0),"deepslate");
+            }
+            for x in -8..=-4 {w.set(p.offset(x,0,2*bank),"stone_bricks");}
+            s.pos=p.offset(-9,0,4*bank).bottom_center().add(Vec3::new(-0.29,0.,-0.24*f64::from(bank)));
+            let mut d=Doors::default();
+            let stance=p.offset(-2,0,0);
+            assert!(stronghold_visible(&s,&w,p.up()));
+            assert!(!stronghold_visible(&s,&w,stance.down()));
+            let (_,side)=d.approach(&s,&w).unwrap();
+            assert_eq!(side.i("z"),Some(i64::from(3*bank)));
+            s.pos=stance.offset(0,0,3*bank).bottom_center();
+            assert!(!stronghold_visible(&s,&w,p.up()));
+            assert!(Doors::default().revisit(&s,&w).is_none());
+            w.set(p.offset(1,-1,0),"lava");
+            assert!(d.revisit(&s,&w).is_none());
+            w.set(p.offset(1,-1,0),"air");
+            let (tool,args)=d.revisit(&s,&w).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.i("x"),Some(stance.x.into()));
+            assert_eq!(args.i("z"),Some(stance.z.into()));
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert!(d.revisit(&s,&w).is_none());
+            s.pos=stance.bottom_center();
+            door(&mut w,p,"oak",true);
+            assert!(d.next(&s,&w).is_none());
         }
-        for sign in [-1,1] {
-            for h in 0..=2 {w.set(p.offset(0,h,sign),"stone_bricks");}
-            w.set(p.offset(sign,-1,0),"air");
-            w.set(p.offset(sign,-2,0),"deepslate");
-        }
-        for x in -8..=-4 {w.set(p.offset(x,0,2),"stone_bricks");}
-        s.pos=p.offset(-9,0,4).bottom_center().add(Vec3::new(-0.29,0.,-0.24));
-        let mut d=Doors::default();
-        let stance=p.offset(-2,0,0);
-        assert!(stronghold_visible(&s,&w,p.up()));
-        assert!(!stronghold_visible(&s,&w,stance.down()));
-        let (_,side)=d.approach(&s,&w).unwrap();
-        assert_eq!(side.i("z"),Some(3));
-        s.pos=stance.offset(0,0,3).bottom_center();
-        assert!(!stronghold_visible(&s,&w,p.up()));
-        assert!(Doors::default().revisit(&s,&w).is_none());
-        w.set(p.offset(1,-1,0),"lava");
-        assert!(d.revisit(&s,&w).is_none());
-        w.set(p.offset(1,-1,0),"air");
-        let (tool,args)=d.revisit(&s,&w).unwrap();
-        assert_eq!(tool,"baritone.goto");
-        assert_eq!(args.i("x"),Some(stance.x.into()));
-        assert_eq!(args.i("z"),Some(stance.z.into()));
-        assert_eq!(args.b("allowBreak"),Some(false));
-        assert!(d.revisit(&s,&w).is_none());
-        s.pos=stance.bottom_center();
-        door(&mut w,p,"oak",true);
-        assert!(d.next(&s,&w).is_none());
     }
 
     #[test]
