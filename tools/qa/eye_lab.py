@@ -132,6 +132,12 @@ class Trial:
     policy = dict(goal="dragon", sightLimitedStronghold=True, allowBreak=False, allowPlace=False)
     header = {}
 
+    def departure(self, start, seconds, cursors):
+        """Optional guarded return to the Overworld before the first throw."""
+
+    def before_reference(self):
+        """Optional receipts only after confirmed cancellation."""
+
     def travel_sample(self, state, status, elapsed):
         """Optional read-only evidence from a dedicated travel benchmark."""
 
@@ -258,6 +264,7 @@ class Trial:
         trace_at = start
         try:
             self.native("agent.campaign_start", **self.policy)
+            self.departure(start, seconds, cursors)
             while time.monotonic() - start < seconds:
                 now = time.monotonic()
                 if now >= audit_at:
@@ -310,6 +317,7 @@ class Trial:
             self.validate_stop(prediction["target"], player)
             self.audit(cursors)
             stopped = dict(player=player, remaining=remaining(player, prediction["target"]))
+        self.before_reference()
         emit("stopped", trace=cursors, **stopped)
         if reach:
             self.after_stop(prediction["target"])
