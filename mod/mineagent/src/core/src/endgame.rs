@@ -2819,6 +2819,7 @@ impl Endgame {
     fn room_cue(w: &dyn BlockView, p: BlockPos) -> Option<u8> {
         match w.block(p.down())?.id.as_str() {
             "end_portal_frame" | "end_portal" => Some(0),
+            "cobblestone_stairs" if gallery::stair_center(w,p) => Some(1),
             "mossy_stone_bricks"
             | "cracked_stone_bricks"
             | "stone_bricks"
@@ -3251,6 +3252,12 @@ impl Endgame {
             }
         }
         if self.sight_corridor && self.roof_edge.is_none() {
+            if let Some(step) = self.gallery.stair_step(s, w) {
+                return Some(step);
+            }
+            if let Some(step) = self.gallery.barred_gap(s, w) {
+                return Some(step);
+            }
             if let Some(step) = self.gallery.around_slab(s, w) {
                 return Some(step);
             }

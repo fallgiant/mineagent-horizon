@@ -7,6 +7,26 @@ pub(super) fn steady_tread(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| b.id != "iron_door")
 }
 
+// Straight stronghold stairs use cobblestone, distinct from the spiral.
+// Recognize only their centerline between two masonry walls. The ordinary
+// sight ray and complete route remain mandatory before dispatch.
+pub(super) fn stair_center(w: &dyn BlockView, p: BlockPos) -> bool {
+    dry(w, p)
+        && [(1, 0), (0, 1)].into_iter().any(|(x, z)| {
+            [-1, 1].into_iter().all(|k| {
+                let side = p.offset(k * x, 0, k * z);
+                w.block(side.down())
+                    .is_some_and(|b| b.id == "cobblestone_stairs" && b.fluid == Fluid::None)
+                    && w.block(side.offset(k * x, 0, k * z)).is_some_and(|b| {
+                        matches!(
+                            b.id.strip_prefix("infested_").unwrap_or(&b.id),
+                            "stone_bricks" | "cracked_stone_bricks" | "mossy_stone_bricks"
+                        )
+                    })
+            })
+        })
+}
+
 #[derive(Default)]
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
@@ -138,6 +158,90 @@ impl Trail {
             from = p;
         }
         span.max(1)
+    }
+
+    // Looking down the straight staircase often reveals just the next
+    // tread. A whole survey radius at the same elevation is too coarse.
+    pub(super) fn stair_step(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if self.returning.is_some() || Endgame::room_cue(w, f) != Some(1) {
+            return None;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [-1, 0] {
+                let q = f.offset(dx, dy, dz);
+                if !w
+                    .block(q.down())
+                    .is_some_and(|b| b.id == "cobblestone_stairs")
+                    || !stair_center(w, q)
+                    || !stronghold_visible(s, w, q.down())
+                    || self.surveyed.contains(&q)
+                    || self.floors.contains(&q)
+                    || s.entities.iter().any(|e| {
+                        e.alive
+                            && (e.hostile || e.fuse_lit || e.targeting_me)
+                            && e.pos.distance_sqr(q.center()) < 16.
+                    })
+                {
+                    continue;
+                }
+                if let Some((tool, args)) = checked_leg(s, w, q, false, |r| r.moves.len() == 1) {
+                    self.returning = Some((q, s.tick));
+                    return Some((tool, args.with("galleryStair", true)));
+                }
+            }
+        }
+        None
+    }
+
+    // The near rail can occlude the first descending tread. Recenter
+    // through a seen two-high gap, then inspect from that exact floor.
+    pub(super) fn barred_gap(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if self.returning.is_some() || Endgame::room_cue(w, f) != Some(1) {
+            return None;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for side in [0, -1, 1] {
+                let mid = f.offset(side * dz, 0, side * dx);
+                let gap = mid.offset(dx, 0, dz);
+                if self.surveyed.contains(&gap)
+                    || self.floors.contains(&gap)
+                    || !w.block(gap.up().up()).is_some_and(|b| b.id == "iron_bars")
+                    || ![-1, 1].into_iter().all(|k| {
+                        w.block(gap.offset(k * dz, 0, k * dx))
+                            .is_some_and(|b| b.id == "iron_bars")
+                    })
+                    || ![mid, gap].into_iter().all(|q| {
+                        Endgame::room_cue(w, q) == Some(1)
+                            && w.block(q).is_some_and(|b| b.is_air())
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.fuse_lit || e.targeting_me)
+                                    && e.pos.distance_sqr(q.center()) < 16.
+                            })
+                    })
+                {
+                    continue;
+                }
+                let to = if side == 0 { gap } else { mid };
+                let rail = if side == 0 {
+                    gap.up().up()
+                } else {
+                    f.offset(dx, 0, dz)
+                };
+                if !stronghold_visible(s, w, to.down()) || !stronghold_visible(s, w, rail) {
+                    continue;
+                }
+                if let Some((tool, args)) = checked_leg(s, w, to, false, |r| {
+                    r.moves.len() == 1 && r.moves[0].to == to
+                }) {
+                    self.returning = Some((to, s.tick));
+                    return Some((tool, args.with("galleryBarGap", true)));
+                }
+            }
+        }
+        None
     }
 
     // A row of half-slabs beside a chest can mask every new floor ray.
@@ -362,6 +466,72 @@ mod tests {
             let forward = goal.i("x").unwrap() * dx as i64 + goal.i("z").unwrap() * dz as i64;
             assert_eq!(forward, 5);
         }
+    }
+
+    #[test]
+    fn barred_gap_reveals_only_a_dry_brick_lined_stair() {
+        let mut w = GridWorld::flat();
+        let gap = BlockPos::new(0, 64, 0);
+        let mut s = Snapshot {
+            on_ground: true,
+            pos: gap.offset(-1, 0, -1).bottom_center(),
+            ..Default::default()
+        };
+        for x in -1..=1 {
+            w.set(gap.offset(x, -1, -1), "stone_bricks");
+            w.set(gap.offset(x, -1, 0), "stone_bricks");
+            for y in 0..=2 {
+                if x != 0 || y == 2 {
+                    w.set(gap.offset(x, y, 0), "iron_bars");
+                }
+            }
+        }
+        let mut trail = Trail::default();
+        w.set(gap, "iron_bars");
+        assert!(trail.barred_gap(&s, &w).is_none());
+        w.set(gap, "air");
+        let (_, align) = trail.barred_gap(&s, &w).unwrap();
+        assert_eq!(align.i("x"), Some(0));
+        assert_eq!(align.i("z"), Some(-1));
+        s.pos = gap.offset(0, 0, -1).bottom_center();
+        trail.observe(&s, &w);
+        let (_, args) = trail.barred_gap(&s, &w).unwrap();
+        assert_eq!(args.b("galleryBarGap"), Some(true));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        s.pos = gap.bottom_center();
+        trail.observe(&s, &w);
+        let mut policy = Endgame {
+            gallery: trail,
+            sight_corridor: true,
+            ..Default::default()
+        };
+        for i in 0..4 {
+            let p = gap.offset(0, -i, 1 + i);
+            for x in -1..=1 {
+                w.set(
+                    p.offset(x, -1, 0),
+                    "cobblestone_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]",
+                );
+                w.set(p.offset(x, 0, 0), "air");
+                w.set(p.offset(x, 1, 0), "air");
+                w.set(p.offset(x, 2, 0), "air");
+            }
+            assert_eq!(Endgame::room_cue(&w, p), None);
+            for x in [-2, 2] {
+                w.set(p.offset(x, 0, 0), "stone_bricks");
+            }
+            assert_eq!(Endgame::room_cue(&w, p), Some(1));
+        }
+        let (_, mut goal) = policy.sight_room(&s, &w, false).unwrap();
+        if goal.i("y") == Some(64) {
+            assert_eq!(goal.i("z"), Some(1));
+            s.pos = gap.offset(0, 0, 1).bottom_center();
+            policy.gallery.observe(&s, &w);
+            goal = policy.sight_room(&s, &w, false).unwrap().1;
+        }
+        assert!(goal.i("y").unwrap() < 64);
+        assert_eq!(goal.b("allowBreak"), Some(false));
+        assert_eq!(goal.b("maxFall"), Some(1));
     }
 
     #[test]
