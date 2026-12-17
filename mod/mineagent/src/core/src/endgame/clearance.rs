@@ -3,6 +3,8 @@
 use super::{BlockPos, BlockView, Endgame, Fluid, Json, Snapshot, Step, dry, nether_leg};
 use crate::snapshot::{Controls, Crosshair};
 
+mod basalt;
+
 const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 // On a portal rebound the player's 10-tick delay is refreshed by every
@@ -116,6 +118,8 @@ impl Rearm {
 #[derive(Default)]
 pub(super) struct Clearance {
     probe: Option<(u64, BlockPos)>,
+    basalt: Option<basalt::Walk>,
+    staged: bool,
     active: Option<Cut>,
     spent: bool,
     opened: Option<Cut>,
@@ -412,12 +416,12 @@ impl Endgame {
         let state = &mut self.clearance;
         let probe = state.probe.take();
         let previous = state.active.take();
-        if previous.is_none() && probe.is_none() {
+        let mut basalt = state.basalt.take();
+        if previous.is_none() && probe.is_none() && basalt.is_none() {
             return None;
         }
         if stage.s("goal") != Some("credits")
             || stage.b("freshWorld") != Some(true)
-            || (stage.get("allowBreak").is_some() && stage.b("allowBreak") != Some(true))
             || stage.b("explore") == Some(false)
             || !s.in_world
             || !s.integrated
@@ -427,7 +431,9 @@ impl Endgame {
             || s.menu.is_some()
             || !matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
             || !s.on_ground
-            || s.vel.horizontal_length() > 0.06
+            || !s.pos.is_finite()
+            || !s.vel.is_finite()
+            || s.vel.horizontal_length() > if basalt.is_some() { 0.105 } else { 0.06 }
             || s.health < 16.
             || s.food < 12
             || s.hurt_time > 0
@@ -449,6 +455,22 @@ impl Endgame {
         {
             return None;
         }
+        let gate = self.return_portal?;
+        if !state.staged
+            && previous.is_none()
+            && probe.is_some_and(|(t, p)| s.tick.abs_diff(t) <= 3 && p == s.feet())
+        {
+            basalt = basalt::Walk::plan(s, w, gate);
+            state.staged = basalt.is_some();
+        }
+        if let Some(mut walk) = basalt {
+            let input = walk.advance(s, w)?;
+            state.basalt = Some(walk);
+            return Some(input);
+        }
+        if stage.get("allowBreak").is_some() && stage.b("allowBreak") != Some(true) {
+            return None;
+        }
         let slot = s.inventory.iter().take(9).position(|v| {
             v.as_ref().is_some_and(|i| {
                 i.count == 1
@@ -456,7 +478,6 @@ impl Endgame {
                     && i.durability_left().is_some_and(|n| n > 5)
             })
         })?;
-        let gate = self.return_portal?;
         let mut cut = if let Some(c) = previous {
             if gate != c.gate || !c.valid(s, w) {
                 return None;
