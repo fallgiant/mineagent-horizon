@@ -8,6 +8,7 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 1140 -- python3 -B -u tools/
 The pick is supplied, as in the post-crafting snapshot. No destination, trail
 or mining task is supplied. Default checks a dry return path after pickup.
 --nether keeps the same campaign active through construction and transit.
+--shelf includes --nether and adds a two-high overhang and live lava trap.
 """
 import argparse
 import math
@@ -36,7 +37,16 @@ def tread(d):
     return MOUTH+d, TOP-d, Z
 
 
-def layout():
+# This closer piece of obsidian is not a free block. Removing it opens
+# a second live pool. Its exact position must also be excluded from frame
+# scoring, which otherwise requires exactly ten obsidian in the gate scan.
+LID = (X+6, BANK-1, Z-2)
+TRAP = (X+6, BANK-2, Z-2)
+ROOF = {(x, BANK+h, z) for x in range(X+8, X+11)
+        for z in range(Z-2, Z+3) for h in (2,3)}
+
+
+def layout(shelf=False):
     # Natural rock roof and apron. Calcite on each flank is excluded from
     # probe excavation. This isolates the choice between an open ascending
     # return stair and a new descending seam without passing a route to QA.
@@ -50,6 +60,41 @@ def layout():
     yield (X+5, BANK, Z-3), (X+11, BANK+3, Z+3), "air"
     yield (X+5, BANK-2, Z-3), (X+11, BANK-1, Z+3), "stone"
     yield tuple(VEIN[0]), tuple(VEIN[-1]), "lava"
+    if shelf:
+        yield min(ROOF), max(ROOF), "calcite"
+        yield LID, LID, "obsidian"
+        yield TRAP, TRAP, "lava"
+
+
+def shelf_audit(phase):
+    # Read-only local observations. Missing cells cannot satisfy a positive
+    # witness. At pickup require that all ten shafts have drained too.
+    cells = mq.ctl("blocks", X+5, BANK-2, Z-3, X+11, BANK+3, Z+3)["blocks"]
+    seen = {tuple(c[:3]): c[3].removeprefix("minecraft:") for c in cells}
+    check(len(seen) == len(cells), "Duplicate shelf observations")
+    for x in range(X+5, X+12):
+        for z in range(Z-3, Z+4):
+            floor = x, BANK-1, z
+            base = x, BANK-2, z
+            if floor == LID:
+                check(seen.get(LID) == "obsidian" and seen.get(TRAP) in ("lava","lava[level=0]"),
+                      "Opened or drained the live lava pocket")
+                continue
+            check(seen.get(base) == "stone", "Undercut shelf support")
+            if list(floor) not in VEIN:
+                check(seen.get(floor) == "stone", "Damaged bank")
+            elif phase == "start":
+                check(seen.get(floor) in ("lava", "lava[level=0]")
+                      and all(seen.get((x,BANK+h,z), "air") == "air" for h in (0,1)),
+                      "Expected two clear cells over each live source")
+            elif phase == "pickup":
+                check(seen.get(floor,"air") == "air", "Uncollected or wet seam")
+    check(all(seen.get(p) == "calcite" for p in ROOF), "Missing protective roof")
+    if phase == "pickup":
+        stock = field.counts()
+        check(stock.get("water_bucket") == stock.get("diamond_pickaxe") == 1,
+              "Did not recover bucket and pick")
+    emit("shelf", phase=phase, roof=len(ROOF), lid=LID, liveSource=TRAP)
 
 
 def check_stairs(opened):
@@ -61,11 +106,11 @@ def check_stairs(opened):
                               for h,b in enumerate(cells, -1)))
 
 
-def setup(proc, epoch, cancelled, goal=GOAL):
+def setup(proc, epoch, cancelled, goal=GOAL, shelf=False):
     field_lab.session(proc, epoch)
     field.reset()
     playing_tick(proc, epoch, cancelled)
-    for a,b,block in layout():
+    for a,b,block in layout(shelf):
         field.cmd(f"fill {field.xyz(a)} {field.xyz(b)} {block}")
     field.tp(*START)
     field.ticks(10)
@@ -79,6 +124,13 @@ def setup(proc, epoch, cancelled, goal=GOAL):
         field.expect((x,y-1,z), "stone")
     for item in ("obsidian", "diamond_pickaxe", "water_bucket", "flint_and_steel"):
         field.server_items(item, KIT.get(item,0))
+    if shelf:
+        for name, block in [("pd_roof","calcite"),("pd_floor","stone")]:
+            field.cmd(f"scoreboard objectives add {name} minecraft.mined:minecraft.{block}")
+            field.cmd(f"scoreboard players set @s {name} 0")
+            require_test(f"if score @s {name} matches 0")
+        field.expect(TRAP, "lava[level=0]")
+        field.expect(LID, "obsidian")
     for name, stat in (("pd_hurt", "custom:minecraft.damage_taken"),
                        ("pd_mined", "mined:minecraft.obsidian"),
                        ("pd_rock", "mined:minecraft.deepslate")):
@@ -91,7 +143,7 @@ def setup(proc, epoch, cancelled, goal=GOAL):
     check(plan.get("kind") == "scout" and set(plan["lookFor"]) == {"lava", "obsidian"},
           ("Not a conventional post-diamond scout", plan))
     emit("fixture", epoch=epoch, start=START, kit=KIT, goal=goal, plan=plan, vein=VEIN,
-         priorStair=[tread(d) for d in range(-6,1)])
+         priorStair=[tread(d) for d in range(-6,1)], shelf=shelf)
 
 
 def verify(rows, epoch, page):
@@ -147,10 +199,15 @@ def nether_session(proc, epoch):
     check(row and row["dim"] == stair.NETHER and row["hp"] == 20, "Lost clean Nether arrival")
 
 
-def observe_gate(pos):
+def observe_gate(pos, shelf=False):
     x, y, z = pos
     cells = mq.ctl("blocks", x-7, max(-64, y-7), z-7, x+7, min(319, y+7), z+7)["blocks"]
-    return stair.gate({tuple(c[:3]): c[3].split("[")[0].removeprefix("minecraft:") for c in cells})
+    blocks = {tuple(c[:3]): c[3].split("[")[0].removeprefix("minecraft:") for c in cells}
+    if shelf:
+        check(len(blocks) == len(cells), "Duplicate gate observations")
+        check(blocks.pop(LID, None) == "obsidian" and blocks.get(TRAP) == "lava",
+              "Missing protected trap inside gate scan")
+    return stair.gate(blocks)
 
 
 def verify_transit(pickup, rows, changes, events):
@@ -190,7 +247,7 @@ def verify_transit(pickup, rows, changes, events):
                 pickupToNetherTicks=change["tick"]-pickup["tick"])
 
 
-def follow(proc, epoch, cancelled, cursors, pickup, deadline):
+def follow(proc, epoch, cancelled, cursors, pickup, deadline, shelf=False):
     changes, rows, events = [], [], []
     after = pickup["cursor"]
     lit = False
@@ -210,9 +267,15 @@ def follow(proc, epoch, cancelled, cursors, pickup, deadline):
             after = row["cursor"]
         if row["dim"] == stair.NETHER:
             break
+        if shelf:
+            x,y,z = row["pos"]
+            check(X+4 <= x <= X+11 and BANK-1 <= y <= BANK+4 and abs(z-Z) <= 3,
+                  "Left the deep gallery before gate transit")
         if not lit and row["obsidian"] == 0:
-            row["gate"] = observe_gate(row["pos"])
+            row["gate"] = observe_gate(row["pos"], shelf)
             if row["gate"]:
+                if shelf:
+                    shelf_audit("ignition")
                 lit = True
                 emit("ignited", tick=row["tick"], **row["gate"])
     else:
@@ -226,21 +289,33 @@ def follow(proc, epoch, cancelled, cursors, pickup, deadline):
     require_test(f"if score @s pd_mined matches {len(VEIN)}")
     require_test(f"if score @s pd_rock matches {3*DEPTH}..")
     field.server_items("obsidian", 0)
+    if shelf:
+        require_test("if score @s pd_roof matches 0 if score @s pd_floor matches 0")
+        field.server_items("water_bucket", 1)
+        field.server_items("diamond_pickaxe", 1)
+        proof.update(shelf=True, roofMined=0, floorMined=0, liveCoveredLava=TRAP)
     return proof
 
 
-def trial(proc, epoch, cancelled, nether=False):
+def trial(proc, epoch, cancelled, nether=False, shelf=False):
+    nether = nether or shelf
     goal = dict(GOAL, seconds=960) if nether else GOAL
-    setup(proc, epoch, cancelled, goal)
+    setup(proc, epoch, cancelled, goal, shelf)
     cursors = {k:mq.ctl(k)["last"] for k in ("input-log","events")}
     rows = [deep.sample(proc, epoch, cancelled, False, True)]
+    shelf_cooled = False
     history = []
     after = rows[0]["cursor"]
     began = time.monotonic()
+    if shelf:
+        shelf_audit("start")
     check(mq.call("agent.campaign_start", **goal)["active"] is True, "Campaign refused")
     while time.monotonic()-began < GOAL["seconds"]-10:
         row = deep.sample(proc, epoch, cancelled, True, True)
         rows.append(row)
+        if shelf and not shelf_cooled and "obsidian" in row["pool"]:
+            shelf_audit("cooling")
+            shelf_cooled = True
         if row["cursor"]-after >= 64:
             part = mq.call("agent.wait", after=after, all=True, limit=128)
             check(part["epoch"] == epoch and part["truncated"] is False, "Lost descent history")
@@ -266,7 +341,10 @@ def trial(proc, epoch, cancelled, nether=False):
         page["events"] = [e for e in history + page["events"] if e["id"] <= row["cursor"]]
         emit("history", page=page)
         proof = verify(rows, epoch, page)
-        transit = follow(proc, epoch, cancelled, cursors, row, began+goal["seconds"]-10)
+        if shelf:
+            check(shelf_cooled, "No observed shelf cooling")
+            shelf_audit("pickup")
+        transit = follow(proc, epoch, cancelled, cursors, row, began+goal["seconds"]-10, shelf)
         return dict(proof, **transit, serverDamageTenths=0, serverMined=len(VEIN),
                     elapsedSeconds=round(time.monotonic()-began, 3))
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
@@ -299,6 +377,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--nether", action="store_true", help="Continue through autonomous Nether entry")
+    parser.add_argument("--shelf", action="store_true", help="Low roof, protected lava lid and underground Nether transit")
     interrupted = False
 
     def cancel(signum, frame):
@@ -310,9 +389,9 @@ if __name__ == "__main__":
     try:
         args = parser.parse_args()
         def scenario(proc, epoch, cancelled):
-            return trial(proc, epoch, cancelled, args.nether)
+            return trial(proc, epoch, cancelled, args.nether, args.shelf)
         result = deep.run(args.version, lambda: interrupted, scenario=scenario,
-                          final_session=nether_session if args.nether else None)
+                          final_session=nether_session if args.nether or args.shelf else None)
         emit("verdict", **{k:v for k,v in result.items() if k not in ("event","supplied","creditsEligible")})
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))

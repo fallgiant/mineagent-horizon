@@ -45,6 +45,109 @@ def transition(ascend=False):
 
 
 class TestDeepMine(unittest.TestCase):
+    def test_shelf_has_ten_coolable_sources_and_one_protected_trap(self):
+        cells = {}
+        for low, high, value in lab.layout(shelf=True):
+            for x in range(max(lab.X+5,low[0]),high[0]+1):
+                for y in range(low[1],high[1]+1):
+                    for z in range(low[2],high[2]+1):
+                        cells[x,y,z] = value
+        self.assertEqual({p for p,b in cells.items() if b == "lava"},
+                         set(map(tuple,lab.VEIN)) | {lab.TRAP})
+        self.assertEqual({p for p,b in cells.items() if b == "obsidian"}, {lab.LID})
+        for x,y,z in lab.VEIN:
+            self.assertEqual([cells[x,y+h,z] for h in range(-1,5)],
+                             ["stone","lava","air","air","calcite","calcite"])
+            del cells[x,y,z]
+        self.assertLess(lab.LID[0], min(x for x,y,z in lab.VEIN))
+        for fault in ["none","roof","base","shore","flow","lid","unmined","water","bucket","duplicate"]:
+            blocks = cells.copy()
+            if fault == "roof":
+                del blocks[min(lab.ROOF)]
+            if fault == "base":
+                blocks[lab.X+8,lab.BANK-2,lab.Z] = "water"
+            if fault == "shore":
+                del blocks[lab.X+5,lab.BANK-1,lab.Z]
+            if fault == "flow":
+                blocks[lab.TRAP] = "lava[level=1]"
+            if fault == "lid":
+                del blocks[lab.LID]
+            if fault in ("unmined","water"):
+                blocks[tuple(lab.VEIN[3])] = "obsidian" if fault == "unmined" else "water"
+            rows = [[*p,"minecraft:"+b] for p,b in blocks.items() if b != "air"]
+            if fault == "duplicate":
+                rows.append(rows[0])
+            with self.subTest(fault=fault), patch.object(lab.mq,"ctl",return_value={"blocks":rows}), \
+                 patch.object(lab.field,"counts",return_value={"diamond_pickaxe":1,"water_bucket":int(fault!="bucket")}), \
+                 patch.object(lab,"emit"):
+                if fault == "none":
+                    lab.shelf_audit("pickup")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        lab.shelf_audit("pickup")
+
+    def test_only_the_preexisting_lava_lid_is_omitted_from_gate_count(self):
+        gate = transition()[1][-5]["gate"]
+        scene = {tuple(p):"obsidian" for p in gate["frame"]}
+        scene.update({tuple(p):"nether_portal" for p in gate["portal"]})
+        scene.update({lab.LID:"obsidian", lab.TRAP:"lava[level=0]"})
+        def observe():
+            blocks = [[*p,"minecraft:"+value] for p,value in scene.items()]
+            with patch.object(lab.mq,"ctl",return_value={"blocks":blocks}):
+                return lab.observe_gate(lab.tread(lab.DEPTH), shelf=True)
+        self.assertEqual(observe(),gate)
+        scene[lab.X+8,lab.BANK-1,lab.Z] = "obsidian"
+        self.assertIsNone(observe())
+        del scene[lab.X+8,lab.BANK-1,lab.Z]
+        del scene[tuple(gate["frame"][0])]
+        self.assertIsNone(observe())
+        del scene[lab.LID]
+        with self.assertRaises(RuntimeError):
+            observe()
+
+    def test_shelf_continues_with_same_campaign_and_audits_after_cancellation(self):
+        descent, page = evidence()
+        pickup, rows, changes, events = transition()
+        gate = rows[-5].pop("gate")
+        calls, inspections = [], []
+
+        def call(tool, **args):
+            calls.append(tool)
+            if tool == "agent.campaign_start":
+                self.assertEqual(args,dict(lab.GOAL,seconds=960))
+                return {"active":True}
+            if tool == "agent.wait":
+                if args["after"] == descent[0]["cursor"]:
+                    return page
+                self.assertEqual(args["after"],pickup["cursor"])
+                return dict(epoch="test", truncated=False, events=events, cursor=events[-1]["id"])
+            self.assertEqual(tool, "agent.campaign_cancel")
+            return {"active":False}
+
+        def inspect(phase):
+            self.assertNotIn("agent.campaign_cancel",calls)
+            inspections.append(phase)
+
+        def score(*args):
+            self.assertEqual(calls[-1],"agent.campaign_cancel")
+
+        def audit(cursors, recorded):
+            if not recorded:
+                recorded.extend(changes)
+
+        with patch.object(lab,"setup"), patch.object(lab.deep,"sample",side_effect=descent), \
+             patch.object(lab.mq,"ctl",return_value={"last":0}), patch.object(lab.mq,"call",side_effect=call), \
+             patch.object(lab.stair,"sample",side_effect=rows+[rows[-1]]), patch.object(lab.stair,"audit",side_effect=audit), \
+             patch.object(lab,"shelf_audit",side_effect=inspect), patch.object(lab,"observe_gate",return_value=gate), \
+             patch.object(lab,"audit"), patch.object(lab,"emit"), patch.object(lab.time,"sleep"), \
+             patch.object(lab,"require_test",side_effect=score) as scores, patch.object(lab.field,"server_items",side_effect=score):
+            proof=lab.trial(None,"test",lambda:False,shelf=True)
+        self.assertEqual(calls,["agent.campaign_start","agent.wait","agent.wait","agent.campaign_cancel"])
+        self.assertEqual(inspections,["start","cooling","pickup","ignition"])
+        self.assertEqual((proof["shelf"],proof["serverMined"],proof["serverDamageTenths"]),(True,10,0))
+        self.assertIn("if score @s pd_roof matches 0 if score @s pd_floor matches 0",
+                      [c.args[0] for c in scores.call_args_list])
+
     def test_transit_allows_mine_side_build_or_actual_return(self):
         for ascend in (False, True):
             proof = lab.verify_transit(*transition(ascend))
