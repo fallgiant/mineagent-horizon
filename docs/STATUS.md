@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-9ada5a395bf2` with bridge SHA-256 `a85215e9a18359df0a42fd6eba1da8f064c1e643d833616ffa84c96313dae9fd`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-dd0d950ea750` with bridge SHA-256 `bed5a9a0c608362c4824316dc0307342000c58cd00554fe17959e4dab4111a1e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,10 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+Fresh series 17 on `9ada5a395bf2` failed after the bot climbed a treeless mountain, then stopped at Y 161 for over three minutes. The [summit](results/dec17/highland2.jsonl) and [ridge](results/dec17/highland5.jsonl) replays on `dd0d950ea750` used translated 21 × 12 × 21 terrain samples, supplied slopes and a spruce grove beyond the samples. The empty-handed bot descended 22 blocks in 883 ticks and 18 in 609 ticks respectively, reaching spruce and collecting a log without damage both times.
+
+The [supplied bastion trial](results/dec17/dimension30.jsonl) on `dd0d950ea750` verified four offers and pickups. The piglin returned leather, a fire charge, a splash potion and gravel. There were no pearls. The [repeat water-first lake test](results/dec17/edge_approach14.jsonl) on `9ada5a395bf2` recorded water pickup at 4.905 seconds and Nether entry at 54.491 seconds.
 
 The [timber ascent](results/dec17/timber_ascent1.jsonl) on `9ada5a395bf2` crossed the same tool budget boundary as series 16. With 119 uses on a stone pick, a spare wooden pick, one plank and six ingots, the bot chose timber at Y 36, retained that goal at Y 38 and obtained a log at Y 48 in 218 ticks. In the [paired furnace trials](results/dec17/iron_stockpile1.jsonl) the server verified two extra raw iron pickups during an eight-ore cook and no extra ore mined when the neighboring vein was backed by water. Both games returned all eight ingots and recovered the furnace. These replays supplied equipment.
 
