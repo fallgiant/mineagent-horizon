@@ -311,6 +311,48 @@ pub(crate) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
     })
 }
 
+// Radial samples miss the only open axis of a narrow corridor. When
+// every ordinary survey failed, permit a short retrace to an observed
+// side opening, including previously visited tiles. No destination is
+// accepted in the narrow part, so this cannot ping-pong in a sealed run.
+pub(super) fn alley_exit(s: &Snapshot, w: &dyn BlockView) -> Option<(BlockPos, Step)> {
+    let f = s.feet();
+    if !s.on_ground || s.in_lava || s.in_water || s.on_fire || s.health <= 10. || !dry(w, f) {
+        return None;
+    }
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if ![-1, 1].into_iter().all(|k| {
+            w.block(f.offset(z * k, 0, x * k))
+                .is_some_and(|b| b.full() && b.standable())
+        }) {
+            continue;
+        }
+        for n in 1..=14 {
+            let p = f.offset(n * x, 0, n * z);
+            if !dry(w, p)
+                || !protected_deck(w, p)
+                || !w.block(p.down()).is_some_and(|b| b.full() && !b.falls)
+            {
+                break;
+            }
+            if ![-1, 1]
+                .into_iter()
+                .any(|k| (1..=2).all(|j| dry(w, p.offset(z * k * j, 0, x * k * j))))
+            {
+                continue;
+            }
+            if exposed(s, p) || !open_turn(s, w, p) {
+                continue;
+            }
+            if let Some(step) = outbound_leg(s, w, p) {
+                return Some((p, step));
+            }
+            break;
+        }
+    }
+    None
+}
+
 // A rod can settle beneath a floating spawner. The entity fits but a
 // two-block player cannot walk into that cell. Keep the usual kill and
 // freshness checks in Hunt, and approach the nearest dry adjacent cell
@@ -867,6 +909,31 @@ mod tests {
         w.set(BlockPos::new(1, 64, 0), "netherrack");
         w.set(BlockPos::new(1, 65, 0), "netherrack");
         assert!(policy.surface_leg(&s, &w, None).unwrap().0.x < 0);
+    }
+
+    #[test]
+    fn behind_a_railing_retrace_only_to_a_verified_dry_opening() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (s, mut w) = valley();
+            let at = |x: i32, z: i32| s.feet().offset(dx * x - dz * z, 0, dx * z + dz * x);
+            for i in -14..=14 {
+                w.set(at(i, 1), "blackstone");
+                if i < 8 {
+                    w.set(at(i, -1), "nether_bricks");
+                }
+            }
+            let (p, (_, args)) = alley_exit(&s, &w).unwrap();
+            assert_eq!(p, at(8, 0));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            w.set(at(3, 0).down(), "lava");
+            assert!(alley_exit(&s, &w).is_none());
+            w.set(at(3, 0).down(), "netherrack");
+            for i in 8..=14 {
+                w.set(at(i, -1), "nether_bricks");
+            }
+            assert!(alley_exit(&s, &w).is_none());
+        }
     }
 
     #[test]

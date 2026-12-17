@@ -2475,6 +2475,12 @@ impl Endgame {
             self.survey_origin = Some(s.feet());
             return Some(step);
         }
+        if kind=="blaze" && let Some((p,step))=fortress::alley_exit(s,w) {
+            self.visit(p);
+            self.last_survey=Some(p);
+            self.survey_origin=Some(s.feet());
+            return Some(step);
+        }
         // A failed survey cannot keep the previous heading pinned. Allow
         // the next pass to rotate even while we stand on its endpoint.
         self.last_survey = None;
