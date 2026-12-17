@@ -39,7 +39,7 @@ class Plateau:
         retry = row.get("phase") == "retrying"
         # A mine survey is offered to the mission between failed retries.
         # An unchanged, idle offer can bridge samples but cannot retire a run.
-        mine = (goal.get("kind") == "scout" and plan.get("stage") == "iron"
+        mine = (goal.get("kind") == "scout" and plan.get("stage") in ("iron", "armor")
                 and goal.get("lookFor") == ["iron_ore", "deepslate_iron_ore"]
                 and goal.get("nearbyMatches") == 0 and row.get("lastPhase") == "needs_assistance")
         offered = row.get("planSnapshot")

@@ -26,12 +26,12 @@ def retry(n, **changes):
 class Stall(unittest.TestCase):
     def test_idle_iron_reoffers_and_distant_livestock(self):
         goal = dict(kind="scout", lookFor=["iron_ore", "deepslate_iron_ore"], nearbyMatches=0)
-        for fault in ("normal", "near", "changed", "active", "route"):
+        for fault in ("normal", "armor", "near", "changed", "active", "route", "different_stage"):
             plateau = o.Plateau()
             for n in range(63):
                 row = retry(n, lastNext=goal, foodAnimals={"chicken": {"nearest": 35+n%3}})
                 plan = row["previousPlanSnapshot"]
-                plan["stage"] = "iron"
+                plan["stage"] = "armor" if fault == "armor" else "iron"
                 if n % 4 == 0:
                     row.update(phase="mission", planSnapshot=dict(plan, tick=plan["tick"]+1), next=goal)
                     if n == 32:
@@ -41,9 +41,11 @@ class Stall(unittest.TestCase):
                             row["planSnapshot"]["block"] = [1, 60, 3]
                         elif fault == "active":
                             row["action"] = "baritone.mine"
+                        elif fault == "different_stage":
+                            row["planSnapshot"]["stage"] = "armor"
                         elif fault == "route":
                             row["navigation"]["planning"] = True
-                self.assertEqual(plateau.observe(row), fault == "normal" and n >= 61)
+                self.assertEqual(plateau.observe(row), fault in ("normal","armor") and n >= 61)
 
     def test_stranded_fortress_requires_inactive_crossing(self):
         goal = dict(kind="fortress", required=7)
