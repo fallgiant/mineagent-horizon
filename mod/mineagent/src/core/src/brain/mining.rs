@@ -56,6 +56,35 @@ struct Approach {
 }
 
 impl Search {
+    // Expand from the player. A later shell cannot win once its minimum
+    // squared distance exceeds the current best. Preserve y/z/x tie order.
+    pub(super) fn nearest(&self, w: &dyn BlockView, origin: BlockPos, blocks: &[String]) -> Option<BlockPos> {
+        let mut best = None;
+        let mut inner = -1;
+        for r in [1_i32, 3, 7, 12, 18, 24] {
+            let h = r.min(12);
+            for y in -h..=h {
+                for z in -r..=r {
+                    for x in -r..=r {
+                        if x.abs().max(y.abs()).max(z.abs()) <= inner { continue; }
+                        let key = (x*x + y*y + z*z, y, z, x);
+                        if best.is_some_and(|b| b <= key) { continue; }
+                        let p = origin.offset(x, y, z);
+                        if !self.rejected.contains(&p) && let Some(b) = w.block(p)
+                            && b.breakable() && !b.dangerous
+                            && blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id)
+                        {
+                            best = Some(key);
+                        }
+                    }
+                }
+            }
+            if best.is_some_and(|(d, ..)| d < (r+1)*(r+1)) { break; }
+            inner = r;
+        }
+        best.map(|(_, y, z, x)| origin.offset(x, y, z))
+    }
+
     pub(super) fn new(allow_break: bool) -> Self {
         Self {
             settings: NavSettings {
@@ -553,6 +582,33 @@ impl Brain {
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn nearest_stops_locally_and_preserves_ties_across_shells() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<u32>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get()+1);
+                self.0.block(p)
+            }
+        }
+        let mut w = Count(GridWorld::flat(), Cell::new(0));
+        let mut search = Search::default();
+        let f = BlockPos::new(0, 80, 0);
+        let ids = ["minecraft:iron_ore".to_owned()];
+        let local = f.offset(1, 0, 0);
+        let corner = f.offset(3, 3, 0);
+        let tie = f.offset(1, -4, 1);
+        let far = f.offset(-24, -12, 24);
+        for p in [local, corner, tie, far] { w.0.set(p, "iron_ore"); }
+        assert_eq!(search.nearest(&w, f, &ids), Some(local));
+        assert!(w.1.get() <= 27);
+        search.rejected.insert(local);
+        assert_eq!(search.nearest(&w, f, &ids), Some(tie));
+        search.rejected.extend([tie, corner]);
+        assert_eq!(search.nearest(&w, f, &ids), Some(far));
+    }
 
     fn start(sim: &Sim, id: &str, allow_break: bool) -> Brain {
         let mut b = Brain::new("test", "epoch".into());

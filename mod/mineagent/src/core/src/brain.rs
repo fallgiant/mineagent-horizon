@@ -1237,26 +1237,8 @@ impl Brain {
                 if gave_up {
                     mined_at.clear();
                 }
-                // Find the nearest matching block in a 24-block cube.
-                let f = s.feet();
-                let mut best: Option<(i64, BlockPos)> = None;
-                for dy in -12..=12 {
-                    for dz in -24..=24 {
-                        for dx in -24..=24 {
-                            let p = f.offset(dx, dy, dz);
-                            if let Some(b) = world.block(p) {
-                                if b.breakable() && !b.dangerous && blocks.iter().any(|id| id.strip_prefix("minecraft:").unwrap_or(id) == b.id) && !self.mining.rejected.contains(&p) {
-                                    let d = p.dist_sqr(f);
-                                    if best.is_none_or(|(bd, _)| d < bd) {
-                                        best = Some((d, p));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                match best {
-                    Some((_, p)) => {
+                match self.mining.nearest(world, s.feet(), &blocks) {
+                    Some(p) => {
                         self.nav.start(Goal::GetTo(p), self.mining.settings.clone());
                         self.nav_task = Some(NavTask::Mine { blocks, quantity, mined, target: Some(p), mined_at, collecting: None });
                         self.mine_block(s, world, p)
