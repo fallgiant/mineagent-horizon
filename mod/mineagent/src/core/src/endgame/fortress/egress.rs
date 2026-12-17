@@ -196,8 +196,10 @@ fn find(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<BlockPos>> {
                             .count()
                     })
                     .sum::<usize>();
-                if cuts > 0 {
-                    choices.push((cuts * 3 + depth + i as usize, candidate));
+                // A previous climb remains useful after a reload. Require
+                // three rises for a fully open path, not a normal short slope.
+                if cuts > 0 || i >= 3 {
+                    choices.push((cuts * 3 + depth + i as usize, depth, candidate));
                 }
             }
         }
@@ -206,11 +208,39 @@ fn find(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<BlockPos>> {
     choices
         .into_iter()
         .take(8)
-        .map(|(_, p)| p)
+        .map(|(_, _, p)| p)
         .find(|p| valid(s, w, p) && (s.feet() == p[0] || outbound_leg(s, w, p[0]).is_some()))
 }
 
 impl Egress {
+    // A higher-priority job can take control the moment we step onto
+    // the first shelf cell. Never send it back to the lower stair foot.
+    pub(in crate::endgame) fn landed(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<BlockPos> {
+        let path = self.active.as_ref()?;
+        let end = path[path.len() - 2];
+        let p = s.feet();
+        if !s.on_ground
+            || !s.in_world
+            || s.dead
+            || p.y < end.y
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || !self.issued.is_some_and(|(q, _)| path.contains(&q))
+            || (p != *path.last()? && (path.contains(&p) || p.dist_sqr(end) > 144))
+            || !dry_cell(w, p)
+        {
+            return None;
+        }
+        let lower = path[path.len() - 4];
+        self.active = None;
+        self.issued = None;
+        self.checked = None;
+        self.last_scan = Some((p, s.tick));
+        Some(lower)
+    }
     pub(in crate::endgame) fn pending(&self) -> bool {
         self.active.is_some()
     }
@@ -221,7 +251,11 @@ impl Egress {
         }
         let f = s.feet();
         let path = if let Some(active) = self.active.take() {
-            if !valid(s, w, &active) {
+            if self
+                .issued
+                .is_some_and(|(p, _)| active.contains(&p) && !active.contains(&f))
+                || !valid(s, w, &active)
+            {
                 return None;
             }
             active
@@ -386,6 +420,37 @@ mod tests {
                 assert!(dry_cell(&w, target));
             }
             assert!(count > 0);
+            assert!(nether_leg(&s, &w, foot, false).is_some());
+        }
+    }
+    #[test]
+    fn loaded_open_stair_releases_after_an_upper_shelf_gold_detour() {
+        for (dx, dz) in DIRS {
+            let (mut s, mut w, foot) = cliff(dx, dz);
+            // Already mined on a prior run, with a new controller at the
+            // lower ledge four blocks away and one level down.
+            for n in 1..=5 {
+                for h in 0..=if n < 5 { 2 } else { 1 } {
+                    w.set(foot.offset(n * dx, n + h, n * dz), "air");
+                }
+            }
+            s.pos = foot.offset(4 * dz, -1, -4 * dx).bottom_center();
+            let mut state = Egress::default();
+            let (_, a) = state.dispatch(&s, &w).unwrap();
+            assert_eq!(target_cell(&a), foot);
+            s.pos = foot.bottom_center();
+            for n in 1..=6 {
+                s.tick += 10;
+                let (_, a) = state.dispatch(&s, &w).unwrap();
+                assert_eq!(a.b("allowBreak"), Some(false));
+                let target = foot.offset(n * dx, n.min(5), n * dz);
+                assert_eq!(target_cell(&a), target);
+                s.pos = target.bottom_center();
+            }
+            s.pos = foot.offset(6 * dx - dz, 5, 6 * dz + dx).bottom_center();
+            assert!(state.landed(&s, &w).is_some());
+            assert!(!state.pending());
+            assert!(state.dispatch(&s, &w).is_none());
             assert!(nether_leg(&s, &w, foot, false).is_some());
         }
     }

@@ -900,6 +900,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     cliff: fortress::egress::Egress,
     cliff_enabled: bool,
+    lower_stairs: std::collections::VecDeque<BlockPos>,
     sea_return: std::sync::Arc<std::collections::BTreeSet<BlockPos>>,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
@@ -2195,6 +2196,10 @@ impl Endgame {
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         self.cycle.observe(s, w);
+        if let Some(lower) = self.cliff.landed(s, w) {
+            if self.lower_stairs.len() == 8 { self.lower_stairs.pop_front(); }
+            self.lower_stairs.push_back(lower);
+        }
         if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") {
             self.gallery = Default::default();
             self.doors = Default::default();
@@ -2609,9 +2614,14 @@ impl Endgame {
             fn min_y(&self) -> i32 { self.0.min_y() }
             fn max_y(&self) -> i32 { self.0.max_y() }
         }
-        let excluded = self.sea_return.clone();
+        let mut excluded = self.sea_return.clone();
+        for &p in &self.lower_stairs {
+            if s.feet().y > p.y && s.feet().dist_sqr(p) > 3 {
+                std::sync::Arc::make_mut(&mut excluded).insert(p);
+            }
+        }
         let view = SurveyView(w, &excluded);
-        let w: &dyn BlockView = if self.sea_return.is_empty() || self.sea_return.contains(&s.feet()) {
+        let w: &dyn BlockView = if excluded.is_empty() || excluded.contains(&s.feet()) {
             w
         } else {
             &view
@@ -3820,6 +3830,7 @@ impl Endgame {
                 self.returning = false;
                 self.fortress_hint = None;
                 self.sea_return = Default::default();
+                self.lower_stairs.clear();
                 self.last_survey = None;
                 self.survey_origin = None;
                 let gate = position(plan.get("observedAt")?)?;
