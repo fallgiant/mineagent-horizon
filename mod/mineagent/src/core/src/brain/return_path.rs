@@ -220,7 +220,7 @@ impl ReturnPath {
         None
     }
 
-    // During a cave breach use the known stair only. The usual
+    // During a cave breach prefer the known stair. The usual
     // connectors may dip into the very gallery we are trying to avoid.
     pub(super) fn retreat(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
         if !grounded(s) || s.tick < self.tick || s.dimension != self.dimension
@@ -230,6 +230,7 @@ impl ReturnPath {
             .filter(|ms| safe_heading(s, w, ms))
             .max_by_key(|ms| ms.last().unwrap().to.y)
             .or_else(|| self.cover(s, w))
+            .or_else(|| walker_flank(s, w))
     }
 
     pub(super) fn recorded(&self, p: BlockPos) -> bool {
@@ -449,6 +450,62 @@ pub(super) fn exposed(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     }
     let probe = Probe { w, reads: Cell::new(0), last: RefCell::new(None) };
     super::super::prospect::cave_exposure(s, &probe, p) || probe.reads.get() > 64
+}
+
+// A vertical dig has no stair to reverse. A walker pacing just inside
+// the exposure radius can otherwise cancel the same first cut on every
+// retry. Take only a fully observed level lane, never a new descent.
+fn walker_flank(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    let start = s.feet();
+    if !s.integrated || start.y >= 48 || s.health < 12. || s.food <= 6
+        || s.hurt_time > 0 || s.damage_taken > 0. || s.screen_open || s.menu.is_some()
+        || s.using_item || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+    {
+        return None;
+    }
+    let mut threats = s.entities.iter().filter(|e| e.alive
+        && (e.hostile || e.targeting_me || e.fuse_lit || matches!(e.short_kind(), "arrow" | "trident"))
+        && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos) <= 24.*24.));
+    let walker = threats.next()?;
+    if threats.next().is_some() || !walker.hostile || walker.fuse_lit
+        || !matches!(walker.short_kind(), "zombie" | "husk" | "zombie_villager")
+        || !(6.0..8.0).contains(&walker.pos.distance(s.pos))
+        || (walker.pos.y-s.pos.y).abs() > 1.
+        || !safe(s,w,start) || !exposed(s,w,start)
+        || !crate::combat::line_of_sight(w,s.eye(),walker.eye())
+    {
+        return None;
+    }
+    let gap = |p: BlockPos| p.bottom_center().distance(walker.pos);
+    let mut best = None;
+    let mut clearance = 9.;
+    for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+        let mut moves = Vec::new();
+        let mut from = start;
+        for _ in 0..4 {
+            let to = from.offset(x,0,z);
+            if gap(to) < gap(from) + 0.25 || gap(to) < s.pos.distance(walker.pos)
+                || ![to.offset(z,0,x),to.offset(-z,0,-x)].into_iter().all(|p|
+                    w.block(p.down()).is_some_and(|b| b.standable() && !b.falls && b.fluid == Fluid::None))
+            {
+                break;
+            }
+            let Some(step) = dry_step(s,w,from,to,MoveKind::Traverse) else {break};
+            moves.push(step);
+            from = to;
+        }
+        // Level traverses are symmetric. Every cell including the origin
+        // passed safe(), so all reverse steps are available as well.
+        if moves.len() >= 2 && gap(from) > clearance && !exposed(s,w,from)
+            && safe_heading(s,w,&moves)
+        {
+            clearance = gap(from);
+            best = Some(moves);
+        }
+    }
+    best
 }
 
 fn closes_on_threat(s: &Snapshot, from: BlockPos, to: BlockPos) -> bool {
@@ -919,6 +976,56 @@ mod tests {
         s.dead = true;
         path.observe(&s, &w, false);
         assert!(path.egress.is_empty());
+    }
+
+    #[test]
+    fn exposed_shaft_mouth_can_leave_a_lone_pacing_walker_without_cutting() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let p = BlockPos::new(0,13,0);
+            let mut w = GridWorld::flat();
+            w.ground = p.y;
+            let mut s = Sim::new(w.clone(), p.bottom_center()).snapshot();
+            s.integrated = true;
+            let mut path = ReturnPath::default();
+            record(&mut path,&mut s,&w,p);
+            let actor = p.offset(-6*dx+4*dz,0,-6*dz+4*dx).bottom_center();
+            s.entities.push(EntityInfo { alive:true, hostile:true, kind:"zombie".into(),
+                pos:actor, height:1.9, ..Default::default() });
+            let moves = path.retreat(&s,&w).unwrap();
+            assert_eq!(moves.last().unwrap().to,p.offset(4*dx,0,4*dz));
+            for m in &moves {
+                assert!(m.to.center().distance(actor)>m.from.center().distance(actor)
+                    && still_safe(&s,&w,m) && dry_step(&s,&w,m.to,m.from,MoveKind::Traverse).is_some());
+            }
+            w.set(moves[1].to.down(),"minecraft:lava");
+            assert!(!still_safe(&s,&w,&moves[1]));
+        }
+    }
+
+    #[test]
+    fn walker_flank_rejects_concealment_crossfire_and_unstable_routes() {
+        for mode in ["hidden","close","remote","hurt","shooter","pack","pit","wet","roof","edge"] {
+            let p = BlockPos::new(0,13,0);
+            let mut w = GridWorld::flat();
+            w.ground = p.y;
+            let mut s = Sim::new(w.clone(),p.bottom_center()).snapshot();
+            s.integrated = true;
+            s.entities.push(EntityInfo {alive:true,hostile:true,kind:"zombie".into(),
+                height:1.9,pos:p.offset(-7,0,0).bottom_center(),..Default::default()});
+            match mode {
+                "hidden" => w.set(p.offset(-3,1,0),"minecraft:stone"),
+                "close" => s.entities[0].pos=p.offset(-5,0,0).bottom_center(),
+                "remote" => s.integrated=false,
+                "hurt" => s.hurt_time=2,
+                "shooter" => s.entities[0].kind="skeleton".into(),
+                "pack" => s.entities.push(s.entities[0].clone()),
+                "pit" => w.set(p.offset(2,-1,0),"minecraft:air"),
+                "wet" => w.set(p.offset(2,0,0),"minecraft:water"),
+                "roof" => w.set(p.offset(2,1,0),"minecraft:stone"),
+                _ => w.set(p.offset(2,-1,1),"minecraft:air"),
+            }
+            assert!(walker_flank(&s,&w).is_none(),"{mode}");
+        }
     }
 
     #[test]
