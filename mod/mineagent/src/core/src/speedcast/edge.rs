@@ -2009,6 +2009,76 @@ mod tests {
     }
 
     #[test]
+    fn wooded_lake_after_bucket_fill_selects_a_compact_walk_before_any_pour() {
+        // Relative crop of a partially tapped lake. Columns start at x=-3,
+        // rows at z=-4. Keep the raised fill platform, tree, litter and
+        // flowing cells. The two stem supports beneath the rim are stone.
+        let r = Rim { origin: BlockPos::new(0, 63, 0), inward: (0, 1) };
+        let mut sim = Sim::new(GridWorld::flat(), r.p(6, 2, -3).bottom_center());
+        let rows = [
+            ("ggggggggdgdgggg", ".l.....cccc...."),
+            ("ggggggggggggggg", "..l.....cc....."),
+            ("dgggggggggggggd", "tll.......ll..t"),
+            ("gggssssgggggggg", "ill.........l.."),
+            ("ggsLLLLsggggggg", "............l.."),
+            ("gsLLLLLLssggggg", ".l.........l..."),
+            ("gsLLLLLL~ssgggg", "l.............."),
+            ("sLLLLLLLL~~ssgg", "..............."),
+            ("sLLLLLLLL~~Lsgg", "..............."),
+            ("gsLLLLLLLL~Lsgg", "..............."),
+        ];
+        for (row, (floor, cover)) in rows.into_iter().enumerate() {
+            for (y, cells) in [(0, floor), (1, cover)] {
+                assert_eq!(cells.len(), 15);
+                for (col, cell) in cells.bytes().enumerate() {
+                    let id = match cell {
+                        b'g' => "grass_block",
+                        b'd' => "dirt",
+                        b's' => "stone",
+                        b'L' => "lava",
+                        b'~' => "lava[level=2]",
+                        b'c' => "cobblestone",
+                        b'l' => "leaf_litter",
+                        b'i' => "short_grass",
+                        b't' => "oak_log",
+                        b'.' => continue,
+                        _ => unreachable!(),
+                    };
+                    sim.world.set(r.p(col as i32 - 3, y, row as i32 - 4), id);
+                }
+            }
+        }
+        for x in 4..=7 {
+            sim.world.set(r.p(x, 2, -4), "cobblestone");
+        }
+        for y in 2..=5 {
+            sim.world.set(r.p(-3, y, -2), "oak_log");
+        }
+        for (slot, (item, n)) in [
+            ("stone_axe", 1), ("stone_pickaxe", 1), ("water_bucket", 1),
+            ("bucket", 1), ("flint_and_steel", 1), ("dirt", 40),
+            ("cobblestone", 64), ("cobblestone", 22),
+        ].into_iter().enumerate() {
+            sim.give(slot, item, n);
+        }
+        let s = snapshot(&sim);
+        let mut level = vec![];
+        collect_rims(&sim.world, s.feet(), -1, &mut level);
+        assert!(level.is_empty());
+        let plan = hint_with_break(&s, &sim.world, true).unwrap()
+            .with("allowBreak", true).with("allowPlace", true);
+        assert_eq!(plan.b("compactEdge"), Some(true), "{plan}");
+        assert_eq!(plan.i("blocksNeeded"), Some(14));
+        assert!(plan.i("sources").unwrap() >= 10);
+        let mut controller = Speedcast::default();
+        assert_eq!(controller.start(&s, &sim.world, &plan), Some(walk(r.p(1, 1, -1))));
+        assert!(controller.compact_active());
+        // A captured plan is never permission to use a changed bank.
+        sim.world.set(r.p(1, -1, 0), "lava");
+        assert!(Run::start(&s, &sim.world, &plan).is_none());
+    }
+
+    #[test]
     fn low_litter_needs_an_exact_pick_and_a_receipt_before_casting() {
         let (r, mut sim) = fixture((0, 1));
         let q = r.p(1, 1, -1);
