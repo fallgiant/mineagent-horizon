@@ -862,6 +862,10 @@ impl Forage {
         let herd = herd.into_iter().take(4)
             .find(|e| line_of_sight(w, s.eye(), e.eye()))
             .map(|e| e.pos);
+        let remembered = if self.allow_kitchen && food_search && herd.is_none() {
+            self.herd.recall(s)
+        } else { None };
+        let herd = herd.or(remembered);
         let boundary = if herd.is_none() && !desert && food_search {
             if !wounded { self.missed_food(s); }
             Self::empty_boundary(s, &self.empty_ground)
@@ -869,7 +873,7 @@ impl Forage {
             wood_edge.or(surface_edge)
         };
         // Interrupted legs keep their bearing while still making progress.
-        let direction = resume.or(self.bearing);
+        let direction = remembered.map(|at| at.sub(s.pos).horizontal().normalize()).or(resume).or(self.bearing);
         let heading_angle = if let Some(d) = direction {
             d.z.atan2(d.x)
         } else if self.last_choice.is_some() {
@@ -921,6 +925,9 @@ impl Forage {
                         let distance = previous.bottom_center().sub(d).horizontal_length();
                         cost += (24. - distance).max(0.).powi(2);
                     }
+                    // A deliberate return to a recent pasture may retrace the
+                    // escape path. Keep the normal dry-route and threat tests.
+                    if remembered.is_some() { cost *= 0.05; }
                     if desert {
                         // Prefer traversing a contour to repeated jumps up
                         // steep ridges, particularly on a depleted food bar.
@@ -1023,6 +1030,7 @@ impl Forage {
             self.empty_surface.clear();
             self.food_miss = None;
         }
+        self.herd.observe(s, self.allow_kitchen);
         self.banks.refresh(s);
         let Some(source) = self.source.as_mut() else {
             return;
