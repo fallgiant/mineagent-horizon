@@ -266,6 +266,30 @@ fn protected_deck(w: &dyn BlockView, p: BlockPos) -> bool {
             == 3
 }
 
+// A chamber corner can have plenty of valid-looking dry goal cells on
+// the other side of both walls. Do not spend every bounded path check
+// on those before considering a reachable turn. This is ranking only:
+// an occluded destination can still be reached around an obstacle.
+pub(super) fn open_bearing(w: &dyn BlockView, feet: BlockPos, angle: f64) -> bool {
+    let (dz, dx) = angle.sin_cos();
+    let mut q = feet;
+    for n in [1., 2., 3.] {
+        let p = BlockPos::new(
+            feet.x + (dx * n).round() as i32,
+            q.y,
+            feet.z + (dz * n).round() as i32,
+        );
+        if p == q {
+            continue;
+        }
+        let Some(next) = [p, p.up(), p.down()].into_iter().find(|&t| dry(w, t)) else {
+            return false;
+        };
+        q = next;
+    }
+    true
+}
+
 pub(crate) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     checked_leg(s, w, p, false, |route| {
         let Some(dest) = route.moves.iter().take(18).last().map(|m| m.to) else {
@@ -618,6 +642,46 @@ mod tests {
         w.set(BlockPos::new(1, 64, 0), "netherrack");
         w.set(BlockPos::new(1, 65, 0), "netherrack");
         assert!(policy.surface_leg(&s, &w, None).unwrap().0.x < 0);
+    }
+
+    #[test]
+    fn blind_corner_reserves_a_check_for_the_open_side_in_all_rotations() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (s, mut w) = valley();
+            let at = |x: i32, z: i32| s.feet().offset(dx * x - dz * z, 0, dx * z + dz * x);
+            for i in -18..=18 {
+                for q in [at(1, i), at(i, 1)] {
+                    for y in 0..=6 {
+                        w.set(q.offset(0, y, 0), "blackstone");
+                    }
+                }
+            }
+            let mut e = Endgame {
+                last_survey: Some(s.feet()),
+                survey_origin: Some(at(-13, -3)),
+                ..Default::default()
+            };
+            e.visit(s.feet());
+            let (dest, (_, a)) = e.surface_leg(&s, &w, None).expect("turn on the open side");
+            assert!(dest.x * dx + dest.z * dz <= 0 && dest.z * dx - dest.x * dz <= 0);
+            assert!(s.feet().dist_sqr(dest) > 25);
+            assert_eq!(a.b("allowBreak"), Some(false));
+            assert_eq!(a.b("allowPlace"), Some(false));
+        }
+    }
+
+    #[test]
+    fn failed_survey_releases_the_heading_for_the_next_pass() {
+        let (s, mut w) = valley();
+        w.ground = 0;
+        w.set(s.feet().down(), "netherrack");
+        let mut e = Endgame {
+            last_survey: Some(s.feet()),
+            survey_origin: Some(s.feet().offset(7, 0, 2)),
+            ..Default::default()
+        };
+        assert_eq!(e.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+        assert!(e.last_survey.is_none() && e.survey_origin.is_none());
     }
 
     #[test]

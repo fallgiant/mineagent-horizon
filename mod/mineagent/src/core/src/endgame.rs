@@ -2472,6 +2472,10 @@ impl Endgame {
             self.survey_origin = Some(s.feet());
             return Some(step);
         }
+        // A failed survey cannot keep the previous heading pinned. Allow
+        // the next pass to rotate even while we stand on its endpoint.
+        self.last_survey = None;
+        self.survey_origin = None;
         self.clearance.probe(s);
         // No validated way out. Do not fall through to unrestricted XZ
         // exploration, which is unsafe at the edge of a lava ocean.
@@ -2507,6 +2511,7 @@ impl Endgame {
         };
         for i in 0..12 {
             let a = base + i as f64 * std::f64::consts::TAU / 12.;
+            let screened = home.is_none() && !fortress::open_bearing(w,feet,a);
             for r in [14., 8., 4.] {
                 let x = (r * a.cos()).round() as i32;
                 let z = (r * a.sin()).round() as i32;
@@ -2530,6 +2535,7 @@ impl Endgame {
                         let danger = fortress::piglin_exposure(s, p);
                         -r as i64 * 5 + 2 * i64::from(y.abs()) + i.min(12 - i) * 12
                             + if stale { 140 } else { 0 } + if danger { 300 } else { 0 }
+                            + if screened { 230 } else { 0 }
                     };
                     choices.push((score, p));
                     break;
