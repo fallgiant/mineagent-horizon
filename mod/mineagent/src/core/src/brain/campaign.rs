@@ -3188,10 +3188,13 @@ impl Brain {
         let surface_supply = ids.as_slice()==["gravel"] && next.b("forFlint")==Some(true)
             || next.b("returnForHandles")==Some(true) && ids.iter().any(|id|id.ends_with("_log"))
             || !ids.is_empty() && ids.iter().all(|id|id.ends_with("_log") || id.ends_with("_stem"));
-        let dune_exit = (allow_break && next.s("kind")==Some("scout") && origin.y>=48
-            && stage.b("freshWorld")==Some(true)
-            && (seek_lake || surface_supply || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore"))
-            && dune::roof(w,origin)).then(||dune::rejoin(s,w,stage)).flatten();
+        let dune_scout = next.s("kind")==Some("scout")
+            && (seek_lake || surface_supply || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore"));
+        let dune_exit = if allow_break && (food_search || dune_scout) && origin.y>=48
+            && stage.b("freshWorld")==Some(true) && dune::roof(w,origin)
+        {
+            if food_search { dune::repair(s,w,stage) } else { dune::rejoin(s,w,stage) }
+        } else { None };
         let dune_return = dune_exit.is_some();
         c.last.set("duneReturn",dune_return);
         if seek_lake && !dune_return {

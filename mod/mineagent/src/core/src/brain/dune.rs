@@ -397,6 +397,14 @@ fn stair(s: &Snapshot, w: &dyn BlockView, base: BlockPos, x: i32, z: i32) -> Opt
 }
 
 pub(super) fn rejoin(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Vec<Move>> {
+    reconnect(s, w, stage, true)
+}
+
+pub(super) fn repair(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Vec<Move>> {
+    reconnect(s, w, stage, false)
+}
+
+fn reconnect(s: &Snapshot, w: &dyn BlockView, stage: &Json, side_cuts: bool) -> Option<Vec<Move>> {
     let start = s.feet();
     if !s.integrated
         || !s.in_world
@@ -433,6 +441,15 @@ pub(super) fn rejoin(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Ve
             .iter()
             .any(|e| e.is_player || e.short_kind() == "player")
     {
+        return None;
+    }
+    // Gathering the last stone can lower the original landing by one.
+    // If we are already standing there, prove the entire open flight and
+    // replace only that lost tread. A food request cannot start a side cut.
+    if let Some(exit) = AXES.into_iter().find_map(|(x, z)| stair(s, w, start, x, z)) {
+        return Some(exit);
+    }
+    if !side_cuts {
         return None;
     }
     let wear = s
@@ -644,6 +661,97 @@ mod tests {
             }
         }
         (s, w, stage)
+    }
+
+    #[test]
+    fn forage_repairs_one_mined_tread_and_follows_the_open_sandstone_flight() {
+        for (x, z) in AXES {
+            let (mut s, _, stage) = desert();
+            s.inventory[..36].fill(None);
+            for (slot, (id, n)) in [
+                ("stone_pickaxe", 1),
+                ("crafting_table", 1),
+                ("cobblestone", 3),
+                ("sandstone", 15),
+                ("sand", 13),
+                ("stick", 2),
+                ("stone_axe", 1),
+                ("wooden_pickaxe", 1),
+                ("oak_planks", 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                s.inventory[slot] = Some(Item::new(id, n));
+            }
+            let start = BlockPos::new(0, 55, 0);
+            s.pos = start.bottom_center();
+            s.food = 20;
+            let mut w = GridWorld::flat();
+            w.ground = 64;
+            let at = |n: i32, y: i32| start.offset(n * x, y - 55, n * z);
+            // O8 centre strip. A missing stone leaves the player one below
+            // the flight. Its lower roof has a load of three sand blocks.
+            for n in 0..=8 {
+                for y in 55..=63 {
+                    let id = match n {
+                        0 if y <= 58 => "air",
+                        1 if (57..=59).contains(&y) => "air",
+                        0..=1 if y >= 61 => "sand",
+                        2..=5 if y >= 56 + n => "air",
+                        6..=8 if y >= (56 + n).min(63) => "air",
+                        6..=8 if y >= 60 => "sand",
+                        _ => "sandstone",
+                    };
+                    w.set(at(n, y), id);
+                }
+            }
+            let mut brain = crate::brain::Brain::new("qa", "session".into());
+            let reply = brain.call("agent.campaign_start", &stage, &s, &w);
+            assert_eq!(reply.b("active"), Some(true), "{reply}");
+            let mut campaign = brain.campaign.take().unwrap();
+            campaign.last = Json::obj();
+            let hint = Json::obj()
+                .with("kind", "forage")
+                .with("lookFor", vec!["melon", "hay_block"]);
+            brain.scout(&mut campaign, &s, &w, &stage, &hint);
+            assert_eq!(
+                campaign.last.b("duneReturn"),
+                Some(true),
+                "{}",
+                campaign.last
+            );
+            let path = &brain.nav.moves;
+            assert_eq!(path.len(), 8);
+            assert_eq!(path[0].kind, MoveKind::Pillar);
+            assert_eq!(path[0].place, Some(start));
+            assert!(brain.nav.settings.allow_place && !brain.nav.settings.allow_water);
+            assert!(path.iter().all(|m| m.breaks.is_empty()));
+            let mut live = w.clone();
+            for m in path {
+                assert!(retain(&s, &live, m));
+                if let Some(p) = m.place {
+                    live.set(p, "cobblestone");
+                }
+                assert!(retain(&s, &live, m));
+                s.pos = m.to.bottom_center();
+            }
+            assert_eq!(s.feet(), at(7, 63));
+            s.pos = start.bottom_center();
+            for (q, id) in [
+                (at(0, 58), "sandstone"),
+                (at(2, 58), "water"),
+                (at(6, 59), "air"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(q, id);
+                assert!(repair(&s, &bad, &stage).is_none(), "{id} {q:?}");
+            }
+            assert!(repair(&s, &w, &stage.clone().with("allowPlace", false)).is_none());
+            s.inventory[2] = None;
+            s.inventory[3] = None;
+            assert!(repair(&s, &w, &stage).is_none());
+        }
     }
 
     #[test]
