@@ -241,8 +241,56 @@ fn enough_wood(s: &Snapshot, beds: u32) -> bool {
                 >= 3 * beds + 6)
 }
 
+// A first personal bed can prevent another entire night of fighting.
+// Keep two boards for handles, plus at least three burnable boards. Charge
+// each pending recipe separately since switching inputs can waste a flame.
+// Keep the full reserve for End stock, checkpoint beds and daytime plans.
+fn sleep_budget(s: &Snapshot, stage: &Json) -> bool {
+    if !s.integrated
+        || !solo(s)
+        || stage.s("goal") != Some("credits")
+        || stage.b("freshWorld") != Some(true)
+        || stage.b("autoShelter") == Some(false)
+        || !matches!(s.day_time, Some(12000..22200))
+        || s.can_sleep_now != Some(true)
+        || portable(s) != 0
+        || s.count("shield") == 0
+        || ["ender_eye", "blaze_rod", "ender_pearl"]
+            .iter()
+            .any(|id| s.count(id) > 0)
+        || !COLORS
+            .iter()
+            .any(|color| stock(s, &format!("{color}_wool")) >= 3)
+    {
+        return false;
+    }
+    let load = [
+        "raw_iron",
+        "raw_gold",
+        "raw_copper",
+        "beef",
+        "chicken",
+        "porkchop",
+        "mutton",
+        "rabbit",
+        "potato",
+        "cod",
+        "salmon",
+    ]
+    .iter()
+    .map(|id| (stock(s, id) * 2).div_ceil(3))
+    .sum::<u32>();
+    s.inventory.iter().take(36).flatten().any(|i| {
+        i.short().ends_with("_planks")
+            && workshop::burn_ticks(&i.id) == Some(300)
+            && stock(s, i.short()) >= 3 + 2 + load.max(3)
+    })
+}
+
 pub(crate) fn craft(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Json> {
-    if !enough_wood(s, 1) || !s.inventory.iter().take(36).any(Option::is_none) {
+    if !(enough_wood(s, 1) || sleep_budget(s, stage))
+        || !s.inventory.iter().take(36).any(Option::is_none)
+    {
         return None;
     }
     let nearby = interact::nearest_block(s, w, "crafting_table", 5);
@@ -556,7 +604,9 @@ impl BedSupply {
         }
         if bed.is_none()
             && (self.crafts >= 6
+                || checkpoint && !enough_wood(s, 1)
                 || (!enough_wood(s, 1)
+                    && !sleep_budget(s, stage)
                     && !s
                         .inventory
                         .iter()
@@ -586,8 +636,22 @@ impl BedSupply {
             self.retry = s.tick + 100;
             return None;
         }
-        let place = if night || checkpoint { site(s, w) } else { None };
-        if (night || checkpoint) && place.is_none() {
+        let place = if night || checkpoint {
+            site(s, w)
+        } else {
+            None
+        };
+        if (night || checkpoint)
+            && place.is_none()
+            && !(night
+                && !checkpoint
+                && bed.is_none()
+                && s.integrated
+                && s.health >= 14.
+                && s.food >= 14.
+                && s.day_time.is_some_and(|t| t < 22200)
+                && self.refuge.has_walkout(s, w))
+        {
             self.aim = None;
             self.retry = s.tick + 60;
             return None;
@@ -780,6 +844,100 @@ mod tests {
         s.day_time = Some(13000);
         s.can_sleep_now = Some(true);
         assert!(matches!(b.tick(&s, &w, &plan, true), Some(Step::Input(_))));
+    }
+
+    fn birch_night() -> (Snapshot, GridWorld, Json) {
+        let (mut s, w, stage) = fixture();
+        supplies(&mut s);
+        s.integrated = true;
+        s.day_time = Some(21100);
+        s.inventory[0] = Some(Item::new("white_wool", 5));
+        s.inventory[1] = Some(Item::new("raw_iron", 2));
+        s.inventory[2] = Some(Item::new("cooked_mutton", 2));
+        s.inventory[3] = None;
+        s.inventory[5] = Some(Item::new("birch_log", 2));
+        s.inventory[40] = Some(Item::new("shield", 1));
+        let recipes = std::sync::Arc::make_mut(&mut s.recipes);
+        for cell in &mut recipes[1].ingredients[3..] {
+            cell.push(normalize("birch_planks"));
+        }
+        recipes.push(RecipeInfo {
+            id: "birch_boards".into(),
+            result: normalize("birch_planks"),
+            result_count: 4,
+            width: 1,
+            height: 1,
+            ingredients: vec![vec![
+                normalize("birch_log"),
+                normalize("stripped_birch_log"),
+            ]],
+        });
+        (s, w, stage)
+    }
+
+    #[test]
+    fn two_birch_logs_fund_a_first_night_bed_with_handles_and_real_iron_debt() {
+        let (mut s, w, stage) = birch_night();
+        let mut b = BedSupply::default();
+        let Some(Step::Tool("crafting.craft", boards)) = b.tick(&s, &w, &stage, true) else {
+            panic!()
+        };
+        assert_eq!(boards.s("recipeId"), Some("birch_boards"));
+        assert_eq!(boards.i("count"), Some(8));
+        s.inventory[5] = Some(Item::new("birch_planks", 8));
+        s.tick += 5;
+        assert!(BedSupply::default().checkpoint(&s, &w, &stage).is_none());
+        let Some(Step::Tool("crafting.craft", bed)) = b.tick(&s, &w, &stage, true) else {
+            panic!()
+        };
+        assert_eq!(bed.s("recipeId"), Some("white_bed"));
+        assert_eq!(bed.i("count"), Some(1));
+        for fault in [
+            "night_over",
+            "no_shield",
+            "big_batch",
+            "other_batches",
+            "end",
+            "one_log",
+            "day",
+        ] {
+            let (mut short, _, _) = birch_night();
+            match fault {
+                "night_over" => short.day_time = Some(23000),
+                "no_shield" => short.inventory[40] = None,
+                "big_batch" => short.inventory[1] = Some(Item::new("raw_iron", 5)),
+                "other_batches" => short.inventory[2] = Some(Item::new("mutton", 2)),
+                "end" => short.inventory[2] = Some(Item::new("ender_eye", 1)),
+                "one_log" => short.inventory[5] = Some(Item::new("birch_log", 1)),
+                _ => {
+                    short.day_time = Some(11000);
+                    short.can_sleep_now = Some(false);
+                }
+            }
+            assert!(
+                BedSupply::default()
+                    .tick(&short, &w, &stage, true)
+                    .is_none(),
+                "{fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn craft_before_relocating_only_for_a_checked_sleep_aisle() {
+        let (s, mut w, stage) = birch_night();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            w.set(s.feet().offset(3 * x, 0, 3 * z), "stone");
+        }
+        assert!(site(&s, &w).is_none());
+        assert!(matches!(
+            BedSupply::default().tick(&s, &w, &stage, true),
+            Some(Step::Tool("crafting.craft", _))
+        ));
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            w.set(s.feet().offset(x, 0, z), "stone");
+        }
+        assert!(BedSupply::default().tick(&s, &w, &stage, true).is_none());
     }
 
     #[test]

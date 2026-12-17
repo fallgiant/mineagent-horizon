@@ -6,6 +6,12 @@ pub(super) struct Refuge {
     attempts: u8,
     cutting: Option<(BlockPos, u64)>,
 }
+impl Refuge {
+    pub(super) fn has_walkout(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        self.attempts < 3 && s.tick >= self.retry && retreat(s, w).is_some()
+    }
+}
+
 impl BedSupply {
     pub(in super::super) fn pause(&mut self, s: &Snapshot, stage: &Json) -> bool {
         if !s.integrated
