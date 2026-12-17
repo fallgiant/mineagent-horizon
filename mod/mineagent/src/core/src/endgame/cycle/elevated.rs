@@ -8,6 +8,7 @@ pub(super) struct Lift {
     started: Option<u64>,
     blocks: i32,
     pending: Option<(u64, u32)>,
+    alignment_prep: Option<u64>,
     missed: u8,
     launch: Option<(u64, i32)>,
     airborne: bool,
@@ -492,11 +493,19 @@ impl Cycle {
                 return Some(hold());
             }
             if s.on_ground && delta.length() > 0.115 {
+                // The native snapshot may omit pose. As for a corner
+                // pulse, require our own sneak request on the previous
+                // tick. A missed tick must prime again, never walk.
+                let primed = self.lift.alignment_prep.take()
+                    .is_some_and(|t| t.checked_add(1) == Some(s.tick));
+                if !primed {
+                    self.lift.alignment_prep = Some(s.tick);
+                }
                 let (yaw, _) = look_angles(s.pos, site.stand.bottom_center());
                 return Some(Controls {
                     yaw: Some(yaw),
                     sneak: true,
-                    forward: if s.sneaking { 1. } else { 0. },
+                    forward: if primed { 1. } else { 0. },
                     ..hold()
                 });
             }

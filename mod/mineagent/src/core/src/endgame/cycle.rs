@@ -3077,7 +3077,14 @@ mod tests {
             s.tick += 1;
             let prime = c.tick(&s, &w, &stage).unwrap();
             assert!(prime.sneak && prime.forward == 0. && !prime.jump);
-            s.sneaking = true;
+            if sign > 0. {
+                // Unobserved pose and one skipped tick on the native client.
+                s.tick += 2;
+                let retry = c.tick(&s, &w, &stage).unwrap();
+                assert!(retry.sneak && retry.forward == 0. && !retry.jump);
+            } else {
+                s.sneaking = true;
+            }
             s.tick += 1;
             let pulse = c.tick(&s, &w, &stage).unwrap();
             assert!(pulse.sneak && pulse.forward > 0. && !pulse.jump);
