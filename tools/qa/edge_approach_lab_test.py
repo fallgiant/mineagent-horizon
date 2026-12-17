@@ -106,6 +106,10 @@ def fire_trace(case):
     rows = [first, sample(2, waiting), sample(18, waiting)]
     if case == "fire-timeout":
         rows.extend([sample(88, waiting), sample(122, dict(waiting, status="shoreFireTimeout", ended=143))])
+        rows[-1].update(cancelledTick=146, deadlineProbes=[
+            dict(tick=t, held="", controls="active=false", clicks=3,
+                 status="waitingForShoreFire" if t < 143 else "shoreFireTimeout")
+            for t in [137,140,143]])
         return rows, [], []
     resume = sample(32, dict(status="active", started=73))
     resume.update(fires=[], observedAction="inventory.ensure_hotbar")
@@ -164,6 +168,46 @@ class Fire(unittest.TestCase):
                 rows[-1]["compactEdgeTrace"]["ended"] = 142 if fault=="early" else 155
             else:
                 rows[-1]["compactEdgeTrace"][fault] = None
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("fire-timeout", rows, changes, events)
+
+    def test_deadline_cancels_before_slow_terminal_audit(self):
+        rows, _, _ = fire_trace("fire-timeout")
+        epoch = "test"
+        state = dict(dimension=qa.stair.OVER, health=20, creative=False, dead=False,
+                     usingItem=False, block=rows[0]["pos"], tick=140)
+        bridge = dict(instance=qa.NAME, epoch=epoch, inWorld=True, player="CourseQA2",
+                      adapter=dict(useClicks=3, held="", lastControls="active=false"))
+        status = dict(active=True, creativeSeen=False, respawns=0, phase="speedcasting",
+                      lastResult=dict(action="game.get_state"))
+        replies = [state, bridge, dict(status, compactEdgeTrace=rows[-2]["compactEdgeTrace"]),
+                   dict(state, tick=143), bridge, dict(status, compactEdgeTrace=rows[-1]["compactEdgeTrace"]),
+                   dict(active=False), dict(state, tick=146)]
+        with patch.object(qa.mq, "call", side_effect=replies) as call, patch.object(qa, "emit"):
+            result, proof = qa.finish_watch(epoch, rows[0], rows[-2])
+        self.assertEqual([c.args[0] for c in call.call_args_list[-3:]],
+                         ["agent.campaign_status", "agent.campaign_cancel", "game.get_state"])
+        self.assertEqual(result["compactEdgeTrace"]["ended"], 143)
+        self.assertEqual(proof["cancelledTick"], 146)
+        self.assertEqual(len(proof["deadlineProbes"]), 2)
+
+    def test_rejects_deadline_controls_gaps_or_late_release(self):
+        for fault in ("attack", "click", "late", "gap", "use", "terminal"):
+            rows, changes, events = fire_trace("fire-timeout")
+            tail = rows[-1]
+            p = tail["deadlineProbes"][1]
+            if fault == "attack":
+                p["controls"] = "attack_hold=true"
+            elif fault == "click":
+                p["clicks"] += 1
+            elif fault == "late":
+                tail["cancelledTick"] += 9
+            elif fault == "gap":
+                p["tick"] -= 8
+            elif fault == "use":
+                p["held"] = "key.use"
+            else:
+                tail["lastControls"] = "attack_click=true"
             with self.subTest(fault=fault), self.assertRaises(RuntimeError):
                 qa.verify("fire-timeout", rows, changes, events)
 

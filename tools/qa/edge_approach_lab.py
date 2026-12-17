@@ -419,6 +419,52 @@ def sample_fire(epoch, row):
                heldKeys=adapter["held"].split(","), lastControls=adapter["lastControls"])
 
 
+def idle_inputs(keys, controls):
+    return (not set(keys).intersection({"key.use", "key.attack"})
+            and not any(k+"=true" in controls for k in
+                        ("attack_click", "attack_hold", "use_click", "use_hold")))
+
+
+def finish_watch(epoch, first, previous):
+    """Switch from slow terrain scans to native probes near the deadline."""
+    watch = previous["compactEdgeTrace"]
+    probes = []
+    until = time.monotonic()+10
+    while time.monotonic() < until:
+        state = mq.call("game.get_state", entities=False)
+        bridge = mq.call("mineagent.bridge_status")
+        check(bridge["epoch"] == epoch and bridge["instance"] == NAME and bridge["inWorld"]
+              and bridge["player"] == "CourseQA2", "Changed client during timeout")
+        adapter = bridge["adapter"]
+        check(state["dimension"] == stair.OVER and state["health"] == 20 and not state["creative"]
+              and not state["dead"] and state["block"] == first["pos"] and not state["usingItem"]
+              and adapter["useClicks"] == first["beforeClicks"]
+              and idle_inputs(adapter["held"].split(","), adapter["lastControls"]),
+              "Action, displacement or damage in deadline probe")
+        status = mq.call("agent.campaign_status")
+        trace = status.get("compactEdgeTrace") or {}
+        stopped = trace.get("status") == "shoreFireTimeout"
+        if stopped:
+            # End control on the very next request. Inventory, terrain and
+            # the complete event tail are audited after the release.
+            check(mq.call("agent.campaign_cancel")["active"] is False, "Watch still running")
+            cancelled = mq.call("game.get_state", entities=False)["tick"]
+        check(status["active"] and not status["creativeSeen"] and status["respawns"] == 0,
+              "Stopped or unsafe watch")
+        check(all(trace.get(k) == v for k,v in watch.items() if k != "status"),
+              "Changed deadline or bank in native probe")
+        check(stopped or (trace == watch and status["phase"] == "speedcasting"
+              and (status.get("lastResult") or {}).get("action") == "game.get_state"),
+              "Watch interrupted before deadline")
+        probe = dict(tick=state["tick"], held=adapter["held"], controls=adapter["lastControls"],
+                     clicks=adapter["useClicks"], status=trace["status"])
+        probes.append(probe)
+        emit("deadline_probe", **probe)
+        if stopped:
+            return status, dict(deadlineProbes=probes, cancelledTick=cancelled)
+    raise RuntimeError("No native deadline receipt")
+
+
 def verify_fire(case, rows):
     first = rows[0]
     check(first["fires"] == [FLAME] and first["plants"] == ["short_grass"]*2,
@@ -444,8 +490,7 @@ def verify_fire(case, rows):
               and not any(r[k] for k in ("water","scaffold","cooled","gate"))
               and set(map(tuple, r["lava"])) == pool(case) and set(map(tuple, r["deepLava"])) == DEEP
               and r["beforeClicks"] == r["afterClicks"] == first["beforeClicks"]
-              and not set(r["heldKeys"]).intersection({"key.use", "key.attack"})
-              and not any(k+"=true" in r["lastControls"] for k in ("attack_click","attack_hold","use_click")),
+              and idle_inputs(r["heldKeys"], r["lastControls"]),
               "Action, displacement, damage or world edit during fire wait")
         check(r["fires"] == [FLAME] or (not deadline and not r["fires"]), "Fire spread or vanished")
         check(r["plants"][1] == "short_grass" and (r["plants"][0] == "short_grass"
@@ -465,10 +510,21 @@ def verify_fire(case, rows):
     if deadline:
         # Native receipt time precedes the slower bridge and terrain reads.
         ended = trace(terminal).get("ended")
+        probes = terminal.get("deadlineProbes") or []
+        cancelled = terminal.get("cancelledTick")
         check(trace(terminal).get("status") == "shoreFireTimeout" and type(ended) is int
-              and 100 <= ended-since <= 104 and ended <= terminal["nativeTick"] <= ended+30
-              and waiting[-1]["nativeTick"] >= since+80, "Missing bounded timeout")
-        return dict(**proof, outcome="safe_timeout", enteredNether=False, nativeWaitTicks=ended-since)
+              and 100 <= ended-since <= 104 and type(cancelled) is int
+              and ended <= cancelled <= ended+6 and cancelled <= terminal["nativeTick"] <= ended+30
+              and probes and probes[-1]["status"] == "shoreFireTimeout"
+              and all(p["status"] == "waitingForShoreFire" for p in probes[:-1])
+              and all(p["clicks"] == first["beforeClicks"] and idle_inputs(p["held"].split(","), p["controls"])
+                      for p in probes), "Missing bounded passive timeout")
+        ticks = [waiting[-1]["nativeTick"]] + [p["tick"] for p in probes] + [cancelled]
+        check(all(0 <= b-a <= (14 if i==0 else 7) for i,(a,b) in enumerate(zip(ticks,ticks[1:])))
+              and ticks[-2] >= since+95, "Missing final watch samples")
+        proof.update(observedHandoffTicks=ended-since, postCancelAuditTick=terminal["nativeTick"])
+        return dict(**proof, outcome="safe_timeout", enteredNether=False, nativeWaitTicks=ended-since,
+                    deadlineSamples=len(probes), cancelledAfterTicks=cancelled-ended)
     check(since < trace(terminal)["started"] < since+100 and not terminal.get("fires", True)
           and terminal.get("beforeClicks") == terminal.get("afterClicks") == first["beforeClicks"]
           and not terminal["water"] and not terminal["cooled"] and not terminal["scaffold"]
@@ -607,15 +663,25 @@ def trial(proc, epoch, case):
     check(mq.call("agent.campaign_start", **policy)["active"] is True, "Campaign refused")
     try:
         while time.monotonic()-began < POLICY["seconds"]-5:
-            time.sleep(.06)
-            row = stair.sample(proc, epoch, True)
+            watch = rows[-1].get("compactEdgeTrace") or {}
+            final = case == "fire-timeout" and watch.get("status") == "waitingForShoreFire" and (
+                rows[-1]["nativeTick"]-watch["since"] >= 60)
+            if final:
+                status, evidence = finish_watch(epoch, first, rows[-1])
+            else:
+                time.sleep(.06)
+            row = stair.sample(proc, epoch, not final)
+            check(not final or row and row["dim"] == stair.OVER, "Missing post-timeout audit")
             stair.audit(cursors, changes)
             if row is None:
                 continue
             row.update(seconds=round(time.monotonic()-began, 3), items=field.counts())
             if row["dim"] == stair.OVER:
                 row.update(samplePhase=row["phase"], sampleStrategy=row["strategy"])
-                status = mq.call("agent.campaign_status")
+                if final:
+                    row.update(evidence)
+                else:
+                    status = mq.call("agent.campaign_status")
                 if case in FIRE_CASES and not rows[-1].get("gate"):
                     sample_fire(epoch, row)
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
@@ -663,7 +729,8 @@ def trial(proc, epoch, case):
                 break
         else:
             raise RuntimeError("Timed out before Nether entry")
-        check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
+        if not final:
+            check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
         stair.audit(cursors, changes)
         if case == "late":
             emit("late_history", events=[e for e in events if e["type"] in
