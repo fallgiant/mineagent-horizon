@@ -107,7 +107,7 @@ fn footing(w: &dyn BlockView, mut p: BlockPos) -> bool {
         let Some(b) = w.block(p.down()) else {
             return false;
         };
-        if b.id != "gravel" {
+        if !matches!(b.id.as_str(), "gravel" | "sand" | "red_sand") {
             break;
         }
         if !b.full() || !b.standable() || b.dangerous || b.unsafe_floor || b.fluid != Fluid::None {
@@ -163,7 +163,7 @@ fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
                 b.fluid == Fluid::None
                     && !b.dangerous
                     && if b.falls {
-                        b.id == "gravel" && footing(w, q.up())
+                        matches!(b.id.as_str(), "gravel" | "sand" | "red_sand") && footing(w, q.up())
                     } else {
                         b.full()
                             || w.block(q.down()).is_some_and(|f| {
@@ -218,7 +218,9 @@ impl Gravel {
         self.run.is_some()
     }
 
-    fn candidate(
+    // Preview while walking. Only the stopped controller can claim a
+    // placement, and it must repeat every check on the new snapshot.
+    pub(crate) fn survey_site(
         &self,
         s: &Snapshot,
         w: &dyn BlockView,
@@ -229,7 +231,6 @@ impl Gravel {
             || s.tick < self.retry_after
             || !flint_requested(next, stage)
             || !ready(s)
-            || s.vel.horizontal_length() > 0.14
             || !(0..36).any(|i| {
                 s.item(i)
                     .is_some_and(|it| it.short() == "gravel" && it.count > 0)
@@ -244,6 +245,19 @@ impl Gravel {
             return None;
         }
         site(s, w)
+    }
+
+    fn candidate(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        next: &Json,
+        stage: &Json,
+    ) -> Option<BlockPos> {
+        if s.vel.horizontal_length() > 0.14 {
+            return None;
+        }
+        self.survey_site(s, w, next, stage)
     }
 
     // Reuse the exact start gates during mission planning. A deferred or
@@ -560,6 +574,29 @@ mod tests {
     }
 
     #[test]
+    fn shore_preview_does_not_authorize_motion_or_lost_support() {
+        let (mut sim, next, stage) = fixture();
+        let feet = sim.snapshot().feet();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                sim.world.set(feet.offset(x, -1, z), "sand");
+                sim.world.set(feet.offset(x, -2, z), "red_sand");
+                sim.world.set(feet.offset(x, -3, z), "sandstone");
+            }
+        }
+        let mut g = Gravel::default();
+        let mut moving = sim.snapshot();
+        moving.vel.x = 0.21;
+        assert!(g.survey_site(&moving, &sim.world, &next, &stage).is_some());
+        assert!(!g.start(&moving, &sim.world, &next, &stage));
+        assert!(g.available(&sim.snapshot(), &sim.world, &next, &stage));
+        for id in ["water", "air", "lava", "barrel"] {
+            sim.world.set(feet.offset(0, -3, 0), id);
+            assert!(!g.start(&sim.snapshot(), &sim.world, &next, &stage));
+        }
+    }
+
+    #[test]
     fn shallow_seam_needs_a_solid_base_even_during_recycling() {
         let (mut sim, next, stage) = fixture();
         let feet = sim.snapshot().feet();
@@ -639,7 +676,7 @@ mod tests {
             let mut w = sim.world.clone();
             for (x, z) in SIDES {
                 w.set(sim.pos.block().offset(x, -1, z), id);
-                if id == "gravel" {
+                if matches!(id, "gravel" | "sand") {
                     w.set(sim.pos.block().offset(x, -2, z), "air");
                 }
             }
