@@ -38,6 +38,12 @@ impl BedSupply {
             (Some(0..12000), Some(false)) => {
                 !bed && !wool
                     && stage.b("endBeds") != Some(false)
+                    // Daylight work can only use a sheep with shears or
+                    // the first-bed hunt's station and weapon. An empty
+                    // starter inventory cannot act on this sighting.
+                    && (s.count("shears") > 0 || s.count("crafting_table") > 0
+                        && s.inventory.iter().take(36).flatten()
+                            .any(|i| crate::inventory::attack_damage(i.short()) >= 5.))
                     && s.entities.iter().any(|e| {
                         e.alive && e.short_kind() == "sheep" && e.pos.distance_sqr(s.pos) <= 16.
                     })
@@ -275,6 +281,28 @@ mod tests {
             sim.world,
             Json::obj().with("goal", "credits").with("freshWorld", true),
         )
+    }
+    #[test]
+    fn daylight_sheep_does_not_interrupt_empty_handed_gathering() {
+        let (mut s, _, stage) = fixture();
+        s.day_time = Some(1481);
+        s.can_sleep_now = Some(false);
+        s.inventory.fill(None);
+        s.entities.push(EntityInfo {
+            kind: "minecraft:sheep".into(),
+            alive: true,
+            pos: Vec3::new(2.5, 64., 0.5),
+            ..Default::default()
+        });
+        let mut b = BedSupply::default();
+        assert!(!b.pause(&s, &stage));
+        s.inventory[0] = Some(Item::new("crafting_table", 1));
+        assert!(!b.pause(&s, &stage));
+        s.inventory[1] = Some(Item::new("stone_axe", 1));
+        assert!(b.pause(&s, &stage));
+        s.inventory.fill(None);
+        s.inventory[0] = Some(Item::new("shears", 1));
+        assert!(BedSupply::default().pause(&s, &stage));
     }
     #[test]
     fn walks_out_of_monster_range_without_editing_or_repeated_orders() {

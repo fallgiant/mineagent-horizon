@@ -19,6 +19,7 @@ pub(super) struct Mission {
     danger_until: u64,
     safety_since: Option<u64>,
     observed: Option<BlockPos>,
+    failed_log_stance: Option<BlockPos>,
     job: Option<String>,
     phase: &'static str,
     safe_ticks: u32,
@@ -150,6 +151,7 @@ impl Brain {
             danger_until: 0,
             safety_since: None,
             observed: None,
+            failed_log_stance: None,
             job: None,
             phase: "planning",
             safe_ticks: 0,
@@ -598,7 +600,20 @@ impl Brain {
                             .any(|id| inventory::normalize(id) == inventory::normalize(&block.id))
                     })
                 {
+                    // A large tree may have more pins than the cooldown
+                    // can hold. Two unchanged logs from the same stance are
+                    // enough evidence to request a new approach. Keep the
+                    // last pin for the campaign's alternate-face planner.
+                    let timber = block.id.ends_with("_log") || block.id.ends_with("_stem");
                     self.mining.defer(s, p, block.id);
+                    if timber && s.integrated && m.args.b("freshWorld") == Some(true)
+                        && m.args.b("creditsRun") == Some(true) && m.args.b("explore") != Some(false)
+                        && s.on_ground && !s.in_water && !s.in_lava
+                        && m.failed_log_stance.replace(s.feet()) == Some(s.feet())
+                    {
+                        self.event("mission_gather_stalled", m.next.clone());
+                        return Some("verification_failed");
+                    }
                 } else {
                     return Some("verification_failed");
                 }
@@ -616,6 +631,7 @@ impl Brain {
                 self.event("mission_gather_replanned", m.next.clone());
                 replanned = Some(alternative);
             } else {
+                m.failed_log_stance = None;
                 self.event("mission_step_verified", m.next.clone());
                 if let Some(origin) = m.split_origin.take()
                     && m.next.b("secondFurnace") == Some(true) && m.steps < m.max_steps
@@ -675,6 +691,8 @@ impl Brain {
         // Yield only after verified work and any urgent meal or equipment
         // change. Never suspend a live mine, menu transaction or pickup.
         if m.args.b("creditsRun") == Some(true)
+            && (replanned.is_none() || s.can_sleep_now == Some(true)
+                || s.day_time.is_some_and(|t| t >= 10500))
             && self.campaign.as_mut().is_some_and(|c| c.pause_for_bed(s))
         {
             return Some("prepare_rest");
@@ -1685,6 +1703,48 @@ mod tests {
                 lost,
                 "{id} {pick}"
             );
+        }
+    }
+
+    #[test]
+    fn repeated_unbroken_logs_request_a_new_approach_without_claiming_progress() {
+        for case in ["same", "moved", "ordinary", "no_exploration"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            for y in 64..=68 {
+                sim.world.set(BlockPos::new(3, y, 0), "oak_log[axis=y]");
+            }
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.block_reach = 4.5;
+            let args = Json::obj().with("goal", "dragon").with("freshWorld", true)
+                .with("pinnedGather", true).with("allowBreak", true)
+                .with("creditsRun", case != "ordinary").with("explore", case != "no_exploration");
+            let mut b = Brain::new("test", "epoch".into());
+            b.mission_start(&args, &s, &sim.world);
+            b.mission_tick(&s, &sim.world);
+            let mut pins = Vec::new();
+            for attempt in 0..2 {
+                let m = b.mission.as_mut().unwrap();
+                let p = m.observed.unwrap();
+                assert!(!pins.contains(&p));
+                pins.push(p);
+                m.safe_ticks = 8;
+                b.nav_task = None;
+                b.nav.stop();
+                s.tick += 60;
+                s.millis += 3000;
+                if case == "moved" && attempt == 1 {
+                    s.pos.x += 1.;
+                }
+                b.mission_tick(&s, &sim.world);
+            }
+            assert_eq!(b.mission_status().s("phase") == Some("verification_failed"), case == "same", "{case}");
+            assert!(!b.events.events.iter().any(|e| e.kind == "mission_step_verified"));
+            if case == "same" {
+                assert!(b.nav_task.is_none());
+                assert_eq!(b.mission_status().get("next").unwrap().get("observedAt"),
+                    Some(&Json::from(pins[1].arr())));
+            }
         }
     }
 
