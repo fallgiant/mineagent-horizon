@@ -112,8 +112,9 @@ def sample(proc, epoch, cancelled):
                 uses=bridge["adapter"]["useClicks"], cursor=bridge["cursor"])
 
 
-def craft_history(epoch, cursor, until):
-    receipt = None
+def craft_history(epoch, cursor, until, *, birch=False):
+    expected = [("minecraft:birch_planks", 8), ("minecraft:white_bed", 1)] if birch else [("minecraft:red_bed", 1)]
+    receipts = []
     while cursor < until:
         page = mq.call("agent.wait", after=cursor, all=True, limit=min(128, until-cursor))
         check(page["epoch"] == epoch and page["truncated"] is False and page["events"],
@@ -121,19 +122,20 @@ def craft_history(epoch, cursor, until):
         for e in page["events"]:
             cursor += 1
             check(type(e["id"]) is int and e["id"] == cursor <= until
-                  and e["type"] != "crafting_failed", "Incomplete or failed workshop job")
+                  and e["type"] not in ("crafting_failed", "workshop_interrupted", "player_died", "world_left", "disconnected"), "Incomplete or failed workshop job")
             if e["type"] != "crafting_completed":
                 continue
             data = e["data"]
-            check(receipt is None and data["phase"] == "completed" and data["cleanupComplete"] is True
+            check(len(receipts) < len(expected) and data["phase"] == "completed" and data["cleanupComplete"] is True
                   and data["failure"] is None and data["ownedTable"] is None
-                  and len(data["completed"]) == 1, "Unexpected workshop receipt")
+                  and (not birch or data["ownedStations"] == []) and len(data["completed"]) == 1, "Unexpected workshop receipt")
             item = data["completed"][0]
-            check(item["item"] == "minecraft:red_bed" and item["requestedGain"] == item["verifiedGain"] == 1,
-                  "No verified red bed craft")
-            receipt = dict(eventId=cursor, item=item["item"], verifiedGain=item["verifiedGain"])
-    check(receipt is not None, "No workshop completion before placement")
-    return receipt
+            name, count = expected[len(receipts)]
+            check(item["item"] == name and item["requestedGain"] == item["verifiedGain"] == count,
+                  "Unverified or out-of-order recipe")
+            receipts.append(dict(eventId=cursor, item=name, verifiedGain=count))
+    check(len(receipts) == len(expected), "Missing workshop completion before placement")
+    return receipts if birch else receipts[0]
 
 
 def check_bed():
@@ -147,12 +149,19 @@ def check_bed():
     emit("server_bed", head=HEAD, foot=FOOT, table=TABLE, inventory=REMAINDER)
 
 
-def verify(start, rows, craft=False, *, head=HEAD):
-    check(18000 <= start["clock"] % 24000 < 18200 and start["sleeping"] is None,
+def valid_night(start, birch):
+    night = 21100 if birch else 18000
+    return night <= start["clock"] % 24000 < night+200
+
+
+def verify(start, rows, craft=False, *, head=HEAD, birch=False):
+    check(not birch or craft, "Birch requires two crafts")
+    check(valid_night(start, birch) and start["sleeping"] is None,
           "Expected an awake nighttime start")
     dawn = (start["clock"] // 24000 + 1) * 24000
     # One opening click on the borrowed table, one placement and one sleep.
-    expected_uses = 3 if craft else 1
+    expected_uses = 4 if birch else 3 if craft else 1  # Carried table also costs a placement.
+    crafts = 2 if birch else 1
     previous = start
     sleep = []
     woke = None
@@ -169,7 +178,8 @@ def verify(start, rows, craft=False, *, head=HEAD):
         if craft:
             supply = row["bedSupply"]
             counts = [supply[k] for k in ("crafts", "clicks", "placements")]
-            check(all(type(n) is int and 0 <= n <= 1 for n in counts)
+            check(all(type(n) is int and 0 <= n <= cap for n, cap in zip(counts, (crafts, 1, 1)))
+                  and (not counts[1] or counts[0] == crafts)
                   and counts[0] >= counts[1] >= counts[2]
                   and supply["ownedHead"] == (head if supply["placements"] else None)
                   and row["cursor"] >= previous["cursor"]
@@ -178,7 +188,7 @@ def verify(start, rows, craft=False, *, head=HEAD):
                           for k, n in zip(("crafts","clicks","placements"), counts)),
                   "Inconsistent bed preparation")
             if rest["sleeps"] or clock >= dawn:
-                check(counts == [1,1,1] and supply["status"] == "placed", "Missing owned bed")
+                check(counts == [crafts,1,1] and supply["status"] == "placed", "Missing owned bed")
         if split is not None:
             check(clock >= dawn and tick - split <= 10, "Unconfirmed wake transition")
             split = None
@@ -220,13 +230,16 @@ def trial(proc, epoch, cancelled, craft=False):
     field_lab.session(proc, epoch)
     check(not cancelled(), "Interrupted")
     setup(craft)
+    return observe(proc, epoch, cancelled, craft, CRAFT_POLICY if craft else POLICY, KIT if craft else {})
+
+
+def observe(proc, epoch, cancelled, craft, policy, kit, *, birch=False):
     field_lab.session(proc, epoch)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     start = sample(proc, epoch, cancelled)
-    policy = CRAFT_POLICY if craft else POLICY
     emit("start", epoch=epoch, head=HEAD, policy=policy, craft=craft,
-         kit=KIT if craft else {}, table=TABLE if craft else None, **start)
-    check(start["sleeping"] is None and 18000 <= start["clock"] % 24000 < 18200, "Bad fixture")
+         kit=kit, table=TABLE if craft and not birch else None, **start)
+    check(start["sleeping"] is None and valid_night(start, birch), "Bad fixture")
     check(mq.call("agent.campaign_start", **policy).get("active") is True, "Cannot start campaign")
     # After handoff only read observations until the morning receipt.
     rows = []
@@ -239,6 +252,8 @@ def trial(proc, epoch, cancelled, craft=False):
                     ("rest", "active", "respawns", "creativeSeen", "sleepingHead", "canSleepNow", "dayTime")})
         if craft:
             row["bedSupply"] = status["bedSupply"]
+            if birch:
+                check(status["current"] == policy, "Campaign changed during overnight trial")
         rows.append(row)
         check(row["active"] is True and not row["rest"]["refusals"], "Campaign or bed refused")
         woke = (row["clock"] >= (start["clock"] // 24000 + 1) * 24000
@@ -258,10 +273,14 @@ def trial(proc, epoch, cancelled, craft=False):
         raise RuntimeError("No confirmed morning before timeout")
     field_lab.session(proc, epoch)
     audit(cursors)
-    proof = verify(start, rows, craft)
+    # Picking up a recovered table can shift the stance before placement.
+    head = rows[-1]["bedSupply"]["ownedHead"] if birch else HEAD
+    check(isinstance(head, list) and len(head)==3 and all(type(v) is int for v in head)
+          and head[1] == Y and max(abs(head[0]-X), abs(head[2]-Z)) <= 6, "Missing owned arena bed")
+    proof = verify(start, rows, craft, head=head, birch=birch)
     if craft:
         placed = next(r for r in rows if r["bedSupply"]["placements"] == 1)
-        proof["recipe"] = craft_history(epoch, start["cursor"], placed["cursor"])
+        proof["recipe"] = craft_history(epoch, start["cursor"], placed["cursor"], birch=birch)
         audit(cursors)
     return dict(cursors=cursors, craft=craft, cancelledAtWake=True, **proof)
 

@@ -3,10 +3,12 @@
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 360 -- python3 -B -u tools/qa/night_cover_lab.py VERSION
 
+Add --case birch for the Series 18 two-log, five-wool overnight bed trial.
 No enemies are spawned here. This checks placement, natural time progression,
 and exit physics, not combat or an unaided run. Require the shutdown verdict.
 """
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -20,6 +22,7 @@ if __name__ == "__main__":
 import field
 import field_lab
 import mq
+import rest_lab
 from field import X, Y, Z, check
 from reserve_lab import playing_tick
 from rest_lab import audit, emit
@@ -34,6 +37,65 @@ START = [X+.67, Y, Z+.47]
 INITIAL = ["grass_block", "dirt", "dirt"]
 SEALED = ["cobblestone", "air", "air"]
 SCAFFOLD = {"dirt", "cobblestone"}
+
+
+# Series 18 at 2262s. No planks, bed, or pre-placed workstation.
+BIRCH = dict(birch_log=2, bucket=2, cobblestone=147, cooked_mutton=2, crafting_table=1,
+             diorite=1, dirt=23, furnace=1, granite=10, iron_ingot=1, raw_iron=2,
+             rotten_flesh=2, stone_axe=1, stone_pickaxe=1, wheat_seeds=2, white_wool=5,
+             wildflowers=1, wooden_pickaxe=1)
+EQUIPPED = {38: "iron_chestplate", 40: "shield"}
+
+
+def gear(state, morning):
+    check(state["health"] == state["food"] == 20 and not state["dead"]
+          and not state["creative"] and state["inWorld"], "Unhealthy survival snapshot")
+    want = dict(BIRCH)
+    if morning:
+        del want["birch_log"]
+        want.update(birch_planks=5, white_wool=2)
+    contents = Counter()
+    worn = {}
+    for stack in state["inventory"]:
+        item, n, slot = stack["item"].removeprefix("minecraft:"), stack["count"], stack["slot"]
+        if 0 <= slot < 36:
+            contents[item] += n
+        else:
+            check(n == 1 and slot not in worn, "Invalid equipment stack")
+            worn[slot] = item
+    check(dict(contents) == want and worn == EQUIPPED, ("Overnight inventory mismatch", contents, worn))
+    return dict(contents=want, worn=worn)
+
+
+def birch_trial(proc, epoch, cancelled):
+    field_lab.session(proc, epoch)
+    check(not cancelled(), "Interrupted")
+    field.reset()
+    for cmd in ("gamerule minecraft:advance_time true", "gamerule minecraft:spawn_mobs false",
+                "gamerule minecraft:players_sleeping_percentage 100", "weather clear", "difficulty normal"):
+        field.cmd(cmd)
+    for name, count in BIRCH.items():
+        for offset in range(0, count, 64):
+            field.give(name, min(64, count-offset))
+    field.inventory(BIRCH)
+    field.cmd("item replace entity @s armor.chest with minecraft:iron_chestplate")
+    field.cmd("item replace entity @s weapon.offhand with minecraft:shield")
+    for p in (rest_lab.FOOT, rest_lab.HEAD):
+        field.expect(p, "air")
+    field.cmd("time set 21100")
+    field.ticks(5)
+    kit = gear(mq.call("game.get_state", entities=False), False)
+    proof = rest_lab.observe(proc, epoch, cancelled, True, POLICY, kit, birch=True)
+    morning = gear(mq.call("game.get_state", entities=False), True)
+    blocks = mq.ctl("blocks", X-7, Y, Z-7, X+7, Y+2, Z+7)["blocks"]
+    placed = {tuple(b[:3]): b[3].removeprefix("minecraft:").split("[")[0] for b in blocks}
+    solid = {p: name for p, name in placed.items() if name != "air"}
+    head = tuple(proof["head"])
+    check(len(solid) == 2 and head in solid and set(solid.values()) == {"white_bed"}
+          and all(y == Y and abs(x-head[0])+abs(z-head[2]) <= 1 for x,y,z in solid),
+          ("Unexpected morning bed or station", solid))
+    audit(proof["cursors"])
+    return dict(case="birch", morning=morning, **proof)
 
 
 def column():
@@ -164,6 +226,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--case", choices=("cover", "birch"), default="cover")
     args = parser.parse_args()
     interrupted = False
 
@@ -174,7 +237,7 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        print(json.dumps(disposable(args.version, lambda:interrupted, scenario=trial)), flush=True)
+        print(json.dumps(disposable(args.version, lambda:interrupted, scenario=birch_trial if args.case == "birch" else trial)), flush=True)
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
         sys.exit(1)
