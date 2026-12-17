@@ -92,6 +92,32 @@ class Stall(unittest.TestCase):
                             row["navigation"]["planning"] = True
                 self.assertEqual(plateau.observe(row), fault in ("normal","armor") and n >= 61)
 
+    def test_diamond_reoffers_require_an_unchanged_empty_overworld_scout(self):
+        for fault in (None, "ore", "dimension", "job", "movement", "probe", "phase"):
+            detector = o.Plateau()
+            for n in range(63):
+                r = blocked_iron(n)
+                r.update(phase="retrying", next=None, planSnapshot=None)
+                r["previousPlanSnapshot"]["stage"] = "eyes"
+                r["foodAnimals"] = {}
+                r["lastNext"].update(lookFor=["diamond_ore","deepslate_diamond_ore"], nearbyMatches=0)
+                if n % 4 == 0:
+                    r.update(phase="mission", next=r["lastNext"], planSnapshot=dict(r["previousPlanSnapshot"]))
+                if n == 32:
+                    if fault == "ore":
+                        r["lastNext"]["nearbyMatches"] = 1
+                    elif fault == "dimension":
+                        r["dimension"] = "minecraft:the_nether"
+                    elif fault == "job":
+                        r["action"] = "baritone.mine"
+                    elif fault == "movement":
+                        r["navigation"]["planning"] = True
+                    elif fault == "probe":
+                        r["deepLakeProbe"] = {"decision":"descend"}
+                    elif fault == "phase":
+                        r["phase"] = "gathering"
+                self.assertEqual(detector.observe(r), fault is None and n >= 61)
+
     def test_positive_matches_require_unchanged_idle_iron_retries(self):
         for fault in (None, "count", "target", "food", "route", "animal", "attempt", "selected",
                       "threat", "position", "steps", "action", "inventory", "unfed", "navigation"):

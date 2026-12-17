@@ -45,8 +45,13 @@ class Plateau:
         blocked = (type(matches) is int and matches > 0
                    and row.get("strategy") == "no_dry_survey_route"
                    and row.get("dimension") == "minecraft:overworld")
-        mine = (goal.get("kind") == "scout" and plan.get("stage") in ("iron", "armor")
-                and goal.get("lookFor") == ["iron_ore", "deepslate_iron_ore"]
+        iron = (plan.get("stage") in ("iron", "armor")
+                and goal.get("lookFor") == ["iron_ore", "deepslate_iron_ore"])
+        diamond = (plan.get("stage") == "eyes" and matches == 0
+                   and row.get("dimension") == "minecraft:overworld"
+                   and row.get("strategy") == "no_dry_survey_route"
+                   and goal.get("lookFor") == ["diamond_ore", "deepslate_diamond_ore"])
+        mine = (goal.get("kind") == "scout" and (iron or diamond)
                 and type(matches) is int and (matches == 0 or blocked)
                 and row.get("lastPhase") == "needs_assistance")
         offered = row.get("planSnapshot")
@@ -98,7 +103,7 @@ class Plateau:
             # Distant livestock moving above the mine is irrelevant to this
             # search. Retain all nearby animals and all non-mining telemetry.
             radius = 24
-            if blocked:
+            if blocked or diamond:
                 if plan.get("onGround") is not True or plan.get("inWater") is not False:
                     self.key = None
                     return False
@@ -107,7 +112,7 @@ class Plateau:
                 # A fed, stocked iron scout does not hunt passing rabbits.
                 # Keep changes inside the six-block local survey, where a
                 # passive animal can still obstruct the player's route.
-                if row["food"] == row["health"] == 20 and any(
+                if blocked and row["food"] == row["health"] == 20 and any(
                         row["inventory"].get("minecraft:cooked_" + meat, 0) > 0
                         for meat in ("beef", "chicken", "mutton", "porkchop", "rabbit", "salmon", "cod")):
                     radius = 6
