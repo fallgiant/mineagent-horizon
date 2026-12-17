@@ -890,6 +890,7 @@ pub struct Endgame {
     returning: bool,
     off_gate_since: Option<u64>,
     nether_bearing: u32,
+    fortress_hint: Option<BlockPos>,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
     last_portal_scan: Option<u64>,
@@ -3413,6 +3414,7 @@ impl Endgame {
                 self.trail.clear();
                 self.visited.clear();
                 self.returning = false;
+                self.fortress_hint = None;
                 self.last_survey = None;
                 self.survey_origin = None;
                 enter(s, w, position(plan.get("observedAt")?)?, "nether_portal")

@@ -54,6 +54,20 @@ fn visible(w: &dyn BlockView, s: &Snapshot, p: BlockPos) -> bool {
             ))
 }
 
+fn connected(w: &dyn BlockView, p: BlockPos) -> bool {
+    // A single stray block should not pull the route sideways.
+    [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+        (0, -1, 0),
+        (0, 1, 0),
+    ]
+    .iter()
+    .any(|&(a, b, c)| masonry(w, p.offset(a, b, c)))
+}
+
 fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
     let f = s.feet();
     let mut leads = Vec::new();
@@ -110,19 +124,7 @@ fn landmarks(s: &Snapshot, w: &dyn BlockView, phase: u32) -> Vec<BlockPos> {
                     break 'rings;
                 }
                 checks += 1;
-                // A single stray block should not pull the route sideways.
-                if [
-                    (1, 0, 0),
-                    (-1, 0, 0),
-                    (0, 0, 1),
-                    (0, 0, -1),
-                    (0, -1, 0),
-                    (0, 1, 0),
-                ]
-                .iter()
-                .any(|&(a, b, c)| masonry(w, p.offset(a, b, c)))
-                    && visible(w, s, p)
-                {
+                if connected(w, p) && visible(w, s, p) {
                     leads.push((2, p));
                     break;
                 }
@@ -287,7 +289,23 @@ impl Endgame {
             return None;
         }
         let f = s.feet();
-        for cue in landmarks(s, w, self.nether_bearing).into_iter().take(2) {
+        // A lateral leg can put a thin deck between the next ring's rays.
+        // Re-observe the previous masonry itself if the new scan missed it.
+        // Never reuse a mob location, an occluded lead or an unloaded chunk.
+        let mut cues = landmarks(s, w, self.nether_bearing);
+        if cues.is_empty()
+            && let Some(p) = self.fortress_hint.take()
+        {
+            let range = p.center().sub(s.pos).horizontal_length();
+            if (16.0..=80.0).contains(&range)
+                && masonry(w, p)
+                && connected(w, p)
+                && visible(w, s, p)
+            {
+                cues.push(p);
+            }
+        }
+        for cue in cues.into_iter().take(2) {
             let d = cue.center().sub(s.pos);
             let mut options = Vec::new();
             let blocked = piglin_exposure(s, cue);
@@ -359,6 +377,7 @@ impl Endgame {
                         continue;
                     }
                     self.visit(dest);
+                    self.fortress_hint = masonry(w, cue).then_some(cue);
                     self.last_survey = Some(dest);
                     self.survey_origin = Some(f);
                     return Some(step);
@@ -500,6 +519,18 @@ mod tests {
                 "{bend:?} -> {onward:?}"
             );
         }
+    }
+
+    #[test]
+    fn sighted_fortress_hint_expires_when_the_deck_disappears() {
+        let (mut s, mut w) = valley();
+        deck(&mut w);
+        let mut policy = Endgame::default();
+        let q = step(&mut policy, &s, &w);
+        assert!(policy.fortress_hint.is_some());
+        s.pos = q.bottom_center();
+        assert!(policy.fortress_leg(&s, &GridWorld::flat()).is_none());
+        assert!(policy.fortress_hint.is_none());
     }
 
     fn deck(w: &mut GridWorld) {
