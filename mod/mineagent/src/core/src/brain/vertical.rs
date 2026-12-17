@@ -657,6 +657,72 @@ pub(super) fn retain_gallery(s:&Snapshot,w:&dyn BlockView,moves:&[Move],index:us
             })
 }
 
+// A shaft can end directly on a supported gravel lens. Never treat it
+// as a diggable floor. Raise the landing inside the empty shaft only
+// when a fresh three-step staircase through solid rock clears the lens.
+// The ordinary prospect planner chooses the actual cuts after landing.
+pub(super) fn gravel_branch(
+    s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos],
+) -> Option<Vec<Move>> {
+    let f = s.feet();
+    if f.y >= 0 || f.y < w.min_y() + 6 || !gravel_base(w, f)
+        || !quiet_gravel(s) || !ready(s, w) || s.health < 12. || s.food < 12
+        || !s.inventory.iter().take(36).flatten().any(|item| item.count > 0
+            && matches!(item.short(), "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+            && item.durability_left().is_some_and(|n| n >= 16))
+        || !SIDES.into_iter().all(|(x,z)| w.block(f.offset(x,0,z))
+            .is_some_and(|b| stable(&b)))
+    {
+        return None;
+    }
+    let cost = |b: &BlockInfo| inventory::route_break_ticks(s, b);
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    let rock = |q| w.block(q).is_some_and(|b| stable(&b) && !b.avoid_break
+        && matches!(b.id.as_str(), "deepslate" | "stone" | "granite" | "andesite" | "diorite" | "tuff"));
+    let mut moves = vec![];
+    for rise in 1..=3 {
+        let top = f.offset(0, rise, 0);
+        if inventory::throwaway_count(s) < (rise + 4) as u32
+            || !clear(w, top.up()) || !safe_ring(w, top) || !safe_ring(w, top.up())
+            || super::super::prospect::cave_exposure(s, w, top)
+        {
+            return None;
+        }
+        moves.push(Move {
+            from: top.down(), to: top, kind: MoveKind::Pillar,
+            cost: cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
+            breaks: vec![], place: Some(top.down()), sprint: false,
+        });
+        if clear(w, top.up().up()) && SIDES.into_iter().any(|(x, z)| {
+            let last = top.offset(3*x, -3, 3*z);
+            recent.iter().all(|p| p.dist_sqr(last) > 4)
+                && (1..=3).all(|i| {
+                    let q = top.offset(i*x, -i, i*z);
+                    rock(q.down()) && !super::super::prospect::cave_exposure(s,w,q)
+                        && [q, q.up(), q.up().up()].into_iter().all(|p|
+                            rock(p) && safe_ring(w,p) && ctx.clear_cost(p) < cost::INF)
+                })
+        }) {
+            return Some(moves);
+        }
+    }
+    None
+}
+
+pub(super) fn retain_gravel_branch(s: &Snapshot, w: &dyn BlockView, moves: &[Move]) -> bool {
+    let Some(first) = moves.first() else { return false };
+    gravel_base(w, first.from) && quiet_gravel(s)
+        && !s.entities.iter().any(|e|e.alive && e.hostile && e.pos.distance_sqr(s.pos)<64.)
+        && moves.iter().all(|m| m.kind == MoveKind::Pillar && m.to == m.from.up()
+            && m.place == Some(m.from) && m.breaks.is_empty()
+            && safe_ring(w,m.from) && safe_ring(w,m.to) && safe_ring(w,m.to.up())
+            && !super::super::prospect::cave_exposure(s,w,m.to)
+            && w.block(m.from).is_some_and(|b| b.is_air() || stable(&b) && inventory::is_throwaway(&b.id)))
+        && moves.last().is_some_and(|m| clear(w,m.to) && clear(w,m.to.up()) && clear(w,m.to.up().up()))
+}
+
 pub(super) fn gravel_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
     let origin = s.feet();
     if !gravel_base(w, origin)

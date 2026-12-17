@@ -1302,6 +1302,8 @@ impl Brain {
                 } else if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
                     self.nav.moves.get(self.nav.index).is_some_and(|m|
                         !crate::forage::Forage::gravel_step_valid(s,w,m,p))
+                } else if c.last.b("gravelBranch") == Some(true) {
+                    !vertical::retain_gravel_branch(s,w,&self.nav.moves)
                 } else if c.last.b("gravelLift") == Some(true) {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
                 } else if c.last.s("strategy") == Some("shaft_down") {
@@ -3350,6 +3352,7 @@ impl Brain {
         if continuing_ramp { c.last.set("gravelRamp",false); }
         if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
         if c.last.get("gravelHeel").is_some() { c.last.set("gravelHeel",false); }
+        if c.last.get("gravelBranch").is_some() { c.last.set("gravelBranch",false); }
         if c.last.get("gravelWalk").is_some() { c.last.set("gravelWalk",false); }
         let ore_escape = fresh_scout && stage.s("goal") == Some("credits")
             && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
@@ -3471,6 +3474,18 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = if gravel_lift { "shaft_up" } else { "leave_stone_stair" };
             c.last.set("gravelLift", gravel_lift);
+        } else if ore_escape && ids.contains(&"diamond_ore") && next.i("nearbyMatches").unwrap_or(0) == 0
+            && let Some(moves) = vertical::gravel_branch(s, w, &c.ore_surveys)
+        {
+            let top = moves.last().unwrap().to;
+            // Keep this landing until a lateral stair leaves the column.
+            // Otherwise a dirt pillar can become the next blind descent.
+            c.ore_mouth = Some(top);
+            c.last.set("gravelBranch", true);
+            gravel_lift = true;
+            goal = Goal::Block(top);
+            surface_walk = Some(moves);
+            strategy = "shaft_up";
         } else if (c.stationary_surveys>0 || continuing_ramp)
             && (food_search || next.s("kind")==Some("scout")
                 && (seek_lake || seek_bank || surface_supply || ids.iter().any(|id|id.ends_with("_ore"))))
@@ -10510,6 +10525,69 @@ mod tests {
             else { panic!("no fresh descent after retreat") };
             assert_ne!(branch.x, f.x);
             assert!(branch.y >= f.y && branch.y < end.y);
+        }
+    }
+
+    #[test]
+    fn diamond_survey_lifts_above_a_supported_gravel_lens_then_turns() {
+        // Survey shaft ending inside a four-layer gravel lens. Rotating
+        // the footprint must not change either the lift or the safety gates.
+        for (dx,dz) in [(1,0),(0,1),(-1,0),(0,-1)] {
+            let (mut b,mut s,mut w) = fixture();
+            let f = BlockPos::new(0,-42,0);
+            s.pos = f.bottom_center();
+            s.integrated = true;
+            let mut pick = Item::new("iron_pickaxe",1);
+            pick.max_damage = 250;
+            pick.damage = 103;
+            s.inventory[0] = Some(pick);
+            s.inventory[1] = Some(Item::new("cobblestone",64));
+            let at = |x:i32,y:i32,z:i32| f.offset(x*dx-z*dz,y,z*dx+x*dz);
+            for y in -5..=4 {
+                let rows = if matches!(y,-1|-4) {
+                    ["#####gg##","###ggg###","##gggg###","##gggg###","#gggg####","##gg#####","#########"]
+                } else if matches!(y,-2|-3) {
+                    ["###gggg##","##ggggg##","##ggggg##","#gggggg##","#ggggg###","#gggg####","#ggg#####"]
+                } else { ["#########";7] };
+                for (z,row) in rows.iter().enumerate() {
+                    for (x,ch) in row.bytes().enumerate() {
+                        w.set(at(x as i32-4,y,z as i32-3), if ch==b'g' {"gravel"} else {"deepslate"});
+                    }
+                }
+            }
+            for y in 0..=13 { w.set(at(0,y,0),"air"); }
+            let stage = goal("credits").with("freshWorld",true);
+            let next = Json::obj().with("kind","scout").with("nearbyMatches",0)
+                .with("lookFor",vec!["diamond_ore","deepslate_diamond_ore"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj().with("next",next.clone());
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.b("gravelBranch"),Some(true),"{}",c.last);
+            assert_eq!(b.nav.moves.len(),2);
+            assert!(b.nav.settings.allow_place && !b.nav.settings.allow_break);
+            for (p,id) in [(at(0,-5,0),"air"),(at(1,1,0),"lava"),(at(0,3,0),"gravel")] {
+                let mut bad = w.clone();
+                bad.set(p,id);
+                assert!(vertical::gravel_branch(&s,&bad,&[]).is_none());
+                assert!(!vertical::retain_gravel_branch(&s,&bad,&b.nav.moves));
+            }
+            for m in &b.nav.moves {
+                assert!(vertical::retain_gravel_branch(&s,&w,&b.nav.moves));
+                w.set(m.from,"cobblestone");
+                s.pos = m.to.bottom_center();
+            }
+            b.nav.stop();
+            b.nav_task = None;
+            b.scout(&mut c,&s,&w,&stage,&next);
+            assert_eq!(c.last.s("strategy"),Some("stone_stair"),"{}",c.last);
+            assert!(!b.nav.moves.is_empty());
+            for m in &b.nav.moves {
+                assert!(m.to.x != f.x || m.to.z != f.z);
+                assert!(w.block(m.to.down()).is_some_and(|b|!b.falls));
+                assert!(m.breaks.iter().all(|p| (p.x != f.x || p.z != f.z)
+                    && w.block(*p).is_some_and(|b|!b.falls)));
+            }
         }
     }
 
