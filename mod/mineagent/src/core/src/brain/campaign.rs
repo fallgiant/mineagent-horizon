@@ -8139,6 +8139,7 @@ mod tests {
                 s.pos = f.bottom_center();
                 start(&mut brain, &s, &sim.world, stage.clone());
                 let mut c = brain.campaign.take().unwrap();
+                c.last = Json::obj();
                 c.last_survey = Some(f);
                 brain.scout(&mut c, &s, &sim.world, &stage, &next);
                 assert_eq!(c.last.b("gravelRamp"), Some(true), "{}", c.last);
