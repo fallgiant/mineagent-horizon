@@ -1394,6 +1394,13 @@ mod tests {
     fn fire_over_intact_grass_invalidates_an_earlier_bank_preview() {
         let (r, mut sim) = fixture((0, 1));
         let lip = r.p(1, 1, -1);
+        for x in 0..4 {
+            for z in 0..6 {
+                if z != 0 || !(1..=2).contains(&x) {
+                    sim.world.set(r.p(x, -1, z), "lava");
+                }
+            }
+        }
         sim.world.set(lip, "short_grass");
         sim.world.set(r.p(2, 1, -1), "short_grass");
         let s = snapshot(&sim);
