@@ -19,6 +19,7 @@ pub(super) struct Lift {
     wing_holds: u32,
     sweep_tick: Option<u64>,
     blocked_directions: Option<u32>,
+    blocking_kind: Option<String>,
     braces: u32,
     preload_for: Option<u64>,
     preloads: u32,
@@ -59,6 +60,7 @@ impl Lift {
             .with("fireTopPicks", self.fire_picks)
             .with("wingHoldFrames", self.wing_holds)
             .with("blockedCapDirections", self.blocked_directions)
+            .with("lastBlockingKind", self.blocking_kind.as_deref())
             .with("wingBraceFrames", self.braces)
             .with("preloadRequests", self.preloads)
             .with("quickReturns", self.quick_returns)
@@ -160,6 +162,10 @@ fn close_pass(s: &Snapshot, site: Site) -> bool {
         && neck.pos.add(neck.vel).distance(center) <= 3.3
 }
 
+fn cap_blocker(s: &Snapshot, head: BlockPos) -> Option<&EntityInfo> {
+    s.entities.iter().find(|e| e.alive && e.pos.distance(head.center()) < 12.)
+}
+
 impl Cycle {
     // Rank candidate approaches using exactly the same geometry and
     // clearance as the final on-foot check. No edits before arrival.
@@ -195,11 +201,7 @@ impl Cycle {
         if self.descent.is_some_and(|t| s.tick.saturating_sub(t) > 64) {
             return Err("late_setup");
         }
-        if let Some(e) = s
-            .entities
-            .iter()
-            .find(|e| e.alive && e.pos.distance(site.head.center()) < 12.)
-        {
+        if let Some(e) = cap_blocker(s, site.head) {
             return Err(match e.short_kind() {
                 "enderman" => "near_enderman",
                 "ender_dragon" => "near_dragon",
@@ -231,6 +233,10 @@ impl Cycle {
                 // Continue ordinary alignment, never wait in place or
                 // start a jump until the entire exclusion zone is clear.
                 self.lift.last_rejection = Some(reason);
+                if matches!(reason, "near_entity" | "near_enderman" | "near_dragon") {
+                    let head = BlockPos::new(-old.stand.x, old.stand.y + 4, -old.stand.z);
+                    self.lift.blocking_kind = cap_blocker(s, head).map(|e| e.kind.clone());
+                }
                 if reason == "near_enderman" {
                     let foot = BlockPos::new(0, old.stand.y + 4, 0);
                     self.lift.blocked_directions = Some([(1,0),(-1,0),(0,1),(0,-1)]

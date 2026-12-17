@@ -740,12 +740,15 @@ impl Cycle {
     // at the head. Reuse only a recent hit by this same boss at this exact
     // corner while its jaw is still in range. Otherwise keep the mirror route.
     fn reclaim_corner(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        opportunity(s, site, false) && self.clear_spent_corner(s, w, site)
+    }
+
+    fn clear_spent_corner(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
         site.corner()
             && self.confirmed > 0 && self.confirmed == self.uses
             && self.spent.is_some_and(|old| old.foot == site.foot && old.head == site.head)
             && s.tick.checked_sub(self.use_tick).is_some_and(|age| age <= 60)
             && parts(s).is_some_and(|(h, _)| self.boss == Some(h.id))
-            && opportunity(s, site, false)
             && [site.foot, site.head].into_iter().all(|p| {
                 w.block(p).is_some_and(|b| b.is_air() || b.id == "fire")
                     && !s.entities.iter().any(|e| e.alive && e.aabb().intersects(&Aabb::block(p)))
@@ -1418,6 +1421,16 @@ impl Cycle {
                 if !site.corner() {
                     self.spent = None;
                 }
+                return Some(hold());
+            }
+            // The first perch scan rotates the jaw away for a few ticks.
+            // Fire on our verified spent pair is not a permanent blockage.
+            // Keep the same covered stance until the scan settles so that
+            // growl_turn can recheck an adjacent route. No blind placement.
+            if s.dragon_phase == Some(6) && self.turns == 0 && self.walks < 4
+                && s.health >= 16. && self.clear_spent_corner(s, w, site)
+            {
+                self.status = Some("watching_perch_turn");
                 return Some(hold());
             }
             self.stop("blocked");
@@ -2438,6 +2451,49 @@ mod tests {
     }
 
     #[test]
+    fn spent_fire_during_perch_scan_preserves_a_checked_growl_turn() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let old = Site {
+            stand:BlockPos::new(0,62,-1), foot:BlockPos::new(2,63,2),
+            head:BlockPos::new(2,63,3), facing:"south",
+        };
+        // Supplied iron trial: the spent and mirrored pairs ignited on the first hit.
+        w.set(old.foot,"fire");
+        w.set(BlockPos::new(-2,63,3),"fire");
+        s.pos = old.target();
+        s.tick = 3210;
+        s.dragon_phase = Some(6);
+        s.entities[0].pos = Vec3::new(-4.4,65.2,5.1);
+        s.entities[1].pos = Vec3::new(-3.7,65.2,4.4);
+        let mut c = Cycle {
+            lab:true, site:Some(old), spent:Some(old), uses:1, confirmed:1,
+            boss:Some(100), use_tick:3202, staging_since:Some(2700),
+            start:Some(2958), descent:Some(3027), ..Default::default()
+        };
+        c.observe(&s,&w);
+        let idle = c.tick(&s,&w,&stage).unwrap();
+        assert!(!idle.moving() && !idle.use_click && !c.done);
+        assert_eq!(c.status,Some("watching_perch_turn"));
+        w.set(old.head, "stone");
+        assert!(!c.clear_spent_corner(&s,&w,old));
+        w.set(old.head, "air");
+        s.tick = 3263;
+        assert!(!c.clear_spent_corner(&s,&w,old));
+        s.tick = 3226;
+        s.dragon_phase = Some(7);
+        s.entities[0].pos = Vec3::new(-5.5,65.2,-3.2);
+        s.entities[1].pos = Vec3::new(-4.7,65.2,-2.6);
+        c.observe(&s,&w);
+        assert!(c.tick(&s,&w,&stage).is_none());
+        let (tool,args) = c.approach(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.b("allowBreak"),Some(false));
+        assert_eq!(c.site.unwrap().stand,BlockPos::new(1,62,0));
+        assert_eq!((c.turns,c.uses),(1,1));
+    }
+
+    #[test]
     fn first_perch_tracks_the_new_fixed_jaw_after_a_verified_corner_hit() {
         // Trial 17. A 43 HP hit just before the jaw rotated from west
         // to southeast. The original corner then faced away for 41 ticks.
@@ -2807,6 +2863,7 @@ mod tests {
             );
             assert!(site.survivable(&s) && c.centers <= 2);
             assert_eq!(c.lift.report().s("lastRejection"), Some("near_enderman"));
+            assert_eq!(c.lift.report().s("lastBlockingKind"), Some(s.entities.last().unwrap().kind.as_str()));
             assert!(!c.lift.active());
             s.entities.pop();
             s.tick += 1;
