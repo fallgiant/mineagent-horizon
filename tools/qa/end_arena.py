@@ -458,6 +458,10 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False,
     check(st['gamemode'] == 'survival' and not p['effects'] and p['health'] == 20
           and p['food'] == 20 and p['block_pos'] in ([100, 49, 0], [100, 50, 0]), p)
     expect((100, p['block_pos'][1]-1, 0), 'obsidian')
+    # Both simulation and hurtlog are commands in Horizon's input trace.
+    # Drain once before the first audited input sequence, including the
+    # stationary warm-up in the damage interval.
+    baseline = damage_baseline(epoch) if warm_start else None
     warm = warm_platform(epoch) if warm_start else None
     stock = counts()
     if iron_kit:
@@ -469,7 +473,7 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False,
          **({'arrivalBeds': arrival_beds} if arrival_beds else {}),
          **({'minimalKit': True} if minimal_kit else {}),
          **({'ironKit': True} if iron_kit else {}), **({'elevatedRequested': True} if elevated else {}))
-    return warm
+    return warm, baseline
 
 
 def server_tick():
@@ -893,9 +897,13 @@ def main():
     won = False
     started = False
     try:
-        warm = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start)
-        handoff = dict(warm_seq=warm['inputSeq']) if args.warm_start else {}
-        baseline = damage_baseline(epoch)
+        prepared = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start)
+        if args.warm_start:
+            warm, baseline = prepared
+            handoff = dict(warm_seq=warm['inputSeq'])
+        else:
+            baseline = damage_baseline(epoch)
+            handoff = {}
         started = True
         if not args.bed_cycle:
             return score(epoch, args.seconds, **(dict(arrival_beds=args.arrival_beds) if args.arrival_beds else {}))

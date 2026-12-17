@@ -89,6 +89,12 @@ class CycleSetup(unittest.TestCase):
                 arena.cmd.assert_any_call(f'item replace entity @s hotbar.0 with minecraft:{material}_sword 1')
                 arena.cmd.assert_any_call(f'item replace entity @s armor.chest with minecraft:{material}_chestplate')
                 self.assertEqual(arena.emit.call_args.kwargs.get('ironKit', False), iron)
+                order = []
+                with patch.object(arena, 'damage_baseline', side_effect=lambda e: order.append('drain') or {'epoch':e}), \
+                     patch.object(arena, 'warm_platform', side_effect=lambda e: order.append('warm') or {'inputSeq':36}):
+                    prepared = arena.setup('session', True, iron, warm_start=True)
+                    self.assertEqual(order, ['drain','warm'])
+                    self.assertEqual(prepared, ({'inputSeq':36}, {'epoch':'session'}))
 
 
 class ServerEvidence(unittest.TestCase):
@@ -453,6 +459,22 @@ class FailedCycle(unittest.TestCase):
             receipt = arena.emit.call_args.kwargs
             self.assertFalse(receipt['ok'] or receipt['stoppedEarly'])
             self.assertEqual(receipt['cycleFailure'], 'blocked')
+
+    def test_warm_handoff_never_redrains_the_server_before_start(self):
+        baseline = dict(epoch='e')
+        def command(line):
+            return dict(chat=['difficulty peaceful' if line=='difficulty' else 'spawning false'])
+        with patch('sys.argv',['end_arena.py','--epoch','e','--bed-cycle','--warm-start']), patch.multiple(
+                arena, verify=Mock(return_value=dict(gamemode='survival',screen='playing')),
+                guard=Mock(return_value=dict(screen='playing',dimension=arena.HOME)),
+                cmd=command, expect=Mock(), setup=Mock(return_value=({'inputSeq':36},baseline)),
+                score=Mock(return_value=False), call=Mock(return_value=dict(active=False)),
+                emit=Mock(), until=Mock(), witness=Mock(return_value=[]), damage_baseline=Mock(),
+                stopped_hurts=Mock(), verify_crystals=Mock()):
+            self.assertFalse(arena.main())
+            arena.damage_baseline.assert_not_called()
+            arena.score.assert_called_once_with('e',90,True,elevated=False,warm_seq=36)
+            arena.stopped_hurts.assert_called_once_with(baseline, 'e')
 
     def test_early_failure_keeps_trace_and_restore(self):
         observed = arena.threading.Event()
