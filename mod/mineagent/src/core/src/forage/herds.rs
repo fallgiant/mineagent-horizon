@@ -2,6 +2,8 @@
 //! confirmed, traversable feeding grounds, even when foliage blocks sight.
 use super::*;
 
+const HERD_RANGE: f64 = 64.;
+
 #[derive(Default)]
 pub(super) struct Detour {
     legs: std::collections::VecDeque<(u64, BlockPos)>,
@@ -14,6 +16,7 @@ pub(super) struct Detour {
 // an attack, movement order, or inventory assumption from old entity data.
 struct Pasture {
     at: Vec3,
+    first_seen: u64,
     tick: u64,
     attempts: u8,
     previous: Option<f64>,
@@ -51,7 +54,7 @@ impl Detour {
         for e in &s.entities {
             if !matches!(e.short_kind(), "cow" | "pig" | "sheep")
                 || e.pos.y < 48.
-                || e.pos.distance_sqr(s.pos) > 56. * 56.
+                || e.pos.distance_sqr(s.pos) > HERD_RANGE * HERD_RANGE
                 || same_id(&e.uuid, &s.player_uuid)
                 || prey(s, e, false).is_none()
                 || near_threat(s, e.pos)
@@ -63,8 +66,21 @@ impl Detour {
                     && !same_id(&other.uuid, &e.uuid)
                     && other.pos.distance_sqr(e.pos) <= 14. * 14.
             }) {
+                // A pair at the edge of tracking may stay in view while
+                // climbing out of a mine. Refresh its location, not the
+                // confirmation delay or the progress budget. Otherwise a
+                // sample every second keeps postponing recall indefinitely.
+                if let Some(old) = self.pasture.as_mut()
+                    && old.at.distance_sqr(e.pos) <= 14. * 14.
+                    && s.tick.saturating_sub(old.tick) < 900
+                {
+                    old.at = e.pos;
+                    old.tick = s.tick;
+                    break;
+                }
                 self.pasture = Some(Pasture {
                     at: e.pos,
+                    first_seen: s.tick,
                     tick: s.tick,
                     attempts: 0,
                     previous: None,
@@ -82,12 +98,14 @@ impl Detour {
         let pasture = self.pasture.as_mut()?;
         let distance = s.pos.sub(pasture.at).horizontal_length();
         let age = s.tick.checked_sub(pasture.tick)?;
-        if age > 2000 || pasture.attempts >= 8 || distance < 26. {
+        if age > 2000 || distance < 26. {
             self.pasture = None;
             return None;
         }
         // In particular never turn back into a pack while still escaping.
-        if age < 60
+        if pasture.attempts >= 8
+            || pasture.misses >= 2
+            || s.tick.checked_sub(pasture.first_seen)? < 60
             || distance > 150.
             || s.health < 14.
             || s.food < 11
@@ -110,7 +128,6 @@ impl Detour {
         {
             pasture.misses += 1;
             if pasture.misses >= 2 {
-                self.pasture = None;
                 return None;
             }
         } else {
@@ -151,7 +168,7 @@ impl Detour {
         if roofed(w, s.feet()) {
             return None;
         }
-        let limit = if s.food <= 10 { 42. } else { 64. };
+        let limit = if s.food <= 10 { 42. } else { HERD_RANGE };
         let hungry = (7..=14).contains(&s.food)
             && !s.inventory.iter().take(36).flatten().any(|i| {
                 i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some()
@@ -291,6 +308,50 @@ mod tests {
         let (tool, args) = f.next(&s, &w).unwrap();
         assert_eq!(tool, "combat.start_entity");
         assert_eq!(args.s("uuid"), Some("fresh"));
+    }
+
+    #[test]
+    fn tracked_pair_at_the_mine_exit_guides_a_dry_leg_after_losing_contact() {
+        let (mut f, mut s, w) = fixture();
+        s.inventory[0] = None;
+        for e in &mut s.entities {
+            e.pos.x -= 60.;
+        }
+        for _ in 0..5 {
+            f.observe(&s);
+            s.tick += 20;
+        }
+        // The last sighting is only one second old. It must still guide
+        // the food search even when continuing the old bearing is cheaper.
+        s.entities.clear();
+        f.survey_dimension.clone_from(&s.dimension);
+        f.bearing = Some(Vec3::new(1., 0., 0.));
+        assert!(f.next(&s, &w).is_none());
+        let q = f.frontier(&s, &w, 0, 16., None).unwrap();
+        assert!(q.x < -5, "{q:?}");
+        assert!(safe(&w, q));
+        assert!(f.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn repeated_observations_do_not_rearm_an_inaccessible_herd() {
+        let (mut f, mut s, _) = fixture();
+        for e in &mut s.entities {
+            e.pos.x += 65.;
+        }
+        f.observe(&s);
+        assert!(f.herd.pasture.is_none());
+        for e in &mut s.entities {
+            e.pos.x -= 5.;
+        }
+        for i in 0..10 {
+            s.tick += 20;
+            f.observe(&s);
+            assert_eq!(f.herd.recall(&s).is_some(), matches!(i, 3 | 4), "sample {i}");
+        }
+        s.entities.clear();
+        s.tick += 70;
+        assert!(f.herd.recall(&s).is_none());
     }
 
     #[test]
