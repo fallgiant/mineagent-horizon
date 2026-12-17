@@ -1,6 +1,7 @@
 //! Approach only. Leave harvesting to a fresh pinned gather plan.
 use super::*;
 use crate::path::{self, Goal};
+mod shallow;
 
 fn ripe(w: &dyn BlockView, p: BlockPos, id: &str) -> bool {
     let age = match id {

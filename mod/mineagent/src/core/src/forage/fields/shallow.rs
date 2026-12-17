@@ -1,0 +1,437 @@
+//! A bank is only a hint. Prefer a verified, reversible approach to a
+//! local seam when the pinned gather cannot yet reach the gravel.
+use super::*;
+use path::{Move, MoveKind, cost};
+use std::collections::{HashMap, VecDeque};
+
+fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.fluid == Fluid::None && !b.dangerous && !b.unsafe_floor && !b.climbable)
+}
+
+fn solid(w: &dyn BlockView, p: BlockPos) -> bool {
+    dry(w, p)
+        && w.block(p)
+            .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.id.ends_with("_leaves"))
+}
+
+fn landing(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    solid(w, p.down())
+        && !near_threat(s, p.center())
+        && [p, p.up()]
+            .into_iter()
+            .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+}
+
+fn seam(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    if !w
+        .block(p)
+        .is_some_and(|b| b.id == "gravel" && b.breakable() && !b.avoid_break)
+        || near_threat(s, p.center())
+        || !dry(w, p)
+        || !dry(w, p.up())
+        || !w.block(p.up()).is_some_and(|b| !b.falls)
+        || !SIDES.into_iter().all(|(x, z)| dry(w, p.offset(x, 0, z)))
+    {
+        return false;
+    }
+    let mut q = p.down();
+    for _ in 0..=12 {
+        if solid(w, q) {
+            return true;
+        }
+        if !dry(w, q)
+            || !w
+                .block(q)
+                .is_some_and(|b| b.id == "gravel" && b.full() && b.standable())
+        {
+            return false;
+        }
+        q = q.down();
+    }
+    false
+}
+
+// Each tread leaves three cells of clearance to jump back to the
+// preceding one. The previous tread's support is never a mining target.
+fn descent(s: &Snapshot, w: &dyn BlockView, from: BlockPos, dx: i32, dz: i32) -> Option<Move> {
+    let to = from.offset(dx, -1, dz);
+    if !solid(w, to.down()) || near_threat(s, to.center()) {
+        return None;
+    }
+    let mut breaks = Vec::new();
+    let mut cost = cost::WALK_ONE_BLOCK + cost::fall_ticks(1.);
+    for p in [to.up().up(), to.up(), to] {
+        let b = w.block(p)?;
+        if !dry(w, p) || !SIDES.into_iter().all(|(x, z)| dry(w, p.offset(x, 0, z))) {
+            return None;
+        }
+        if b.is_air() {
+            continue;
+        }
+        if !b.breakable() || b.avoid_break || !solid(w, p) {
+            return None;
+        }
+        match b.id.as_str() {
+            "dirt" | "grass_block" | "coarse_dirt" | "podzol" => {}
+            "stone" | "andesite" | "diorite" | "granite" | "tuff" | "deepslate" => {
+                let pick = s.item(inventory::best_tool_for(s, &b)?)?;
+                if !pick.short().ends_with("_pickaxe")
+                    || pick.durability_left().is_some_and(|n| n <= 3)
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        cost += inventory::best_break_ticks(s, &b)?;
+        breaks.push(p);
+    }
+    let roof = to.offset(0, 3, 0);
+    if !dry(w, roof) || w.block(roof)?.falls {
+        return None;
+    }
+    Some(Move {
+        kind: MoveKind::Descend,
+        from,
+        to,
+        cost,
+        breaks,
+        place: None,
+        sprint: false,
+    })
+}
+
+impl Forage {
+    pub(crate) fn gravel_step_valid(
+        s: &Snapshot,
+        w: &dyn BlockView,
+        m: &Move,
+        p: BlockPos,
+    ) -> bool {
+        let (dx, dz) = (m.to.x - m.from.x, m.to.z - m.from.z);
+        SIDES.contains(&(dx, dz))
+            && solid(w, m.from.down())
+            && seam(s, w, p)
+            && descent(s, w, m.from, dx, dz).is_some_and(|checked| {
+                checked.to == m.to && checked.breaks.iter().all(|q| m.breaks.contains(q))
+            })
+    }
+
+    // Approach on level ground or issue ONE checked cut. Recompute from
+    // observed terrain at the next handoff, including the final gather.
+    pub(crate) fn shallow_gravel(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<(BlockPos, Vec<Move>)> {
+        let f = s.feet();
+        if !s.integrated
+            || !s.in_world
+            || s.creative
+            || s.dead
+            || s.screen_open
+            || s.menu.is_some()
+            || !s.on_ground
+            || s.vehicle.is_some()
+            || s.in_lava
+            || s.in_water
+            || s.on_fire
+            || s.hurt_time > 0
+            || s.health < 14.
+            || s.food < 12
+            || !s.inventory.iter().take(36).any(Option::is_none)
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+            || s.count("gravel") > 0
+            || s.count("flint") > 0
+            || crate::speedcast::igniter(s).is_some()
+            || near_threat(s, s.pos)
+        {
+            return None;
+        }
+        let view = frontier::View::new(w);
+        let w = &view;
+        // When spawning or walking onto the deposit, step onto a firm
+        // neighbouring lip before the gather is allowed to touch the cap.
+        if seam(s, w, f.down())
+            && [f, f.up()]
+                .into_iter()
+                .all(|q| w.block(q).is_some_and(|b| b.is_air()))
+        {
+            self.record_survey(s);
+            self.observe_leg(s);
+            for (dx, dz) in SIDES {
+                let to = f.offset(dx, 0, dz);
+                if landing(s, w, to)
+                    && !self.avoided(to)
+                    && w.block(to.up().up()).is_some_and(|b| b.is_air())
+                {
+                    self.issue_leg(f, to)?;
+                    return Some((
+                        f.down(),
+                        vec![Move {
+                            kind: MoveKind::Traverse,
+                            from: f,
+                            to,
+                            cost: cost::WALK_ONE_BLOCK,
+                            breaks: vec![],
+                            place: None,
+                            sprint: false,
+                        }],
+                    ));
+                }
+            }
+            return None;
+        }
+        if !landing(s, w, f) {
+            return None;
+        }
+        let mut sources = Vec::new();
+        for depth in 1..=4 {
+            for x in -5..=5 {
+                for z in -5..=5 {
+                    let p = f.offset(x, -depth, z);
+                    if f.dist_sqr(p) <= 36 && seam(s, w, p) {
+                        sources.push((depth, p));
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            return None;
+        }
+        self.record_survey(s);
+        self.observe_leg(s);
+        // A bounded level flood gives an exact retreat from every possible
+        // stair entrance without running a path search for every gravel tile.
+        let mut queue = VecDeque::from([f]);
+        let mut walks = HashMap::from([(f, Vec::<Move>::new())]);
+        while let Some(from) = queue.pop_front() {
+            if walks[&from].len() >= 6 {
+                continue;
+            }
+            for (dx, dz) in SIDES {
+                let to = from.offset(dx, 0, dz);
+                if walks.contains_key(&to) || !landing(s, w, to) {
+                    continue;
+                }
+                let mut moves = walks[&from].clone();
+                moves.push(Move {
+                    kind: MoveKind::Traverse,
+                    from,
+                    to,
+                    cost: cost::WALK_ONE_BLOCK,
+                    breaks: vec![],
+                    place: None,
+                    sprint: false,
+                });
+                walks.insert(to, moves);
+                queue.push_back(to);
+            }
+        }
+        let mut best = None;
+        for (depth, p) in sources {
+            for (dx, dz) in SIDES {
+                for (ax, az) in SIDES {
+                    // Approaching from the target would mine the return riser.
+                    if ax == -dx && az == -dz {
+                        continue;
+                    }
+                    let end = p.offset(-ax, 0, -az);
+                    let start = end.offset(-dx * depth, depth, -dz * depth);
+                    if start.dist_sqr(p) > 36 {
+                        continue;
+                    }
+                    let Some(walk) = walks.get(&start) else {
+                        continue;
+                    };
+                    if start != f && (self.avoided(start) || self.surveys.contains(&start)) {
+                        continue;
+                    }
+                    let mut score = walk.len() as f64 * 8.;
+                    let mut from = start;
+                    let mut first = None;
+                    for _ in 0..depth {
+                        let Some(m) = descent(s, w, from, dx, dz) else {
+                            break;
+                        };
+                        from = m.to;
+                        score += m.cost;
+                        first.get_or_insert(m);
+                    }
+                    if from != end
+                        || score > 220.
+                        || best.as_ref().is_some_and(|(prior, _, _)| score >= *prior)
+                    {
+                        continue;
+                    }
+                    let moves = if walk.is_empty() {
+                        let m = first?;
+                        if self.avoided(m.to) {
+                            continue;
+                        }
+                        vec![m]
+                    } else {
+                        walk.clone()
+                    };
+                    best = Some((score, p, moves));
+                }
+            }
+        }
+        let (_, p, moves) = best?;
+        self.issue_leg(f, moves.last()?.to)?;
+        Some((p, moves))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::EventStore,
+        progression,
+        sim::{GridWorld, Sim},
+    };
+
+    fn fixture() -> (Snapshot, GridWorld) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "minecraft:stone_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        (s, sim.world)
+    }
+
+    #[test]
+    fn rotated_stairs_reach_the_real_pinned_gather_without_cutting_any_support() {
+        for (dx, dz) in SIDES {
+            for below in [true, false] {
+                let (mut s, mut w) = fixture();
+                let f = s.feet();
+                let p = if below {
+                    f.offset(0, -3, 0)
+                } else {
+                    f.offset(4 * dx, -3, 4 * dz)
+                };
+                w.set(p, "gravel");
+                let mut forage = Forage::default();
+                let mut stairs = 0;
+                for _ in 0..4 {
+                    let (target, moves) = forage.shallow_gravel(&s, &w).expect("verified descent");
+                    assert_eq!(target, p);
+                    for m in moves {
+                        assert_eq!(s.feet(), m.from);
+                        if m.kind == MoveKind::Descend {
+                            stairs += 1;
+                            assert!(Forage::gravel_step_valid(&s, &w, &m, p));
+                            for cut in m.breaks {
+                                assert_ne!(cut, m.from.down());
+                                assert_ne!(cut, m.to.down());
+                                assert_ne!(cut, p);
+                                w.set(cut, "air");
+                            }
+                            assert!(w.block(m.to.up().up()).unwrap().is_air());
+                        } else {
+                            assert!(m.breaks.is_empty() && m.kind == MoveKind::Traverse);
+                        }
+                        assert!(landing(&s, &w, m.to));
+                        s.pos = m.to.bottom_center();
+                        s.tick += 10;
+                    }
+                    if stairs == 3 {
+                        break;
+                    }
+                }
+                assert_eq!(stairs, 3);
+                assert_eq!(s.feet().dist_sqr(p), 1);
+                let args = Json::obj()
+                    .with("goal", "resource")
+                    .with("item", "flint")
+                    .with("pinnedGather", true)
+                    .with("allowBreak", true);
+                let plan = progression::plan(&s, &w, &EventStore::new("seam".into()), &args);
+                assert_eq!(
+                    plan.get("next").unwrap().get("observedAt"),
+                    Some(&Json::from(p.arr())),
+                    "{plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn step_off_an_anchored_gravel_cap_before_mining_it() {
+        let (s, mut w) = fixture();
+        let p = s.feet().down();
+        w.set(p, "gravel");
+        w.set(p.down(), "gravel");
+        let (target, moves) = Forage::default().shallow_gravel(&s, &w).unwrap();
+        assert_eq!(target, p);
+        assert_eq!(moves.len(), 1);
+        assert!(moves[0].breaks.is_empty() && landing(&s, &w, moves[0].to));
+        w.set(p.down().down(), "air");
+        assert!(Forage::default().shallow_gravel(&s, &w).is_none());
+    }
+
+    #[test]
+    fn first_cut_rechecks_floods_risers_falling_roofs_and_target_loss() {
+        let (s, mut w) = fixture();
+        let f = s.feet();
+        let p = f.offset(3, -2, 0);
+        w.set(p, "gravel");
+        let (_, moves) = Forage::default().shallow_gravel(&s, &w).unwrap();
+        let m = &moves[0];
+        assert_eq!(m.to, f.offset(1, -1, 0));
+        for (q, id) in [
+            (m.to.down(), "air"),
+            (m.to, "barrel"),
+            (m.to.offset(0, 3, 0), "sand"),
+            (m.to.offset(0, 0, 1), "water"),
+            (p, "stone"),
+            (p.down(), "air"),
+            (p.up(), "gravel"),
+            (p.offset(0, 0, 1), "lava"),
+        ] {
+            let mut bad = w.clone();
+            bad.set(q, id);
+            assert!(!Forage::gravel_step_valid(&s, &bad, m, p), "{q:?} {id}");
+        }
+    }
+
+    #[test]
+    fn rejects_submerged_unstable_or_unknown_ore_and_unnecessary_cuts() {
+        let (s, mut w) = fixture();
+        let p = s.feet().offset(3, -2, 0);
+        w.set(p, "gravel");
+        for (q, id) in [
+            (p.down(), "water"),
+            (p.up(), "sand"),
+            (p.down(), "air"),
+            (p.offset(-1, 0, 0), "lava"),
+        ] {
+            let mut bad = w.clone();
+            bad.set(q, id);
+            assert!(Forage::default().shallow_gravel(&s, &bad).is_none());
+        }
+        for reason in ["stocked", "no_pick", "remote", "hurt", "unknown"] {
+            let mut b = s.clone();
+            let mut world = w.clone();
+            match reason {
+                "stocked" => b.inventory[1] = Some(Item::new("minecraft:gravel", 1)),
+                "no_pick" => b.inventory[0] = None,
+                "remote" => b.integrated = false,
+                "hurt" => b.hurt_time = 1,
+                _ => world.limit = 3,
+            }
+            assert!(
+                Forage::default().shallow_gravel(&b, &world).is_none(),
+                "{reason}"
+            );
+        }
+    }
+}

@@ -956,7 +956,10 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if c.last.s("strategy") == Some("shaft_down") {
+                || if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
+                    self.nav.moves.get(self.nav.index).is_some_and(|m|
+                        !crate::forage::Forage::gravel_step_valid(s,w,m,p))
+                } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
                     s.on_ground && w.block(s.feet().down()).is_some_and(|b| b.standable())
@@ -2591,6 +2594,7 @@ impl Brain {
         let mut surface_walk = None;
         let mut blind_descent = false;
         let mut return_step = None;
+        if c.last.get("gravelStair").is_some() { c.last.set("gravelStair",Json::Null); }
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout")
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
@@ -2651,6 +2655,26 @@ impl Brain {
             goal = Goal::Block(last.to);
             surface_walk = Some(moves);
             strategy = "approach_gravel";
+        } else if fresh_scout && bank_search && ids.as_slice() == ["gravel"]
+            && stage.s("goal") == Some("credits") && stage.b("explore") != Some(false)
+            && next.b("forFlint") == Some(true) && next.i("nearbyMatches").unwrap_or(0) > 0
+            && c.stationary_surveys < 2
+            && let Some((p,moves)) = c.forage.shallow_gravel(s,w)
+            && let Some(last) = moves.last()
+        {
+            goal = Goal::Block(last.to);
+            if last.kind == crate::path::MoveKind::Descend {
+                c.last.set("gravelStair",Json::obj().with("pos",p.arr()));
+                c.trail.observe(s,w,true);
+                if c.stair_exit.as_ref().is_none_or(|(dim,q)| dim != &s.dimension || q.y < origin.y) {
+                    c.stair_exit = Some((s.dimension.clone(),origin));
+                }
+                strategy = "cut_return_step";
+                return_step = moves.into_iter().next();
+            } else {
+                surface_walk = Some(moves);
+                strategy = "approach_gravel";
+            }
         } else if fresh_scout && ids.iter().any(|id| matches!(*id, "iron_ore" | "deepslate_iron_ore"))
             && let Some(moves) = c.revisit.route(s, w)
             && let Some(last) = moves.last()
@@ -5780,6 +5804,28 @@ mod tests {
             assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
             assert_eq!(c.lake_legs,48);
         }
+    }
+
+    #[test]
+    fn gravel_search_exposes_the_nearby_seam_before_another_river_trip() {
+        let (mut b,mut s,mut w)=fixture();
+        s.integrated=true;
+        s.inventory[0]=Some(Item::new("minecraft:stone_pickaxe",1));
+        let p=s.feet().offset(3,-2,0);
+        w.set(p,"gravel");
+        let stage=goal("credits").with("freshWorld",true).with("allowBreak",true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c=b.campaign.take().unwrap();
+        c.last=Json::obj();
+        let hint=Json::obj().with("kind","scout").with("lookFor",vec!["gravel"])
+            .with("forFlint",true).with("seekLake",true).with("nearbyMatches",1);
+        b.scout(&mut c,&s,&w,&stage,&hint);
+        assert_eq!(c.last.s("strategy"),Some("cut_return_step"),"{}",c.last);
+        assert_eq!(c.last.get("gravelStair").and_then(pos_arg),Some(p));
+        assert_eq!(b.nav.moves.len(),1);
+        assert_eq!(b.nav.moves[0].to,s.feet().offset(1,-1,0));
+        assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+        assert_eq!(c.lake_legs,0);
     }
 
     #[test]
