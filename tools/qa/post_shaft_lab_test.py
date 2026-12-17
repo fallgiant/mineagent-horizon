@@ -134,3 +134,35 @@ class Shaft(unittest.TestCase):
                 if not wet:
                     score.assert_any_call("if score @s shaft_rock matches 114")
                 self.assertEqual(calls,["agent.campaign_start","agent.campaign_cancel","agent.wait"])
+
+    def test_wet_pillar_needs_precise_arrival_and_server_support(self):
+        rows,page = trace(True)
+        rows.insert(1,dict(rows[0],tick=5,strategy="shaft_up"))
+        rows[-1].update(strategy="shaft_up",pos=[lab.MOUTH,lab.TOP+1,lab.Z])
+        rows.append(dict(rows[-1],tick=15))
+        with self.assertRaises(RuntimeError):
+            lab.verify(rows,"test",page,True)
+        arrival = dict(id=12,type="navigation_arrived",data=dict(position=rows[-1]["pos"]))
+        page["events"].append(arrival)
+        page["cursor"] = 12
+        self.assertEqual(lab.verify(rows,"test",page,True)["ascent"],"shaft_up")
+        for material in ("cobblestone","cobbled_deepslate","air"):
+            def ctl(k,*args):
+                if k=="blocks":
+                    return dict(blocks=[lab.START+["minecraft:"+material]])
+                return dict(last=0)
+            with patch.object(lab,"setup"),patch.object(lab,"sample",side_effect=rows), \
+                 patch.object(lab.field_lab,"session"),patch.object(lab,"emit"), \
+                 patch.object(lab.mq,"ctl",side_effect=ctl),patch.object(lab,"audit"), \
+                 patch.object(lab.mq,"call",side_effect=[dict(active=True),dict(active=False),page]), \
+                 patch.object(lab.time,"sleep"),patch.object(lab.field,"expect") as expect, \
+                 patch.object(lab,"require_test") as score:
+                if material=="air":
+                    with self.assertRaises(RuntimeError):
+                        lab.trial(None,"test",lambda:False,True)
+                    continue
+                proof = lab.trial(None,"test",lambda:False,True)
+                self.assertEqual(proof["pillarSupport"],material)
+                expect.assert_any_call(lab.START,material)
+                expect.assert_any_call((lab.MOUTH,62,lab.Z),"water[level=0]")
+                score.assert_any_call("if score @s shaft_rock matches 1")
