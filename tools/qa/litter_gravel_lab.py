@@ -105,9 +105,22 @@ def setup(proc,epoch,cancelled):
     field_lab.session(proc,epoch)
     hint = mq.call("agent.progression",**dict(GOAL,goal="dragon",creditsRun=True,pinnedGather=True))["next"]
     emit("fixture",start=START,kit=KIT,goal=GOAL,hint=hint,cells=len(cells))
-    check(hint.get("kind")=="scout" and hint.get("seekLake") and hint.get("forFlint")
-          and hint.get("lookFor")==["gravel"] and hint.get("nearbyMatches")==29,
-          ("Expected S25 gravel opportunity",hint))
+    check(gravel_opportunity(hint,cells), ("Expected S25 gravel opportunity",hint))
+
+
+def gravel_opportunity(hint,cells):
+    if hint.get("forFlint") is not True:
+        return False
+    if hint.get("kind")=="scout":
+        return (hint.get("seekLake") is True and hint.get("lookFor")==["gravel"]
+                and hint.get("nearbyMatches")==29)
+    # Newer clients can reach the seam directly from leaf litter. Require
+    # the exact mine order and expected flint gain before accepting that path.
+    p = tuple(hint.get("observedAt") or ())
+    return (hint.get("kind")=="gather" and hint.get("tool")=="baritone.mine"
+            and hint.get("arguments")==dict(blocks=["minecraft:gravel"],quantity=1)
+            and cells.get(p)=="gravel" and math.dist(p,(X,Y,Z))<=6
+            and hint.get("verify")==[dict(kind="inventory",item="minecraft:flint",count=1)])
 
 
 def crafted(events):

@@ -19,6 +19,16 @@ class Gravel(unittest.TestCase):
                        dict(type="mission_step_verified",id=6,
                             data=dict(tool="crafting.craft",arguments=dict(item="minecraft:flint_and_steel")))]
 
+    def test_ready_gather_must_pin_nearby_gravel_and_verify_flint(self):
+        cells = lab.fixture()
+        pin = dict(kind="gather",tool="baritone.mine",observedAt=[-35,105,3],forFlint=True,
+                   arguments=dict(blocks=["minecraft:gravel"],quantity=1),
+                   verify=[dict(kind="inventory",item="minecraft:flint",count=1)])
+        self.assertTrue(lab.gravel_opportunity(pin,cells))
+        for change in (dict(verify=[]),dict(forFlint=False),dict(arguments={}),
+                       dict(observedAt=[lab.X,lab.Y,lab.Z]),dict(tool="other")):
+            self.assertFalse(lab.gravel_opportunity(dict(pin,**change),cells))
+
     def test_original_seam_and_litter_survive_layout(self):
         cells = lab.fixture()
         center = (lab.X,lab.Y,lab.Z)
