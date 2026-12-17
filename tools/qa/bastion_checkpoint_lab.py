@@ -5,6 +5,10 @@ python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 760 -- \
 
 Only a final verdict after shutdown counts. A verified non-pearl roll is a
 successful trade. --require-eye additionally requires at least one crafted eye.
+For a sustained vanilla barter run with no supplied pearls or loot overrides:
+python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 1620 -- \
+  python3 -B -u tools/qa/bastion_checkpoint_lab.py VERSION --case bridge --pearl-stock
+Requires 12 crafted eyes from repeated verified trades. Gold exhaustion fails.
 No natural generation, portal transition or credits claim.
 """
 import argparse
@@ -31,7 +35,7 @@ def report(event, **values):
     emit(event, supplied=True, creditsEligible=False, **values)
 
 
-def score(case, gold, seconds, rows):
+def score(case, gold, seconds, rows, target=1):
     """Independently reconcile all observed rewards including converted pearls."""
     check(rows and rows[0]["event"] == "start" and rows[-1]["event"] == "result",
           "Missing checkpoint or result")
@@ -39,6 +43,9 @@ def score(case, gold, seconds, rows):
     check(start["case"] == case == result["case"] and start["kit"]["gold_ingot"] == gold
           and result["crossedFirst"] and result["crossing"] and result["seconds"] <= seconds,
           "Missing timely crossing")
+    if target > 1:
+        check(start["kit"].get("blaze_powder") == target and not start["kit"].get("ender_eye")
+              and not any(start["kit"].get(k) for k in REWARDS), "Supplied rewards or wrong powder")
     sign = -1 if case == "housing" else 1
     check(all(-2 <= x <= 0 and y >= 112 + (case == "bridge") and z*sign >= 2
               for x, y, z in result["crossing"]), "Invalid flank")
@@ -58,18 +65,23 @@ def score(case, gold, seconds, rows):
                   and row["delayTicks"] >= 80 and len(row["loot"]) == 1, "Unmatched receipt")
             item, amount = next(iter(row["loot"].items()))
             check(item in REWARDS and type(amount) is int and amount > 0, "Invalid reward")
+            if target > 1:
+                check(loot["ender_pearl"] < target and (item != "ender_pearl" or 2 <= amount <= 4),
+                      "Extra offer or invalid pearl roll")
             receipts.append(row["loot"])
             loot.update(row["loot"])
-    eye = int(loot["ender_pearl"] > 0)
+    eye = target if loot["ender_pearl"] >= target else 0
     check(sample and offers and len(offers) == len(receipts) == result["spent"]
           and receipts == result["receipts"] and (eye or len(offers) == gold)
           and sample.get("gold_ingot", 0) == gold-len(offers)
-          and sample.get("blaze_powder", 0) == 1-eye and sample.get("ender_eye", 0) == eye
+          and sample.get("blaze_powder", 0) == target-eye and sample.get("ender_eye", 0) == eye
           and all(sample.get(k, 0) + (eye if k == "ender_pearl" else 0) == loot[k] for k in REWARDS)
           and result["completed"] == bool(eye) and result["outcome"] == ("eye" if eye else "rng_miss"),
           "Unverified loot, unspent gold, or incomplete crafting")
+    if target > 1:
+        check(eye == target, ("Insufficient pearls", loot["ender_pearl"], len(offers)))
     return dict(case=case, firstOfferSeconds=offers[0], seconds=result["seconds"],
-                spent=len(offers), pickups=dict(loot), eye=bool(eye))
+                spent=len(offers), pickups=dict(loot), eye=bool(eye), crafted=eye)
 
 
 class Arrival(BastionVariant):
@@ -92,6 +104,11 @@ class Arrival(BastionVariant):
                 chat = self.command(f"scoreboard objectives add {name} minecraft.custom:minecraft.{stat}", NETHER)
                 check(chat and "Created" in chat[-1], chat)
                 self.stats[stat] = name
+            if self.eye_target > 1:
+                name = self.tag + "eye"
+                chat = self.command(f"scoreboard objectives add {name} minecraft.crafted:minecraft.ender_eye", NETHER)
+                check(chat and "Created" in chat[-1], chat)
+                self.stats["eyes"] = name
             self.verify_bank()
         super().spawn(kind, x, y, z)
 
@@ -108,7 +125,9 @@ class Arrival(BastionVariant):
     def fight(self, seconds):
         super().fight(seconds)
         self.verify_bank()
-        for name in self.stats.values():
+        for stat, name in self.stats.items():
+            if stat == "eyes":
+                continue
             self.command(f"execute unless score @s {name} matches 1..", NETHER, "Test passed")
         self.command(f"execute if entity @e[tag={self.tag},type=piglin]", NETHER, "Test passed. Count: 1")
         if self.result == "missing_receipt":
@@ -117,7 +136,15 @@ class Arrival(BastionVariant):
                     for key in ["Inventory", "equipment.mainhand", "equipment.offhand"]}
             report("missing_receipt", case=self.case, merchant=data,
                    remainingDrops=self.command("execute if entity @e[type=item,distance=..10]", NETHER)[-1:])
-        self.metrics = score(self.case, self.gold, seconds, self.rows)
+        self.metrics = score(self.case, self.gold, seconds, self.rows, self.eye_target)
+        if self.eye_target > 1:
+            self.command(f"execute if score @s {self.stats['eyes']} matches {self.eye_target}", NETHER, "Test passed")
+            report("verified_eyes", case=self.case, crafted=self.eye_target,
+                   pearls=self.metrics["pickups"]["ender_pearl"], goldSpent=self.metrics["spent"])
+
+
+class PearlStock(Arrival):
+    eye_target = 12
 
 
 def run(version, cases, gold, seconds, require_eye, cancelled):
@@ -127,7 +154,10 @@ def run(version, cases, gold, seconds, require_eye, cancelled):
 
 
 def run_cases(version, cases, gold, seconds, require_eye, cancelled, trial_type):
-    check(mq.INSTANCE == LAB and cases and 15 <= seconds <= 600, "Invalid supplied trial")
+    stock = trial_type is PearlStock
+    check(mq.INSTANCE == LAB and cases and 15 <= seconds <= (1500 if stock else 600), "Invalid supplied trial")
+    if stock:
+        check(3 <= gold <= 128 and all(c in CASES for c in cases) and require_eye, "Invalid pearl stock run")
     course.private_display()
     folder = course.build(version)
     check((course.RESOURCES/"horizon-resources.json").is_file(), "Missing pinned resources")
@@ -171,8 +201,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--case", choices=(*CASES, "all"), default="all")
-    parser.add_argument("--gold", type=int, default=4)
-    parser.add_argument("--seconds", type=int, default=90)
+    parser.add_argument("--gold", type=int)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("--pearl-stock", action="store_true", help="Require 12 eyes from live trades; defaults to 128 ingots, 1500 seconds per case")
     parser.add_argument("--require-eye", action="store_true")
     args = parser.parse_args()
     interrupted = False
@@ -183,5 +214,10 @@ if __name__ == "__main__":
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
-    run(args.version, CASES if args.case == "all" else [args.case], args.gold,
-        args.seconds, args.require_eye, lambda: interrupted)
+    cases = CASES if args.case == "all" else [args.case]
+    if args.pearl_stock:
+        run_cases(args.version, cases, 128 if args.gold is None else args.gold,
+                  1500 if args.seconds is None else args.seconds, True, lambda: interrupted, PearlStock)
+    else:
+        run(args.version, cases, 4 if args.gold is None else args.gold,
+            90 if args.seconds is None else args.seconds, args.require_eye, lambda: interrupted)

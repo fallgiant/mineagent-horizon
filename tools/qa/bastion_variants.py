@@ -28,6 +28,15 @@ BRICKS = "polished_blackstone_bricks"
 
 class BastionVariant(Barter):
     allowed_instances = ("mineagent-lab-4",)
+    eye_target = 1
+
+    def kit(self):
+        kit = dict(KIT, **{"hotbar.3": f"gold_ingot {min(self.gold, 64)}"})
+        if self.gold > 64:
+            kit["hotbar.4"] = f"gold_ingot {self.gold - 64}"
+        if self.eye_target != 1:
+            kit["hotbar.2"] = f"blaze_powder {self.eye_target}"
+        return kit
 
     def __init__(self, epoch, case, gold):
         super().__init__(epoch, "bastion", gold)
@@ -94,7 +103,7 @@ class BastionVariant(Barter):
             "effect give @s saturation 1 20 true",
         ]:
             self.command(command, NETHER)
-        kit = dict(KIT, **{"hotbar.3": f"gold_ingot {self.gold}"})
+        kit = self.kit()
         for slot, stack in kit.items():
             self.command(f"item replace entity @s {slot} with {stack}", NETHER)
         for index, item in enumerate(REWARDS):
@@ -135,7 +144,7 @@ class BastionVariant(Barter):
         cursors = {key: ctl(key)["last"] for key in ("input-log", "events")}
         previous = call("game.get_state")
         initial = inventory(previous)
-        check(initial["gold_ingot"] == self.gold and initial["blaze_powder"] == 1
+        check(initial["gold_ingot"] == self.gold and initial["blaze_powder"] == self.eye_target
               and not initial["ender_eye"] and not any(initial[k] for k in REWARDS), initial)
         mobs = previous["entities"]
         check(sum(e["type"] == "minecraft:piglin_brute" for e in mobs) >= 2, "brutes missing")
@@ -148,9 +157,10 @@ class BastionVariant(Barter):
         tick = self.guard(NETHER)["ticks"]
         self.record("start", case=self.case, epoch=self.epoch, kit=initial, pos=previous["position"], merchant=traders[0])
         start = time.monotonic()
-        result = call("agent.campaign_start", stages=[dict(goal="eyes", count=1)], seconds=seconds)
+        result = call("agent.campaign_start", stages=[dict(goal="eyes", count=self.eye_target)], seconds=seconds)
         check(result.get("active"), result)
         spent = 0
+        last_offer = 0
         receipts = []
         pending = last = None
         last_time = -2
@@ -184,11 +194,22 @@ class BastionVariant(Barter):
             mark = (campaign["phase"], inv, game["block"], game["health"], drops)
             if last != mark or elapsed - last_time >= 2 or not campaign["active"]:
                 self.record("sample", seconds=elapsed, tick=tick, pos=pos, health=game["health"], drops=drops,
+                     freeSlots=36-len({i["slot"] for i in game["inventory"] if 0 <= i["slot"] < 36}),
                      inventory=inv, merchant=actor and actor["pos"], phase=campaign["phase"],
                      last={k: action[k] for k in ("phase", "action", "strategy") if k in action})
                 last, last_time = mark, elapsed
             if game["dead"]:
                 break
+            # The crafting grid and cursor can temporarily hide ingredients.
+            # Score only stable inventory snapshots through the final craft.
+            if self.eye_target > 1 and elapsed - last_offer > 120:
+                self.record("stalled", spent=spent, pearls=totals["ender_pearl"], seconds=elapsed)
+                break
+            if self.eye_target > 1 and (state["screen"] != "playing" or game.get("screen") not in (None, "playing")):
+                if elapsed >= seconds:
+                    break
+                time.sleep(.1)
+                continue
             received = Counter({k: inv[k] for k in REWARDS})
             received["ender_pearl"] += inv["ender_eye"]
             delta = received - totals
@@ -207,17 +228,18 @@ class BastionVariant(Barter):
                 crossed_first &= arrived
                 check(actor and actor["distance"] <= 5, ("away from merchant", actor))
                 spent, pending = used, tick
+                last_offer = elapsed
                 self.record("offer", seconds=elapsed, spent=spent)
             if pending is not None and tick - pending > 215:
                 break
             if not campaign["active"] or elapsed >= seconds + 2:
                 break
-            if spent == self.gold and pending is None and not totals["ender_pearl"]:
+            if spent == self.gold and pending is None and totals["ender_pearl"] < self.eye_target:
                 break
             time.sleep(.1)
         audit(cursors)
         self.stop()
-        complete = campaign["complete"] and not campaign["active"] and inv["ender_eye"] == 1
+        complete = campaign["complete"] and not campaign["active"] and inv["ender_eye"] == self.eye_target
         if not game["dead"]:
             for item, name in self.objectives.items():
                 test, n = ("if", totals[item]) if totals[item] else ("unless", "1..")
@@ -226,8 +248,10 @@ class BastionVariant(Barter):
                 test = "if" if inv[item] else "unless"
                 self.command(f"execute {test} items entity @s container.* {item}", NETHER,
                              f"Test passed. Count: {inv[item]}" if inv[item] else "Test passed")
-            check(inv["blaze_powder"] + inv["ender_eye"] == 1, inv)
+            check(inv["blaze_powder"] + inv["ender_eye"] == self.eye_target, inv)
         self.result = outcome(spent, receipts, complete, game["dead"], arrived and crossed_first)
+        if self.result == "craft_failed" and totals["ender_pearl"] < self.eye_target:
+            self.result = "rng_miss"
         if self.result == "rng_miss" and spent != self.gold:
             self.result = "unfinished"
         self.record("result", case=self.case, outcome=self.result, seconds=elapsed, spent=spent,
