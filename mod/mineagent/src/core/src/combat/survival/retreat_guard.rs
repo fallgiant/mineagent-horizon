@@ -33,6 +33,25 @@ pub(super) fn arrow_time(s: &Snapshot, e: &EntityInfo) -> Option<f64> {
     (-0.8..=2.8).contains(&y).then_some(t)
 }
 
+// A diving phantom closes before the ordinary melee counter can face it.
+// Estimate the closest pass to a shield-slowed runner. Horizontal circling,
+// an outbound climb and a stale stationary contact never request a block.
+fn dive_time(s: &Snapshot, e: &EntityInfo) -> Option<f64> {
+    if e.short_kind() != "phantom" || !s.automatic_threat(e)
+        || !e.pos.is_finite() || !e.vel.is_finite() || e.vel.y >= -0.04
+        || e.health.is_some_and(|h| !(h > 0.))
+    { return None; }
+    let delta = e.pos.sub(s.pos).sub(Vec3::new(0.,1.,0.));
+    if delta.length_sqr() > 144. || delta.y < -0.6 || delta.horizontal_length() < 0.15 {
+        return None;
+    }
+    let velocity = e.vel.sub(s.vel.horizontal().scale(0.25));
+    if velocity.length_sqr() < 0.04 { return None; }
+    let t = -delta.dot(velocity) / velocity.length_sqr();
+    ((0.0..=11.).contains(&t) && delta.add(velocity.scale(t)).length_sqr() < 1.6 * 1.6)
+        .then_some(t)
+}
+
 fn face(s: &Snapshot, c: &mut Controls, aim: Vec3) {
     let yaw = c.yaw.unwrap_or(s.yaw);
     let target = look_angles(s.pos, aim).0;
@@ -131,12 +150,22 @@ impl Combat {
         {
             return;
         }
+        let dive = if s.integrated && s.on_ground && !c.jump && !c.sneak
+            && c.interact_entity.is_none() && !s.inventory_pending
+            && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+            && !s.entities.iter().any(|e| e.is_player || e.short_kind()=="player")
+        {
+            s.entities.iter().filter_map(|e| Some((e,dive_time(s,e)?)))
+                .filter(|(e,_)| line_of_sight(w,s.eye(),e.eye()))
+                .min_by(|a,b| a.1.total_cmp(&b.1))
+        } else { None };
         // Never sacrifice sprint separation to a melee pursuer or lit fuse.
         // The dedicated creeper guard has already had first refusal.
         if s.entities.iter().any(|e| {
             e.alive
                 && (e.fuse_lit
                     || !archer(e)
+                        && !(dive.is_some() && e.short_kind() == "phantom")
                         && (e.hostile || e.targeting_me || e.is_player)
                         && e.pos.distance_sqr(s.pos) < 64.)
         }) {
@@ -191,6 +220,8 @@ impl Combat {
             }
         });
         let aim = if let Some((e, _)) = shot {
+            e.pos
+        } else if let Some((e,_)) = dive {
             e.pos
         } else if let Some(e) = shooter
             && (opening || !c.moving())
@@ -281,6 +312,50 @@ mod tests {
             assert!(!input.attack_click);
         }
     }
+    #[test]
+    fn diving_phantom_guard_tracks_impact_then_releases_without_turning_the_escape() {
+        for case in ["dive","outbound","circling","miss","zombie","jump","roof","remote","fuse","arrow"] {
+            let (mut combat,mut s,mut w)=fixture();
+            s.integrated=case!="remote";
+            s.health=5.2;
+            s.entities[0].kind="minecraft:phantom".into();
+            s.entities[0].height=0.5;
+            s.entities[0].pos=s.pos.add(Vec3::new(5.,4.,0.));
+            s.entities[0].vel=Vec3::new(-0.625,-0.375,0.);
+            let mut input=Controls { strafe:1., ..route() };
+            match case {
+                "outbound"=>s.entities[0].vel=Vec3::new(0.625,0.375,0.),
+                "circling"=>s.entities[0].vel=Vec3::new(-0.6,0.,0.),
+                "miss"=>s.entities[0].vel.z=0.6,
+                "zombie"|"fuse"=>s.entities.push(EntityInfo {
+                    id:7,hostile:true,alive:true,kind:"minecraft:zombie".into(),fuse_lit:case=="fuse",
+                    pos:s.pos.add(Vec3::new(0.,0.,if case=="fuse"{10.}else{6.})),..Default::default()
+                }),
+                "jump"=>input.jump=true,
+                "roof"=>{ for x in 1..=4 { w.set(s.feet().offset(x,3,0),"stone"); } }
+                "arrow"=>s.entities.push(EntityInfo {
+                    id:8,alive:true,kind:"minecraft:arrow".into(),
+                    pos:s.pos.add(Vec3::new(0.,1.5,6.)),vel:Vec3::new(0.,0.,-1.5),..Default::default()
+                }),
+                _=>{}
+            }
+            let path=movement(&input);
+            combat.guard_retreat(&s,&w,&mut input);
+            assert_eq!(input.use_hold,matches!(case,"dive"|"arrow"),"{case}");
+            assert_eq!(input.sprint,!input.use_hold,"{case}");
+            assert!(movement(&input).distance(path)<1e-5 && !input.attack_click,"{case}");
+            if case=="arrow" { assert!(view_vector(input.yaw.unwrap(),0.).z>0.99); }
+            if case=="dive" {
+                assert!(view_vector(input.yaw.unwrap(),0.).x>0.99);
+                s.tick+=1;
+                s.entities[0].vel.y=0.3;
+                let mut escape=route();
+                combat.guard_retreat(&s,&w,&mut escape);
+                assert!(escape.sprint && !escape.use_hold);
+            }
+        }
+    }
+
     #[test]
     fn guard_preserves_signed_world_input_during_turns() {
         let (mut combat, s, w) = fixture();
