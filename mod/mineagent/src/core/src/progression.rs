@@ -186,7 +186,7 @@ impl<'a> Survey<'a> {
         let mut nutrition = 0u32;
         for (slot, it) in s.inventory.iter().enumerate() {
             let Some(it) = it.as_ref().filter(|i| i.count > 0) else { continue };
-            // Match best_tool_for: offhand and nearly broken picks cannot mine.
+            // Budget a replacement before a new milestone. Mining can still finish the worn tool.
             if slot < 36 && it.durability_left().is_none_or(|left| left > 3) {
                 tier = tier.max(pick_tier(it.short()))
             }

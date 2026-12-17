@@ -6,6 +6,8 @@ mod stronghold;
 #[cfg(test)]
 #[path = "ignition_replay.rs"]
 mod ignition_replay;
+#[path = "vertical.rs"]
+mod vertical;
 #[path = "detour.rs"]
 mod detour;
 #[path = "return_path.rs"]
@@ -20,6 +22,8 @@ mod rest;
 mod retreat_meal;
 #[path = "bed_supply.rs"]
 mod bed_supply;
+#[path = "portal_camp.rs"]
+mod portal_camp;
 pub(crate) use bed_supply::craft as bed_craft;
 
 // A repeated planning handoff from one gravel pit is not a new lake
@@ -222,6 +226,7 @@ pub(super) struct Campaign {
     shelter: bool,
     rest: rest::Rest,
     bed_supply: bed_supply::BedSupply,
+    portal_camp: portal_camp::Camp,
     fleece: crate::progression::fleece::Fleece,
     shelter_after: u64,
     evade: Navigator,
@@ -249,6 +254,7 @@ pub(super) struct Campaign {
     gravel: crate::gravel::Gravel,
     gold_pin: Option<(BlockPos, u64)>,
     portal_alcove: crate::portal::Alcove,
+    portal_memory: crate::portal::Memory,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
@@ -283,6 +289,11 @@ pub(super) struct Campaign {
     dimension: String,
 }
 impl Campaign {
+    pub(super) fn pause_for_bed(&mut self, s: &Snapshot) -> bool {
+        self.awaiting && self.shelter && self.entry.is_none() && !self.reclaim.active()
+            && self.bed_supply.pause(s, &self.stages[self.index])
+    }
+
     pub(super) fn can_recycle(&self, s: &Snapshot, w: &dyn BlockView, next: &Json) -> bool {
         self.stages.get(self.index).is_some_and(|stage| self.gravel.available(s,w,next,stage))
     }
@@ -543,6 +554,7 @@ impl Campaign {
             .with("reclaim", self.reclaim.report())
             .with("rest", self.rest.report())
             .with("bedSupply", self.bed_supply.report())
+            .with("portalCamp", self.portal_camp.report())
             .with("fleece", self.fleece.report())
             .with("dragonPhase", s.dragon_phase.map(u32::from))
             .with("dayTime", s.day_time)
@@ -610,9 +622,9 @@ impl Brain {
             _ => return err("invalid_arguments", "Expected 1 to 128 stages"),
         };
         for (i, stage) in stages.iter().enumerate() {
-            for key in ["endBeds", "suppliedBedCycle", "suppliedElevatedCycle"] {
+            for key in ["endBeds", "suppliedBedCycle", "suppliedElevatedCycle", "portalCamp"] {
                 if stage.get(key).is_some_and(|v| !matches!(v, Json::Bool(_))) {
-                    return err("invalid_arguments", "Expected boolean bed cycle settings");
+                    return err("invalid_arguments", "Expected boolean bed and portal camp settings");
                 }
             }
             if stage.b("suppliedElevatedCycle") == Some(true)
@@ -704,6 +716,7 @@ impl Brain {
             shelter: a.b("autoShelter") == Some(true),
             rest: Default::default(),
             bed_supply: Default::default(),
+            portal_camp: Default::default(),
             fleece: Default::default(),
             shelter_after: 0,
             evade: Navigator::default(),
@@ -730,6 +743,7 @@ impl Brain {
             gold: Default::default(),
             gold_pin: None,
             portal_alcove: Default::default(),
+            portal_memory: Default::default(),
             shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
@@ -864,7 +878,7 @@ impl Brain {
         let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && (matches!(self.nav_task, Some(NavTask::Mine { .. }))
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
-                    Some("stone_stair" | "prospect_level" | "change_stair_origin" | "deep_lake_probe")));
+                    Some("stone_stair" | "shaft_down" | "prospect_level" | "change_stair_origin" | "deep_lake_probe")));
         c.trail.observe(s,w,recording);
         if recording && c.forage.allow_kitchen {
             c.forage.observe_quarry_gravel(s, w);
@@ -872,6 +886,7 @@ impl Brain {
         c.revisit.observe(s);
         c.rest.observe(s);
         c.bed_supply.observe(s, w);
+        c.portal_camp.observe(s, w);
         c.forage.observe(s);
         if c.forage.allow_kitchen && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld") {
             c.forage.observe_timber(s, w);
@@ -888,7 +903,7 @@ impl Brain {
             dim != &s.dimension
                 || s.dead
                 || s.feet().dist_sqr(*p) > 64 * 64
-                || (s.on_ground && s.feet().y >= p.y && c.last.s("strategy") != Some("stone_stair"))
+                || (s.on_ground && s.feet().y >= p.y && !matches!(c.last.s("strategy"), Some("stone_stair" | "shaft_down")))
         }) {
             c.stair_exit = None;
         }
@@ -935,9 +950,18 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || self.nav.moves.get(self.nav.index).is_some_and(|m| {
-                    m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())
-                }))
+                || if c.last.s("strategy") == Some("shaft_down") {
+                    // The executor may advance over the completed move and
+                    // issue the next swing on this very landing tick.
+                    s.on_ground && w.block(s.feet().down()).is_some_and(|b| b.standable())
+                        && self.nav.moves.iter().skip(self.nav.index).find(|m| m.from == s.feet())
+                            .is_some_and(|m| m.kind != crate::path::MoveKind::Downward
+                                || !vertical::can_cut(s,w,m.to))
+                } else {
+                    self.nav.moves.get(self.nav.index).is_some_and(|m| {
+                        m.breaks.contains(&s.feet().down()) && w.block(s.feet().down()).is_some_and(|b| b.standable())
+                    })
+                })
         {
             self.nav.stop();
             self.nav_task = None;
@@ -1059,7 +1083,7 @@ impl Brain {
             if c.phase == "exploring"
                 && !matches!(
                     c.last.s("strategy"),
-                    Some("stone_stair" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin")
+                    Some("stone_stair" | "shaft_up" | "shaft_down" | "leave_canopy" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin")
                 )
                 // After repeated surveys from the same cell, let navigation
                 // reach a different stance before retrying the visible face.
@@ -1192,21 +1216,20 @@ impl Brain {
                 && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
                 && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
                 && !s.entities.iter().any(|e| e.is_player)
-                && let Some(action) = c.rest.tick(s, w).map(bed_supply::Step::Input)
+                && let Some(action) = c.portal_camp.tick(s, w, &c.stages[c.index])
+                    .or_else(|| c.rest.tick(s, w).map(bed_supply::Step::Input))
                     .or_else(|| c.bed_supply.tick(s, w, &c.stages[c.index], rest_enabled))
             {
-                match action {
-                    bed_supply::Step::Input(input) => {
-                        c.campaign_input = Some(input);
-                        c.phase = "resting";
-                    }
-                    bed_supply::Step::Tool(tool, args) => {
-                        let reply = self.call_inner(tool, &args, s, w);
-                        c.last = Json::obj().with("action", tool).with("reply", reply);
-                        c.phase = "preparing_bed";
-                        c.next = s.millis + 300;
-                    }
-                }
+                self.campaign_bed_step(&mut c, s, w, action);
+                None
+            } else if rest_enabled && !c.awaiting && !c.reclaim.active() && c.entry.is_none()
+                && self.combat.guard.is_none() && c.forage.prefer_wool
+                && let Some((tool, args)) = c.forage.first_bed(s, w)
+            {
+                let reply = self.call_inner(&tool, &args, s, w);
+                c.last = Json::obj().with("action",tool).with("reply",reply);
+                c.phase = "gathering_wool";
+                c.next = s.millis + 250;
                 None
             } else if !c.reclaim.active() && c.entry.is_none()
                 && self.combat.guard.is_none()
@@ -1225,6 +1248,21 @@ impl Brain {
             self.stop_all(reason);
         }
     }
+    fn campaign_bed_step(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, action: bed_supply::Step) {
+        match action {
+            bed_supply::Step::Input(input) => {
+                c.campaign_input = Some(input);
+                c.phase = "resting";
+            }
+            bed_supply::Step::Tool(tool, args) => {
+                let reply = self.call_inner(tool, &args, s, w);
+                c.last = Json::obj().with("action", tool).with("reply", reply);
+                c.phase = "preparing_bed";
+                c.next = s.millis + 300;
+            }
+        }
+    }
+
     fn cast_action(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) {
         let reply = self.call_inner(tool, args, s, w);
         c.last.set("action", tool);
@@ -1429,6 +1467,11 @@ impl Brain {
             c.awaiting = false;
             c.last = self.mission_status();
             c.steps += c.last.i("steps").unwrap_or(0) as u32;
+            if credits && c.last.s("phase") == Some("prepare_rest") {
+                c.phase = "prepare_rest";
+                c.next = s.millis;
+                return None;
+            }
             let finished = c.last.b("complete") == Some(true);
             let mut next = c.last.get("next").cloned().unwrap_or(Json::Null);
             // A dragon defeat can arrive after the child mission handed back
@@ -1496,6 +1539,14 @@ impl Brain {
                 if (boundary || reason == "needs_assistance" || s.food <= 10)
                     && (forage || credits || matches!(stage.s("goal"), Some("dragon" | "food" | "portal" | "eyes")))
                 {
+                    if credits && !forage && c.shelter && c.respawns < c.max_respawns
+                        && self.combat.guard.is_none() && c.entry.is_none() && !c.reclaim.active()
+                        && let Some(step) = c.portal_camp.begin(s, w, &stage, &next)
+                    {
+                        c.next = s.millis;
+                        self.campaign_bed_step(c, s, w, step);
+                        return None;
+                    }
                     if !forage && next.s("kind") == Some("speedcast") && s.millis >= c.cast_after {
                         next.set("allowPlace", stage.b("allowPlace").unwrap_or(credits));
                         next.set("allowBreak", stage.b("allowBreak").unwrap_or(credits));
@@ -1539,8 +1590,26 @@ impl Brain {
                         }
                         step
                     } else if next.s("kind") == Some("build_portal") {
-                        let can_light = c.speedcast.can_light(s);
-                        let build = can_light.then(|| crate::portal::next(s, w)).flatten();
+                        let can_light = c.speedcast.can_light(s) && stage.b("allowPlace") != Some(false);
+                        let known = next.get("portalFoot").is_some();
+                        let build = if known {
+                            let step = can_light.then(|| c.portal_memory.resume(s, w, &next)).flatten();
+                            if step.is_none() {
+                                // An occupied aperture or a failed approach does not
+                                // authorize a second build or an unrelated survey.
+                                self.campaign_failure(c, s, "portal_obstructed", &next);
+                                if stage.s("failurePolicy") == Some("stop") { return Some("stage_failed"); }
+                                if stage.i("retryLimit").is_some_and(|n| i64::from(c.stage_failures) > n) {
+                                    return Some("retry_limit");
+                                }
+                                if c.retries >= 12 { return Some("portal_obstructed"); }
+                                c.phase = "rechecking_portal";
+                                return None;
+                            }
+                            step
+                        } else {
+                            can_light.then(|| crate::portal::next(s, w)).flatten()
+                        };
                         if can_light && build.is_none() && c.portal_alcove.start(s, w, &stage) {
                             c.phase = "clearing_portal_roof";
                             c.last.set("strategy", "portal_headroom");
@@ -1614,6 +1683,9 @@ impl Brain {
                             Some(m)
                         } else { None };
                         let r = self.call_inner(t, &args, s, w);
+                        if t == "baritone.build" && next.s("kind") == Some("build_portal") && r.get("error").is_none() {
+                            c.portal_memory.building(&args);
+                        }
                         c.last.set("action", t);
                         if args.b("breathEscape") == Some(true) {
                             c.last.set("strategy", "breath_escape");
@@ -1711,6 +1783,7 @@ impl Brain {
         if args.get("maxSteps").is_none() {
             args.set("maxSteps", 256);
         }
+        c.portal_memory.hint(s, &mut args);
         let r = self.mission_start(&args, s, w);
         if r.get("error").is_some() {
             c.last = r;
@@ -1855,6 +1928,7 @@ impl Brain {
             {
                 c.lost_lake_kit = None;
             }
+            c.portal_camp.revived(s);
             c.death = None;
             c.next = s.millis + 1000;
             c.phase = "reassessing";
@@ -1901,6 +1975,7 @@ impl Brain {
             {
                 c.lost_lake_kit = Some(s.feet());
             }
+            c.portal_camp.death(s);
             c.reclaim.record(s, recover);
             c.death = Some((s.millis, false));
             c.phase = "awaiting_respawn";
@@ -2000,7 +2075,7 @@ impl Brain {
         // A radius-only escape can meet its target by running farther
         // down a hostile cave. Keep a checked, uphill mine exit instead.
         if c.phase == "exploring" && s.on_ground && !c.awaiting && self.mission.is_none()
-            && c.last.s("strategy") == Some("stone_stair")
+            && matches!(c.last.s("strategy"), Some("stone_stair" | "shaft_up" | "shaft_down"))
             && matches!(self.nav_task, Some(NavTask::Goto))
             && (super::prospect::cave_exposure(s,w,s.feet())
                 || self.nav.moves.iter().skip(self.nav.index).take(2)
@@ -2462,6 +2537,7 @@ impl Brain {
             })
             && nearest_tree(s, w, &ids).is_none();
         let mut surface_walk = None;
+        let mut blind_descent = false;
         let mut return_step = None;
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout")
@@ -2489,6 +2565,14 @@ impl Brain {
         if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";
+        } else if stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
+            && (next.s("kind") == Some("scout") || food_search)
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && let Some(m) = vertical::crown(s, w, allow_break)
+        {
+            goal = Goal::Block(m.to);
+            return_step = Some(m);
+            strategy = "leave_canopy";
         } else if let Some((anchor, n)) = c.stone_loop
             && n >= STONE_LOOP_LIMIT
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
@@ -2590,6 +2674,14 @@ impl Brain {
             {
                 goal = Goal::Block(p);
                 strategy = "leave_stone_stair";
+            } else if allow_break && stage.b("freshWorld") == Some(true)
+                && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits")) && c.stationary_surveys < 2
+                && (exit.is_some() || origin.y < 48 || buried(w, origin))
+                && let Some(moves) = vertical::up(s,w,exit)
+            {
+                goal = Goal::Block(moves.last().unwrap().to);
+                surface_walk = Some(moves);
+                strategy = "shaft_up";
             } else if allow_break
                 && (exit.is_some() || origin.y < 48 || buried(w, origin))
                 && let Some(m) = upwards_step(s, w, c.heading, exit)
@@ -2728,9 +2820,23 @@ impl Brain {
         {
             goal = Goal::GetTo(p);
             strategy = "approach_trunk";
-        } else if let Some((target, action)) = survey_direction(s, w, &ids, allow_break, c.heading, &c.ore_surveys) {
+        } else if let Some((target, action)) = survey_with_depth(s, w, &ids, allow_break, c.heading, &c.ore_surveys, &mut blind_descent) {
             goal = target;
             strategy = action;
+            if blind_descent && action == "stone_stair" && fresh_scout && c.stationary_surveys < 2
+                && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits"))
+                && let Goal::Block(end) = goal
+                && let Some(moves) = vertical::down(s, w, end,
+                    c.stair_exit.as_ref().filter(|(dim,_)| dim == &s.dimension).map(|(_,p)| *p), &ids)
+            {
+                c.trail.observe(s,w,true);
+                if c.stair_exit.as_ref().is_none_or(|(dim,p)| dim != &s.dimension || p.y < origin.y) {
+                    c.stair_exit = Some((s.dimension.clone(),origin));
+                }
+                goal = Goal::Block(moves.last().unwrap().to);
+                surface_walk = Some(moves);
+                strategy = "shaft_down";
+            }
         } else if allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
             && let Some(m) = gravel_bypass(s, w, &c.ore_surveys)
@@ -2896,13 +3002,15 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe")),
-                allow_place: stage.b("allowPlace").unwrap_or(false) && return_step.is_none() && !precision && !stair && !food_search,
+                allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
+                    && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe") && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing",
                 no_break: protected,
                 allow_water: false,
                 allow_parkour: false,
-                max_fall: 1,
+                max_fall: if strategy == "leave_canopy" && return_step.as_ref().is_some_and(|m|
+                    m.kind == crate::path::MoveKind::Fall) { 3 } else { 1 },
                 avoid_hostiles: true,
                 max_nodes: 8000,
                 max_fruitless_replans: 3,
@@ -2911,7 +3019,7 @@ impl Brain {
         );
         if allow_break && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
             && ids.contains(&"diamond_ore")
-            && matches!(strategy, "stone_stair" | "prospect_level" | "descend_in_segments")
+            && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "descend_in_segments")
         {
             self.nav.mark_diamond_survey();
         }
@@ -3058,21 +3166,34 @@ fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos
     // Match the builder's foundation and headroom without starting a build.
     // Only inspect dry clearings, never mine or place during relocation.
     let axes = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let mut searches = 0;
     for distance in [5, 8, 11] {
-        for j in 0..4 {
-            let (x, z) = axes[(heading as usize + j) % 4];
-            for dy in [0, 1, -1] {
-                let p = s.feet().offset(x * distance, dy, z * distance);
-                if !footing(w, p) {
-                    continue;
-                }
-                if (-1..=2).all(|side| {
-                    (1..=3).all(|ahead| {
-                        let q = p.offset(x * ahead - z * side, 0, z * ahead + x * side);
-                        footing(w, q) && (0..=5).all(|h| w.block(q.offset(0, h, 0)).is_some_and(|b| b.is_air()))
-                    })
-                }) {
-                    return Some(p);
+        for lateral in [0, 3, -3, 6, -6] {
+            for j in 0..4 {
+                let (x, z) = axes[(heading as usize + j) % 4];
+                for dy in [0, 1, -1] {
+                    let p = s.feet().offset(x * distance - z * lateral, dy, z * distance + x * lateral);
+                    if !footing(w, p) { continue; }
+                    // Check the exact asymmetric stair and lintel clearance:
+                    // the approach side needs two blocks, the top stair six.
+                    let open = (-1..=2).all(|side| {
+                        (1..=3).all(|ahead| {
+                            let q = p.offset(x * ahead - z * side, 0, z * ahead + x * side);
+                            let height = match ahead {
+                                1 => 2,
+                                2 => 5,
+                                _ => [4,5,6,3][(side+1) as usize],
+                            };
+                            w.block(q.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
+                                && b.fluid == crate::blocks::Fluid::None)
+                                && (0..height).all(|h| w.block(q.offset(0, h, 0)).is_some_and(|b| b.is_air()))
+                        })
+                    });
+                    if open {
+                        searches += 1;
+                        if dry_route(w, s.feet(), p) { return Some(p); }
+                        if searches >= 5 { return None; }
+                    }
                 }
             }
         }
@@ -3653,6 +3774,7 @@ fn resource_direction(s: &Snapshot, w: &dyn BlockView, ids: &[&str], dig: bool, 
     survey_direction(s,w,ids,dig,heading,&[])
 }
 
+#[cfg(test)]
 fn survey_direction(
     s: &Snapshot,
     w: &dyn BlockView,
@@ -3661,7 +3783,19 @@ fn survey_direction(
     heading: u32,
     recent: &[BlockPos],
 ) -> Option<(Goal, &'static str)> {
-    if let Some(route) = super::prospect::unvisited_route(s, w, ids, dig, heading, recent) {
+    survey_with_depth(s,w,ids,dig,heading,recent,&mut false)
+}
+
+fn survey_with_depth(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ids: &[&str],
+    dig: bool,
+    heading: u32,
+    recent: &[BlockPos],
+    blind_descent: &mut bool,
+) -> Option<(Goal, &'static str)> {
+    if let Some(route) = super::prospect::survey(s, w, ids, dig, heading, recent, blind_descent) {
         return Some(route);
     }
     let diamond = ids
@@ -5918,7 +6052,9 @@ mod tests {
         let mut sim = Sim::new(w, Vec3::new(804.489, 82., 799.637));
         for (i, damage) in [128, 128, 128, 130, 128, 57].into_iter().enumerate() {
             sim.give(i, if i == 5 { "wooden_pickaxe" } else { "stone_pickaxe" }, 1);
-            sim.inventory[i].as_mut().unwrap().damage = damage;
+            let pick = sim.inventory[i].as_mut().unwrap();
+            pick.damage = damage;
+            pick.plain_tool = false; // Protected tools cannot fund the hand-dug escape.
         }
         sim.selected = 5;
         sim.give(6, "cobblestone", 64);
@@ -6368,6 +6504,35 @@ mod tests {
             b.campaign_tick(&s, &w);
             assert_eq!(b.campaign.as_ref().unwrap().boat_probe, if exact { 0 } else { 53 });
             assert!(b.nav_task.is_some());
+        }
+    }
+
+    #[test]
+    fn credits_can_use_a_verified_shaft_only_with_permission_to_rebuild() {
+        for allow in [None,Some(true),Some(false)] {
+            let (mut b,mut s,mut w) = fixture();
+            s.inventory[0] = Some(Item::new("iron_pickaxe",1));
+            s.inventory[1] = Some(Item::new("cobblestone",24));
+            let mut stage = goal("credits").with("freshWorld",true);
+            if let Some(v) = allow {stage.set("allowPlace",v);}
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let next = Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]);
+            b.scout(&mut c,&s,&w,&stage,&next);
+            if allow == Some(false) {
+                assert_eq!(c.last.s("strategy"),Some("stone_stair"));
+                continue;
+            }
+            assert_eq!(c.last.s("strategy"),Some("shaft_down"),"{}",c.last);
+            assert!(b.nav.moves.iter().all(|m|m.kind==crate::path::MoveKind::Downward));
+            c.next = 500;
+            b.campaign = Some(c);
+            b.campaign_tick(&s,&w);
+            assert!(b.nav_task.is_some());
+            w.set(s.feet().down().down(),"lava");
+            b.campaign_tick(&s,&w);
+            assert!(b.nav_task.is_none());
         }
     }
 

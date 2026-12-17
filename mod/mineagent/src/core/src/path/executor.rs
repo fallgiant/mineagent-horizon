@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_pinned_return_cut_spends_plain_cheap_retired_picks() {
+    fn pinned_return_fallback_excludes_iron_and_custom_picks() {
         let mut sim=Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
         for (slot,id,left) in [(2,"iron_pickaxe",3),(8,"wooden_pickaxe",2),(14,"stone_pickaxe",3)] {
             sim.give(slot,id,1);
@@ -855,7 +855,7 @@ mod tests {
         nav.start(Goal::Block(to),NavSettings::default());
         nav.moves=vec![Move{from:f,to,kind:MoveKind::Ascend,breaks:vec![p],place:None,cost:1.,sprint:false}];
         let rock=crate::blocks::classify("stone");
-        assert_eq!(inventory::best_tool_for(&s,&rock),None);
+        assert_eq!(inventory::best_tool_for(&s,&rock),Some(2));
         assert_eq!(nav.last_return_pick(&s,p,&rock),None);
         nav.mark_return_cut();
         assert_eq!(nav.last_return_pick(&s,p,&rock),Some(14));

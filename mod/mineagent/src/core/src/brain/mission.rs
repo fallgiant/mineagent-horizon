@@ -1358,7 +1358,11 @@ mod tests {
             b.mission_tick(&sim.snapshot(), &sim.world);
             assert!(matches!(&b.nav_task,Some(NavTask::Mine { target: Some(t), .. }) if *t==p));
             let pick = sim.inventory[0].as_mut().unwrap();
-            pick.damage = pick.max_damage - 3;
+            pick.damage = pick.max_damage - 1;
+            sim.tick += 1;
+            b.mission_tick(&sim.snapshot(), &sim.world);
+            assert!(matches!(&b.nav_task,Some(NavTask::Mine { target: Some(t), .. }) if *t==p));
+            sim.inventory[0] = None;
             sim.tick += 1; // The normal mission poll isn't due yet.
             let s = sim.snapshot();
             b.mission_tick(&s, &sim.world);

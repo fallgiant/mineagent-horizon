@@ -221,6 +221,9 @@ struct State {
     info_cache: RefCell<HashMap<BlockState, BlockInfo>>,
     /// Keys the mod holds down (released when the brain goes idle).
     held: HashMap<&'static str, bool>,
+    // Last tick and lifetime high-water marks for each client-thread phase.
+    tick_us: [u64; 3],
+    peak_us: [u64; 3],
     last_controls: String,
     use_clicks: u64,
     click_ys: Vec<f64>,
@@ -358,6 +361,8 @@ impl State {
             pending: HashMap::new(),
             info_cache: RefCell::new(HashMap::new()),
             held: HashMap::new(),
+            tick_us: [0; 3],
+            peak_us: [0; 3],
             last_controls: String::new(),
             use_clicks: 0,
             click_ys: Vec::new(),
@@ -1198,8 +1203,10 @@ impl Hooks for Mod {
         // socket's keys alike; drain the mapping's clicks so none pile up.
         while host.consume_click(MOD_ID, OVERLAY_KEY) {}
         self.with_state(|st| {
+            let tick_start = Instant::now();
             let prior_epoch = st.recipe_epoch;
             let s = snapshot(st, host);
+            let snapshot_us = tick_start.elapsed().as_micros() as u64;
             if let Ok(mut o) = self.overlay.lock() {
                 if o.enabled {
                     let (title, strokes) = st.brain.visual_plan(&s);
@@ -1217,6 +1224,7 @@ impl Hooks for Mod {
             }
             // Chat lines first (they may start or stop work), then tool calls, then the tick.
             let level = host.local_player().and_then(|p| p.level(host));
+            let brain_us;
             let controls = {
                 let world = HostWorld { host, level, cache: &st.info_cache };
                 for line in s.chat.clone() {
@@ -1251,6 +1259,8 @@ impl Hooks for Mod {
                         }
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
                         r.set("adapter", Json::obj().with("held", held.join(","))
+                            .with("snapshotUs", st.tick_us[0]).with("brainUs", st.tick_us[1]).with("tickUs", st.tick_us[2])
+                            .with("peakSnapshotUs", st.peak_us[0]).with("peakBrainUs", st.peak_us[1]).with("peakTickUs", st.peak_us[2])
                             .with("vehicleObserved", s.vehicle_observed).with("vehicle", s.vehicle.clone())
                             .with("vehicleId", s.vehicle_id).with("vehicleYaw", s.vehicle_yaw)
                             .with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
@@ -1273,7 +1283,11 @@ impl Hooks for Mod {
                     st.pending.clear();
                     return;
                 }
-                st.brain.tick(&s, &world)
+                let started = Instant::now();
+                let controls = mineagent_core::path::with_tick_budget(Duration::from_millis(6),
+                    || st.brain.tick(&s, &world));
+                brain_us = started.elapsed().as_micros() as u64;
+                controls
             };
             if st.brain.goals_dirty {
                 st.brain.goals_dirty = false;
@@ -1293,6 +1307,10 @@ impl Hooks for Mod {
                     }
                 }
                 apply(st, host, &controls, &s);
+            }
+            st.tick_us = [snapshot_us, brain_us, tick_start.elapsed().as_micros() as u64];
+            for (peak, current) in st.peak_us.iter_mut().zip(st.tick_us) {
+                *peak = (*peak).max(current);
             }
             st.last = Some(s);
         });
