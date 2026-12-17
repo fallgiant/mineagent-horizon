@@ -331,6 +331,16 @@ fn clear_throw(w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
     })
 }
 
+// Horizon throws toward the player's position plus one Y. At pickup
+// delay expiry the merchant also checks an axis-aligned box. A short
+// diagonal therefore gives the merchant more opportunity to take back a
+// throw than a clear, similarly sized axial toss. Compare the dominant
+// component of the normalized throw vector; do not predict a receipt.
+fn throw_separation(at: Vec3, merchant: Vec3) -> f64 {
+    let d = at.sub(merchant);
+    d.x.abs().max(d.z.abs()) / (1. + d.x * d.x + d.z * d.z).sqrt()
+}
+
 // A walking piglin can push us onto the lip while admiring the ingot.
 // Back off before paying, never after sending an unconfirmed interaction.
 fn spacing(s: &Snapshot, w: &dyn BlockView, merchant: Vec3) -> Option<BlockPos> {
@@ -356,8 +366,9 @@ fn spacing(s: &Snapshot, w: &dyn BlockView, merchant: Vec3) -> Option<BlockPos> 
         })
         .min_by(|a, b| {
             let cost = |p: BlockPos| {
-                (p.bottom_center().distance(merchant) - 2.).abs()
-                    + p.dist_sqr(s.feet()) as f64 * 0.08
+                let at = p.bottom_center();
+                (at.distance(merchant) - 2.35).abs() * 0.35 + p.dist_sqr(s.feet()) as f64 * 0.08
+                    - throw_separation(at, merchant) * 3.
             };
             cost(*a).total_cmp(&cost(*b))
         })
@@ -614,6 +625,19 @@ impl Session {
             }
             self.moves += 1;
             return Some(walk(p));
+        }
+        // At most one optional correction after walking into range.
+        // Keep the original stance when the new throw is not clearly better.
+        let gap = throw_separation(s.pos, e.pos);
+        if self.moves < 2
+            && gap < 0.76
+            && s.pos.distance(e.pos) >= 1.25
+            && let Some(at) = spacing(s, w, e.pos)
+            && throw_separation(at.bottom_center(), e.pos) >= gap + 0.12
+            && at.bottom_center().distance(e.pos) <= reach - 0.1
+        {
+            self.moves = 2;
+            return Some(walk(at));
         }
         if s.vel.horizontal_length() > 0.07 {
             return Some(observe());
@@ -970,6 +994,26 @@ mod tests {
         assert_eq!(args.b("allowPlace"), Some(false));
         w.set(BlockPos::new(-2, 63, 0), "lava");
         assert!(spacing(&s, &w, s.entities[0].pos).is_none());
+    }
+
+    #[test]
+    fn step_out_of_short_diagonal_throw_once_before_paying() {
+        let (mut s, w, p) = scene();
+        s.pos = Vec3::new(3.5, 64., 4.5);
+        let merchant = Vec3::new(2.4, 64., 5.9);
+        s.entities[0].pos = merchant;
+        let mut b = Barter::default();
+        let (tool, args) = b.next(&s, &w, &p).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        let at = BlockPos::new(args.i("x").unwrap() as i32, 64, args.i("z").unwrap() as i32);
+        assert!(
+            throw_separation(at.bottom_center(), merchant)
+                >= throw_separation(s.pos, merchant) + 0.12
+        );
+        assert!(lane(&s, &w, at.bottom_center()));
+        assert!(clear_throw(&w, at.bottom_center(), merchant));
+        s.pos = at.bottom_center();
+        assert_eq!(b.next(&s, &w, &p).unwrap().0, "player.interact_crosshair");
     }
 
     #[test]
