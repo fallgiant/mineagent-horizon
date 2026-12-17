@@ -209,7 +209,7 @@ fn tool_for(id: &str) -> Tool {
         Tool::Hoe
     } else if id == "cobweb" || id.ends_with("_wool") {
         Tool::Shears
-    } else if hardness(id).unwrap_or(0.0) >= 0.8 || id.contains("stone") || id.ends_with("_ore") {
+    } else if id == "netherrack" || hardness(id).unwrap_or(0.0) >= 0.8 || id.contains("stone") || id.ends_with("_ore") {
         Tool::Pickaxe
     } else {
         Tool::Any
@@ -332,6 +332,17 @@ mod tests {
         assert!(!classify("minecraft:bedrock").breakable());
         assert!(classify("minecraft:magma_block").unsafe_floor);
         assert!(classify("minecraft:gravel").falls);
+    }
+    #[test]
+    fn low_hardness_netherrack_still_requires_a_pick() {
+        let b = classify("minecraft:netherrack");
+        assert_eq!(b.tool, Tool::Pickaxe);
+        assert_eq!(break_ticks(&b, "minecraft:diamond_pickaxe"), Some(2.));
+        assert_eq!(break_ticks(&b, "minecraft:air"), Some(40.));
+        let mut s = crate::snapshot::Snapshot::default();
+        s.inventory = vec![Some(crate::snapshot::Item::new("cobblestone", 1)),
+            Some(crate::snapshot::Item::new("diamond_pickaxe", 1))];
+        assert_eq!(crate::inventory::best_tool_for(&s, &b), Some(1));
     }
     #[test]
     fn break_time_prefers_tools() {
