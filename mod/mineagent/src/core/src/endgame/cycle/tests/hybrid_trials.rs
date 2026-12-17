@@ -205,3 +205,115 @@ fn attempts_are_distinct_and_capped_even_on_repeated_interruptions() {
     assert_eq!(c.hybrid.report().i("attempts"), Some(3));
     assert_eq!(c.hybrid.report().i("releaseRequests"), Some(0));
 }
+
+#[test]
+fn late_first_approach_requires_a_live_route_and_never_delays_fallback() {
+    for fresh in [false, true] {
+        let (mut c, mut s, mut w, mut stage) = late();
+        if fresh {
+            s.fleet_lab = false;
+            stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        }
+        // Cold iron trial timing. First landing approach was not observed
+        // until after the ordinary crystal strategy had already taken over.
+        c.arrived = Some(1094);
+        s.tick = 5899;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.late_watch.is_some() && !c.staging(&s) && !c.done);
+        assert!(!c.hybrid.drawing() && c.approach(&s, &w).is_none());
+
+        s.tick = 6880;
+        s.dragon_phase = Some(2);
+        s.pos = Vec3::new(-16.5, 62., -35.5);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.approach(&s, &w).is_none() && !c.staging(&s));
+        s.pos = Vec3::new(9.5, 64., 0.5);
+        w.set(BlockPos::new(3, 64, 0), "end_stone");
+        assert!(c.approach(&s, &w).is_none() && !c.staging(&s));
+        w.set(BlockPos::new(3, 64, 0), "bedrock");
+        s.tick = 6960;
+        assert!(c.approach(&s, &w).is_none(), "no stale authorization");
+        s.using_item = true;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.approach(&s, &w).is_none(), "leave an existing draw alone");
+        s.tick += 1;
+        s.using_item = false;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(!c.staging(&s));
+        let (tool, args) = c.approach(&s, &w).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert!(c.late_started && c.late_watch.is_none() && c.staging(&s));
+        assert_eq!(c.start, Some(s.tick));
+        assert_eq!((c.uses, c.placed, c.walks), (0, 0, 1));
+    }
+}
+
+#[test]
+fn passive_watch_cannot_reopen_an_attempt_or_claim_a_later_perch() {
+    for veto in [
+        "expired",
+        "descent",
+        "perch",
+        "other_boss",
+        "lost_permission",
+        "attempt",
+        "untracked",
+        "unfunded",
+    ] {
+        let (mut c, mut s, w, mut stage) = late();
+        s.tick = 4901;
+        match veto {
+            "attempt" => c.walks = 1,
+            "untracked" => s.dragon_phase = None,
+            "unfunded" => s.inventory[7] = None,
+            _ => {}
+        }
+        assert!(c.tick(&s, &w, &stage).is_none());
+        s.tick += 1;
+        match veto {
+            "expired" => s.tick = 7301,
+            "descent" => s.dragon_phase = Some(3),
+            "perch" => s.dragon_phase = Some(6),
+            "other_boss" => {
+                s.entities[0].id += 100;
+                s.entities[1].id += 100;
+            }
+            "lost_permission" => stage = stage.with("allowPlace", false),
+            _ => {}
+        }
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.done && c.late_watch.is_none(), "{veto}");
+        s.dragon_phase = Some(2);
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(c.approach(&s, &w).is_none() && !c.staging(&s));
+    }
+}
+
+#[test]
+fn late_iron_opportunity_still_requires_pillar_cover() {
+    let (mut c, mut s, _, stage) = late();
+    let w = podium();
+    for (i, part) in ["boots", "leggings", "chestplate", "helmet"]
+        .iter()
+        .enumerate()
+    {
+        s.inventory[36 + i] = Some(Item::new(&format!("iron_{part}"), 1));
+    }
+    s.pos = Vec3::new(1.5, 62., 0.5);
+    s.tick = 4901;
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(c.late_watch.is_some() && !c.staging(&s));
+    s.tick += 980;
+    s.dragon_phase = Some(2);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(c.approach(&s, &w).is_some());
+    assert!(c.site.unwrap().corner() && c.late_started);
+}

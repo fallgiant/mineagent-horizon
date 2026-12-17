@@ -438,6 +438,9 @@ pub(super) struct Cycle {
     staging_since: Option<u64>,
     arrived: Option<u64>,
     extended: bool,
+    // Arrival tick deadline and observed head ID. This never holds controls.
+    late_watch: Option<(u64, i32)>,
+    late_started: bool,
     start: Option<u64>,
     descent: Option<u64>,
     perched: bool,
@@ -480,6 +483,8 @@ impl Cycle {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
             .with("terminal", self.done)
+            .with("lateWatch", self.late_watch.is_some())
+            .with("lateApproach", self.late_started)
             .with("perchSeen", self.perched)
             .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
@@ -517,6 +522,7 @@ impl Cycle {
 
     fn stop(&mut self, reason: &'static str) {
         self.done = true;
+        self.late_watch = None;
         self.status = Some(reason);
         self.armed = None;
         self.failures += 1;
@@ -554,6 +560,13 @@ impl Cycle {
         }
         if !solo(s, self.lab) {
             self.stop("lost_session");
+            return;
+        }
+        if let Some((until, boss)) = self.late_watch
+            && (s.tick > until || matches!(s.dragon_phase, Some(3..=7 | 9))
+                || parts(s).is_some_and(|(h, _)| h.id != boss))
+        {
+            self.stop("landing_timeout");
             return;
         }
         if let Some(frame) = Scan::read(s) {
@@ -893,7 +906,7 @@ impl Cycle {
     // after a completed path. Leave time for a natural landing even with
     // crystals intact, but never hold normal combat hostage to bad luck.
     pub(super) fn staging(&self, s: &Snapshot) -> bool {
-        !self.done
+        !self.done && self.late_watch.is_none()
             && (self.waiting || self.within_window(s, s.tick))
             && self.armed.is_some_and(|t| s.tick.saturating_sub(t) < 16)
             && solo(s, self.lab)
@@ -904,6 +917,13 @@ impl Cycle {
 
     fn can_approach(&self, s: &Snapshot) -> bool {
         !self.done
+            && self.late_watch.is_none_or(|(until, boss)| {
+                s.tick <= until && self.armed == Some(s.tick) && s.dragon_phase == Some(2)
+                    && !self.perched && self.descent.is_none() && self.start.is_none()
+                    && self.uses == 0 && self.placed == 0 && self.site.is_none()
+                    && s.health >= 17. && s.food >= 16 && s.damage_taken == 0. && s.hurt_time == 0
+                    && parts(s).is_some_and(|(h,n)| h.id == boss && h.health == n.health)
+            })
             && self.within_window(s, s.tick)
             && !self.lift.active()
             && (!self.lift.lost_cap() || s.health >= 16. && s.hurt_time == 0 && s.damage_taken == 0.)
@@ -992,6 +1012,13 @@ impl Cycle {
             self.status = Some("no_covered_route");
             return None;
         };
+        // Accept only a fresh verified route in the normal arena planner.
+        // No cancellation of existing combat, no waiting for an unavailable
+        // route and no restoration of an already attempted bed window.
+        if self.late_watch.take().is_some() {
+            self.start = Some(s.tick);
+            self.late_started = true;
+        }
         self.site = Some(site);
         if tool == "baritone.goto" {
             self.walks += 1;
@@ -1179,9 +1206,9 @@ impl Cycle {
             || stage.b("endBeds") == Some(false)
             || !(supplied || stage.b("freshWorld") == Some(true))
             || !solo(s, supplied)
-            || self.start.is_some() && self.lab != supplied
+            || (self.start.is_some() || self.late_watch.is_some()) && self.lab != supplied
         {
-            if self.start.is_some() {
+            if self.start.is_some() || self.late_watch.is_some() {
                 self.stop("permission_lost");
             }
             return self.hybrid.cancel(s);
@@ -1281,6 +1308,26 @@ impl Cycle {
                 self.extended = s.health >= 17. && s.food >= 17 && beds >= 5 && meals >= 4;
             }
             if waited > if self.extended { 4800 } else { 2400 } {
+                // The supplied cold iron trial saw its first approach 49s
+                // after normal fallback began. Release all staging on time.
+                // While conventional combat runs, allow the normal arena
+                // poll to see one still-unattempted landing for up to 120s.
+                if self.late_watch.is_none() && self.extended && waited <= 7200
+                    && self.descent.is_none() && !self.perched && self.site.is_none()
+                    && self.uses == 0 && self.placed == 0 && self.walks == 0
+                    && matches!(s.dragon_phase, Some(0 | 1))
+                    && let Some((h,n)) = parts(s) && h.health == n.health
+                    && let Some(at) = self.arrived
+                {
+                    self.late_watch = Some((at.saturating_add(7200), h.id));
+                }
+                if let Some((until, _)) = self.late_watch
+                    && s.tick <= until && !self.perched && self.descent.is_none()
+                {
+                    self.status = Some("landing_timeout");
+                    if s.dragon_phase == Some(2) { self.armed = Some(s.tick); }
+                    return None;
+                }
                 self.stop("landing_timeout");
                 return None;
             }
