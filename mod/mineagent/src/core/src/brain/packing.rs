@@ -119,11 +119,14 @@ fn early_room(args: &Json, s: &Snapshot) -> bool {
 }
 
 fn solo_surface(args: &Json, s: &Snapshot) -> bool {
+    matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") && solo_run(args, s)
+}
+
+fn solo_run(args: &Json, s: &Snapshot) -> bool {
     args.b("creditsRun") == Some(true)
         && args.b("freshWorld") == Some(true)
         && s.in_world && s.integrated && s.health >= 16. && s.food >= 16
         && s.pos.is_finite() && !s.gliding && s.vehicle.is_none()
-        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
         && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
 }
@@ -257,20 +260,36 @@ impl Packing {
         {
             return None;
         }
-        let slot = (9..36).find(|&slot| s.item(slot).is_some_and(|it| {
-            regular(it) && it.count == 64
-                && matches!(it.short(), "cobblestone" | "cobbled_deepslate" | "andesite" | "granite" | "diorite")
-                && s.inventory.iter().take(36).flatten()
-                    .filter(|other| regular(other) && other.id == it.id)
-                    .map(|other| other.count).sum::<u32>() >= 256
-        }))?;
+        // A long descent can leave three full stacks plus a tiny fourth
+        // stack of each stone. In the Nether, keep one slot each for
+        // nuggets, the ingot output and the first rod. Prefer the smallest
+        // surplus and never combine materials to justify a discard.
+        let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+            && solo_run(args, s) && s.vehicle_id.is_none() && !s.eye_in_water
+            && !s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit));
+        let slot = (9..36).filter_map(|slot| {
+            let it = s.item(slot)?;
+            if !regular(it) || !matches!(it.short(),
+                "cobblestone" | "cobbled_deepslate" | "andesite" | "granite" | "diorite")
+            {
+                return None;
+            }
+            let matching = s.inventory.iter().take(36).flatten()
+                .filter(|other| regular(other) && other.id == it.id);
+            let surplus = if it.count == 64 {
+                matching.map(|other| other.count).sum::<u32>() >= 256
+            } else {
+                nether && matching.filter(|other| other.count == 64).take(3).count() == 3
+            };
+            surplus.then_some((it.count, slot))
+        }).min()?.1;
         // A refused click or an immediate pickup leaves the quantity
         // unchanged. Don't keep dropping into the same wall. Apply the
         // same guard to healthy solo credits runs down to the last slot.
         // Emergency food packing retains its original stricter slot gate.
-        if (free > 2 || early_room(args, s))
-            && self.last_spoil.as_ref().is_some_and(|(id,before,at)|
-            s.count(id).saturating_add(64) > *before && at.dist_sqr(s.feet()) < 36)
+        if (free > 2 || early_room(args, s) || nether)
+            && self.last_spoil.as_ref().is_some_and(|(id,expected,at)|
+            s.count(id) > *expected && at.dist_sqr(s.feet()) < 36)
         {
             return None;
         }
@@ -279,9 +298,9 @@ impl Packing {
 
     fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         let slot = self.spoil_candidate(args, s, free)?;
-        let id = &s.item(slot)?.id;
+        let item = s.item(slot)?;
         self.aiming = None;
-        self.last_spoil = Some((id.clone(), s.count(id), s.feet()));
+        self.last_spoil = Some((item.id.clone(), s.count(&item.id).saturating_sub(item.count), s.feet()));
         self.discard_after = s.millis.saturating_add(5000);
         Some(slot)
     }
@@ -366,12 +385,20 @@ impl Brain {
                 }
             }
         }
+        if free <= 2 && matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
+            && (!w.block(s.feet()).is_some_and(|b| b.is_air())
+                || !w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
+                    && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+        {
+            return false;
+        }
         let Some(index) = self.packing.spoil(args, s, free) else {
             return false;
         };
         self.pending_inventory.push_back(InvOp::Throw { index, all: true });
+        let item = s.item(index).unwrap();
         self.event("packing_discard_requested", Json::obj()
-            .with("item", s.item(index).unwrap().id.as_str()).with("slot", index).with("count", 64));
+            .with("item", item.id.as_str()).with("slot", index).with("count", item.count));
         true
     }
 
@@ -489,6 +516,80 @@ mod tests {
         let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
             .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
         (s,args)
+    }
+
+    fn nether_load() -> (Snapshot, Json) {
+        let (mut s, args) = credits_spoil();
+        s.dimension = "minecraft:the_nether".into();
+        for (slot, id) in [(0,"diamond_pickaxe"), (1,"stone_axe"), (2,"cooked_mutton"),
+                           (3,"flint_and_steel"), (4,"crafting_table"), (5,"furnace"),
+                           (6,"water_bucket"), (7,"bucket"), (8,"oak_log"),
+                           (36,"iron_boots"), (37,"iron_leggings"), (38,"iron_chestplate"),
+                           (39,"iron_helmet"), (OFFHAND,"shield")] {
+            s.inventory[slot] = Some(Item::new(id,1));
+        }
+        s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+        s.inventory[12] = Some(Item::new("cobblestone",7));
+        s.inventory[13..16].fill(Some(Item::new("cobbled_deepslate",64)));
+        s.inventory[16] = Some(Item::new("cobbled_deepslate",1));
+        s.inventory[32..35].fill(Some(Item::new("iron_pickaxe",1)));
+        (s,args)
+    }
+
+    #[test]
+    fn crowded_nether_arrival_can_keep_nuggets_ingots_and_a_rod_after_the_descent() {
+        let (mut s,args) = nether_load();
+        let mut b = Brain::new("test","epoch".into());
+        let w = GridWorld::flat();
+        assert_eq!(s.inventory[..36].iter().filter(|i|i.is_none()).count(), 1);
+        // A single drop already blocks both the first ingot and blaze rod.
+        s.inventory[35] = Some(Item::new("gold_nugget", 12));
+        assert!(!crate::workshop::can_accept(&s, &Item::new("gold_ingot",1)));
+        for (index, count, output) in [(16,1,"gold_ingot"), (12,7,"blaze_rod")] {
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index,all:true}));
+            assert!(b.events.events.iter().any(|e|e.kind=="packing_discard_requested"
+                && e.data.i("slot")==Some(index as i64) && e.data.i("count")==Some(count)));
+            s.millis += 5100;
+            // A bounced stack must not prompt another throw in the same spot.
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.inventory[index] = None;
+            assert!(crate::workshop::can_accept(&s,&Item::new(output,1)));
+            s.inventory[index] = Some(Item::new(output,1));
+        }
+        assert_eq!(s.count("cobblestone"),192);
+        assert_eq!(s.count("cobbled_deepslate"),192);
+        assert!(!b.pack_supplies(&args,&s,&w));
+        assert!(b.pending_inventory.is_empty());
+    }
+
+    #[test]
+    fn nether_partial_stack_requires_solo_consent_dry_footing_and_three_identical_stacks() {
+        let (mut s,args) = nether_load();
+        let mut b = Brain::new("test","epoch".into());
+        let mut w = GridWorld::flat();
+        for flag in ["discardSurplus", "creditsRun", "freshWorld", "pinnedGather"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false),&s,&w));
+        }
+        s.players.push(("other".into(),"visitor".into()));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.players.clear();
+        s.food = 15;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.food = 20;
+        w.set(s.feet(), "nether_portal");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet(), "air");
+        w.set(s.feet().down(), "magma_block");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet().down(), "stone");
+        s.dimension = "minecraft:overworld".into();
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory[9] = Some(Item::new("andesite",64));
+        s.inventory[13] = Some(Item::new("granite",64));
+        assert!(!b.pack_supplies(&args,&s,&w));
+        assert!(b.pending_inventory.is_empty());
     }
 
     #[test]
