@@ -1,0 +1,123 @@
+use super::*;
+
+// One seated blast is enough for the boss to take off before another use.
+fn takeoff() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut s, mut w, stage) = fixture();
+    let mut c = place(&mut s, &mut w, &stage);
+    s.dragon_phase = Some(6);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    let site = c.site.unwrap();
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    for e in &mut s.entities {
+        e.health = Some(149.63284);
+    }
+    s.tick += 2;
+    c.observe(&s, &w);
+    s.dragon_phase = Some(4);
+    s.tick += 7;
+    c.observe(&s, &w);
+    assert!(c.done && c.confirmed == 1 && c.first == 1);
+    assert_eq!(c.status, Some("window_closed"));
+    s.selected = 1;
+    s.crosshair = Some(Crosshair::Block {
+        pos: site.foot.down(),
+        face: interact::UP,
+    });
+    (c, s, w, stage)
+}
+
+#[test]
+fn later_ground_attack_keeps_the_original_first_cycle_result() {
+    let (mut c, mut s, mut w, stage) = takeoff();
+    let first = c.report();
+    s.tick += 15;
+    s.dragon_phase = Some(0);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(!c.staging(&s));
+    s.tick += 200;
+    s.dragon_phase = Some(3);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert!(c.staging(&s));
+    assert!(c.approach(&s, &w).is_some());
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    let site = c.site.unwrap();
+    w.set(site.foot, "red_bed[facing=east,part=foot,occupied=false]");
+    w.set(site.head, "red_bed[facing=east,part=head,occupied=false]");
+    s.inventory[1] = None;
+    s.crosshair = Some(Crosshair::Block {
+        pos: site.foot,
+        face: [-1, 0, 0],
+    });
+    s.tick += 1;
+    c.observe(&s, &w);
+    s.tick += 3;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    s.tick += 1;
+    for e in &mut s.entities {
+        e.health = Some(110.);
+    }
+    c.observe(&s, &w);
+    let result = c.report();
+    let later = result.get("laterPerch").unwrap();
+    assert_eq!(later.i("priorUses"), Some(1));
+    assert_eq!(later.i("confirmed"), Some(1));
+    assert_eq!(result, first.with("laterPerch", later.clone()));
+}
+
+#[test]
+fn later_beds_require_an_independent_landing_and_a_safe_covered_route() {
+    for veto in [
+        "no_orbit",
+        "crystal",
+        "new_boss",
+        "no_cover",
+        "bad_receipt",
+        "permissions",
+        "injured",
+        "budget",
+        "cloud",
+    ] {
+        let (mut c, mut s, mut w, mut stage) = takeoff();
+        s.tick += 40;
+        if veto != "no_orbit" {
+            s.dragon_phase = Some(1);
+            c.observe(&s, &w);
+        }
+        s.tick += 50;
+        s.dragon_phase = Some(2);
+        match veto {
+            "crystal" | "cloud" => s.entities.push(EntityInfo {
+                id: 500,
+                kind: if veto == "cloud" {
+                    "minecraft:area_effect_cloud".into()
+                } else {
+                    "minecraft:end_crystal".into()
+                },
+                alive: true,
+                pos: s.pos,
+                ..Default::default()
+            }),
+            "new_boss" => {
+                for e in &mut s.entities {
+                    e.id += 10;
+                }
+            }
+            "no_cover" => w.set(BlockPos::new(0, 64, 0), "air"),
+            "bad_receipt" => c.confirmed = 0,
+            "permissions" => stage.set("endBeds", false),
+            "injured" => s.health = 12.,
+            "budget" => c.repeat.spent = 7,
+            _ => {}
+        }
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none(), "{veto}");
+        assert!(c.done && !c.staging(&s), "{veto}");
+        assert!(c.report().get("laterPerch").is_none(), "{veto}");
+    }
+}

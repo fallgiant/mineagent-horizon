@@ -1,7 +1,8 @@
-//! One bounded window at the sealed End podium. No guessed beds, phase
+//! One scored window at the sealed End podium. No guessed beds, phase
 //! timers or scripted hits: every click still goes through the client pick.
 mod elevated;
 mod hybrid;
+mod repeat;
 
 use super::*;
 use crate::{
@@ -441,6 +442,7 @@ struct Placed {
 #[derive(Default)]
 pub(super) struct Cycle {
     lab: bool,
+    repeat: repeat::Recovery,
     lift: elevated::Lift,
     hybrid: hybrid::Hybrid,
     armed: Option<u64>,
@@ -494,6 +496,10 @@ pub(super) struct Cycle {
 
 impl Cycle {
     pub(super) fn report(&self) -> Json {
+        self.repeat.report(self.window_report())
+    }
+
+    fn window_report(&self) -> Json {
         Json::obj()
             .with("status", self.status.unwrap_or("idle"))
             .with("terminal", self.done)
@@ -569,7 +575,11 @@ impl Cycle {
     }
 
     pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
-        if self.done || self.staging_since.is_none() {
+        if self.done {
+            self.record_orbit(s);
+            return;
+        }
+        if self.staging_since.is_none() {
             return;
         }
         if !solo(s, self.lab) {
@@ -738,7 +748,7 @@ impl Cycle {
         let mirrored =
             site.corner() && spent.corner() && spent.stand == site.stand && spent.foot != site.foot;
         if age > if mirrored { 52 } else { 36 }
-            || self.uses >= 8
+            || self.uses + self.repeat.spent >= 8
             || self.confirmed != self.uses
             || (spent.foot != site.foot && !mirrored)
             || self.placing.is_some()
@@ -1234,9 +1244,6 @@ impl Cycle {
         stage: &Json,
     ) -> Option<Controls> {
         self.armed = None;
-        if self.done {
-            return self.hybrid.cancel(s);
-        }
         let credits = stage.s("goal") == Some("credits");
         let supplied = stage.b("suppliedBedCycle") == Some(true);
         if !matches!(stage.s("goal"), Some("credits" | "dragon"))
@@ -1246,10 +1253,19 @@ impl Cycle {
             || !solo(s, supplied)
             || (self.start.is_some() || self.late_watch.is_some()) && self.lab != supplied
         {
-            if self.start.is_some() || self.late_watch.is_some() {
+            if self.done {
+                self.repeat.disabled = true;
+            } else if self.start.is_some() || self.late_watch.is_some() {
                 self.stop("permission_lost");
             }
             return self.hybrid.cancel(s);
+        }
+        if self.done && !self.try_repeat(s, w) {
+            return self.hybrid.cancel(s);
+        }
+        if self.repeat_lost(s) {
+            self.stop("later_approach_lost");
+            return None;
         }
         self.lab = supplied;
         // A live draw owns only the next input frame. Never wait out an
@@ -1267,7 +1283,7 @@ impl Cycle {
         if self.waiting {
             return Some(hold());
         }
-        if self.placing.is_none() && (bed(s).is_none() || self.uses >= 8) {
+        if self.placing.is_none() && (bed(s).is_none() || self.uses + self.repeat.spent >= 8) {
             if self.uses > 0 {
                 self.done = true;
                 self.status = Some("exhausted");
@@ -1284,7 +1300,7 @@ impl Cycle {
         // dragon. Try that route in an equipped fresh solo credits campaign.
         // Keep permission through the verified support and inventory losses,
         // but never grant a lab option to a fresh world or another goal.
-        let elevated = if supplied {
+        let elevated = self.repeat.spent == 0 && if supplied {
             stage.b("suppliedElevatedCycle") == Some(true)
         } else {
             credits && stage.b("freshWorld") == Some(true)
@@ -1665,6 +1681,7 @@ impl Cycle {
 mod tests {
     mod timing;
     mod hybrid_trials;
+    mod repeat_perch;
     mod inset;
     use super::*;
     use crate::sim::GridWorld;
