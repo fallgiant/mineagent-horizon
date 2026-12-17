@@ -13,6 +13,8 @@ mod shore_replay;
 mod dune;
 #[path = "mineral_exit.rs"]
 mod mineral_exit;
+#[path = "timber_exit.rs"]
+mod timber_exit;
 #[path = "vertical.rs"]
 mod vertical;
 #[path = "detour.rs"]
@@ -3873,7 +3875,9 @@ impl Brain {
                 && (exit.is_some() || origin.y < 48 || buried(w, origin))
                 && let Some(m) = ranked_upwards_step(s, w, c.heading, exit,
                     stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
-                    && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits")))
+                    && stage.b("allowPlace").unwrap_or(stage.s("goal") == Some("credits")),
+                    fresh_scout && stage.s("goal") == Some("credits") && stage.b("explore") != Some(false)
+                        && ids.iter().any(|id|id.ends_with("_log")))
             {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
@@ -4994,11 +4998,11 @@ fn buried(w: &dyn BlockView, p: BlockPos) -> bool {
 // excavated space. Never cut support, mine through a build, release fluid,
 // or open an unstable roof in order to recover from a food search.
 fn upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<BlockPos>) -> Option<crate::path::Move> {
-    ranked_upwards_step(s, w, heading, exit, false)
+    ranked_upwards_step(s, w, heading, exit, false, false)
 }
 
 fn ranked_upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Option<BlockPos>,
-                       prefer_shaft: bool) -> Option<crate::path::Move> {
+                       prefer_shaft: bool, timber: bool) -> Option<crate::path::Move> {
     let origin = s.feet();
     if !s.on_ground || s.health < 6. || !footing(w, origin) {
         return None;
@@ -5043,6 +5047,14 @@ fn ranked_upwards_step(s: &Snapshot, w: &dyn BlockView, heading: u32, exit: Opti
             })
     });
     let rank = |m: &crate::path::Move| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to)));
+    if timber && exit.is_none() && moves.len() > 1 && timber_exit::stranded(s)
+        && let Some(n) = moves.iter().map(|m|m.breaks.len()).min().filter(|&n| n>0)
+        && let Some((i,_)) = moves.iter().enumerate().filter(|(_,m)|m.breaks.len()==n)
+            .filter_map(|(i,m)| timber_exit::cost(s,w,m.to).map(|cost|(i,cost)))
+            .min_by_key(|&(_,cost)|cost)
+    {
+        return Some(moves.remove(i));
+    }
     if prefer_shaft && moves.len() > 1 && let Some(mouth) = exit {
         moves.sort_by_key(rank);
         if let Some(index) = vertical::shaft_landing(s, w, &moves, mouth) {
@@ -8355,7 +8367,7 @@ mod tests {
         assert!(vertical::up(&s,&sim.world,exit).is_none());
         let normal = upwards_step(&s,&sim.world,0,exit).unwrap();
         assert_ne!(normal.to,lip);
-        let pick = |w: &GridWorld| ranked_upwards_step(&s,w,0,exit,true).unwrap();
+        let pick = |w: &GridWorld| ranked_upwards_step(&s,w,0,exit,true,false).unwrap();
         let step = pick(&sim.world);
         assert_eq!(step.to,lip);
         for hazard in ["water","lava","gravel","iron_ore","chest"] {
@@ -8365,7 +8377,7 @@ mod tests {
         }
         let mut short = s.clone();
         short.inventory[2] = None;
-        assert_eq!(ranked_upwards_step(&short,&sim.world,0,exit,true).unwrap().to,normal.to);
+        assert_eq!(ranked_upwards_step(&short,&sim.world,0,exit,true,false).unwrap().to,normal.to);
         for q in step.breaks { sim.world.set(q,"air"); }
         sim.pos = lip.bottom_center();
         assert_eq!(vertical::up(&sim.snapshot(),&sim.world,exit).unwrap().len(),4);
