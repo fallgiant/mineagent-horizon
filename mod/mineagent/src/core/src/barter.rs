@@ -121,12 +121,25 @@ fn room(s: &Snapshot) -> bool {
 // Keep a grounded retreat lane. Refuse blind corners, edge cells and adjacent
 // fire, even if a pathfinder could reach the far side of the gap.
 fn safe(w: &dyn BlockView, p: BlockPos) -> bool {
+    checked_cell(w, p, false)
+}
+
+fn checked_cell(w: &dyn BlockView, p: BlockPos, thrown: bool) -> bool {
     [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
         .into_iter()
         .all(|(x, z)| {
             let q = p.offset(x, 0, z);
-            w.block(q.down())
-                .is_some_and(|b| b.standable() && b.full() && !b.falls && b.fluid == Fluid::None)
+            let floor = |cell| {
+                w.block(cell).is_some_and(|b| {
+                    b.standable() && b.full() && !b.falls && b.fluid == Fluid::None
+                })
+            };
+            (floor(q.down())
+                || (thrown
+                    && p != q
+                    && w.block(q.down())
+                        .is_some_and(|b| b.is_air() && b.id != "void_air")
+                    && floor(q.down().down())))
                 && [q, q.up()].into_iter().all(|a| {
                     w.block(a).is_some_and(|b| {
                         !b.dangerous
@@ -145,6 +158,27 @@ pub(crate) fn lane(s: &Snapshot, w: &dyn BlockView, to: Vec3) -> bool {
     }
     let n = (delta.length() * 4.).ceil().max(1.) as i32;
     (0..=n).all(|i| safe(w, s.pos.add(delta.scale(i as f64 / n as f64)).block()))
+}
+
+// A trader may approach a dry stair on a raised bridge. Never walk to
+// that lip. From an ordinary fully supported stance, permit a short direct
+// throw across solid cells with a single block of relief on the sides.
+pub(crate) fn trade_lane(s: &Snapshot, w: &dyn BlockView, to: Vec3) -> bool {
+    if lane(s, w, to) {
+        return true;
+    }
+    let d = to.sub(s.pos);
+    if !s.pos.is_finite()
+        || !to.is_finite()
+        || !(1.55..=2.65).contains(&d.length())
+        || to.block().y != s.feet().y
+        || !safe(w, s.feet())
+        || !clear_throw(w, s.pos, to)
+    {
+        return false;
+    }
+    let n = (d.length() * 4.).ceil() as i32;
+    (1..=n).all(|i| checked_cell(w, s.pos.add(d.scale(i as f64 / n as f64)).block(), true))
 }
 
 // Only exempt a brute when a small volume is *completely* sealed. Do not
@@ -234,7 +268,7 @@ fn reachable(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
     e.pos.distance(s.pos) <= 8.
         && candidate(s, w, e)
         && crate::combat::line_of_sight(w, s.eye(), e.eye())
-        && lane(s, w, e.pos)
+        && trade_lane(s, w, e.pos)
 }
 
 // Keep a dry escape route all the way to the pickup stance. A drop by a
@@ -303,7 +337,7 @@ fn spacing(s: &Snapshot, w: &dyn BlockView, merchant: Vec3) -> Option<BlockPos> 
             stance.pos = p.bottom_center();
             (1.55..=2.65).contains(&stance.pos.distance(merchant))
                 && lane(s, w, stance.pos)
-                && lane(&stance, w, merchant)
+                && trade_lane(&stance, w, merchant)
                 && clear_throw(w, stance.pos, merchant)
                 && !s.entities.iter().any(|e| {
                     e.alive && (e.hostile || e.is_player) && e.pos.distance_sqr(stance.pos) < 1.
@@ -448,7 +482,7 @@ impl Session {
             || gold == 0
             || !room(s)
             || s.tick >= self.prepare_until
-            || !lane(s, w, e.pos)
+            || !trade_lane(s, w, e.pos)
             || !crate::combat::line_of_sight(w, s.eye(), e.eye())
         {
             return None;
@@ -713,6 +747,31 @@ mod tests {
         s.tick += 6;
         assert!(b.next(&s, &w, &p).is_none());
         assert!(!b.active());
+    }
+
+    #[test]
+    fn stationary_trade_at_dry_step_never_grants_walking_or_pit_access() {
+        let (s, mut w, plan) = scene();
+        let merchant = s.entities[0].pos;
+        let step = merchant.block().offset(0, -1, -1);
+        w.set(step, "air");
+        w.set(step.down(), "stone");
+        assert!(!lane(&s, &w, merchant));
+        assert!(trade_lane(&s, &w, merchant));
+        assert_eq!(
+            Barter::default().next(&s, &w, &plan).unwrap().0,
+            "player.interact_crosshair"
+        );
+        for hazard in ["lava", "air", "gravel"] {
+            w.set(step.down(), hazard);
+            assert!(!trade_lane(&s, &w, merchant), "{hazard}");
+        }
+        w.set(step.down(), "stone");
+        w.set(s.feet().offset(0, -1, 1), "air");
+        assert!(!trade_lane(&s, &w, merchant));
+        w.set(s.feet().offset(0, -1, 1), "stone");
+        w.set(merchant.block().down(), "air");
+        assert!(!trade_lane(&s, &w, merchant));
     }
 
     #[test]

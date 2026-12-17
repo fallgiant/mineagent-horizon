@@ -352,7 +352,7 @@ impl Bastion {
             stance.pos = if p == f { s.pos } else { p.bottom_center() };
             if adults.iter().any(|e| {
                 stance.pos.distance(e.pos) <= 8.
-                    && barter::lane(&stance, w, e.pos)
+                    && barter::trade_lane(&stance, w, e.pos)
                     && crate::combat::line_of_sight(w, stance.eye(), e.eye())
                     && barter::candidate(&stance, w, e)
             }) {
