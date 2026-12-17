@@ -1593,6 +1593,53 @@ impl<'a> Survey<'a> {
         self.adjacent_meal_log().map(|step| step.with("bankMealLog", true))
     }
 
+    // At dusk an approach can be interrupted between the first table
+    // and the first stone vein. Put the weapon first, but only when the
+    // exact recipes also fund the scheduled pick in the same table job.
+    fn dusk_tools(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || self.tier > 1 || !matches!(s.day_time,Some(10500..22200))
+            || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.gliding
+            || s.hurt_time > 0 || s.damage_taken > 0. || s.health < 16. || s.food <= 10
+            || s.using_item || s.menu.is_some() || s.vehicle_id.is_some() || s.screen_open
+            || s.count("crafting_table") == 0
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 100.)
+        { return None; }
+        // The common three-log start spends all four sticks on this
+        // pair. Take an exposed remaining trunk before leaving for stone.
+        if self.tier == 1 && s.count("wooden_axe") > 0 && s.count("stick") < 2
+            && self.count("planks") < 2 && self.count("log") == 0
+            && (next.get("lookFor").and_then(Json::as_array).is_some_and(|v|v.iter().any(|id|id.as_str()==Some("stone")))
+                || next.get("arguments").and_then(|a|a.get("blocks")).and_then(Json::as_array)
+                    .is_some_and(|v|v.iter().any(|id|id.as_str()==Some("minecraft:stone"))))
+        {
+            return self.adjacent_meal_log().map(|step|step.with("optionalTimber",true)
+                .with("reason","Recover handles for the stone upgrade before leaving the trunk."));
+        }
+        if next.s("tool") != Some("crafting.craft")
+            || s.inventory.iter().flatten().any(|i| i.short().ends_with("_axe") || i.short().ends_with("_sword"))
+            || events.events.iter().rev().take_while(|e|
+                !matches!(e.kind.as_str(),"world_left"|"world_joined") && s.millis.saturating_sub(e.at_ms)<120_000)
+                .any(|e| e.kind=="mission_step_started" && e.data.b("duskTools")==Some(true))
+        { return None; }
+        let pick = match next.get("arguments")?.s("item")? {
+            "minecraft:wooden_pickaxe" if self.tier == 0 => "wooden_pickaxe",
+            "minecraft:stone_pickaxe" if self.tier == 1 => "stone_pickaxe",
+            _ => return None,
+        };
+        for axe in ["stone_axe","wooden_axe"] {
+            let mut step = self.craft(axe,true);
+            if step.s("tool") != Some("crafting.craft") { continue; }
+            workshop::batch_gear(s,&mut step,&[axe,pick]);
+            if step.get("arguments")?.get("items").and_then(Json::as_array).is_some_and(|v|v.len()==2) {
+                return Some(step.with("duskTools",true)
+                    .with("reason","Prepare a melee weapon before the first mine trip and verify both tools."));
+            }
+        }
+        None
+    }
+
     // Take at most one extra reachable log before table placement and
     // cleanup move us away from the trunk. Three boards buy the wooden
     // pick. The wooden pick, stone pick and axe together cost six sticks.
@@ -3869,7 +3916,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next = step;
     }
-    if solo_miner && let Some(step) = survey.starter_timber(&next, events) {
+    if solo_miner && let Some(step) = survey.dusk_tools(&next,events)
+        .or_else(||survey.starter_timber(&next, events)) {
         next = step;
     }
     // Carry fuel, replacement handles and a shield's worth of timber before
@@ -4366,6 +4414,61 @@ mod tests {
         s.inventory[0] = None;
         s.food = 10;
         assert_eq!(next(&go(&s,&w,a)).s("kind"), Some("forage"));
+    }
+
+    #[test]
+    fn late_acacia_start_batches_the_axe_first_without_sacrificing_the_pick() {
+        let a = args("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("creditsRun",true).with("pinnedGather",true).with("allowBreak",true).with("allowPlace",true);
+        let w = GridWorld::flat();
+        let mut s = snapshot(&[("crafting_table",1),("acacia_planks",6),("stick",4),("rabbit_hide",1)]);
+        s.integrated=true;
+        s.food=15;
+        s.day_time=Some(12800);
+        let wood=["acacia_planks","acacia_planks","acacia_planks","stick","stick"];
+        let rock=["cobblestone","cobblestone","cobblestone","stick","stick"];
+        s.recipes=vec![recipe("wooden_pickaxe",1,&wood,3,3),recipe("wooden_axe",1,&wood,2,3),
+            recipe("stone_pickaxe",1,&rock,3,3),recipe("stone_axe",1,&rock,2,3)].into();
+        let paired = |s:&Snapshot,axe:&str,pick:&str| {
+            let out=go(s,&w,a.clone());
+            let step=next(&out);
+            assert_eq!(step.b("duskTools"),Some(true),"{out}");
+            for list in [step.get("arguments").unwrap().get("items"),step.get("verify")] {
+                let items=list.unwrap().as_array().unwrap();
+                assert_eq!(items.len(),2);
+                assert_eq!(items[0].s("item"),Some(axe));
+                assert_eq!(items[1].s("item"),Some(pick));
+            }
+        };
+        paired(&s,"minecraft:wooden_axe","minecraft:wooden_pickaxe");
+        for case in ["day","stale","handles","boards","equipped","threat","remote","recent"] {
+            let mut t=s.clone();
+            let mut events=EventStore::new("dusk".into());
+            match case {
+                "day"=>t.day_time=Some(2500),
+                "stale"=>t.day_time=None,
+                "handles"=>t.inventory[2]=Some(Item::new("stick",2)),
+                "boards"=>t.inventory[1]=Some(Item::new("acacia_planks",5)),
+                "equipped"=>t.inventory[4]=Some(Item::new("stone_axe",1)),
+                "threat"=>t.entities.push(EntityInfo {kind:"zombie".into(),alive:true,hostile:true,
+                    pos:Vec3::new(7.5,64.,0.5),..Default::default()}),
+                "remote"=>t.integrated=false,
+                _=>{ events.push("mission_step_started",0,next(&go(&s,&w,a.clone())).clone()); }
+            }
+            let out=plan(&t,&w,&events,&a);
+            assert_ne!(next(&out).b("duskTools"),Some(true),"{case} {out}");
+        }
+        s.inventory[4]=Some(Item::new("wooden_pickaxe",1));
+        s.inventory[5]=Some(Item::new("cobblestone",6));
+        paired(&s,"minecraft:stone_axe","minecraft:stone_pickaxe");
+        let mut tree=w.clone();
+        tree.set(s.feet().offset(1,0,0),"acacia_log");
+        s.inventory[1]=Some(Item::new("wooden_axe",1));
+        s.inventory[2]=None;
+        s.inventory[5]=None;
+        s.recipes=vec![recipe("acacia_planks",4,&["acacia_log"],0,0)].into();
+        let out=go(&s,&tree,a);
+        assert_eq!(next(&out).b("optionalTimber"),Some(true),"{out}");
     }
 
     #[test]

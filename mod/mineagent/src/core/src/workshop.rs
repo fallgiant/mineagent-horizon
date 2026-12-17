@@ -374,7 +374,8 @@ fn manual_recipe(menu: &MenuView, recipe: &RecipeInfo) -> Option<Vec<InvOp>> {
         (3, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
             "minecraft:wooden_pickaxe" | "minecraft:stone_pickaxe" |
             "minecraft:iron_pickaxe" | "minecraft:diamond_pickaxe") => vec![1, 2, 3, 5, 8],
-        (2, 3, 5) if stride == 3 && recipe.id == "minecraft:stone_axe" => vec![1, 2, 4, 5, 8],
+        (2, 3, 5) if stride == 3 && matches!(recipe.id.as_str(),
+            "minecraft:stone_axe" | "minecraft:wooden_axe") => vec![1, 2, 4, 5, 8],
         (3, 3, 6) if stride == 3 && recipe.id == "minecraft:bow" => {
             let pattern: Vec<_> = recipe.ingredients.iter().map(|v| v.first().map(String::as_str)).collect();
             let stick = Some("minecraft:stick");
@@ -2647,6 +2648,23 @@ pub(crate) mod tests {
         }
         let bad = recipe("minecraft:bow", "minecraft:bow", 1, &[stick, stick, stick, string, string, string], 3, 3);
         assert!(manual_recipe(&menu, &bad).is_none());
+    }
+
+    #[test]
+    fn manual_starter_axe_uses_the_correct_head_and_handle_cells() {
+        let board = "minecraft:acacia_planks";
+        let stick = "minecraft:stick";
+        let axe = "minecraft:wooden_axe";
+        let mut menu = MenuView { kind: "minecraft:crafting".into(), container: 10,
+            slots: vec![None; 46], ..Default::default() };
+        menu.slots[10] = Some(Item::new(board, 6));
+        menu.slots[11] = Some(Item::new(stick, 4));
+        let r = recipe(axe, axe, 1, &[board, board, board, stick, stick], 2, 3);
+        let placed = manual_recipe(&menu,&r).unwrap().into_iter().filter_map(|op| match op {
+            InvOp::ClickMenu { slot, right: true } => Some(slot),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(placed, [1, 2, 4, 5, 8]);
     }
 
     #[test]
