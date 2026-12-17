@@ -574,7 +574,7 @@ impl Speedcast {
         // Only a line-of-sight hit may pay for the bounded rim preview.
         w.limit = 2048;
         let mut probes = 2;
-        route(s, &w, Purpose::Departure, seeds, &VecDeque::new(), &mut probes, &mut Scan::default()).map(|r| r.0)
+        route(s, &w, Purpose::Departure, (seeds, visible), &VecDeque::new(), &mut probes, &mut Scan::default()).map(|r| r.0)
     }
 
     // A conventional obsidian survey already pays to locate nearby lava.
@@ -944,7 +944,7 @@ fn survey(
     let recheck = !water && s.feet().y >= 48;
     let mut rays = Vec::new();
     if recheck { rays.extend(nearby.iter().copied().take(12)); }
-    let mut result = route(s, w, purpose, nearby, failed, &mut compact_probes, &mut stats);
+    let mut result = route(s, w, purpose, (nearby, visible), failed, &mut compact_probes, &mut stats);
     if result.is_none() {
         if w.seen.borrow().len() > LIMIT - 4000 {
             stats.horizon_cut = true;
@@ -952,21 +952,63 @@ fn survey(
             stats.horizon = true;
             let distant = horizon(s, w, purpose, level, &mut stats);
             if recheck { rays.extend(distant.iter().copied().take(12)); }
-            result = route(s, w, purpose, distant, failed, &mut compact_probes, &mut stats);
+            result = route(s, w, purpose, (distant, visible), failed, &mut compact_probes, &mut stats);
         }
     }
     // Preserve the first pass and its entire route budget. A second
     // look never competes with an already-visible bank.
-    if result.is_none() && stats.visible == 0 && !rays.is_empty()
-        && let Some(p) = lateral_sight(s, w, &rays)
-    {
-        result = route(s,w,purpose,vec![p],failed,&mut compact_probes,&mut stats);
+    if result.is_none() && stats.visible == 0 && !rays.is_empty() {
+        let stop = w.seen.borrow().len() + 768;
+        if let Some(p) = lateral_sight(s, w, &rays) {
+            result = route(s,w,purpose,(vec![p], visible),failed,&mut compact_probes,&mut stats);
+        } else if let Some(p) = grazing_sight(s, w, &rays, stop) {
+            result = route(s,w,purpose,(vec![p], far_surface),failed,&mut compact_probes,&mut stats);
+        }
     }
     stats.reads = w.seen.borrow().len();
     stats.denied = w.denied.get();
     stats.missing = w.missing.get();
     log.finish(s, purpose, &stats, result);
     (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0)
+}
+
+type SightCheck = fn(&Snapshot, &dyn BlockView, BlockPos) -> bool;
+
+// On level ground a near lip can hide the centre of every source
+// while leaving a strip of the last source visible. Trace to the same
+// fluid height, staying one ray step inside its far edge. Never raise
+// the endpoint above the lava or project a point beyond its block.
+fn far_surface(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let center = p.bottom_center().add(Vec3::new(0., 0.88, 0.));
+    let eye = s.eye();
+    let d = center.sub(eye);
+    if d.y >= 0. || d.horizontal_length() == 0. || !source(w,p,false) || !air(w,p.up()) {
+        return false;
+    }
+    let end = center.add(Vec3::new(d.x,0.,d.z).scale(0.4 / d.horizontal_length()));
+    end.block() == p && end.distance_sqr(eye) <= 80. * 80.
+        && crate::combat::line_of_sight(w, eye, end)
+}
+
+fn grazing_sight(s: &Snapshot, w: &Survey<'_>, rays: &[BlockPos], stop: usize) -> Option<BlockPos> {
+    // The cast and its normal bank route keep their full reserve. Reuse
+    // sampled columns and share lateral sight's secondary read allowance.
+    let cap = w.limit.min(LIMIT).saturating_sub(1800).min(stop);
+    let allowance = cap.saturating_sub(w.seen.borrow().len());
+    if allowance == 0 { return None; }
+    let view = Survey::new(w, allowance);
+    let f = s.feet();
+    for &p in rays.iter().rev() {
+        let depth = f.y - p.y;
+        if (0..=18).contains(&depth)
+            && (2..=depth.max(4)).all(|y| air(&view,p.offset(0,y,0)))
+            && far_surface(s,&view,p)
+        {
+            return Some(p);
+        }
+        if view.denied.get() { break; }
+    }
+    None
 }
 
 // The three-block horizon grid extends a sample along its radius.
@@ -1157,7 +1199,7 @@ fn route(
     s: &Snapshot,
     w: &dyn BlockView,
     purpose: Purpose,
-    seeds: Vec<BlockPos>,
+    (seeds, sight): (Vec<BlockPos>, SightCheck),
     failed: &VecDeque<(BlockPos, u64, bool)>,
     compact_probes: &mut usize,
     stats: &mut Scan,
@@ -1171,7 +1213,7 @@ fn route(
     stats.capped |= seeds.len() > 96;
     for seed in seeds.into_iter().take(96) {
         if tried.contains(&seed) { continue; }
-        let in_sight = visible(s, w, seed);
+        let in_sight = sight(s, w, seed);
         stats.seed(seed.dist_sqr(s.feet()), in_sight);
         if !in_sight { continue; }
         if regions == 5 {
@@ -2494,7 +2536,7 @@ mod tests {
         let rear = BlockPos::new(0, 64, 16);
         let probe = |seeds| {
             let mut remaining = 2;
-            let route = route(&s, &sim.world, Purpose::CastFrame, seeds, &VecDeque::new(), &mut remaining, &mut Scan::default());
+            let route = route(&s, &sim.world, Purpose::CastFrame, (seeds, visible), &VecDeque::new(), &mut remaining, &mut Scan::default());
             (route, remaining)
         };
         assert_eq!(probe(vec![near]).1, 0, "a lone lake can still try its alternate face");
@@ -2624,6 +2666,43 @@ mod tests {
             }
             let sealed=Survey::new(&sim.world,LIMIT);
             assert!(lateral_sight(&s,&sealed,&rays).is_none());
+            assert!(approach_bank(&s,&sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn grazing_lava_strip_has_a_real_ray_and_a_dry_route_in_all_rotations() {
+        for d in DIR {
+            let mut sim = prep();
+            pond(&mut sim.world, d, 63, "lava");
+            let s = sim.snapshot();
+            let at = |r,y,t| BlockPos::new(d.0*r+d.1*t,y,d.1*r-d.0*t);
+            // The centre ray reaches the lip below its top; the back
+            // 0.4 of the same source clears it. No intervening edits.
+            for r in 63..=67 {
+                for t in -2..=2 {
+                    assert!(!visible(&s,&sim.world,at(r,63,t)));
+                }
+            }
+            let far = at(67,63,0);
+            assert!(far_surface(&s,&sim.world,far));
+            let reserved = Survey::new(&sim.world,1800);
+            assert!(grazing_sight(&s,&reserved,&[far],768).is_none());
+            assert!(reserved.seen.borrow().is_empty());
+            let mut policy = Speedcast::default();
+            let first = policy.approach_bank(&s,&sim.world);
+            let trace = policy.lava_report();
+            assert_eq!(first,Some(at(32,64,0)),"{d:?} {trace}");
+            assert_eq!(trace.i("largestOpenPool"),Some(25));
+            assert!(trace.i("reads").unwrap() <= LIMIT as i64);
+            sim.pos = first.unwrap().bottom_center();
+            sim.tick += 150;
+            assert_eq!(policy.approach_bank(&sim.snapshot(),&sim.world),Some(at(62,64,0)));
+            // Losing sight behind a wall invalidates the original search.
+            for side in -3..=3 {
+                for y in 64..=65 { sim.world.set(at(31,y,side),"stone"); }
+            }
+            assert!(!far_surface(&s,&sim.world,far));
             assert!(approach_bank(&s,&sim.world).is_none());
         }
     }
