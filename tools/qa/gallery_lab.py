@@ -66,6 +66,28 @@ def ring(cells):
                         active=sum((x+i,y,z+2+j) in portals for i in range(-1,2) for j in range(-1,2)))
 
 
+class Exhaustion:
+    """Retire only supplied searches with an explicitly spent native budget."""
+
+    def __init__(self):
+        self.first = None
+
+    def stalled(self, row):
+        room = row.get("room") or {}
+        count = room.get("roomSearch")
+        if (room.get("roomBudgetExhausted") is not True or type(count) is not int
+                or count <= 0 or count != room.get("roomBudget") or row.get("eyes") != 12
+                or row.get("ring") or row.get("threats") or row.get("action")
+                or row.get("plan") != "locate" or row.get("phase") not in ("retrying", "mission")
+                or type(row.get("failures")) is not int):
+            self.first = None
+            return False
+        if self.first is None or self.first[0] != count or row["failures"] < self.first[1]:
+            self.first = count, row["failures"], row["elapsed"]
+        return (row["phase"] == "retrying" and row["elapsed"] - self.first[2] >= 30
+                and row["failures"] - self.first[1] >= 10)
+
+
 class Proof:
     def __init__(self):
         self.center = self.initial = None
@@ -163,6 +185,7 @@ class Gallery(ocean.ArmoredOcean):
 
     def measure(self, seconds, reach=False):
         proof = Proof()
+        exhaustion = Exhaustion()
         cursors = {k:self.control(k)["last"] for k in ("events","input-log")}
         start = time.monotonic()
         try:
@@ -212,6 +235,7 @@ class Gallery(ocean.ArmoredOcean):
                          threats=[[e["type"],e["distance"]] for e in s["entities"] if e["hostile"]])
                 eye.emit("step",**row)
                 proof.observe(row)
+                check(not exhaustion.stalled(row), "Native room search exhausted without a portal")
                 time.sleep(.15)
             else:
                 raise RuntimeError("Gallery transit timeout")

@@ -74,3 +74,21 @@ class Tests(TestCase):
             t.control=Mock(return_value={"last":1,"events":[dict(seq=1,origin=origin,kind=kind)]})
             with self.assertRaises(RuntimeError):
                 t.trace({"input-log":0})
+
+
+class SearchRetirement(TestCase):
+    def test_exhaustion_needs_both_elapsed_time_and_failed_retries(self):
+        row = dict(room=dict(roomSearch=368, roomBudget=368, roomBudgetExhausted=True),
+                   phase="retrying", plan="locate", eyes=12, elapsed=610, failures=20)
+        for change in (dict(room={}), dict(room=dict(row["room"], roomBudget=372)),
+                       dict(eyes=11), dict(action="baritone.goto"), dict(threats=["mob"]),
+                       dict(ring={"active": False}), dict(phase="exploring")):
+            e = g.Exhaustion()
+            self.assertFalse(e.stalled(row))
+            self.assertFalse(e.stalled(dict(row, elapsed=639, failures=31)))
+            self.assertFalse(e.stalled(dict(row, **change, elapsed=640, failures=32)))
+            self.assertFalse(e.stalled(dict(row, elapsed=641, failures=33)))
+        e = g.Exhaustion()
+        self.assertFalse(e.stalled(row))
+        self.assertFalse(e.stalled(dict(row, elapsed=640, failures=29)))
+        self.assertTrue(e.stalled(dict(row, elapsed=643, failures=30)))
