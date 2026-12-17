@@ -1,0 +1,253 @@
+"""Supplied natural stronghold checkpoint. Only setup knows the starting room.
+
+python3 -B tools/qa/gallery_lab.py VERSION --agent-display > gallery.jsonl
+python3 -B tools/qa/gallery_lab.py --audit gallery.jsonl
+"""
+import argparse
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+import eye_lab as eye
+import ocean_entry as ocean
+from field import check
+
+SEED = 990671
+START = [-333.5, -18, -1375.5]
+END = "minecraft:the_end"
+GROUND = eye.OVERWORLD
+BASE = dict(ender_eye=12, cooked_beef=32, diamond_pickaxe=1, cobblestone=64)
+
+
+def ring(cells):
+    """Identify a complete natural ring in one sample. No terrain sent to the campaign."""
+    frames, portals = {}, set()
+    for x,y,z,state in cells:
+        name = state.split("[")[0].removeprefix("minecraft:")
+        if name == "end_portal":
+            portals.add((x,y,z))
+        if name == "end_portal_frame":
+            fields = state.split("[")[-1].rstrip("]").split(",")
+            if "eye=true" in fields or "eye=false" in fields:
+                frames[x,y,z] = "eye=true" in fields
+    offsets = [(i,j) for i in range(-2,3) for j in range(-2,3)
+               if max(abs(i),abs(j))==2 and min(abs(i),abs(j))<2]
+    for x,y,z in frames:
+        # Find the middle of the north side, then require every other frame.
+        rim = [(x+i,y,z+2+j) for i,j in offsets]
+        if all(q in frames for q in rim):
+            return dict(center=[x,y,z+2], filled=sum(frames[q] for q in rim),
+                        active=sum((x+i,y,z+2+j) in portals for i in range(-1,2) for j in range(-1,2)))
+
+
+class Proof:
+    def __init__(self):
+        self.center = self.initial = None
+        self.filled = 0
+        self.eyes = 12
+        self.active = False
+        self.last = -1
+
+    def observe(self, row):
+        t = row["elapsed"]
+        check(self.last < t and math.isfinite(t), "Reordered sample")
+        self.last = t
+        check(0 < row["health"] <= 20, "Lost health")
+        pos = eye.point(row["player"], 3)
+        n = row["eyes"]
+        check(type(n) is int and 0 <= n <= self.eyes, "Unexpected eye inventory")
+        self.eyes = n
+        r = row.get("ring")
+        if not r:
+            check(n == 12 or self.center is not None, "Eyes spent before observing a ring")
+            return
+        center = eye.point(r["center"],3)
+        check(all(type(v) is int for v in center) and math.dist(pos,center)<17, "Out-of-range ring")
+        filled, active = r["filled"], r["active"]
+        check(type(filled) is int and self.filled <= filled <= 12 and type(active) is int
+              and 0 <= active <= 9 and (not active or filled == 12), "Invalid ring state")
+        if self.center is None:
+            check(n == 12 and filled < 12 and not active, "Already activated")
+            self.center, self.initial = center, filled
+        check(center == self.center, "Changed ring")
+        self.filled = filled
+        if active == 9 and filled == 12 and n == self.initial:
+            self.active = True
+
+    def finish(self, row):
+        check(self.active and self.filled == 12 and self.initial == row["eyes"] == self.eyes,
+              "Missing activation or eye receipt")
+        check(row["fromDimension"] == GROUND and row["dimension"] == END
+              and row["transitions"] == 1 and row["health"] > 0 and self.last < row["elapsed"]
+              and math.dist(eye.point(row["player"],3), (100,49,0)) < 12,
+              "Missing live End arrival")
+        return dict(eyesUsed=12-self.initial, remaining=self.eyes, seconds=row["elapsed"])
+
+
+class Gallery(ocean.ArmoredOcean):
+    base_kit = BASE
+    kit = dict(BASE, **{item:1 for _,item in ocean.ArmoredOcean.gear.values()})
+    policy = dict(goal="dragon", freshWorld=True, allowBreak=True, allowPlace=True,
+                  sightLimitedStronghold=True, eyeReserve=0)
+    header = dict(case="gallery", campaign=policy, supplied=True, creditsEligible=False)
+
+    def setup(self):
+        super().setup()
+        for command in ("gamemode creative @s", "tp @s " + " ".join(map(str, START))):
+            self.guard()
+            self.control("command", command)
+        self.control("wait", 60)
+        check(math.dist(self.guard()["player"]["position"], START) < .2, "Wrong checkpoint")
+        for cmd in ocean.CHECKS[:2]:
+            check(self.control("command",cmd)["chat"][-1:] == ["Test passed"], "Outside generated piece")
+        self.control("command","gamemode survival @s")
+        self.control("wait",10)
+        pos = eye.verified_player(self.guard())
+        check(math.dist(pos,START)<.25, "Moved before handoff")
+        check(self.native("agent.campaign_status")["active"] is False, "Existing campaign")
+        eye.emit("handoff", player=pos, piece=True, eyes=self.count())
+        self.crossings = 0
+
+    def count(self):
+        inv = self.control("inventory")
+        check(inv["carried"] is None, "Carried cursor")
+        return sum(n for k,n in inv["counts"].items() if k.removeprefix("minecraft:")=="ender_eye")
+
+    def trace(self,cursors):
+        for stream, cursor in cursors.items():
+            page = self.control(stream,"--since",cursor)
+            for e in page["events"]:
+                cursor += 1
+                check(cursor==e["seq"], "Trace gap")
+                if stream=="input-log":
+                    check(e["origin"]=="game" and e["kind"]!="command", "External input")
+                elif e["event"]=="dimension":
+                    check(not self.crossings and e["from"]==GROUND and e["to"]==END, "Wrong dimension")
+                    self.crossings += 1
+                else:
+                    check(e["event"] not in ("world","user-input","death","teleport"),
+                          f"Interrupted by {e['event']}")
+            check(cursor==page["last"],"Incomplete trace")
+            cursors[stream] = cursor
+
+    def measure(self, seconds, reach=False):
+        proof = Proof()
+        cursors = {k:self.control(k)["last"] for k in ("events","input-log")}
+        start = time.monotonic()
+        try:
+            self.native("agent.campaign_start",**self.policy)
+            while time.monotonic()-start<seconds:
+                self.trace(cursors)
+                state = self.control("state")
+                status = self.native("agent.campaign_status")
+                check(status["active"] and not status.get("creativeSeen") and not status.get("respawns"),
+                      "Campaign interrupted")
+                if state["dimension"]==END:
+                    if self.crossings and state["screen"]=="playing":
+                        break
+                    time.sleep(.1)
+                    continue
+                if self.crossings:
+                    time.sleep(.1)
+                    continue
+                check(state["dimension"]==GROUND and state["gamemode"]=="survival","Left survival")
+                s = self.native("game.get_state",entities=True)
+                if s["dimension"]!=GROUND:
+                    continue
+                check(s["instance"]==eye.NAME and s["inWorld"] and not s["dead"] and not s["creative"],
+                      "Invalid traveler")
+                x,y,z=map(math.floor,s["position"])
+                # Read-only snapshot for the referee. Only an entire ring counts.
+                cells=self.control("blocks",x-9,y-5,z-9,x+9,y+5,z+9)["blocks"]
+                if self.control("state")["dimension"]!=GROUND:
+                    continue
+                row=dict(elapsed=time.monotonic()-start,player=s["position"],health=s["health"],
+                         eyes=sum(i["count"] for i in s["inventory"]
+                                  if i["item"].removeprefix("minecraft:")=="ender_eye"),
+                         phase=status.get("phase"), action=(status.get("lastResult") or {}).get("action"),
+                         room=(status.get("stronghold") or {}).get("ocean"),ring=ring(cells),
+                         combat=s.get("combat"),blocking=s.get("blocking"),
+                         threats=[[e["type"],e["distance"]] for e in s["entities"] if e["hostile"]])
+                eye.emit("step",**row)
+                proof.observe(row)
+                time.sleep(.15)
+            else:
+                raise RuntimeError("Gallery transit timeout")
+        finally:
+            self.native("agent.campaign_cancel")
+        self.trace(cursors)
+        state = self.control("state")
+        server = self.control("status")["server"]
+        bridge = self.native("mineagent.bridge_status")
+        check(state["dimension"]==server["dimension"]==END and state["world"]==eye.WORLD
+              and server["address"]=="local" and server["players"]==[server["name"]]==[bridge["player"]]
+              and bridge["instance"]==eye.NAME and bridge["epoch"]==self.epoch and bridge["inWorld"]
+              and not self.native("agent.campaign_status")["active"], "Wrong final session")
+        end = dict(elapsed=time.monotonic()-start,player=eye.verified_player(state),
+                   health=state["player"]["health"],eyes=self.count(),trace=cursors,
+                   transitions=self.crossings,fromDimension=GROUND,dimension=END)
+        self.trace(cursors)
+        eye.verify_save(self.game,self.seed)
+        check(end["elapsed"]<=seconds,"Trial timed out")
+        eye.emit("arrival",**end)
+        self.result=proof.finish(end)
+        return 0
+
+
+def audit(rows):
+    check(len(rows)>=8,"Incomplete trial")
+    trial,equip,start,*steps,end,shutdown,passed=rows
+    check(trial["event"]=="trial" and trial["seed"]==str(SEED) and trial["version"]
+          and trial["kit"]==Gallery.kit and all(type(v) is int for v in trial["kit"].values())
+          and trial["supplied"] is True and trial["creditsEligible"] is False
+          and trial["case"]=="gallery" and trial["campaign"]==Gallery.policy
+          and all(type(v)==type(Gallery.policy[k]) for k,v in trial["campaign"].items()),
+          "Wrong trial policy")
+    check(equip==dict(event="equipped",slots={slot:item for slot,(_,item) in Gallery.gear.items()})
+          and start["event"]=="handoff" and start["piece"] is True and start["eyes"]==12
+          and math.dist(eye.point(start["player"],3),START)<.25,"Missing verified handoff")
+    proof=Proof()
+    for row in steps:
+        check(row["event"]=="step","Unexpected event")
+        proof.observe(row)
+    check(end["event"]=="arrival" and end["elapsed"]<=trial["seconds"]
+          and all(type(end["trace"][k]) is int and end["trace"][k]>=0 for k in ("input-log","events"))
+          and shutdown==dict(event="shutdown",exitCode=0),"Missing arrival or shutdown")
+    score=proof.finish(end)
+    check(passed==dict(event="passed",supplied=True,creditsEligible=False,**score),"Mismatched verdict")
+    return score
+
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version",nargs="?")
+    parser.add_argument("--audit",type=Path)
+    parser.add_argument("--seconds",type=int,default=360)
+    parser.add_argument("--agent-display",action="store_true")
+    parser.set_defaults(seed=SEED, reach=False, max_error=0)
+    args=parser.parse_args()
+    if args.audit:
+        eye.emit("verified",supplied=True,creditsEligible=False,**audit(ocean.boat.read(args.audit)))
+        return
+    check(args.version and 30<=args.seconds<=1200,"Expected version and 30–1200s")
+    signal.signal(signal.SIGTERM,eye.interrupt)
+
+    class Trial(Gallery):
+        def measure(self,*a):
+            value=super().measure(*a)
+            Trial.score=self.result
+            return value
+    eye.run(args,trial_type=Trial)
+    eye.emit("passed",supplied=True,creditsEligible=False,**Trial.score)
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except (Exception,KeyboardInterrupt) as exc:
+        eye.emit("failed",reason=str(exc))
+        sys.exit(1)

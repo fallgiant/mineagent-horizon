@@ -1,0 +1,69 @@
+"""Offline gallery evidence and guard tests."""
+from copy import deepcopy
+from unittest import TestCase
+from unittest.mock import Mock
+import gallery_lab as g
+
+
+def ring(n):
+    cells=[]
+    for i in range(-2,3):
+        for j in range(-2,3):
+            if max(abs(i),abs(j))==2 and min(abs(i),abs(j))<2:
+                cells.append([i,3,j,f"minecraft:end_portal_frame[eye={str(len(cells)<n).lower()},facing=east]"])
+    if n==12:
+        cells.extend([[i,3,j,"minecraft:end_portal"] for i in range(-1,2) for j in range(-1,2)])
+    return cells
+
+
+def evidence():
+    return [dict(event="trial",seed=str(g.SEED),version="test",seconds=90,kit=g.Gallery.kit,**g.Gallery.header),
+            dict(event="equipped",slots={slot:item for slot,(_,item) in g.Gallery.gear.items()}),
+            dict(event="handoff",player=g.START,eyes=12,piece=True),
+            dict(event="step",elapsed=29,health=20,eyes=12,player=[1,4,2],ring=g.ring(ring(2))),
+            dict(event="step",elapsed=31,health=19,eyes=2,player=[1,4,2],ring=g.ring(ring(12))),
+            dict(event="arrival",elapsed=34,health=18,player=[100,49,0],eyes=2,transitions=1,
+                 dimension=g.END,fromDimension=g.GROUND,trace={"events":35,"input-log":200}),
+            dict(event="shutdown",exitCode=0),
+            dict(event="passed",supplied=True,creditsEligible=False,remaining=2,eyesUsed=10,seconds=34)]
+
+
+class Tests(TestCase):
+    def test_necessary_receipts(self):
+        self.assertEqual(g.audit(evidence())["eyesUsed"],10)
+        for i,change in [(0,dict(creditsEligible=True)),(1,dict(slots={})),(2,dict(eyes=11)),
+                         (3,dict(eyes=11)),(3,dict(ring=None)),(4,dict(eyes=3)),
+                         (4,dict(ring=g.ring(ring(11)))),(5,dict(eyes=5)),(5,dict(transitions=2)),
+                         (5,dict(dimension=g.GROUND)),(6,dict(exitCode=1)),(7,dict(seconds=11))]:
+            changed=deepcopy(evidence())
+            changed[i].update(change)
+            with self.subTest(i=i,change=change), self.assertRaises(RuntimeError):
+                g.audit(changed)
+
+    def test_missing_cells_cannot_activate(self):
+        self.assertIsNone(g.ring(ring(2)[:-1]))
+        self.assertEqual(g.ring(ring(12)[:-1])["active"],8)
+        self.assertEqual(g.ring(ring(0))["filled"],0)
+
+    def test_forbids_teleport_and_repeated_or_wrong_transitions(self):
+        t=g.Gallery(Mock(),None,1)
+        t.crossings=0
+        def observe(kind,dest=g.END):
+            ev={"event":kind,"seq":1,"from":g.GROUND,"to":dest}
+            t.control=Mock(return_value={"last":1,"events":[ev]})
+            t.trace({"events":0})
+        for e in ("teleport","death","world","user-input"):
+            with self.assertRaises(RuntimeError):
+                observe(e)
+        with self.assertRaises(RuntimeError):
+            observe("dimension","minecraft:the_nether")
+        observe("dimension")
+        with self.assertRaises(RuntimeError):
+            observe("dimension")
+
+    def test_no_external_control_after_handoff(self):
+        t=g.Gallery(Mock(),None,1)
+        for origin,kind in [("game","command"),("user","movement")]:
+            t.control=Mock(return_value={"last":1,"events":[dict(seq=1,origin=origin,kind=kind)]})
+            with self.assertRaises(RuntimeError):
+                t.trace({"input-log":0})

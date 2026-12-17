@@ -357,11 +357,12 @@ class ArmoredOcean(Ocean):
         "armor.chest": (38, "iron_chestplate"), "armor.head": (39, "iron_helmet"),
         "weapon.offhand": (40, "shield"), "hotbar.4": (4, "iron_sword"),
     }
+    base_kit = Ocean.kit
     kit = dict(Ocean.kit, **{item: 1 for _, item in gear.values()})
     header = dict(Ocean.header, case="ocean_entry_armored")
 
     def setup(self):
-        super().setup(initial_kit=Ocean.kit)
+        super().setup(initial_kit=self.base_kit)
         for slot, (_, item) in self.gear.items():
             self.guard()
             self.control("command", f"item replace entity @s {slot} with minecraft:{item}")
