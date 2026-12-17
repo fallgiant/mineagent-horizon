@@ -14,6 +14,7 @@ pub(super) struct Trail {
     returning: Option<(BlockPos, u64)>,
     failed: Option<(BlockPos, u64, usize)>,
     pub(super) limited: bool,
+    slab_peek: Option<(BlockPos, u64)>,
     last_short: Option<(BlockPos, u64)>,
     cut_short: bool,
 }
@@ -137,6 +138,55 @@ impl Trail {
             from = p;
         }
         span.max(1)
+    }
+
+    // A row of half-slabs beside a chest can mask every new floor ray.
+    // The first dry side tile is too close for the ordinary survey, but
+    // permits a fresh view along the aisle. Move only to the visible tile.
+    pub(super) fn around_slab(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if Endgame::room_cue(w, f) != Some(1)
+            || self.returning.is_some()
+            || self
+                .slab_peek
+                .is_some_and(|(q, t)| q == f && s.tick.saturating_sub(t) < 100)
+        {
+            return None;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let slab = f.offset(dx, 0, dz);
+            if !w.block(slab).is_some_and(|b| {
+                b.id == "stone_brick_slab" && b.collision == 0.5 && b.fluid == Fluid::None
+            }) || !stronghold_visible(s, w, slab)
+            {
+                continue;
+            }
+            for sign in [-1, 1] {
+                let to = f.offset(dz * sign, 0, dx * sign);
+                if self.surveyed.contains(&to)
+                    || self.floors.contains(&to)
+                    || !stronghold_visible(s, w, to.down())
+                    || !(0..=1).all(|i| {
+                        let q = to.offset(i * dx, 0, i * dz);
+                        Endgame::room_cue(w, q) == Some(1)
+                            && w.block(q.down()).is_some_and(|b| b.full())
+                            && w.block(q).is_some_and(|b| !b.id.ends_with("_door"))
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                                    && e.pos.distance_sqr(q.center()) < 16.
+                            })
+                    })
+                {
+                    continue;
+                }
+                if let Some((tool, args)) = checked_leg(s, w, to, false, |r| r.moves.len() == 1) {
+                    self.slab_peek = Some((f, s.tick));
+                    return Some((tool, args.with("gallerySlabPeek", true)));
+                }
+            }
+        }
+        None
     }
 
     // A grounded bottom slab occupies the floored feet cell. Surveying
@@ -264,6 +314,56 @@ impl Trail {
 mod tests {
     use super::*;
     use crate::sim::GridWorld;
+    #[test]
+    fn slab_aisle_uses_a_witnessed_side_tread_then_resurveys_from_there() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(0, 64, 0);
+            let side = f.offset(dz, 0, dx);
+            let mut s = Snapshot {
+                on_ground: true,
+                pos: f.bottom_center(),
+                ..Default::default()
+            };
+            for i in 0..=5 {
+                for start in [f, side] {
+                    w.set(start.offset(i * dx, -1, i * dz), "stone_bricks");
+                }
+                if (1..=3).contains(&i) {
+                    w.set(
+                        f.offset(i * dx, 0, i * dz),
+                        "stone_brick_slab[type=bottom,waterlogged=false]",
+                    );
+                }
+            }
+            let mut trail = Trail::default();
+            trail.mark(f);
+            assert!(trail.known(side));
+            w.set(side, "water");
+            assert!(trail.around_slab(&s, &w).is_none());
+            w.set(side, "air");
+            w.set(side.offset(dx, 0, dz), "lava");
+            assert!(trail.around_slab(&s, &w).is_none());
+            w.set(side.offset(dx, 0, dz), "air");
+            let (tool, args) = trail.around_slab(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("x"), Some(side.x.into()));
+            assert_eq!(args.i("z"), Some(side.z.into()));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert!(trail.around_slab(&s, &w).is_none());
+            s.pos = side.bottom_center();
+            let mut policy = Endgame {
+                gallery: trail,
+                sight_corridor: true,
+                ..Default::default()
+            };
+            let (_, goal) = policy.sight_room(&s, &w, false).unwrap();
+            let forward = goal.i("x").unwrap() * dx as i64 + goal.i("z").unwrap() * dz as i64;
+            assert_eq!(forward, 5);
+        }
+    }
+
     #[test]
     fn survey_memory_outlives_the_shared_queue_but_not_on_other_floors() {
         let mut trail = Trail::default();

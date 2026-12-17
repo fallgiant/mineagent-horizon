@@ -3251,6 +3251,9 @@ impl Endgame {
             }
         }
         if self.sight_corridor && self.roof_edge.is_none() {
+            if let Some(step) = self.gallery.around_slab(s, w) {
+                return Some(step);
+            }
             if let Some(step) = self.gallery.back(s, w) {
                 self.visit(f);
                 return Some(step);
