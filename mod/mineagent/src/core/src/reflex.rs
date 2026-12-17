@@ -14,6 +14,7 @@ pub enum Hazard {
     Lava,
     Fire,
     Suffocation,
+    Doorway,
     Drowning,
     Falling,
 }
@@ -24,6 +25,7 @@ impl Hazard {
             Hazard::Lava => "lava",
             Hazard::Fire => "fire",
             Hazard::Suffocation => "suffocation",
+            Hazard::Doorway => "doorway",
             Hazard::Drowning => "drowning",
             Hazard::Falling => "falling",
         }
@@ -50,6 +52,7 @@ pub struct Reflexes {
     /// Keep the landing column while a placed slime block is still bouncing us.
     slime: Option<(BlockPos, String, u64)>,
     progress: Option<(Vec3, i32)>,
+    door_attempt: Option<(BlockPos, u64)>,
     pub events: Vec<(String, Json)>,
     pub handled: u64,
     /// Air-refill loop guard (fleet 2026-12-15): surfacing repeatedly at one work face.
@@ -75,7 +78,8 @@ impl Reflexes {
             return Some(Hazard::Lava);
         }
         let head = s.eye().block();
-        if world.block(head).is_some_and(|b| b.full() && !b.passable() && b.fluid == crate::blocks::Fluid::None) && !s.creative {
+        if world.block(head).is_some_and(|b| b.full() && !b.passable()
+            && !b.id.ends_with("_door") && b.fluid == crate::blocks::Fluid::None) && !s.creative {
             return Some(Hazard::Suffocation);
         }
         if !s.on_ground
@@ -108,6 +112,11 @@ impl Reflexes {
             && (s.in_water || s.eye_in_water || (!s.on_ground && world.block(s.feet().down()).is_some_and(|b| b.is_water())));
         if (s.eye_in_water && low_air) || recovering {
             return Some(Hazard::Drowning);
+        }
+        if self.door_attempt.is_none_or(|(p,t)| p != s.feet() || s.tick < t || s.tick-t < 12)
+            && door_exit(s, world).is_some()
+        {
+            return Some(Hazard::Doorway);
         }
         None
     }
@@ -163,6 +172,11 @@ impl Reflexes {
             *dim != s.dimension || s.tick < *tick || s.tick - tick > 200 || pos.x != s.feet().x || pos.z != s.feet().z
         }) {
             self.slime = None;
+        }
+        if self.door_attempt.is_some_and(|(p,t)| p!=s.feet() || s.tick<t
+            || world.block(p).is_some_and(|b| b.passable()))
+        {
+            self.door_attempt=None;
         }
         let hazard = self.detect(s, world);
         if hazard != self.active {
@@ -291,6 +305,14 @@ impl Reflexes {
                 {
                     self.escape_to(s, world, &mut c, |w, p| safe_cell(w, p) && !near_lava(w, p), 4);
                 }
+            }
+            Hazard::Doorway => {
+                let exit = door_exit(s,world)?;
+                self.door_attempt.get_or_insert((s.feet(),s.tick));
+                self.target = Some(exit);
+                c.yaw = Some(yaw_of(exit.bottom_center().sub(s.pos)));
+                c.forward = 1.;
+                c.sneak = true;
             }
             Hazard::Suffocation => {
                 let head = s.eye().block();
@@ -587,6 +609,31 @@ fn solid_support(w: &dyn BlockView, p: BlockPos) -> bool {
     })
 }
 
+// A door panel closes on one side of a cell, not across the whole
+// player's head. Its facing points into the remaining free space.
+// Never swing a tool or force a step toward the solid panel.
+fn door_exit(s:&Snapshot, w:&dyn BlockView) -> Option<BlockPos> {
+    let p = s.feet();
+    if !s.on_ground || s.in_water || s.creative || s.screen_open || s.menu.is_some()
+        || s.vehicle.is_some() || s.eye().block()!=p.up() { return None; }
+    let door = w.block(p)?;
+    if !door.id.ends_with("_door") || door.passable() || w.block(p.up())?.id!=door.id {
+        return None;
+    }
+    let state = w.state_string(p)?;
+    let (dx,dz) = match state.split(['[',',',']']).find_map(|f| f.trim().strip_prefix("facing="))? {
+        "east" => (1,0), "west" => (-1,0), "north" => (0,-1), "south" => (0,1), _ => return None,
+    };
+    let out = p.offset(dx,0,dz);
+    let floor = w.block(out.down())?;
+    (floor.full() && floor.standable() && !floor.dangerous && !floor.falls
+        && floor.fluid == Fluid::None && !near_lava(w,out)
+        && [out,out.up()].into_iter().all(|q|w.block(q).is_some_and(|b|
+            b.passable() && !b.dangerous && b.fluid==Fluid::None))
+        && !s.entities.iter().any(|e|e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+            && e.pos.distance_sqr(out.center()) < 16.)).then_some(out)
+}
+
 fn safe_cell(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| b.passable()) && w.block(p.up()).is_some_and(|b| b.passable()) && w.block(p.down()).is_some_and(|b| b.standable())
 }
@@ -684,6 +731,29 @@ mod tests {
         // It surfaces, refills completely (not just past the threshold) and never drowns.
         assert_eq!(max_air, 300, "refilled to full");
         assert!(min_air > 0 && sim.health == 20.0, "min air {min_air}");
+    }
+
+    #[test]
+    fn closing_door_steps_off_panel_without_mining_and_releases_on_stall() {
+        for (face,x,z) in [("north",0,-1),("east",1,0),("south",0,1),("west",-1,0)] {
+            let mut w = GridWorld::flat();
+            let mut s = Sim::new(w.clone(),Vec3::new(0.5,64.,0.5)).snapshot();
+            let p = s.feet();
+            for (q,half) in [(p,"lower"),(p.up(),"upper")] {
+                w.set(q,&format!("iron_door[facing={face},half={half},open=false]"));
+            }
+            let q = p.offset(x,0,z);
+            let mut r = Reflexes::new();
+            w.set(q.down(),"air");
+            assert!(r.tick(&s,&w).is_none());
+            w.set(q.down(),"stone");
+            let c = r.tick(&s,&w).unwrap();
+            assert_eq!(r.active,Some(Hazard::Doorway));
+            assert_eq!(r.target,Some(q));
+            assert!(c.forward>0. && !c.attack_hold && !c.attack_click && !c.use_click);
+            s.tick += 12;
+            assert!(r.tick(&s,&w).is_none() && r.active.is_none());
+        }
     }
 
     #[test]
