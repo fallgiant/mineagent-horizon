@@ -244,6 +244,28 @@ fn open_turn(s: &Snapshot, w: &dyn BlockView, q: BlockPos) -> bool {
     false
 }
 
+// A one-wide broken fortress span can be traversable to A* with a
+// lava ocean far below. Check the shoulders on masonry as well as the
+// destination itself. Allow a single open side at the edge of a broad deck.
+fn protected_deck(w: &dyn BlockView, p: BlockPos) -> bool {
+    !masonry(w, p.down())
+        || [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .filter(|&(x, z)| {
+                let side = p.offset(x, 0, z);
+                dry(w, side)
+                    || dry(w, side.down())
+                    || dry(w, side.up())
+                    || w.block(side).is_some_and(|b| {
+                        b.full() && b.standable() && b.fluid == Fluid::None
+                            || b.id == "nether_brick_fence"
+                    })
+            })
+            .take(3)
+            .count()
+            == 3
+}
+
 pub(super) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     checked_leg(s, w, p, false, |route| {
         let Some(dest) = route.moves.iter().take(18).last().map(|m| m.to) else {
@@ -261,11 +283,106 @@ pub(super) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
             .moves
             .iter()
             .take(18)
-            .all(|m| !near_piglin(s, m.to, false))
+            .all(|m| !near_piglin(s, m.to, false) && protected_deck(w, m.to))
     })
 }
 
 impl Endgame {
+    // A nearby blaze on another floor is outside both the direct melee
+    // test and the distant mob survey. Find a reachable fighting stance,
+    // never an attack through the ceiling or a remembered mob coordinate.
+    pub(super) fn blaze_landing(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        skip: Option<&str>,
+    ) -> Option<(BlockPos, Step)> {
+        if !s.on_ground
+            || s.in_lava
+            || s.in_water
+            || s.on_fire
+            || s.health <= 10.
+            || !s.pos.is_finite()
+            || !dry(w, s.feet())
+        {
+            return None;
+        }
+        let blaze = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.short_kind() == "blaze"
+                    && !e.is_player
+                    && e.alive
+                    && !e.tamed
+                    && !e.custom_named
+                    && !e.uuid.trim().is_empty()
+                    && Some(e.uuid.as_str()) != skip
+                    && e.health.is_none_or(|hp| hp > 0.)
+                    && e.pos.is_finite()
+                    && (e.pos.y - s.pos.y).abs() > 2.
+                    && e.pos.distance_sqr(s.pos) < 144.
+            })
+            .take(4)
+            .find(|e| sight(w, s.eye(), e.eye(), None))?;
+        if s.entities.iter().any(|e| {
+            e.id != blaze.id
+                && e.alive
+                && (e.hostile || e.fuse_lit || e.targeting_me || e.is_player)
+                && (e.pos.distance_sqr(s.pos) < 100. || e.pos.distance_sqr(blaze.pos) < 100.)
+        }) {
+            return None;
+        }
+        let mut options = Vec::new();
+        for r in [3, 4, 5] {
+            for (dx, dz) in [
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1),
+                (-1, -1),
+            ] {
+                for dy in [0, -1, 1] {
+                    let p = blaze.pos.block().offset(dx * r, dy, dz * r);
+                    if !masonry(w, p.down())
+                        || !connected(w, p.down())
+                        || !dry(w, p)
+                        || !protected_deck(w, p)
+                        || self.visited.iter().any(|q| q.dist_sqr(p) < 4)
+                        || piglin_exposure(s, p)
+                    {
+                        continue;
+                    }
+                    options.push((p.dist_sqr(s.feet()), p));
+                }
+            }
+        }
+        options.sort_unstable();
+        let mut preview = s.clone();
+        let mut attempts = 0;
+        for (_, p) in options.into_iter().take(12) {
+            preview.pos = p.bottom_center();
+            if !safe_chase(&preview, w, blaze) {
+                continue;
+            }
+            if let Some(step) = outbound_leg(s, w, p)
+                && step.1.i("x") == Some(p.x.into())
+                && step.1.i("y") == Some(p.y.into())
+                && step.1.i("z") == Some(p.z.into())
+            {
+                return Some((p, step));
+            }
+            attempts += 1;
+            if attempts >= 2 {
+                break;
+            }
+        }
+        None
+    }
+
     pub(super) fn stale_frontier(&self, feet: BlockPos, p: BlockPos) -> bool {
         self.trail
             .iter()
@@ -399,6 +516,85 @@ mod tests {
         s.dimension = "minecraft:the_nether".into();
         (s, sim.world)
     }
+    #[test]
+    fn stair_to_live_blaze_rechecks_the_landing_before_fighting() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = valley();
+            let at =
+                |x: i32, y: i32, z: i32| BlockPos::new(x * dx - z * dz, 64 + y, x * dz + z * dx);
+            for x in 6..=13 {
+                for z in -3..=5 {
+                    w.set(at(x, 3, z), "nether_bricks");
+                }
+            }
+            w.set(at(11, 4, 2), "spawner");
+            s.entities.push(EntityInfo {
+                kind: "minecraft:blaze".into(),
+                id: 21,
+                uuid: "active".into(),
+                pos: at(10, 4, 0).bottom_center().add(Vec3::new(0., 0.7, 0.)),
+                height: 1.8,
+                width: 0.6,
+                alive: true,
+                hostile: true,
+                health: Some(20.),
+                ..Default::default()
+            });
+            let mut policy = Endgame::default();
+            assert!(sight(&w, s.eye(), s.entities[0].eye(), None));
+            assert!(
+                policy.blaze_landing(&s, &w, None).is_none(),
+                "isolated balcony"
+            );
+            for x in 1..=5 {
+                for z in 2..=4 {
+                    for y in 0..x.min(4) {
+                        w.set(at(x, y, z), "netherrack");
+                    }
+                }
+            }
+            assert!(policy.blaze_landing(&s, &w, Some("active")).is_none());
+            let (landing, step) = policy
+                .blaze_landing(&s, &w, None)
+                .expect("stairs to spawner deck");
+            assert_eq!(landing.y, 68);
+            assert_eq!(step.0, "baritone.goto");
+            for key in [
+                "allowParkour",
+                "allowBreak",
+                "allowPlace",
+                "allowWater",
+                "allowSprint",
+            ] {
+                assert_eq!(step.1.b(key), Some(false));
+            }
+            assert_eq!(policy.acquire(&s, &w, "blaze").unwrap().0, "baritone.goto");
+            assert!(policy.hunt.is_none());
+            s.pos = landing.bottom_center();
+            let (tool, a) = policy.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert_eq!(a.s("uuid"), Some("active"));
+        }
+    }
+
+    #[test]
+    fn loaded_one_wide_fortress_bridge_needs_shoulders_above_a_drop() {
+        let (s, mut w) = valley();
+        w.ground = 0;
+        for x in 0..=10 {
+            w.set(BlockPos::new(x, 63, 0), "nether_bricks");
+        }
+        let target = BlockPos::new(9, 64, 0);
+        assert!(nether_leg(&s, &w, target, false).is_some());
+        assert!(outbound_leg(&s, &w, target).is_none());
+        for x in 0..=10 {
+            for z in [-1, 1] {
+                w.set(BlockPos::new(x, 63, z), "nether_bricks");
+            }
+        }
+        assert!(outbound_leg(&s, &w, target).is_some());
+    }
+
     #[test]
     fn new_short_shelf_beats_long_retrace_but_dead_end_can_backtrack() {
         let (s, mut w) = valley();

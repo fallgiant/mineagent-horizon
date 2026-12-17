@@ -2334,6 +2334,12 @@ impl Endgame {
         }
         self.returning = false;
         if let Some(step) = self.clearance.exit(s,w) { return Some(step); }
+        if kind == "blaze"
+            && let Some((p, step)) = self.blaze_landing(s, w, skip)
+        {
+            self.visit(p);
+            return Some(step);
+        }
         // Approach a distant visible mob on foot, reacquiring its UUID
         // only after a fresh snapshot confirms safe pursuit distance.
         let mut sightings: Vec<_> = s
@@ -2364,7 +2370,11 @@ impl Endgame {
                 .normalize();
             let stand = mob.bottom_center().add(towards.scale(5.)).block();
             if !self.visited.iter().any(|p| p.dist_sqr(stand) < 9)
-                && let Some(step) = nether_leg(s, w, stand, false)
+                && let Some(step) = (if kind == "blaze" {
+                    fortress::outbound_leg(s, w, stand)
+                } else {
+                    nether_leg(s, w, stand, false)
+                })
             {
                 self.visit(stand);
                 return Some(step);
