@@ -104,6 +104,13 @@ fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
     safe_floor(w, p.down()) && clear(w, p) && clear(w, p.up())
 }
 
+// Natural water collection can safely stand on a fully supported dune.
+// Lava work, including retrieving poured water, keeps the solid floor rule.
+fn water_stand(w: &dyn BlockView, p: BlockPos) -> bool {
+    dry(w, p) || (clear(w, p) && clear(w, p.up())
+        && crate::speedcast::Speedcast::supported_beach(w, p))
+}
+
 // Place on the *bank*, never directly in the pool. Water spreads into
 // the air cell over the lava. Deep pools would leave lava under a mined
 // block and are rejected even when the visible top layer looks solid.
@@ -143,7 +150,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
     }
     let feet = s.feet();
     let reach = if s.block_reach > 0. { s.block_reach.min(4.5) } else { 4.5 };
-    let grounded = dry(w, feet);
+    let grounded = if water { water_stand(w, feet) } else { dry(w, feet) };
     let mut best = None;
     let mut approaches = Vec::new();
     for y in [-1, 0, -2, -3, 1, 2, 3, 4] {
@@ -177,7 +184,7 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
                         for (back, down) in [(0, 0), (1, 0), (0, 1), (1, 1), (1, 2)] {
                             let at = bank.offset(x * back, -down, z * back);
                             let score = cost + 100 + at.dist_sqr(feet);
-                            if at == feet || best.is_some_and(|(old, _)| score >= old) || !dry(w, at) || occupied(s, at)
+                            if at == feet || best.is_some_and(|(old, _)| score >= old) || !water_stand(w, at) || occupied(s, at)
                             {
                                 continue;
                             }
@@ -241,7 +248,14 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
     ctx.max_fall = 1;
     approaches.into_iter().map(|(_, site)| site)
         .filter(|site| seen.insert(site.stand)).take(6)
-        .find(|site| crate::path::plan(&ctx, feet, &crate::path::Goal::Block(site.stand), 320).complete)
+        .find(|site| {
+            let path = crate::path::plan(&ctx, feet, &crate::path::Goal::Block(site.stand), 320);
+            path.complete && (!water || path.moves.iter().all(|m| {
+                w.block(m.to.down()).is_some_and(|b| {
+                    !b.falls || crate::speedcast::Speedcast::supported_beach(w, m.to)
+                })
+            }))
+        })
 }
 
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
@@ -411,7 +425,7 @@ impl Run {
                 return Some(("world.use_block".into(), args));
             }
         } else {
-            if !s.on_ground || s.in_water || !dry(w, s.feet()) || s.feet().dist_sqr(self.site.stand) > 1 {
+            if !s.on_ground || s.in_water || !water_stand(w, s.feet()) || s.feet().dist_sqr(self.site.stand) > 1 {
                 return None;
             }
             // Arrival momentum may carry us one cell along the bank.
@@ -604,6 +618,23 @@ mod tests {
         sim.world.set(source, "air");
         assert!(casting.resume(&s, &sim.world).is_none());
         assert!(Casting::default().start(&s, &sim.world, &plan).is_none());
+    }
+
+    #[test]
+    fn natural_water_pickup_rechecks_the_entire_beach_before_use() {
+        let mut sim = setup();
+        let feet = sim.snapshot().feet();
+        for depth in 1..=3 {
+            sim.world.set(feet.offset(0, -depth, 0), "red_sand");
+        }
+        let plan = hint(&sim.snapshot(), &sim.world).unwrap();
+        assert_eq!(plan.get("stand"), Some(&Json::from(feet.arr())));
+        assert!(!dry(&sim.world, feet));
+        let mut casting = Casting::default();
+        assert_eq!(casting.start(&sim.snapshot(), &sim.world, &plan).unwrap().0, "inventory.ensure_hotbar");
+        sim.selected = 3;
+        sim.world.set(feet.offset(0, -4, 0), "air");
+        assert!(casting.resume(&sim.snapshot(), &sim.world).is_none());
     }
 
     #[test]

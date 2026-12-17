@@ -159,10 +159,12 @@ fn water_stance(
     a: i32,
     b: i32,
 ) -> Option<BlockPos> {
-    [bank, bank.up(), bank.down(), bank.offset(a, 0, b)]
-        .into_iter()
-        .find(|&at| {
-            solid(w, at.down())
+    let options = [bank, bank.up(), bank.down(), bank.offset(a, 0, b)];
+    // Prefer a rock shelf behind a narrow beach. A wide beach is also a
+    // usable water stop when every sand layer rests on known solid ground.
+    [false, true].into_iter().find_map(|sand| {
+        options.into_iter().find(|&at| {
+            (if sand { Speedcast::supported_beach(w, at) } else { solid(w, at.down()) })
                 && air(w, at)
                 && air(w, at.up())
                 && (at == s.feet() || !occupied(s, at))
@@ -171,13 +173,23 @@ fn water_stance(
                     .iter()
                     .any(|e| e.alive && e.hostile && e.pos.distance(at.bottom_center()) < 7.)
         })
+    })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shore {
+    Water,
+    Lava,
+    Rear,
+}
+
+#[cfg(test)]
 fn dry_route(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
-    checked_leg(s, w, p, false)
+    checked_leg(s, w, p, Shore::Lava)
 }
 
-fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> Option<BlockPos> {
+fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, shore: Shore) -> Option<BlockPos> {
+    let rear_row = shore == Shore::Rear;
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_place = false;
     ctx.allow_break = false;
@@ -185,7 +197,7 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
     ctx.allow_parkour = false;
     ctx.max_fall = 1;
     let safe = |to: BlockPos| {
-        solid(w, to.down())
+        (solid(w, to.down()) || shore == Shore::Water && Speedcast::supported_beach(w, to))
             && !s.entities.iter().any(|e| {
                 e.alive && e.hostile && e.pos.distance(to.bottom_center()) < 5.
             })
@@ -447,6 +459,13 @@ fn water_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>)
 }
 
 impl Speedcast {
+    // Share the same bounded dune proof with the live bucket controller.
+    // Never admit gravel, sand above a void, or a lava working platform.
+    pub(crate) fn supported_beach(w: &dyn BlockView, at: BlockPos) -> bool {
+        w.block(at.down()).is_some_and(|b| matches!(b.id.as_str(), "sand" | "red_sand"))
+            && crate::forage::safe(w, at)
+    }
+
     pub(crate) fn compact_stock(s: &Snapshot) -> bool {
         edge::stocked(s)
     }
@@ -1125,7 +1144,7 @@ fn route(
             if purpose == Purpose::Departure { return Some((back, back)); }
             stats.compact_valid += 1;
             stats.routes += 1;
-            if let Some(leg) = checked_leg(s, w, back, true) {
+            if let Some(leg) = checked_leg(s, w, back, Shore::Rear) {
                 stats.reached += 1;
                 return Some((back, leg));
             }
@@ -1141,7 +1160,7 @@ fn route(
             && g.hint().get("observedAt") == Some(&Json::from(at.arr()))
         {
             stats.routes += 1;
-            if let Some(leg) = checked_leg(s,w,back,true) {
+            if let Some(leg) = checked_leg(s,w,back,Shore::Rear) {
                 stats.reached += 1;
                 return Some((back,leg));
             }
@@ -1161,7 +1180,7 @@ fn route(
     stats.capped |= banks.len() > 6;
     banks.into_iter().take(6).find_map(|bank| {
         stats.routes += 1;
-        let leg = dry_route(s, w, bank.1)?;
+        let leg = checked_leg(s, w, bank.1, if water { Shore::Water } else { Shore::Lava })?;
         stats.reached += 1;
         stats.previews += 1;
         let mut arrival = s.clone();
@@ -1696,6 +1715,36 @@ mod tests {
     }
 
     #[test]
+    fn broad_supported_beach_allows_water_approach_but_never_a_lava_site() {
+        for d in DIR {
+            let mut sim = prep();
+            sim.give(1, "bucket", 1);
+            // A wide three-layer beach with no nearby rock pickup stance.
+            for x in -22..=22 {
+                for z in -22..=22 {
+                    for y in 61..=63 {
+                        sim.world.set(BlockPos::new(x, y, z), "sand");
+                    }
+                }
+            }
+            pond(&mut sim.world, d, 16, "water");
+            let s = sim.snapshot();
+            let bank = approach_bank(&s, &sim.world).expect("supported sandy shore");
+            assert_eq!(bank, BlockPos::new(15 * d.0, 64, 15 * d.1));
+            assert!(checked_leg(&s, &sim.world, bank, Shore::Lava).is_none());
+            assert!(checked_leg(&s, &sim.world, bank, Shore::Rear).is_none());
+            sim.pos = bank.bottom_center();
+            let hint = crate::portal::casting_hint(&sim.snapshot(), &sim.world).unwrap();
+            assert_eq!(hint.get("stand"), Some(&Json::from(bank.arr())));
+            for base in ["air", "water", "gravel", "oak_leaves"] {
+                sim.world.set(bank.offset(0, -4, 0), base);
+                assert!(!Speedcast::supported_beach(&sim.world, bank));
+                assert!(checked_leg(&s, &sim.world, bank, Shore::Water).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn lava_below_a_walkable_ridge_requires_open_sight_and_a_dry_descent() {
         for rise in [7, 8, 12] {
             let mut sim = prep();
@@ -1887,7 +1936,7 @@ mod tests {
         arrival.pos = rear.bottom_center();
         let preview = edge::preview(&arrival,&sim.world).expect("eligible rim");
         assert_eq!(preview.get("observedAt"), Some(&Json::from(rear.offset(0,0,1).arr())));
-        assert!(checked_leg(&loaded,&sim.world,rear,true).is_some());
+        assert!(checked_leg(&loaded,&sim.world,rear,Shore::Rear).is_some());
         let leg = policy.approach_bank(&loaded, &sim.world).expect("direct recall");
         assert!(leg.z >= -17 && leg.y < 70, "{leg:?}");
         for dz in -1..=1 {
@@ -1909,7 +1958,7 @@ mod tests {
             }
         }
         assert!(sight.current(&loaded, &sim.world));
-        assert!(checked_leg(&loaded,&sim.world,rear,true).is_none());
+        assert!(checked_leg(&loaded,&sim.world,rear,Shore::Rear).is_none());
     }
 
     #[test]
@@ -2188,7 +2237,7 @@ mod tests {
             for id in ["fern", "short_grass"] {
                 sim.world.set(p, id);
                 assert_eq!(cover(&sim.world), Some(Cover::EdgeOnly));
-                assert_eq!(checked_leg(&s, &sim.world, rear, true), Some(rear));
+                assert_eq!(checked_leg(&s, &sim.world, rear, Shore::Rear), Some(rear));
             }
             for id in ["dead_bush", "tall_grass", "sweet_berry_bush", "water", "lava", "stone", "fire"] {
                 sim.world.set(p, id);
@@ -2239,7 +2288,7 @@ mod tests {
             assert_eq!(preview.get("observedAt"), Some(&Json::from(at.arr())));
             assert_eq!(preview.get("trim").unwrap().as_array().unwrap().len(), 2);
             sim.world.set(at, "fire");
-            assert!(checked_leg(&sim.snapshot(), &sim.world, rear, true).is_none());
+            assert!(checked_leg(&sim.snapshot(), &sim.world, rear, Shore::Rear).is_none());
         }
     }
 
