@@ -1188,7 +1188,7 @@ mod tests {
         s.food = 16;
         for i in 0..MISSES {
             s.tick += 60;
-            s.pos = previous.offset(-100, 0, -16 * (i as i32)).bottom_center();
+            s.pos = previous.offset(-120, 0, -16 * (i as i32)).bottom_center();
             p.survey(&s, &w, &stage);
         }
         assert!(p.untried() && p.relocated());
