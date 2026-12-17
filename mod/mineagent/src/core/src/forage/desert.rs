@@ -119,6 +119,7 @@ impl Survey {
         world: &dyn BlockView,
         span: f64,
         visited: &std::collections::VecDeque<BlockPos>,
+        boundary: Option<&Boundary>,
     ) -> Option<BlockPos> {
         let f = s.feet();
         if s.health < 6.
@@ -145,6 +146,15 @@ impl Survey {
                 continue;
             }
             let Some(b) = w.block(p) else { continue };
+            // Keep actual food, farms and village markers actionable even
+            // inside an empty loop. Only weak hints need fresh terrain.
+            if (priority == 2 || b.id.ends_with("_log") || b.id.ends_with("_leaves"))
+                && boundary.is_some_and(|edges| {
+                    survey_gain(edges, p.bottom_center().sub(f.bottom_center())) <= 1.
+                })
+            {
+                continue;
+            }
             if priority == 2 {
                 // Ignore isolated patches. Aim just over the grass surface
                 // so adjacent ground doesn't occlude the sight ray.
@@ -238,7 +248,7 @@ mod tests {
     }
 
     fn survey(s: &Snapshot, w: &GridWorld) -> Option<BlockPos> {
-        Survey::default().leg(s, w, 16., &Default::default())
+        Survey::default().leg(s, w, 16., &Default::default(), None)
     }
 
     #[test]
@@ -317,13 +327,13 @@ mod tests {
         w.set(p, "hay_block");
         let mut search = Survey::default();
         let history = Default::default();
-        assert!(search.leg(&s, &w, 16., &history).is_some());
+        assert!(search.leg(&s, &w, 16., &history, None).is_some());
         s.tick += 30;
-        assert!(search.leg(&s, &w, 16., &history).is_none());
+        assert!(search.leg(&s, &w, 16., &history, None).is_none());
         s.tick += 30;
-        assert!(search.leg(&s, &w, 16., &history).is_some());
+        assert!(search.leg(&s, &w, 16., &history, None).is_some());
         s.tick += 60;
-        assert!(search.leg(&s, &w, 16., &[p].into()).is_none());
+        assert!(search.leg(&s, &w, 16., &[p].into(), None).is_none());
     }
 
     #[test]

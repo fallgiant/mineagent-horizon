@@ -22,6 +22,13 @@ mod trees;
 pub(crate) use trees::canopy_matches;
 
 type Action = (String, Json);
+type Boundary = [(Vec3, f64); 16];
+
+fn survey_gain(edges: &Boundary, step: Vec3) -> f64 {
+    edges.iter().map(|(axis, extent)| axis.dot(step) - extent)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
 type ViewPenalty = fn(&dyn BlockView, BlockPos, BlockPos) -> f64;
 type CoveragePenalty<'a> = &'a dyn Fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;
 
@@ -820,7 +827,7 @@ impl Forage {
     // without probing unobserved blocks. From inside a loop prefer legs
     // that reduce the distance to an edge, even before they cross it.
     fn empty_boundary(s: &Snapshot, misses: &std::collections::VecDeque<(u64, BlockPos)>)
-        -> Option<[(Vec3, f64); 16]> {
+        -> Option<Boundary> {
         if misses.len() < 6 || misses.back()?.0 != s.tick {
             return None;
         }
@@ -983,8 +990,24 @@ impl Forage {
         let desert = w
             .block(origin.down())
             .is_some_and(|b| sand(&b.id) || matches!(b.id.as_str(), "sandstone" | "red_sandstone"));
+        let food_search = coverage.is_none() && self.food_miss == Some(s.tick);
+        let wounded = food_search && s.health <= 6.;
+        let hungry = food_search && self.allow_kitchen && s.food <= 14;
+        if wounded || hungry {
+            // Even a visible herd can be unusable from a cliff or across
+            // a stream. Count the actual failed observation, not a dispatch.
+            self.missed_food(s);
+        }
+        // A grass patch in an already swept basin is weak evidence. Record
+        // the failed local hunt before picking landmarks so that a repeated
+        // grass or foliage bearing cannot bypass the missed-ground history.
+        let dune_edge = if desert && (wounded || hungry) {
+            Self::empty_boundary(s, &self.empty_ground)
+        } else { None };
+        let fresh_land = |p: BlockPos| dune_edge.as_ref().is_none_or(|edges|
+            survey_gain(edges, p.bottom_center().sub(origin.bottom_center())) > 1.);
         if desert && coverage.is_none()
-            && let Some(q) = self.desert.leg(s, w, span, &self.surveys)
+            && let Some(q) = self.desert.leg(s, w, span, &self.surveys, dune_edge.as_ref())
             && !self.avoided(q)
         {
             self.bearing = Some(q.bottom_center().sub(origin.bottom_center()).horizontal().normalize());
@@ -997,9 +1020,6 @@ impl Forage {
             && [origin, origin.down()].into_iter().any(|p| {
                 w.block(p).is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block"))
             });
-        // A remote herd gives a useful bearing. This only selects a survey
-        // position. A fresh hunt decision still checks every target and route.
-        let food_search = coverage.is_none() && self.food_miss == Some(s.tick);
         // Visible desert landmarks and reachable trees have already had
         // priority. On prolonged empty wood searches do not chase rabbits
         // back across a parallel track of dunes. No extra terrain probes.
@@ -1013,13 +1033,8 @@ impl Forage {
             self.missed_surface(s);
             Self::empty_boundary(s, &self.empty_surface)
         } else { None };
-        let wounded = food_search && s.health <= 6.;
-        let hungry = food_search && self.allow_kitchen && s.food <= 14;
-        if wounded || hungry {
-            // Even a visible herd can be unusable from a cliff or across
-            // a stream. Count the actual failed observation, not a dispatch.
-            self.missed_food(s);
-        }
+        // Remote herds supply a survey bearing only. A fresh hunt decision
+        // still checks the actual target and its route.
         let can_cook = self.can_cook_chicken(s);
         let mut herd = s
             .entities
@@ -1058,7 +1073,7 @@ impl Forage {
             if !wounded && !hungry { self.missed_food(s); }
             Self::empty_boundary(s, &self.empty_ground)
         } else {
-            wood_edge.or(surface_edge)
+            dune_edge.or(wood_edge).or(surface_edge)
         };
         // Interrupted legs keep their bearing while still making progress.
         let direction = remembered.map(|at| at.sub(s.pos).horizontal().normalize()).or(resume).or(self.bearing);
@@ -1096,9 +1111,9 @@ impl Forage {
                             if matches!(b.id.as_str(), "grass_block" | "podzol") {
                                 // Sight to the center of a distant floor block
                                 // intersects its neighbors before the target.
-                                safe(w, p.up()) && line_of_sight(w, s.eye(), p.up().center())
+                                fresh_land(p) && safe(w, p.up()) && line_of_sight(w, s.eye(), p.up().center())
                             } else {
-                                (b.id == "melon" || b.id.ends_with("_log") || b.id.ends_with("_leaves"))
+                                (b.id == "melon" || (b.id.ends_with("_log") || b.id.ends_with("_leaves")) && fresh_land(p))
                                     && crate::clear_area::visible_target(w, s.eye(), p)
                             }
                         })
@@ -1156,8 +1171,7 @@ impl Forage {
                         cost += 14. * (d.distance(animal) - s.pos.distance(animal));
                     } else if !shore && let Some(edges) = &boundary {
                         let step = d.sub(origin.bottom_center());
-                        let gain = edges.iter().map(|(axis, limit)| axis.dot(step) - limit)
-                            .fold(f64::NEG_INFINITY, f64::max);
+                        let gain = survey_gain(edges, step);
                         cost -= 10. * gain;
                         // Repeated uphill detours cost hunger. When leaving
                         // an empty highland, prefer a dry descent if available.
@@ -1187,7 +1201,7 @@ impl Forage {
                         // gain (10 per block) plus heading (3 per block).
                         // Recent visits and route risks still count in full.
                         cost -= 220.;
-                    } else if matches!(floor.id.as_str(), "grass_block" | "podzol") {
+                    } else if matches!(floor.id.as_str(), "grass_block" | "podzol") && fresh_land(p) {
                         cost -= if desert { 155. } else { 28. };
                     } else if green_ahead {
                         cost -= 115.;
@@ -1210,7 +1224,7 @@ impl Forage {
             self.local_leg(s, &view, span, false)
         })?;
         // The verified new route, not a stale heading, guides later legs.
-        if resume.is_some() || surface_edge.is_some() || shore_legs.contains(&p) { self.bearing = None; }
+        if resume.is_some() || surface_edge.is_some() || dune_edge.is_some() || shore_legs.contains(&p) { self.bearing = None; }
         self.bearing.get_or_insert_with(|| {
             p.bottom_center().sub(origin.bottom_center()).horizontal().normalize()
         });
@@ -3027,6 +3041,49 @@ mod tests {
         }
         f.bearing = Some(Vec3::new(dx as f64, 0., dz as f64));
         f
+    }
+
+    #[test]
+    fn hungry_dune_survey_leaves_an_empty_shore_but_keeps_real_food() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = fixture();
+            let f = s.feet();
+            let at = |a, b| f.offset(dx * a - dz * b, 0, dz * a + dx * b);
+            for x in -25..=25 {
+                for z in -25..=25 {
+                    let q = at(x, z);
+                    w.set(q.down(), if z >= 10 { "water" } else { "sand" });
+                    w.set(q.down().down(), "sandstone");
+                }
+            }
+            // Seven isolated grass blocks just inland from the water.
+            // They are visible, but inside the last unsuccessful circuit.
+            for z in -3..=3 {
+                w.set(at(16, z).down(), "grass_block");
+            }
+            let mut scout = empty_clearing(&mut s, &w, dx, dz);
+            scout.allow_kitchen = true;
+            s.food = 10;
+            s.tick += 70;
+            assert!(scout.next(&s, &w).is_none());
+            let q = scout.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(safe(&w, q) && q.x * dx + q.z * dz <= -12, "{dx} {dz} {q:?}");
+            assert_eq!(scout.empty_ground.back(), Some(&(s.tick, f)));
+
+            // A visible food marker in that same patch still wins on a
+            // fresh observation. It authorizes only a verified approach.
+            w.set(at(20, 0), "hay_block");
+            s.tick += 70;
+            assert!(scout.next(&s, &w).is_none());
+            let q = scout.frontier(&s, &w, 0, 16., None).unwrap();
+            assert!(safe(&w, q) && q.x * dx + q.z * dz >= 12, "{dx} {dz} {q:?}");
+            let mut cow = entity("cow", 25, 0);
+            cow.pos = at(4, 0).bottom_center();
+            s.entities.push(cow);
+            s.tick += 1;
+            assert!(scout.next(&s, &w).is_some());
+            assert_eq!(scout.food_miss, None);
+        }
     }
 
     #[test]
