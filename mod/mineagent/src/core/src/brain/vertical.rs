@@ -206,7 +206,10 @@ pub(super) fn shaft_landing(
     steps.iter().take(4).position(|m| {
         // A shortcut must not spend an ore vein, even where the normal
         // emergency stair policy could legally harvest it.
-        if m.breaks.iter().any(|&p| w.block(p).is_none_or(|b| !soil_or_rock(&b.id))) {
+        if m.breaks
+            .iter()
+            .any(|&p| w.block(p).is_none_or(|b| !soil_or_rock(&b.id)))
+        {
             return false;
         }
         arrival.pos = m.to.bottom_center();
@@ -322,6 +325,34 @@ pub(super) fn retain_gravel_exit(s: &Snapshot, w: &dyn BlockView, moves: &[Move]
                 && w.block(m.from)
                     .is_some_and(|b| b.is_air() || stable(&b) && inventory::is_throwaway(&b.id))
         })
+}
+
+// A restarted mission has no breadcrumb at the mouth. Reconstruct only
+// an open narrow shaft, never dig for a hypothetical exit through a roof.
+pub(super) fn open_mouth(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    let origin = s.feet();
+    if !s.integrated
+        || !ready(s, w)
+        || !SIDES.iter().all(|&(x, z)| {
+            let q = origin.offset(x, 0, z);
+            w.block(q).is_some_and(|b| b.full()) && w.block(q.up()).is_some_and(|b| b.full())
+        })
+    {
+        return None;
+    }
+    for dy in 1..=16 {
+        let to = origin.offset(0, dy, 0);
+        if !clear(w, to.up()) || !safe_ring(w, to) || !safe_ring(w, to.up()) {
+            return None;
+        }
+        if SIDES.iter().any(|&(x, z)| {
+            let q = to.offset(x, 0, z);
+            clear(w, q) && clear(w, q.up()) && w.block(q.down()).is_some_and(|b| stable(&b))
+        }) {
+            return Some(to);
+        }
+    }
+    None
 }
 
 pub(super) fn up(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> Option<Vec<Move>> {

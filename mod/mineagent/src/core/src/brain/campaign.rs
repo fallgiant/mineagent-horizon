@@ -3405,11 +3405,14 @@ impl Brain {
             && stage.b("allowPlace") != Some(false) && stage.b("explore") != Some(false)
             && ids.iter().any(|id| id.ends_with("_ore"))
             && s.health >= 12. && s.food >= 12 && s.damage_taken == 0. && s.hurt_time == 0
-            && let Some((dim, mouth)) = &c.stair_exit
-            && dim == &s.dimension && mouth.y > origin.y
+            && let Some(mouth) = (match &c.stair_exit {
+                Some((dim, p)) => (dim == &s.dimension).then_some(*p),
+                None => vertical::open_mouth(s, w),
+            })
+            && mouth.y > origin.y
             && mouth.x == origin.x && mouth.z == origin.z
             && (1..=mouth.y-origin.y+1).all(|dy| w.block(origin.offset(0,dy,0)).is_some_and(|b|b.is_air()))
-            && let Some(moves) = vertical::up(s,w,Some(*mouth))
+            && let Some(moves) = vertical::up(s,w,Some(mouth))
         {
             // A water ceiling under the last tread can rule out every
             // forward cut. Refill our still-open shaft from below, leaving
@@ -8417,7 +8420,7 @@ mod tests {
 
     #[test]
     fn blind_ore_shaft_above_aquifer_returns_without_cutting_the_seal() {
-        for case in ["open", "no_place", "blocked", "short", "other_column"] {
+        for case in ["open", "restart", "no_place", "blocked", "short", "other_column","restart_blocked"] {
             let (mut b,mut s,mut w) = fixture();
             s.integrated = true;
             s.pos.y = 59.;
@@ -8433,11 +8436,16 @@ mod tests {
             start(&mut b,&s,&w,stage.clone());
             let mut c = b.campaign.take().unwrap();
             c.stair_exit = Some((s.dimension.clone(),p.offset(i32::from(case=="other_column"),8,0)));
-            if case=="blocked" { w.set(p.offset(0,5,0),"stone"); }
+            if case.starts_with("restart") {
+                c.stair_exit = None;
+                w.set(p.offset(0,10,0),"dirt");
+            }
+            if case.ends_with("blocked") { w.set(p.offset(0,5,0),"stone"); }
             c.last = Json::obj();
             b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]));
-            assert_eq!(c.last.s("strategy")==Some("shaft_up"),case=="open","{case}: {}",c.last);
-            if case=="open" {
+            let climbs = matches!(case,"open"|"restart");
+            assert_eq!(c.last.s("strategy")==Some("shaft_up"),climbs,"{case}: {}",c.last);
+            if climbs {
                 assert_eq!(b.nav.moves.len(),4);
                 assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place==Some(m.from)));
             }
