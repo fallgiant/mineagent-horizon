@@ -20,6 +20,7 @@ pub(super) struct Doors {
     crossing: Option<(BlockPos, BlockPos, u64)>,
     arrival: Option<(BlockPos, BlockPos, u64)>,
     recess: Option<(BlockPos, BlockPos, u64)>,
+    rim_walk: Option<(BlockPos, BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
     // First successful exit and timestamp of a completed round trip.
     passages: std::collections::VecDeque<(BlockPos, BlockPos, Option<u64>)>,
@@ -391,7 +392,39 @@ impl Doors {
     // door before the new room is visible from floor level. Spend the
     // crossing receipt once, only on a witnessed rise straight ahead.
     pub(super) fn leave_recess(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        let (door, low, tick) = self.recess.take()?;
+        let previous = self.rim_walk.take();
+        let Some((door, low, tick)) = self.recess.take() else {
+            let (door, rim, tick) = previous?;
+            if s.feet() != rim || !s.on_ground || s.tick.checked_sub(tick)? > 60
+                || s.health < 12. || s.hurt_time > 0 || s.using_item || s.menu.is_some()
+                || s.screen_open || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
+                || self.attempt.is_some() || self.crossing.is_some()
+                || !footing(w,rim.down()) || !dry(w,rim)
+            { return None; }
+            // The lower tread cannot see the corridor floor. Give the
+            // grounded rim exactly one look straight ahead before a distant
+            // remembered door wins. Do not cross another door, approach a
+            // pack or assume an unseen continuation behind a corner.
+            let (dx,dz) = ((rim.x-door.x).signum(), (rim.z-door.z).signum());
+            let contested = |p: BlockPos| s.entities.iter().any(|e|
+                e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(p.center()) < 49.);
+            if contested(rim) { return None; }
+            let mut length = 0;
+            for n in 1..=8 {
+                let q = rim.offset(n*dx,0,n*dz);
+                if contested(q) || !footing(w,q.down()) || !dry(w,q)
+                    || ![q,q.up()].into_iter().all(|p| w.block(p).is_some_and(|b| b.is_air()))
+                    || !stronghold_visible(s,w,q.down())
+                { break; }
+                length = n;
+            }
+            if length < 2 { return None; }
+            let end = rim.offset(length*dx,0,length*dz);
+            return checked_leg(s,w,end,false,|r| !gallery::runs_into_pack(s,w,r)
+                && r.moves.len() == length as usize
+                && r.moves.iter().all(|m| m.to == m.from.offset(dx,0,dz)));
+        };
         let dx = low.x - door.x;
         let dz = low.z - door.z;
         let rim = low.offset(dx, 1, dz);
@@ -408,7 +441,9 @@ impl Doors {
         {
             return None;
         }
-        checked_leg(s, w, rim, false, |r| r.moves.len() == 1)
+        let step = checked_leg(s, w, rim, false, |r| r.moves.len() == 1)?;
+        self.rim_walk = Some((door,rim,s.tick));
+        Some(step)
     }
 
     // Stepping out of an iron door often reveals an open room and a
@@ -801,6 +836,67 @@ mod tests {
                 } else {
                     assert!(policy.doors.leave_recess(&s,&w).is_none(),"{case}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn recessed_door_walks_the_newly_visible_hall_once_before_returning() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let door = BlockPos::new(0,64,0);
+            let low = door.offset(dx,-1,dz);
+            let rim = door.offset(2*dx,0,2*dz);
+            let at = |n| rim.offset(n*dx,0,n*dz);
+            let mut w = GridWorld::flat();
+            w.set(door.down(),"stone_bricks");
+            w.set(low,"air");
+            for (p,half) in [(door,"lower"),(door.up(),"upper")] {
+                w.set(p,&format!("oak_door[facing={},half={half},hinge=left,open=true,powered=false]",face(dx,dz)));
+            }
+            for n in 0..=8 { w.set(at(n).down(),"mossy_stone_bricks"); }
+            for side in [-1,1] {
+                for h in 0..=2 { w.set(at(5).offset(side*dz,h,-side*dx),"iron_bars"); }
+            }
+            w.set(at(5).up().up(),"iron_bars");
+            let mut s = Snapshot { pos:low.bottom_center(), tick:50, on_ground:true, health:20.,
+                eye_height:1.62, ..Default::default() };
+            let mut policy = Endgame { sight_corridor:true, ..Default::default() };
+            policy.doors.recess = Some((door,low,1));
+            assert!(policy.doors.leave_recess(&s,&w).is_some());
+            let receipt = policy.doors.rim_walk;
+            s.pos = rim.bottom_center();
+            s.tick += 15;
+            let (_,args) = policy.sight_room(&s,&w,false).unwrap();
+            assert_eq!((args.i("x"),args.i("z")),(Some(at(8).x.into()),Some(at(8).z.into())));
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert_eq!(args.b("allowPlace"),Some(false));
+            assert!(policy.doors.rim_walk.is_none());
+            for case in ["expired","reversed","airborne","threat","low","water","gap","short","pack"] {
+                let mut t=s.clone();
+                let mut map=w.clone();
+                policy.doors.rim_walk=receipt;
+                match case {
+                    "expired"=>t.tick=111,
+                    "reversed"=>t.pos=low.bottom_center(),
+                    "airborne"=>t.on_ground=false,
+                    "low"=>map.set(at(2).up(),"stone_bricks"),
+                    "water"=>map.set(at(2),"water"),
+                    "gap"=>map.set(at(2).down(),"air"),
+                    "short"=>map.set(at(2).down(),"stone"),
+                    "threat"|"pack"=>for n in [0,1] {
+                        t.entities.push(crate::snapshot::EntityInfo {
+                            id:n, kind:"minecraft:silverfish".into(), alive:true,hostile:true,
+                            pos:at(if case=="pack" {10+n} else {7+n}).center(),..Default::default()
+                        });
+                    },
+                    _=>unreachable!(),
+                }
+                let step=policy.doors.leave_recess(&t,&map);
+                if case=="pack" {
+                    let (_,args)=step.unwrap();
+                    assert_eq!((args.i("x"),args.i("z")),(Some(at(3).x.into()),Some(at(3).z.into())));
+                } else {assert!(step.is_none(),"{case}");}
+                assert!(policy.doors.leave_recess(&s,&w).is_none());
             }
         }
     }
