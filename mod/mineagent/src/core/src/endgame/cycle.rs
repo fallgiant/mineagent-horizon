@@ -3339,6 +3339,41 @@ mod tests {
     }
 
     #[test]
+    fn first_transverse_blast_requires_coherent_near_parts_and_wing_pressure() {
+        for case in ["transverse", "receding", "neck_away", "diverging", "miss", "level",
+                     "no_wing", "high", "blocked", "followup", "no_pick", "sneaking"] {
+            let (mut c, mut s, mut w, stage) = raised_placed();
+            // V149 bed+44, eight ticks before the observed shove.
+            s.entities[0].pos = Vec3::new(2.36504, 68.40427, 0.33645);
+            s.entities[0].vel = Vec3::new(0.33934, -0.16385, 1.75816);
+            s.entities[1].pos = Vec3::new(1.37513, 68.54569, 0.32839);
+            s.entities[1].vel = Vec3::new(0.26325, -0.16370, 1.46588);
+            s.entities.push(EntityInfo {
+                id: s.entities[0].id + 6, kind: "minecraft:ender_dragon".into(),
+                alive: true, width: 4., height: 2., pos: Vec3::new(-4.106, 70.598, 4.784),
+                vel: Vec3::new(-1.484, -0.13483, 0.20433), ..Default::default()
+            });
+            match case {
+                "receding" => s.entities[0].vel.x += 0.1,
+                "neck_away" => s.entities[1].vel.x += 0.1,
+                "diverging" => s.entities[1].vel = Vec3::new(-0.4, -0.16370, -1.46588),
+                "miss" => s.entities[0].vel.z += 0.1,
+                "level" => s.entities[0].vel.y = 0.,
+                "no_wing" => { s.entities.pop(); }
+                "high" => s.entities.last_mut().unwrap().pos.y += 2.,
+                "blocked" => w.set(c.site.unwrap().head.up(), "end_stone"),
+                "followup" => { c.confirmed = 1; c.uses = 1; }
+                "no_pick" => s.crosshair = None,
+                "sneaking" => s.sneaking = true,
+                _ => {}
+            }
+            let action = c.tick(&s, &w, &stage).unwrap();
+            assert_eq!(action.use_click, case == "transverse", "{case}");
+            assert_eq!(c.lift.report().b("earlySweepUse"), Some(case == "transverse"));
+        }
+    }
+
+    #[test]
     fn last_bed_can_finish_a_wounded_dragon_only_on_a_clear_same_boss_pass() {
         for cause in ["clear", "stone", "stale", "healed", "fast", "airborne", "no_pick"] {
             let (mut c, mut s, mut w, stage) = raised_placed();

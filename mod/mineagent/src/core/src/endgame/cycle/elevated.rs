@@ -209,8 +209,27 @@ impl Cycle {
                 && p.pos.add(p.vel).distance(center) < now
         };
         if s.dragon_phase != Some(3) || !(0.9..=1.1).contains(&h.height)
-            || h.pos.add(h.vel).y < center.y + 1. || !closing(h,4.35) || !closing(n,3.8)
+            || h.pos.add(h.vel).y < center.y + 1.
         { return false; }
+        if !(closing(h,4.35) && closing(n,3.8)) {
+            // In v149 the jaw crossed the cap at 1.80 blocks/tick, but
+            // only 0.11 of that was away from the bed. The neck was still
+            // closing. Bound both segments through the click and require
+            // coherent motion. The same wing and exposure checks follow.
+            let near = |p: &EntityInfo, now: f64, next: f64, outward: f64| {
+                let d = p.pos.sub(center);
+                (-0.4..-0.05).contains(&p.vel.y)
+                    && d.length() <= now && d.add(p.vel).length() <= next
+                    && d.dot(p.vel) <= outward * d.length()
+                    && p.pos.add(p.vel).y >= center.y + 1.
+            };
+            if !(1.0..=1.9).contains(&h.vel.length())
+                || !(0.9..=1.7).contains(&n.vel.length())
+                || h.vel.dot(n.vel) < 0.95 * h.vel.length() * n.vel.length()
+                || n.health != h.health
+                || !near(h, 3.6, 4., 0.15) || !near(n, 2.9, 3.2, 0.)
+            { return false; }
+        }
         let threatened = [6,7].into_iter().any(|i| {
             let Some(wing) = h.id.checked_add(i).and_then(|id| s.entity(id)) else { return false; };
             if !wing.alive || wing.short_kind() != "ender_dragon" || !wing.vel.is_finite()
