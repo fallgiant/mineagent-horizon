@@ -1523,8 +1523,18 @@ impl Endgame {
             // Check the same head's projected lane through draw completion.
             // The ordinary combat controller still owns tracking and release.
             let hp = head.health?;
-            if s.tick < self.next_outer_pass || !self.steady_dragon.is_some_and(|(id,hp0,since)|
-                id == head.id && hp0 == hp && s.tick.saturating_sub(since) >= 600)
+            let (id, prior_hp, since) = self.steady_dragon?;
+            if id != head.id || prior_hp != hp || since > s.tick { return None; }
+            // A returning head can already be within bow range on our side
+            // of the island. Start drawing before it crosses the survey ring
+            // only when it will enter the ordinary lane by release.
+            let early = s.tick - since < 600;
+            if early && (s.dragon_phase != Some(0) || s.using_item
+                || head.pos.horizontal_length() <= 36. || arrows < 32
+                || !w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
+                || s.entities.iter().any(|e| Self::incoming_fireball(s, e)))
+            { return None; }
+            if s.tick < self.next_outer_pass
                 || !head.hostile || !(0.9..=1.1).contains(&head.width)
                 || !head.vel.is_finite() || head.vel.length() > 1.2
                 || s.health < 18. || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0.
@@ -1537,6 +1547,9 @@ impl Endgame {
             { return None; }
             for ticks in [0., 12., 24.] {
                 let p = head.pos.add(head.vel.scale(ticks));
+                if early && (p.y < s.pos.y + 11. || p.distance(s.pos) > 40.
+                    || (ticks == 24. && p.horizontal_length() > 36.))
+                { return None; }
                 if p.y < s.pos.y + 7. || p.horizontal_length() < 15.
                     || p.distance(s.pos) > 45.
                     || !crate::combat::line_of_sight(w,s.eye(),p.add(Vec3::new(0.,0.5,0.)))
@@ -4570,6 +4583,46 @@ mod tests {
         assert!(policy.volley(&s, &w, &plan).is_some());
         s.tick += 40;
         assert!(policy.volley(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn wide_return_can_begin_drawing_before_the_plateau_only_on_a_clear_inbound_lane() {
+        let (mut s, mut w, plan) = surplus_perch();
+        s.pos = Vec3::new(-1.1, 64., -11.5);
+        s.dragon_phase = Some(0);
+        let head = &mut s.entities[0];
+        head.pos = Vec3::new(-16.3, 82.2, -37.4);
+        head.health = Some(8.75);
+        head.vel = Vec3::new(0.3, 0., 0.45);
+        let mut policy = Endgame::default();
+        assert!(policy.volley(&s, &w, &plan).is_none(), "no tracked health");
+        policy.observe(&s, &w);
+        let inbound = s.entities[0].vel;
+        for v in [Vec3::ZERO, inbound.scale(-1.), inbound.scale(0.1), Vec3::new(0., -0.5, 0.5)] {
+            s.entities[0].vel = v;
+            assert!(policy.volley(&s, &w, &plan).is_none(), "{v:?}");
+        }
+        s.entities[0].vel = inbound;
+        for phase in [1, 2, 3, 4, 8] {
+            s.dragon_phase = Some(phase);
+            assert!(policy.volley(&s, &w, &plan).is_none());
+        }
+        s.dragon_phase = Some(0);
+        let mut fireball = mob("dragon_fireball", 650);
+        fireball.pos = s.eye().add(Vec3::new(20., 0., 0.));
+        fireball.vel = Vec3::new(-1., 0., 0.);
+        s.entities.push(fireball);
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        s.entities.pop();
+        let release = BlockPos::new(-10, 82, -27);
+        w.set(release, "obsidian");
+        assert!(policy.volley(&s, &w, &plan).is_none());
+        w.set(release, "air");
+        let (tool, args) = policy.volley(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert_eq!(args.i("seconds"), Some(2));
+        s.tick += 40;
+        assert!(policy.volley(&s, &w, &plan).is_none(), "extra pass cooldown");
     }
 
     #[test]
