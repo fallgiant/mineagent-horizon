@@ -295,7 +295,8 @@ impl Packing {
     }
 
     // Only explicitly opted-in fresh starts may discard mining spoil.
-    // Keep at least 192 blocks of the same material even after a drop.
+    // Preserve three full stacks. Surface byproducts may instead rely
+    // on three untouched stacks of regular cobblestone for scaffolding.
     fn spoil_candidate(&self, args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
         if args.b("freshWorld") != Some(true) || args.b("discardSurplus") != Some(true)
             || free > 4 || (free > 2 && !early_room(args,s)) || (s.millis < self.discard_after && !self.retry_spoil(args,s,free))
@@ -331,7 +332,7 @@ impl Packing {
                 probe && matching.filter(|other| other.count == 64).take(4).count() == 3
             };
             surplus.then_some((it.count, slot))
-        }).min()?.1;
+        }).min().map(|(_,slot)| slot).or_else(|| surface_tail(args, s, free))?;
         // A refused click or an immediate pickup leaves the quantity
         // unchanged. Don't keep dropping into the same wall. Apply the
         // same guard to healthy solo credits runs down to the last slot.
@@ -391,6 +392,27 @@ impl Packing {
         self.offhand_after = s.millis + 5000;
         Some(InvOp::Swap { index, hotbar: 40 })
     }
+}
+
+// After returning to the surface, a single free slot is often spent on
+// the first animal drop before the second can be collected. Keep room for
+// both while quiet. Prefer a tail already backed by a full matching stack.
+// Dirt, gravel, fuel, crops and food (including emergency food) stay put.
+fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
+    if free >= 2 || s.feet().y < 48 || !early_room(args,s) || s.eye_in_water
+        || s.vehicle_id.is_some() || late_supplies(args,s)
+        || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
+    { return None; }
+    let stock = |id: &str| s.inventory.iter().take(36).flatten()
+        .filter(|it| regular(it) && it.short() == id && it.count == 64).count();
+    if stock("cobblestone") < 3 { return None; }
+    (9..36).filter_map(|slot| {
+        let it = s.item(slot)?;
+        if !regular(it) || it.count == 64
+            || !matches!(it.short(), "andesite" | "granite" | "diorite" | "tuff")
+        { return None; }
+        Some((stock(it.short()) == 0, it.count, slot))
+    }).min().map(|(_,_,slot)| slot)
 }
 
 fn iron_descent(args: &Json, s: &Snapshot) -> bool {
@@ -516,6 +538,11 @@ impl Brain {
         {
             return false;
         }
+        if free < 2 && s.feet().y >= 48 && early_room(args,s)
+            && surface_tail(args,s,free).is_some()
+            && (!w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
+                && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+        { return false; }
         let Some(index) = self.packing.spoil(args, s, free) else {
             return false;
         };
@@ -978,6 +1005,53 @@ mod tests {
         assert!(!b.pack_supplies(&args.clone().with("discardSurplus", false), &s, &w));
         assert!(b.pack_supplies(&args, &s, &w));
         assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index:10, all:true}));
+    }
+
+    #[test]
+    fn surface_herd_keeps_pickup_space_before_the_skeleton_arrives() {
+        let (mut s,args)=credits_spoil();
+        let mut w=GridWorld::flat();
+        for (slot,(id,n)) in [
+            ("diamond_pickaxe",1),("stone_axe",1),("bucket",1),("water_bucket",1),
+            ("iron_pickaxe",1),("flint_and_steel",1),("stone_pickaxe",1),("dirt",64),
+            ("spruce_planks",2),("cobblestone",64),("cobblestone",64),("cobblestone",64),
+            ("andesite",64),("andesite",9),("diorite",64),("diorite",47),("granite",62),
+            ("cobbled_deepslate",5),("dirt",15),("crafting_table",1),("furnace",1),
+            ("raw_iron",1),("cooked_mutton",1),("egg",1),("black_wool",1),("white_wool",1),
+            ("gray_wool",1),("wooden_pickaxe",1),("stone_pickaxe",1),("sand",1),("leather",2),
+            ("leaf_litter",1),("dandelion",1),("sugar_cane",1),("rotten_flesh",1),("chicken",1),
+            ("iron_boots",1),("iron_leggings",1),("iron_chestplate",1),("iron_helmet",1),("shield",1),
+        ].into_iter().enumerate() { s.inventory[slot]=Some(Item::new(id,n)); }
+        s.food=19;
+        let mut b=Brain::new("test","epoch".into());
+        s.entities.push(crate::snapshot::EntityInfo {
+            alive:true, hostile:true, pos:s.pos.add(Vec3::new(10.21,0.,0.)),
+            ..Default::default()
+        });
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.entities.clear();
+        for flag in ["creditsRun","pinnedGather","freshWorld","discardSurplus"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false),&s,&w));
+        }
+        s.inventory[11].as_mut().unwrap().count=63;
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.inventory[11].as_mut().unwrap().count=64;
+        w.set(s.feet().down(),"water");
+        assert!(!b.pack_supplies(&args,&s,&w));
+        w.set(s.feet().down(),"grass_block");
+        for index in [13,15] {
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index,all:true}));
+            s.millis+=5100;
+            assert!(!b.pack_supplies(&args,&s,&w),"no repeat on refused click");
+            s.inventory[index]=None;
+        }
+        assert_eq!(s.count("cobblestone"),192);
+        assert!(!b.pack_supplies(&args,&s,&w),"leave two free slots");
+        s.inventory[15]=Some(Item::new("beef",1));
+        assert_eq!(surface_tail(&args,&s,1),Some(16));
+        s.inventory[16].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        assert_eq!(surface_tail(&args,&s,1),None);
     }
 
     #[test]
