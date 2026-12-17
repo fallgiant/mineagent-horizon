@@ -362,6 +362,30 @@ mod tests {
     use crate::sim::{GridWorld, Sim};
 
     #[test]
+    fn frozen_ocean_prefers_a_visible_shore_beyond_the_next_ice_leg() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+            let s = sim.snapshot();
+            for x in -18..=18 {
+                for z in -18..=18 {
+                    sim.world.set(s.feet().offset(x,-1,z),"ice");
+                }
+            }
+            for side in -5..=5 {
+                let q=s.feet().offset(46*dx+side*dz,0,46*dz+side*dx);
+                sim.world.set(q.down(),"grass_block");
+                sim.world.set(q,"spruce_log");
+                sim.world.set(q.up(),"spruce_log");
+            }
+            let mut f=Forage::default();
+            f.bearing=Some(Vec3::new(-f64::from(dx),0.,-f64::from(dz)));
+            let end=f.frontier(&s,&sim.world,0,16.,None).unwrap();
+            assert!(end.x*dx+end.z*dz >= 8, "{dx},{dz} {end:?}");
+            assert!(safe(&sim.world,end));
+        }
+    }
+
+    #[test]
     fn compare_complete_routes_across_rotated_obstacles() {
         for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
             for distance in [5, 9, 16] {

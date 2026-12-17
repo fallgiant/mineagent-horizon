@@ -1009,13 +1009,18 @@ impl Forage {
         } else {
             heading as f64 * 0.095
         };
+        // A frozen ocean has excellent walking scores but no logs or
+        // forage. Look past the next leg for a visible forest or pasture.
+        // Keep real livestock, coverage surveys and ice peaks independent.
+        let crossing = coverage.is_none() && herd.is_none() && (60..=66).contains(&origin.y)
+            && w.block(origin.down()).is_some_and(|b| matches!(b.id.as_str(), "ice" | "packed_ice" | "blue_ice"));
         let mut candidates = Vec::new();
         for i in 0..16 {
             let angle = heading_angle + i as f64 * std::f64::consts::TAU / 16.;
             // Trees and grass beyond the next leg give a direction out of
             // desert. The actual waypoint must still pass the path checks.
-            let green_ahead = desert && coverage.is_none()
-                && [22., 30.].into_iter().any(|r| {
+            let green_ahead = (desert || crossing) && coverage.is_none()
+                && [22., 30., 46.].into_iter().take(if crossing { 3 } else { 2 }).any(|r| {
                     let q = origin.offset((angle.cos() * r).round() as i32, 0, (angle.sin() * r).round() as i32);
                     (-4..=5).any(|dy| {
                         let p = q.offset(0, dy, 0);
@@ -1105,9 +1110,9 @@ impl Forage {
                     if let Some(penalty) = coverage_cost {
                         cost += penalty;
                     } else if matches!(floor.id.as_str(), "grass_block" | "podzol") {
-                        cost -= if desert { 155. } else { 28. };
+                        cost -= if desert || crossing { 155. } else { 28. };
                     } else if green_ahead {
-                        cost -= 115.;
+                        cost -= if crossing { 220. } else { 115. };
                     }
                     if !candidates.iter().any(|&(_, q)| q == p) {
                         candidates.push((cost, p));
