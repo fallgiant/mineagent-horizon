@@ -536,8 +536,12 @@ mod tests {
         exercise_builder(equipped(),19);
     }
 
-    pub(super) fn exercise_builder(mut sim:Sim,placements:u64) {
-        let (tool, a) = next(&sim.snapshot(), &sim.world).unwrap();
+    pub(super) fn exercise_builder(sim:Sim,placements:u64) {
+        let plan = next(&sim.snapshot(), &sim.world).unwrap();
+        exercise_plan(sim, placements, plan);
+    }
+
+    pub(super) fn exercise_plan(mut sim: Sim, placements: u64, (tool, a): Step) {
         let mut builder = Builder::start(&tool, &a, &sim.snapshot(), &sim.world).unwrap();
         let mut updates = vec![];
         for _ in 0..900 {

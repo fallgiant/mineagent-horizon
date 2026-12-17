@@ -10,6 +10,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Alcove {
     spent: bool,
+    cleared: Option<(Site, BlockPos)>,
     run: Option<Run>,
 }
 struct Run {
@@ -146,48 +147,70 @@ impl Alcove {
         self.run.is_some()
     }
 
+    pub(crate) fn may_relocate(&self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
+        !self.spent && ready(s, w, stage)
+    }
+
+    // A compact ledge can put the builder on the clear access row, one
+    // block closer than the ordinary planner searches. Only reuse this
+    // exact footprint after observing the last authorized cut.
+    pub(crate) fn cleared_plan(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+    ) -> Option<Step> {
+        let (site, feet) = self.cleared?;
+        if feet != s.feet() || !ready(s, w, stage) || !room(site, w) {
+            return None;
+        }
+        site.blueprint(s, w)
+    }
+
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
         if self.spent || !ready(s, w, stage) {
             return false;
         }
         let f = s.feet();
-        // Same distance and offsets as portal::next. No digging an access
-        // tunnel, standing in the future aperture, or modifying the floor.
-        for (a, b) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
-            'sites: for shift in [1, 2] {
-                let site = Site {
-                    base: f.offset(-a * shift - b * 2, 0, -b * shift + a * 2),
-                    axis: (a, b),
-                };
-                if !room(site, w) {
-                    continue;
-                }
-                let mut cuts = Vec::new();
-                for (x, y, z) in [(1, 4, 0), (2, 4, 0), (1, 4, 1), (2, 4, 1), (1, 5, 1)] {
-                    let p = site.at(x, y, z);
-                    if clear(w, p) {
+        // Prefer the normal setback. A three-deep ledge also works when
+        // the builder stands on the clear front row, outside the aperture.
+        for d in [2, 1] {
+            for (a, b) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+                'sites: for shift in [1, 2] {
+                    let site = Site {
+                        base: f.offset(-a * shift - b * d, 0, -b * shift + a * d),
+                        axis: (a, b),
+                    };
+                    if !room(site, w) {
                         continue;
                     }
-                    let Some(id) = stone(w, p) else {
-                        continue 'sites;
-                    };
-                    if hit(s, &Preview(w, &cuts), p).is_none() {
-                        continue 'sites;
+                    let mut cuts = Vec::new();
+                    for (x, y, z) in [(1, 4, 0), (2, 4, 0), (1, 4, 1), (2, 4, 1), (1, 5, 1)] {
+                        let p = site.at(x, y, z);
+                        if clear(w, p) {
+                            continue;
+                        }
+                        let Some(id) = stone(w, p) else {
+                            continue 'sites;
+                        };
+                        if hit(s, &Preview(w, &cuts), p).is_none() {
+                            continue 'sites;
+                        }
+                        cuts.push((p, id));
                     }
-                    cuts.push((p, id));
+                    if cuts.is_empty() || site.blueprint(s, &Preview(w, &cuts)).is_none() {
+                        continue;
+                    }
+                    self.spent = true;
+                    self.run = Some(Run {
+                        site,
+                        feet: f,
+                        tick: s.tick,
+                        cuts,
+                        index: 0,
+                    });
+                    return true;
                 }
-                if cuts.is_empty() || site.blueprint(s, &Preview(w, &cuts)).is_none() {
-                    continue;
-                }
-                self.spent = true;
-                self.run = Some(Run {
-                    site,
-                    feet: f,
-                    tick: s.tick,
-                    cuts,
-                    index: 0,
-                });
-                return true;
             }
         }
         false
@@ -210,6 +233,12 @@ impl Alcove {
         }
         if clear(w, run.cuts[run.index].0) {
             run.index += 1;
+        }
+        if run.index == run.cuts.len() {
+            if run.cuts.iter().all(|(q, _)| clear(w, *q)) {
+                self.cleared = Some((run.site, run.feet));
+            }
+            return None;
         }
         let p = run.cuts.get(run.index)?.0;
         // Never mine a replacement or a previously cleared cell.
@@ -281,6 +310,31 @@ mod tests {
         assert!(!alcove.start(&s, &sim.world, &a));
         // Ceiling stone already supplies the top corner.
         super::super::tests::exercise_builder(sim, 18);
+    }
+
+    #[test]
+    fn narrow_shoulder_can_finish_the_actual_frame_from_its_access_row() {
+        let (mut sim, mut s, stage) = cave();
+        for x in -4i32..=4 {
+            for z in -4i32..=4 {
+                if x.abs() == 4 || z.abs() == 4 {
+                    for y in -54..-50 {
+                        sim.world.set(BlockPos::new(x, y, z), "deepslate");
+                    }
+                } else if (0..=1).contains(&x) && (-2..=2).contains(&z) {
+                    sim.world.set(BlockPos::new(x, -55, z), "air");
+                }
+            }
+        }
+        sim.pos = BlockPos::new(-1, -54, 2).bottom_center();
+        s.pos = sim.pos;
+        let mut alcove = Alcove::default();
+        assert!(alcove.start(&s, &sim.world, &stage));
+        while let Some((q, _)) = alcove.target(&s, &sim.world, &stage) {
+            sim.world.set(q, "air");
+        }
+        let plan = alcove.cleared_plan(&s, &sim.world, &stage).unwrap();
+        super::super::tests::exercise_plan(sim, 18, plan);
     }
 
     #[test]

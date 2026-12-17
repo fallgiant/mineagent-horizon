@@ -1700,6 +1700,7 @@ impl Brain {
                             step
                         } else {
                             can_light.then(|| crate::portal::next(s, w)
+                                .or_else(|| c.portal_alcove.cleared_plan(s, w, &stage))
                                 .or_else(|| crate::portal::terrace(s, w, &stage))).flatten()
                         };
                         if can_light && build.is_none() && c.portal_alcove.start(s, w, &stage) {
@@ -2980,6 +2981,24 @@ impl Brain {
             goal = Goal::Block(m.to);
             return_step = Some(m);
             strategy = "cut_workshop";
+        } else if next.s("kind") == Some("build_portal") && origin.y <= -8
+            && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
+            && s.on_ground && s.vel.horizontal_length() >= 0.05 && c.stationary_surveys == 0
+        {
+            // A pickup can finish while still coasting. Let the roof planner
+            // inspect the stationary stance once before leaving the mine.
+            c.last.set("strategy", "settling_portal_site");
+            c.phase = "retrying";
+            c.next = s.millis.saturating_add(300);
+            return;
+        } else if next.s("kind") == Some("build_portal")
+            && c.stationary_surveys < 2 && c.speedcast.can_light(s)
+            && c.portal_alcove.may_relocate(s, w, stage)
+            && let Some(moves) = portal_landing(s, w, stage)
+        {
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "approach_portal_alcove";
         } else if next.s("kind") == Some("build_portal")
             && let Some(moves) = portal_exit(s, w)
         {
@@ -2991,6 +3010,15 @@ impl Brain {
         {
             goal = Goal::Block(p);
             strategy = "relocate_portal";
+        } else if next.s("kind") == Some("build_portal") && origin.y < 48
+            && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
+            && s.count("obsidian") >= 10 && c.stationary_surveys < 2
+            && let Some(moves) = c.trail.route(s, w)
+            && let Some(last) = moves.last() && last.to.y > origin.y
+        {
+            goal = Goal::Block(last.to);
+            surface_walk = Some(moves);
+            strategy = "leave_stone_stair";
         } else if c.retries <= 2
             && next.s("kind") == Some("gather")
             && let Some(p) = alternate_face(s, w, next, c.retries)
@@ -3426,6 +3454,40 @@ fn portal_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<crate::path::Move>
                 return Some(leg);
             }
             if leg.len() < 10 { queue.push_back((q, leg)); }
+        }
+    }
+    None
+}
+
+// Mining the last obsidian can leave us one block below a dry shelf.
+// A low roof disqualifies both portal_exit and the open-site survey. Probe
+// only nearby, reversible steps, then preflight the actual roof and build
+// from the proposed stance. No roof work is authorized by this preview.
+fn portal_landing(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Vec<crate::path::Move>> {
+    use crate::path::MoveKind::{Ascend, Descend, Traverse};
+    let start = s.feet();
+    if !return_path::safe(s, w, start) { return None; }
+    let mut preview = s.clone();
+    let mut seen = std::collections::BTreeSet::from([start]);
+    let mut queue = VecDeque::from([(start, Vec::new())]);
+    while let Some((from, path)) = queue.pop_front() {
+        if path.len() >= 5 { continue; }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for (dy, kind, back) in [(1, Ascend, Descend), (0, Traverse, Traverse)] {
+                let to = from.offset(dx, dy, dz);
+                if to.y > start.y + 1 || seen.contains(&to) { continue; }
+                let Some(m) = return_path::dry_step(s, w, from, to, kind) else { continue; };
+                if return_path::dry_step(s, w, to, from, back).is_none() { continue; }
+                let mut leg = path.clone();
+                leg.push(m);
+                preview.pos = to.bottom_center();
+                if crate::portal::Alcove::default().start(&preview, w, stage) {
+                    return Some(leg);
+                }
+                seen.insert(to);
+                if seen.len() >= 24 { return None; }
+                queue.push_back((to, leg));
+            }
         }
     }
     None
@@ -7462,6 +7524,86 @@ mod tests {
         assert_eq!(c.failures.len(), 16);
         assert_eq!(c.failure_count, 20);
         assert_eq!(c.next, 2400);
+    }
+
+    #[test]
+    fn funded_portal_uses_recorded_stair_if_the_chamber_is_too_narrow() {
+        let (mut b, mut s, mut w) = fixture();
+        let at = |n: i32| BlockPos::new(n, -54+n, 0);
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("obsidian",10));
+        s.inventory[1] = Some(Item::new("flint_and_steel",1));
+        s.pos = at(8).bottom_center();
+        let stage = goal("credits").with("freshWorld",true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        for n in (0..=8).rev() {
+            for y in 0..=2 { w.set(at(n).offset(0,y,0),"air"); }
+            s.tick += 1;
+            s.pos = at(n).bottom_center();
+            c.trail.observe(&s,&w,true);
+        }
+        c.last = Json::obj();
+        let hint=Json::obj().with("kind","build_portal");
+        s.vel = Vec3::new(0.1,0.,0.);
+        b.scout(&mut c,&s,&w,&stage,&hint);
+        assert_eq!(c.last.s("strategy"),Some("settling_portal_site"));
+        s.vel = Vec3::ZERO;
+        b.scout(&mut c,&s,&w,&stage,&hint);
+        assert_eq!(c.last.s("strategy"),Some("leave_stone_stair"));
+        assert_eq!(b.nav.moves.last().unwrap().to,at(8));
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+        assert!(b.nav.moves.iter().all(|m| return_path::still_safe(&s,&w,m)));
+    }
+
+    #[test]
+    fn portal_approach_leaves_a_mined_trench_for_a_verified_low_roof_site() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut b, mut s, mut w) = fixture();
+            let at = |x: i32, h, z: i32| BlockPos::new(x*dx - z*dz, -54+h, x*dz + z*dx);
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    for h in 0..=3 { w.set(at(x,h,z), "air"); }
+                    if (0..=1).contains(&x) && (-2..=2).contains(&z) {
+                        w.set(at(x,-1,z), "air");
+                    }
+                }
+            }
+            s.integrated = true;
+            s.pos = at(1,-1,2).bottom_center();
+            for (slot, id, n) in [(0,"obsidian",10),(1,"diamond_pickaxe",1),
+                (2,"cobblestone",32),(3,"flint_and_steel",1)] {
+                s.inventory[slot] = Some(Item::new(id,n));
+            }
+            let stage = goal("credits").with("freshWorld",true).with("allowBreak",true)
+                .with("allowPlace",true).with("explore",true);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            assert!(portal_exit(&s,&w).is_none());
+            assert!(portal_site(&s,&w,0).is_none());
+            assert!(!c.portal_alcove.start(&s,&w,&stage));
+            assert!(portal_landing(&s,&w,&stage.clone().with("allowBreak",false)).is_none());
+            c.last = Json::obj();
+            b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind","build_portal"));
+            assert_eq!(c.last.s("strategy"), Some("approach_portal_alcove"), "{}", c.last);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert!(b.nav.moves.iter().all(|m| return_path::still_safe(&s,&w,m)));
+            s.pos = b.nav.moves.last().unwrap().to.bottom_center();
+            assert_eq!(s.feet().y,-54);
+            assert!(c.portal_alcove.start(&s,&w,&stage));
+            let mut cuts = 0;
+            while let Some((p,_)) = c.portal_alcove.target(&s,&w,&stage) {
+                assert!(p.y >= -50 && cuts < 5);
+                w.set(p,"air");
+                cuts += 1;
+            }
+            assert_eq!(cuts, 5);
+            let (tool, args) = c.portal_alcove.cleared_plan(&s,&w,&stage).unwrap();
+            assert_eq!(tool, "baritone.build");
+            assert_eq!(args.get("cells").unwrap().as_array().unwrap().len(),18);
+            w.set(s.feet().down(),"lava");
+            assert!(c.portal_alcove.cleared_plan(&s,&w,&stage).is_none());
+        }
     }
 
     #[test]
