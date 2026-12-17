@@ -62,6 +62,8 @@ def setup(proc, epoch):
     field_lab.session(proc, epoch)
     reply = server_line(f'summon skeleton {X+8.5} {Y} {Z+.5} {{Tags:["rg_shooter"]}}')
     check("Summoned" in reply, reply)
+    # Supplying summon NBT skips natural equipment initialization.
+    field.cmd(f"item replace entity {SKELETON},distance=..10] weapon.mainhand with minecraft:bow")
     field.server_items("bow", 1, owner=f"entity {SKELETON},distance=..10]", slots="weapon.mainhand")
 
 
