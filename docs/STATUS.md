@@ -2,6 +2,10 @@
 
 The December 18 fleet selector was updated to `native-7ec3f5b-f2dc4e4b56c4` with bridge SHA-256 `ebd5ace9b1b7e77a4ea8cf4c68b754844f754bf1135eb7193d5d640633d51a4c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
+The [iron pocket trial](results/dec18/iron-pocket-v176.jsonl) on build 176 reproduced the armor-stage iron survey in 1,875 translated blocks. The bot rejoined the open shaft, placed five server-confirmed cobblestone supports and stepped onto the landing in 110 ticks without taking damage. The surrounding terrain and kit were supplied. The original save replay switched objectives to water on restart and cannot verify the iron fix.
+
+The supplied build 173 iron-kit ground-cycle trial exhausted 1,200 seconds with the dragon at 22.5 health and all six beds unused. The first approach arrived about 49 seconds after the landing timeout. All ten crystals were gone. This trial did not reach credits.
+
 Build 174 comes from `5a460a1`. All 1,835 Rust tests and 1,018 Python tests passed. The [basalt island replay](results/dec18/basalt-v174.jsonl) reached the mainland at 78.07 seconds using 82 cobblestone. It climbed a 27-block spiral and shifted the bridge nine blocks to reach a stepped shore. All 56 campaign samples through landing recorded full health and hunger. The trace uses positions relative to the first sample. This proves one outward crossing on a resumed save. The return and fortress search still need verification.
 
 Build 173 comes from `992a59b`. All 1,828 Rust tests and 1,017 Python tests passed. A village path above water held a fresh run at the same position for 603 seconds across 223 retries. On replay, the new build moved over 16 horizontal blocks by 9.55 seconds without breaking or placing blocks. This replay is ineligible for the streak.

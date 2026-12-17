@@ -1,0 +1,1 @@
+{"event":"verdict","version":"native-7ec3f5b-040385f5b998","passed":true,"supplied":true,"creditsEligible":false,"stage":"armor","ironEvent":180,"actions":[["rejoin_ore_shaft",296],["shaft_up",312],["shaft_up",359],["change_stair_origin",395]],"ticks":110,"blocks":{"cobblestone":5},"landing":[-32,65,-1],"serverVerified":true}
