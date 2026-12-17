@@ -300,6 +300,7 @@ pub(super) struct Campaign {
     /// Where repeated stone scouts started and how many have failed within a
     /// short walk of it. See `STONE_LOOP_LIMIT`.
     stone_loop: Option<(BlockPos, u32)>,
+    trunk_attempt: Option<BlockPos>,
     dimension: String,
 }
 impl Campaign {
@@ -860,6 +861,7 @@ impl Brain {
             last_survey: None,
             stationary_surveys: 0,
             stone_loop: None,
+            trunk_attempt: None,
             dimension: s.dimension.clone(),
         };
         let r = c.report(s);
@@ -2835,6 +2837,7 @@ impl Brain {
             goal = Goal::Block(support);
             strategy = "recover_footing";
         } else if stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
+            && c.trunk_attempt != Some(origin)
             && (next.s("kind") == Some("scout") || food_search)
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && let Some(m) = vertical::crown(s, w, allow_break)
@@ -3309,16 +3312,25 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "leave_canopy";
-            } else if fresh_scout && c.stationary_surveys >= 2
-                && c.stone_loop == Some((origin, 1)) && stage.b("explore") != Some(false)
+            } else if allow_break && stage.b("freshWorld") == Some(true)
+                && c.trunk_attempt != Some(origin) && stage.b("explore") != Some(false)
                 && self.nav_task.is_none() && self.mission.is_none() && !self.workshop.busy()
                 && w.block(origin.down()).is_some_and(|b| b.id.ends_with("_log"))
+                && ((fresh_scout && c.stationary_surveys >= 2 && c.stone_loop == Some((origin, 1)))
+                    || (next.s("kind") == Some("craft") && stage.s("goal") == Some("credits")
+                        && stage.b("allowPlace") != Some(false) && s.integrated
+                        && c.last.s("phase") == Some("job_failed")
+                        && c.last.s("job").and_then(|id| self.jobs.get(id)).is_some_and(|job|
+                            job.tool == "crafting.craft" && job.state == JobState::Failed
+                            && job.result.s("failure") == Some("no_station_placement")
+                            && job.result.b("cleanupComplete") == Some(true))
+                        && crate::workshop::station_site(s, w, &[]).is_none()))
                 && let Some(m) = vertical::trunk(s, w)
             {
-                // Workshop handoffs at the same feet exhaust the general
-                // canopy retry limit. On the first stone survey only, after
-                // dry walks fail, accept a freshly proven rooted trunk.
-                // The executor rechecks the whole column before each swing.
+                // Dry walks and station relocation failed. Do not wait for
+                // leaf decay to open a table site. Share one verified cut per
+                // stance with the first stone survey, even if the cut stalls.
+                c.trunk_attempt = Some(origin);
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "leave_canopy";
@@ -3367,7 +3379,7 @@ impl Brain {
             || ids.contains(&"water")
             || ids.contains(&"lava"))
             && return_step.is_none())
-            || matches!(next.s("kind"), Some("smelt" | "craft"))
+            || (matches!(next.s("kind"), Some("smelt" | "craft")) && strategy != "leave_canopy")
             || matches!(
                 strategy,
                 "approach_gravel" | "approach_bank" | "recover_footing" | "reach_return_step" | "relocate_portal"
@@ -7898,6 +7910,51 @@ mod tests {
             w.set(s.feet().down().down(),"lava");
             b.campaign_tick(&s,&w);
             assert!(b.nav_task.is_none());
+        }
+    }
+
+    #[test]
+    fn trapped_table_job_shares_one_rooted_cut_with_stone_scout() {
+        for case in ["blocked", "other_failure", "unfinished", "wet", "no_break", "no_explore"] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 67.;
+            let f = s.feet();
+            s.inventory[0] = Some(Item::new("crafting_table", 1));
+            w.set(f.offset(0, -4, 0), "dirt");
+            for dy in -3..=-1 { w.set(f.offset(0, dy, 0), "oak_log[axis=y]"); }
+            for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let side = f.offset(x, 0, z);
+                w.set(side, "oak_leaves[distance=1,persistent=false,waterlogged=false]");
+                w.set(side.up(), "oak_leaves[distance=2,persistent=false,waterlogged=false]");
+                w.set(side.offset(0, -3, 0), "leaf_litter");
+            }
+            if case == "wet" { w.set(f.offset(1, -2, 0), "water"); }
+            let stage = goal("credits").with("freshWorld", true)
+                .with("allowBreak", case != "no_break").with("explore", case != "no_explore");
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let (job, _) = b.jobs.start(s.millis, "crafting.craft", "table", Json::obj()).unwrap();
+            let failure = if case == "other_failure" { "recipe_unavailable" } else { "no_station_placement" };
+            b.jobs.finish(&job.id, JobState::Failed, Json::obj().with("failure", failure)
+                .with("cleanupComplete", case != "unfinished"));
+            c.last = Json::obj().with("phase", "job_failed").with("job", job.id);
+            let hint = Json::obj().with("kind", "craft");
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            if case != "blocked" {
+                assert!(b.nav.moves.iter().all(|m| !m.breaks.contains(&f.down())), "{case}");
+                continue;
+            }
+            assert_eq!(c.last.s("strategy"), Some("leave_canopy"), "{}", c.last);
+            assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            assert_eq!(b.nav.moves.len(), 1);
+            assert_eq!(b.nav.moves[0].breaks, vec![f.down()]);
+            b.nav.stop();
+            b.nav_task = None;
+            for retry in [hint, Json::obj().with("kind", "scout").with("lookFor", vec!["stone"])] {
+                b.scout(&mut c, &s, &w, &stage, &retry);
+                assert!(b.nav.moves.iter().all(|m| !m.breaks.contains(&f.down())));
+            }
         }
     }
 
