@@ -178,7 +178,7 @@ fn search(
     widen: bool,
     avoid: Option<BlockPos>,
 ) -> Option<Vec<Move>> {
-    let start = s.feet();
+    let start = crate::forage::survey_feet(s,w);
     let descending = wood && start.y >= 96;
     let sand = wood && quiet_bank(s);
     let dry = |p: BlockPos| {

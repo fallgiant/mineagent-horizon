@@ -760,7 +760,27 @@ fn berries(
     best.map(|(p, side, fruit, _)| (p, side, fruit))
 }
 
+// The navigation executor stands above a path, but raw position.floor()
+// lies inside it. Only promote an observed, loaded path at its actual
+// top surface. Keep real eye height and collision coordinates untouched.
+pub(crate) fn village_path(b: &crate::blocks::BlockInfo) -> bool {
+    b.id == "dirt_path" && b.standable() && !b.falls && b.fluid == Fluid::None
+        && (b.collision - 0.9375).abs() < 0.001
+}
+
+pub(crate) fn survey_feet(s: &Snapshot, w: &dyn BlockView) -> BlockPos {
+    let p = s.feet();
+    if s.on_ground && !s.in_water && !s.in_lava
+        && (s.pos.y - p.y as f64 - 0.9375).abs() < 0.001
+        && w.block(p).is_some_and(|b| village_path(&b))
+    { p.up() } else { p }
+}
+
 fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
+    can_survey_from(s, w, exit, s.feet())
+}
+
+fn can_survey_from(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>, from: BlockPos) -> bool {
     s.in_world
         && !s.dead
         && s.pos.is_finite()
@@ -769,7 +789,7 @@ fn can_survey(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> bool {
         && !s.in_lava
         && exit.is_none()
         && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
-        && safe(w, s.feet())
+        && safe(w, from)
 }
 
 fn roofed(w: &dyn BlockView, p: BlockPos) -> bool {
@@ -871,7 +891,7 @@ impl Forage {
     // Search from known footing, then verify the route the navigator will plan.
     fn local_leg(&self, s: &Snapshot, w: &dyn BlockView, span: f64, climbing: bool) -> Option<BlockPos> {
         use std::collections::{HashSet, VecDeque};
-        let start = s.feet();
+        let start = survey_feet(s,w);
         let mut ctx = dry_context(w);
         ctx.allow_sprint = false;
         let mut queue = VecDeque::from([(start, start)]);
@@ -964,8 +984,8 @@ impl Forage {
         ranking: Option<(CoveragePenalty<'_>, Option<ViewPenalty>)>,
     ) -> Option<BlockPos> {
         let coverage = ranking.map(|(score,_)|score);
-        let origin = s.feet();
-        if !can_survey(s, w, exit) {
+        let origin = survey_feet(s,w);
+        if !can_survey_from(s, w, exit, origin) {
             return None;
         }
         // A mob chase or resupply can end far from the last mining

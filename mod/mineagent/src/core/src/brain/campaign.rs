@@ -3077,7 +3077,7 @@ impl Brain {
         // Turning the same angle after each equal-length leg traces a
         // bounded polygon. Hold a heading while making progress and choose
         // another only after a blocked leg or an unrelated task.
-        let origin = s.feet();
+        let origin = crate::forage::survey_feet(s,w);
         if !ids.iter().any(|id| id.ends_with("_ore")) {
             c.ore_surveys.clear();
             c.wet_probe = None;
@@ -8726,6 +8726,64 @@ mod tests {
             assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
             if matches!(key, "ready" | "unarmored") {
                 assert!(b.nav.settings.allow_sprint);
+            }
+        }
+    }
+
+    #[test]
+    fn dry_village_pier_reports_supported_feet_through_survey_handoff() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            let f = BlockPos::new(-17,63,-21);
+            let at = |forward,side| f.offset(dx*forward+dz*side,0,dz*forward-dx*side);
+            s.pos=f.bottom_center().add(Vec3::new(0.155*dx as f64,-0.0625,0.155*dz as f64));
+            s.on_ground=true;
+            s.integrated=true;
+            w.ground=61;
+            for n in -12..=12 {
+                for side in -12..=12 {
+                    let p = at(n,side);
+                    w.set(p.down().down(),"water");
+                    let floor=if (0..=2).contains(&side) {
+                        if (side==1 && n<=1) || (n==2 && side!=1) { "grass_block" } else { "dirt_path" }
+                    } else { "water" };
+                    w.set(p.down(),floor);
+                }
+            }
+            s.inventory[0] = Some(Item::new("water_bucket",1));
+            s.inventory[1] = Some(Item::new("diamond_pickaxe",1));
+            assert_eq!(s.feet(), f.down());
+            assert_eq!(crate::forage::survey_feet(&s,&w),f);
+            assert_eq!(crate::path::executor::standing_pos(&s,&w),f);
+            assert!(!return_path::safe(&s,&w,f),"no mining permission from a path");
+            let frontier = crate::forage::Forage::default().frontier(&s,&w,0,10.,None).unwrap();
+            assert!(frontier.y==f.y && crate::forage::safe(&w,frontier));
+            let mut airborne=s.clone();
+            airborne.on_ground=false;
+            assert_eq!(crate::forage::survey_feet(&airborne,&w),airborne.feet());
+            let stage=goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last=Json::obj();
+            c.last_survey=Some(f);
+            c.stationary_surveys=1;
+            let hint=Json::obj().with("kind","scout").with("lookFor",vec!["obsidian","lava"]);
+            crate::path::with_tick_budget(std::time::Duration::ZERO,||b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("leave_bank_pocket"),"{}",c.last);
+            assert_eq!(b.nav.moves.first().unwrap().from,f);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert!(b.nav.moves.last().unwrap().to.dist_sqr(f)>=9);
+            for m in &b.nav.moves {
+                assert!(m.breaks.is_empty() && m.place.is_none());
+                assert!(return_path::surface_step(&s,&w,m.from,m.to,m.kind).is_some());
+                assert!(return_path::surface_step(&s,&w,m.to,m.from,m.kind).is_some());
+            }
+            let first=&b.nav.moves[0];
+            w.set(first.to.down(),"water");
+            assert!(return_path::surface_step(&s,&w,first.from,first.to,first.kind).is_none());
+            for bad in ["air","water","oak_slab[type=bottom]","farmland"] {
+                w.set(f.down(),bad);
+                assert_eq!(crate::forage::survey_feet(&s,&w),s.feet());
             }
         }
     }

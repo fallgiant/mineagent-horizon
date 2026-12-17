@@ -153,9 +153,9 @@ impl Forage {
     ) -> Option<Vec<crate::path::Move>> {
         use crate::path::MoveKind::{Ascend, Descend, Traverse};
         use std::collections::HashSet;
-        let start = s.feet();
+        let start = survey_feet(s,world);
         if !self.allow_kitchen || !s.integrated || self.food_miss != Some(s.tick)
-            || !can_survey(s,world,None) || s.creative || s.health < 8.
+            || !can_survey_from(s,world,None,start) || s.creative || s.health < 8.
             // A fed miner can still have no travel food. On a repeated
             // empty survey use the same reversible route before waiting
             // for hunger to fall or cycling through short local exits.
@@ -313,7 +313,7 @@ pub(super) fn choose(
     ctx: &PathContext<'_>,
     candidates: &[(f64, BlockPos)],
 ) -> Option<BlockPos> {
-    let origin = s.feet();
+    let origin = survey_feet(s,w);
     let mut remaining = [5, 3, 3];
     let mut blocked: [Vec<Vec3>; 3] = Default::default();
     let mut deferred = Vec::new();

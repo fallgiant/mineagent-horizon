@@ -68,6 +68,11 @@ pub(super) fn safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
 // authorize a dig, underground return or emergency retreat on this basis.
 pub(super) fn surface_safe(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
     let Some(floor) = w.block(p.down()) else { return false; };
+    // Village piers are dry even if the block below the path is water.
+    // Keep the full-block requirement for mining and escape shafts.
+    if crate::forage::village_path(&floor) {
+        return clear(w,p) && clear(w,p.up()) && dry_surroundings(s,w,p);
+    }
     if !floor.falls {
         return safe(s, w, p);
     }
