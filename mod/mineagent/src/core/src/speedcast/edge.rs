@@ -130,7 +130,9 @@ impl Rim {
         // Keep the actual shore paired with each scoop. Never predict that
         // cooling the pool will create a safe new walking surface.
         let mut supply = Vec::new();
-        for side in [4, -1] {
+        let mut shores = [(4, 0), (-1, 0)];
+        for (side, end) in &mut shores {
+            let side = *side;
             for z in -1..=8 {
                 if !self.dry(w, side, z) {
                     break;
@@ -138,6 +140,7 @@ impl Rim {
                 if z < 1 {
                     continue;
                 }
+                *end = z;
                 let stand = self.p(side, 1, z);
                 let mut preview = s.clone();
                 preview.pos = stand.bottom_center();
@@ -164,6 +167,13 @@ impl Rim {
                 break;
             }
         }
+        // Nine perpendicular donors already suffice with the proven
+        // opening salvage. Preserve that plan before considering a fan.
+        let direct = supply.len();
+        if direct < 9 {
+            self.donor_fan(s, w, shores, &mut supply);
+        }
+        let fan_donors = supply.len() - direct;
         trim.sort_by_key(|(q, _)| q.dist_sqr(start));
         // A narrow pool can still fund all ten pours. After the plug is
         // set, the second center is about to be replaced by water. Save
@@ -179,8 +189,51 @@ impl Rim {
             rim: self,
             deep_drain,
             supply,
+            fan_donors,
             trim,
         }).ok_or("supplyRays")
+    }
+
+    // A bend or boulder can end a walkable shore before its last reachable
+    // donor. Use only the uninterrupted bank already proved by inspect().
+    // All rays stay beyond the built mould (z >= 2), except from z=1 where
+    // they stay in the outermost lane (x=0 or 3), clear of both backstops.
+    fn donor_fan(
+        self, s: &Snapshot, w: &dyn BlockView, shores: [(i32, i32); 2],
+        supply: &mut Vec<(BlockPos, BlockPos)>,
+    ) {
+        let mut budget = 24;
+        let mut preview = s.clone();
+        for (side, end) in shores {
+            for z in 1..=end {
+                let stand = self.p(side, 1, z);
+                preview.pos = stand.bottom_center();
+                for offset in [1, 2, -1, -2] {
+                    let row = z + offset;
+                    if !(2..=8).contains(&row) {
+                        continue;
+                    }
+                    for depth in 1..=if z == 1 { 1 } else { 2 } {
+                        let x = if side == 4 { side - depth } else { side + depth };
+                        let q = self.p(x, 0, row);
+                        if supply.iter().any(|&(_, p)| p == q)
+                            || !source(w, q, false) || !air(w, q.up())
+                        {
+                            continue;
+                        }
+                        budget -= 1;
+                        if can_collect(&preview, w, q) {
+                            supply.push((stand, q));
+                        }
+                        // Two alternate sources for off-center misses. The
+                        // ordinary click and receipt checks remain mandatory.
+                        if supply.len() >= 12 || budget == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -302,6 +355,7 @@ struct Plan {
     rim: Rim,
     deep_drain: bool,
     supply: Vec<(BlockPos, BlockPos)>,
+    fan_donors: usize,
     trim: Vec<(BlockPos, &'static str)>,
 }
 impl Plan {
@@ -416,6 +470,7 @@ pub(super) fn preview(s: &Snapshot, w: &dyn BlockView) -> Result<Json, &'static 
             .with("blocksNeeded", 14)
             .with("trim", plan.trim_json())
             .with("salvageRim", plan.salvage())
+            .with("fanDonors", plan.fan_donors)
             .with("deepDrain", plan.deep_drain)
             .with("sources", plan.supply.len() + usize::from(plan.salvage())),
     )
@@ -739,6 +794,7 @@ impl Run {
             .with("stage", self.trace.stage)
             .with("index", self.i)
             .with("salvageRim", self.plan.salvage())
+            .with("fanDonors", self.plan.fan_donors)
             .with("salvaged", self.salvaged)
             .with("deepDrain", self.plan.deep_drain)
             .with("drainCooled", self.drain_cooled)
@@ -918,6 +974,10 @@ impl Run {
         let mut preview = s.clone();
         let (here_x, here_z) = self.bank_xz(s.feet());
         for &(stand, q) in &self.plan.supply {
+            let (x, z) = self.bank_xz(stand);
+            if self.plan.fan_donors > 0 && !(-1..=z).all(|row| self.plan.rim.dry(w, x, row)) {
+                continue;
+            }
             if !source(w, q, false)
                 || !air(w, q.up())
                 || !bank(w, stand.down())
@@ -929,7 +989,6 @@ impl Run {
             if can_collect(s, w, q) {
                 return Some((s.feet(), Act::Scoop(q, false)));
             }
-            let (x, z) = self.bank_xz(stand);
             // After the first pickup the actual off-centre ray can clip
             // the mould. Try the intervening dry step before walking all
             // the way to the original station. Always advance on this
@@ -1189,7 +1248,7 @@ impl Run {
                     return Some(pause());
                 }
             }
-            if !supported || self.salvaged && !self.plan.donors_intact(w) {
+            if !supported || (self.salvaged || self.plan.fan_donors > 0) && !self.plan.donors_intact(w) {
                 let src = p(2, 0, 0);
                 if self.water != Some(src) {
                     return None;
@@ -1605,11 +1664,82 @@ mod tests {
     }
 
     #[test]
+    fn oblique_donors_on_short_shores_stay_visible_after_building_the_mould() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            assert_eq!(launch(&sim).plan.fan_donors, 0);
+            for x in [-1, 4] {
+                sim.world.set(r.p(x, 1, 3), "stone");
+            }
+            let run = launch(&sim);
+            let plan = &run.plan;
+            assert_eq!(plan.rim.origin, r.origin);
+            assert!(plan.fan_donors >= 4 && !plan.salvage());
+            assert_eq!(plan.supply.len() - plan.fan_donors, 6);
+            assert_eq!(hint(&snapshot(&sim), &sim.world).unwrap().i("fanDonors"),
+                Some(plan.fan_donors as i64));
+            // Include the filled frame and both water stops. No supply ray
+            // may rely on a corner of the not-yet-built mould staying open.
+            for x in 0..4 {
+                for y in 0..=4 {
+                    sim.world.set(r.p(x, y, 0), "obsidian");
+                }
+            }
+            for x in 1..=2 {
+                for y in 0..=4 {
+                    sim.world.set(r.p(x, y, 1), "cobblestone");
+                }
+            }
+            let mut distinct = std::collections::HashSet::new();
+            for &(stand, q) in &plan.supply {
+                let (x, z) = run.bank_xz(stand);
+                assert!(matches!(x, -1 | 4) && (1..=2).contains(&z));
+                assert!(distinct.insert(q) && source(&sim.world, q, false));
+                sim.pos = stand.bottom_center();
+                assert!(can_collect(&snapshot(&sim), &sim.world, q), "{dir:?} {stand:?} {q:?}");
+            }
+            assert!(distinct.iter().filter(|&&p| run.bank_xz(p).1 >= 3).count() >= 4);
+        }
+    }
+
+    #[test]
+    fn oblique_donors_require_intact_shores_sources_and_live_rays() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            for x in [-1, 4] {
+                sim.world.set(r.p(x, 1, 3), "stone");
+            }
+            let mut run = launch(&sim);
+            let stand = r.p(4, 1, 2);
+            let q = r.p(2, 0, 3);
+            assert!(run.plan.supply.contains(&(stand, q)));
+            run.plan.supply = vec![(stand, q)];
+            run.plan.fan_donors = 1;
+            sim.pos = stand.bottom_center();
+            assert!(matches!(run.scoop(&snapshot(&sim), &sim.world),
+                Some((p, Act::Scoop(t, false))) if p == stand && t == q));
+            for (p, id) in [(r.p(4, 0, 1), "lava"), (q, "lava[level=3]"), (q.up(), "stone")] {
+                let mut changed = sim.world.clone();
+                changed.set(p, id);
+                assert!(run.scoop(&snapshot(&sim), &changed).is_none());
+            }
+            // A solid second obstruction on each side removes the z=2
+            // stances. Never extrapolate the coast past either obstacle.
+            for x in [-1, 4] {
+                sim.world.set(r.p(x, 1, 2), "stone");
+            }
+            sim.pos = r.p(1, 1, -2).bottom_center();
+            assert!(matches!(r.inspect(&snapshot(&sim), &sim.world), Err("supplyRays")));
+        }
+    }
+
+    #[test]
     fn nine_external_donors_need_an_exact_center_pickup_in_each_rotation() {
         for d in DIR {
             let (r, mut sim) = narrow(d);
             let mut run = launch(&sim);
             assert_eq!(run.plan.supply.len(), 9);
+            assert_eq!(run.plan.fan_donors, 0);
             let plug = r.p(1, 0, 0);
             let donor = r.p(2, 0, 0);
             run.i = 1;
