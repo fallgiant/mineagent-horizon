@@ -805,6 +805,44 @@ impl Brain {
         self.event("campaign_started", r.clone());
         r
     }
+    // A cheap entry tag survives a task switch inside Brain::tick. Build
+    // the detailed exit record only for a new peak or a slow tick.
+    pub fn timing_lane(&self) -> (&'static str, &'static str, Option<&'static str>) {
+        let phase = self.campaign.as_ref().map_or("idle", |c| c.phase);
+        let task = match &self.nav_task {
+            Some(NavTask::Mine { .. }) => "mine",
+            Some(NavTask::Follow { .. }) => "follow",
+            Some(NavTask::Goto) => "goto",
+            None if self.combat.engaged() => "combat",
+            None if self.workshop.busy() => "workshop",
+            None if self.mission.is_some() => "mission",
+            None => "idle",
+        };
+        (phase, task, self.nav.moves.get(self.nav.index).map(|m| m.kind.name()))
+    }
+
+    pub fn timing_context(&self) -> Json {
+        let (phase, task, movement) = self.timing_lane();
+        let campaign = self.campaign.as_ref();
+        let mission = self.mission.as_ref().map(|_| self.mission_status());
+        let last = campaign.map(|c| &c.last);
+        let next = mission.as_ref().and_then(|m| m.get("next"))
+            .or_else(|| last.and_then(|r| r.get("next")));
+        let nav = self.nav.status();
+        Json::obj()
+            .with("phase", phase).with("task", task).with("move", movement)
+            .with("missionPhase", mission.as_ref().and_then(|m| m.s("phase")))
+            .with("strategy", last.and_then(|r| r.s("strategy")))
+            .with("attempt", campaign.map(|c| c.attempts))
+            .with("action", last.and_then(|r| r.s("action")))
+            .with("step", next.and_then(|r| r.s("kind")))
+            .with("resource", next.and_then(|r| r.get("lookFor")).and_then(Json::as_array)
+                .and_then(|ids| ids.first()).and_then(Json::as_str))
+            .with("planning", nav.b("planning")).with("expanded", nav.i("searchExpanded"))
+            .with("replans", self.nav.replans).with("combat", self.combat.engaged())
+            .with("workshop", self.workshop.busy())
+    }
+
     pub(super) fn campaign_status(&self, s: &Snapshot) -> Json {
         match &self.campaign {
             Some(c) => {
@@ -4114,6 +4152,26 @@ mod tests {
         s.millis += ms;
         b.tick(s, w)
     }
+    #[test]
+    fn timing_preserves_entry_task_across_a_campaign_handoff() {
+        let (mut b, s, w) = fixture();
+        start(&mut b, &s, &w, goal("credits"));
+        let before = b.timing_lane();
+        let c = b.campaign.as_mut().unwrap();
+        c.phase = "exploring";
+        c.attempts = 41;
+        c.last = Json::obj().with("strategy", "shaft_down")
+            .with("next", Json::obj().with("kind", "scout").with("lookFor", vec!["iron_ore"]));
+        b.nav_task = Some(NavTask::Goto);
+        let after = b.timing_context();
+        assert_eq!(before.0, "planning");
+        assert_eq!(before.1, "idle");
+        assert_eq!(after.s("task"), Some("goto"));
+        assert_eq!(after.i("attempt"), Some(41));
+        assert_eq!(after.s("strategy"), Some("shaft_down"));
+        assert_eq!(after.s("resource"), Some("iron_ore"));
+    }
+
     #[test]
     fn hungry_end_campaign_keeps_the_arena_during_tracking_gaps_and_eats_available_meals() {
         for food in [14, 10, 5] {

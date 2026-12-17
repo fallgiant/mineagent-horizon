@@ -131,6 +131,20 @@ class TransitionTests(unittest.TestCase):
             self.assertIs(result["fullbright"], True)
             self.assertNotIn("fullbright", self.state)
 
+    def test_peak_context_propagates_only_with_matching_metrics(self):
+        row = dict(sequence=1,tick=12,snapshotUs=100,brainUs=58000,tickUs=59000)
+        detail = dict(completedTicks=4,ticksOver50ms=1,peakSnapshotSequence=1,peakBrainSequence=1,
+                      peakTickSequence=1,lastOver50msSequence=1,contexts=[row])
+        for observed in (59000,60000):
+            adapter = dict(peakSnapshotUs=100,peakBrainUs=58000,peakTickUs=observed,
+                           snapshotUs=5,brainUs=6,tickUs=20,timingDetail=detail)
+            with patch.object(credits,"control",side_effect=[self.state,self.status]), patch.object(
+                credits,"native",return_value=dict(self.bridge,adapter=adapter)):
+                result=credits.guard("fresh","same")
+                self.assertEqual(result["agentTimingUs"]["peakTickUs"],observed)
+                self.assertEqual(result.get("agentTimingDetail"),detail if observed==59000 else None)
+                self.assertNotIn("agentTimingDetail",self.state)
+
     def test_no_client_or_server_change_during_gap(self):
         for state,status,bridge in [
             (dict(self.state,world="other"),self.status,self.bridge),

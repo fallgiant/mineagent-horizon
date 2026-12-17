@@ -23,6 +23,7 @@ import uuid
 
 from field import LABS, check
 from mq import INSTANCE, call, ctl
+from timing import timing_detail
 
 END = "minecraft:the_end"
 OVERWORLD = "minecraft:overworld"
@@ -406,6 +407,9 @@ def guard(name, epoch):
             timing = {k: adapter[k] for k in (
                 "snapshotUs", "brainUs", "tickUs", "peakSnapshotUs", "peakBrainUs", "peakTickUs"
             ) if type(adapter.get(k)) is int and adapter[k] >= 0}
+            detail = timing_detail(adapter.get("timingDetail"), timing)
+            if detail is not None:
+                state = dict(state, agentTimingDetail=detail)
             if type(adapter.get("fullbright")) is bool:
                 state = dict(state, fullbright=adapter["fullbright"])
             return dict(state, agentTimingUs=timing) if timing else state
@@ -511,7 +515,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 emit("campaign", threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
                                           for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength", "planning", "searchExpanded")},
-                     agentTimingUs=state.get("agentTimingUs"), fullbright=state.get("fullbright"),
+                     agentTimingUs=state.get("agentTimingUs"), agentTimingDetail=state.get("agentTimingDetail"),
+                     fullbright=state.get("fullbright"),
                      jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],

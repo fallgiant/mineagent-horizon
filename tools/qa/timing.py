@@ -4,8 +4,9 @@ python3 -B tools/qa/timing.py ~/.cache/horizon-mineagent/logs/series-15.jsonl
 Pass --json for all groups, reset boundaries and bracketed record changes.
 The adapter reports the last completed tick and independent running maxima.
 Credits samples occur on state changes or heartbeat, not once per game tick.
-A record can only be bracketed by two samples. Matching endpoints cannot
-establish what ran between them. Times are agent costs, not rendered FPS.
+Newer adapters provide exact completed-tick counters and peak contexts.
+Legacy peak windows only bracket observations. Timings measure agent work,
+not rendered FPS. The 50 ms counter is independent of --budget-us.
 """
 import argparse
 from collections import defaultdict
@@ -17,6 +18,62 @@ import sys
 
 METRICS = ("snapshotUs", "brainUs", "tickUs")
 PEAKS = dict(zip(METRICS, ("peakSnapshotUs", "peakBrainUs", "peakTickUs")))
+
+
+SEQUENCES = {"peakSnapshotUs": "peakSnapshotSequence", "peakBrainUs": "peakBrainSequence",
+             "peakTickUs": "peakTickSequence"}
+SLOW = "lastOver50msSequence"
+
+
+def timing_detail(value, metrics):
+    """Ignore malformed optional diagnostics without affecting live campaign control."""
+    if not isinstance(value, dict):
+        return None
+    keys = ("completedTicks", "ticksOver50ms", *SEQUENCES.values(), SLOW)
+    if any(type(value.get(k)) is not int or value[k] < 0 for k in keys):
+        return None
+    ticks, slow = value["completedTicks"], value["ticksOver50ms"]
+    rows = value.get("contexts")
+    if not ticks or slow > ticks or bool(slow) != bool(value[SLOW]) or not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        return None
+    known = {}
+    for r in rows:
+        if not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("sequence", "tick", *METRICS)):
+            return None
+        seq = r["sequence"]
+        if not 1 <= seq <= ticks or seq in known:
+            return None
+        known[seq] = r
+    if set(known) != {value[k] for k in (*SEQUENCES.values(), SLOW) if value[k]}:
+        return None
+    for metric, peak in PEAKS.items():
+        sample = known.get(value[SEQUENCES[peak]])
+        if not sample or sample[metric] != metrics.get(peak):
+            return None
+    # Timings truncate to whole microseconds. The adapter tests nanoseconds.
+    if slow and known[value[SLOW]]["tickUs"] < 50_000:
+        return None
+    return value
+
+
+def counter_segment(detail, seconds, segment):
+    return dict(segment=segment, firstSeconds=seconds, startTicks=detail["completedTicks"],
+                startOver50ms=detail["ticksOver50ms"], overrunSamples=[])
+
+
+def update_counter(counter, detail, seconds):
+    ticks, slow = detail["completedTicks"], detail["ticksOver50ms"]
+    delta = slow-counter.get("ticksOver50ms", slow)
+    if not 0 <= delta <= ticks-counter.get("completedTicks", ticks):
+        raise ValueError("Inconsistent adapter tick counters")
+    by_seq = {r["sequence"]: r for r in detail["contexts"]}
+    if delta:
+        counter["overrunSamples"].append(dict(seconds=seconds, newOverruns=delta,
+                                              last=by_seq[detail[SLOW]]))
+    counter.update(lastSeconds=seconds, completedTicks=ticks, ticksOver50ms=slow,
+                   observedTicks=ticks-counter["startTicks"], observedOver50ms=slow-counter["startOver50ms"],
+                   peaks={k: by_seq[detail[seq]] for k,seq in SEQUENCES.items()},
+                   lastOver50ms=by_seq.get(detail[SLOW]))
 
 
 def summarize(samples, budget):
@@ -43,7 +100,8 @@ def context(row):
 def analyze(lines, budget=50_000):
     if type(budget) is not int or budget <= 0:
         raise ValueError("Expected a positive integer budget in microseconds")
-    samples, baseline, records = [], [], []
+    samples, baseline, records, counters = [], [], [], []
+    counter = None
     groups = defaultdict(list)
     previous = timing = instance = version = None
     missing = 0
@@ -72,14 +130,20 @@ def analyze(lines, budget=50_000):
                 or any(row.get(k) is not None and not isinstance(row[k], dict)
                        for k in ("navigation", "next", "lastNext"))):
             raise ValueError(f"Invalid timing sample on line {lineno}")
+        detail = timing_detail(row.get("agentTimingDetail"), t)
         now = context(row)
         if timing is not None:
             if row.get("instance") != instance:
                 boundary = "changed-instance"
             elif stamp < previous["seconds"]:
                 raise ValueError(f"Campaign clock regressed on line {lineno}")
+            elif detail and counter and (detail["completedTicks"] < counter["completedTicks"]
+                                         or detail["ticksOver50ms"] < counter["ticksOver50ms"]):
+                boundary = "counter-reset"
             elif any(t[k] < timing[k] for k in PEAKS.values()):
                 boundary = "reset"
+        if boundary or not detail:
+            counter = None
         if boundary:
             baseline.append(dict(reason=boundary, seconds=stamp, version=version,
                                  initial={key: t[key] for key in PEAKS.values()}))
@@ -92,6 +156,11 @@ def analyze(lines, budget=50_000):
                                     spanSeconds=round(stamp-previous["seconds"], 3),
                                     matchingEndpoints=matching, newMaxima=changed,
                                     tickExcessUs=max(0, changed.get("peakTickUs", 0)-budget)))
+        if detail:
+            if counter is None:
+                counter = counter_segment(detail, stamp, len(baseline))
+                counters.append(counter)
+            update_counter(counter, detail, stamp)
         groups[now["phase"], now["strategy"]].append(t)
         samples.append(t)
         previous, timing, instance = now, t, row.get("instance")
@@ -102,7 +171,7 @@ def analyze(lines, budget=50_000):
                 sampledByContext=[dict(phase=k[0], strategy=k[1], **summarize(group, budget))
                                   for k, group in sorted(groups.items(), key=lambda pair:
                                       -max(t["tickUs"] for t in pair[1]))],
-                segments=baseline, recordWindows=records,
+                segments=baseline, recordWindows=records, adapterCounters=counters,
                 overBudgetTickRecords=sum(r["tickExcessUs"] > 0 for r in records),
                 interpretation="Sparse samples. Interval endpoints do not identify the cause or spike frequency.")
 
@@ -122,6 +191,14 @@ def display(data):
         label = " -> ".join(f'{v["phase"] or "-"}/{v["strategy"] or "-"}' for v in (a,b))
         print(f'{a["seconds"]:>8.2f}–{b["seconds"]:.2f}s  {label}  {record["newMaxima"]}'
               f'  tick excess {record["tickExcessUs"]} us')
+    for counters in data["adapterCounters"]:
+        print(f'Adapter lifetime {counters["ticksOver50ms"]}/{counters["completedTicks"]} ticks over 50 ms, '
+              f'between samples {counters["observedOver50ms"]}/{counters["observedTicks"]}')
+        for metric, key in PEAKS.items():
+            ctx = counters["peaks"][key]
+            print(f'  {key} {ctx[metric]} us, pass {ctx["sequence"]}, game tick {ctx["tick"]}, '
+                  f'{ctx.get("beforePhase")}/{ctx.get("beforeTask")} -> {ctx.get("phase")}/{ctx.get("task")}, '
+                  f'strategy {ctx.get("strategy")}, step {ctx.get("step")}, resource {ctx.get("resource")}')
     print(data["interpretation"])
 
 

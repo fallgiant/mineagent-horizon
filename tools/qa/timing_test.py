@@ -2,7 +2,8 @@
 import json
 import unittest
 
-from timing import analyze
+from timing import analyze, timing_detail, display
+from unittest.mock import patch
 
 
 def sample(seconds, tick=100, peak=1_000, brain_peak=800, **options):
@@ -17,7 +18,57 @@ def report(*rows, budget=50_000):
     return analyze(map(json.dumps, rows), budget)
 
 
+def instrumented(seconds, ticks, slow=0):
+    record = dict(sequence=1, tick=7, snapshotUs=70, brainUs=800, tickUs=1_000,
+                  phase="mission", task="mine", strategy="shaft_down")
+    data = dict(completedTicks=ticks, ticksOver50ms=slow, peakSnapshotSequence=1, peakBrainSequence=1,
+                peakTickSequence=1, lastOver50msSequence=0, contexts=[record])
+    if slow:
+        peak = dict(record, sequence=4, tick=10, snapshotUs=60, brainUs=57_816, tickUs=58_404,
+                    beforeTask="goto", beforePhase="exploring", task="mission")
+        data.update(peakBrainSequence=4, peakTickSequence=4, lastOver50msSequence=4)
+        data["contexts"].append(peak)
+        if slow > 1:
+            data["lastOver50msSequence"] = ticks
+            data["contexts"].append(dict(peak, sequence=ticks, tick=15, tickUs=53_000, brainUs=51_000))
+        return sample(seconds, peak=58_404, brain_peak=57_816, agentTimingDetail=data)
+    return sample(seconds, agentTimingDetail=data)
+
+
 class Timing(unittest.TestCase):
+    def test_exact_peak_context_and_count_are_independent_of_sample_budget(self):
+        r = report(instrumented(1,3), instrumented(2,5,1), instrumented(3,20,6), budget=100_000)
+        counter, = r["adapterCounters"]
+        self.assertEqual(r["overBudgetTickRecords"], 0)
+        self.assertEqual((counter["observedTicks"],counter["observedOver50ms"]),(17,6))
+        self.assertEqual(counter["peaks"]["peakBrainUs"]["tick"],10)
+        self.assertEqual(counter["peaks"]["peakSnapshotUs"]["tick"],7)
+        self.assertEqual(counter["peaks"]["peakTickUs"]["beforeTask"],"goto")
+        self.assertEqual(counter["lastOver50ms"]["sequence"],20)
+        self.assertEqual([v["newOverruns"] for v in counter["overrunSamples"]],[1,5])
+        with patch("builtins.print") as output:
+            display(dict(r,path="test"))
+            self.assertIn("pass 4, game tick 10",str(output.call_args_list))
+
+    def test_adapter_restarts_and_first_sample_baselines(self):
+        r = report(instrumented(1,60,8),instrumented(2,70,9),instrumented(3,10,1))
+        a,b = r["adapterCounters"]
+        self.assertEqual(a["ticksOver50ms"],9)
+        self.assertEqual(a["observedOver50ms"],1)
+        self.assertEqual(b["observedOver50ms"],0)
+        self.assertEqual(r["segments"][1]["reason"],"counter-reset")
+        with self.assertRaises(ValueError):
+            report(instrumented(1,10,1),instrumented(2,11,4))
+
+    def test_invalid_peak_references_do_not_fabricate_attribution(self):
+        for key,value in [("completedTicks",False),("ticksOver50ms",90),("lastOver50msSequence",0),
+                          ("peakBrainSequence",1),("contexts",[]),("peakTickSequence",17)]:
+            s = instrumented(1,7,1)
+            s["agentTimingDetail"][key] = value
+            self.assertIsNone(timing_detail(s["agentTimingDetail"],s["agentTimingUs"]),key)
+            self.assertEqual(report(s)["adapterCounters"],[])
+        self.assertEqual(report(sample(1))["adapterCounters"],[])
+
     def test_repeated_peak_is_one_record_not_a_slow_tick_per_sample(self):
         r = report(sample(291.99, strategy="shaft_down"), sample(296.88, peak=58404, brain_peak=57816,
                    strategy="shaft_down", attempts=41), sample(312, peak=58404, brain_peak=57816, phase="gathering"))

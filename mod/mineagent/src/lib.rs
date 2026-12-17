@@ -204,6 +204,55 @@ struct Overlay {
 const MOD_ID: &str = "mineagent";
 const OVERLAY_KEY: &str = "debug_overlay";
 
+// Exactly one sequence number per completed adapter pass, including
+// repeated game tick numbers. Serialize context only on record changes
+// and overruns. Keep a single copy when several metrics peak together.
+#[derive(Default)]
+struct TickTiming {
+    last: [u64; 3],
+    peaks: [u64; 3],
+    completed: u64,
+    slow: u64,
+    peak_seq: [u64; 3],
+    slow_seq: u64,
+    records: Vec<(u64, Json)>,
+}
+
+impl TickTiming {
+    fn observe(&mut self, snapshot: u64, brain: u64, elapsed: Duration, context: impl FnOnce() -> Json) {
+        self.completed += 1;
+        self.last = [snapshot, brain, elapsed.as_micros() as u64];
+        let mut capture = false;
+        for i in 0..3 {
+            if self.completed == 1 || self.last[i] > self.peaks[i] {
+                self.peaks[i] = self.last[i];
+                self.peak_seq[i] = self.completed;
+                capture = true;
+            }
+        }
+        if elapsed > Duration::from_millis(50) {
+            self.slow += 1;
+            self.slow_seq = self.completed;
+            capture = true;
+        }
+        if capture {
+            let detail = context().with("sequence", self.completed)
+                .with("snapshotUs", self.last[0]).with("brainUs", self.last[1]).with("tickUs", self.last[2]);
+            self.records.retain(|(seq, _)| self.peak_seq.contains(seq) || self.slow_seq == *seq);
+            self.records.push((self.completed, detail));
+        }
+    }
+
+    fn detail(&self) -> Json {
+        Json::obj().with("completedTicks", self.completed).with("ticksOver50ms", self.slow)
+            .with("peakSnapshotSequence", self.peak_seq[0])
+            .with("peakBrainSequence", self.peak_seq[1])
+            .with("peakTickSequence", self.peak_seq[2])
+            .with("lastOver50msSequence", self.slow_seq)
+            .with("contexts", self.records.iter().map(|(_, row)| row.clone()).collect::<Vec<_>>())
+    }
+}
+
 struct State {
     brain: Brain,
     requests: Receiver<Request>,
@@ -225,8 +274,7 @@ struct State {
     /// Keys the mod holds down (released when the brain goes idle).
     held: HashMap<&'static str, bool>,
     // Last tick and lifetime high-water marks for each client-thread phase.
-    tick_us: [u64; 3],
-    peak_us: [u64; 3],
+    timing: TickTiming,
     fullbright_pending: bool,
     last_controls: String,
     use_clicks: u64,
@@ -366,8 +414,7 @@ impl State {
             info_cache: RefCell::new(HashMap::new()),
             tick_cache: TickCache::default(),
             held: HashMap::new(),
-            tick_us: [0; 3],
-            peak_us: [0; 3],
+            timing: TickTiming::default(),
             fullbright_pending: std::env::var_os("MINEAGENT_FULLBRIGHT").as_deref() != Some(std::ffi::OsStr::new("0")),
             last_controls: String::new(),
             use_clicks: 0,
@@ -1249,12 +1296,15 @@ impl Hooks for Mod {
             // Chat lines first (they may start or stop work), then tool calls, then the tick.
             let level = host.local_player().and_then(|p| p.level(host));
             let brain_us;
+            let before;
+            let mut requests = 0u32;
             let controls = {
                 let world = HostWorld { host, level, cache: &st.info_cache, states: None };
                 for line in s.chat.clone() {
                     st.brain.on_chat(&line, &world);
                 }
                 while let Ok(req) = st.requests.try_recv() {
+                    requests += 1;
                     if req.tool == "mineagent.debug_overlay" {
                         // {"enabled": true|false} sets it; no argument toggles. Returns the rows shown.
                         let r = match self.overlay.lock() {
@@ -1283,8 +1333,9 @@ impl Hooks for Mod {
                         }
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
                         r.set("adapter", Json::obj().with("held", held.join(",")).with("fullbright", world.host.fullbright())
-                            .with("snapshotUs", st.tick_us[0]).with("brainUs", st.tick_us[1]).with("tickUs", st.tick_us[2])
-                            .with("peakSnapshotUs", st.peak_us[0]).with("peakBrainUs", st.peak_us[1]).with("peakTickUs", st.peak_us[2])
+                            .with("snapshotUs", st.timing.last[0]).with("brainUs", st.timing.last[1]).with("tickUs", st.timing.last[2])
+                            .with("peakSnapshotUs", st.timing.peaks[0]).with("peakBrainUs", st.timing.peaks[1]).with("peakTickUs", st.timing.peaks[2])
+                            .with("timingDetail", st.timing.detail())
                             .with("vehicleObserved", s.vehicle_observed).with("vehicle", s.vehicle.clone())
                             .with("vehicleId", s.vehicle_id).with("vehicleYaw", s.vehicle_yaw)
                             .with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
@@ -1307,6 +1358,7 @@ impl Hooks for Mod {
                     st.pending.clear();
                     return;
                 }
+                before = st.brain.timing_lane();
                 let started = Instant::now();
                 // Only this synchronous planning pass is read-only. Keep the
                 // snapshot, prediction/ack scan, tools and input application
@@ -1336,10 +1388,13 @@ impl Hooks for Mod {
                 }
                 apply(st, host, &controls, &s);
             }
-            st.tick_us = [snapshot_us, brain_us, tick_start.elapsed().as_micros() as u64];
-            for (peak, current) in st.peak_us.iter_mut().zip(st.tick_us) {
-                *peak = (*peak).max(current);
-            }
+            st.timing.observe(snapshot_us, brain_us, tick_start.elapsed(), || {
+                st.brain.timing_context()
+                    .with("tick", s.tick).with("millis", s.millis).with("inWorld", s.in_world)
+                    .with("dimension", s.dimension.as_str()).with("position", s.feet().arr())
+                    .with("beforePhase", before.0).with("beforeTask", before.1)
+                    .with("beforeMove", before.2).with("requests", requests)
+            });
             st.last = Some(s);
         });
     }
@@ -1394,6 +1449,32 @@ impl Hooks for Mod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_keeps_independent_peak_ticks_and_every_slow_count() {
+        let mut t = TickTiming::default();
+        t.observe(123, 40, Duration::from_millis(50), || Json::obj().with("tick", 91));
+        assert_eq!(t.slow, 0);
+        t.observe(110, 30, Duration::from_millis(49), || panic!("ordinary pass must not allocate context"));
+        t.observe(5, 58_000, Duration::from_millis(59), || Json::obj().with("tick", 91));
+        t.observe(11, 52_000, Duration::from_millis(53), || Json::obj().with("tick", 92));
+        assert_eq!(t.peak_seq, [1, 3, 3]);
+        assert_eq!(t.peaks, [123, 58_000, 59_000]);
+        assert_eq!((t.completed, t.slow, t.slow_seq), (4, 2, 4));
+        let report = t.detail();
+        let rows = report.get("contexts").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].i("sequence"), Some(3));
+        assert_eq!(rows[1].i("tick"), Some(91));
+        assert_eq!(rows[1].i("brainUs"), Some(58_000));
+        for _ in 0..100 {
+            t.observe(1000, 100, Duration::from_nanos(50_000_001), Json::obj);
+        }
+        assert_eq!(t.slow, 102);
+        assert_eq!(t.peak_seq, [5, 3, 3]);
+        assert_eq!(t.records.len(), 3);
+        assert_eq!(t.records.last().unwrap().0, 104);
+    }
 
     #[test]
     fn unrelated_damage_never_provokes_a_neutral_piglin() {
