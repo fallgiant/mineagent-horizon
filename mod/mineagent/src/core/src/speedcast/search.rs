@@ -249,7 +249,7 @@ fn lava_coverage(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) 
     if count < 10 {
         return local;
     }
-    // Subtract the current margin: even inside a wide valley, getting
+    // Subtract the current margin: even inside a wide valley,
     // closing the distance to a fresh lane beats circling in place.
     let margin = extents.into_iter().fold(f64::INFINITY, f64::min);
     let remaining = extents
