@@ -3712,13 +3712,25 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             ids.iter().any(|id| matches!(id.as_str(),Some("stone" | "iron_ore" | "diamond_ore"))))
         && survey.needs_optional_timber(args.b("freshWorld") == Some(true), events)
     {
+        // Hunting after the first stone tools often leaves us above a
+        // second stone descent, this time for the furnace. It can become
+        // the iron mine as soon as the last meat drops are picked up.
+        // Use the same bounded dry timber opportunity before leaving.
+        let first_kitchen = survey.fast_credits && survey.pinned && survey.tier == 2
+            && survey.survey_lakes && survey.pickup_safe() && s.food == 20 && s.health >= 20.
+            && s.count("furnace") == 0 && s.count("shield") == 0 && s.count("crafting_table") > 0
+            && s.count("stone_axe") > 0 && s.count("porkchop") + s.count("beef") >= 2
+            && survey.count("planks") + 4 * survey.count("log") < survey.shield_board_budget()
+            && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
+                ids.iter().any(|id| id.as_str() == Some("stone")));
         let extra = survey.gather(LOGS,"log");
         if survey.optional_timber(&extra) {
             next = extra.with("optionalTimber", true)
                 .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
-        } else if survey.survey_lakes && survey.tier == 1 && let Some(branch) = survey.branch_supply(&extra) {
+        } else if survey.survey_lakes && (survey.tier == 1 || first_kitchen)
+            && let Some(branch) = survey.branch_supply(&extra) {
             next = branch;
-        } else if survey.fast_start && survey.survey_lakes && survey.tier==1
+        } else if survey.fast_start && survey.survey_lakes && (survey.tier == 1 || first_kitchen)
             && s.integrated && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire
             && !s.screen_open && s.menu.is_none() && s.vehicle.is_none() && !s.using_item
             && s.health>=20. && s.food==20 && s.count("crafting_table")>0
@@ -6527,6 +6539,46 @@ mod tests {
         s.inventory[8] = Some(Item::new("acacia_planks", 2));
         s.inventory[9] = Some(Item::new("coal", 1));
         assert!(departure(&s).is_none());
+    }
+
+    #[test]
+    fn first_kitchen_can_take_a_dry_trunk_before_digging_for_stone() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("crafting_table",1),("stone_axe",1),
+            ("oak_log",1),("oak_planks",1),("stick",2),("porkchop",2),("wooden_pickaxe",1)]);
+        s.integrated = true;
+        s.recipes = vec![recipe("oak_planks",4,&["oak_log"],1,1),
+            recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut w = GridWorld::flat();
+        for x in -10..=10 {
+            for z in -10..=10 {
+                for y in 60..64 { w.set(BlockPos::new(x,y,z),"dirt"); }
+            }
+        }
+        let root = s.feet().offset(7,0,1);
+        w.set(root,"oak_log");
+        w.set(root.up(),"oak_log");
+        let p = go(&s,&w,a.clone());
+        let step = next(&p);
+        assert_eq!(step.b("optionalTimber"),Some(true),"{p}");
+        assert_eq!(step.b("noTerrainEdits"),Some(true));
+        assert_eq!(step.get("observedAt"),Some(&Json::from(root.arr())));
+        for reason in ["funded","not_fresh","not_full","gap","direct_stone"] {
+            let mut t = s.clone();
+            let mut world = w.clone();
+            let mut flags = a.clone();
+            match reason {
+                "funded" => t.inventory[3] = Some(Item::new("oak_log",5)),
+                "not_fresh" => flags.set("freshWorld",false),
+                "not_full" => t.food = 17,
+                "gap" => for z in -10..=10 { world.set(BlockPos::new(4,63,z),"water"); },
+                "direct_stone" => world.set(t.feet().offset(1,0,0),"stone"),
+                _ => unreachable!(),
+            }
+            let p = go(&t,&world,flags);
+            assert_ne!(next(&p).b("optionalTimber"),Some(true),"{reason}: {p}");
+        }
     }
 
     #[test]
