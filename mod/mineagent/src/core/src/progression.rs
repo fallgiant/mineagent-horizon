@@ -811,6 +811,41 @@ impl<'a> Survey<'a> {
             })
     }
 
+    // An overhead branch one step off-axis can be in reach even though
+    // its block is more than four blocks from the player's feet. Require
+    // a clear drop column and a level, reversible pickup lane. The mining
+    // controller still owns the final ray and inventory confirmation.
+    fn branch_supply(&self, log: &Json) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || !self.survey_lakes || !self.pinned || !self.dig
+            || !(1..=2).contains(&self.tier) || s.food < 18 || s.health < 18.
+            || !self.pickup_safe() || s.damage_taken > 0. || s.gliding || s.feet().y < 48
+            || s.count("crafting_table") == 0 || log.s("tool") != Some("baritone.mine")
+            || !s.block_reach.is_finite() || s.block_reach <= 0.
+        { return None; }
+        let [x,y,z] = log.get("observedAt")?.as_array()?.as_slice() else { return None };
+        let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+        let f = s.feet();
+        let dx = p.x - f.x;
+        let dz = p.z - f.z;
+        let dy = p.y - f.y;
+        if !(4..=5).contains(&dy) || dx.abs() + dz.abs() > 3 || f.dist_sqr(p) <= 16
+            || !self.world.block(p).is_some_and(|b| b.id.ends_with("_log") && b.breakable())
+            || interact::exposed_hit(self.world, s.eye(), p)?.distance_sqr(s.eye()) > s.block_reach.powi(2)
+        { return None; }
+        let clear = |q| self.world.block(q).is_some_and(|b|
+            (b.is_air() || b.id == "short_grass") && !b.dangerous && b.fluid == crate::blocks::Fluid::None);
+        let safe = |q: BlockPos| clear(q) && clear(q.up()) && self.world.block(q.down()).is_some_and(|b|
+            b.full() && b.standable() && !b.unsafe_floor && !b.dangerous && !b.falls
+            && b.fluid == crate::blocks::Fluid::None && !b.id.ends_with("_leaves"));
+        if !(0..=dx.abs()).all(|i| safe(f.offset(i * dx.signum(),0,0)))
+            || !(0..=dz.abs()).all(|i| safe(f.offset(dx,0,i * dz.signum())))
+            || !(2..dy).all(|i| clear(f.offset(dx,i,dz)))
+        { return None; }
+        Some(log.clone().with("noTerrainEdits",true).with("optionalTimber",true)
+            .with("reason","Take a reachable branch for shield boards and fuel before leaving the tree."))
+    }
+
     // A cooked sheep and a second raw mutton fund the ordinary iron
     // scout. In that narrow window prefer one reversible timber stop to
     // descending without boards and burning the last handles for one ore.
@@ -967,6 +1002,9 @@ impl<'a> Survey<'a> {
                 return Some(log.with("reason", "Take reachable timber for tools, equipment, fuel and return repairs."));
             }
         }
+        if lake && boards < shield + furnace + handles + table
+            && let Some(branch) = self.branch_supply(&log)
+        { return Some(branch); }
         if lake && shield > 0 && boards < shield + furnace + handles + table {
             return self.departure_trunk(false);
         }
@@ -3332,6 +3370,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         if survey.optional_timber(&extra) {
             next = extra.with("optionalTimber", true)
                 .with("reason","Take nearby timber for torches, replacement tools and fuel before descending.");
+        } else if survey.tier == 1 && let Some(branch) = survey.branch_supply(&extra) {
+            next = branch;
         } else if survey.fast_start && survey.survey_lakes && survey.tier==1
             && s.integrated && s.on_ground && !s.in_water && !s.in_lava && !s.on_fire
             && !s.screen_open && s.menu.is_none() && s.vehicle.is_none() && !s.using_item
@@ -3407,7 +3447,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
             if args.b("splitFurnace") != Some(false) && let Some(step) = survey.split_iron(&next, events) {
                 next = step;
             }
-            if let Some(step) = survey.departure(&next) {
+            if let Some(step) = survey.departure(&next)
+                && (step.b("optionalTimber") != Some(true) || survey.needs_optional_timber(true, events))
+            {
                 next = step.with("departureSupply", true);
             }
         }
@@ -5752,6 +5794,38 @@ mod tests {
     }
 
     #[test]
+    fn equipped_iron_scout_takes_only_the_missing_fuel_from_a_branch() {
+        let (mut s, mut w, _) = underfunded_lake_departure();
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.inventory[6] = Some(Item::new("shield", 1));
+        s.inventory[7] = Some(Item::new("iron_chestplate", 1));
+        s.inventory[8] = Some(Item::new("acacia_planks", 2));
+        let p = s.feet().offset(1, 4, 1);
+        w.set(p, "acacia_log");
+        let departure = |s: &Snapshot| {
+            let mut survey = Survey::new(s, &w);
+            survey.pinned = true;
+            survey.dig = true;
+            survey.fast_start = true;
+            survey.fast_credits = true;
+            survey.survey_lakes = true;
+            survey.can_cast = true;
+            survey.departure(&Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]))
+        };
+        let step = departure(&s).unwrap();
+        assert_eq!(step.get("observedAt"), Some(&Json::from(p.arr())));
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        assert_eq!(step.b("optionalTimber"), Some(true));
+        // Seven cold ingots need five planks. Existing handles cover the pick.
+        s.inventory[8] = Some(Item::new("acacia_planks", 5));
+        assert!(departure(&s).is_none());
+        s.inventory[8] = Some(Item::new("acacia_planks", 2));
+        s.inventory[9] = Some(Item::new("coal", 1));
+        assert!(departure(&s).is_none());
+    }
+
+    #[test]
     fn iron_departure_secures_a_visible_dry_trunk_without_terrain_edits() {
         let (mut s,mut w,a) = underfunded_lake_departure();
         let root = s.feet().offset(7,0,1);
@@ -7080,6 +7154,48 @@ mod tests {
         assert_eq!(next(&result).get("observedAt"), Some(&Json::from(root.arr())), "{result}");
         w.set(s.feet().up().up(), "dirt");
         assert_eq!(next(&go(&s, &w, a)).s("kind"), Some("scout"));
+    }
+
+    #[test]
+    fn nearby_branches_fund_shield_boards_before_the_tree_is_left_behind() {
+        // S23 had 11 boards in planks and logs, then returned to these
+        // same two branches after cooking, axe handles and nine ingots.
+        let mut s = snapshot(&[("wooden_pickaxe",1),("crafting_table",1),("stick",2),
+            ("oak_log",2),("oak_planks",3)]);
+        s.integrated=true;
+        s.block_reach=4.5;
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut w=GridWorld::flat();
+        w.ground=52;
+        for x in -6..=6 {
+            for z in -6..=6 { w.set(BlockPos::new(x,63,z),"grass_block"); }
+        }
+        let f=s.feet();
+        for dx in [-2,-1,1,2] {
+            let p=f.offset(dx,4,1);
+            let landing=f.offset(dx,0,1);
+            w.set(p,"oak_log");
+            w.set(landing,"short_grass");
+            let step=next(&go(&s,&w,a.clone())).clone();
+            assert_eq!(step.get("observedAt"),Some(&Json::from(p.arr())),"{step}");
+            assert_eq!(step.b("noTerrainEdits"),Some(true));
+            assert_eq!(step.b("optionalTimber"),Some(true));
+            let mut events = EventStore::new("branch".into());
+            for _ in 0..2 { events.push("mission_step_started", 0, step.clone()); }
+            assert_ne!(next(&plan(&s,&w,&events,&a)).b("optionalTimber"),Some(true));
+            for (q,id) in [(landing,"water"),(landing.down(),"air"),(p.down(),"oak_leaves"),
+                (p.up(),"sand"),(f.offset(dx.signum(),0,0),"cactus")] {
+                let mut blocked=w.clone();
+                blocked.set(q,id);
+                assert_ne!(next(&go(&s,&blocked,a.clone())).b("optionalTimber"),Some(true),"{q:?} {id}");
+            }
+            s.block_reach=2.;
+            assert_ne!(next(&go(&s,&w,a.clone())).b("optionalTimber"),Some(true));
+            s.block_reach=4.5;
+            w.set(p,"air");
+            w.set(landing,"air");
+        }
     }
 
     #[test]
