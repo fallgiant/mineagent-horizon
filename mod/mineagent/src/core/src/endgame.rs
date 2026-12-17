@@ -3138,10 +3138,15 @@ impl Endgame {
             || s.in_lava
             || s.on_fire
             || s.vehicle.is_some()
-            || !dry(w, f)
             || self.room_search >= 192
         {
             return None;
+        }
+        if !dry(w, f) {
+            if !self.sight_corridor || self.roof_edge.is_some() { return None; }
+            let step = self.gallery.off_slab(s,w)?;
+            self.room_search += 1;
+            return Some(step);
         }
         self.room_search += 1;
         if self.sight_corridor && self.roof_edge.is_none() && Self::room_cue(w, f) == Some(1) {

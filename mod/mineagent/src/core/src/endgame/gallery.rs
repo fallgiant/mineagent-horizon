@@ -133,6 +133,60 @@ impl Trail {
         span.max(1)
     }
 
+    // A grounded bottom slab occupies the floored feet cell. Surveying
+    // from that cell would fail the normal dry-room gate. Recover only
+    // onto a directly adjacent full tread we stood on before this step.
+    pub(super) fn off_slab(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        use crate::path::{self, Goal, PathContext};
+        let f = s.feet();
+        let from = path::executor::standing_pos(s, w);
+        let to = *self.floors.last()?;
+        if from != f.up()
+            || (s.pos.y - f.y as f64 - 0.5).abs() > 0.01
+            || !w
+                .block(f)
+                .is_some_and(|b| b.id == "smooth_stone_slab" && b.collision == 0.5)
+            || !dry(w, from)
+            || (to.y != f.y && to.y != from.y)
+            || (to.x - f.x).abs() + (to.z - f.z).abs() != 1
+            || Endgame::room_cue(w, to) != Some(1)
+            || !w.block(to.down()).is_some_and(|b| b.collision == 1.)
+            || w.block(to).is_none_or(|b| b.id.ends_with("_door"))
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(to.center()) < 16.
+            })
+            || self
+                .returning
+                .is_some_and(|(_, t)| s.tick.checked_sub(t).is_some_and(|dt| dt < 40))
+        {
+            return None;
+        }
+        let mut ctx = PathContext::new(w, &|_| None);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = false;
+        ctx.allow_sprint = false;
+        ctx.max_fall = 1;
+        let route = path::plan(&ctx, from, &Goal::Block(to), 24);
+        if !route.complete
+            || route.moves.len() != 1
+            || !route.moves[0].breaks.is_empty()
+            || route.moves[0].place.is_some()
+        {
+            return None;
+        }
+        self.returning = Some((to, s.tick));
+        let (tool, args) = travel(to);
+        Some((
+            tool,
+            args.with("allowSprint", false)
+                .with("gallerySlabReturn", true),
+        ))
+    }
+
     pub(super) fn retrace(
         &mut self,
         s: &Snapshot,
@@ -290,6 +344,72 @@ mod tests {
             (args.i("x"), args.i("y"), args.i("z")),
             (Some(0), Some(64), Some(0))
         );
+    }
+
+    #[test]
+    fn interrupted_bottom_slab_recovers_only_to_a_confirmed_full_tread() {
+        for case in [
+            "down",
+            "up",
+            "airborne",
+            "water",
+            "wet_step",
+            "unknown",
+            "wrong_height",
+            "head",
+            "changed",
+        ] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(0, 64, 0);
+            let to = f.offset(0, i32::from(case == "up"), -1);
+            w.set(f, "smooth_stone_slab[type=bottom,waterlogged=false]");
+            w.set(to.down(), "stone_bricks");
+            w.set(f.offset(0, 3, 0), "mossy_stone_bricks");
+            let mut s = Snapshot {
+                on_ground: true,
+                pos: to.bottom_center(),
+                tick: 48,
+                ..Default::default()
+            };
+            let mut policy = Endgame {
+                sight_corridor: true,
+                ..Default::default()
+            };
+            if case != "unknown" {
+                policy.gallery.observe(&s, &w);
+            }
+            s.pos = f.bottom_center().add(Vec3::new(0., 0.5, 0.2));
+            match case {
+                "airborne" => s.on_ground = false,
+                "water" => w.set(f, "smooth_stone_slab[type=bottom,waterlogged=true]"),
+                "wet_step" => w.set(to, "water"),
+                "wrong_height" => s.pos.y += 0.25,
+                "head" => w.set(f.up().up(), "stone_bricks"),
+                "changed" => w.set(to.down(), "air"),
+                _ => {}
+            }
+            let step = policy.sight_room(&s, &w, false);
+            if matches!(case, "down" | "up") {
+                let (tool, args) = step.unwrap();
+                assert_eq!(tool, "baritone.goto");
+                assert_eq!(args.b("gallerySlabReturn"), Some(true));
+                assert_eq!(args.i("y"), Some(to.y.into()));
+                for k in [
+                    "allowBreak",
+                    "allowPlace",
+                    "allowSprint",
+                    "allowWater",
+                    "allowParkour",
+                ] {
+                    assert_eq!(args.b(k), Some(false));
+                }
+                assert!(policy.sight_room(&s, &w, false).is_none());
+                assert_eq!(policy.room_search, 1);
+            } else {
+                assert!(step.is_none(), "{case}");
+                assert_eq!(policy.room_search, 0);
+            }
+        }
     }
 
     #[test]
