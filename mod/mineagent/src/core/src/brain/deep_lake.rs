@@ -50,6 +50,10 @@ pub(super) struct Probe {
     approached_shaft: bool,
     meal_attempted: bool,
     shaft: bool,
+    decision: &'static str,
+    attempted: Option<(BlockPos, u64)>,
+    failed_steps: Option<(BlockPos, Option<BlockPos>, u64)>,
+    returned_to_stair: bool,
 }
 
 fn authorized(stage: &Json) -> bool {
@@ -369,6 +373,77 @@ impl Probe {
             })
     }
 
+    pub(super) fn report(&self) -> Json {
+        let Some((origin, tick)) = self.attempted else {
+            return Json::Null;
+        };
+        Json::obj()
+            .with("origin", origin.arr())
+            .with("tick", tick)
+            .with("decision", self.decision)
+            .with("stairReturn", self.returned_to_stair)
+    }
+
+    // A short vertical shaft may end at a level ore pocket without a
+    // reversible way up. When escaping it creates two *observed* dry
+    // stairs, the lower tread can now pass the ordinary departure proof.
+    // Never descend into an unvisited branch or refund a failed approach.
+    fn revisit_stair(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        trail: &ReturnPath,
+        heading: u32,
+    ) -> Option<Vec<Move>> {
+        use super::return_path::dry_step;
+        let top = s.feet();
+        if self.returned_to_stair
+            || self.approached_shaft
+            || !self.untried()
+            || self.relocated()
+            || stage.get("lakeSearchLegs").is_some()
+            || !(BANK_Y + 3..=0).contains(&top.y)
+            || !super::return_path::safe(s, w, top)
+        {
+            return None;
+        }
+        let adjacent = |a: BlockPos, b: BlockPos| a.y == b.y + 1 && a.dist_sqr(b) == 2;
+        if self.failed_steps.is_some_and(|(mid, _, _)| mid == top) {
+            return None;
+        }
+        let previous = self
+            .failed_steps
+            .filter(|&(mid, _, tick)| s.tick >= tick && s.tick - tick <= 300 && adjacent(top, mid));
+        self.failed_steps = Some((top, previous.map(|v| v.0), s.tick));
+        let (mid, Some(base), _) = previous? else {
+            return None;
+        };
+        if !adjacent(mid, base) {
+            return None;
+        }
+        let down = dry_step(s, w, top, mid, MoveKind::Descend)?;
+        let last = dry_step(s, w, mid, base, MoveKind::Descend)?;
+        dry_step(s, w, base, mid, MoveKind::Ascend)?;
+        dry_step(s, w, mid, top, MoveKind::Ascend)?;
+        self.returned_to_stair = true;
+        let mut arrival = s.clone();
+        arrival.pos = base.bottom_center();
+        let mut preview = Self::default();
+        let flight = preview.direct(&arrival, w, stage, trail, heading)?;
+        if preview.shaft
+            || flight.len() < FLIGHT as usize
+            || flight
+                .iter()
+                .any(|m| [mid, top].iter().any(|p| p.x == m.to.x && p.z == m.to.z))
+        {
+            return None;
+        }
+        self.rejoining = true;
+        self.decision = "revisit_new_stair";
+        Some(vec![down, last])
+    }
+
     pub(super) fn leg(
         &mut self,
         s: &Snapshot,
@@ -377,7 +452,15 @@ impl Probe {
         trail: &ReturnPath,
         heading: u32,
     ) -> Option<Vec<Move>> {
+        self.attempted = Some((s.feet(), s.tick));
         let direct = self.direct(s, w, stage, trail, heading);
+        if self.decision == "no_return" {
+            if let Some(moves) = self.revisit_stair(s,w,stage,trail,heading) {
+                return Some(moves);
+            }
+        } else {
+            self.failed_steps = None;
+        }
         let start = s.feet();
         if direct.is_some()
             || !self.untried()
@@ -427,6 +510,7 @@ impl Probe {
                         return None;
                     }
                     self.rejoining = true;
+                    self.decision = "revisit_shaft";
                     return Some(moves);
                 }
                 if moves.len() < 4 {
@@ -445,6 +529,7 @@ impl Probe {
         trail: &ReturnPath,
         heading: u32,
     ) -> Option<Vec<Move>> {
+        self.decision = "spent";
         if self.done {
             return None;
         }
@@ -455,6 +540,21 @@ impl Probe {
         let shaft_floor = uncovered && Self::shaft_floor(w,start,trail);
         let opening = self.legs == 0 && (self.relocated() || uncovered && !shaft_floor);
         if opening {
+            self.decision = if start.y < 48 {
+                "no_mine_cover"
+            } else if start.y > MAX_MOUTH {
+                "high_mouth"
+            } else if self.misses.len() < MISSES {
+                "bank_budget"
+            } else if !authorized(stage) || stage.get("lakeSearchLegs").is_some() {
+                "permission"
+            } else if !deep_meal::equipped(s, 0) {
+                "not_equipped"
+            } else if deep_meal::reserve(s) < 8 {
+                "rations"
+            } else {
+                "unsafe_mouth"
+            };
             if !(48..=MAX_MOUTH).contains(&start.y)
                 || !self.surface_ready(s, stage)
                 || w.min_y() > BANK_Y - 2
@@ -492,15 +592,39 @@ impl Probe {
                 .div_ceil(FLIGHT as u32)
                 .max(12)
         };
-        if self.legs >= limit + FLAT_LEGS
-            || self.flat >= FLAT_LEGS
-            || w.min_y() > BANK_Y - 2
-            || !authorized(stage)
-            || !deep_meal::equipped(s, self.flat)
-            || s.using_item
-            || s.damage_taken > 0.
-            || deep_meal::reserve(s) < 8
-        {
+        let denied = if self.legs >= limit + FLAT_LEGS || self.flat >= FLAT_LEGS {
+            "leg_budget"
+        } else if w.min_y() > BANK_Y - 2 {
+            "world_floor"
+        } else if !authorized(stage) {
+            "permission"
+        } else if s.food < 18 {
+            "hunger"
+        } else if s.health < 18. || s.damage_taken > 0. {
+            "damage"
+        } else if !s.on_ground || s.using_item || s.screen_open || s.menu.is_some() {
+            "busy"
+        } else if !deep_meal::equipped(s, self.flat) {
+            if s.count("water_bucket") == 0 {
+                "no_water"
+            } else if s.count("obsidian") == 0 && s.inventory.iter().take(36).all(Option::is_some) {
+                "full_pack"
+            } else if s.entities.iter().any(|e| {
+                e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) <= 144.
+            }) {
+                "threat"
+            } else {
+                "gear_or_state"
+            }
+        } else if deep_meal::reserve(s) < 8 {
+            "rations"
+        } else {
+            ""
+        };
+        if !denied.is_empty() {
+            self.decision = denied;
             self.done = self.legs > 0;
             return None;
         }
@@ -509,14 +633,17 @@ impl Probe {
         // dry landing, or the first fully verified stair found later.
         self.done = self.legs > 0;
         if self.end.is_some_and(|end| end != start) {
+            self.decision = "interrupted";
             let walk = self.resume(s, w, trail)?;
             if !walk.is_empty() {
                 self.done = false;
+                self.decision = "rejoin";
                 return Some(walk);
             }
         }
         self.rejoining = false;
         if !opening {
+            self.decision = "no_return";
             let exit = trail
                 .route(s, w)
                 .or_else(|| super::return_path::branch_ascent(s, w, &[]));
@@ -536,6 +663,7 @@ impl Probe {
                 // Keep both the existing ascent and all planned new treads
                 // inside the same observed return trail.
                 let survey = (FLAT_LEGS as i32 * FLIGHT) as usize;
+                self.decision = "trail_capacity";
                 if (start.y - BANK_Y) as usize + exit.len() + survey >= super::return_path::CAPACITY
                 {
                     return None;
@@ -620,6 +748,7 @@ impl Probe {
                 break;
             }
         }
+        self.decision = "no_safe_flight";
         if opening && best.len() < preview as usize {
             // No safe continuation. Spend no cuts here and try a different
             // area instead of retrying this mouth after every handoff.
@@ -644,6 +773,7 @@ impl Probe {
             self.flat += 1;
         }
         self.done = false;
+        self.decision = if descending { "descend" } else { "gallery" };
         Some(best)
     }
 }
@@ -1528,6 +1658,102 @@ mod tests {
                 assert!(p.done);
             }
         }
+    }
+
+    #[test]
+    fn newly_cut_return_stair_reopens_the_diamond_pocket_once() {
+        for (dx, dz) in AXES {
+            for fault in [
+                "dry",
+                "flood",
+                "stale",
+                "no_cuts",
+                "changed",
+                "explicit_cap",
+            ] {
+                let (mut s, _, _, mut stage) = mine_at(-10);
+                let mut w = GridWorld::flat();
+                let mut trail = ReturnPath::default();
+                let mut probe = Probe::default();
+                let base = s.feet();
+                let mid = base.offset(dx, 1, dz);
+                let top = mid.offset(dz, 1, -dx);
+                if fault == "explicit_cap" {
+                    stage.set("lakeSearchLegs", 20);
+                }
+                for p in [base, mid, top] {
+                    for h in 0..3 {
+                        w.set(p.offset(0, h, 0), "air");
+                    }
+                    s.pos = p.bottom_center();
+                    s.tick += 40;
+                    if p == top {
+                        break;
+                    }
+                    assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+                    assert_eq!(probe.report().s("decision"), Some("no_return"));
+                }
+                match fault {
+                    "flood" => w.set(base, "water"),
+                    "stale" => s.tick += 301,
+                    "no_cuts" => stage.set("allowBreak", false),
+                    _ => (),
+                }
+                let approach = probe.leg(&s, &w, &stage, &trail, 0);
+                if !matches!(fault, "dry" | "changed") {
+                    assert!(approach.is_none(), "{fault}");
+                    continue;
+                }
+                let moves = approach.unwrap();
+                assert_eq!(probe.report().s("decision"), Some("revisit_new_stair"));
+                assert_eq!(probe.legs, 0);
+                assert!(probe.rejoining);
+                assert_eq!(
+                    moves.iter().map(|m| m.to).collect::<Vec<_>>(),
+                    vec![mid, base]
+                );
+                trail.observe(&s, &w, true);
+                for m in moves {
+                    assert!(
+                        m.breaks.is_empty() && m.place.is_none() && m.kind == MoveKind::Descend
+                    );
+                    s.tick += 8;
+                    s.pos = m.to.bottom_center();
+                    trail.observe(&s, &w, true);
+                }
+                if fault == "changed" {
+                    w.set(mid, "lava");
+                }
+                let flight = probe.leg(&s, &w, &stage, &trail, 0);
+                if fault == "changed" {
+                    assert!(flight.is_none());
+                    assert_eq!(probe.legs, 0);
+                } else {
+                    assert_eq!(flight.unwrap().last().unwrap().to.y, base.y - FLIGHT);
+                    assert_eq!(probe.legs, 1);
+                    assert_eq!(probe.report().s("decision"), Some("descend"));
+                }
+                assert!(probe.revisit_stair(&s, &w, &stage, &trail, 0).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn probe_rejections_are_observed_without_replanning() {
+        let (mut s, w, trail, stage) = mine();
+        let mut probe = Probe::default();
+        assert_eq!(probe.report(), Json::Null);
+        s.food = 16;
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(probe.report().s("decision"), Some("hunger"));
+        s.food = 20;
+        s.inventory[3] = None;
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(probe.report().s("decision"), Some("rations"));
+        s.inventory[1] = None;
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(probe.report().s("decision"), Some("no_water"));
+        assert_eq!(probe.legs, 0);
     }
 
     #[test]

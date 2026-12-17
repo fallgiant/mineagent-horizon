@@ -549,6 +549,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      dragonCycle=campaign.get("dragonCycle"), dragonPhase=campaign.get("dragonPhase"),
                      fleece=campaign.get("fleece"), bedSupply=campaign.get("bedSupply"),
                      lakeLegs=campaign.get("lakeLegs"), lakeStalls=campaign.get("lakeStalls"),
+                     deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
+                     conventionalBankMisses=campaign.get("conventionalBankMisses"),
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),

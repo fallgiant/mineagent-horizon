@@ -647,6 +647,7 @@ impl Campaign {
             .with("attempts", self.attempts)
             .with("lakeLegs", self.lake_legs)
             .with("deepLakeLegs", self.deep_lake.total_legs())
+            .with("deepLakeProbe", self.deep_lake.report())
             .with("deepLakeRelocated", self.deep_lake.relocated())
             .with("conventionalBankMisses", self.deep_lake.misses())
             .with("rebuiltLakeLimit", self.rebuilt_lake_limit)
