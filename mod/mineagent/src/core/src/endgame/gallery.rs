@@ -85,6 +85,8 @@ pub(super) struct Trail {
     pub(super) limited: bool,
     slab_peek: Option<(BlockPos, u64)>,
     last_short: Option<(BlockPos, u64)>,
+    short_origin: Option<BlockPos>,
+    short_receipts: std::collections::VecDeque<(BlockPos, BlockPos, u64)>,
     cut_short: bool,
 }
 
@@ -127,6 +129,17 @@ impl Trail {
         if let Some((to, tick)) = self.returning {
             if f != to && s.tick >= tick && s.tick - tick < 140 {
                 return;
+            }
+            if let Some(from) = self.short_origin.take()
+                && f == to
+                && s.tick.checked_sub(tick).is_some_and(|dt| dt < 140)
+                && self.last_short == Some((to, tick))
+                && Endgame::room_cue(w, to) == Some(1)
+            {
+                if self.short_receipts.len() >= 16 {
+                    self.short_receipts.pop_front();
+                }
+                self.short_receipts.push_back((from, to, s.tick));
             }
             self.returning = None;
         }
@@ -464,6 +477,63 @@ impl Trail {
         ))
     }
 
+    // An escape can append the same approach all over again. After an
+    // actual short return and a later reversal, prefer a nearby witnessed
+    // landing around the turn instead of replaying the same corridor.
+    fn alternate(&mut self, s: &Snapshot, w: &dyn BlockView, end: usize) -> Option<Step> {
+        let f = s.feet();
+        let next = *self.floors[..end].last()?;
+        if next.y != f.y
+            || self.floors.last() != Some(&f)
+            || !self.short_receipts.iter().any(|&(a, b, t)| {
+                a == f && b == next && s.tick.checked_sub(t).is_some_and(|dt| dt <= 400)
+            })
+        {
+            return None;
+        }
+        let dx = next.x - f.x;
+        let dz = next.z - f.z;
+        let mut attempts = 0;
+        for &q in self.floors[..end].iter().rev().take(11).skip(3).rev() {
+            if q.y != f.y
+                || f.dist_sqr(q) > 64
+                || Endgame::room_cue(w, q) != Some(1)
+                || ((q.x - f.x) * dz - (q.z - f.z) * dx).abs() < 2
+            {
+                continue;
+            }
+            attempts += 1;
+            if let Some((tool, args)) = checked_leg(s, w, q, false, |route| {
+                route.moves.len() <= 8
+                    && !runs_into_pack(s, w, route)
+                    && route.moves.iter().all(|m| {
+                        m.to.y == f.y
+                            && Endgame::room_cue(w, m.to) == Some(1)
+                            && w.block(m.to).is_some_and(|b| !b.id.ends_with("_door"))
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                                    && e.pos.distance_sqr(m.to.center()) < 16.
+                            })
+                    })
+            }) {
+                self.last_short = None;
+                self.short_origin = None;
+                self.failed = None;
+                self.returning = Some((q, s.tick));
+                return Some((
+                    tool,
+                    args.with("galleryReturn", true)
+                        .with("galleryAlternate", true),
+                ));
+            }
+            if attempts >= 2 {
+                break;
+            }
+        }
+        None
+    }
+
     pub(super) fn retrace(
         &mut self,
         s: &Snapshot,
@@ -480,6 +550,13 @@ impl Trail {
         // Try an older tile first. A closed door or changed terrain can
         // make the near-side threshold the farthest safe stop.
         let end = self.floors.len() - usize::from(self.floors.last() == Some(&f));
+        if nearest
+            && self.cut_short
+            && self.retries(s) > 0
+            && let Some(step) = self.alternate(s, w, end)
+        {
+            return Some(step);
+        }
         let order = if nearest {
             [1, 2, 3, 5, 8, 12]
         } else {
@@ -521,6 +598,7 @@ impl Trail {
             }) {
                 self.last_short =
                     (nearest && self.cut_short && self.retries(s) > 0).then_some((to, s.tick));
+                self.short_origin = self.last_short.map(|_| f);
                 self.failed = None;
                 self.returning = Some((to, s.tick));
                 return Some((tool, args.with("galleryReturn", true)));
@@ -1031,6 +1109,64 @@ mod tests {
                 assert_eq!(a.b(k), Some(false));
             }
             assert_eq!(policy.gallery.retries(&s), 0);
+        }
+    }
+
+    #[test]
+    fn reversed_chasm_approach_rejoins_a_witnessed_side_corridor_only_after_receipt() {
+        for case in ["reversed", "stale", "wet", "interrupted", "not_limited"] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(0, 64, 0);
+            let mut s = Snapshot {
+                on_ground: true,
+                pos: f.bottom_center(),
+                tick: 20,
+                ..Default::default()
+            };
+            let mut t = Trail::default();
+            for x in -4..=0 {
+                for z in -4..=0 {
+                    w.set(f.offset(x, -1, z), "stone_bricks");
+                }
+            }
+            for x in -4..0 {
+                t.floors.push(f.offset(x, 0, -4));
+            }
+            for z in -4..=0 {
+                t.floors.push(f.offset(0, 0, z));
+            }
+            t.limited = true;
+            t.exhausted(&s);
+            let (_, first) = t.retrace(&s, &w, true).unwrap();
+            assert_eq!(first.i("z"), Some(-1));
+            assert_eq!(first.i("x"), Some(0));
+            s.tick += 10;
+            if case == "interrupted" {
+                s.tick += 140;
+            } else {
+                s.pos = f.offset(0, 0, -1).bottom_center();
+            }
+            t.observe(&s, &w);
+            s.pos = f.bottom_center();
+            s.tick += if case == "stale" { 401 } else { 120 };
+            t.observe(&s, &w);
+            if case == "wet" {
+                for x in -4..=-2 {
+                    w.set(f.offset(x, 0, -4), "water");
+                }
+            }
+            t.limited = case != "not_limited";
+            t.exhausted(&s);
+            let (_, args) = t.retrace(&s, &w, true).unwrap();
+            if case == "reversed" {
+                assert_eq!(args.b("galleryAlternate"), Some(true));
+                assert_eq!(args.i("x"), Some(-4));
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+            } else {
+                assert_eq!(args.i("x"), Some(0), "{case}");
+                assert_eq!(args.i("z"), Some(-1), "{case}");
+            }
         }
     }
 
