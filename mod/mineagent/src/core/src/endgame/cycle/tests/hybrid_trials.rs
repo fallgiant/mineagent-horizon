@@ -317,3 +317,95 @@ fn late_iron_opportunity_still_requires_pillar_cover() {
     assert!(c.approach(&s, &w).is_some());
     assert!(c.site.unwrap().corner() && c.late_started);
 }
+
+fn stocked_release(c: &mut Cycle, s: &mut Snapshot, w: &GridWorld, stage: &Json) {
+    draw(c, s, w, stage);
+    for _ in 1..22 {
+        s.tick += 1;
+        assert!(c.tick(s, w, stage).unwrap().use_hold);
+    }
+    s.tick += 1;
+    assert!(!c.tick(s, w, stage).unwrap().use_hold);
+    s.inventory[6].as_mut().unwrap().count -= 1;
+    s.selected = 0;
+    s.using_item = false;
+    s.dragon_phase = Some(1);
+    s.tick += 15;
+}
+
+#[test]
+fn early_ground_tower_losses_earn_distinct_draws_not_more_waiting_time() {
+    let (mut c, mut s, mut w, stage) = late();
+    s.inventory[6] = Some(Item::new("arrow", 192));
+    for n in 0..6 {
+        s.entities[2].id = 222 + n;
+        s.entities[2].uuid = format!("crystal-{n}");
+        stocked_release(&mut c, &mut s, &w, &stage);
+        let mut crystal = s.entities.pop().unwrap();
+        for _ in 0..3 {
+            c.observe(&s, &w);
+            s.tick += 1;
+        }
+        assert_eq!(
+            c.hybrid.report().i("observedLosses"),
+            Some((n as i64 + 1).min(3))
+        );
+        // Put the next crystal on a different block, still with a checked lane.
+        crystal.pos.z += 1.;
+        w.set(crystal.pos.block().down(), "bedrock");
+        s.entities.push(crystal);
+        s.tick += 201;
+        s.dragon_phase = Some(0);
+    }
+    s.entities[2].id += 1;
+    assert!(c.tick(&s, &w, &stage).is_none());
+    assert_eq!(c.hybrid.report().i("attempts"), Some(6));
+    s.tick = 4901;
+    assert!(c.tick(&s, &w, &stage).is_none() && !c.staging(&s));
+}
+
+#[test]
+fn missing_crystal_alone_does_not_expand_the_draw_budget() {
+    for veto in [
+        "low",
+        "ammo",
+        "retained",
+        "replaced",
+        "far",
+        "cap",
+        "boss",
+        "stale",
+        "no_strafe",
+        "gap",
+        "landing",
+    ] {
+        let (mut c, mut s, mut w, stage) = late();
+        if veto != "low" {
+            s.inventory[6] = Some(Item::new("arrow", 192));
+        }
+        stocked_release(&mut c, &mut s, &w, &stage);
+        let mut target = s.entities.pop().unwrap();
+        match veto {
+            "ammo" => s.inventory[6].as_mut().unwrap().count += 1,
+            "retained" => s.entities.push(target),
+            "replaced" => {
+                target.id += 1;
+                s.entities.push(target);
+            }
+            "far" => s.pos.x = -14.,
+            "cap" => w.set(target.pos.block().down(), "air"),
+            "boss" => {
+                s.entities[0].id += 10;
+                s.entities[1].id += 10;
+            }
+            "stale" => s.tick += 51,
+            "no_strafe" => s.dragon_phase = Some(0),
+            "landing" => s.dragon_phase = Some(2),
+            _ => {}
+        }
+        c.observe(&s, &w);
+        s.tick += if veto == "gap" { 2 } else { 1 };
+        c.observe(&s, &w);
+        assert_eq!(c.hybrid.report().i("observedLosses"), Some(0), "{veto}");
+    }
+}

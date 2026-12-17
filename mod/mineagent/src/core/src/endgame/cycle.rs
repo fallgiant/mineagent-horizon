@@ -569,6 +569,7 @@ impl Cycle {
             self.stop("landing_timeout");
             return;
         }
+        self.hybrid.observe(s, w);
         if let Some(frame) = Scan::read(s) {
             self.scan[(s.tick % 4) as usize] = Some(frame);
         } else {

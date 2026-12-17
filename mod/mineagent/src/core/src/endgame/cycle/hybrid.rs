@@ -12,6 +12,16 @@ pub(super) struct Hybrid {
     last_release: Option<u64>,
     last_target: Option<i32>,
     cancelled: u32,
+    pending: Option<Release>,
+    observed_losses: u32,
+}
+
+struct Release {
+    boss: i32,
+    target: i32,
+    pos: Vec3,
+    stock: u32,
+    first_absent: Option<u64>,
 }
 
 struct Draw {
@@ -34,6 +44,62 @@ impl Hybrid {
             .with("lastReleaseTick", self.last_release)
             .with("lastTarget", self.last_target)
             .with("cancelled", self.cancelled)
+            .with("observedLosses", self.observed_losses)
+    }
+
+    // The ground iron trial used two arrows on two towers, then a
+    // cancellation spent the last attempt. Buy at most three extra
+    // distinct draws, only while well stocked. Never change the first
+    // bed-only window, extend the landing deadline or report a kill.
+    fn budget(&self, s: &Snapshot) -> usize {
+        if crate::progression::ammo(s) < 64 {
+            return 3;
+        }
+        3 + self.observed_losses.min(3) as usize
+    }
+
+    // A holding dragon strafes on losing a crystal. Look for that change
+    // plus exactly one spent arrow and the sustained disappearance of the
+    // aimed crystal from a still tracked cap. This is only a budget hint;
+    // ordinary combat must still recheck every visible crystal.
+    pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        let Some(p) = self.pending.as_mut() else {
+            return;
+        };
+        let Some(age) = self.last_release.and_then(|at| s.tick.checked_sub(at)) else {
+            self.pending = None;
+            return;
+        };
+        if age > 50
+            || !matches!(s.dragon_phase, Some(0 | 1))
+            || s.pos.distance(p.pos) > 52.
+            || parts(s).is_none_or(|(h, _)| h.id != p.boss)
+        {
+            self.pending = None;
+            return;
+        }
+        if age < 3
+            || s.dragon_phase != Some(1)
+            || crate::progression::ammo(s).checked_add(1) != Some(p.stock)
+            || s.entities.iter().any(|e| {
+                e.id == p.target
+                    || e.short_kind() == "end_crystal" && e.pos.distance_sqr(p.pos) < 4.
+            })
+            || !w
+                .block(p.pos.block().down())
+                .is_some_and(|b| b.id == "bedrock")
+        {
+            p.first_absent = None;
+            return;
+        }
+        if p.first_absent
+            .is_some_and(|tick| tick.checked_add(1) == Some(s.tick))
+        {
+            self.observed_losses += 1;
+            self.pending = None;
+        } else {
+            p.first_absent = Some(s.tick);
+        }
     }
 
     pub(super) fn drawing(&self) -> bool {
@@ -153,7 +219,11 @@ impl Hybrid {
 
     pub(super) fn tick(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         if self.active.is_none() {
-            if s.tick < self.next || self.tried.len() >= 3 || s.using_item || !Self::safe(s, w) {
+            if s.tick < self.next
+                || self.tried.len() >= self.budget(s)
+                || s.using_item
+                || !Self::safe(s, w)
+            {
                 return None;
             }
             self.next = s.tick.saturating_add(20);
@@ -233,6 +303,16 @@ impl Hybrid {
                 d.hold += 1;
                 input.use_hold = true;
             } else {
+                let stock = crate::progression::ammo(s);
+                if stock >= 65 && self.observed_losses < 3 {
+                    self.pending = Some(Release {
+                        boss: parts(s)?.0.id,
+                        target: d.id,
+                        pos: d.pos,
+                        stock,
+                        first_absent: None,
+                    });
+                }
                 self.released += 1;
                 self.last_release = Some(s.tick);
                 self.active = None;
