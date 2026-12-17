@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-81a24bf242b6` with bridge SHA-256 `38dbc8b2be681bb4f1363966bfae754e75179833c76d3001aabff2c07057936b`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-74c2fbb933d2` with bridge SHA-256 `ca70b27265e65875a5a442cc511cc13fdac1409fa677a4d49d415a0ce8c31776`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+Build `74c2fbb933d2` passed two supplied survival trials. Server counters confirmed [one table placement and one break for four iron armor recipes](results/dec17/armor_batch2.jsonl). With [oak plank fuel](results/dec17/iron_overlap3.jsonl), the bot mined one adjacent ore while smelting, added it to the same furnace within 33 ticks and retrieved three ingots. This covers a checked nearby seam. Longer mining trips away from the furnace remain unverified.
 
 Build `native-7ec3f5b-74ce0e256791` passed four [precision landings](results/7ec3f5b-74ce0e256791/course71.jsonl) in a disposable world. Both drift directions and both recovery directions finished at full health.
 

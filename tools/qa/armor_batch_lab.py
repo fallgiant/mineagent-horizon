@@ -32,8 +32,8 @@ ITEMS = [dict(item="minecraft:" + item, count=1) for item in ARMOR.values()]
 TABLE = "minecraft:crafting_table"
 # A nested table cleanup job starts with placementClicks=0. Count successful
 # placements, breaks, pickups and recipes independently on the server.
-STATS = dict(ab_placed="minecraft.used:" + TABLE, ab_broken="minecraft.mined:" + TABLE,
-             ab_recovered="minecraft.picked_up:" + TABLE,
+STATS = dict(ab_placed="minecraft.used:" + TABLE.replace(":", "."), ab_broken="minecraft.mined:" + TABLE.replace(":", "."),
+             ab_recovered="minecraft.picked_up:" + TABLE.replace(":", "."),
              **{"ab_" + slot: "minecraft.crafted:minecraft." + item for slot, item in ARMOR.items()})
 
 

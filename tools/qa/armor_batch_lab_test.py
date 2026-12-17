@@ -27,6 +27,10 @@ def history():
 
 
 class ArmorBatch(unittest.TestCase):
+    def test_server_stat_criteria(self):
+        for criterion in lab.STATS.values():
+            self.assertRegex(criterion, r"^minecraft[.][a-z_]+:minecraft[.][a-z_]+$")
+
     def test_batch(self):
         self.assertEqual(len(lab.verify("e", 10, history(), SITE)["crafted"]), 4)
         self.assertEqual(lab.KIT["iron_ingot"], 8+7+5+4)
