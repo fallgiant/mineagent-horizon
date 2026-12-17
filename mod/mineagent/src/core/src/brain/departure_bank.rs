@@ -1,5 +1,7 @@
 //! A surface mine can otherwise finish dozens of blocks below the first
 //! usable water. Try a single short, reversible walk before a blind descent.
+//! After the default lake budget expires, allow one independent diversion
+//! for an observed compact cast before mining a replacement pick.
 //! The real bucket action must still be selected from a new observation.
 use super::*;
 use crate::path::{Move, MoveKind, PathContext};
@@ -8,6 +10,8 @@ use crate::path::{Move, MoveKind, PathContext};
 pub(super) struct Departure {
     checked: Option<BlockPos>,
     attempted: bool,
+    rim_checked: Option<BlockPos>,
+    rim_attempted: bool,
 }
 
 impl Departure {
@@ -20,9 +24,44 @@ impl Departure {
         events: &EventStore,
     ) -> Option<Vec<Move>> {
         let origin = s.feet();
-        if self.attempted
+        let cast = s.count("water_bucket") > 0;
+        if cast {
+            if self.rim_attempted
+                || self
+                    .rim_checked
+                    .is_some_and(|p| p.dist_sqr(origin) < 12 * 12)
+                || stage.b("fastStart") != Some(true)
+                || s.hurt_time > 0
+                || !s.inventory.iter().flatten().any(|i| {
+                    i.count > 0
+                        && i.short() == "shield"
+                        && i.durability_left().is_none_or(|n| n > 10)
+                })
+                || !s.inventory.iter().flatten().any(|i| {
+                    i.count > 0
+                        && matches!(
+                            i.short(),
+                            "iron_chestplate" | "diamond_chestplate" | "netherite_chestplate"
+                        )
+                        && i.durability_left().is_none_or(|n| n >= 3)
+                })
+                || !s.inventory.iter().take(36).flatten().any(|i| {
+                    i.count > 0
+                        && (i.short().ends_with("_axe") || i.short().ends_with("_sword"))
+                        && crate::inventory::attack_damage(i.short()) >= 6.
+                        && i.durability_left().is_none_or(|n| n > 10)
+                })
+            {
+                return None;
+            }
+        } else if self.attempted
             || self.checked.is_some_and(|p| p.dist_sqr(origin) < 24 * 24)
-            || stage.s("goal") != Some("credits")
+            || origin.y < 48
+            || s.count("bucket") < 2
+        {
+            return None;
+        }
+        if stage.s("goal") != Some("credits")
             || stage.b("freshWorld") != Some(true)
             || [
                 "allowPlace",
@@ -42,15 +81,12 @@ impl Departure {
                 .as_array()?
                 .iter()
                 .any(|v| matches!(v.as_str(), Some("iron_ore" | "diamond_ore")))
-            || origin.y < 48
             || !s.integrated
             || !s.on_ground
             || s.in_water
             || s.in_lava
             || s.health < 16.
             || s.food < 16
-            || s.count("bucket") < 2
-            || s.count("water_bucket") > 0
             || s.count("obsidian") > 0
             || s.entities.iter().any(|e| {
                 e.is_player
@@ -58,7 +94,7 @@ impl Departure {
                         && (e.hostile || e.targeting_me || e.fuse_lit)
                         && e.pos.distance_sqr(s.pos) < 100.
             })
-            || buried(w, origin)
+            || !cast && buried(w, origin)
         {
             return None;
         }
@@ -79,14 +115,24 @@ impl Departure {
         if !has_pick {
             return None;
         }
-        self.checked = Some(origin);
-        let dest = crate::speedcast::Speedcast::mining_bank(s, w)?;
+        let dest = if cast {
+            if !crate::speedcast::Speedcast::funded_cast(s) {
+                return None;
+            }
+            self.rim_checked = Some(origin);
+            crate::speedcast::Speedcast::departure_rim(s, w)?
+        } else {
+            self.checked = Some(origin);
+            crate::speedcast::Speedcast::mining_bank(s, w)?
+        };
         if !(1..=20 * 20).contains(&origin.dist_sqr(dest)) {
             return None;
         }
-        let mut at_bank = s.clone();
-        at_bank.pos = dest.bottom_center();
-        crate::progression::departure_water(&at_bank, w, next, events)?;
+        if !cast {
+            let mut at_bank = s.clone();
+            at_bank.pos = dest.bottom_center();
+            crate::progression::departure_water(&at_bank, w, next, events)?;
+        }
         let mut ctx = PathContext::new(w, &|_| None);
         ctx.allow_break = false;
         ctx.allow_place = false;
@@ -108,6 +154,17 @@ impl Departure {
                     ) && m.place.is_none()
                         && m.breaks.is_empty()
                         && footing(w, m.to)
+                        && (!cast
+                            || w.block(m.to.down())
+                                .is_some_and(|b| b.full() && !b.dangerous)
+                                && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(
+                                    |(dx, dz)| {
+                                        [-1, 0].into_iter().all(|dy| {
+                                            w.block(m.to.offset(dx, dy, dz))
+                                                .is_some_and(|b| !b.dangerous && !b.is_lava())
+                                        })
+                                    },
+                                ))
                         && !s.entities.iter().any(|e| {
                             e.alive
                                 && (e.hostile || e.targeting_me || e.fuse_lit)
@@ -118,7 +175,11 @@ impl Departure {
         };
         let forward = walk(origin, dest)?;
         walk(dest, origin)?;
-        self.attempted = true;
+        if cast {
+            self.rim_attempted = true;
+        } else {
+            self.attempted = true;
+        }
         Some(forward)
     }
 }
@@ -188,5 +249,119 @@ mod tests {
             }
         }
         assert!(route(&stage, &hint, &w).is_none());
+    }
+
+    fn cavern() -> (Snapshot, GridWorld, Json, Json, EventStore) {
+        let mut w = GridWorld::flat();
+        w.ground = -6;
+        for x in -1..=2 {
+            for z in 10..16 {
+                w.set(BlockPos::new(x, -7, z), "lava");
+            }
+        }
+        // A real ceiling over the ore scout should not rule out a
+        // visible, open apron beyond the tunnel exit.
+        for z in -3..=3 {
+            w.set(BlockPos::new(0, -3, z), "stone");
+        }
+        let mut sim = Sim::new(w, Vec3::new(0.5, -6., 0.5));
+        for (i, (id, n)) in [
+            ("bucket", 1),
+            ("water_bucket", 1),
+            ("cobblestone", 14),
+            ("flint_and_steel", 1),
+            ("stone_pickaxe", 1),
+            ("bread", 3),
+            ("shield", 1),
+            ("iron_chestplate", 1),
+            ("stone_axe", 1),
+            ("crafting_table", 1),
+            ("stick", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(i, id, n);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let (_, _, stage, hint, events) = fixture();
+        (
+            s,
+            sim.world,
+            stage.with("fastStart", true),
+            hint.with("lookFor", vec!["iron_ore", "deepslate_iron_ore"]),
+            events,
+        )
+    }
+
+    #[test]
+    fn stone_pick_scout_can_use_one_visible_cavern_rim_before_mining_iron() {
+        let (mut s, w, stage, hint, events) = cavern();
+        let mut d = Departure {
+            attempted: true,
+            ..Default::default()
+        };
+        let path = d.route(&s, &w, &stage, &hint, &events).unwrap();
+        assert!(
+            path.iter()
+                .all(|m| m.place.is_none() && m.breaks.is_empty())
+        );
+        assert!(d.route(&s, &w, &stage, &hint, &events).is_none());
+        s.pos = path.last().unwrap().to.bottom_center();
+        let plan = crate::progression::plan(
+            &s,
+            &w,
+            &events,
+            &stage
+                .with("goal", "dragon")
+                .with("pinnedGather", true)
+                .with("allowBreak", true)
+                .with("allowPlace", true)
+                .with("surveyLakes", false)
+                .with("speedcast", true)
+                .with("creditsRun", true),
+        );
+        assert_eq!(
+            plan.get("next").and_then(|n| n.b("compactEdge")),
+            Some(true),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn cavern_departure_requires_permission_supplies_visibility_and_a_return() {
+        let (s, mut w, stage, hint, events) = cavern();
+        let route = |s: &Snapshot, w: &GridWorld, a: &Json, n: &Json| {
+            Departure::default().route(s, w, a, n, &events)
+        };
+        for key in [
+            "speedcast",
+            "fastStart",
+            "surveyLakes",
+            "allowBreak",
+            "allowPlace",
+        ] {
+            assert!(route(&s, &w, &stage.clone().with(key, false), &hint).is_none());
+        }
+        assert!(route(&s, &w, &stage.clone().with("lakeSearchLegs", 12), &hint).is_none());
+        assert!(route(&s, &w, &stage, &hint.clone().with("nearbyMatches", 1)).is_none());
+        for i in 0..=8 {
+            let mut weak = s.clone();
+            weak.inventory[i] = None;
+            assert!(route(&weak, &w, &stage, &hint).is_none(), "slot {i}");
+        }
+        for x in -30..=30 {
+            for y in -6..=-4 {
+                w.set(BlockPos::new(x, y, 4), "stone");
+            }
+        }
+        assert!(route(&s, &w, &stage, &hint).is_none());
+        for x in -30..=30 {
+            for y in -11..=-4 {
+                w.set(BlockPos::new(x, y, 4), "air");
+            }
+        }
+        assert!(route(&s, &w, &stage, &hint).is_none());
     }
 }

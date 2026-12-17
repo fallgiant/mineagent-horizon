@@ -2817,6 +2817,7 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = "revisit_iron";
         } else if fresh_scout && s.millis >= c.cast_after && !c.survey_lakes(stage) && c.stationary_surveys < 2
+            && (s.count("water_bucket") == 0 || !c.survey_budget_available(stage))
             && let Some(moves) = c.departure.route(s, w, stage, next, &self.events)
             && let Some(last) = moves.last()
         {

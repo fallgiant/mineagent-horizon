@@ -20,6 +20,7 @@ enum Purpose {
     CoolEdge,
     CastOrCool,
     CastFrame,
+    Departure,
 }
 
 impl Purpose {
@@ -384,6 +385,38 @@ impl Speedcast {
         Self::mining_bank_for(s, world, false)
     }
 
+    pub(crate) fn funded_cast(s: &Snapshot) -> bool {
+        s.food >= 16 && !s.gliding && s.damage_taken <= 0.
+            && s.count("shield") > 0 && s.count("obsidian") < 10
+            && s.count("blaze_rod") + s.count("blaze_powder") + s.count("ender_eye") == 0
+            && crate::progression::deep_meal::reserve(s) >= 8 && edge::stocked(s)
+    }
+
+    // Once exploration ends only divert an ore scout for an actual compact
+    // cast. No horizon sweep, ordinary mould, cooling or partial waypoint.
+    // Departure validates both directions before pinning the dry walk.
+    pub(crate) fn departure_rim(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        let mut w = Survey { world, limit: GLANCE_READS, seen: RefCell::default() };
+        let mut seeds = Vec::new();
+        for r in [4i32, 8, 12, 16] {
+            for (x, z) in DIR {
+                for side in (-r..r).step_by(4) {
+                    for dy in [-1, -2] {
+                        let p = s.feet().offset(x*r - z*side, dy, z*r + x*side);
+                        if source(&w, p, false) && visible(s, &w, p) {
+                            seeds.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() { return None; }
+        // Only a line-of-sight hit may pay for the bounded rim preview.
+        w.limit = 2048;
+        let mut probes = 2;
+        route(s, &w, Purpose::Departure, seeds, &VecDeque::new(), &mut probes).map(|r| r.0)
+    }
+
     // A conventional obsidian survey already pays to locate nearby lava.
     // When a fresh run can still cast locally, inspect those same sources
     // before falling back to cooling. No extra survey or lake leg.
@@ -399,10 +432,7 @@ impl Speedcast {
         }
         let purpose = if water {
             Purpose::FillBucket
-        } else if allow_compact && s.food >= 16 && !s.gliding && s.damage_taken <= 0.
-            && s.count("shield") > 0 && s.count("obsidian") < 10
-            && s.count("blaze_rod") + s.count("blaze_powder") + s.count("ender_eye") == 0
-            && crate::progression::deep_meal::reserve(s) >= 8 && edge::stocked(s)
+        } else if allow_compact && Self::funded_cast(s)
         {
             Purpose::CastOrCool
         } else {
@@ -738,7 +768,7 @@ fn route(
                         if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
                         (bank.offset(a, 0, b), cover)
                     }
-                    Purpose::CastFrame => {
+                    Purpose::CastFrame | Purpose::Departure => {
                         let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };
                         if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
                         (bank, cover)
@@ -810,11 +840,14 @@ fn route(
         let mut arrival = s.clone();
         arrival.pos = back.bottom_center();
         if edge::hint(&arrival, w).is_some_and(|h| h.get("observedAt") == Some(&Json::from(at.arr())))
-            && let Some(leg) = checked_leg(s, w, back, true)
         {
-            return Some((back, leg));
+            if purpose == Purpose::Departure { return Some((back, back)); }
+            if let Some(leg) = checked_leg(s, w, back, true) {
+                return Some((back, leg));
+            }
         }
     }
+    if purpose == Purpose::Departure { return None; }
     banks.sort_by_key(|v| v.0);
     if banks.first().is_some_and(|v| v.1 == s.feet()) {
         return Some((s.feet(), s.feet()));
@@ -1199,6 +1232,31 @@ mod tests {
             pond(&mut sim.world, (1, 0), 16, "lava");
             assert!(approach_bank(&sim.snapshot(), &sim.world).is_none());
         }
+    }
+
+    #[test]
+    fn ore_scout_glance_only_expands_after_visible_lava() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let mut sim = compact_pool((0,1), 10);
+        sim.give(5, "shield", 1);
+        sim.give(6, "bread", 3);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut w = Count(sim.world, Cell::new(0));
+        for y in 64..=66 { w.0.set(BlockPos::new(0,y,3), "stone"); }
+        assert!(Speedcast::departure_rim(&s,&w).is_none());
+        assert!((1..=GLANCE_READS).contains(&w.1.get()));
+        for y in 64..=66 { w.0.set(BlockPos::new(0,y,3), "air"); }
+        w.1.set(0);
+        assert!(Speedcast::departure_rim(&s,&w).is_some());
+        assert!(w.1.get() <= 2048);
     }
 
     #[test]
