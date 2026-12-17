@@ -3279,6 +3279,17 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = if gravel_lift { "shaft_up" } else { "leave_stone_stair" };
             c.last.set("gravelLift", gravel_lift);
+        } else if stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && next.b("optionalTimber")==Some(true)
+            && c.stationary_surveys < 2 && c.trunk_attempt != Some(origin)
+            && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            && let Some(m)=super::canopy::spruce_exit(s,w)
+            && m.breaks.is_empty() && m.place.is_none() && origin.y-m.to.y<=self.extra.settings.max_fall
+        {
+            // A failed optional pickup grants no permission to break the tree.
+            goal=Goal::Block(m.to);
+            return_step=Some(m);
+            strategy="leave_canopy";
         } else if stage.b("freshWorld") == Some(true) && c.stationary_surveys < 2
             && c.trunk_attempt != Some(origin)
             && (next.s("kind") == Some("scout") || food_search)
