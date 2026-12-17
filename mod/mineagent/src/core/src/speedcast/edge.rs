@@ -783,6 +783,7 @@ pub(super) struct Run {
     opening_return: Option<u64>,
     trim_sent: Option<u64>,
     ledge_rejected: bool,
+    ledge_requested: bool,
     salvaged: bool,
     drain_cooled: bool,
 }
@@ -846,6 +847,7 @@ impl Run {
             opening_return: None,
             trim_sent: None,
             ledge_rejected: false,
+            ledge_requested: false,
             salvaged: false,
             drain_cooled: false,
         }
@@ -971,6 +973,73 @@ impl Run {
         let (a, b) = r.inward;
         let (dx, dz) = (q.x - r.origin.x, q.z - r.origin.z);
         (b * dx - a * dz, a * dx + b * dz)
+    }
+
+    // The last floor needs two filled buckets before taking the water
+    // back. Its next job is water recovery, so the usual consecutive-pour
+    // pairing cannot help. A short fan may reach both remaining donors
+    // from one bank, even if the original survey assigned one to the other.
+    fn final_fan_scoop(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Job> {
+        let r = self.plan.rim;
+        let filled = s.count("lava_bucket");
+        if self.plan.fan_donors == 0 || filled >= 2 || s.count("bucket") < 2 - filled
+            || self.water != Some(r.p(1, 4, 0)) || !source(w, r.p(1, 4, 0), true)
+        {
+            return None;
+        }
+        let (x, z) = self.bank_xz(s.feet());
+        let side = if x < 2 { -1 } else { 4 };
+        if !(-1..=2).contains(&z) || z >= 0 && x != side {
+            return None;
+        }
+        // Consider only a connected part of the inspected shore. Never
+        // return to an earlier stance after a real off-centre miss.
+        let end = self.plan.supply.iter().map(|&(at,_)| self.bank_xz(at))
+            .filter(|&(a,_)| a == side).map(|(_,b)| b).max()?.min(2);
+        let mut preview = s.clone();
+        for row in -1..=end {
+            if !r.dry(w, side, row) {
+                break;
+            }
+            if row < z.max(0) {
+                continue;
+            }
+            let at = r.p(side, 1, row);
+            // Prefer the measured pick if already aligned. A walk should
+            // go to the inspected end, not stop on a ray grazing the rear
+            // mould at the preceding cell's mathematical centre.
+            if row != end && s.feet() != at {
+                continue;
+            }
+            preview.pos = if s.feet() == at { s.pos } else { at.bottom_center() };
+            let mut first = None;
+            for &(original, q) in &self.plan.supply {
+                let (a, b) = self.bank_xz(original);
+                if !source(w, q, false) || !air(w, q.up())
+                    || !(-1..=b).all(|n| r.dry(w, a, n))
+                    || !can_collect(&preview, w, q)
+                {
+                    continue;
+                }
+                if filled == 1 {
+                    return Some((at, Act::Scoop(q, false)));
+                }
+                if let Some(other) = first {
+                    if other != q {
+                        return Some((at, Act::Scoop(other, false)));
+                    }
+                } else {
+                    first = Some(q);
+                }
+            }
+        }
+        None
+    }
+
+    fn ledge_window(&self, s: &Snapshot) -> bool {
+        let elapsed = s.tick.saturating_sub(self.progress);
+        elapsed < 65 || (self.ledge_requested && elapsed < 90
+            && s.feet() == self.plan.rim.p(2, 2, -2))
     }
 
     fn scoop(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Job> {
@@ -1418,15 +1487,20 @@ impl Run {
             if s.count("bucket") == 0 {
                 return None;
             }
-            (stand, act) = self.scoop(s, w)?;
+            (stand, act) = (want == 2).then(|| self.final_fan_scoop(s, w)).flatten()
+                .or_else(|| self.scoop(s, w))?;
         } else if let Some(extra) = self.pair(s, w, act) {
             (stand, act) = extra;
         } else if matches!(act,Act::Cast(q,_,_) if q==p(1,0,0))
             && self.water == Some(p(1, 4, 0))
-            && s.tick - self.progress < 65
+            && self.ledge_window(s)
             && !self.ledge_rejected
         {
             if let Some(raised) = dry_finish(r, s, w) {
+                // A long return from the opposite bank can consume the
+                // aim window. Allow settling and one live face check only
+                // at the requested ledge, never a late second departure.
+                self.ledge_requested |= s.feet() != raised.0;
                 (stand, act) = raised;
             } else {
                 // A centering preview must not start another round trip
@@ -2460,6 +2534,83 @@ mod tests {
             sim.world.set(q, "lava[level=3]");
             assert!(run.scoop(&snapshot(&sim), &sim.world).is_none());
         }
+    }
+
+    #[test]
+    fn final_fan_pair_uses_one_shore_and_rechecks_each_actual_pick() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            for side in [-1, 4] {
+                sim.world.set(r.p(side, 1, 3), "stone");
+            }
+            let mut run = launch(&sim);
+            assert!(run.plan.fan_donors > 0);
+            let shared = r.p(4, 1, 2);
+            let other = r.p(-1, 1, 2);
+            let near = r.p(1, 0, 2);
+            let far = r.p(2, 0, 4);
+            // In the failing run the first pickup was visible from the
+            // lip, but the other was assigned to the opposite shore.
+            run.plan.supply = vec![(other, near), (shared, far)];
+            for x in 0..4 {
+                for z in 1..=4 {
+                    sim.world.set(r.p(x, 0, z), "air");
+                }
+            }
+            for q in [near, far] {
+                sim.world.set(q, "lava");
+            }
+            for x in 1..=2 {
+                for h in 1..=3 {
+                    sim.world.set(r.p(x, h, 1), "cobblestone");
+                }
+            }
+            let src = r.p(1, 4, 0);
+            sim.world.set(src, "water");
+            run.water = Some(src);
+            sim.give(2, "bucket", 1);
+            sim.pos = r.p(2, 1, -1).bottom_center();
+            let select = |sim: &Sim| run.final_fan_scoop(&snapshot(sim), &sim.world);
+            assert_eq!(select(&sim).unwrap().0, shared);
+            sim.pos = r.p(4, 1, 0).bottom_center();
+            assert_eq!(select(&sim).unwrap().0, shared);
+            sim.world.set(r.p(4, 1, 1), "water");
+            assert!(select(&sim).is_none());
+            sim.world.set(r.p(4, 1, 1), "air");
+            sim.world.set(other.down(), "air");
+            assert!(select(&sim).is_none());
+            sim.world.set(other.down(), "stone");
+            sim.pos = shared.bottom_center().add(Vec3::new(
+                0.1 * dir.0 as f64, 0., 0.1 * dir.1 as f64,
+            ));
+            assert!(matches!(select(&sim), Some((at, Act::Scoop(q, false))) if at == shared && q == near));
+            sim.world.set(near, "air");
+            sim.give(2, "lava_bucket", 1);
+            assert!(matches!(select(&sim), Some((at, Act::Scoop(q, false))) if at == shared && q == far));
+            sim.world.set(far, "lava[level=3]");
+            assert!(select(&sim).is_none());
+            sim.world.set(far, "lava");
+            sim.world.set(far.up(), "stone");
+            assert!(select(&sim).is_none());
+        }
+    }
+
+    #[test]
+    fn ledge_grace_requires_a_prior_request_and_actual_arrival() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut run = launch(&sim);
+        sim.tick = run.progress + 64;
+        assert!(run.ledge_window(&snapshot(&sim)));
+        sim.tick += 1;
+        sim.pos = r.p(2, 2, -2).bottom_center();
+        assert!(!run.ledge_window(&snapshot(&sim)));
+        run.ledge_requested = true;
+        assert!(run.ledge_window(&snapshot(&sim)));
+        sim.pos = r.p(2, 1, -1).bottom_center();
+        assert!(!run.ledge_window(&snapshot(&sim)));
+        sim.pos = r.p(2, 2, -2).bottom_center();
+        sim.tick = run.progress + 90;
+        assert!(!run.ledge_window(&snapshot(&sim)));
     }
 
     #[test]
