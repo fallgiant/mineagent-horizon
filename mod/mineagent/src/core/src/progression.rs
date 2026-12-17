@@ -2233,9 +2233,9 @@ impl<'a> Survey<'a> {
     // after the last use of the igniter or the last mould block.
     fn local_launch(&mut self) -> Option<Json> {
         let s = self.s;
-        if !self.fast_start || !self.speedcast || self.survey_lakes || !s.integrated
+        if !self.fast_start || !self.speedcast || !s.integrated
             || short(&s.dimension) != "overworld" || s.count("shield") == 0
-            || !matches!(self.tier, 2 | 3) || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+            || !matches!(self.tier, 2..=4) || !s.on_ground || s.in_water || s.in_lava || s.on_fire
             || s.health < 16. || s.food < 16 || s.damage_taken > 0. || self.prepared_food() < TRAVEL_MINIMUM
             || s.vehicle.is_some() || s.gliding || s.using_item || s.creative
             || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
@@ -2247,11 +2247,31 @@ impl<'a> Survey<'a> {
         if self.near("nether_portal").is_some() {
             return Some(self.portal());
         }
-        if s.count("obsidian") > 0 || self.portal_foot.is_some() || self.near("obsidian").is_some()
-            || s.count("diamond") >= 3 || self.near("diamond_ore").is_some()
-            || self.near("deepslate_diamond_ore").is_some()
-        {
+        // Keep a verified gate or a repair we can finish with carried
+        // blocks. A single cooled source or an unfinished stockpile alone
+        // cannot provide transit, regardless of the equipped pick.
+        let anchors = self.sources.get("obsidian").map(Vec::as_slice).unwrap_or_default();
+        if crate::portal::find_frame(s, self.world, anchors, self.portal_foot.as_ref()).is_some() {
+            return Some(self.portal());
+        }
+        if s.count("obsidian") >= 10 {
             return None;
+        }
+        if !anchors.is_empty() && s.count("obsidian") > 0 && crate::speedcast::igniter(s).is_some()
+            && crate::portal::next(s, self.world).is_some()
+        {
+            return Some(self.portal());
+        }
+        // Reuse the six-block survey before paying for a bank preview.
+        if self.near("lava").is_none() {
+            return None;
+        }
+        if s.count("water_bucket") == 0 {
+            if self.near("water").is_none() || !crate::speedcast::ready_after_fill(s, self.world, self.dig) {
+                return None;
+            }
+            return crate::portal::casting_hint(s, self.world)
+                .filter(|hint| hint.s("operation") == Some("fill_bucket"));
         }
         crate::speedcast::hint_with_break(s, self.world, self.dig)
     }
@@ -2262,7 +2282,7 @@ impl<'a> Survey<'a> {
             return Some(("tools", self.need("stone_pickaxe", s.count("stone_pickaxe") + 1)));
         }
         let lake = self.lake_route();
-        let launch = self.local_launch();
+        let launch = if lake { None } else { self.local_launch() };
         if self.tier < 3 && !lake && launch.is_none() && !(self.survey_lakes && self.near("nether_portal").is_some()) {
             return Some(("iron", self.need("iron_pickaxe", s.count("iron_pickaxe") + 1)));
         }
@@ -3854,6 +3874,68 @@ mod tests {
         s.inventory[8] = None;
         w.set(BlockPos::new(1, 64, 0), "nether_portal");
         assert_eq!(kind(&s, &w, args), "enter_portal");
+    }
+
+    #[test]
+    fn local_cast_with_diamond_pick_and_partial_stock_rechecks_real_water_and_frame() {
+        let mut w = GridWorld::flat();
+        let mut s = snapshot(&[
+            ("diamond_pickaxe", 1), ("stone_axe", 1), ("iron_chestplate", 1), ("shield", 1),
+            ("bread", 4), ("bucket", 2), ("obsidian", 2), ("flint_and_steel", 1),
+            ("cobblestone", 40), ("crafting_table", 1), ("stick", 2),
+        ]);
+        s.integrated = true;
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("creditsRun", true).with("surveyLakes", false).with("allowPlace", true);
+        let spring = s.feet().offset(0, -1, 3);
+        w.set(spring, "water");
+        w.set(s.feet().offset(0, -1, -4), "obsidian");
+        assert_ne!(next(&go(&s, &w, args.clone())).s("operation"), Some("fill_bucket"));
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let fill = go(&s, &w, args.clone());
+        assert_eq!(next(&fill).s("operation"), Some("fill_bucket"), "{fill}");
+        s.inventory[5] = Some(Item::new("bucket", 1));
+        assert_ne!(next(&go(&s, &w, args.clone())).s("operation"), Some("fill_bucket"));
+        w.set(spring, "air");
+        s.inventory[11] = Some(Item::new("water_bucket", 1));
+        for survey in [true, false] {
+            let cast = go(&s, &w, args.clone().with("surveyLakes", survey));
+            assert_eq!(next(&cast).s("kind"), Some("speedcast"), "{cast}");
+        }
+        let bottom = s.feet().offset(0, 0, 12);
+        for x in [0, 1] {
+            for y in [0, 4] { w.set(bottom.offset(x, y, 0), "obsidian"); }
+        }
+        for x in [-1, 2] {
+            for y in 1..=3 { w.set(bottom.offset(x, y, 0), "obsidian"); }
+        }
+        let repair = go(&s, &w, args.with("portalFoot", bottom.arr()));
+        assert_eq!(next(&repair).s("kind"), Some("build_portal"), "{repair}");
+    }
+
+    #[test]
+    fn local_launch_does_not_probe_banks_outside_the_dry_survey() {
+        let mut s = snapshot(&[
+            ("diamond_pickaxe", 1), ("stone_axe", 1), ("iron_chestplate", 1), ("shield", 1),
+            ("bread", 4), ("bucket", 2), ("flint_and_steel", 1), ("cobblestone", 40),
+        ]);
+        s.integrated = true;
+        // A cached dry survey must need zero additional terrain reads,
+        // even with every tool required for a cast in hand.
+        for held in [None, Some(Item::new("water_bucket", 1))] {
+            s.inventory[8] = held;
+            let mut survey = Survey::new(&s, &Unavailable);
+            survey.surveyed = true;
+            survey.pinned = true;
+            survey.dig = true;
+            survey.fast_start = true;
+            survey.speedcast = true;
+            assert!(survey.local_launch().is_none());
+        }
     }
 
     fn lake_runner() -> Snapshot {
