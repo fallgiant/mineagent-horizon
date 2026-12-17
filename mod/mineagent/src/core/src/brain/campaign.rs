@@ -2242,6 +2242,14 @@ impl Brain {
             if !threats.contains(&p) { threats.push(p); }
             true
         } else { false };
+        // Resume an actual pending resource survey on a checked flank. The
+        // workshop cooldown remains in effect while the pack follows.
+        if solo && stage.b("explore") != Some(false) && !ranged && !shooter_present
+            && !pursuit && self.mission.is_none() && self.eating.is_none()
+            && self.jobs.running().is_none() && self.clear.is_none()
+            && retreat_meal::resume_survey(c, &mut self.nav, &mut self.nav_task,
+                &self.mission_result, &self.events, s, w)
+        { return None; }
         // A lone archer already firing or within ten blocks is sufficient.
         // Waiting for the health threshold used to send automatic defense
         // towards a shooter even after the player had taken the first hit.

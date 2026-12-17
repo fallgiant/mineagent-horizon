@@ -15,6 +15,193 @@ pub(super) fn pack_gap(s: &Snapshot) -> bool {
     })
 }
 
+// A pending resource survey can continue while menus and stationary work
+// remain unsafe. Prefer a long dry sprint away from the pack. At the end of
+// a clearing, compare both flanks instead of braking against the boundary.
+fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
+    footing(w, p)
+        && w.block(p.down()).is_some_and(|b| {
+            b.full()
+                && !b.dangerous
+                && !b.unsafe_floor
+                && !matches!(b.id.as_str(), "soul_sand" | "honey_block")
+        })
+        && [p, p.up()].into_iter().all(|q| {
+            w.block(q)
+                .is_some_and(|b| !b.dangerous && !b.climbable && b.is_air())
+        })
+}
+
+fn lane(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<crate::path::Move>> {
+    let mut choices = Vec::new();
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for n in 1..=12 {
+            let p = s.feet().offset(dx * n, 0, dz * n);
+            if !dry(w, p) {
+                break;
+            }
+            // Allow the pack to close about two thirds of each sprinted
+            // block. Actual positions are checked again on every tick.
+            let margin = s
+                .entities
+                .iter()
+                .filter(|e| e.alive && e.hostile)
+                .map(|e| e.pos.sub(p.bottom_center()).horizontal_length())
+                .fold(24., f64::min)
+                - 0.67 * f64::from(n);
+            if margin < 5.25 {
+                break;
+            }
+            if n >= 8 {
+                choices.push((margin.min(10.) + 0.25 * f64::from(n), p));
+            }
+        }
+    }
+    let (_, to) = choices.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let cost = |_: &crate::blocks::BlockInfo| None;
+    let mut ctx = crate::path::PathContext::new(w, &cost);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_parkour = false;
+    ctx.allow_water = false;
+    ctx.max_fall = 1;
+    let path = crate::path::plan(&ctx, s.feet(), &Goal::Block(to), 96);
+    let f = s.feet();
+    let (dx, dz) = ((to.x - f.x).signum(), (to.z - f.z).signum());
+    (path.complete
+        && !path.moves.is_empty()
+        && path.moves.iter().all(|m| {
+            m.to == m.from.offset(dx, 0, dz) && m.sprint && m.breaks.is_empty() && m.place.is_none()
+        }))
+    .then_some(path.moves)
+}
+
+pub(super) fn resume_survey(
+    c: &mut Campaign,
+    nav: &mut Navigator,
+    task: &mut Option<NavTask>,
+    result: &Json,
+    events: &EventStore,
+    s: &Snapshot,
+    w: &dyn BlockView,
+) -> bool {
+    let active = c.phase == "exploring"
+        && c.last.s("strategy") == Some("flank_survey")
+        && matches!(task, Some(NavTask::Goto));
+    let ready = s.on_ground
+        && s.food > 14
+        && s.health > 16.5
+        && !s.on_fire
+        && s.hurt_time == 0
+        && s.damage_taken == 0.
+        && !s.using_item
+        && s.entities.iter().filter(|e| e.alive && e.hostile).all(|e| {
+            let d = e.pos.sub(s.pos).horizontal_length();
+            e.pos.is_finite()
+                && !e.fuse_lit
+                && (d >= 28.
+                    || matches!(
+                        e.short_kind(),
+                        "spider" | "zombie" | "husk" | "zombie_villager"
+                    ) && d >= if active { 5.25 } else { 6.75 })
+        });
+    if active {
+        if ready
+            && nav.active()
+            && nav.replans == 0
+            && nav.index < nav.moves.len()
+            && nav.moves[nav.index..].iter().take(3).all(|m| {
+                dry(w, m.to)
+                    && s.entities
+                        .iter()
+                        .filter(|e| e.alive && e.hostile)
+                        .all(|e| e.pos.sub(m.to.bottom_center()).horizontal_length() >= 5.)
+            })
+        {
+            return true;
+        }
+        nav.stop();
+        *task = None;
+        c.phase = "replanning";
+        c.retry_evade = 0;
+        return false;
+    }
+    if !ready
+        || !c.awaiting
+        || task.is_some()
+        || c.attempts >= c.limit
+        || result.s("phase") != Some("needs_assistance")
+        || result.s("goal") != Some("dragon")
+        || !c.melee_runner.is_some_and(|(id, until)| {
+            s.millis < until.saturating_add(4000)
+                && s.entity(id)
+                    .is_some_and(|e| e.alive && e.hostile && e.pos.distance_sqr(s.pos) < 16. * 16.)
+        })
+    {
+        return false;
+    }
+    let Some(hint) = result.get("next").filter(|n| {
+        matches!(n.s("kind"), Some("scout" | "forage"))
+            && n.get("lookFor")
+                .and_then(Json::as_array)
+                .is_some_and(|ids| !ids.is_empty())
+    }) else {
+        return false;
+    };
+    let mut history = events
+        .events
+        .iter()
+        .rev()
+        .take(24)
+        .take_while(|e| s.millis.saturating_sub(e.at_ms) < 5000)
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "retreat_meal" | "ate" | "eat_failed" | "campaign_started"
+            )
+        });
+    if !history.next().is_some_and(|e| e.kind == "ate")
+        || !history.next().is_some_and(|e| e.kind == "retreat_meal")
+    {
+        return false;
+    }
+    let Some(steps) = lane(s, w) else {
+        return false;
+    };
+    let end = steps.last().unwrap().to;
+    c.evade.stop();
+    c.retry_evade = 0;
+    c.awaiting = false;
+    c.steps += result.i("steps").unwrap_or(0) as u32;
+    c.last = result
+        .clone()
+        .with("strategy", "flank_survey")
+        .with("destination", end.arr());
+    c.scout_hint = hint.clone();
+    c.last_survey = Some(s.feet());
+    c.resurvey = s.millis + 600;
+    c.next = s.millis;
+    c.phase = "exploring";
+    nav.start(
+        Goal::Block(end),
+        NavSettings {
+            allow_break: false,
+            allow_place: false,
+            allow_water: false,
+            allow_parkour: false,
+            allow_sprint: true,
+            max_fall: 1,
+            max_nodes: 96,
+            max_fruitless_replans: 1,
+            ..Default::default()
+        },
+    );
+    nav.moves = steps;
+    nav.segment_complete = true;
+    *task = Some(NavTask::Goto);
+    true
+}
+
 impl Brain {
     pub(super) fn retreat_meal(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let c = self.campaign.as_ref()?;
@@ -344,6 +531,120 @@ mod tests {
         assert!(b.eating.is_none());
         assert_eq!(b.events.events.iter().filter(|e|e.kind=="ate").count(),1);
         assert_eq!(b.events.events.iter().filter(|e|e.kind=="retreat_meal").count(),1);
+    }
+
+    #[test]
+    fn resumed_wood_survey_turns_away_from_both_pursuers_and_aborts_if_cut_off() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut b, mut s, mut w) = gap();
+            s.food = 15;
+            s.health = 20.;
+            let f = s.feet();
+            w.set(f.offset(-2 * x, 0, -2 * z), "stone");
+            for (id, d, swing) in [(41, 8, 0), (42, 9, 3)] {
+                s.entities.push(EntityInfo {
+                    id,
+                    kind: "minecraft:spider".into(),
+                    alive: true,
+                    hostile: true,
+                    pos: f
+                        .offset(x * d - z * swing, 0, z * d + x * swing)
+                        .bottom_center(),
+                    height: 0.9,
+                    ..Default::default()
+                });
+            }
+            let c = b.campaign.as_mut().unwrap();
+            c.awaiting = true;
+            c.melee_runner = Some((41, s.millis + 1500));
+            let hint = Json::obj()
+                .with("kind", "scout")
+                .with("lookFor", vec!["oak_log"]);
+            b.mission_result = Json::obj()
+                .with("phase", "needs_assistance")
+                .with("goal", "dragon")
+                .with("next", hint.clone())
+                .with("steps", 3);
+            b.events.push("retreat_meal", s.millis - 1700, Json::obj());
+            b.events.push("ate", s.millis - 50, Json::obj());
+            b.campaign_escape(&s, &w);
+            let c = b.campaign.as_ref().unwrap();
+            assert_eq!(c.phase, "exploring");
+            assert_eq!(c.scout_hint, hint);
+            assert!(!c.awaiting && !c.evade.active() && c.steps == 3);
+            assert!(b.campaign_work_unsafe(&s));
+            assert!(
+                b.nav.moves.len() >= 8
+                    && b.nav.moves.iter().all(|m| m.sprint
+                        && m.to == m.from.offset(z, 0, -x)
+                        && m.breaks.is_empty()
+                        && m.place.is_none())
+            );
+            s.millis += 50;
+            s.entities[1].pos = f.offset(z * 4, 0, -x * 4).bottom_center();
+            b.campaign_escape(&s, &w);
+            assert!(b.nav_task.is_none() && !b.nav.active());
+            assert_eq!(b.campaign.as_ref().unwrap().steps, 3);
+        }
+    }
+
+    #[test]
+    fn flank_requires_real_scout_receipts_and_a_dry_exit() {
+        let (mut b, mut s, mut w) = gap();
+        s.food = 15;
+        s.health = 20.;
+        s.entities.push(EntityInfo {
+            id: 41,
+            kind: "minecraft:spider".into(),
+            alive: true,
+            hostile: true,
+            pos: s.feet().offset(8, 0, 0).bottom_center(),
+            height: 0.9,
+            ..Default::default()
+        });
+        let c = b.campaign.as_mut().unwrap();
+        c.awaiting = true;
+        c.melee_runner = Some((41, s.millis + 1500));
+        let hint = Json::obj()
+            .with("kind", "scout")
+            .with("lookFor", vec!["oak_log"]);
+        let result = Json::obj()
+            .with("phase", "needs_assistance")
+            .with("goal", "dragon")
+            .with("next", hint);
+        b.events.push("retreat_meal", s.millis - 1700, Json::obj());
+        assert!(!resume_survey(
+            c,
+            &mut b.nav,
+            &mut b.nav_task,
+            &result,
+            &b.events,
+            &s,
+            &w
+        ));
+        b.events.push("ate", s.millis, Json::obj());
+        assert!(!resume_survey(
+            c,
+            &mut b.nav,
+            &mut b.nav_task,
+            &Json::Null,
+            &b.events,
+            &s,
+            &w
+        ));
+        for (x, z) in [(-1, 0), (0, 1), (0, -1)] {
+            w.set(s.feet().offset(x * 4, -1, z * 4), "lava");
+        }
+        assert!(!resume_survey(
+            c,
+            &mut b.nav,
+            &mut b.nav_task,
+            &result,
+            &b.events,
+            &s,
+            &w
+        ));
+        assert!(c.awaiting && b.nav_task.is_none());
     }
 
     #[test]
