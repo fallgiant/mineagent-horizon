@@ -11,7 +11,9 @@ Opt-in fortress to bastion handoff, with neither powder nor pearls supplied:
 python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 510 -- \
   python3 -B -u tools/qa/portal_barter_lab.py VERSION --case chain --seconds 360
 
-Supplied linked gates, tools, boots and (except chain) powder. No gold currency, destination
+Use --case withdrawal for an active cage followed by a shielded mining
+alcove outside the spawner radius and a mobile merchant farther down the hall.
+Supplied linked gates, tools, boots and (except chain/withdrawal) powder. No gold currency, destination
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
 """
@@ -39,6 +41,8 @@ CASES = {"west": (-1, 46), "east": (1, 51), "empty": (1, None)}
 SINGLE_CASES = tuple(CASES)
 CASES["resupply"] = (1, 46)
 CASES["chain"] = (1, 51)
+CASES["withdrawal"] = (1, 74)
+HUNTS = ("chain", "withdrawal")
 CAGE = (-2, 113, 18)
 CHAIN_STATS = dict(kills="killed:minecraft.blaze", rods="picked_up:minecraft.blaze_rod",
                    powder="crafted:minecraft.blaze_powder")
@@ -96,7 +100,7 @@ def chain_observations(game, bridge, client):
 
 
 def gear(case):
-    if case == "chain":
+    if case in HUNTS:
         return {k: v for k, v in GEAR.items() if v != "blaze_powder"}
     return {**GEAR, "hotbar.2": "blaze_powder 12"} if case == "resupply" else GEAR
 
@@ -166,6 +170,8 @@ class Resupply:
 
 
 def vein_cells(case):
+    if case == "withdrawal":
+        return scan(-4,112,36,4,113,43)
     cells = scan(-4,112,5,4,113,16)
     if case == "resupply":
         cells.update(scan(-4,112,77,4,113,87))
@@ -180,6 +186,15 @@ def verify_yield(metrics, vein):
               "Invalid cut count or nugget yield")
 
 
+def veins(case):
+    d, _ = CASES[case]
+    if case == "withdrawal":
+        # Keep both faces outside the cage activation radius. The closest
+        # ore is still 31 blocks from the piglin at the time of setup.
+        return [(-4, 36, 43), (4, 37, 42)]
+    return [(-4*d, 5, 16), (4*d, 6, 15)]
+
+
 def terrain(case):
     d, _ = CASES[case]
     commands = [
@@ -188,15 +203,14 @@ def terrain(case):
             "fill -6 118 -3 6 118 57 shroomlight",
             "fill -6 112 -3 6 117 -2 basalt",
             *GATE,
-            f"fill {-4*d} 112 5 {-4*d} 113 16 nether_gold_ore",
-            f"fill {4*d} 112 6 {4*d} 113 15 nether_gold_ore",
+            *(f"fill {x} 112 {start} {x} 113 {end} nether_gold_ore" for x,start,end in veins(case)),
             f"fill {-6*d} 111 21 0 111 24 lava",
             f"fill {-6*d} 112 25 {2*d} 117 26 basalt",
             "fill -6 111 32 6 111 57 polished_blackstone_bricks",
             "fill -6 112 32 -6 117 57 blackstone",
             "fill 6 112 32 6 117 57 blackstone",
             f"fill {-5*d} 112 39 {-4*d} 115 40 chiseled_polished_blackstone"]
-    if case == "chain":
+    if case in HUNTS:
         # The approach is outside activation range at the aperture. A normal
         # spawner can reroll a zero-drop kill. There is no summoned blaze.
         from fortress_hunt_lab import SPAWNER
@@ -204,6 +218,16 @@ def terrain(case):
                          "fill -6 118 9 6 118 20 nether_bricks",
                          "setblock -2 112 18 nether_bricks",
                          f"setblock {' '.join(map(str, CAGE))} {SPAWNER}"])
+    if case == "withdrawal":
+        # The second buttress breaks sight from the fortress but remains
+        # walkable around its west edge. Neither mob is locked in a cell.
+        commands.extend(["fill 1 112 31 6 117 32 basalt",
+                         "fill -7 110 57 7 119 81 netherrack hollow",
+                         "fill -5 112 57 5 117 58 air",
+                         "fill -5 111 57 5 111 80 polished_blackstone_bricks",
+                         "fill -5 118 57 5 118 80 shroomlight",
+                         "fill -6 112 57 -6 117 80 blackstone",
+                         "fill 6 112 57 6 117 80 blackstone"])
     if case == "resupply":
         # Open the far wall onto a second deposit outside the 24-block
         # piglin exclusion radius. Keep the merchant mobile throughout.
@@ -216,9 +240,8 @@ def terrain(case):
 
 
 def audit_vein(case, cells):
-    d, _ = CASES[case]
-    expected = {(x, y, z) for x, first, end in [(-4*d, 5, 17), (4*d, 6, 16)]
-                for z in range(first, end) for y in (112, 113)}
+    expected = {(x, y, z) for x, first, end in veins(case)
+                for z in range(first, end+1) for y in (112, 113)}
     if case == "resupply":
         expected.update((4, y, z) for z in range(77, 88) for y in (112, 113))
     exposed = {p for p, block in cells.items() if block == "nether_gold_ore"}
@@ -265,9 +288,9 @@ def verify(case, rows, transitions):
     d, target = CASES[case]
     check(len(transitions) == 1 and rows[0]["dim"] == OVER and rows[-1]["dim"] == NETHER,
           "Portal crossing missing")
-    hunt = chain_evidence(rows) if case == "chain" else {}
+    hunt = chain_evidence(rows) if case in HUNTS else {}
     contact, arrived, flank, found, offer, receipt = (None,)*6
-    last = None
+    last = withdrawn = first_gold = None
     peak = 0
     ledger = Resupply() if case == "resupply" else None
     for row in rows:
@@ -289,10 +312,23 @@ def verify(case, rows, transitions):
             check(contact is not None and x in (0, 1) and y == 112 and abs(z) <= 1,
                   "Wrong arrival gate")
             arrived = row["seconds"]
-        check((y == 112 or (hunt and z < 21 and 112 < y <= 114)) and abs(x) <= 6 and -1 <= z <= (91 if ledger else 57), "Escaped the supplied course")
+        end = 91 if ledger else 80 if case == "withdrawal" else 57
+        check((y == 112 or (hunt and z < 21 and 112 < y <= 114)) and abs(x) <= 6 and -1 <= z <= end,
+              "Escaped the supplied course")
         if 21 <= z <= 26:
             check(d*x >= 1 and (z < 25 or d*x >= 3), "Wrong flank or lava crossing")
             flank = row["seconds"]
+        if case == "withdrawal":
+            if 31 <= z <= 32:
+                check(x <= 0, "Crossed basalt buttress")
+                if row["seconds"] > hunt["rodPickup"] and flank and flank > hunt["rodPickup"]:
+                    withdrawn = withdrawn or row["seconds"]
+            if first_gold is None and (inv["gold_nugget"] or inv["gold_ingot"]):
+                check(withdrawn and row["seconds"] > withdrawn and inv["gold_nugget"]
+                      and 34 <= z <= 45 and math.dist(row["pos"], CAGE) > 16,
+                      "Gold before observed withdrawal or outside alcove")
+                first_gold = row["seconds"]
+                hunt.update(withdrawal=withdrawn, firstNugget=first_gold)
         if ledger:
             ledger.observe(row)
             continue
@@ -300,7 +336,8 @@ def verify(case, rows, transitions):
         if row.get("screen", "playing") != "playing":
             continue  # cursor contents are absent from the inventory snapshot
         if inv["gold_ingot"] and found is None:
-            check(peak >= 9 and z < 21 and inv["gold_ingot"] == 1, "Unverified ingot")
+            site = 33 <= z <= 47 if case == "withdrawal" else z < 21
+            check(peak >= 9 and site and inv["gold_ingot"] == 1, "Unverified ingot")
             found = row["seconds"]
         if found is not None and not inv["gold_ingot"] and offer is None:
             check(target and flank and row["merchant"] is not None and row["merchant"] <= 5 and z > 26,
@@ -341,17 +378,21 @@ class Passage(Arrival):
             self.command(line, OVER)
         # Center the spectator while preparing the longer course so both
         # veins and the portal fit inside the normal five-chunk view.
-        self.transfer(OVER, NETHER, "0.5 112 46.5" if self.case == "resupply" else "0.5 112 3.5")
+        center = {"resupply": 46, "withdrawal": 40}.get(self.case, 3)
+        self.transfer(OVER, NETHER, f"0.5 112 {center}.5")
         for line in terrain(self.case):
             self.command(line, NETHER)
-        length = 96 if self.case == "resupply" else 62
+        length = {"resupply": 96, "withdrawal": 85}.get(self.case, 62)
         self.command(f"kill @e[type=item,x=-7,y=110,z=-4,dx=14,dy=9,dz={length}]", NETHER)
         self.command("difficulty normal", NETHER)
         self.command("difficulty", NETHER, "The difficulty is Normal")
         self.command("execute unless entity @e[type=piglin,distance=..64]", NETHER, "Test passed")
         self.command("execute if block 0 112 0 nether_portal[axis=x]", NETHER, "Test passed")
         self.command("execute if block 0 113 25 basalt", NETHER, "Test passed")
-        if self.case == "chain":
+        if self.case == "withdrawal":
+            self.command("execute if block 1 113 31 basalt", NETHER, "Test passed")
+            self.command("execute if block 0 113 31 air", NETHER, "Test passed")
+        if self.case in HUNTS:
             self.command("execute if block -2 113 18 spawner", NETHER, "Test passed")
             self.command("execute unless entity @e[type=blaze,distance=..60]", NETHER, "Test passed")
         check(not audit_vein(self.case, vein_cells(self.case)), "Missing ore before handoff")
@@ -371,7 +412,7 @@ class Passage(Arrival):
             self.command(cmd, OVER)
         for slot, stack in gear(self.case).items():
             self.command(f"item replace entity @s {slot} with {stack}", OVER)
-        extra = CHAIN_STATS if self.case == "chain" else {}
+        extra = CHAIN_STATS if self.case in HUNTS else {}
         for i, (stat, criterion) in enumerate({**STAT, **extra, **{k: f"picked_up:minecraft.{k}" for k in REWARDS}}.items()):
             name = self.tag + str(i)
             chat = self.command(f"scoreboard objectives add {name} minecraft.{criterion}", OVER)
@@ -422,7 +463,7 @@ class Passage(Arrival):
                        action=(status.get("lastResult") or {}).get("action"), screen=host["screen"],
                        drops=[(e["name"],e["pos"]) for e in game["entities"] if e["type"] == "minecraft:item"],
                        completed=bool(status.get("complete") and not status["active"]))
-            if self.case == "chain":
+            if self.case in HUNTS:
                 check(not game.get("inLava") and not game.get("creative") and not host["paused"],
                       "Unsafe fortress trial")
                 row.update(chain_observations(game, bridge, client))
@@ -458,7 +499,7 @@ class Passage(Arrival):
         self.metrics["vein"] = vein
         scores = dict(hurt=0, dealt=0, ore=count, ingot=2 if ledger else 1, nuggets=self.metrics["nuggets"],
                       eye=int(self.metrics["eye"]))
-        if self.case == "chain":
+        if self.case in HUNTS:
             # Reconcile the carried supply against actual server pickup and
             # crafting stats. Zero-drop kills count only as combat evidence.
             for n in range(self.metrics["rods"], self.metrics["observedBlazes"] + 1):

@@ -273,5 +273,76 @@ class FortressChain(unittest.TestCase):
                 lab.verify("chain", rows, [1])
 
 
+def withdrawal_trace(eye=False):
+    rows = chain_trace(eye)[:8]
+
+    def add(x, z, merchant=None, completed=False, **items):
+        tick = rows[-1]["tick"] + 20
+        rows.append(dict(rows[-1], pos=[x+.5,112,z+.5], tick=tick, seconds=tick/20,
+                         inv=items, merchant=merchant, completed=completed))
+
+    for x,z in [(4,23), (4,27), (-1,31)]:
+        add(x,z,blaze_rod=1)
+    add(-3,37,blaze_rod=1,gold_nugget=11)
+    for z in [37,46,56,66]:
+        add(-3,z,blaze_rod=1,gold_nugget=2,gold_ingot=1)
+    for _ in range(5):
+        add(3,73,merchant=1,blaze_rod=1,gold_nugget=2)
+    if eye:
+        add(3,73,merchant=1,blaze_powder=1,gold_nugget=2,ender_eye=1,ender_pearl=2,completed=True)
+    else:
+        add(3,73,merchant=1,blaze_rod=1,gold_nugget=2,leather=3)
+    return rows
+
+
+class Withdrawal(unittest.TestCase):
+    def test_separated_vein_without_new_supplies_or_waypoints(self):
+        self.assertEqual(lab.gear("withdrawal"), lab.gear("chain"))
+        self.assertEqual(lab.stages("withdrawal"), lab.STAGES)
+        self.assertNotIn("withdrawal", lab.SINGLE_CASES)
+        self.assertEqual(lab.veins("chain"), [(-4,5,16),(4,6,15)])
+        self.assertNotIn("fill 1 112 31 6 117 32 basalt", lab.terrain("chain"))
+        lines = lab.terrain("withdrawal")
+        self.assertIn("fill 1 112 31 6 117 32 basalt", lines)
+        self.assertEqual([l for l in lines if "spawner{" in l],
+                         [l for l in lab.terrain("chain") if "spawner{" in l])
+        self.assertFalse(any("summon" in line for line in lines))
+        cells = {(x,y,z):"nether_gold_ore" for x,low,high in lab.veins("withdrawal")
+                 for z in range(low,high+1) for y in (112,113)}
+        self.assertTrue(all(z-lab.CAGE[2] > 16 and lab.CASES["withdrawal"][1]-z > 24
+                            for _,_,z in cells))
+        self.assertEqual(lab.audit_vein("withdrawal",cells),[])
+        del cells[-4,112,36], cells[-4,113,36]
+        cuts = lab.audit_vein("withdrawal",cells)
+        self.assertEqual(len(cuts),2)
+        lab.verify_yield(dict(nuggets=11),cuts)
+        with self.assertRaises(RuntimeError):
+            lab.verify_yield(dict(nuggets=13),cuts)
+
+    def test_both_real_receipt_variants(self):
+        for eye in (False,True):
+            result = lab.verify("withdrawal",withdrawal_trace(eye),[1])
+            self.assertLess(result["rodPickup"],result["withdrawal"])
+            self.assertLess(result["withdrawal"],result["firstNugget"])
+            self.assertLess(result["firstNugget"],result["crafted"])
+            self.assertEqual((result["eye"],result["rods"],result["spent"]),(eye,1,1))
+
+    def test_no_early_mining_no_skipped_witness_and_no_fake_trade(self):
+        for i, change in [(8,dict(inv={"gold_nugget":9,"blaze_rod":1})),
+                          (10,dict(pos=[3.5,112,31.5])),
+                          (10,dict(pos=[-.5,112,30.5])),
+                          (11,dict(pos=[-.5,112,33.5])),
+                          (11,dict(inv={"blaze_rod":1,"gold_nugget":8})),
+                          (16,dict(merchant=None)), (-1,dict(inv={"blaze_rod":1}))]:
+            rows = withdrawal_trace()
+            rows[i].update(change)
+            with self.subTest(i=i,change=change), self.assertRaises(RuntimeError):
+                lab.verify("withdrawal",rows,[1])
+        with self.assertRaises(RuntimeError):
+            lab.verify("withdrawal",chain_trace(),[1])
+        with self.assertRaises(RuntimeError):
+            lab.verify("chain",withdrawal_trace(),[1])
+
+
 if __name__ == "__main__":
     unittest.main()
