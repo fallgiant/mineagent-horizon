@@ -88,13 +88,99 @@ fn solid_screen(pos: Vec3, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -
     false
 }
 
+// A second blaze at the far end of a fortress can be on the opposite
+// side of a buttress. Require a complete solid cross-section between its
+// firing point and the player's body, not just an obstructed centre ray.
+// Every tick of the meal repeats this check against the current entities.
+fn distant_wall(s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
+    if e.pos.sub(s.pos).horizontal_length() < 24.
+        || !e.vel.is_finite()
+        || !(1.5..=2.1).contains(&e.height)
+        || e.vel.horizontal_length() > 0.2
+    {
+        return false;
+    }
+    let d = e.pos.sub(s.pos);
+    let along_x = d.x.abs() > d.z.abs();
+    let axes = |p: Vec3| if along_x { (p.x, p.z) } else { (p.z, p.x) };
+    let (a, b) = axes(s.pos);
+    let (u, v) = axes(e.pos);
+    let sign = (u - a).signum();
+    // Track the envelope of horizontal rays reaching the player. If a
+    // near wall screens the left side, a staggered wall may screen the
+    // right. Keep the convex hull of any gaps (conservative for holes).
+    let mut left = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    for edge in [a - 0.32, a + 0.32] {
+        left = left.min((b - 0.32 - v) / (u - edge).abs());
+        right = right.max((b + 0.32 - v) / (u - edge).abs());
+    }
+    // Limit work to at most 46 cross-sections. An open column
+    // stops at the first air cell. Reject gaps, fences, stairs and unknowns.
+    for i in 1..=46 {
+        let wall = a.floor() as i32 + i * sign as i32;
+        let mid = wall as f64 + 0.5;
+        if (u - mid) * sign < 1. {
+            break;
+        }
+        let depth = (u - mid).abs();
+        let lo = (v + depth * left).floor() as i32;
+        let hi = (v + depth * right).floor() as i32;
+        let mut bottom = i32::MAX;
+        let mut top = i32::MIN;
+        for edge in [a - 0.32, a + 0.32] {
+            let t = (mid - edge) / (u - edge);
+            if !(0.0..1.0).contains(&t) {
+                return false;
+            }
+            bottom = bottom.min((s.pos.y + (e.pos.y - s.pos.y) * t).floor() as i32);
+            top =
+                top.max((s.pos.y + 1.8 + (e.pos.y + e.height - s.pos.y - 1.8) * t).floor() as i32);
+        }
+        if hi - lo > 3 || top - bottom > 4 {
+            return false;
+        }
+        let mut first = None;
+        let mut last = None;
+        for side in lo..=hi {
+            let solid = (bottom..=top).all(|y| {
+                let p = if along_x {
+                    BlockPos::new(wall, y, side)
+                } else {
+                    BlockPos::new(side, y, wall)
+                };
+                w.block(p).is_some_and(|b| {
+                    b.full()
+                        && b.standable()
+                        && !b.falls
+                        && !b.dangerous
+                        && !b.unsafe_floor
+                        && b.fluid == crate::blocks::Fluid::None
+                })
+            });
+            if !solid {
+                first.get_or_insert(side);
+                last = Some(side);
+            }
+        }
+        let (Some(low), Some(high)) = (first, last) else {
+            return true;
+        };
+        left = left.max((f64::from(low) - v) / depth);
+        right = right.min((f64::from(high) + 1. - v) / depth);
+    }
+    false
+}
+
 impl Window {
     // A shooter can remain visible across a lava cut for minutes. In the open only a
     // full burst from the same distant, isolated shooter buys a short gap.
     // Mere absence of fireballs is not a shot timer.
     fn clear(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
         self.reload = None;
-        let mut caster = None;
+        let mut caster: Option<&crate::snapshot::EntityInfo> = None;
+        let mut others = [None; 3];
+        let mut extra = 0;
         let mut blocked = false;
         for e in s
             .entities
@@ -110,9 +196,20 @@ impl Window {
             }
             match e.short_kind() {
                 "blaze" => {
-                    if caster.replace(e).is_some() {
-                        self.caster = None;
-                        return false;
+                    if let Some(near) = caster {
+                        if extra == others.len() {
+                            self.caster = None;
+                            return false;
+                        }
+                        if near.pos.distance_sqr(s.pos) > d {
+                            others[extra] = Some(near);
+                            caster = Some(e);
+                        } else {
+                            others[extra] = Some(e);
+                        }
+                        extra += 1;
+                    } else {
+                        caster = Some(e);
                     }
                 }
                 "small_fireball" => blocked = true,
@@ -135,6 +232,10 @@ impl Window {
                 p.alive
                     && p.short_kind() == "small_fireball"
                     && p.pos.distance_sqr(e.eye()) <= 36.
+                    && others
+                        .iter()
+                        .flatten()
+                        .all(|other| p.pos.distance_sqr(other.eye()) > 36.)
                     && p.vel.is_finite()
                     && p.vel.dot(s.pos.sub(p.pos)) > 0.
             }) {
@@ -162,6 +263,19 @@ impl Window {
             && s.offhand().is_some_and(|i| {
                 i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|n| n > 0)
             });
+        if extra > 0 {
+            // Never start a flank withdrawal based on one shooter's reload.
+            // Preserve its timing during a retreat, but only eat when every
+            // other shooter is cut off and no more projectiles are in flight.
+            return gap
+                && s.health <= 10.
+                && s.food < 18
+                && e.pos.distance_sqr(s.pos) >= 15. * 15.
+                && others
+                    .iter()
+                    .flatten()
+                    .all(|other| distant_wall(s, w, other));
+        }
         if e.pos.distance_sqr(s.pos) < 15. * 15. {
             // A nearby burst permits retreat, never exposed eating.
             if gap && s.tick.saturating_sub(self.shots[2].1) <= 50 {
@@ -650,6 +764,116 @@ mod tests {
         assert!(b.eating.is_none());
         assert_ne!(b.pending_select, None);
         assert_eq!(s.count("cooked_beef"), 12);
+    }
+
+    #[test]
+    fn wounded_returner_keeps_only_a_confirmed_reload_behind_fortress_buttresses() {
+        for case in [
+            "receipt",
+            "open",
+            "partial",
+            "lost_wall",
+            "shot",
+            "close",
+            "duplicate",
+        ] {
+            let (mut b, mut s, mut w) = waiting("pearls");
+            s.health = 4.9;
+            s.food = 16;
+            let at = s.feet();
+            for x in -6..=0 {
+                for y in 0..=5 {
+                    w.set(at.offset(x, y, 26), "basalt");
+                }
+            }
+            for x in 1..=6 {
+                for y in 0..=5 {
+                    w.set(at.offset(x, y, 32), "basalt");
+                }
+            }
+            let near = Vec3::new(6., 4., 18.6);
+            for (id, d) in [
+                (71, near),
+                (60, Vec3::new(0.5, 0., 37.3)),
+                (100, Vec3::new(4.1, 2., 42.7)),
+            ] {
+                s.entities.push(EntityInfo {
+                    id,
+                    alive: true,
+                    hostile: true,
+                    kind: "minecraft:blaze".into(),
+                    pos: s.pos.add(d),
+                    height: 1.8,
+                    ..Default::default()
+                });
+            }
+            if case == "duplicate" {
+                s.entities[1].pos = s.pos.add(near);
+            }
+            if case == "open" {
+                w.set(at.offset(0, 1, 26), "air");
+            }
+            if case == "close" {
+                s.entities[2].pos = s.pos.add(Vec3::new(5., 0., 12.));
+            }
+            for i in 0..if case == "partial" { 2 } else { 3 } {
+                s.tick = 100 + 6 * i;
+                s.entities.push(EntityInfo {
+                    id: 121 + i as i32,
+                    alive: true,
+                    kind: "minecraft:small_fireball".into(),
+                    pos: s.pos.add(near).add(Vec3::new(0., 1., -1.)),
+                    vel: Vec3::new(-0.15, 0., -0.3),
+                    ..Default::default()
+                });
+                b.campaign_tick(&s, &w);
+                assert!(b.eating.is_none());
+                s.entities.pop();
+            }
+            s.tick = 164;
+            b.campaign_tick(&s, &w);
+            if matches!(case, "open" | "partial" | "close" | "duplicate") {
+                assert!(b.eating.is_none(), "{case}");
+                continue;
+            }
+            assert_eq!(b.eating, Some((s.millis, 16, Some(3))), "{case}");
+            s.selected = 3;
+            s.using_item = true;
+            s.tick += 1;
+            if case == "receipt" {
+                // The far blaze crosses the seam. Neither buttress alone
+                // blocks the entire body at every intermediate position.
+                for step in 1..=32 {
+                    s.entities[1].pos.x = s.pos.x + 0.5 + 0.07 * step as f64;
+                    b.campaign_tick(&s, &w);
+                    assert!(b.eating.is_some(), "step {step}");
+                    s.tick += 1;
+                }
+                s.food = 20;
+                b.tick(&s, &w);
+                assert!(b.events.events.iter().any(|e| e.kind == "ate"));
+            } else {
+                if case == "shot" {
+                    s.entities.push(EntityInfo {
+                        id: 207,
+                        alive: true,
+                        kind: "minecraft:small_fireball".into(),
+                        pos: s.pos.add(Vec3::new(2., 1., 5.)),
+                        ..Default::default()
+                    });
+                } else {
+                    w.set(at.offset(0, 1, 26), "air");
+                }
+                b.campaign_tick(&s, &w);
+                assert!(
+                    b.events
+                        .events
+                        .iter()
+                        .any(|e| e.kind == "nether_meal_interrupted")
+                );
+            }
+            assert!(b.eating.is_none());
+        }
     }
 
     #[test]
