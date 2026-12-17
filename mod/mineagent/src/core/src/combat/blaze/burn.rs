@@ -124,6 +124,49 @@ fn wall_exit(s: &Snapshot, w: &dyn BlockView, blaze: &EntityInfo) -> Option<Vec3
 }
 
 impl Combat {
+    // Only a confirmed reload grants the caller this short escape.
+    // Unlike burn rescue this must never walk through an existing flame.
+    pub(crate) fn leave_blaze_lane(
+        s: &Snapshot,
+        w: &dyn BlockView,
+        blaze: &EntityInfo,
+        prior: Option<Vec3>,
+    ) -> Option<Vec3> {
+        if !s.vel.is_finite()
+            || s.vel.horizontal_length() > 0.35
+            || (s.pos.y - s.feet().y as f64).abs() > 0.01
+            || !line_of_sight(w, s.eye(), blaze.eye())
+        {
+            return None;
+        }
+        let dir = prior.or_else(|| lane(s, w, blaze))?;
+        if s.pos.sub(blaze.pos).dot(dir) < 0.5
+            || !clear(s, w, dir, 8)
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && e.id != blaze.id
+                    && e.short_kind() != "item"
+                    && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos.add(dir.scale(1.))) < 16.)
+            })
+        {
+            return None;
+        }
+        // A nearby flame at the starting footprint is tolerated by the
+        // fire reflex only. Exclude it during this voluntary movement.
+        for x in [-0.31, 0.31] {
+            for z in [-0.31, 0.31] {
+                let p = s.pos.add(Vec3::new(x, 0., z)).block();
+                if !w
+                    .block(p)
+                    .is_some_and(|b| b.is_air() || b.full() && !b.dangerous)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(dir)
+    }
+
     pub(crate) fn cover_dry_burn(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
         if !s.on_fire
             || !s.integrated

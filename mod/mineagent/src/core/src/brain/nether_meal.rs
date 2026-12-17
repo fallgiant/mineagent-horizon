@@ -9,6 +9,8 @@ pub(super) struct Window {
     count: usize,
     bite: Option<(u64, u64, u32)>, // start tick, meal clock and initial hunger
     retry: u64,
+    reload: Option<(i32, u64)>,
+    departure: Option<(i32, u64, Vec3)>,
 }
 
 // One stationary blaze can hover behind a fortress wall for a full
@@ -81,6 +83,7 @@ impl Window {
     // full burst from the same distant, isolated shooter buys a short gap.
     // Mere absence of fireballs is not a shot timer.
     fn clear(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        self.reload = None;
         let mut caster = None;
         let mut blocked = false;
         for e in s
@@ -117,18 +120,6 @@ impl Window {
         let Some(e) = caster else {
             return !blocked;
         };
-        if e.pos.distance_sqr(s.pos) < 15. * 15. {
-            // No timer or remembered shot carries across a near approach.
-            self.count = 0;
-            return !blocked
-                && !s.offhand_cooldown
-                && s.offhand().is_some_and(|i| {
-                    i.short() == "shield"
-                        && i.count > 0
-                        && i.durability_left().is_none_or(|n| n > 0)
-                })
-                && screened(s, w, e);
-        }
         if blocked {
             for shot in s.entities.iter().filter(|p| {
                 p.alive
@@ -152,15 +143,29 @@ impl Window {
             }
             return false;
         }
-        self.count == 3
+        let gap = self.count == 3
             && self.shots[2].1.saturating_sub(self.shots[0].1) >= 8
-            && s.tick
-                .checked_sub(self.shots[2].1)
-                .is_some_and(|age| (12..=if self.bite.is_some() { 110 } else { 65 }).contains(&age))
+            && s.tick.checked_sub(self.shots[2].1).is_some_and(|age| {
+                (12..=if self.bite.is_some() { 110 } else { 65 }).contains(&age)
+            })
             && !s.offhand_cooldown
             && s.offhand().is_some_and(|i| {
                 i.short() == "shield" && i.count > 0 && i.durability_left().is_none_or(|n| n > 0)
-            })
+            });
+        if e.pos.distance_sqr(s.pos) < 15. * 15. {
+            // A nearby burst permits retreat, never exposed eating.
+            if gap && s.tick.saturating_sub(self.shots[2].1) <= 50 {
+                self.reload = Some((e.id, self.shots[2].1));
+            }
+            return !s.offhand_cooldown
+                && s.offhand().is_some_and(|i| {
+                    i.short() == "shield"
+                        && i.count > 0
+                        && i.durability_left().is_none_or(|n| n > 0)
+                })
+                && screened(s, w, e);
+        }
+        gap
     }
 }
 
@@ -180,7 +185,8 @@ impl Brain {
             return;
         }
         let quiet = gap.clear(s, w);
-        let idle = quiet
+        let previous = gap.departure.take();
+        let available = (quiet || gap.reload.is_some())
             && c.phase == "endgame"
             && !c.awaiting
             && c.last.s("action") == Some("game.get_state")
@@ -215,11 +221,54 @@ impl Brain {
             && !s.in_water
             && s.vehicle.is_none()
             && s.vehicle_id.is_none()
-            && s.vel.horizontal_length() < 0.06
             && s.players
                 .iter()
                 .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
             && retreat_meal::dry(w, s.feet());
+        if available
+            && !quiet
+            && gap.bite.is_none()
+            && c.last.get("next").and_then(|n| n.s("kind")) == Some("pearls")
+            && self.combat.self_defense
+            && self.combat.shield_enabled
+            && self.combat.guard.is_none()
+            && self.eating.is_none()
+            && !s.inventory_pending
+            && self.pending_inventory.is_empty()
+            && self.pending_select.is_none()
+            && self.pending_look.is_none()
+            && (!s.using_item || s.blocking)
+            && s.food > 6
+            && s.count("gold_ingot") > 0
+            && s.count("blaze_rod") + s.count("blaze_powder") > 0
+            && let Some((id, shot)) = gap.reload
+            && let Some(e) = s.entity(id)
+            && e.pos.distance_sqr(s.pos) >= 36.
+            && let Some(dir) = Combat::leave_blaze_lane(
+                s,
+                w,
+                e,
+                previous
+                    .filter(|&(i, t, _)| i == id && t == shot)
+                    .map(|(_, _, dir)| dir),
+            )
+        {
+            gap.departure = Some((id, shot, dir));
+            c.campaign_input = Some(Controls {
+                active: true,
+                yaw: Some(crate::geom::yaw_of(dir)),
+                pitch: Some(0.),
+                forward: 1.,
+                sprint: true,
+                ..Controls::idle()
+            });
+            c.next = s.millis.saturating_add(100);
+            if previous.is_none() {
+                self.event("leave_blaze_lane", Json::obj().with("shotTick", shot));
+            }
+            return;
+        }
+        let idle = available && quiet && s.vel.horizontal_length() < 0.06;
         if let Some((start, clock, food)) = gap.bite {
             if s.food > food || !self.eating.is_some_and(|(t, f, _)| t == clock && f == food) {
                 gap.bite = None;
@@ -319,7 +368,11 @@ mod tests {
     }
 
     fn volley(b: &mut Brain, s: &mut Snapshot, w: &GridWorld, n: usize) {
-        let caster = s.pos.add(Vec3::new(18., 0., 0.));
+        volley_at(b, s, w, n, 18.);
+    }
+
+    fn volley_at(b: &mut Brain, s: &mut Snapshot, w: &GridWorld, n: usize, distance: f64) {
+        let caster = s.pos.add(Vec3::new(distance, 0., 0.));
         s.entities.push(EntityInfo {
             id: 41,
             alive: true,
@@ -344,6 +397,73 @@ mod tests {
         }
         s.entities.truncate(1);
         s.tick = 137;
+    }
+
+    #[test]
+    fn post_hunt_gold_carrier_withdraws_only_between_salvos_and_rechecks_the_lane() {
+        for case in [
+            "clear", "late", "partial", "new_shot", "lava", "screen", "no_gold", "fortress", "busy",
+        ] {
+            let (mut b, mut s, mut w) = waiting(if case == "fortress" {
+                "fortress"
+            } else {
+                "pearls"
+            });
+            if case != "no_gold" {
+                s.inventory[4] = Some(Item::new("gold_ingot", 1));
+            }
+            s.inventory[5] = Some(Item::new("blaze_rod", 1));
+            volley_at(
+                &mut b,
+                &mut s,
+                &w,
+                if case == "partial" { 2 } else { 3 },
+                7.4,
+            );
+            if case == "late" {
+                s.tick = 163;
+            }
+            if case == "screen" {
+                for y in 0..=1 {
+                    w.set(s.feet().offset(3, y, 0), "stone");
+                }
+            }
+            if case == "busy" {
+                s.inventory_pending = true;
+            }
+            b.campaign_tick(&s, &w);
+            let input = b.campaign.as_mut().unwrap().campaign_input.take();
+            assert!(b.eating.is_none());
+            if !matches!(case, "clear" | "new_shot" | "lava") {
+                assert!(input.is_none(), "{case}");
+                continue;
+            }
+            let input = input.unwrap();
+            assert!(input.sprint && input.forward > 0. && !input.use_hold && !input.attack_click);
+            assert!(crate::geom::view_vector(input.yaw.unwrap(), 0.).x < -0.99);
+            s.tick += 1;
+            if case == "new_shot" {
+                s.entities.push(EntityInfo {
+                    id: 101,
+                    alive: true,
+                    kind: "minecraft:small_fireball".into(),
+                    pos: s.pos.add(Vec3::new(3., 1., 0.)),
+                    vel: Vec3::new(-0.3, 0., 0.),
+                    ..Default::default()
+                });
+            } else if case == "lava" {
+                w.set(s.feet().offset(-1, -1, 0), "lava");
+            } else {
+                s.tick += 31;
+                s.pos.x -= 8.;
+            }
+            b.campaign_tick(&s, &w);
+            assert!(
+                b.campaign.as_ref().unwrap().campaign_input.is_none(),
+                "{case}"
+            );
+            assert_eq!(b.eating.is_some(), case == "clear", "{case}");
+        }
     }
 
     #[test]
