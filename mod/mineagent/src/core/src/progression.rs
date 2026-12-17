@@ -1360,6 +1360,23 @@ impl<'a> Survey<'a> {
             .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum()
     }
 
+    // The first shield and a full stomach permit a short iron survey
+    // with a single substantial meal. Recheck after every flight. This
+    // cannot pay for a diamond search, portal entry or a deep lake probe.
+    fn rationed_iron(&self, step: &Json) -> bool {
+        let s = self.s;
+        self.fast_credits && self.tier == 2 && self.survey_lakes && s.on_ground
+            && s.health >= 20. && s.food >= 19 && s.feet().y >= 32
+            && self.pickup_safe() && s.hurt_time == 0 && s.damage_taken == 0.
+            && !s.gliding && s.vehicle_id.is_none() && !s.using_item
+            && s.count("shield") > 0 && s.count("furnace") > 0 && s.count("crafting_table") > 0
+            && self.count("log") >= 2 && self.prepared_food() >= 6
+            && matches!(self.ore_trip(step), Some((2, 24..)))
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) <= 256.)
+            && !crate::forage::Forage::default().hunt_available(s,self.world)
+    }
+
     // The reserve protects long descents and dimension changes. A full
     // bar plus one substantial cooked meal can fund another surface leg
     // while we watch for food. Only called after provision() found no
@@ -3477,6 +3494,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         {
             match survey.gear() {
                 Some((stage, step)) if step.s("tool").is_some() => (stage, step),
+                Some((stage, step)) if args.b("explore") != Some(false) && survey.rationed_iron(&step)
+                    => (stage, step.with("rationedIron",true)),
                 None if args.b("explore") != Some(false) => match survey.rationed_bank() {
                     Some(step) => ("eyes", step),
                     None => ("food", meal),
@@ -5601,6 +5620,30 @@ mod tests {
                 "acacia_planks","acacia_planks","acacia_planks","iron_ingot"],3,3)].into();
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
         (s, GridWorld::flat(), a)
+    }
+
+    #[test]
+    fn stocked_shield_runner_can_seek_iron_while_one_chicken_remains() {
+        let (mut s, w, a) = underfunded_lake_departure();
+        s.integrated=true;
+        s.inventory[2]=Some(Item::new("cooked_chicken",1));
+        s.inventory[6]=Some(Item::new("iron_ingot",1));
+        s.inventory[7]=Some(Item::new("acacia_log",6));
+        s.inventory[8]=Some(Item::new("shield",1));
+        let a=a.with("creditsRun",true);
+        let p=go(&s,&w,a.clone());
+        assert_eq!(next(&p).b("rationedIron"),Some(true),"{p}");
+        for mode in 0..5 {
+            let mut t=s.clone();
+            match mode {
+                0=>t.inventory[2]=Some(Item::new("chicken",1)),
+                1=>t.inventory[8]=None,
+                2=>t.food=17,
+                3=>t.pos.y=31.,
+                _=>t.health=15.,
+            }
+            assert_ne!(next(&go(&t,&w,a.clone())).b("rationedIron"),Some(true));
+        }
     }
 
     #[test]
