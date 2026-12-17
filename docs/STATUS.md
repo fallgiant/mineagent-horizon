@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [late lake test](results/dec17/edge_approach17.jsonl) on `09ffaad684a3` began with a diamond pick, three obsidian, no survey legs left and 22 deep lava sources. The bot selected the compact edge, cleared two grass cells and used at most 13 scaffold blocks. It ignited at 43.711 seconds and entered the Nether at 48.142 seconds. An earlier trial detected a shore fire above intact grass. The successful fixture disabled random ticks to isolate casting while retaining scheduled fluid updates. It does not verify fire recovery.
+
+The [hunger return](results/dec17/hungry_return1.jsonl) on `5a70fc344c9c` used a pretrial hunger effect. The bot entered the Nether at tick 652, left the portal, and returned to the Overworld at tick 968 with 14 hunger points and an empty inventory. Both tests used supplied worlds and are excluded from the credits streak.
+
 Fresh series 17 on `9ada5a395bf2` failed after the bot climbed a treeless mountain, then stopped at Y 161 for over three minutes. The [summit](results/dec17/highland2.jsonl) and [ridge](results/dec17/highland5.jsonl) replays on `dd0d950ea750` used translated 21 × 12 × 21 terrain samples, supplied slopes and a spruce grove beyond the samples. The empty-handed bot descended 22 blocks in 883 ticks and 18 in 609 ticks respectively, reaching spruce and collecting a log without damage both times.
 
 The [supplied bastion trial](results/dec17/dimension30.jsonl) on `dd0d950ea750` verified four offers and pickups. The piglin returned leather, a fire charge, a splash potion and gravel. There were no pearls. The [repeat water-first lake test](results/dec17/edge_approach14.jsonl) on `9ada5a395bf2` recorded water pickup at 4.905 seconds and Nether entry at 54.491 seconds.
