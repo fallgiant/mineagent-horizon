@@ -648,7 +648,7 @@ impl BedSupply {
                 && bed.is_none()
                 && s.integrated
                 && s.health >= 14.
-                && s.food >= 14.
+                && s.food >= 14
                 && s.day_time.is_some_and(|t| t < 22200)
                 && self.refuge.has_walkout(s, w))
         {
