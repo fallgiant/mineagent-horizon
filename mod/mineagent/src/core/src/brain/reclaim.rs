@@ -62,7 +62,7 @@ fn dry(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 // Recheck both ends and the swept cells even when following a cached segment.
-fn safe_step(w: &dyn BlockView, m: &Move) -> bool {
+pub(super) fn safe_step(w: &dyn BlockView, m: &Move) -> bool {
     let (a, b) = (m.from, m.to);
     m.breaks.is_empty()
         && m.place.is_none()

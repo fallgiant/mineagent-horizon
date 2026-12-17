@@ -140,7 +140,7 @@ fn half(w: &dyn BlockView, p: BlockPos) -> Option<(String, bool, (i32, i32))> {
     Some((id, head, facing))
 }
 
-fn target(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
+pub(super) fn target(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<BlockPos> {
     let d = p.bottom_center().sub(s.pos);
     if d.x.abs() > 3.
         || d.z.abs() > 3.

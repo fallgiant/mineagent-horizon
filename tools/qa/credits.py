@@ -482,7 +482,9 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                        name, INSTANCE, epoch, START, control)
     try:
         native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
-               autoShelter=True, autoRespawn=recovery and remaining > 0, maxRespawns=max(remaining, 1), fastStart=fast_start)
+               autoShelter=True, autoRespawn=recovery and remaining > 0,
+               portalCamp=bool(lab_game_dir is not None and resume is None and recovery and remaining > 0),
+               maxRespawns=max(remaining, 1), fastStart=fast_start)
         started = True
         while True:
             state = guard(name, epoch)

@@ -202,6 +202,7 @@ class ResumeTests(unittest.TestCase):
             if tool=="agent.campaign_start":
                 self.assertTrue(kw["autoRespawn"] and kw["fastStart"])
                 self.assertEqual(kw["maxRespawns"],1)
+                self.assertIs(kw["portalCamp"], False)
                 return {}
             if tool=="agent.campaign_status":
                 return dict(active=False,creativeSeen=False,complete=False,phase="failed",attempts=1,steps=0)

@@ -69,7 +69,7 @@ fn solo(s: &Snapshot) -> bool {
             .any(|e| e.is_player || e.short_kind() == "player")
 }
 
-fn safe(s: &Snapshot) -> bool {
+pub(super) fn safe(s: &Snapshot) -> bool {
     solo(s)
         && s.health >= 10.
         && s.food > 6
@@ -438,17 +438,36 @@ impl BedSupply {
         stage: &Json,
         enabled: bool,
     ) -> Option<Step> {
+        self.prepare(s, w, stage, enabled, false)
+    }
+
+    pub(super) fn checkpoint(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Step> {
+        self.prepare(s, w, stage, true, true)
+    }
+
+    pub(super) fn owned_head(&self) -> Option<BlockPos> {
+        self.owned
+    }
+
+    fn prepare(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        enabled: bool,
+        checkpoint: bool,
+    ) -> Option<Step> {
         let night = s.day_time.is_some_and(|t| (12000..24000).contains(&t))
             && s.can_sleep_now == Some(true);
         // A short, healthy late-day pause can fund a portable bed before
         // monsters spawn. Never hold the player here waiting for night.
-        let dusk = s.day_time.is_some_and(|t| (10500..13000).contains(&t))
+        let dusk = !checkpoint && s.day_time.is_some_and(|t| (10500..13000).contains(&t))
             && s.can_sleep_now == Some(false)
             && s.health >= 18.
             && s.food >= 18
             && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 5;
         if !enabled
-            || !(night || dusk)
+            || !(night || dusk || checkpoint)
             || stage.s("goal") != Some("credits")
             || stage.b("freshWorld") != Some(true)
             || !stage.b("allowPlace").unwrap_or(true)
@@ -458,7 +477,7 @@ impl BedSupply {
             return None;
         }
         // Let Rest's bounded scan retry after a miss before releasing movement.
-        if night
+        if (night || checkpoint)
             && self.clicks > 0
             && s.tick.saturating_sub(self.since) <= 24
             && (self.pending.is_some() || self.status == Some("placed"))
@@ -548,8 +567,8 @@ impl BedSupply {
             self.retry = s.tick + 100;
             return None;
         }
-        let place = if night { site(s, w) } else { None };
-        if night && place.is_none() {
+        let place = if night || checkpoint { site(s, w) } else { None };
+        if (night || checkpoint) && place.is_none() {
             self.aim = None;
             self.retry = s.tick + 60;
             return None;
@@ -581,6 +600,9 @@ impl BedSupply {
             // A rejected workshop handoff can leave exactly the same kit.
             // Do not start that job again from another nearby stance.
             let output = args.s("item")?;
+            if checkpoint && !output.ends_with("_bed") {
+                return None;
+            }
             let count = s.count(output);
             if self
                 .requested
