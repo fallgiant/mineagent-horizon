@@ -119,6 +119,7 @@ mod tests {
     fn blind_slab_spiral_descends_to_the_seen_corner() {
         let mut w = GridWorld::flat();
         let start = BlockPos::new(0, 64, 0);
+        w.set(start.down(), "stone_bricks");
         for x in -1..=3 {
             for z in -1..=3 {
                 for dy in 0..=5 {

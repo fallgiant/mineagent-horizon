@@ -2045,7 +2045,7 @@ impl Endgame {
         self.cycle.observe(s, w);
         if !s.in_world || s.dead || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld") {
             self.gallery = Default::default();
-        } else if self.sight_corridor {
+        } else if self.sight_corridor && self.roof_edge.is_none() {
             self.gallery.observe(s, w);
         }
         if self.rearm.observe(s,w) {
@@ -3161,7 +3161,7 @@ impl Endgame {
                 return Some(step);
             }
         }
-        if self.sight_corridor && let Some(step) = self.gallery.back(s, w) {
+        if self.sight_corridor && self.roof_edge.is_none() && let Some(step) = self.gallery.back(s, w) {
             self.visit(f);
             return Some(step);
         }
