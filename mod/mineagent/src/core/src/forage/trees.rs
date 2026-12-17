@@ -17,6 +17,78 @@ pub(crate) fn canopy_matches(log: &str, leaves: &str) -> bool {
         .is_some_and(|wood| leaves.strip_suffix("_leaves") == Some(wood))
 }
 
+// A level timber sighting behind a cliff face is a poor first use of
+// the shared path budget. This is only a ranking hint. The route still
+// needs a complete dry plan, including diagonal clearance and threats.
+fn level_lane(w: &dyn BlockView, start: BlockPos, log: BlockPos) -> bool {
+    if !(start.y..=start.y + 2).contains(&log.y)
+        || !w.block(log).is_some_and(|b| b.id.ends_with("_log"))
+    {
+        return false;
+    }
+    let dx = log.x - start.x;
+    let dz = log.z - start.z;
+    let steps = dx.abs().max(dz.abs());
+    steps > 2
+        && (1..steps).all(|i| {
+            let q = start.offset(
+                (dx as f64 * i as f64 / steps as f64).round() as i32,
+                0,
+                (dz as f64 * i as f64 / steps as f64).round() as i32,
+            );
+            [q, q.up()].into_iter().any(|t| {
+                safe(w, t)
+                    && w.block(t.down())
+                        .is_some_and(|b| !b.id.ends_with("_leaves") && !b.id.ends_with("_log"))
+            })
+        })
+}
+
+// A one-block trunk at 48 blocks subtends less than a third of the
+// normal ray spacing. If the broad sweep found only uncertain approaches,
+// concentrate a second pass at eye height. Include fixed bearings so a
+// narrow target does not depend on the handoff tick. At most 240 x 56
+// samples, eight full checks, and no additional A* calls.
+fn level_trunk(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Option<BlockPos> {
+    let eye = s.eye();
+    let mut hits = Vec::new();
+    for i in 0..240 {
+        let angle = i as f64 * std::f64::consts::TAU / 240.;
+        let step = Vec3::new(angle.cos(), 0., angle.sin());
+        for r in 1..=56 {
+            let p = eye.add(step.scale(r as f64)).block();
+            let Some(b) = w.block(p) else { break };
+            if b.passable() {
+                continue;
+            }
+            if b.id.ends_with("_log")
+                && logs
+                    .iter()
+                    .any(|id| id.trim_start_matches("minecraft:") == b.id)
+                && !near_threat(s, p.center())
+            {
+                hits.push(p);
+            }
+            break;
+        }
+    }
+    hits.sort_by_key(|p| p.dist_sqr(s.feet()));
+    let mut checked = Vec::new();
+    for p in hits {
+        if checked.contains(&p) {
+            continue;
+        }
+        if level_lane(w, s.feet(), p) && crate::clear_area::visible_target(w, eye, p) {
+            return Some(p);
+        }
+        checked.push(p);
+        if checked.len() == 8 {
+            break;
+        }
+    }
+    None
+}
+
 fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
     let mut hits = Vec::new();
     let eye = s.eye();
@@ -64,6 +136,20 @@ fn sightings(s: &Snapshot, w: &dyn BlockView, logs: &[&str]) -> Vec<BlockPos> {
                 break;
             }
         }
+    }
+    let start = s.feet();
+    if let Some(i) = seen.iter().position(|&p| level_lane(w, start, p)) {
+        seen.swap(0, i);
+    } else if (!seen.is_empty()
+        || s.integrated
+            && s.inventory.iter().take(36).flatten().all(|i| i.count == 0)
+            && w.block(start.down())
+                .is_some_and(|b| matches!(b.id.as_str(), "grass_block" | "dirt")))
+        && let Some(p) = level_trunk(s, w, logs)
+    {
+        seen.retain(|q| q.dist_sqr(p) > 36);
+        seen.insert(0, p);
+        seen.truncate(3);
     }
     seen
 }
@@ -223,6 +309,15 @@ impl Forage {
         }
         let mut best = None;
         for (p, goal, canopy, remembered) in candidates {
+            // Preserve time to execute a proven approach. Do not spend
+            // another 800 nodes chasing a crown whose every stance is
+            // several floors below this plateau.
+            if best.is_some()
+                && matches!(&goal, Goal::Any(stands)
+                if stands.iter().all(|g| matches!(g, Goal::Block(q) if q.y < origin.y - 3)))
+            {
+                continue;
+            }
             let route = path::plan(
                 &ctx,
                 origin,
@@ -427,6 +522,59 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn narrow_trunk_across_a_plateau_beats_three_trees_below_the_cliff() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 72., 0.5));
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let w = &mut sim.world;
+        for x in -13..=45 {
+            for z in -13..=32 {
+                w.set(BlockPos::new(x, 71, z), "grass_block");
+            }
+        }
+        // A single trunk at the offset of the elevated oak replay.
+        // A low rise crosses the line of sight below eye height.
+        for y in 72..=77 {
+            w.set(BlockPos::new(39, y, 27), "oak_log");
+        }
+        for x in 28..=32 {
+            for z in 19..=22 {
+                w.set(BlockPos::new(x, 72, z), "grass_block");
+            }
+        }
+        // Each is visible and has a dry harvest site eight below.
+        for (x, z) in [(-18, 0), (0, -18), (-18, -18)] {
+            for y in 64..=74 {
+                w.set(BlockPos::new(x, y, z), "oak_log");
+            }
+        }
+        for tick in 0..7 {
+            s.tick = tick;
+            let goals = sightings(&s, w, &["oak_log"]);
+            assert!(goals.len() <= 3);
+            assert!(
+                matches!(goals.first(), Some(p) if p.x==39 && p.z==27),
+                "{tick}: {goals:?}"
+            );
+        }
+        let choice = Forage::default()
+            .tree_waypoint(&s, w, &["oak_log"], 16., None)
+            .unwrap();
+        assert!(choice.x > 0 && choice.z > 0 && choice.y == 72, "{choice:?}");
+        // Neither a thin occluder nor a missing approach is authorization
+        // to guide toward an unconfirmed far log.
+        for z in 0..=30 {
+            w.set(BlockPos::new(15, 73, z), "stone");
+        }
+        assert!(level_trunk(&s, w, &["oak_log"]).is_none());
+        for z in 0..=30 {
+            w.set(BlockPos::new(15, 73, z), "air");
+            w.set(BlockPos::new(15, 71, z), "water");
+        }
+        assert!(level_trunk(&s, w, &["oak_log"]).is_none());
     }
 
     #[test]
