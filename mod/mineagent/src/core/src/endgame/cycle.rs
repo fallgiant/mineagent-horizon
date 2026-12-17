@@ -400,6 +400,7 @@ pub(super) struct Cycle {
     spent: Option<Site>,
     sidestep: Option<(Site, u64)>,
     shifts: u8,
+    corner_replacements: u8,
     staging_since: Option<u64>,
     arrived: Option<u64>,
     extended: bool,
@@ -465,6 +466,7 @@ impl Cycle {
             .with("phase", self.phase.map(u32::from))
             .with("useTick", self.use_tick)
             .with("shifts", self.shifts)
+            .with("cornerReplacementAttempts", self.corner_replacements)
             .with("placed", self.placed)
             .with("uses", self.uses)
             .with("confirmed", self.confirmed)
@@ -713,6 +715,40 @@ impl Cycle {
             });
         }
         None
+    }
+
+    // A confirmed blast may leave fire at either end of the bed. Horizon's
+    // PlacementContext replaces clicked fire in place and checks replaceability
+    // at the head. Reuse only a recent hit by this same boss at this exact
+    // corner while its jaw is still in range. Otherwise keep the mirror route.
+    fn reclaim_corner(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        site.corner()
+            && self.confirmed > 0 && self.confirmed == self.uses
+            && self.spent.is_some_and(|old| old.foot == site.foot && old.head == site.head)
+            && s.tick.checked_sub(self.use_tick).is_some_and(|age| age <= 60)
+            && parts(s).is_some_and(|(h, _)| self.boss == Some(h.id))
+            && opportunity(s, site, false)
+            && [site.foot, site.head].into_iter().all(|p| {
+                w.block(p).is_some_and(|b| b.is_air() || b.id == "fire")
+                    && !s.entities.iter().any(|e| e.alive && e.aabb().intersects(&Aabb::block(p)))
+            })
+    }
+
+    // The diagonal pick can strike the side of a flame. Even if the flame
+    // expires before the click the same ray must land inside the bedrock top.
+    fn corner_fire_pick(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+        if !matches!(s.crosshair, Some(Crosshair::Block { pos, .. }) if pos == site.foot)
+            || !w.block(site.foot).is_some_and(|b| b.id == "fire")
+            || !interact::reachable(s, site.foot)
+        {
+            return false;
+        }
+        let ray = crate::geom::view_vector(s.yaw, s.pitch);
+        let at = site.foot.bottom_center();
+        let t = (s.eye().y - at.y) / -ray.y;
+        let hit = s.eye().add(ray.scale(t));
+        t.is_finite() && t > 0. && hit.is_finite()
+            && (hit.x - at.x).abs() < 0.49 && (hit.z - at.z).abs() < 0.49
     }
 
     // Fire can occupy either cell after a verified hit. Move across one
@@ -1314,7 +1350,9 @@ impl Cycle {
             }
             return Some(input);
         }
-        if !site.clear(w) {
+        let obstructed = !site.clear(w);
+        let reuse = obstructed && self.reclaim_corner(s, w, site);
+        if obstructed && !reuse {
             if let Some(to) = self.alternate(s, w, site) {
                 self.status = Some("sidestep");
                 self.shifts += 1;
@@ -1347,6 +1385,7 @@ impl Cycle {
             let (yaw, pitch) = look_angles(s.eye(), site.aim(0.001));
             input.yaw = Some(yaw);
             input.pitch = Some(pitch);
+            input.use_click |= reuse && Self::corner_fire_pick(s, w, site);
             // Near a diagonal, even a small stale yaw can flip the head
             // onto the other axis. Require a settled pick before placing.
             input.use_click &=
@@ -1372,6 +1411,9 @@ impl Cycle {
             input.use_click = false;
         }
         if input.use_click {
+            if reuse {
+                self.corner_replacements += 1;
+            }
             self.placing = Some(Placed {
                 id: i.id.clone(),
                 count: s.count(&i.id),
@@ -2220,6 +2262,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn confirmed_double_hit_reuses_only_the_spent_corner_with_a_live_pick() {
+        // Observed iron run: two hits, four beds left, the mirror blocked.
+        let (mut s, _, stage) = fixture();
+        let site = Site {
+            stand: BlockPos::new(0, 62, -1),
+            foot: BlockPos::new(2, 63, 2),
+            head: BlockPos::new(2, 63, 3),
+            facing: "south",
+        };
+        s.pos = Vec3::new(0.25797, 62., -0.92388);
+        s.dragon_phase = Some(6);
+        s.entities[0].pos = site.head.center().add(Vec3::new(0., 2., 0.));
+        s.entities[1].pos = s.entities[0].pos.add(Vec3::new(0., 1., 0.));
+        let mut w = podium();
+        w.set(BlockPos::new(-2, 63, 2), "fire");
+        w.set(site.foot, "fire");
+        let mut c = Cycle {
+            site: Some(site), spent: Some(site), uses: 2, confirmed: 2,
+            use_tick: s.tick - 5, boss: Some(100), lab: true,
+            ..Default::default()
+        };
+        assert!(c.reclaim_corner(&s, &w, site));
+        c.confirmed = 1;
+        assert!(!c.reclaim_corner(&s, &w, site));
+        c.confirmed = 2;
+        c.boss = Some(123);
+        assert!(!c.reclaim_corner(&s, &w, site));
+        c.boss = Some(100);
+        w.set(site.head, "red_bed");
+        assert!(!c.reclaim_corner(&s, &w, site));
+        w.set(site.head, "fire");
+        let align = c.tick(&s, &w, &stage).unwrap();
+        assert!(!align.use_click);
+        s.yaw = align.yaw.unwrap();
+        s.pitch = align.pitch.unwrap();
+        s.crosshair = Some(Crosshair::Block { pos: site.head, face: interact::UP });
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: [0, 0, -1] });
+        s.pitch = 0.;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.pitch = align.pitch.unwrap();
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.corner_replacements, 1);
+        assert_eq!(c.confirmed, 2);
+        s.tick += 13;
+        c.observe(&s, &w);
+        assert_eq!(c.status, Some("lost_bed_receipt"));
     }
 
     #[test]
