@@ -1341,6 +1341,115 @@ mod tests {
     }
 
     #[test]
+    fn spent_gallery_rearms_after_hunt_only_on_a_new_ridge_with_a_cooked_receipt() {
+        use crate::{agent::EventStore, snapshot::Item};
+        let (mut s, w, _, stage) = surface(102);
+        let mut p = Probe {
+            done: true,
+            columns: vec![s.feet().offset(0, -108, 0), s.feet().offset(0, -156, 0)],
+            legs: 17,
+            flat: FLAT_LEGS,
+            ..Default::default()
+        };
+        // The original cut stair ended in a pillar. Surveys over it do
+        // not entitle a well-fed player to repeat a sealed descent.
+        for i in 0..MISSES {
+            s.tick += 130;
+            p.survey(&s, &w, &stage);
+            assert!(p.fresh_banks.is_empty());
+            s.pos = s
+                .feet()
+                .offset(0, 0, if i % 2 == 0 { 8 } else { -8 })
+                .bottom_center();
+        }
+        for i in 0..MISSES {
+            s.pos = BlockPos::new(64 + i as i32 * 12, 102, 0).bottom_center();
+            s.tick += 130;
+            p.survey(&s, &w, &stage);
+        }
+        assert!(p.relocated() && p.untried());
+        // A single plank and two free slots. No room to require a new
+        // log conversion. The second iron pick covers the handle reserve.
+        for (i, (id, count)) in [
+            ("diamond_pickaxe", 1),
+            ("water_bucket", 1),
+            ("iron_chestplate", 1),
+            ("iron_leggings", 1),
+            ("iron_boots", 1),
+            ("iron_helmet", 1),
+            ("stone_axe", 1),
+            ("shield", 1),
+            ("furnace", 1),
+            ("mutton", 2),
+            ("cherry_planks", 1),
+            ("cherry_log", 3),
+            ("bucket", 1),
+            ("crafting_table", 1),
+            ("flint_and_steel", 1),
+            ("cooked_mutton", 1),
+            ("iron_pickaxe", 1),
+            ("leaf_litter", 1),
+            ("gravel", 13),
+            ("leather", 1),
+            ("raw_copper", 12),
+            ("dirt", 55),
+            ("dirt", 11),
+            ("andesite", 25),
+            ("diorite", 50),
+            ("granite", 63),
+            ("cobbled_deepslate", 64),
+            ("cobbled_deepslate", 64),
+            ("cobbled_deepslate", 64),
+            ("cobbled_deepslate", 3),
+            ("cobblestone", 64),
+            ("cobblestone", 64),
+            ("cobblestone", 64),
+            ("cobblestone", 61),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.inventory[i] = Some(Item::new(id, count));
+        }
+        s.inventory[16].as_mut().unwrap().damage = 115;
+        s.inventory[0].as_mut().unwrap().damage = 286;
+        assert!(p.needs_surface_meal(&s, &stage));
+        let args = stage
+            .clone()
+            .with("goal", "dragon")
+            .with("creditsRun", true)
+            .with("prepareSurfaceProbe", true)
+            .with("prepareDeepMeal", true)
+            .with("surveyLakes", false)
+            .with("pinnedGather", true)
+            .with("allowBreak", true)
+            .with("allowPlace", true);
+        let plan = crate::progression::plan(&s, &w, &EventStore::new("qa".into()), &args);
+        let next = plan.get("next").unwrap();
+        assert_eq!(next.b("portalMeal"), Some(true), "{next}");
+        let job = next.get("arguments").unwrap();
+        assert_eq!(job.s("output"), Some("minecraft:cooked_mutton"));
+        assert_eq!(job.i("count"), Some(1));
+        let mut trail = ReturnPath::default();
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(p.decision, "rations");
+        s.inventory[9].as_mut().unwrap().count -= 1;
+        s.inventory[10] = None;
+        s.inventory[15].as_mut().unwrap().count += 1;
+        assert!(!p.needs_surface_meal(&s, &stage));
+        let origin = s.feet();
+        let flight = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert!(p.opening_at(origin));
+        let mut w = w;
+        trail.observe(&s, &w, true);
+        trail.reserve_probe(origin);
+        for m in flight {
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        assert_eq!(trail.route(&s, &w).unwrap().last().unwrap().to, origin);
+    }
+
+    #[test]
     fn each_replacement_requires_fresh_surface_surveys_away_from_every_spent_stair() {
         let (mut s, mut w, mut p, stage) = surface(64);
         let mut trail = ReturnPath::default();
