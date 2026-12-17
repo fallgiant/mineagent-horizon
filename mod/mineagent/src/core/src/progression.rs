@@ -2307,6 +2307,26 @@ impl<'a> Survey<'a> {
         )
     }
 
+    fn ranged_recipe(s: &Snapshot, want_bow: bool) -> Option<&crate::snapshot::RecipeInfo> {
+        let craft = if want_bow { "bow" } else { "arrow" };
+        let r = workshop::find_recipe(s, craft)?;
+        // Pin the inspected recipe. An unfamiliar arrow variant that
+        // consumes two flints could otherwise take the ignition reserve.
+        let expected: &[&str] = if want_bow {
+            &["stick", "stick", "stick", "string", "string", "string"]
+        } else {
+            &["feather", "flint", "stick"]
+        };
+        let mut cells = r.ingredients.iter().map(|options| {
+            let id = short(options.first()?);
+            options.iter().all(|v| short(v) == id).then_some(id)
+        }).collect::<Option<Vec<_>>>()?;
+        cells.sort_unstable();
+        let output = if want_bow { 1 } else { 4 };
+        if cells != expected || r.result_count != output { return None; }
+        Some(r)
+    }
+
     // Preparation is opportunistic. Never turn a shortage of feathers, string
     // or a recipe into a second mandatory expedition.
     fn ranged(&mut self, events: &EventStore) -> Option<Json> {
@@ -2342,22 +2362,26 @@ impl<'a> Survey<'a> {
         // Keep one flint for portal ignition until an igniter is already ready.
         let reserve = u32::from(crate::speedcast::igniter(s).is_none());
         let craft = if want_bow { "bow" } else { "arrow" };
-        let r = workshop::find_recipe(s, craft)?;
-        // Pin the inspected recipe. An unfamiliar arrow variant that
-        // consumes two flints could otherwise take the ignition reserve.
-        let expected: &[&str] = if want_bow {
-            &["stick", "stick", "stick", "string", "string", "string"]
-        } else {
-            &["feather", "flint", "stick"]
-        };
-        let mut cells = r.ingredients.iter().map(|options| {
-            let id = short(options.first()?);
-            options.iter().all(|v| short(v) == id).then_some(id)
-        }).collect::<Option<Vec<_>>>()?;
-        cells.sort_unstable();
-        let output = if want_bow { 1 } else { 4 };
-        if cells != expected || r.result_count != output { return None; }
-        if (want_bow || stock("flint") > reserve && stock("stick") > 2)
+        let r = Self::ranged_recipe(s, want_bow)?;
+        let output = r.result_count;
+        // A first bow can spend the last pick handles and remain empty
+        // for the entire trip. Require an actual arrow or a funded first
+        // batch. A skeleton/chicken opportunity remains with the caller.
+        let first_batch = self.fast_credits && want_bow && arrows == 0;
+        if self.fast_credits && (!self.pickup_safe() || s.damage_taken > 0.
+            || s.gliding || s.inventory_pending || self.prepared_food() < TRAVEL_MINIMUM)
+        { return None; }
+        if first_batch {
+            if !want_arrows || stock("flint") <= reserve
+                || stock("string") > 3 && s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 3
+            { return None; }
+            Self::ranged_recipe(s, false)?;
+        }
+        // Stage handles before the first table placement so the bow and
+        // its first ammunition can use the same uninterrupted workshop.
+        let sticks_needed = if self.fast_credits && want_bow { 5 + u32::from(first_batch) } else { 3 };
+        if stock("stick") >= sticks_needed
+            && (want_bow || stock("flint") > reserve)
             && workshop::can_craft(r, &self.stock)
         {
             // The workshop accepts a requested gain and performs one
@@ -2376,7 +2400,7 @@ impl<'a> Survey<'a> {
             return Some(gain("craft", "Prepare ranged supplies from verified carried ingredients.",
                 "crafting.craft", args, craft, s.count(craft) + count).with("recipe", r.id.as_str()));
         }
-        if stock("stick") < 3 {
+        if stock("stick") < sticks_needed {
             // Do not convert wood just because a feather is present.
             if !want_bow && stock("flint") <= reserve { return None; }
             let stick = workshop::find_recipe(s, "stick")?;
@@ -2386,10 +2410,20 @@ impl<'a> Survey<'a> {
             { return None; }
             let boards = self.stock.iter().filter(|(id, _)| id.ends_with("_planks"))
                 .map(|(_, &n)| n).sum::<u32>();
-            if boards >= 4 && workshop::can_craft(stick, &self.stock) {
+            // Include any additional handle batch and leave two boards
+            // for the next meal. Spare coal can cover this cold start
+            // once all carried ore is funded, even with only two boards.
+            let spare_coal = self.fast_credits && stock("coal") + stock("charcoal")
+                > stock("raw_iron").div_ceil(8);
+            let board_cost = 2 * (sticks_needed-stock("stick")).div_ceil(4);
+            let minimum = board_cost + if spare_coal { 0 } else { 2 };
+            if self.fast_credits && (boards + 4 * self.count("log") < minimum
+                || !spare_coal && stock("raw_iron") > 0)
+            { return None; }
+            if boards >= minimum && workshop::can_craft(stick, &self.stock) {
                 return Some(self.craft("stick", false));
             }
-            if boards < 4 {
+            if boards < minimum {
                 let log = self.plank_source(LOGS)?;
                 let item = planks(log);
                 let recipe = workshop::find_recipe(s, &item)?;
@@ -4183,6 +4217,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     if goal == "dragon"
         && dim == "overworld"
         && survey.pinned
+        && !(survey.fast_start && args.b("creditsRun") == Some(true) && !survey.fast_credits)
         && s.health >= 16.
         && s.food >= 16
         && s.on_ground
@@ -8560,6 +8595,58 @@ mod tests {
         ]
         .into();
         s
+    }
+
+    #[test]
+    fn fresh_crossing_only_spends_handles_for_a_funded_bow_and_arrow_pair() {
+        let mut s=lake_runner();
+        s.integrated=true;
+        s.inventory[1]=Some(Item::new("iron_pickaxe",1));
+        s.inventory[11]=Some(Item::new("stick",4));
+        s.inventory[12]=Some(Item::new("string",3));
+        s.inventory[13]=Some(Item::new("flint_and_steel",1));
+        s.inventory[14]=Some(Item::new("birch_planks",3));
+        let mut recipes=ranged_inventory().recipes.to_vec();
+        recipes.push(recipe("stick",4,&["birch_planks";2],1,2));
+        s.recipes=recipes.into();
+        let mut w=GridWorld::flat();
+        w.set(BlockPos::new(4,64,0),"nether_portal");
+        let a=mining("dragon").with("freshWorld",true).with("creditsRun",true).with("fastStart",true);
+        let step=|s:&Snapshot| next(&go(s,&w,a.clone())).clone();
+        // O21 had string and four handles but no ammo or feathers.
+        assert_eq!(step(&s).s("kind"),Some("enter_portal"));
+        s.inventory[15]=Some(Item::new("feather",3));
+        assert_eq!(step(&s).s("kind"),Some("enter_portal"),"no spare flint");
+        s.inventory[16]=Some(Item::new("flint",1));
+        assert_eq!(step(&s).s("kind"),Some("enter_portal"),"keep fuel");
+        s.inventory[17]=Some(Item::new("coal",1));
+        let craft=|s:&Snapshot,id:&str,count:i64| {
+            let n=step(s);
+            assert_eq!(n.b("optionalRanged"),Some(true),"{n}");
+            let args=n.get("arguments").unwrap();
+            assert_eq!(args.s("item"),Some(id),"{n}");
+            assert_eq!(args.i("count"),Some(count));
+        };
+        craft(&s,"minecraft:stick",4);
+        let mut ore=s.clone();
+        ore.inventory[18]=Some(Item::new("raw_iron",1));
+        assert_eq!(step(&ore).s("kind"),Some("enter_portal"));
+        for flag in ["allowPlace","allowBreak"] {
+            assert_ne!(next(&go(&s,&w,a.clone().with(flag,false))).b("optionalRanged"),Some(true));
+        }
+        s.inventory[11]=Some(Item::new("stick",8));
+        s.inventory[14]=Some(Item::new("birch_planks",1));
+        craft(&s,"minecraft:bow",1);
+        let mut unavailable=s.clone();
+        unavailable.recipes=vec![s.recipes[0].clone()].into();
+        assert_eq!(step(&unavailable).s("kind"),Some("enter_portal"));
+        s.inventory[11]=Some(Item::new("stick",5));
+        s.inventory[12]=Some(Item::new("bow",1));
+        craft(&s,"minecraft:arrow",4);
+        s.inventory[11]=Some(Item::new("stick",4));
+        s.inventory[16]=Some(Item::new("arrow",4));
+        s.inventory[15]=Some(Item::new("feather",2));
+        assert_eq!(step(&s).s("kind"),Some("enter_portal"));
     }
 
     #[test]
