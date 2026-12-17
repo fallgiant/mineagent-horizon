@@ -1302,7 +1302,15 @@ impl Endgame {
         };
         let side = Vec3::new(-away.z, 0., away.x);
         let cloud = incoming.is_some_and(|e| e.short_kind() == "area_effect_cloud");
-        let directions = if cloud {
+        // A hit under a descending or seated body is not a projectile.
+        // A tangential route from beside the fountain can cut inward
+        // during the first few moves and stay in the wing hitbox.
+        let body = incoming.is_none() && fresh_hit && matches!(s.dragon_phase, Some(3..=7))
+            && s.pos.horizontal_length() < 10.;
+        let directions = if body {
+            [away, away.add(side).normalize(), away.sub(side).normalize(),
+             side.add(away.scale(0.4)).normalize(), away.scale(0.4).sub(side).normalize()]
+        } else if cloud {
             [away, away.add(side).normalize(), away.sub(side).normalize(), side, side.scale(-1.)]
         } else {
             [side, side.scale(-1.), away, away.scale(-1.), away.add(side).normalize()]
@@ -1326,7 +1334,12 @@ impl Endgame {
                         && route.moves.iter().all(|m| {
                             let d = m.to.bottom_center().sub(s.pos).horizontal();
                             if Self::cloud_blocks(s, s.pos, m.to.bottom_center()) { return false; }
-                            d.dot(direction) >= -0.1 && d.dot(direction) + 1. >= d.length()
+                            (!body || d.dot(away) >= -0.1 && d.dot(away) + 1. >= d.length() * 0.35
+                                && !s.entities.iter().any(|e| e.alive && e.hostile
+                                    && e.short_kind()=="ender_dragon"
+                                    && e.pos.distance(m.to.bottom_center()) + 0.25
+                                        < e.pos.distance(s.pos).min(4.)))
+                                && d.dot(direction) >= -0.1 && d.dot(direction) + 1. >= d.length()
                         })
                 })
                 .is_some()
@@ -1351,10 +1364,14 @@ impl Endgame {
             }
             return Some(step);
         }
-        // With 17 health and 17 hunger neither regeneration nor the
-        // healthy flank policy can start. Eat on a quiet outer perch leg.
+        // A long recovery can expire just before hunger falls below
+        // regeneration. Permit an actual meal on a quiet outer perch leg
+        // even then. Never renew the recovery timer just for waiting.
+        let expired = self.recovery_until.is_some_and(|until| s.tick >= until)
+            && radius >= 17. && !s.on_fire && !s.in_water && !s.in_lava
+            && w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone");
         if matches!(s.dragon_phase, Some(5..=7)) && (16.0..=28.).contains(&radius)
-            && s.health >= 17. && s.food < 18 && s.hurt_time == 0 && !in_cloud
+            && (s.health >= 17. || expired) && s.food < 18 && s.hurt_time == 0 && !in_cloud
             && s.on_ground && !s.using_item && dry(w,s.feet()) && s.damage_taken == 0.
             && !s.entities.iter().any(|e| e.alive && (Self::incoming_fireball(s,e)
                 || (e.hostile || e.short_kind()=="area_effect_cloud") && e.pos.distance_sqr(s.pos)<100.))
@@ -1624,6 +1641,12 @@ impl Endgame {
         if !crate::combat::line_of_sight(w, s.eye(), head.aabb().center()) {
             return None;
         }
+        // During a landing an ordinary automatic bow order becomes a
+        // melee chase when the jaw descends into the inner ring. Require
+        // the projected draw to stay above that switch for the whole order.
+        if s.dragon_phase == Some(3) && (!head.vel.is_finite() ||
+            [12., 24., 40.].into_iter().any(|dt| head.pos.y + dt * head.vel.y < s.pos.y + 9.))
+        { return None; }
         let arrows = s.count("arrow");
         // With a 24-arrow start and ten clean crystal shots, a permanent
         // reserve of twelve leaves only two boss shots. Once ten distinct
@@ -2050,7 +2073,7 @@ impl Endgame {
     // Only replace such survey legs, after all combat orders have yielded.
     fn crosses_perch(s: &Snapshot, target: Vec3) -> bool {
         let from = s.pos.horizontal();
-        if !matches!(s.dragon_phase, Some(5..=7)) || from.length() < 8. {
+        if !matches!(s.dragon_phase, Some(3 | 5..=7)) || from.length() < 8. {
             return false;
         }
         let delta = target.horizontal().sub(from);
@@ -2189,6 +2212,32 @@ impl Endgame {
                 .is_some_and(|elapsed| elapsed < 200)
     }
 
+    // A draw can finish with the centre over air while the heel still
+    // overlaps a full end-stone tile. Restore that exact contact before
+    // issuing another order. Never infer support from the ground flag.
+    fn regain_footing(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if !s.on_ground || !s.pos.is_finite() || s.in_lava || s.in_water || s.on_fire
+            || s.using_item || s.vehicle.is_some() || (s.pos.y - f.y as f64).abs() > 0.001
+            || !(8.0..=36.).contains(&s.pos.horizontal_length())
+            || !w.block(f.down()).is_some_and(|b| b.is_air())
+        { return None; }
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let p = f.offset(dx,0,dz);
+            let offset = p.bottom_center().sub(s.pos);
+            if offset.x.abs().max(offset.z.abs()) >= 0.79
+                || !w.block(p.down()).is_some_and(|b| b.id=="end_stone")
+                || self.interrupt_for_breath(s,p)
+                || s.entities.iter().any(|e| e.alive && (e.hostile || e.is_player ||
+                    e.short_kind()=="area_effect_cloud") && e.pos.distance_sqr(p.center()) < 49.)
+            { continue; }
+            if let Some((tool,args)) = checked_leg(s,w,p,false,|route|route.moves.len()==1) {
+                return Some((tool,args.with("regainFooting",true)));
+            }
+        }
+        None
+    }
+
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -2199,7 +2248,13 @@ impl Endgame {
         let stock = crate::progression::ammo(s);
         let guarded = s.dragon_phase.is_some() && stock > 0 && s.count("bow") > 0 && (stock <= 24
             || s.entities.iter().any(|e| e.alive && e.short_kind() == "end_crystal"));
-        let attack = if !guarded && plan.s("kind") == Some("dragon") {
+        // Even a large quiver cannot justify a generic chase through
+        // the landing body. Keep checked volleys and revalidated seated
+        // flank contact below. Never pursue from unsupported ground.
+        let landing = s.dragon_phase == Some(3);
+        let checked_only = guarded || matches!(s.dragon_phase, Some(3 | 5..=7));
+        let attack = if !checked_only
+            && plan.s("kind") == Some("dragon") {
             // A dragon can fly out of the client snapshot between planning
             // and dispatch. Keep surveying the island in that case.
             Self::dragon_attack(s, plan.s("uuid")?)
@@ -2208,6 +2263,7 @@ impl Endgame {
         };
         let staging = self.cycle.staging(s);
         if let Some(step) = island_landing(s, w, plan)
+            .or_else(|| self.regain_footing(s, w))
             .or_else(|| self.recover_in_arena(s, w))
             .or_else(|| self.cycle.approach(s, w))
             .or_else(|| if staging { None } else { self.crystals(s, w) })
@@ -2221,7 +2277,7 @@ impl Endgame {
             if !staging && let Some(step) = self.leave_fountain_rim(s,w) {
                 return Some(step);
             }
-            if staging || guarded {
+            if staging || checked_only {
                 return Some(observe());
             }
             return attack;
@@ -2253,7 +2309,7 @@ impl Endgame {
         // available even after the last arrow has been spent.
         let ranged = s.count("bow") > 0 && s.count("arrow") > 12;
         let melee = perched && matches!(s.dragon_phase, Some(5..=7)) && Self::perch_weapon(s);
-        if !staging && perched
+        if !staging && !landing && perched
             && (ranged || melee)
             && let Some(step) = self.flank(s, w, plan)
                 .or_else(|| self.outer_perch_leg(s,w,plan))
@@ -2261,7 +2317,7 @@ impl Endgame {
         {
             return Some(step);
         }
-        let survey = guarded || staging || !perched || ranged || melee;
+        let survey = checked_only || staging || !perched || ranged || melee;
         let wide = self.sector < 10 && s.count("bow") > 0 && s.count("arrow") > 0;
         if radius < 36. && !survey && attack.is_some() {
             return attack;
@@ -2338,7 +2394,7 @@ impl Endgame {
                 s.tick.saturating_add(60)
             };
             Some(observe())
-        } else if melee || guarded {
+        } else if melee || checked_only {
             Some(observe())
         } else { attack }
     }
@@ -4886,6 +4942,68 @@ mod tests {
     }
 
     #[test]
+    fn a_grounded_heel_rejoins_only_its_actual_end_stone_support_before_a_landing() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for case in ["clear","airborne","over_void","blocked","cloud","lost"] {
+                let (mut s, mut w, plan) = ordinary_perch();
+                let f = BlockPos::new(14*dx,65,14*dz);
+                let heel = f.offset(dx,0,dz);
+                s.dragon_phase = Some(3);
+                s.pos = f.bottom_center().add(Vec3::new(0.324*dx as f64,0.,0.324*dz as f64));
+                w.set(heel.down(),"end_stone");
+                match case {
+                    "airborne" => s.on_ground=false,
+                    "over_void" => s.pos=f.bottom_center(),
+                    "blocked" => w.set(heel.up(),"obsidian"),
+                    "cloud" => {
+                        let mut cloud=mob("area_effect_cloud",700);
+                        cloud.pos=heel.bottom_center();
+                        s.entities.push(cloud);
+                    }
+                    "lost" => w.set(heel.down(),"air"),
+                    _ => {}
+                }
+                let mut policy=Endgame::default();
+                let (tool,args)=policy.arena(&s,&w,&plan).unwrap();
+                assert_ne!(tool,"combat.start_entity","{case}");
+                assert_eq!(args.b("regainFooting")==Some(true),case=="clear","{case}");
+                if case=="clear" {
+                    assert_eq!(checked_destination(&args),heel);
+                    s.pos=heel.bottom_center();
+                    assert_ne!(policy.arena(&s,&w,&plan).unwrap().0,"combat.start_entity");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_landing_pass_must_not_turn_into_a_body_chase_during_the_draw() {
+        let (mut s,w,plan) = ordinary_perch();
+        s.dragon_phase = Some(3);
+        s.pos = Vec3::new(16.5,64.,0.5);
+        s.entities[0].pos = Vec3::new(13.,77.,1.);
+        s.entities[0].vel.y = -0.16;
+        assert!(Endgame::default().volley(&s,&w,&plan).is_none());
+        s.entities[0].vel.y = -0.05;
+        assert!(Endgame::default().volley(&s,&w,&plan).is_some());
+    }
+
+    #[test]
+    fn fresh_wing_contact_escapes_radially_before_a_lateral_sweep() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s,w,_) = ordinary_perch();
+            s.pos=Vec3::new(4.5*dx as f64,64.,4.5*dz as f64);
+            s.dragon_phase=Some(7);
+            s.entities[0].pos=Vec3::new(-6.5*dx as f64,66.,-6.5*dz as f64);
+            s.health=8.47;
+            let policy=Endgame{arena_hurt:Some((s.tick,s.feet())),..Default::default()};
+            let (_,a)=policy.breath_dodge(&s,&w).unwrap();
+            assert_eq!(a.b("breathEscape"),Some(true));
+            assert!(a.i("x").unwrap()*dx as i64 + a.i("z").unwrap()*dz as i64 >= 11);
+        }
+    }
+
+    #[test]
     fn short_quiver_does_not_chase_a_descending_head_before_axe_contact() {
         let (mut s, w, plan) = ordinary_perch();
         s.inventory[2] = Some(Item::new("stone_axe", 1));
@@ -5174,6 +5292,23 @@ mod tests {
         s.entities.pop();
         assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "player.use_item_for");
         assert_eq!(policy.recover_in_arena(&s, &w).unwrap().0, "game.get_state");
+    }
+
+    #[test]
+    fn expired_recovery_can_eat_without_restarting_an_empty_wait() {
+        let (mut s,w,_) = ordinary_perch();
+        s.tick=401;
+        s.health=15.9;
+        s.food=17;
+        let mut policy=Endgame{recovery_until:Some(400),..Default::default()};
+        assert_eq!(policy.recover_in_arena(&s,&w).unwrap().0,"player.eat");
+        assert_eq!(policy.recovery_until,Some(400));
+        s.food=18;
+        assert!(policy.recover_in_arena(&s,&w).is_none());
+        s.food=17;
+        s.inventory[1]=None;
+        assert!(policy.recover_in_arena(&s,&w).is_none());
+        assert_eq!(policy.recovery_until,Some(400));
     }
 
     #[test]
