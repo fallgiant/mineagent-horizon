@@ -3,6 +3,7 @@
 use super::*;
 mod retreat_guard;
 mod counter;
+mod ender_guard;
 
 fn walker(e: &EntityInfo) -> bool {
     matches!(
@@ -174,6 +175,7 @@ fn detect(s: &Snapshot, w: &dyn BlockView, walker_range: f64) -> Option<i32> {
 #[derive(Default)]
 pub(super) struct Defense {
     retreat: retreat_guard::Watch,
+    ender: ender_guard::Watch,
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
     pub(super) hold_bank: bool,
@@ -208,7 +210,8 @@ impl Defense {
     pub(super) fn walker_this_tick(&self, s: &Snapshot) -> Option<i32> {
         let (tick, id) = self.selected?;
         let e = s.entity(id)?;
-        (tick == s.tick && !e.is_player && walker(e) && s.automatic_threat(e)).then_some(id)
+        (tick == s.tick && !e.is_player && s.automatic_threat(e)
+            && (walker(e) || self.hold_bank && e.short_kind() == "enderman")).then_some(id)
     }
 
     pub(super) fn take<'a>(&mut self, s: &'a Snapshot) -> Option<&'a EntityInfo> {
@@ -241,7 +244,14 @@ impl Combat {
             || s.in_lava
             || s.on_fire
             || s.fall_distance > 1.
-            || s.health <= retreat.max(10.)
+        {
+            return false;
+        }
+        if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") {
+            return self.prepare_ender_guard(s, w);
+        }
+        self.survival.ender = Default::default();
+        if s.health <= retreat.max(10.)
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         {
             return false;

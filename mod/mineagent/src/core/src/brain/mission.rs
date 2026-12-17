@@ -1730,6 +1730,40 @@ mod tests {
     }
 
     #[test]
+    fn angry_enderman_reclaims_input_from_an_active_escape_but_breath_does_not_allow_a_stand() {
+        let (mut b, mut sim) = waiting_mission();
+        for (slot, item) in [(0, "iron_sword"), (37, "iron_leggings"), (38, "iron_chestplate"), (40, "shield")] {
+            sim.give(slot, item, 1);
+        }
+        let mut s = sim.snapshot();
+        s.dimension = "minecraft:the_end".into();
+        s.integrated = true;
+        s.on_ground = true;
+        s.health = 8.7;
+        s.tick = 40;
+        s.millis = 2000;
+        s.entities[0].kind = "minecraft:enderman".into();
+        s.entities[0].height = 2.9;
+        b.mission.as_mut().unwrap().dimension = s.dimension.clone();
+        // Mere proximity to an angry mob doesn't establish our attacker.
+        assert!(b.mission_escape(&s, &sim.world).is_some());
+        assert!(b.mission.as_ref().unwrap().escape.active());
+        s.tick += 1;
+        s.millis += 50;
+        s.attacker = Some(21);
+        assert!(b.mission_escape(&s, &sim.world).is_none());
+        assert!(!b.mission.as_ref().unwrap().escape.active());
+        assert!(b.combat.order.is_none());
+        s.tick += 30;
+        s.millis += 1500;
+        s.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:area_effect_cloud".into(), id: 42, pos: s.pos, alive: true,
+            ..Default::default()
+        });
+        assert!(b.mission_escape(&s, &sim.world).is_some());
+    }
+
+    #[test]
     fn shielded_iron_scout_beats_the_stalled_retreat_to_first_contact() {
         for (weapon, full) in [("stone_axe", false), ("iron_sword", true)] {
             let (mut b, mut sim) = waiting_mission();

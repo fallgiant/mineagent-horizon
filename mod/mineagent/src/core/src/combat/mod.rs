@@ -351,7 +351,9 @@ impl Combat {
                     self.defense = None;
                 } else if let Some(e) = s
                     .entity(id)
-                    .filter(|e| e.alive && !protected(e, trust) && e.pos.distance(s.pos) < 16.0)
+                    .filter(|e| e.alive && !protected(e, trust) && e.pos.distance(s.pos) < 16.0
+                        && (e.short_kind() != "enderman" || !matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+                            || s.automatic_threat(e)))
                 {
                     return Some(e);
                 } else {
@@ -376,12 +378,12 @@ impl Combat {
             && self.survival.walker_this_tick(s).is_some();
         let mut c = self.decide(s, world, trust)?;
         if hold_bank {
-            // The survival controller approved a dry interception only.
+            // The survival controller approved a stationary interception only.
             // Suppress chase, jump and strafe on every exit from decide(),
             // including hotbar swaps and the tick after knockback.
             self.nav.stop();
             self.w_tap = 0;
-            self.movement = "guard_shore";
+            self.movement = if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") { "guard_enderman" } else { "guard_shore" };
             c.forward = 0.;
             c.strafe = 0.;
             c.jump = false;
@@ -544,7 +546,9 @@ impl Combat {
             self.state = "tracking";
         }
         let shooter = archer(&target);
-        if !hunting { self.totem_and_shield(s, &mut c, shooter); }
+        let braced = interceptor == Some(target.id) && self.survival.hold_bank
+            && target.short_kind() == "enderman";
+        if !hunting { self.totem_and_shield(s, &mut c, shooter || braced); }
         if !c.inventory.is_empty() {
             return Some(c);
         }
@@ -581,7 +585,9 @@ impl Combat {
             self.nav.stop();
             return Some(special);
         }
-        let withdraw = !hunting && self
+        // A shielded close interceptor on a checked End platform must
+        // finish its charge even below the ordinary withdrawal threshold.
+        let withdraw = !hunting && !braced && self
             .motion
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
         // A closing walker can cross the last block during a shield
