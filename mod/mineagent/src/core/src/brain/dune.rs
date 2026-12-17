@@ -594,57 +594,91 @@ mod tests {
         assert!(!valid(&wet, &selected[3]));
     }
 
+    fn pocket(x: i32, z: i32) -> (Snapshot, GridWorld, Json) {
+        let (mut s, _, stage) = desert();
+        s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+        s.inventory[1] = Some(Item::new("cobblestone", 17));
+        let mut w = GridWorld::flat();
+        w.ground = s.feet().y;
+        let at = |a, b, h| s.feet().offset(a * x - b * z, h, a * z + b * x);
+        // Vertical columns from a mined-out pocket and the adjacent
+        // gallery. # is stone, S sandstone, s sand and . open air.
+        for (b, columns) in [
+            (
+                0,
+                [
+                    "..SSSsss.",
+                    "##SSSss..",
+                    "##SSSs...",
+                    "###SS....",
+                    "#SSS.....",
+                    "#.S......",
+                    "#........",
+                ],
+            ),
+            (
+                1,
+                [
+                    "#SSSSssss",
+                    "###SSSsss",
+                    "##SSSssss",
+                    "###SSSsss",
+                    "###SSSsss",
+                    "#.#SSSsss",
+                    "#..SSSsss",
+                ],
+            ),
+        ] {
+            for (a, col) in columns.iter().enumerate() {
+                for (h, id) in col.bytes().enumerate() {
+                    w.set(
+                        at(a as i32, b, h as i32),
+                        match id {
+                            b'#' => "stone",
+                            b'S' => "sandstone",
+                            b's' => "sand",
+                            _ => "air",
+                        },
+                    );
+                }
+            }
+        }
+        (s, w, stage)
+    }
+
+    #[test]
+    fn campaign_preserves_the_exit_across_gravel_and_timber_handoffs() {
+        let (s, w, stage) = pocket(-1, 0);
+        for (ids, lake, handles, flint) in [
+            (vec!["gravel"], true, false, true),
+            (vec!["minecraft:gravel"], false, false, true),
+            (vec!["oak_log", "warped_stem"], false, true, false),
+            (vec!["birch_log", "crimson_stem"], false, false, false),
+        ] {
+            let mut brain = crate::brain::Brain::new("qa", "session".into());
+            let reply = brain.call("agent.campaign_start", &stage, &s, &w);
+            assert_eq!(reply.b("active"), Some(true), "{reply}");
+            let mut campaign = brain.campaign.take().unwrap();
+            campaign.last = Json::obj();
+            let hint = Json::obj()
+                .with("kind", "scout")
+                .with("lookFor", ids)
+                .with("seekLake", lake)
+                .with("forFlint", flint)
+                .with("returnForHandles", handles);
+            brain.scout(&mut campaign, &s, &w, &stage, &hint);
+            assert_eq!(campaign.last.b("duneReturn"), Some(true), "{hint}");
+            assert_eq!(campaign.lake_legs, 0);
+            assert_eq!(brain.nav.moves, rejoin(&s, &w, &stage).unwrap());
+            assert!(!brain.nav.settings.allow_water && !brain.nav.settings.allow_parkour);
+        }
+    }
+
     #[test]
     fn sandstone_shoulder_rejoins_mined_stair_without_disturbing_sand() {
         for (x, z) in AXES {
-            let (mut s, _, stage) = desert();
-            s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
-            s.inventory[1] = Some(Item::new("cobblestone", 17));
-            let mut w = GridWorld::flat();
-            w.ground = s.feet().y;
+            let (s, w, stage) = pocket(x, z);
             let at = |a, b, h| s.feet().offset(a * x - b * z, h, a * z + b * x);
-            // Vertical columns from a mined-out pocket and the adjacent
-            // gallery. # is stone, S sandstone, s sand and . open air.
-            for (b, columns) in [
-                (
-                    0,
-                    [
-                        "..SSSsss.",
-                        "##SSSss..",
-                        "##SSSs...",
-                        "###SS....",
-                        "#SSS.....",
-                        "#.S......",
-                        "#........",
-                    ],
-                ),
-                (
-                    1,
-                    [
-                        "#SSSSssss",
-                        "###SSSsss",
-                        "##SSSssss",
-                        "###SSSsss",
-                        "###SSSsss",
-                        "#.#SSSsss",
-                        "#..SSSsss",
-                    ],
-                ),
-            ] {
-                for (a, col) in columns.iter().enumerate() {
-                    for (h, id) in col.bytes().enumerate() {
-                        w.set(
-                            at(a as i32, b, h as i32),
-                            match id {
-                                b'#' => "stone",
-                                b'S' => "sandstone",
-                                b's' => "sand",
-                                _ => "air",
-                            },
-                        );
-                    }
-                }
-            }
             assert!(roof(&w, s.feet()));
             let path = rejoin(&s, &w, &stage).unwrap();
             assert_eq!(

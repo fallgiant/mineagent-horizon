@@ -2957,10 +2957,15 @@ impl Brain {
             && matches!(stage.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
             && matches!(ids.as_slice(), ["gravel" | "water" | "lava"])
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+        // The same surface supplies can be requested before or after the
+        // optional lake survey. A verified exit must survive that handoff,
+        // even when this scout has no returnForHandles or seekLake marker.
+        let surface_supply = ids.as_slice()==["gravel"] && next.b("forFlint")==Some(true)
+            || next.b("returnForHandles")==Some(true) && ids.iter().any(|id|id.ends_with("_log"))
+            || !ids.is_empty() && ids.iter().all(|id|id.ends_with("_log") || id.ends_with("_stem"));
         let dune_exit = (allow_break && next.s("kind")==Some("scout") && origin.y>=48
             && stage.b("freshWorld")==Some(true)
-            && (seek_lake || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore")
-                || next.b("returnForHandles")==Some(true) && ids.iter().any(|id|id.ends_with("_log")))
+            && (seek_lake || surface_supply || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore"))
             && dune::roof(w,origin)).then(||dune::rejoin(s,w,stage)).flatten();
         let dune_return = dune_exit.is_some();
         c.last.set("duneReturn",dune_return);
