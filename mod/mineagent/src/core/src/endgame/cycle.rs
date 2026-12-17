@@ -396,6 +396,27 @@ fn inbound_jaw(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
     })
 }
 
+// A packet boundary can report zero velocities during a fast perch turn.
+// Horizon place_dragon_parts puts the head and neck 6.5 and 5.5 blocks
+// along the same axis. A short arc may veto placement, never trigger use.
+#[derive(Clone, Copy)]
+struct Scan {
+    tick: u64,
+    id: i32,
+    axis: Vec3,
+    pivot: Vec3,
+}
+
+impl Scan {
+    fn read(s: &Snapshot) -> Option<Self> {
+        if s.dragon_phase != Some(6) { return None; }
+        let (h,n) = parts(s)?;
+        let axis = h.pos.sub(n.pos).horizontal();
+        if !(0.95..=1.02).contains(&axis.length()) { return None; }
+        Some(Self { tick:s.tick, id:h.id, axis, pivot:h.pos.horizontal().sub(axis.scale(6.5)) })
+    }
+}
+
 struct Placed {
     id: String,
     count: u32,
@@ -423,6 +444,8 @@ pub(super) struct Cycle {
     first_perch: Option<(u64, i32)>,
     window_ended: bool,
     growl_since: Option<u64>,
+    scan: [Option<Scan>; 4],
+    scan_vetoes: u32,
     turn_step: Option<(u64, Site, Step)>,
     turns: u8,
     lift_turn: bool,
@@ -460,6 +483,7 @@ impl Cycle {
             .with("perchSeen", self.perched)
             .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
+            .with("scanVetoes", self.scan_vetoes)
             .with("liftTurn", self.lift_turn)
             .with("lastHazard", self.last_hazard.map(|(reason, _)| reason))
             .with("lastHazardTick", self.last_hazard.map(|(_, tick)| tick))
@@ -498,6 +522,32 @@ impl Cycle {
         self.failures += 1;
     }
 
+    fn scan_misses(&self, s: &Snapshot, site: Site) -> bool {
+        if !site.corner() { return false; }
+        let Some(now) = Scan::read(s) else { return false; };
+        let Some(prev) = self.scan.iter().flatten().filter(|prev|
+            prev.id == now.id && now.tick.checked_sub(prev.tick).is_some_and(|dt| (2..=3).contains(&dt))
+                && prev.pivot.distance(now.pivot) <= 0.75
+        ).min_by_key(|v| v.tick) else { return false; };
+        let cross = prev.axis.x * now.axis.z - prev.axis.z * now.axis.x;
+        let turn = cross.atan2(prev.axis.dot(now.axis)) / (now.tick - prev.tick) as f64;
+        if !(0.10..=0.55).contains(&turn.abs()) { return false; }
+        let Some((h,n)) = parts(s) else { return false; };
+        // Placement, receipt, three settled ticks and the use input.
+        // Keep the same part in range through the first possible click.
+        let near = |p: Vec3, radius: f64, age: f64| {
+            let (sin,cos) = (turn*age).sin_cos();
+            let q = Vec3::new(
+                now.pivot.x + radius*(cos*now.axis.x - sin*now.axis.z),
+                p.y,
+                now.pivot.z + radius*(sin*now.axis.x + cos*now.axis.z),
+            );
+            q.distance(site.head.center()) <= 4.2
+        };
+        ![(h.pos,6.5),(n.pos,5.5)].into_iter()
+            .any(|(p,r)| near(p,r,4.) && near(p,r,5.))
+    }
+
     pub(super) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if self.done || self.staging_since.is_none() {
             return;
@@ -505,6 +555,11 @@ impl Cycle {
         if !solo(s, self.lab) {
             self.stop("lost_session");
             return;
+        }
+        if let Some(frame) = Scan::read(s) {
+            self.scan[(s.tick % 4) as usize] = Some(frame);
+        } else {
+            self.scan = [None; 4];
         }
         if matches!(s.dragon_phase, Some(3 | 5..=7)) {
             self.descent.get_or_insert(s.tick);
@@ -1471,6 +1526,11 @@ impl Cycle {
         if input.use_click && let Some(kind) = hazard(s, s.pos, 5.) {
             self.last_hazard = Some((kind, s.tick));
             self.status = Some("waiting_for_clearance");
+            input.use_click = false;
+        }
+        if input.use_click && self.scan_misses(s, site) {
+            self.scan_vetoes += 1;
+            self.status = Some("watching_perch_turn");
             input.use_click = false;
         }
         if input.use_click {
@@ -2448,6 +2508,42 @@ mod tests {
         w.set(other.head, "air");
         w.set(site.foot, "red_bed");
         assert!(c.alternate(&s, &w, site).is_none());
+    }
+
+    #[test]
+    fn rotating_jaw_with_zero_packet_velocity_will_leave_before_a_settled_bed() {
+        let (mut s, _, stage) = fixture();
+        let w = podium();
+        let site = Site {
+            stand:BlockPos::new(0,62,-1), foot:BlockPos::new(2,63,2),
+            head:BlockPos::new(2,63,3), facing:"south",
+        };
+        s.pos = site.target();
+        s.dragon_phase = Some(6);
+        let mut c = Cycle {
+            lab:true, site:Some(site), staging_since:Some(2000),
+            start:Some(2200), descent:Some(2300), ..Default::default()
+        };
+        // V138 observed positions three ticks apart. Instantaneous
+        // velocities were both zero on the second packet.
+        s.tick = 2481;
+        s.entities[0].pos = Vec3::new(6.05765,65.21137,-1.29422);
+        s.entities[1].pos = Vec3::new(5.13178,65.26675,-0.92045);
+        c.observe(&s,&w);
+        s.tick = 2484;
+        s.entities[0].pos = Vec3::new(6.09899,65.23205,3.31416);
+        s.entities[1].pos = Vec3::new(5.16426,65.28236,2.96242);
+        c.observe(&s,&w);
+        assert!(opportunity(&s,site,true));
+        assert!(c.scan_misses(&s,site));
+        let aim = c.tick(&s,&w,&stage).unwrap();
+        pick(&mut s,&w,aim);
+        assert!(!c.tick(&s,&w,&stage).unwrap().use_click);
+        assert!(c.placing.is_none() && c.scan_vetoes > 0);
+        s.tick += 4;
+        c.observe(&s,&w);
+        assert!(!c.scan_misses(&s,site));
+        assert!(c.tick(&s,&w,&stage).unwrap().use_click);
     }
 
     #[test]
