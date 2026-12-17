@@ -1,8 +1,10 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-aebfa5cfea8e` with bridge SHA-256 `978e49237ced1526611bed72468dbaa90e9d52f53ce09b584f8ab7243febb14c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-89d9495f6dee` with bridge SHA-256 `75e1877a932d60f39e792a20e7271e15c6ccc829c8c08c532fb870d6216f3e3c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
-Build 200 comes from `e1ce796`. The integrated suite passed 2,007 Rust and 1,073 Python tests. This build includes guarded Nether healing, short-range defense after rod pickup, a second deep mining direction within the original budget, and checks for a visible corridor after leaving a recessed stronghold doorway.
+Build 201 comes from `d0396ec`. The integrated suite passed 2,018 Rust and 1,076 Python tests. This build includes guarded Nether healing, short-range defense after rod pickup, a second deep mining direction within the original budget, and checks for a visible corridor after leaving a recessed stronghold doorway.
+
+The [low-ceiling lava trial](results/dec18/shelf-v201.jsonl) passed in 285.849 seconds on build 201. The server recorded ten obsidian mined and zero damage. MineAgent lit the portal and entered the Nether without mining the roof or floor. This supplied test is ineligible for the streak.
 
 The [supplied conventional End finish](results/dec18/end-conventional-v197.jsonl) on build 197 reached the win screen at 1,117.31 seconds with 20 health. All ten crystal caps cleared, the server confirmed the boss absent and the player input sequence stayed at 36. The agent spent 67 arrows and kept all six beds. The mixed-fight verifier rejected this run because it lacked bed damage. The persisted-save check did not run. This checkpoint contributes zero fresh wins.
 
