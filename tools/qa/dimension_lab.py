@@ -15,6 +15,9 @@ Compare the same duration when measuring totals. A timeout is still a failure.
 Add --minimal-kit to --suite end for a separate supplied survival stress case.
 It assumes full iron, an iron pick, a stone axe, shield, water, crafting table,
 64 cobble, two steaks, bow and 24 arrows. Real arrivals can have less or no bow.
+For partial bed stocks use --suite end --minimal-kit --arrival-beds 1 (or 3, 6).
+The supplied controller can fall back to ordinary combat. Neither the outcome
+nor observed bed damage certifies a pure cycle. Use --suite cycle for that.
 Compare like kits only. This is a modeled loadout, not a measured fresh arrival.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
 Add --stop-failed-cycle to end failed attempts after collecting window evidence.
@@ -200,8 +203,10 @@ def verify(rows, suite, epoch):
         return "blaze_rod"
     minimal = rows[0].get("minimalKit", False)
     check(type(minimal) is bool, "Invalid minimal kit tag")
+    arrival = rows[0].get("arrivalBeds", 0)
+    end_arena.check_arrival(arrival, minimal)
     if minimal:
-        end_arena.verify_minimal_stock(rows[0]["inventory"])
+        end_arena.verify_minimal_stock(rows[0]["inventory"], arrival)
         check(rows[0].get("bedCycle") is False and rows[0].get("ironKit", False) is False
               and rows[0].get("elevatedRequested", False) is False
               and type(rows[-2]["campaign"].get("respawns")) is int
@@ -215,6 +220,8 @@ def verify(rows, suite, epoch):
           and rows[-3]["screen"] == "win" and rows[-2]["ok"] is True
           and all(rows[-2]["campaign"][key] is True for key in ("complete", "creditsSeen", "visitedEnd")),
           "Missing supplied End win evidence")
+    if arrival:
+        return "supplied_bed_arrival_win"
     return "supplied_minimal_end_win" if minimal else "supplied_end_win"
 
 
@@ -225,7 +232,8 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0):
+    end_arena.check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
     check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
@@ -238,6 +246,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
             "--epoch", epoch, "--seconds", str(seconds), *options]
     if minimal_kit:
         args.append("--minimal-kit")
+    if arrival_beds:
+        args.extend(["--arrival-beds", str(arrival_beds)])
     if iron_kit:
         args.append("--iron-kit")
     if elevated:
@@ -276,6 +286,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         finally:
             stop(runner)
     guard(proc, name, epoch)
+    check(rows and rows[0].get("arrivalBeds", 0) == arrival_beds, "Unexpected arrival bed count")
     check(rows and rows[0].get("minimalKit", False) is minimal_kit, "Unexpected minimal kit")
     if suite == "cycle":
         check(rows and rows[0].get("elevatedRequested", False) is elevated, "Unexpected elevated cycle setting")
@@ -289,7 +300,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and minimum <= seconds <= maximum
 
 
-def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0):
+    end_arena.check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
     check(not elevated or suite == "cycle", "--elevated-cycle requires --suite cycle")
     check(not iron_kit or suite == "cycle", "--iron-kit requires --suite cycle")
@@ -320,12 +332,12 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit, arrival_beds)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
             if suite == "end":
-                audit = "minimal_audit" if minimal_kit else "end_audit"
+                audit = "arrival_audit" if arrival_beds else "minimal_audit" if minimal_kit else "end_audit"
                 emit(dict(event=audit, **saved_cycle(game, True)), suite, epoch)
             if suite == "cycle":
                 save = saved_cycle(game, True)
@@ -335,6 +347,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
               **({"saveAuditRequired": True} if suite == "end" else {}),
+              **({"arrivalBeds": arrival_beds} if arrival_beds else {}),
               **({"minimalKit": True} if minimal_kit else {}),
               **({"ironKit": True} if iron_kit else {})), suite, epoch)
 
@@ -344,6 +357,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--elevated-cycle", action="store_true", help="Request an experimental raised bed in the supplied End trial.")
+    parser.add_argument("--arrival-beds", type=int, choices=end_arena.ARRIVAL_BEDS, default=0,
+                        help="Add stored beds to --suite end --minimal-kit and allow fallback combat.")
     parser.add_argument("--minimal-kit", action="store_true",
                         help="Only for --suite end. Iron armor, stone axe, 24 arrows, two steaks, no beds.")
     parser.add_argument("--iron-kit", action="store_true",
@@ -362,6 +377,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")

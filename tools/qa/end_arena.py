@@ -54,8 +54,19 @@ MINIMAL_KIT = [('stone_axe', 1), ('bow', 1), ('iron_pickaxe', 1), ('water_bucket
                ('crafting_table', 1), ('shield', 1)]
 
 
-def verify_minimal_stock(stock):
+ARRIVAL_BEDS = (1, 3, 6)
+
+
+def check_arrival(beds, minimal):
+    check(type(beds) is int and (beds == 0 or minimal and beds in ARRIVAL_BEDS),
+          '--arrival-beds requires --minimal-kit and 1, 3 or 6 beds')
+
+
+def verify_minimal_stock(stock, arrival_beds=0):
+    check_arrival(arrival_beds, True)
     expected = dict(arrow=MINIMAL_ARROWS)
+    if arrival_beds:
+        expected['white_bed'] = arrival_beds
     for item, n in MINIMAL_KIT:
         expected[item] = expected.get(item, 0) + n
     expected.update(dict.fromkeys(IRON_ARMOR.values(), 1))
@@ -300,7 +311,8 @@ def verify_crystals(epoch, remaining):
     emit('server_check', crystals=receipt, absent=absent, spectatorProbe=probe, beds=remaining)
 
 
-def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False):
+def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0):
+    check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or not cycle, '--minimal-kit requires ordinary End')
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(not iron_kit or cycle, '--iron-kit requires --bed-cycle')
@@ -326,6 +338,10 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False)
         server_items('arrow', arrows)
         server_items('cooked_beef', 2)
         server_items('cobblestone', 64)
+        if arrival_beds:
+            # Beds arrive in storage, exercising hotbar allocation.
+            run(f'give @s minecraft:white_bed {arrival_beds}')
+            server_items('white_bed', arrival_beds)
     if cycle:
         run(f'give @s minecraft:white_bed {beds-1}')
         server_items('white_bed', beds)
@@ -358,8 +374,9 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False)
     if iron_kit:
         verify_iron_stock(stock)
     if minimal_kit:
-        verify_minimal_stock(stock)
+        verify_minimal_stock(stock, arrival_beds)
     emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+         **({'arrivalBeds': arrival_beds} if arrival_beds else {}),
          **({'minimalKit': True} if minimal_kit else {}),
          **({'ironKit': True} if iron_kit else {}), **({'elevatedRequested': True} if elevated else {}))
 
@@ -592,7 +609,29 @@ class CycleStop:
                     self.terminal_at is not None and elapsed - self.terminal_at >= 10))
 
 
-def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
+def arrival_sample(metrics, elapsed, island, hp, stock, report):
+    """Times are first observations. Arrow net loss is not a release counter."""
+    if island:
+        metrics.setdefault('islandSeconds', elapsed)
+    metrics['minimumHealth'] = min(metrics.get('minimumHealth', hp), hp)
+    metrics['bedsRemaining'] = stock.get('white_bed', 0)
+    metrics['arrowsRemaining'] = stock.get('arrow', 0)
+    if metrics['arrowsRemaining'] < MINIMAL_ARROWS:
+        metrics.setdefault('firstArrowLossSeconds', elapsed)
+    if not report:
+        return
+    if report.get('confirmed', 0) > 0:
+        metrics.setdefault('firstBedHitSeconds', elapsed)
+    if report.get('terminal'):
+        metrics.setdefault('firstTerminalSeconds', elapsed)
+        metrics.setdefault('terminalStatus', report.get('status'))
+    for key in ('placed', 'confirmed', 'bossDamage', 'beforePerch', 'firstPerch'):
+        if key in report:
+            metrics[key] = report[key]
+
+
+def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival_beds=0):
+    check_arrival(arrival_beds, not cycle)
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(stop_failed is None or cycle, '--stop-failed-cycle requires --bed-cycle')
     verify(epoch)
@@ -604,11 +643,12 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
     spent = 0
     began = time.monotonic()
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
-                 allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle else {}),
+                 allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle or arrival_beds else {}),
                  **(dict(suppliedElevatedCycle=True) if elevated else {}))
     check(start.get('active'), start)
     seen, burning, cleared = {}, set(), set()
     hp, island, exit_seen = [], False, False
+    arrival = {}
     contact = None if cycle else DragonContact()
     while True:
         st = verify(epoch)
@@ -669,6 +709,8 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
             check(event['seq'] == inputs and event['origin'] == 'game' and event['kind'] != 'command', 'External input')
         check(inputs == log['last'], 'Input log gap')
         stock = counts()
+        if arrival_beds:
+            arrival_sample(arrival, elapsed, island, p['health'], stock, c.get('dragonCycle'))
         if cycle:
             # Keep the observer independent from native release requests.
             # An arrow can miss, be spent during fallback or later be recovered.
@@ -710,7 +752,8 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
                 success = False
                 failure = dict(cycleFailure=stop_failed.reason, stoppedEarly=early,
                                terminalAt=stop_failed.terminal_at)
-            emit('result', ok=success, **failure, initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
+            emit('result', ok=success, **failure, **(dict(arrival=arrival) if arrival_beds else {}),
+                 initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
                  crystalSightings=seen, clearedCaps=sorted(cleared), dragonHpRange=[min(hp),max(hp)] if hp else None,
                  exitSeen=exit_seen, nav=call('baritone.get_status'))
             return success
@@ -719,6 +762,8 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arrival-beds', type=int, choices=ARRIVAL_BEDS, default=0,
+                        help='Add stored beds to a minimal End kit and allow normal combat fallback.')
     parser.add_argument('--bed-cycle', action='store_true')
     parser.add_argument('--elevated-cycle', action='store_true')
     parser.add_argument('--minimal-kit', action='store_true',
@@ -730,6 +775,7 @@ def main():
     parser.add_argument('--epoch', required=True)
     parser.add_argument('--seconds', type=int, default=90)
     args = parser.parse_args()
+    check_arrival(args.arrival_beds, args.minimal_kit)
     if args.minimal_kit and args.bed_cycle:
         parser.error('--minimal-kit requires ordinary End')
     if args.elevated_cycle and not args.bed_cycle:
@@ -752,11 +798,11 @@ def main():
     won = False
     started = False
     try:
-        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit)
+        setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds)
         baseline = damage_baseline(epoch)
         started = True
         if not args.bed_cycle:
-            return score(epoch, args.seconds)
+            return score(epoch, args.seconds, **(dict(arrival_beds=args.arrival_beds) if args.arrival_beds else {}))
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=3) as pool:
             recorder = OpportunityRecorder(pool)

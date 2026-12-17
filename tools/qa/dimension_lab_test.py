@@ -292,7 +292,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -315,6 +315,7 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(args[8:], dict({"blaze-waves":[], "fortress-stairs":[]}, blaze=["--blaze-only"], barter=["--case", "trade"],
                                             bastion=["--case", "bastion"], end=[], cycle=["--bed-cycle"])[suite]
                              + (["--minimal-kit"] if minimal else [])
+                             + (["--arrival-beds", str(arrival)] if arrival else [])
                              + (["--iron-kit"] if iron else [])
                              + (["--elevated-cycle"] if elevated else [])
                              + (["--stop-failed-cycle"] if quick else []))
@@ -331,7 +332,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
@@ -352,6 +353,36 @@ class DimensionTests(unittest.TestCase):
             self.assertTrue(trial[0]["elevatedRequested"])
             with self.assertRaisesRegex(RuntimeError, "Unexpected elevated"):
                 self.simulate("cycle", events=rows, iron=True)
+
+    def test_partial_beds_allow_fallback_but_never_certify_cycle(self):
+        with patch.object(lab, "saved_cycle", return_value=dict(dragonKilled=True, seenCredits=True)):
+            for count in (1, 3, 6):
+                rows = minimal_rows()
+                rows[0]["arrivalBeds"] = rows[0]["inventory"]["white_bed"] = count
+                trial = self.simulate("end", events=rows, minimal=True, arrival=count)
+                self.assertEqual(trial[-1]["outcome"], "supplied_bed_arrival_win")
+                self.assertEqual(trial[-2]["event"], "arrival_audit")
+                self.assertTrue(all(r["supplied"] and not r["creditsEligible"] for r in trial))
+                with self.assertRaisesRegex(RuntimeError, "Unexpected arrival"):
+                    self.simulate("end", events=rows, minimal=True)
+                rows[0]["inventory"]["white_bed"] = count + 1
+                with self.assertRaisesRegex(RuntimeError, "Unexpected minimal End inventory"):
+                    self.simulate("end", events=rows, minimal=True, arrival=count)
+            for count, minimal in ((True, True), (-1, True), (4, True), (1, False)):
+                with self.assertRaisesRegex(RuntimeError, "--arrival-beds"):
+                    lab.run("version", lambda: False, "end", minimal_kit=minimal, arrival_beds=count)
+
+    def test_arrival_metrics_keep_first_sample_and_inventory_recovery(self):
+        stats = {}
+        add = lab.end_arena.arrival_sample
+        add(stats, 0, False, 20, dict(arrow=24, white_bed=3), None)
+        self.assertNotIn("firstBedHitSeconds", stats)
+        add(stats, 3, True, 16, dict(arrow=24, white_bed=2), dict(confirmed=1, bossDamage=42))
+        add(stats, 5, True, 18, dict(arrow=23), dict(confirmed=2, terminal=True, status="blocked"))
+        add(stats, 8, True, 19, dict(arrow=24), None)
+        self.assertEqual(stats, dict(minimumHealth=16, islandSeconds=3, firstBedHitSeconds=3,
+            firstArrowLossSeconds=5, arrowsRemaining=24, bedsRemaining=0, confirmed=2, bossDamage=42,
+            firstTerminalSeconds=5, terminalStatus="blocked"))
 
     def test_minimal_end_scope_and_saved_receipts(self):
         with patch.object(lab.course, "build") as build:
