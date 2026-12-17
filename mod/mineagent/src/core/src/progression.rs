@@ -1297,7 +1297,7 @@ impl<'a> Survey<'a> {
     // recipe with the same output must not consume equipment or valuables.
     fn food_recipe(&self, item: &str, count: u32, inputs: &[&str]) -> bool {
         let Some(r) = workshop::find_recipe(self.s, item) else { return false };
-        if r.result_count != count || r.ingredients.len() != inputs.len() || (item != "cookie" && !r.fits_2x2()) {
+        if r.result_count != count || r.ingredients.len() != inputs.len() || (!matches!(item, "cookie" | "bread") && !r.fits_2x2()) {
             return false;
         }
         let mut remaining = inputs.to_vec();
@@ -3375,7 +3375,13 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else if dim != "overworld" && dim != "the_nether" {
         ("dimension", advice("observe", "This dimension has no known progression route.", &[]))
     } else if goal == "dragon"
-        && (s.food <= 14 || (s.health < 16. && s.food < 18 && survey.nutrition > 0)
+        && (s.food <= 14 || (s.health < 16. && s.food < 18
+            && (survey.nutrition > 0
+                // A wounded desert start can have wheat and a table but no
+                // stone. Bake now to enable regeneration before scouting.
+                || (dim == "overworld" && args.b("freshWorld") == Some(true)
+                    && s.count("crafting_table") > 0 && s.count("wheat") >= 3
+                    && survey.food_recipe("bread", 1, &["wheat"; 3]))))
             || (dim == "overworld" && survey.tier >= 2 && survey.nutrition < TRAVEL_MINIMUM))
     {
         let meal = survey.provision();
@@ -4245,6 +4251,24 @@ mod tests {
         assert!(Survey::new(&s, &w).departure(&hint.clone().with("seekLake", true)).is_none());
         hint.set("nearbyMatches", 1);
         assert!(Survey::new(&s, &w).departure(&hint).is_none());
+    }
+
+    #[test]
+    fn injured_desert_start_bakes_before_scouting_for_first_stone() {
+        let mut s = snapshot(&[("wooden_pickaxe", 1), ("crafting_table", 1), ("wheat", 4)]);
+        s.health = 4.5;
+        s.food = 16;
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld", true);
+        let plan = |s: &Snapshot| go(s, &w, a.clone());
+        assert_ne!(next(&plan(&s)).s("kind"), Some("craft"));
+        s.recipes = vec![recipe("bread", 1, &["wheat"; 3], 3, 1)].into();
+        assert_eq!(next(&plan(&s)).get("arguments").unwrap().s("item"), Some("minecraft:bread"));
+        s.food = 18;
+        assert_ne!(next(&plan(&s)).s("kind"), Some("craft"));
+        s.food = 16;
+        s.inventory[1] = None;
+        assert_ne!(next(&plan(&s)).s("kind"), Some("craft"));
     }
 
     #[test]
