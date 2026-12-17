@@ -2346,17 +2346,28 @@ impl<'a> Survey<'a> {
         // A nearby chicken can still cost a second descent. If every
         // viable local catch requires cooking and is several levels above
         // us, use the quarry we already occupy before climbing back out.
-        let mut uphill_hunt = false;
+        let mut walls_only = false;
         if nearest < 144. {
             for e in &s.entities {
                 if e.pos.distance_sqr(s.pos) >= 144. { continue; }
                 let Some((drop, _)) = crate::forage::prey(s, e, true) else { continue };
                 if drop != "chicken" || e.pos.y < s.pos.y + 4. { return None; }
-                uphill_hunt = true;
+                walls_only = true;
             }
-            if !uphill_hunt { return None; }
+            if !walls_only { return None; }
         } else if nearest > 1600. {
-            return None;
+            // On an empty start the first hunt can take us well beyond
+            // the quarry. After the stone axe is verified, finish the
+            // furnace load here instead of digging a second staircase
+            // beside the kill. Only use the paired side-wall cuts below.
+            if !self.fast_credits || self.tier != 2 || s.count("stone_axe") == 0
+                || s.count("iron_chestplate") > 0 || s.hurt_time > 0 || s.damage_taken > 0.
+                || !recent.clone().take_while(|e| s.millis.saturating_sub(e.at_ms) < 30_000)
+                    .any(|e| e.kind == "mission_step_verified"
+                        && (e.data.s("recipe") == Some("minecraft:stone_axe")
+                            || e.data.b("kitchenStone") == Some(true)))
+            { return None; }
+            walls_only = true;
         }
         let r = workshop::find_recipe(s, "furnace")?;
         if r.ingredients.len() != 8 || !r.ingredients.iter().all(|opts|
@@ -2389,7 +2400,7 @@ impl<'a> Survey<'a> {
                 "baritone.mine", args, "cobblestone", s.count("cobblestone") + 1)
                 .with("observedAt", p.arr()).with("dimension", s.dimension.as_str()).with("kitchenStone", true)
         };
-        if uphill_hunt {
+        if walls_only {
             // Work only into intact side walls. Never remove an existing
             // stair tread, the floor, or a block supporting a falling roof.
             // Open the head first, then require its exact receipt before
@@ -5331,6 +5342,39 @@ mod tests {
         }
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true).with("surveyLakes",true);
         (s,w,a)
+    }
+
+    #[test]
+    fn quiet_empty_hunt_keeps_only_verified_starter_quarry_walls() {
+        let (mut s,mut w,a) = uphill_kitchen();
+        s.entities.clear();
+        s.inventory[5]=None;
+        s.integrated=true;
+        s.millis=45_000;
+        let a=a.with("creditsRun",true);
+        let mut events=EventStore::new("empty-quarry".into());
+        let axe=Json::obj().with("kind","craft").with("recipe","minecraft:stone_axe");
+        events.push("mission_step_verified",10_000,axe.clone());
+        events.push("mission_step_started",44_000,axe.clone());
+        let check=|s:&Snapshot,w:&GridWorld,e:&EventStore| next(&plan(s,w,e,&a)).clone();
+        assert_ne!(check(&s,&w,&events).b("kitchenStone"),Some(true));
+        events.push("mission_step_verified",s.millis,axe);
+        let head=check(&s,&w,&events);
+        assert_eq!(head.b("quarryHead"),Some(true),"{head}");
+        assert_eq!(head.get("observedAt"),Some(&Json::from(s.feet().offset(1,1,0).arr())));
+        events.push("mission_step_started",s.millis,head.clone());
+        w.set(s.feet().offset(1,1,0),"air");
+        assert_ne!(check(&s,&w,&events).b("kitchenStone"),Some(true));
+        events.push("mission_step_verified",s.millis,head);
+        s.inventory[5]=Some(Item::new("cobblestone",1));
+        assert_eq!(check(&s,&w,&events).b("quarryHead"),Some(false));
+        s.food=17;
+        assert_ne!(check(&s,&w,&events).b("kitchenStone"),Some(true));
+        s.food=20;
+        // No face is available in the open. Do not start mining the floor.
+        assert_ne!(check(&s,&GridWorld::flat(),&events).b("kitchenStone"),Some(true));
+        events.push("world_joined",s.millis,Json::obj());
+        assert_ne!(check(&s,&w,&events).b("kitchenStone"),Some(true));
     }
 
     #[test]
