@@ -1,4 +1,4 @@
-//! Clear only a small, visible group from an already occupied portal rim.
+//! Clear only a small, visible group from a dry approach or occupied portal rim.
 //! No spawner break, pursuit, placement or movement across the aperture.
 use super::*;
 
@@ -41,6 +41,55 @@ fn rim(s: &Snapshot, w: &dyn BlockView) -> bool {
     contact
 }
 
+// The first pair can reach the player before any portal survey. Verify
+// the actual floor and one block of knockback room in every direction,
+// without using a known frame, a campaign marker or a planned route.
+fn approach(s: &Snapshot, w: &dyn BlockView) -> bool {
+    if !s.on_ground || !s.pos.is_finite() || s.vel.horizontal_length() > 0.18 {
+        return false;
+    }
+    let f = s.feet();
+    if (s.pos.y - f.y as f64).abs() > 0.02 {
+        return false;
+    }
+    let brick = |id: &str| {
+        matches!(
+            id.strip_prefix("infested_").unwrap_or(id),
+            "stone_bricks" | "cracked_stone_bricks" | "mossy_stone_bricks"
+        )
+    };
+    let mut masonry = 0;
+    for x in -1..=1 {
+        for z in -1..=1 {
+            let p = f.offset(x, 0, z);
+            let Some(floor) = w.block(p.down()) else {
+                return false;
+            };
+            if !floor.full()
+                || !floor.standable()
+                || floor.falls
+                || floor.fluid != crate::blocks::Fluid::None
+                || ![p, p.up()].into_iter().all(|q| {
+                    w.block(q).is_some_and(|b| {
+                        !b.dangerous
+                            && b.fluid == crate::blocks::Fluid::None
+                            && !matches!(b.id.as_str(), "end_portal" | "nether_portal")
+                            && (b.passable() || (p != f && b.full() && !b.falls))
+                    })
+                })
+            {
+                return false;
+            }
+            if brick(&floor.id) {
+                masonry += 1;
+            } else if p == f {
+                return false;
+            }
+        }
+    }
+    masonry >= 4
+}
+
 impl Watch {
     pub(super) fn guard(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
         if !s.integrated
@@ -56,7 +105,7 @@ impl Watch {
                     && s.automatic_threat(e)
                     && e.pos.distance_sqr(s.pos) < 5.5 * 5.5
             })
-            || !rim(s, w)
+            || !(rim(s, w) || approach(s, w))
             || incoming_arrow(s, w).is_some()
             || best_weapon_for(s, |id| {
                 (id.ends_with("_sword") || id.ends_with("_axe"))
@@ -208,6 +257,86 @@ mod tests {
             s.entities[index].alive = false;
         }
         assert!(!c.prepare_defense(&s, &w, 9.));
+    }
+
+    fn aisle() -> (Combat, Snapshot, GridWorld) {
+        let (c, mut s, _) = pair();
+        let mut w = GridWorld::flat();
+        w.ground = -22;
+        s.pos = Vec3::new(-3.5, -22., 5.5);
+        s.inventory[0] = Some(Item::new("ender_eye", 12));
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let block = if z == 0 {
+                    "stone_bricks"
+                } else {
+                    "mossy_stone_bricks"
+                };
+                w.set(s.feet().offset(x, -1, z), block);
+            }
+        }
+        s.entities[0].pos = s.pos.add(Vec3::new(0., 0., 1.27));
+        s.entities[1].pos = s.pos.add(Vec3::new(-2.59, 0., 0.));
+        (c, s, w)
+    }
+
+    #[test]
+    fn equipped_pair_at_handoff_is_intercepted_before_any_frame_or_plan() {
+        let (_, mut s, w) = aisle();
+        let mut b = crate::brain::Brain::new("qa", "entry".into());
+        let stage = Json::obj()
+            .with("goal", "dragon")
+            .with("freshWorld", true)
+            .with("allowBreak", true)
+            .with("allowPlace", true)
+            .with("sightLimitedStronghold", true);
+        let result = b.call("agent.campaign_start", &stage, &s, &w);
+        assert_eq!(result.b("active"), Some(true), "{result}");
+        s.tick += 1;
+        s.millis += 50;
+        let swap = b.tick(&s, &w);
+        assert_eq!(swap.select, Some(4));
+        assert!(swap.sneak && !swap.moving() && !swap.jump && !swap.use_click && !swap.use_hold);
+        s.selected = 4;
+        let mut struck = false;
+        for _ in 0..20 {
+            s.tick += 1;
+            s.millis += 50;
+            let input = b.tick(&s, &w);
+            assert!(input.sneak && !input.moving() && !input.jump && !input.use_click);
+            if input.attack_click {
+                struck = true;
+                break;
+            }
+        }
+        assert!(struck);
+    }
+
+    #[test]
+    fn weak_kit_or_unsafe_approach_keeps_normal_escape_priority() {
+        for case in [
+            "floor", "wet", "edge", "burn", "airborne", "moving", "crowd", "armor", "named",
+            "other",
+        ] {
+            let (mut c, mut s, mut w) = aisle();
+            let p = s.feet();
+            match case {
+                "floor" => w.set(p.down(), "stone"),
+                "wet" => w.set(p.offset(-1, 0, 1), "water"),
+                "edge" => w.set(p.offset(0, -1, -1), "air"),
+                "burn" => w.set(p.offset(1, -1, 0), "lava"),
+                "airborne" => s.on_ground = false,
+                "moving" => s.vel.x = 0.3,
+                "crowd" => s.entities.push(EntityInfo {
+                    id: 19,
+                    ..s.entities[0].clone()
+                }),
+                "armor" => s.inventory[38] = None,
+                "named" => s.entities[0].custom_named = true,
+                _ => s.entities[1].kind = "minecraft:creeper".into(),
+            }
+            assert!(!c.prepare_defense(&s, &w, 9.), "{case}");
+        }
     }
 
     #[test]
