@@ -26,7 +26,10 @@ KIT = {"armor.head": "iron_helmet", "armor.chest": "iron_chestplate",
        "hotbar.3": "cobblestone 64", "hotbar.4": "flint_and_steel", "hotbar.5": "crafting_table"}
 POLICY = dict(goal="credits", freshWorld=True, fastStart=True, surveyLakes=True, explore=True,
               allowBreak=True, allowPlace=True, autoRespawn=False, seconds=90)
-PATROL = (("piglin", -1, 0), ("piglin", 2, 2), ("zombified_piglin", 3, -3))
+# At five blocks the piglins immediately fled the zombified mob in both
+# live trials. Start it on the flank and keep all three free to move.
+LAYOUT = "zombified_positive_z_flank"
+PATROL = (("piglin", -1, 0), ("piglin", 2, 2), ("zombified_piglin", -5, 11))
 STATS = {"qa_taken": "damage_taken", "qa_dealt": "damage_dealt"}
 
 
@@ -74,7 +77,7 @@ def verify(rows, sign):
     ticks = rows[-1]["tick"]-first["tick"]
     check(crossed and 5 < closest < math.inf and reached(rows[-1], sign) and 0 < ticks <= 1500,
           "Missing safe fortress approach")
-    return dict(ticks=ticks, closestPiglin=round(closest, 2), mirror=sign < 0, reached=rows[-1]["pos"])
+    return dict(patrolLayout=LAYOUT, ticks=ticks, closestPiglin=round(closest, 2), mirror=sign < 0, reached=rows[-1]["pos"])
 
 
 class Patrol(Arrival):
@@ -133,7 +136,7 @@ class Patrol(Arrival):
     def execute(self):
         self.prepare()
         rows = [self.snapshot(False)]
-        emit("fixture", policy=POLICY, mirror=self.sign < 0, kit=KIT, **rows[0])
+        emit("fixture", patrolLayout=LAYOUT, policy=POLICY, mirror=self.sign < 0, kit=KIT, **rows[0])
         cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
         transitions = []
         self.playing = True
@@ -184,5 +187,5 @@ if __name__ == "__main__":
 
         print(json.dumps(run(args.version, lambda: interrupted, trial_fn=trial)), flush=True)
     except Exception as exc:
-        emit("verdict", passed=False, reason=str(exc))
+        emit("verdict", patrolLayout=LAYOUT, mirror=args.mirror, passed=False, reason=str(exc))
         sys.exit(1)

@@ -23,6 +23,7 @@ class Patrol(unittest.TestCase):
             rows = sample(sign)
             verdict = lab.verify(rows, sign)
             self.assertGreater(verdict["closestPiglin"], 12)
+            self.assertEqual(verdict["patrolLayout"], "zombified_positive_z_flank")
             self.assertEqual(verdict["mirror"], sign < 0)
             a, y, z, b, y2, z2 = map(int, lab.deck(sign).split())
             self.assertEqual((y, y2), (lab.Y-1, lab.Y-1))
@@ -31,6 +32,18 @@ class Patrol(unittest.TestCase):
             self.assertTrue(lab.reached(rows[-1], sign))
             self.assertFalse(lab.reached(rows[-1], -sign))
             self.assertFalse(lab.reached(dict(rows[-1], ground=False), sign))
+
+    def test_flank_initial_separation_does_not_accept_a_vacated_center(self):
+        _, x, z = lab.PATROL[-1]
+        self.assertGreater(z, 9)
+        self.assertTrue(all((x-a)**2+(z-b)**2 >= 100 for _, a, b in lab.PATROL[:2]))
+        rows = sample(1, 12)
+        for row in rows:
+            if abs(row["pos"][0]-.5) < 3:
+                row["mobs"] = [dict(e, pos=[4, lab.Y, 12+i]) if i < 2 else e
+                               for i, e in enumerate(row["mobs"])]
+        with self.assertRaises(RuntimeError):
+            lab.verify(rows, 1)
 
     def test_reject_straight_dash_wrong_goal_or_early_stop(self):
         rows = sample(1)
