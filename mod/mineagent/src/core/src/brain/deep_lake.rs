@@ -377,9 +377,16 @@ impl Probe {
         if self.done {
             return self.leave_seam(s, w, stage);
         }
+        // A dry walk out of high country can reach a kitchen. Requiring
+        // the entire cooked mining reserve even for this walk sends a
+        // well-fed player with one ration and raw meat up the next ridge.
+        // direct() still requires the full cooked reserve before digging.
         if start.y <= MAX_MOUTH
             || self.last_valley == Some(start)
-            || !self.surface_ready(s, stage)
+            || !self.surface_candidate(s, stage)
+            || !(deep_meal::reserve(s) >= 8
+                || deep_meal::reserve(s) >= 6 && s.food == 20
+                    && ["mutton", "beef", "porkchop", "rabbit"].iter().any(|id| s.count(id) > 0))
             || super::buried(w, start)
         {
             return None;
@@ -1761,6 +1768,24 @@ mod tests {
         }
         assert!(p.downhill(&s, &w, &stage).is_none());
         assert!(p.done && p.fresh_banks.is_empty() && !p.relocated());
+    }
+
+    #[test]
+    fn high_bank_walk_with_one_ration_and_raw_meat_does_not_authorize_cuts() {
+        let (mut s, mut w, mut p, stage) = surface(MAX_MOUTH + 1);
+        let f = s.feet();
+        w.set(f.offset(1, -1, 0), "air");
+        s.inventory[2] = None;
+        assert!(p.downhill(&s, &w, &stage).is_none());
+        s.inventory[2] = Some(crate::snapshot::Item::new("mutton", 2));
+        assert_eq!(deep_meal::reserve(&s), 6);
+        let path = p.downhill(&s, &w, &stage).unwrap();
+        assert_eq!(path.len(), 1);
+        assert!(path[0].breaks.is_empty() && path[0].place.is_none());
+        s.pos = path[0].to.bottom_center();
+        assert!(!p.surface_ready(&s, &stage));
+        assert!(p.needs_surface_meal(&s, &stage));
+        assert!(p.leg(&s, &w, &stage, &ReturnPath::default(), 0).is_none());
     }
 
     #[test]
