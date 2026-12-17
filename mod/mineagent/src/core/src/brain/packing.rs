@@ -577,7 +577,7 @@ impl Brain {
             let previous = self.packing.aiming.filter(|(p,..)| *p==s.feet());
             if previous.is_some() && aim.is_none() { return false; }
             if let Some((yaw,pitch)) = aim {
-                let since = previous.map_or(s.millis, |(_,at)| at);
+                let since = previous.map_or(s.millis, |(_,at,_)| at);
                 let elapsed = s.millis.saturating_sub(since);
                 if elapsed >= 500 { return false; }
                 if elapsed < 100 || crate::geom::wrap_degrees(s.yaw-yaw).abs()>3.
