@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [supplied Nether trials](results/dec17/bastion_checkpoint2.jsonl) on `dd69abbe952f` confirmed server pickup for all ten trades and no damage. Housing and bridge spent four ingots each without pearls. Stable received three pearls from two trades, crafted one eye using supplied powder and retained two pearls. These nearby bastion layouts do not test finding a distant bastion.
+
+Fresh run 25 on `130ece309f74` was stopped after 1,877 seconds to rotate in the End checkpoint while the older two-game limit was in force. It never obtained ignition and counts as a loss.
+
 The [deep vein replay](results/dec17/deep_lake3.jsonl) on `ab406154def8` cooled and collected ten obsidian at Y −55 with zero damage. The [first full inventory trial](results/dec17/diamond_pack1.jsonl) passed the gallery but exceeded 240 ticks in the shaft despite a diamond pickup after 44 ticks. The controller kept pursuing discarded cobblestone. On `dd69abbe952f` the [repeat](results/dec17/diamond_pack2.jsonl) passed both gallery and shaft in 51 and 59 ticks respectively. Both retained 192 cobblestone with one diamond and no damage. Only counts and pick wear reproduce the failed fresh run. Terrain and remaining slot assignments are synthetic. Integrated checks passed 1,565 Rust tests and 898 Python tests.
 
 Fresh run 23 on `fec74e88ebf4` ended after 2,003 seconds with a full pack at Y −17. Fresh run 24 on `0c333a098ba3` failed its cursor audit at 325.5 seconds with a container open. The other client closed in the same second. Causation is unknown. Both clients exited cleanly and neither world earned credits. The [isolated launcher](../tools/qa/isolated_lane.py) assigns a separate visible desktop per run and preserves the input checks.
