@@ -102,7 +102,15 @@ class DeepLake(unittest.TestCase):
              patch.object(d,"require_test",side_effect=captures.append), \
              patch.object(d.field,"server_items",side_effect=lambda *args:captures.append(args)), \
              patch.object(d.field,"expect",side_effect=lambda *args:captures.append(args)):
-            self.assertEqual(d.trial(None,"test",lambda:False,True)["serverMined"],10)
+            proof = d.trial(None,"test",lambda:False,True,lens=True)
+            self.assertEqual(proof["serverMined"],10)
+            self.assertEqual(proof["dirtMined"],2)
+        self.assertIn("if score @s deep_soil matches 2",captures)
+        for x,y,z in d.LENS:
+            self.assertIn((x,y,z), d.CUTS)
+            self.assertIn(((x,y,z),"air"), captures)
+            for side in (-1,1):
+                self.assertIn(((x,y,z+side),"dirt"), captures)
         self.assertIn("if score @s deep_mined matches 10",captures)
         self.assertIn(("obsidian",10),captures)
         for p in d.VEIN:

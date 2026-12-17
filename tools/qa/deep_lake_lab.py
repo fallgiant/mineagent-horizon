@@ -36,7 +36,12 @@ KIT = dict(diamond_pickaxe=1, water_bucket=1, flint_and_steel=1, cooked_beef=4,
 CUTS = [(X+d, TOP-d+h, Z) for d in range(1, 5) for h in range(3)]
 
 
-def setup(proc, epoch, cancelled, vein=False):
+# Keep the foot cuts sealed laterally. The stone step behind each remains
+# intact after cutting the preceding tread, as in a buried dirt seam.
+LENS = [(X+d, TOP-d, Z) for d in (2, 3)]
+
+
+def setup(proc, epoch, cancelled, vein=False, lens=False):
     goal = dict(GOAL, seconds=420) if vein else GOAL
     field_lab.session(proc, epoch)
     field.reset()
@@ -49,6 +54,14 @@ def setup(proc, epoch, cancelled, vein=False):
     field.cmd(f"fill {X+1} {BANK} {Z} {X+4} {TOP+2} {Z} stone")
     field.cmd(f"fill {X+5} {BANK} {Z-3} {X+11} {BANK+3} {Z+3} air")
     field.cmd(f"fill {X+4} {BANK-2} {Z-3} {X+11} {BANK-1} {Z+3} stone")
+    if lens:
+        for x,y,z in LENS:
+            field.cmd(f"fill {x} {y} {z-1} {x} {y} {z+1} dirt")
+            for side in (-1, 1):
+                field.expect((x,y,z+side), "dirt")
+        field.cmd("scoreboard objectives add deep_soil minecraft.mined:minecraft.dirt")
+        field.cmd("scoreboard players set @s deep_soil 0")
+        require_test("if score @s deep_soil matches 0")
     if vein:
         field.cmd(f"fill {field.xyz(VEIN[0])} {field.xyz(VEIN[-1])} lava")
     else:
@@ -68,7 +81,7 @@ def setup(proc, epoch, cancelled, vein=False):
         field.expect((x,y,z), "lava[level=0]")
         field.expect((x,y-1,z), "stone")
     for p in CUTS:
-        field.expect(p, "stone")
+        field.expect(p, "dirt" if lens and p in LENS else "stone")
     for d in range(4):
         field.expect((X-d, TOP+d-1, Z), "red_sandstone")
         for h in range(3):
@@ -77,7 +90,7 @@ def setup(proc, epoch, cancelled, vein=False):
     check(hint["kind"]=="scout" and set(hint["lookFor"])=={"obsidian","lava"},
           ("Expected conventional cooling scout", hint))
     emit("fixture", origin=START, source=SOURCE, cuts=CUTS, kit=KIT, goal=goal, epoch=epoch,
-         **({"vein": VEIN} if vein else {}))
+         lens=LENS if lens else [], **({"vein": VEIN} if vein else {}))
 
 
 def source():
@@ -211,10 +224,10 @@ def verify(rows, epoch, page, vein=False):
                 obsidian=end["count"], end=end["pos"], source=SOURCE, **extra)
 
 
-def trial(proc, epoch, cancelled, vein=False):
+def trial(proc, epoch, cancelled, vein=False, lens=False):
     target = len(VEIN) if vein else 1
     goal = dict(GOAL, seconds=420) if vein else GOAL
-    setup(proc, epoch, cancelled, vein)
+    setup(proc, epoch, cancelled, vein, lens)
     cursors = {k:mq.ctl(k)["last"] for k in ("input-log","events")}
     rows = [sample(proc,epoch,cancelled,False,vein)]
     history = []
@@ -256,6 +269,12 @@ def trial(proc, epoch, cancelled, vein=False):
         field.expect(p,"air")
     for d in range(1,5):
         field.expect((X+d,TOP-d-1,Z),"stone")
+    if lens:
+        require_test(f"if score @s deep_soil matches {len(LENS)}")
+        for x,y,z in LENS:
+            for side in (-1, 1):
+                field.expect((x,y,z+side), "dirt")
+        proof["dirtMined"] = len(LENS)
     return dict(proof, serverDamageTenths=0, serverMined=target)
 
 
@@ -264,6 +283,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--vein", action="store_true", help="Require ten verified obsidian pickups")
+    parser.add_argument("--lens", action="store_true", help="Require two buried dirt cuts with intact side walls")
     interrupted = False
 
     def cancel(signum, frame):
@@ -275,7 +295,7 @@ if __name__ == "__main__":
     try:
         args = parser.parse_args()
         def scenario(proc, epoch, cancelled):
-            return trial(proc, epoch, cancelled, args.vein)
+            return trial(proc, epoch, cancelled, args.vein, args.lens)
         print(json.dumps(run(args.version, lambda: interrupted, scenario=scenario)), flush=True)
     except Exception as exc:
         emit("verdict", passed=False, reason=str(exc))
