@@ -2636,15 +2636,23 @@ mod tests {
         let reserve=Survey::new(&sim.world,1800);
         assert!(lateral_sight(&s,&reserve,&rays).is_none());
         assert!(reserve.seen.borrow().is_empty());
+        // compact_pool((1,0),..) maps positive cross offsets toward
+        // negative Z. Cover the actual row, including the second strip.
+        let at = |y,side:i32| BlockPos::new(47,y,-side);
+        let probe = |world: &GridWorld| lateral_sight(&s,&Survey::new(world,LIMIT),&rays);
+        assert!(probe(&sim.world).is_some());
         for side in -1..=2 {
-            sim.world.set(BlockPos::new(47,66,side),"stone");
+            assert!(source(&sim.world,at(63,side),false));
+            sim.world.set(at(66,side),"stone");
         }
-        assert!(lateral_sight(&s,&Survey::new(&sim.world,LIMIT),&rays).is_none());
+        assert!(probe(&sim.world).is_none(),"roofed row");
+        sim.world.set(at(66,2),"air");
+        assert_eq!(probe(&sim.world),Some(at(63,2)),"only second strip is visible");
         for side in -1..=2 {
-            sim.world.set(BlockPos::new(47,66,side),"air");
-            sim.world.set(BlockPos::new(47,63,side),"lava[level=1]");
+            sim.world.set(at(66,side),"air");
+            sim.world.set(at(63,side),"lava[level=1]");
         }
-        assert!(lateral_sight(&s,&Survey::new(&sim.world,LIMIT),&rays).is_none());
+        assert!(probe(&sim.world).is_none(),"flowing row");
     }
 
     #[test]
