@@ -536,7 +536,14 @@ impl Brain {
             if evaluate(s, w, &self.events, conditions)
                 .map_or(true, |j| j.b("passed") != Some(true))
             {
-                if m.safe_ticks < 8 {
+                // A dry gravel pickup is a completed roll, not verified
+                // flint. Skip only the missing-drop grace. A fresh plan must
+                // still identify a different pin or yield to the campaign.
+                let gravel_returned = m.next.i("gravelBefore").is_some_and(|before|
+                    i64::from(s.count("gravel")) == before + 1)
+                    && m.observed.is_some_and(|p| w.block(p).is_some_and(|b| b.is_air())
+                        && !s.entities.iter().any(|e| is_drop_near(e, &[p])));
+                if m.safe_ticks < 8 && !gravel_returned {
                     m.safe_ticks += 1;
                     m.next_check = s.millis + 200;
                     return None;
@@ -554,14 +561,14 @@ impl Brain {
                     // The source vanished. Keep checking inventory after the
                     // ordinary pickup controller gives up, and allow one
                     // short dry approach to a late drop in the mined cell.
-                    if m.pickup_until.is_none() {
+                    if !gravel_returned && m.pickup_until.is_none() {
                         m.pickup_until = Some(s.millis + 3000);
                         self.retry_pickup(s, w, p);
                         m.phase = "checking_pickup";
                         m.next_check = s.millis + 200;
                         return None;
                     }
-                    if m.safe_ticks < 12 {
+                    if !gravel_returned && m.safe_ticks < 12 {
                         m.safe_ticks += 1;
                         m.next_check = s.millis + 200;
                         return None;
@@ -792,6 +799,12 @@ impl Brain {
                         blocks.contains(&inventory::normalize(&b.id)) && b.breakable()
                     }) {
                         return Some("source_changed");
+                    }
+                    if m.args.b("pinnedGather") == Some(true) && m.next.b("forFlint") == Some(true)
+                        && blocks.as_slice() == ["minecraft:gravel"] && args.i("quantity") == Some(1)
+                        && !s.entities.iter().any(|e| is_drop_near(e, &[p]))
+                    {
+                        m.next.set("gravelBefore", s.count("gravel"));
                     }
                     self.mining.reset_progress();
                     self.nav.start(
@@ -1702,6 +1715,57 @@ mod tests {
                 .unwrap()
                 .breakable()
         );
+    }
+
+    #[test]
+    fn pinned_flint_roll_replans_on_exact_gravel_receipt_without_claiming_flint() {
+        for mode in ["gravel", "missing", "ambiguous", "loose", "intact", "flint"] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, "gravel", 3);
+            let first = BlockPos::new(2, 64, 0);
+            let second = BlockPos::new(0, 64, 3);
+            sim.world.set(first, "gravel");
+            sim.world.set(second, "gravel");
+            let args = Json::obj().with("goal", "resource").with("item", "flint")
+                .with("pinnedGather", true).with("allowBreak", true);
+            let mut brain = Brain::new("test", "epoch".into());
+            brain.mission_start(&args, &sim.snapshot(), &sim.world);
+            brain.mission_tick(&sim.snapshot(), &sim.world);
+            let m = brain.mission.as_ref().unwrap();
+            assert_eq!(m.observed, Some(first));
+            assert_eq!(m.next.i("gravelBefore"), Some(3));
+            brain.nav_task = None;
+            brain.nav.stop();
+            sim.tick = 60;
+            if mode != "intact" { sim.world.set(first, "air"); }
+            match mode {
+                "missing" => {}
+                "flint" => sim.give(1, "flint", 1),
+                "ambiguous" => sim.give(1, "gravel", 2),
+                _ => sim.give(1, "gravel", 1),
+            }
+            if mode == "loose" {
+                sim.entities.push(crate::snapshot::EntityInfo {
+                    kind: "minecraft:item".into(), alive: true, pos: first.center(),
+                    ..Default::default()
+                });
+            }
+            brain.mission_tick(&sim.snapshot(), &sim.world);
+            let verified = brain.events.events.iter().any(|e| e.kind == "mission_step_verified");
+            assert_eq!(verified, mode == "flint", "{mode}");
+            if mode == "flint" {
+                assert_eq!(brain.mission_status().s("phase"), Some("completed"));
+            } else {
+                let m = brain.mission.as_ref().unwrap();
+                if mode == "gravel" {
+                    assert_eq!(m.observed, Some(second));
+                    assert_eq!(m.next.i("gravelBefore"), Some(4));
+                } else {
+                    assert_eq!(m.observed, Some(first), "{mode}");
+                    assert_eq!(m.safe_ticks, 1, "{mode}");
+                }
+            }
+        }
     }
 
     #[test]
