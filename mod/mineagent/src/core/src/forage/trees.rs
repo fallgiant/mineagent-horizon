@@ -238,6 +238,20 @@ impl Forage {
         span: f64,
         exit: Option<BlockPos>,
     ) -> Option<BlockPos> {
+        self.tree_route(s, w, logs, span, exit).map(|(q, _)| q)
+    }
+
+    /// Return the checked prefix with the waypoint. A long search can
+    /// consume the tick's entire planning slice; never require another
+    /// A* pass to reconstruct an already verified, edit-free dry walk.
+    pub(crate) fn tree_route(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        logs: &[&str],
+        span: f64,
+        exit: Option<BlockPos>,
+    ) -> Option<(BlockPos, Vec<crate::path::Move>)> {
         if !can_survey(s, w, exit) || !logs.iter().any(|id| id.ends_with("_log")) {
             return None;
         }
@@ -318,7 +332,7 @@ impl Forage {
             {
                 continue;
             }
-            let route = path::plan(
+            let mut route = path::plan(
                 &ctx,
                 origin,
                 &goal,
@@ -327,11 +341,12 @@ impl Forage {
             if !safe_route(s, w, &route) {
                 continue;
             }
-            if let Some(q) = route
+            if let Some((index, q)) = route
                 .moves
                 .iter()
                 .map(|m| m.to)
-                .take_while(|q| {
+                .enumerate()
+                .take_while(|(_, q)| {
                     // Campaign surface walks reject a whole path if any tread
                     // is more than three below its start. Re-survey on the
                     // way down instead of replacing a good trail with a turn.
@@ -354,8 +369,9 @@ impl Forage {
             {
                 // Ten blocks' worth of uncertainty for foliage alone, in ticks.
                 let cost = route.cost + if canopy { 36. } else { 0. };
-                if best.is_none_or(|(old, _, _)| cost < old) {
-                    best = Some((cost, q, remembered));
+                if best.as_ref().is_none_or(|(old, _, _, _)| cost < *old) {
+                    route.moves.truncate(index + 1);
+                    best = Some((cost, q, remembered, route.moves));
                 }
             }
         }
@@ -387,7 +403,7 @@ impl Forage {
         } else {
             misses.clear();
         }
-        let (_, q, remembered) = best?;
+        let (_, q, remembered, moves) = best?;
         if let Some(i) = remembered {
             let t = &mut self.timber.logs[i];
             t.previous = Some(origin);
@@ -395,7 +411,7 @@ impl Forage {
         }
         self.record_survey(s);
         self.last_choice = Some(q);
-        Some(q)
+        Some((q, moves))
     }
 }
 

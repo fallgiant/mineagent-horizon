@@ -3351,6 +3351,7 @@ impl Brain {
             })
             && nearest_tree(s, w, &ids).is_none();
         let mut surface_walk = None;
+        let mut tree_walk = None;
         let mut blind_descent = false;
         let mut return_step = None;
         if c.last.get("gravelStair").is_some() { c.last.set("gravelStair",Json::Null); }
@@ -3639,12 +3640,13 @@ impl Brain {
             goal = Goal::Block(m.to);
             return_step = Some(m);
             strategy = "leave_canopy";
-        } else if !food_search && !seek_lake && ids.iter().any(|id| id.ends_with("_log"))
+        } else if !food_search && !seek_lake && !s.on_fire && ids.iter().any(|id| id.ends_with("_log"))
             && origin.y >= 48 && !buried(w, origin)
-            && let Some(p) = c.forage.tree_waypoint(s, w, &ids, span,
+            && let Some((p, moves)) = c.forage.tree_route(s, w, &ids, span,
                 c.stair_exit.as_ref().filter(|(dim, p)| *dim == s.dimension && p.y > origin.y).map(|(_, p)| *p))
         {
             goal = Goal::Block(p);
+            tree_walk = Some(moves);
             strategy = "tree_waypoint";
         } else if (food_search || fresh_scout && !seek_lake && ids.iter().any(|id|id.ends_with("_log")))
             && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
@@ -4240,9 +4242,15 @@ impl Brain {
                 c.remember_surface(last.to, s.tick);
                 surface_walk = Some(moves);
                 strategy = "leave_timber_pocket";
-            } else if let Some((mut moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, recent,
-                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill || pocket && origin.y >= 72) {
-                if conserve {
+            } else if let Some((mut moves, preferred)) = tree_walk.map(|moves| {
+                // A shortcut is optional. A flat walk needs no second
+                // search and a denied or timed-out jump keeps its dry path.
+                let depth = if can_jump { self.extra.settings.max_fall.min(2) } else { 0 };
+                (tree_leg(s, w, &goal, moves, depth), true)
+            }).or_else(|| survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, recent,
+                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill || pocket && origin.y >= 72))
+            {
+                if conserve || !sprint || s.food <= 6 {
                     for step in &mut moves { step.sprint = false; }
                 }
                 let end = moves.last().unwrap().to;
@@ -4254,6 +4262,17 @@ impl Brain {
                     c.survey_pending = Some(end);
                     strategy = "change_bearing";
                 }
+            } else if wood_only && strategy == "approach_trunk" && c.stationary_surveys >= 1
+                && let Some(moves) = forage_exit::ridge_route(s, w, span, recent)
+                && let Some(last) = moves.last()
+            {
+                // A nearby trunk can be visible but unreachable from
+                // this side. Do not sink every fresh slice into that ray.
+                goal = Goal::Block(last.to);
+                c.remember_surface(last.to, s.tick);
+                surface_walk = Some(moves);
+                strategy = "leave_timber_pocket";
+                sprint = false;
             } else if pocket && c.stationary_surveys == 0 && let Some(moves) = c.timber_history.outlet(s,w,span)
                 && let Some(last) = moves.last()
             {
@@ -4311,6 +4330,8 @@ impl Brain {
                 return;
             } else {
                 c.search_origin = Some(origin);
+                c.last.set("failedSurvey", strategy);
+                c.last.set("stationarySurveys", c.stationary_surveys);
                 c.last.set("strategy", "no_dry_survey_route");
                 c.phase = "retrying";
                 return;
@@ -4986,6 +5007,54 @@ fn highland_timber(w: &dyn BlockView, origin: BlockPos, recent: &VecDeque<(Block
         || recent.iter().rev().any(|&(p, _)| p != origin && p.dist_sqr(origin) <= 24*24 && highland(p)))
 }
 
+fn tree_leg(
+    s: &Snapshot, w: &dyn BlockView, goal: &Goal, moves: Vec<crate::path::Move>, depth: i32,
+) -> Vec<crate::path::Move> {
+    if depth > 0 && moves.iter().any(|m| m.to.y < m.from.y)
+        && let Some(shortcut) = survey_leg(s, w, goal, depth, false)
+        && shortcut.iter().any(|m| m.kind == crate::path::MoveKind::Parkour)
+    {
+        return shortcut;
+    }
+    moves
+}
+
+fn survey_leg(
+    s: &Snapshot, w: &dyn BlockView, goal: &Goal, depth: i32, downhill: bool,
+) -> Option<Vec<crate::path::Move>> {
+    let start = s.feet();
+    let mut ctx = crate::path::PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = depth > 0;
+    ctx.surface_parkour = depth > 0;
+    ctx.allow_sprint = s.food > 6;
+    ctx.max_fall = depth.max(1);
+    ctx.max_fall_water = 0;
+    let mut path = crate::path::plan(&ctx, start, goal, 384);
+    if !path.complete || path.moves.is_empty() || !path.moves.iter().all(|m|
+        crate::forage::safe(w, m.to) && m.breaks.is_empty() && m.place.is_none()
+        && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+            && e.pos.distance_sqr(m.to.center()) < 36.))
+    { return None; }
+    if let Some(stop) = path.moves.iter().position(|m| m.to.y < start.y - 3) {
+        // Walk a proven open downhill route in stages. Only the
+        // first three blocks of elevation loss may be committed.
+        let toward = match goal {
+            Goal::GetTo(tree) if w.block(*tree).is_some_and(|b|
+                b.id.ends_with("_log") || b.id.ends_with("_stem")) => *tree,
+            Goal::Block(p) if downhill && p.y < start.y => *p,
+            _ => return None,
+        };
+        if stop == 0 || path.moves.iter().any(|m| buried(w, m.to))
+            || path.moves[stop - 1].to.dist_sqr(toward) >= start.dist_sqr(toward)
+        { return None; }
+        path.moves.truncate(stop);
+    }
+    Some(path.moves)
+}
+
 // Resolve exact dry stances, never a partial path into another layer.
 // Bound the attempts independently of stride. A blocked bearing can still
 // advance along a short shoulder. Falling back to a new bearing must never
@@ -4996,38 +5065,7 @@ fn survey_walk(
 ) -> Option<(Vec<crate::path::Move>, bool)> {
     if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
     let start = s.feet();
-    let route = |goal: &Goal, depth: i32| {
-        let mut ctx = crate::path::PathContext::new(w, &|_| None);
-        ctx.allow_break = false;
-        ctx.allow_place = false;
-        ctx.allow_water = false;
-        ctx.allow_parkour = depth > 0;
-        ctx.surface_parkour = depth > 0;
-        ctx.allow_sprint = s.food > 6;
-        ctx.max_fall = depth.max(1);
-        ctx.max_fall_water = 0;
-        let mut path = crate::path::plan(&ctx, start, goal, 384);
-        if !path.complete || path.moves.is_empty() || !path.moves.iter().all(|m|
-            crate::forage::safe(w, m.to) && m.breaks.is_empty() && m.place.is_none()
-            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
-                && e.pos.distance_sqr(m.to.center()) < 36.))
-        { return None; }
-        if let Some(stop) = path.moves.iter().position(|m| m.to.y < start.y - 3) {
-            // Walk a proven open downhill route in stages. Only the
-            // first three blocks of elevation loss may be committed.
-            let toward = match goal {
-                Goal::GetTo(tree) if w.block(*tree).is_some_and(|b|
-                    b.id.ends_with("_log") || b.id.ends_with("_stem")) => *tree,
-                Goal::Block(p) if downhill && p.y < start.y => *p,
-                _ => return None,
-            };
-            if stop == 0 || path.moves.iter().any(|m| buried(w, m.to))
-                || path.moves[stop - 1].to.dist_sqr(toward) >= start.dist_sqr(toward)
-            { return None; }
-            path.moves.truncate(stop);
-        }
-        Some(path.moves)
-    };
+    let route = |goal: &Goal, depth: i32| survey_leg(s, w, goal, depth, downhill);
     if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred, jump_depth) {
         return Some((moves, true));
     }
@@ -9404,6 +9442,74 @@ mod tests {
             let hint = Json::obj().with("kind", "forage");
             b.scout(&mut c, &s, &w, &stage, &hint);
             assert!(b.nav_task.is_none(), "{roof} {}", c.last);
+        }
+    }
+
+    #[test]
+    fn timber_survey_keeps_the_dry_prefix_when_the_shortcut_has_no_slice_left() {
+        for (dx,dz) in [(1,0),(0,1),(-1,0),(0,-1)] {
+            let (_,mut s,mut w) = fixture();
+            s.integrated = true;
+            let f = s.feet();
+            let at = |x,y,z| f.offset(dx*x-dz*z, y, dz*x+dx*z);
+            // A long visible trunk beyond the survey stride and a dry
+            // shallow depression that the optional shortcut may jump.
+            w.set(f,"short_grass");
+            for z in -7..=7 { w.set(at(4,-1,z),"air"); }
+            for y in 0..5 { w.set(at(26,y,0),"oak_log"); }
+            let (p,moves) = crate::forage::Forage::default()
+                .tree_route(&s,&w,&["oak_log"],16.,None).unwrap();
+            assert!(moves.iter().any(|m|m.to.y < f.y));
+            assert!(p.dist_sqr(f) <= 16*16 && p.dist_sqr(at(26,0,0)) < f.dist_sqr(at(26,0,0)));
+            let kept = crate::path::with_tick_budget(std::time::Duration::ZERO, ||
+                tree_leg(&s,&w,&Goal::Block(p),moves,2));
+            assert_eq!(kept.first().unwrap().from, f);
+            assert_eq!(kept.last().unwrap().to, p);
+            assert!(kept.iter().all(|m| m.breaks.is_empty() && m.place.is_none()
+                && crate::forage::safe(&w,m.to) && m.kind != crate::path::MoveKind::Parkour));
+        }
+    }
+
+    #[test]
+    fn grounded_handle_return_escapes_a_failed_trunk_approach_on_a_grassy_slope() {
+        for (dx,dz) in [(1,0),(0,1),(-1,0),(0,-1)] {
+            let (mut b,mut s,mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 78.;
+            s.food = 18;
+            s.inventory[0] = Some(Item::new("stone_pickaxe",1));
+            s.inventory[1] = Some(Item::new("wooden_pickaxe",1));
+            let f = s.feet();
+            let at = |x,y,z| f.offset(dx*x-dz*z, y, dz*x+dx*z);
+            w.ground = f.y - 2;
+            for x in -9..=9 {
+                for z in -9..=9 {
+                    let y = if z < 0 || z == 0 && x > 0 { -1 } else if x < -1 && z >= 2 { 1 } else { 0 };
+                    w.set(at(x,y-1,z),"grass_block");
+                    for h in -2..y-1 { w.set(at(x,h,z),"dirt"); }
+                }
+            }
+            for (x,y,z) in [(0,0,0),(0,-1,-1),(-1,0,1),(1,0,2)] {
+                w.set(at(x,y,z),"short_grass");
+            }
+            // Unlike an empty bearing, a trunk hit used to suppress
+            // the local reversible outlet even on a repeated failure.
+            for y in 0..=4 { w.set(at(0,y,8),"oak_log"); }
+            let stage = goal("credits").with("freshWorld",true).with("allowBreak",true);
+            let hint = Json::obj().with("kind","scout").with("returnForHandles",true)
+                .with("nearbyMatches",0).with("lookFor",vec!["oak_log","birch_log","crimson_stem"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.heading = 0;
+            c.last_survey = Some(f);
+            crate::path::with_tick_budget(std::time::Duration::ZERO, ||
+                b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("leave_timber_pocket"));
+            assert!(b.nav.segment_complete && b.nav.moves.len() >= 2);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place
+                && !b.nav.settings.allow_water && !b.nav.settings.allow_sprint);
+            assert!(b.nav.moves.iter().all(|m|forage_exit::retain_timber_step(&s,&w,m)));
         }
     }
 
