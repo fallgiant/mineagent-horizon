@@ -979,6 +979,7 @@ impl Endgame {
 
     pub(crate) fn cycle_report(&self) -> Json {
         let mut report = self.cycle.report();
+        report.set("crystalApproaches", self.cage_visits.len());
         if let Some(request) = &self.last_crystal_request {
             report.set("crystalRequest", request.clone());
         }
@@ -1377,12 +1378,6 @@ impl Endgame {
                 || !e.pos.is_finite()
                 || e.pos.distance(s.pos) > 80.
                 || !self.crystal_budget(s, w, e)
-                || self
-                    .cage_visits
-                    .iter()
-                    .filter(|(id, _)| *id == e.id)
-                    .count()
-                    >= 3
             {
                 continue;
             }
@@ -1392,6 +1387,19 @@ impl Endgame {
             }
             let caged = has_cage(w,cap);
             if perched && (!caged || e.uuid.is_empty()) { continue; }
+            // A fireball can force us off a clear diagonal before drawing.
+            // For the last cage only, allow up to three other distinct,
+            // short approaches. Do not replenish the actual shot budget.
+            let visits = self.cage_visits.iter().filter(|(id, _)| *id == e.id).count();
+            let retry = visits >= 3;
+            if retry && (visits >= 6 || !caged || e.uuid.is_empty()
+                || s.hurt_time > 0 || s.damage_taken > 0. || s.using_item || s.food < 14
+                || s.entities.iter().any(|p| p.alive && (p.is_player || p.tamed || p.custom_named
+                    || p.id != e.id && p.short_kind() == "end_crystal"
+                    || Self::incoming_fireball(s, p))))
+            {
+                continue;
+            }
             let (offset, height) = if caged {
                 (8..=15, 11..=25)
             } else if cap.y >= 92 {
@@ -1421,9 +1429,10 @@ impl Endgame {
                         } else { 0. };
                         let score = (dist as f64).sqrt() + penalty;
                         if !(4..=900).contains(&dist)
+                            || retry && dist > 18 * 18
                             || perched && (dist > 18 * 18
                                 || q.bottom_center().horizontal_length() < s.pos.horizontal_length())
-                            || best.is_some_and(|(cost, _, _)| cost <= score)
+                            || best.is_some_and(|(cost, _, _, _)| cost <= score)
                             || self.cage_visits.contains(&(e.id, q))
                             || self.spent_stance(e.id, q, caged)
                             || e.pos.distance(q.bottom_center())<=14.
@@ -1436,21 +1445,21 @@ impl Endgame {
                         }
                         let eye = q.center().add(Vec3::new(0., 1.12, 0.));
                         if bow_arc(w, eye, e.pos).is_some() {
-                            best = Some((score, e.id, q));
+                            best = Some((score, e.id, q, retry));
                         }
                         break;
                     }
                 }
             }
         }
-        let (_, id, q) = best?;
-        let step = if perched {
+        let (_, id, q, retry) = best?;
+        let step = if perched || retry {
             // One bounded path check for the best angle. A failed approach
             // consumes no visit or shot and leaves ordinary orbit available.
             checked_leg(s, w, q, false, |route| {
                 route.moves.len() <= 18 && route.moves.iter().all(|m| {
                     let p = m.to.bottom_center();
-                    p.horizontal_length() >= 16. && p.horizontal_length() <= 39.
+                    p.horizontal_length() >= (if perched { 16. } else { 8. }) && p.horizontal_length() <= 39.
                         && w.block(m.to.down()).is_some_and(|b| b.id == "end_stone")
                         && !self.interrupt_for_breath(s, m.to)
                         && !s.entities.iter().any(|e| e.alive && e.hostile
@@ -4177,6 +4186,55 @@ mod tests {
             s.yaw = aim.f("yaw").unwrap() as f32;
             s.pitch = aim.f("pitch").unwrap() as f32;
             assert_eq!(policy.arena(&s, &w, &plan).unwrap().0, "player.use_item_for");
+        }
+    }
+
+    #[test]
+    fn two_disrupted_cage_approaches_still_leave_a_verified_second_draw() {
+        for phase in [0, 5] {
+            let (mut s, mut w, _) = perched_cage_lane();
+            s.dragon_phase = Some(phase);
+            let mut policy = Endgame::default();
+            let cap = s.entities[1].pos.block().down();
+            let fired = cap.offset(11, -16, -11);
+            policy.shots.insert("149".into(), 1);
+            policy.crystal_stances.push((149, fired));
+            policy.cage_visits = vec![(149, fired), (149, cap.offset(9, -16, -9)),
+                (149, cap.offset(-9, -16, -9))];
+            let mut fireball = mob("dragon_fireball", 504);
+            fireball.pos = s.eye().add(Vec3::new(0., 0., 8.));
+            fireball.vel = Vec3::new(0., 0., -1.);
+            s.entities.push(fireball);
+            assert!(policy.cage_vantage(&s, &w).is_none());
+            s.entities.pop();
+            s.entities.push(mob("end_crystal", 505));
+            assert!(policy.cage_vantage(&s, &w).is_none());
+            s.entities.pop();
+            w.set(BlockPos::new(0, 61, 23), "air");
+            assert!(policy.cage_vantage(&s, &w).is_none());
+            assert_eq!(policy.cage_visits.len(), 3);
+            w.set(BlockPos::new(0, 61, 23), "end_stone");
+            let (_, args) = policy.cage_vantage(&s, &w).unwrap();
+            let dest = checked_destination(&args);
+            assert_eq!(dest, BlockPos::new(0, 62, 27));
+            assert_eq!(policy.shots["149"], 1);
+            s.pos = dest.bottom_center();
+            let (_, aim) = policy.crystals(&s, &w).unwrap();
+            s.yaw = aim.f("yaw").unwrap() as f32;
+            s.pitch = aim.f("pitch").unwrap() as f32;
+            assert_eq!(policy.crystals(&s, &w).unwrap().0, "player.use_item_for");
+            assert_eq!(policy.shots["149"], 2);
+        }
+    }
+
+    #[test]
+    fn last_cage_repositioning_stays_bounded_by_both_limits() {
+        let (s, w, _) = perched_cage_lane();
+        for (visits, attempts) in [(6, 1), (4, 3)] {
+            let mut policy = Endgame::default();
+            policy.cage_visits = (0..visits).map(|i| (149, BlockPos::new(i, 62, 30))).collect();
+            policy.shots.insert("149".into(), attempts);
+            assert!(policy.cage_vantage(&s, &w).is_none());
         }
     }
 
