@@ -1059,7 +1059,10 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
+                || if c.last.s("strategy") == Some("leave_bank_pocket") {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        return_path::dry_step(s,w,m.from,m.to,m.kind).is_none())
+                } else if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
                     self.nav.moves.get(self.nav.index).is_some_and(|m|
                         !crate::forage::Forage::gravel_step_valid(s,w,m,p))
                 } else if c.last.s("strategy") == Some("shaft_down") {
@@ -3030,8 +3033,9 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "surface_forage";
-            } else if food_search && exit.is_none() && c.stationary_surveys >= 1
-                && stage.b("explore") != Some(false)
+            } else if (food_search && c.stationary_surveys >= 1
+                || seek_bank && fresh_scout && c.stationary_surveys >= 2)
+                && exit.is_none() && stage.b("explore") != Some(false)
                 && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
                 && let Some(last) = moves.last()
             {
@@ -3041,7 +3045,7 @@ impl Brain {
                 c.remember_surface(last.to, s.tick);
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
-                strategy = "leave_forage_pocket";
+                strategy = if food_search { "leave_forage_pocket" } else { "leave_bank_pocket" };
             } else if let Some(p) = (food_search || barren || bank_search || seek_bank)
                 .then(|| if (seek_bank || (seek_lake && matches!(ids.as_slice(), ["water" | "lava"]))) && !food_search {
                     c.speedcast.mining_frontier(s, w, c.heading, span, exit)
@@ -3373,7 +3377,7 @@ impl Brain {
                 allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe")
+                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
@@ -7396,6 +7400,57 @@ mod tests {
         w.set(f.offset(1,-1,0),"stone");
         s.entities.push(EntityInfo{alive:true,hostile:true,pos:q.center(),..Default::default()});
         assert!(route(&s,&w).is_none());
+    }
+
+    #[test]
+    fn conventional_bank_scout_leaves_a_river_shaft_without_an_astar_slice() {
+        use crate::path::MoveKind::{Ascend, Descend, Traverse};
+        for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            let f = s.feet();
+            let at = |side, inland| f.offset(side*z+inland*x,0,inland*z-side*x);
+            // A one-block shaft lip on a narrowing grass bank. The dry
+            // shoulder rises inland and the water is flush with the floor.
+            for side in -6..=6 {
+                for inland in -6..=6 {
+                    let p = at(side,inland);
+                    let wet = inland <= -2 || side >= 2 && inland == -1
+                        || side >= 3 && inland == 0 || side >= 5 && inland == 1;
+                    w.set(p.down(), if wet { "water" } else { "grass_block" });
+                    if inland >= 4 { w.set(p,"grass_block"); }
+                }
+            }
+            w.set(at(-1,0).down(),"air");
+            s.inventory[0] = Some(Item::new("water_bucket",1));
+            s.inventory[1] = Some(Item::new("diamond_pickaxe",1));
+            let stage = goal("credits").with("freshWorld",true);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.last_survey = Some(f);
+            c.stationary_surveys = 1;
+            let hint = Json::obj().with("kind","scout").with("lookFor",vec!["obsidian","lava"]);
+            crate::path::with_tick_budget(std::time::Duration::ZERO,||b.scout(&mut c,&s,&w,&stage,&hint));
+            assert_eq!(c.last.s("strategy"),Some("leave_bank_pocket"),"{}",c.last);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            assert!(!b.nav.settings.allow_sprint && !b.nav.settings.allow_parkour);
+            assert!((2..=6).contains(&b.nav.moves.len()));
+            for m in &b.nav.moves {
+                let back = match m.kind { Ascend => Descend, Descend => Ascend, Traverse => Traverse, _ => panic!() };
+                assert!(m.breaks.is_empty() && m.place.is_none());
+                assert!(return_path::dry_step(&s,&w,m.to,m.from,back).is_some());
+            }
+            let dest = b.nav.moves.last().unwrap().to;
+            assert!(horizontal_dist_sqr(f,dest) >= 4);
+            assert!(c.surface_surveys.iter().any(|&(p,_)|p==dest));
+            assert_eq!(c.lake_legs,0);
+            let next = b.nav.moves[0].to;
+            w.set(next.down(),"water");
+            c.next = s.millis + 500;
+            b.campaign = Some(c);
+            b.campaign_tick(&s,&w);
+            assert!(b.nav_task.is_none());
+        }
     }
 
     #[test]
