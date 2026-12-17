@@ -14,7 +14,10 @@ pub(super) fn route(
     span: f64,
     recent: &VecDeque<(BlockPos, u64)>,
 ) -> Option<Vec<Move>> {
-    search(s, w, span, recent, false, false)
+    // Three-cell egresses also loop on mixed grass and sand during an
+    // ordinary food or wood search. Share the bank's finite widening
+    // policy while preserving the short first attempt.
+    bank_route(s, w, span, recent)
 }
 
 // The 32-cell escape on flat ground can terminate only three blocks
@@ -262,6 +265,54 @@ mod tests {
     use crate::geom::Vec3;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::EntityInfo;
+
+    #[test]
+    fn stocked_hunger_without_reserve_uses_a_longer_route_only_after_a_miss() {
+        let w = GridWorld::flat();
+        let mut s = Sim::new(w.clone(), Vec3::new(0.5, 64., 0.5)).snapshot();
+        s.integrated = true;
+        s.food = 20;
+        let mut f = crate::forage::Forage::default();
+        f.allow_kitchen = true;
+        assert!(f.next(&s, &w).is_none());
+        assert!(
+            f.food_walk(&s, &w, 16., false, return_path::surface_step)
+                .is_none()
+        );
+        let leg = f
+            .food_walk(&s, &w, 16., true, return_path::surface_step)
+            .unwrap();
+        assert!((7..=14).contains(&leg.len()));
+        assert!(leg.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+        s.tick += 1;
+        assert!(
+            f.food_walk(&s, &w, 16., true, return_path::surface_step)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn repeated_foraging_walks_leave_the_nearby_patch_only_after_real_returns() {
+        let w = GridWorld::flat();
+        let start = BlockPos::new(0, 64, 0);
+        let mut s = Sim::new(w.clone(), start.bottom_center()).snapshot();
+        s.tick = 1000;
+        for delta in [0, 600] {
+            let recent = [
+                (start, 1000),
+                (start.offset(3, 0, 0), 1000),
+                (start.offset(-3, 0, 0), 1000 - delta),
+            ]
+            .into();
+            let walk = route(&s, &w, 16., &recent).unwrap();
+            let end = walk.last().unwrap().to;
+            assert_eq!(horizontal_dist_sqr(start, end) >= 25, delta == 0);
+            assert!(
+                walk.iter()
+                    .all(|m| m.breaks.is_empty() && m.place.is_none() && !m.sprint)
+            );
+        }
+    }
 
     #[test]
     fn repeated_bank_walks_escape_the_previous_cluster() {

@@ -155,7 +155,11 @@ impl Forage {
         use std::collections::HashSet;
         let start = s.feet();
         if !self.allow_kitchen || !s.integrated || self.food_miss != Some(s.tick)
-            || !can_survey(s,world,None) || s.creative || s.health < 8. || s.food > 14
+            || !can_survey(s,world,None) || s.creative || s.health < 8.
+            // A fed miner can still have no travel food. On a repeated
+            // empty survey use the same reversible route before waiting
+            // for hunger to fall or cycling through short local exits.
+            || (s.food > 14 && !repeated)
             || s.hurt_time > 0 || s.damage_taken > 0. || s.on_fire || s.gliding || s.vehicle.is_some()
             || s.screen_open || s.menu.is_some() || start.y < 48 || span < 8.
             || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
