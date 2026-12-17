@@ -155,6 +155,22 @@ impl Forage {
 // When both fail, keep the checked moves of a small directional search.
 // Never grant an attack from this hint; the normal local hunt revalidates it.
 impl Forage {
+    // Only a bearing. The local food planner still has to verify the
+    // animal, the pursuit and the pickup after every survey leg.
+    fn lower_pasture(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec3> {
+        let kitchen = self.can_cook_chicken(s);
+        let mut candidates = s.entities.iter().filter(|e| {
+            let delta = e.pos.sub(s.pos);
+            delta.y < 0. && e.pos.y >= 48. && (18.0..=64.0).contains(&delta.length())
+                && prey(s, e, kitchen).is_some()
+                && !same_id(&e.uuid, &s.player_uuid)
+                && !near_threat(s, e.pos) && !self.spent_pasture(s,e.pos)
+        }).collect::<Vec<_>>();
+        candidates.sort_by_key(|e| e.pos.block().dist_sqr(s.feet()));
+        candidates.into_iter().take(2).find(|e| safe(w, e.pos.block())
+            && !roofed(w, e.pos.block()) && line_of_sight(w,s.eye(),e.eye())).map(|e|e.pos)
+    }
+
     pub(crate) fn food_walk(
         &mut self, s: &Snapshot, world: &dyn BlockView, span: f64, repeated: bool,
         step: fn(&Snapshot, &dyn BlockView, BlockPos, BlockPos, crate::path::MoveKind) -> Option<crate::path::Move>,
@@ -189,6 +205,13 @@ impl Forage {
         let boundary = if pasture.is_none() && s.food <= 14 {
             Self::empty_boundary(s,&self.empty_ground)
         } else { None };
+        // This short search runs before the larger survey, which already
+        // penalizes climbing an empty snowy ridge. Apply that preference
+        // here as well, even if the only way down first follows a contour.
+        let high = pasture.is_none() && start.y >= 96 && s.food <= 14;
+        let snow = high && [start,start.down()].into_iter().any(|q| w.block(q)
+            .is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block")));
+        let lower = if high { self.lower_pasture(s,w) } else { None };
         let toward = pasture.map(|at| at.sub(s.pos).horizontal().normalize());
         let direction = toward.or(self.bearing).or_else(|| self.surveys.iter().rev()
             .map(|p| start.bottom_center().sub(p.bottom_center()).horizontal())
@@ -225,10 +248,18 @@ impl Forage {
                         // Keep scoring every verified route when the outward
                         // side is blocked. No extra terrain reads or searches.
                         let outward = boundary.as_ref().map_or(0.,|edges|survey_gain(edges,delta));
-                        let score = 3.*distance + if toward.is_some() { 7.*forward + clearance }
+                        // Live prey cannot demand a detour. A blocked or
+                        // stale sighting leaves the ordinary frontier open.
+                        let descent = if snow { 14. } else if high { 9. } else { 0. };
+                        let gain = lower.map_or(0.,|at| s.pos.distance(at)-p.bottom_center().distance(at));
+                        let score = 3.*distance + descent * f64::from(start.y-p.y) + 7.*gain
+                            + if toward.is_some() { 7.*forward + clearance }
                             else { 2.*forward + 3.*clearance + 5.*outward }
                             - 2.*f64::from(up) - walk.len() as f64;
-                        if distance >= 7. && clearance >= 4. && !self.avoided(p)
+                        // A switchback may descend several treads while
+                        // making less than seven blocks of horizontal progress.
+                        if (distance >= 7. || high && start.y-p.y >= 3 && walk.len() >= 7)
+                            && clearance >= 4. && !self.avoided(p)
                             && pasture.is_none_or(|at| p.bottom_center().distance(at)+4. <= s.pos.distance(at))
                             && best.as_ref().is_none_or(|(old,_,_)| score>*old)
                             && !roofed(w,p)
@@ -384,6 +415,71 @@ pub(super) fn choose(
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn snowy_ledge_takes_the_reversible_switchback_before_another_empty_contour() {
+        use crate::path::{Move,MoveKind};
+        fn step(_: &Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos,kind:MoveKind)->Option<Move> {
+            (safe(w,from) && safe(w,to) && from.y.abs_diff(to.y)<=1
+                && w.block(if to.y < from.y {to.up().up()} else {from.up().up()})
+                    .is_some_and(|b| b.passable() && b.fluid==Fluid::None))
+                .then_some(Move{from,to,kind,cost:1.,sprint:false,breaks:Vec::new(),place:None})
+        }
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut w=GridWorld::flat();
+            let mut s=Sim::new(w.clone(),Vec3::new(0.5,96.,0.5)).snapshot();
+            s.integrated=true;
+            s.food=11;
+            s.health=8.;
+            let at=s.feet();
+            let p=|x,y,z| at.offset(x*dx-z*dz,y,z*dx+x*dz);
+            // O24's eight witnessed treads, rotated. No inferred floor
+            // below the scan. Offer a dry, straight alternate exit.
+            for (x,y,z) in [(0,0,0),(0,0,-1),(0,0,-2),(0,0,-3),(0,-1,-4),
+                (-1,-2,-4),(-1,-3,-5),(-1,-3,-6),(-1,-4,-7)] {
+                w.set(p(x,y,z).down(),"grass_block");
+                w.set(p(x,y,z),"snow[layers=1]");
+            }
+            for i in 1..=10 { w.set(p(0,0,i).down(),"grass_block"); }
+            let choose=|w:&GridWorld| {
+                let mut f=Forage {allow_kitchen:true,..Default::default()};
+                f.record_survey(&s);
+                f.food_miss=Some(s.tick);
+                f.bearing=Some(Vec3::new(-f64::from(dz),0.,f64::from(dx)));
+                f.food_walk(&s,w,16.,true,step).unwrap()
+            };
+            let route=choose(&w);
+            assert_eq!(route.last().unwrap().to,p(-1,-4,-7));
+            assert!(route.iter().all(|m|!m.sprint && m.breaks.is_empty() && m.place.is_none()));
+            for (q,id) in [(p(-1,-3,-4),"lava"),(p(0,1,-4),"stone"),(p(-1,-3,-4),"air")] {
+                let mut bad=w.clone();
+                bad.set(q,id);
+                assert_eq!(choose(&bad).last().unwrap().to,p(0,0,10));
+            }
+        }
+    }
+
+    #[test]
+    fn lower_pasture_requires_current_visible_usable_prey() {
+        let mut w=GridWorld::flat();
+        w.ground=80;
+        let mut s=Sim::new(w.clone(),Vec3::new(0.5,96.,0.5)).snapshot();
+        s.integrated=true;
+        s.food=11;
+        s.health=8.;
+        let f=Forage {allow_kitchen:true,..Default::default()};
+        let rabbit=EntityInfo {id:42,kind:"minecraft:rabbit".into(),uuid:"rabbit-42".into(),
+            width:0.4,height:0.5,alive:true,pos:Vec3::new(36.5,80.,0.5),..Default::default()};
+        s.entities.push(rabbit.clone());
+        assert_eq!(f.lower_pasture(&s,&w),Some(rabbit.pos));
+        let mut blocked=w.clone();
+        for y in 80..=100 { blocked.set(BlockPos::new(16,y,0),"stone"); }
+        assert!(f.lower_pasture(&s,&blocked).is_none());
+        s.entities[0].custom_named=true;
+        assert!(f.lower_pasture(&s,&w).is_none());
+        s.entities[0]=EntityInfo {kind:"minecraft:chicken".into(),height:0.7,..rabbit};
+        assert!(f.lower_pasture(&s,&w).is_none(),"no kitchen for chicken");
+    }
 
     #[test]
     fn hungry_short_walk_leaves_parallel_empty_tracks_even_against_its_bearing() {
