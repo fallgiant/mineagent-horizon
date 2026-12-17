@@ -31,6 +31,8 @@ All three were stopped by the test coordinator and recorded as failures. Trial 2
 
 ## December 17 replay evidence
 
+Two [precharged](results/dec17/canopy_gate6.jsonl) and [linked](results/dec17/canopy_gate7.jsonl) canopy trials on `b4ed85bc2f33` reproduced the floating portal obstruction from trial 28. Both reached the lower ledge after three confirmed cuts without damage, in 18.00 and 17.56 seconds. The precharged case first returned to the Overworld, waited outside the gate and crossed again. Both used supplied terrain and gear.
+
 The [hungry dune replay](results/dec17/dune-v131-hungry-1.jsonl) recovered from hunger 9 to 15 before descending and retrieved a stone pick and table in 2,671 ticks without damage. The separate [bastion bridge replay](results/dec17/bastion_checkpoint7.jsonl) completed the crossing and four verified pickups in 36.77 seconds, including the previously missed potion. Both used `83e04889a35b`. No pearls dropped.
 
 The [linked portal replay](results/dec17/portal_barter9.jsonl) on `83e04889a35b` ran three supplied starts without ingots or nuggets. After crossing and mining, the west and east traders yielded leather and a fire charge in 39.86 and 41.66 seconds respectively. With no trader the agent kept its ingot. These cases check recovery of payment and loot. Neither trade produced pearls.
