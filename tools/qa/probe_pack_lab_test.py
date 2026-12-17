@@ -12,7 +12,9 @@ def example():
     def add(d,legs,free,cobble,cursor):
         rows.append(dict(tick=100+len(rows)*12,pos=[X+d,TOP-d,Z],cursor=cursor,ground=True,
                          hp=20,air=300,wet=False,legs=legs,strategy="deep_lake_probe" if legs else None,
-                         free=free,cobble=cobble,rocks=[int(d>0)]*5))
+                         free=free,cobble=cobble,rocks=[int(d>0)]*5,
+                         cobbleSlots=[[j,64] for j in range(7,13) if cobble==397 or j!=11]+[[13,13]],
+                         emptySlots=list(range(31,36)) if free==5 else [11] if free else []))
     add(0,0,5,397,8)
     for d in range(1,5):
         add(d,1,0,397,9)
@@ -32,7 +34,23 @@ class ProbePack(unittest.TestCase):
         self.assertEqual({k for p,k in lab.cuts() if p[0]<=X+3},set(lab.ROCK))
         self.assertNotIn("waypoints",lab.POLICY)
         rows,page=example()
-        self.assertEqual(lab.verify(rows,"session",page)["endCobble"],333)
+        proof=lab.verify(rows,"session",page)
+        self.assertEqual((proof["discardSlot"],proof["discardCount"],proof["endCobble"]),(11,64,333))
+
+    def test_rejects_misattributed_stack_and_transient_pickup(self):
+        for case in ("other_slot","wrong_request","repicked","occupied"):
+            rows,page=example()
+            if case=="other_slot":
+                rows[5]["emptySlots"]=[10]
+                rows[5]["cobbleSlots"]=[[11 if i==10 else i,n] for i,n in rows[5]["cobbleSlots"]]
+            if case=="wrong_request":
+                page["events"][1]["data"]["slot"]=10
+            if case=="repicked":
+                rows[7].update(cobble=397,free=0,emptySlots=[],cobbleSlots=rows[4]["cobbleSlots"])
+            if case=="occupied":
+                rows[5]["emptySlots"]=[13]
+            with self.subTest(case=case),self.assertRaises(RuntimeError):
+                lab.verify(rows,"session",page)
 
     def test_requires_real_pressure_and_sustained_descent(self):
         rows,page=example()

@@ -99,7 +99,10 @@ def sample(proc,epoch,cancelled,running):
                wet=state["inWater"],air=state["air"],ground=state["onGround"],
                legs=status["deepLakeLegs"] if running else 0,
                strategy=(status.get("lastResult") or {}).get("strategy"),phase=status.get("phase"),
-               cobble=count("cobblestone"),free=36-len(slots),rocks=[count(k) for k in DROPS])
+               cobble=count("cobblestone"),free=36-len(slots),rocks=[count(k) for k in DROPS],
+               cobbleSlots=sorted([i["slot"],i["count"]] for i in items
+                                  if i["item"]=="minecraft:cobblestone"),
+               emptySlots=sorted(set(range(36))-slots))
     emit("sample",**row)
     return row
 
@@ -120,7 +123,9 @@ def verify(rows,epoch,page):
           and drops[0]["data"]["count"]==64 and 9<=drops[0]["data"]["slot"]<36,
           ("Expected one storage-stack discard",drops))
     receipt = drops[0]["id"]
+    slot = drops[0]["data"]["slot"]
     previous = first
+    before = None
     full = released = continued = None
     seen = set()
     for r in rows:
@@ -131,15 +136,26 @@ def verify(rows,epoch,page):
               and 0<=previous["pos"][1]-y<=1 and BANK<=y<=TOP
               and r["strategy"] not in ("leave_stone_stair","shaft_up","cut_return_step"),
               ("Unsafe, interrupted or reversed probe",r))
+        stacks = dict(r["cobbleSlots"])
+        check(len(stacks)==len(r["cobbleSlots"]) and sum(stacks.values())==r["cobble"]
+              and all(0<=j<36 and 1<=n<=64 for j,n in stacks.items())
+              and r["free"]==len(set(r["emptySlots"])) and not set(stacks).intersection(r["emptySlots"]),
+              ("Contradictory slot evidence",r))
         if r["ground"] and y==TOP-(x-X):
             seen.add(y)
         if r["free"]==0 and r["cobble"]==397 and r["legs"]==1 and r["cursor"]<receipt \
                 and len(r["rocks"])==5 and min(r["rocks"])>0:
             full = r["tick"]
+            before = stacks
         if r["cobble"]==333 and r["free"]==1 and r["cursor"]>=receipt and released is None:
             check(full is not None and r["ground"] and r["pos"]==[X+4,TOP-4,Z],
                   "No grounded discard at the full-pack handoff")
+            check(before is not None and before.get(slot)==64 and r["emptySlots"]==[slot]
+                  and stacks=={i:n for i,n in before.items() if i!=slot},
+                  ("Discard did not release the requested slot",slot,before,r))
             released = r["tick"]
+        if released is not None:
+            check(r["free"]==1 and r["cobble"]==333,"Lost spare slot or recovered discard")
         if r["legs"]==2 and r["strategy"]=="deep_lake_probe" and continued is None:
             check(released is not None and r["free"]==1 and r["cobble"]==333,
                   "Resumed without a spare slot")
@@ -148,7 +164,8 @@ def verify(rows,epoch,page):
     check(continued is not None and full<released<=continued<end["tick"]
           and seen==set(range(BANK,TOP+1)) and end["ground"] and end["pos"]==[X+8,BANK,Z]
           and end["free"]==1 and end["cobble"]==333,("No sustained second flight",seen,end))
-    return dict(fullTick=full,discardEvent=receipt,freeTick=released,continuedTick=continued,
+    return dict(fullTick=full,discardEvent=receipt,discardSlot=slot,discardCount=before[slot],
+                freeTick=released,continuedTick=continued,
                 landedTick=end["tick"],endFree=end["free"],endCobble=end["cobble"])
 
 
