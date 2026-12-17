@@ -346,13 +346,33 @@ impl Trail {
         self.retrace(s, w, false)
     }
 
+    // Planning into a sealed branch can exhaust the shared path budget
+    // outside room_leg. Such failures do not set "limited". Two joined,
+    // recent returns also prove the pattern without guessing which search
+    // ran out of time. An unacknowledged target cannot contribute.
+    fn consecutive_returns(&self, s: &Snapshot) -> bool {
+        let mut receipts = self.short_receipts.iter().rev();
+        let Some(&(via, to, at)) = receipts.next() else {
+            return false;
+        };
+        let Some(&(start, prior, then)) = receipts.next() else {
+            return false;
+        };
+        to == s.feet()
+            && via == prior
+            && start != to
+            && at > then
+            && at - then <= 140
+            && s.tick.checked_sub(at).is_some_and(|age| age <= 100)
+    }
+
     // Repeated unsuccessful searches across the same chasm cost a fresh
     // retry at every tread. Bundle at most four contiguous, witnessed flat
     // steps after actually arriving on the last short return. Stop at
     // junctions so a new sight scan still runs there.
     fn short_span(&self, s: &Snapshot, w: &dyn BlockView, end: usize) -> usize {
         let mut from = s.feet();
-        if !self.cut_short
+        if !(self.cut_short || self.consecutive_returns(s))
             || self.retries(s) == 0
             || self.floors.last() != Some(&from)
             || !self
@@ -742,6 +762,7 @@ impl Trail {
             }
             if let Some((tool, args)) = checked_leg(s, w, to, false, |route| {
                 route.moves.len() <= 18
+                    && !runs_into_pack(s, w, route)
                     && (span == 1
                         || i != span
                         || route.moves.len() == span
@@ -759,8 +780,7 @@ impl Trail {
                             })
                     })
             }) {
-                self.last_short =
-                    (nearest && self.cut_short && self.retries(s) > 0).then_some((to, s.tick));
+                self.last_short = (nearest && self.retries(s) > 0).then_some((to, s.tick));
                 self.short_origin = self.last_short.map(|_| f);
                 self.failed = None;
                 self.returning = Some((to, s.tick));
@@ -1733,6 +1753,55 @@ mod tests {
             assert_eq!(next.i("x"), Some(expected), "{case}");
             assert_eq!(next.b("allowBreak"), Some(false));
             assert_eq!(next.b("allowPlace"), Some(false));
+        }
+    }
+
+    #[test]
+    fn repeated_ordinary_exhaustion_batches_only_confirmed_flat_returns() {
+        for case in ["straight", "door", "gap", "old", "blocked", "disjoint"] {
+            let mut trail = Trail::default();
+            let mut s = Snapshot {
+                tick: 1,
+                on_ground: true,
+                ..Default::default()
+            };
+            let mut w = GridWorld::flat();
+            let at = |x| BlockPos::new(x, 64, 0);
+            for x in 0..=10 {
+                w.set(at(x).down(), "stone_bricks");
+                s.pos = at(x).bottom_center();
+                trail.observe(&s, &w);
+            }
+            for x in [9, 8] {
+                trail.exhausted(&s);
+                s.tick += 40;
+                let (_, step) = trail.retrace(&s, &w, true).unwrap();
+                assert_eq!(step.i("x"), Some(x.into()));
+                s.pos = at(x).bottom_center();
+                s.tick += 7;
+                trail.observe(&s, &w);
+            }
+            match case {
+                "door" => w.set(at(6).offset(0, 0, 1), "oak_door"),
+                "gap" => w.set(at(6).down(), "air"),
+                "old" => s.tick += 150,
+                "blocked" => w.set(at(6), "water"),
+                "disjoint" => trail.short_receipts[0].1 = at(2),
+                _ => {}
+            }
+            trail.exhausted(&s);
+            s.tick += 40;
+            let (_, step) = trail.retrace(&s, &w, true).unwrap();
+            let expected = match case {
+                "straight" => 4,
+                "door" => 6,
+                _ => 7,
+            };
+            assert_eq!(step.i("x"), Some(expected), "{case}");
+            assert_eq!(step.b("allowBreak"), Some(false));
+            assert_eq!(step.b("allowPlace"), Some(false));
+            assert_eq!(step.b("allowWater"), Some(false));
+            assert_eq!(trail.floors.last(), Some(&at(8)));
         }
     }
 
