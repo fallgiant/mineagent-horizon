@@ -12,6 +12,7 @@ use std::{
 
 const RADIUS: i32 = 32;
 const LIMIT: usize = 12_000;
+const GLANCE_READS: usize = 192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -31,6 +32,7 @@ impl Purpose {
 // decision only, and treat anything beyond the budget as unknown terrain.
 struct Survey<'a> {
     world: &'a dyn BlockView,
+    limit: usize,
     seen: RefCell<HashMap<BlockPos, Option<BlockInfo>>>,
 }
 impl BlockView for Survey<'_> {
@@ -38,7 +40,7 @@ impl BlockView for Survey<'_> {
         if let Some(b) = self.seen.borrow().get(&p) {
             return b.clone();
         }
-        if self.seen.borrow().len() >= LIMIT {
+        if self.seen.borrow().len() >= self.limit {
             return None;
         }
         let b = self.world.block(p);
@@ -191,9 +193,65 @@ fn checked_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos, rear_row: bool) -> 
 // Walk no more than 32 moves before checking line of sight and terrain again.
 #[derive(Default)]
 pub(super) struct Memory {
+    sightings: VecDeque<Sighting>,
+    glanced: Option<(BlockPos, u64)>,
     last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
     failed: VecDeque<(BlockPos, u64, bool)>,
     mining_frontier: crate::forage::Forage,
+}
+
+// Keep the visible source and the actual dry bank it led to. Never
+// cache a path, a casting decision or a world read across observations.
+#[derive(Clone, Copy)]
+struct Sighting {
+    seed: BlockPos,
+    bank: BlockPos,
+    outward: (i32, i32),
+    tick: u64,
+}
+
+impl Sighting {
+    fn current(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let (a, b) = self.outward;
+        let connected = || {
+            (0..4).any(|i| {
+                let q = self.seed.offset(i * a, 0, i * b);
+                q.offset(a, 1, b) == self.bank
+                    && (0..=i).all(|j| {
+                        let cell = self.seed.offset(j * a, 0, j * b);
+                        source(w, cell, false) && air(w, cell.up())
+                    })
+            })
+        };
+        s.tick.checked_sub(self.tick).is_some_and(|age| age <= 1800)
+            && s.feet().dist_sqr(self.seed) <= 80 * 80
+            && connected()
+            && clean_bank(s, w, self.bank, self.outward).is_some()
+            && visible(s, w, self.seed)
+            && crate::combat::line_of_sight(w, s.eye(), self.bank.center())
+    }
+}
+
+fn eligible_glance(s: &Snapshot) -> bool {
+    s.integrated
+        && safe(s)
+        && s.on_ground
+        && s.food >= 16
+        && s.health >= 16.
+        && s.feet().y >= 48
+        && !s.in_water
+        && !s.gliding
+        && !s.screen_open
+        && s.vehicle.is_none()
+        && s.menu.is_none()
+        && s.damage_taken <= 0.
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s
+            .entities
+            .iter()
+            .any(|e| e.is_player || e.short_kind() == "player")
 }
 
 // Adjacent legs overlap by design. Penalize crossing an older survey or
@@ -350,7 +408,70 @@ impl Speedcast {
         } else {
             Purpose::CoolEdge
         };
-        survey(s, world, &VecDeque::new(), purpose).map(|r| r.1)
+        survey(s, world, &VecDeque::new(), purpose, None).map(|r| r.1)
+    }
+
+    // Passive observations only at non-lake handoffs. At most 160 quick
+    // floor probes per 8 blocks. A hit can spend the remaining read budget
+    // tracing a short connected row and checking both sight lines.
+    pub(crate) fn remember_bank(&mut self, s: &Snapshot, world: &dyn BlockView) {
+        if !eligible_glance(s) {
+            return;
+        }
+        let origin = s.feet();
+        let m = &mut self.survey;
+        if m.glanced
+            .is_some_and(|(p, t)| s.tick >= t && (s.tick - t < 20 || p.dist_sqr(origin) < 64))
+        {
+            return;
+        }
+        m.glanced = Some((origin, s.tick));
+        let w = &Survey {
+            world,
+            limit: GLANCE_READS,
+            seen: RefCell::new(HashMap::new()),
+        };
+        for radius in [4, 8, 12, 16] {
+            for side in (-radius..radius).step_by(4) {
+                for (a, b) in DIR {
+                    for y in [-1, -2] {
+                        let seed = origin.offset(a * radius + b * side, y, b * radius - a * side);
+                        if !source(w, seed, false)
+                            || !air(w, seed.up())
+                            || m.sightings.iter().any(|r| {
+                                s.tick.checked_sub(r.tick).is_some_and(|t| t < 600)
+                                    && r.seed.dist_sqr(seed) <= 16
+                            })
+                        {
+                            continue;
+                        }
+                        for (dx, dz) in DIR {
+                            for step in 1..=4 {
+                                let q = seed.offset(step * dx, 0, step * dz);
+                                if source(w, q, false) && air(w, q.up()) {
+                                    continue;
+                                }
+                                let sight = Sighting {
+                                    seed,
+                                    bank: q.up(),
+                                    outward: (dx, dz),
+                                    tick: s.tick,
+                                };
+                                if sight.current(s, w) {
+                                    m.sightings.retain(|r| r.seed.dist_sqr(seed) > 16);
+                                    if m.sightings.len() >= 3 {
+                                        m.sightings.pop_front();
+                                    }
+                                    m.sightings.push_back(sight);
+                                    return;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
@@ -383,7 +504,13 @@ impl Speedcast {
         } else {
             Purpose::CastFrame
         };
-        let route = survey(s, w, &memory.failed, purpose);
+        let recalled = (!water
+            && !memory.sightings.is_empty()
+            && eligible_glance(s)
+            && crate::progression::deep_meal::reserve(s) >= 8
+            && igniter(s).is_some())
+        .then_some(&memory.sightings);
+        let route = survey(s, w, &memory.failed, purpose, recalled);
         memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
@@ -446,14 +573,25 @@ fn survey(
     world: &dyn BlockView,
     failed: &VecDeque<(BlockPos, u64, bool)>,
     purpose: Purpose,
+    recalled: Option<&VecDeque<Sighting>>,
 ) -> Option<(BlockPos, BlockPos)> {
     let water = purpose == Purpose::FillBucket;
     let w = &Survey {
         world,
+        limit: LIMIT,
         seen: RefCell::new(HashMap::new()),
     };
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
     let mut nearby = leads(s, w, water);
+    // Share the ordinary scan budget, failed-bank exclusions and full dry
+    // route checks. A remembered point can fill gaps between survey rays.
+    if let Some(sights) = recalled {
+        for sight in sights {
+            if !nearby.contains(&sight.seed) && sight.current(s,w) {
+                nearby.insert(0,sight.seed);
+            }
+        }
+    }
     // A single row of shallow sources is useful with a diamond pick.
     // Even/even sampling misses every odd row or column. Interleave a
     // sparse offset lattice at floor height only, without consuming the
@@ -1064,11 +1202,97 @@ mod tests {
     }
 
     #[test]
+    fn passive_bank_glances_are_sparse_bounded_and_ignore_hidden_lava() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        for side in DIR {
+            let mut sim = prep();
+            pond(&mut sim.world, side, 10, "lava");
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let mut world = Count(sim.world, Cell::new(0));
+            let mut policy = Speedcast::default();
+            policy.remember_bank(&s, &world);
+            assert_eq!(policy.survey.sightings.len(), 1, "{side:?}");
+            assert!(world.1.get() <= GLANCE_READS);
+            world.1.set(0);
+            s.tick += 80;
+            policy.remember_bank(&s, &world);
+            assert_eq!(world.1.get(), 0);
+            for i in -4..=4 {
+                for y in 64..68 {
+                    world.0.set(
+                        BlockPos::new(side.0 * 5 + side.1 * i, y, side.1 * 5 - side.0 * i),
+                        "stone",
+                    );
+                }
+            }
+            assert!(!policy.survey.sightings[0].current(&s, &world));
+            let mut hidden = Speedcast::default();
+            hidden.remember_bank(&s, &world);
+            assert!(hidden.survey.sightings.is_empty());
+        }
+    }
+
+    #[test]
+    fn visible_bank_between_ridge_probes_is_rechecked_after_a_food_trip() {
+        let mut sim = prep();
+        sim.give(5, "cooked_beef", 1);
+        // x=13..17 lies between the deeper six-block survey columns.
+        pond(&mut sim.world, (1, 0), 13, "lava");
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.pos.x = 6.5;
+        let mut policy = Speedcast::default();
+        policy.remember_bank(&s, &sim.world);
+        assert_eq!(policy.survey.sightings.len(), 1);
+        let sight = policy.survey.sightings[0];
+        for x in 0..12 {
+            for y in 64..76 - x {
+                for z in -2..=2 {
+                    sim.world.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        s.pos = Vec3::new(0.5, 76., 0.5);
+        s.tick += 80;
+        assert!(sight.current(&s, &sim.world));
+        assert!(approach_bank(&s, &sim.world).is_none());
+        for fault in ["hungry", "no_meal", "expired", "cliff", "cooled"] {
+            let mut test = s.clone();
+            let mut world = sim.world.clone();
+            match fault {
+                "hungry" => test.food = 15,
+                "no_meal" => test.inventory[5] = None,
+                "expired" => test.tick += 1800,
+                "cliff" => world.blocks.retain(|q, _| q.y < 64 || q.x == 0),
+                _ => world.set(sight.seed, "obsidian"),
+            }
+            let mut recall = Speedcast::default();
+            recall.survey.sightings.push_back(sight);
+            assert!(recall.approach_bank(&test, &world).is_none(), "{fault}");
+        }
+        let bank = policy
+            .approach_bank(&s, &sim.world)
+            .expect("validated dry route");
+        assert_eq!(bank.y, 64);
+        assert_eq!(dry_route(&s, &sim.world, bank), Some(bank));
+        s.pos = bank.bottom_center();
+        assert!(hint(&s, &sim.world).is_some());
+    }
+
+    #[test]
     fn downhill_lava_probe_keeps_outer_sweep_and_route_reserve() {
         let mut sim = prep();
         sim.pos.y = 90.;
         let s = sim.snapshot();
-        let world = Survey { world: &sim.world, seen: RefCell::new(HashMap::new()) };
+        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::new(HashMap::new()) };
         assert!(leads(&s, &world, false).is_empty());
         let inner = world.seen.borrow().len();
         assert_eq!(inner, 797 * 9 + 80 * 9);

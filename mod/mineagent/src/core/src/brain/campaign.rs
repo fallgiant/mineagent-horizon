@@ -2722,6 +2722,14 @@ impl Brain {
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout")
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
+        if !seek_lake && !seek_bank && stage.s("goal") == Some("credits")
+            && stage.b("freshWorld") == Some(true) && allow_break && stage.b("allowPlace") != Some(false)
+            && stage.b("speedcast") != Some(false) && s.millis >= c.cast_after && c.survey_lakes(stage)
+            && (food_search || fresh_scout && ids.iter().any(|id| id.ends_with("_log")
+                || matches!(*id, "iron_ore" | "deepslate_iron_ore" | "stone" | "cobblestone")))
+        {
+            c.speedcast.remember_bank(s, w);
+        }
         // A conventional frame still needs ignition after lake scouting
         // expires. Reuse the dry gravel routes without charging or reviving
         // the optional lava survey. Active gravel recycling runs first.
