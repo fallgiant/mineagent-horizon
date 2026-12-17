@@ -2837,6 +2837,19 @@ impl Brain {
             // Leave normal defense in charge if there is no dry exit.
             return None;
         }
+        // A verified last half-step into a live aperture is shorter than
+        // re-entering the silverfish pack. Leave ordinary escapes unchanged
+        // during activation, before the portal actually exists.
+        if matches!(stage.s("goal"), Some("credits" | "dragon"))
+            && c.last.get("next").and_then(|n| n.s("kind")) == Some("enter_end")
+            && self.eating.is_none() && !s.using_item && self.nav_task.is_none()
+            && let Some(p) = [s.feet(), s.feet().down()].into_iter()
+                .find(|&p| crate::endgame::portal_overhang(s, w, p))
+            && let Some(input) = entry_step(s, w, p)
+        {
+            c.evade.stop();
+            return Some(input);
+        }
         // A radius-only escape can meet its target by running farther
         // down a hostile cave. Keep a checked, uphill mine exit instead.
         if c.phase == "exploring" && s.on_ground && !c.awaiting && self.mission.is_none()
@@ -4603,13 +4616,14 @@ fn entry_step(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Controls> 
         || !s.on_ground || s.vehicle.is_some() || !w.block(p).is_some_and(|b| b.id == "end_portal")
     { return None; }
     let feet = s.feet();
+    let overhang = crate::endgame::portal_overhang(s, w, p);
     let rim = if w.block(feet).is_some_and(|b| b.id == "end_portal_frame")
         && s.pos.y - feet.y as f64 >= 0.8 { feet.up() } else { feet };
-    if (rim.x - p.x).abs() + (rim.z - p.z).abs() != 1 || !(0..=1).contains(&(rim.y - p.y))
+    if !overhang && ((rim.x - p.x).abs() + (rim.z - p.z).abs() != 1 || !(0..=1).contains(&(rim.y - p.y))
         || !w.block(rim.down()).is_some_and(|b| b.id == "end_portal_frame"
             || (b.standable() && !b.dangerous && !b.falls && b.fluid == crate::blocks::Fluid::None))
         || !(p.y + 1..=rim.y + 1).all(|y| w.block(BlockPos::new(p.x, y, p.z))
-            .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+            .is_some_and(|b| b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None)))
     { return None; }
     let yaw = crate::geom::yaw_of(p.center().sub(s.pos));
     Some(Controls { active: true, yaw: Some(yaw),
@@ -5996,6 +6010,33 @@ mod tests {
         assert!(!travel.finish(&s, true));
         w.set(s.feet().down(), "minecraft:lava");
         assert!(!travel.prepare(&s, &w, &report, &mut args));
+    }
+
+    #[test]
+    fn grounded_overhang_centers_on_a_live_aperture_even_under_silverfish_pressure() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            let p = s.feet();
+            s.pos = p.bottom_center().add(Vec3::new(0.385 * dx as f64, 0.8125, 0.385 * dz as f64));
+            s.yaw = crate::geom::yaw_of(p.center().sub(s.pos));
+            w.set(p, "end_portal");
+            w.set(p.down(), "lava");
+            w.set(p.offset(dx,0,dz), "end_portal_frame[eye=true]");
+            start(&mut b, &s, &w, goal("dragon").with("freshWorld", true));
+            let c = b.campaign.as_mut().unwrap();
+            c.last = Json::obj().with("next", Json::obj().with("kind", "enter_end"));
+            for i in 1..=3 {
+                s.entities.push(pressure_mob(i, "silverfish", i as f64 + 1., 0.));
+            }
+            let input = b.campaign_escape(&s, &w).unwrap();
+            assert_eq!(input.forward, 1.);
+            assert_eq!(input.yaw, Some(s.yaw));
+            assert!(!input.jump && !input.sprint && !input.sneak);
+            s.yaw += 90.;
+            assert_eq!(entry_step(&s, &w, p).unwrap().forward, 0.);
+            w.set(p, "air");
+            assert!(entry_step(&s, &w, p).is_none());
+        }
     }
 
     #[test]

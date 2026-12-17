@@ -290,9 +290,40 @@ fn portal_walk(s: &Snapshot, w: &dyn BlockView, mut stops: Vec<BlockPos>) -> Opt
     Some((tool, args.with("allowSprint", false)))
 }
 
+// Horizon tests End portal contact between 6/16 and 12/16 above the
+// cell base. A player's centre may already project into the aperture
+// while the outer edge of the hitbox still rests on a 13/16 frame.
+pub(crate) fn portal_overhang(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    let f = s.feet();
+    if !s.on_ground || !s.pos.is_finite() || s.on_fire || s.in_water || s.in_lava
+        || s.vehicle.is_some() || s.gliding || s.screen_open || s.menu.is_some()
+        || f.x != p.x || f.z != p.z || !(0.8..=1.001).contains(&(s.pos.y - p.y as f64))
+        || !w.block(p).is_some_and(|b| b.id == "end_portal")
+        || ![p.up(), p.up().up()].into_iter().all(|q| w.block(q).is_some_and(|b|
+            b.passable() && !b.dangerous && b.fluid == Fluid::None))
+    {
+        return false;
+    }
+    let delta = s.pos.sub(p.center());
+    [(1,0), (-1,0), (0,1), (0,-1)].into_iter().any(|(dx, dz)| {
+        delta.x * dx as f64 + delta.z * dz as f64 >= 0.2 - 1e-6
+            && w.block(p.offset(dx, 0, dz)).is_some_and(|b| b.id == "end_portal_frame")
+    })
+}
+
+fn step_into_end(p: BlockPos) -> Step {
+    ("walk".into(), xyz(p).with("enterEnd", true).with("allowBreak", false).with("allowPlace", false))
+}
+
 fn portal_entry(s: &Snapshot, w: &dyn BlockView, anchor: BlockPos, sight: bool) -> Option<Step> {
     if w.block(anchor)?.id != "end_portal" || (sight && !stronghold_visible(s, w, anchor)) {
         return None;
+    }
+    let under = BlockPos::new(s.feet().x, anchor.y, s.feet().z);
+    if (under.x - anchor.x).abs() <= 2 && (under.z - anchor.z).abs() <= 2
+        && portal_overhang(s, w, under) && (!sight || stronghold_visible(s, w, under))
+    {
+        return Some(step_into_end(under));
     }
     if w.block(s.feet()).is_some_and(|b| b.id == "end_portal") {
         return Some(observe());
@@ -321,13 +352,7 @@ fn portal_entry(s: &Snapshot, w: &dyn BlockView, anchor: BlockPos, sight: bool) 
                         continue;
                     }
                     if q == f {
-                        return Some((
-                            "walk".into(),
-                            xyz(p)
-                                .with("enterEnd", true)
-                                .with("allowBreak", false)
-                                .with("allowPlace", false),
-                        ));
+                        return Some(step_into_end(p));
                     }
                     stops.push(q);
                 }
@@ -7503,6 +7528,47 @@ mod tests {
         assert_eq!(args.i("y"), Some(64));
         w.set(position(enter.get("observedAt").unwrap()).unwrap(), "air");
         assert!(policy.next(&s, &w, &enter).is_none());
+    }
+
+    #[test]
+    fn portal_overlap_above_contact_shape_needs_one_last_inward_step() {
+        let mut s = player("overworld");
+        let p = BlockPos::new(-9, -20, -7);
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut w = GridWorld::flat();
+            w.ground = p.y;
+            let rim = p.offset(dx, 0, dz);
+            w.set(rim, "end_portal_frame[eye=true]");
+            w.set(p, "end_portal");
+            w.set(p.down(), "lava");
+            for h in [0.8125, 1.] {
+                s.pos = p.bottom_center().add(Vec3::new(
+                    0.385 * dx as f64 + 0.286 * dz as f64,
+                    h,
+                    0.385 * dz as f64 - 0.286 * dx as f64,
+                ));
+                let (tool, args) = portal_entry(&s, &w, p, true).unwrap();
+                assert_eq!(tool, "walk");
+                assert_eq!(args.b("enterEnd"), Some(true));
+                assert_eq!(args.i("x"), Some(p.x as i64));
+                assert_eq!(args.i("z"), Some(p.z as i64));
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+            }
+            s.pos.y = p.y as f64 + 0.75;
+            assert_eq!(portal_entry(&s, &w, p, true).unwrap().0, "game.get_state");
+            s.pos.y = p.y as f64 + 0.8125;
+            s.on_ground = false;
+            assert!(!portal_overhang(&s, &w, p));
+            s.on_ground = true;
+            w.set(rim, "air");
+            assert!(!portal_overhang(&s, &w, p));
+            w.set(rim, "end_portal_frame[eye=true]");
+            w.set(p.up().up(), "stone");
+            assert!(!portal_overhang(&s, &w, p));
+            w.set(p, "air");
+            assert!(portal_entry(&s, &w, p, true).is_none());
+        }
     }
 
     #[test]
