@@ -690,7 +690,9 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
         s.absorption = living.absorption(host).unwrap_or(0.0);
         s.gliding = living.is_gliding(host).unwrap_or(false);
         s.blocking = living.is_blocking(host).unwrap_or(false);
-        s.using_item = living.item_use_remaining(host).unwrap_or(0) > 0;
+        // The active hand is available on the client. The remaining-use
+        // timer can be absent even when the shield is actively blocking.
+        s.using_item = living.used_item_hand(host).is_some();
         s.attacker = living.last_attacker(host).map(|e| e.id() as i32);
     }
     s.dead = s.health <= 0.0 || screen.as_deref() == Some("death");
