@@ -2708,6 +2708,23 @@ impl<'a> Survey<'a> {
         }
     }
 
+    // The last armor piece may already be equipped when the furnace
+    // finishes funding the buckets. Keep both in the same table session
+    // even when there is no remaining gear queue to append them to.
+    fn lake_bucket_job(&mut self, buckets: u32, searching: bool) -> Json {
+        let mut step = self.need("bucket", buckets + 1);
+        if searching && self.pinned && self.fast_start && buckets == 0
+            && self.s.count("water_bucket") == 0
+            && self.stock.get("minecraft:iron_ingot").copied().unwrap_or(0) >= self.lake_iron()
+            && workshop::find_recipe(self.s, "bucket").is_some_and(|r|
+                r.id == "minecraft:bucket" && r.ingredients.len() == 3
+                    && r.ingredients.iter().all(|cell| cell == &["minecraft:iron_ingot"]))
+        {
+            workshop::batch_gear(self.s, &mut step, &["bucket", "bucket"]);
+        }
+        step
+    }
+
     // Avoid a diamond detour only when the local bank offers enough sources.
     // Take water opportunistically on the approach, before reaching the lake.
     fn direct_frame(&mut self) -> Option<Json> {
@@ -2734,7 +2751,7 @@ impl<'a> Survey<'a> {
             // through water, or place a workstation there.
             if !s.in_water {
                 if buckets < needed {
-                    return Some(self.need("bucket", buckets + 1));
+                    return Some(self.lake_bucket_job(buckets, searching));
                 }
                 if crate::speedcast::igniter(s).is_none() {
                     return Some(self.lake_ignition());
@@ -2774,7 +2791,7 @@ impl<'a> Survey<'a> {
         }).take(10).count();
         if buckets < needed && (sources >= 10 || s.count("iron_ingot") >= 3
             && (searching || self.near("water").is_some())) {
-            return Some(self.need("bucket", buckets + 1));
+            return Some(self.lake_bucket_job(buckets, searching));
         }
         if searching {
             if crate::speedcast::igniter(s).is_none() {
@@ -4668,6 +4685,18 @@ mod tests {
                     Some(target),
                     "{plan}"
                 );
+                let items = next(&plan).get("arguments").unwrap().get("items");
+                if made == 0 {
+                    let batch = items.and_then(Json::as_array).expect("two funded buckets");
+                    assert_eq!(batch.len(), 2);
+                    assert!(batch.iter().all(|item| item.s("item") == Some("minecraft:bucket")
+                        && item.i("count") == Some(1)));
+                    let checks = next(&plan).get("verify").unwrap().as_array().unwrap();
+                    assert_eq!(checks[0].i("count"), Some(1));
+                    assert_eq!(checks[1].i("count"), Some(2));
+                } else {
+                    assert!(items.is_none(), "{plan}");
+                }
             }
         }
         s.on_ground = false;
