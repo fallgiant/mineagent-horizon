@@ -11,11 +11,76 @@ pub(super) struct Window {
     retry: u64,
 }
 
+// One stationary blaze can hover behind a fortress wall for a full
+// spawn interval. Verify a continuous cross-section of solid cover
+// between its firing height and the player's entire body. A blocked
+// centre ray alone can be a corner, a fence or an unloaded cell.
+fn screened(s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
+    if s.health >= 18.
+        || s.food >= 18
+        || !s.on_ground
+        || s.vel.horizontal_length() >= 0.06
+        || !e.vel.is_finite()
+        || e.vel.horizontal_length() > 0.02
+        || e.vel.y.abs() > 0.08
+        || !(1.5..=2.1).contains(&e.height)
+        || (e.pos.y - s.pos.y).abs() > 0.25
+        || e.eye().y >= s.feet().y as f64 + 2.
+        || e.pos.sub(s.pos).horizontal_length() < 8.
+    {
+        return false;
+    }
+    let f = s.feet();
+    for x_axis in [true, false] {
+        let local = |p: Vec3| if x_axis { (p.x, p.z) } else { (p.z, p.x) };
+        let (a, b) = local(s.pos);
+        let (u, v) = local(e.pos);
+        if (u - a).abs() < 4. {
+            continue;
+        }
+        let sign = if u > a { 1 } else { -1 };
+        for depth in 1..=2 {
+            let wall = (if x_axis { f.x } else { f.z }) + depth * sign;
+            let mid = wall as f64 + 0.5;
+            let mut low = i32::MAX;
+            let mut high = i32::MIN;
+            for edge in [a - 0.32, a + 0.32] {
+                let t = (mid - edge) / (u - edge);
+                let center = b + t * (v - b);
+                low = low.min((center - 0.4).floor() as i32);
+                high = high.max((center + 0.4).floor() as i32);
+            }
+            if high - low <= 3
+                && (low..=high).all(|side| {
+                    let p = if x_axis {
+                        BlockPos::new(wall, f.y, side)
+                    } else {
+                        BlockPos::new(side, f.y, wall)
+                    };
+                    [p, p.up()].into_iter().all(|q| {
+                        w.block(q).is_some_and(|block| {
+                            block.full()
+                                && block.standable()
+                                && !block.falls
+                                && !block.dangerous
+                                && !block.unsafe_floor
+                                && block.fluid == crate::blocks::Fluid::None
+                        })
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Window {
-    // A shooter can remain visible across a lava cut for minutes. Only a
+    // A shooter can remain visible across a lava cut for minutes. In the open only a
     // full burst from the same distant, isolated shooter buys a short gap.
     // Mere absence of fireballs is not a shot timer.
-    fn clear(&mut self, s: &Snapshot) -> bool {
+    fn clear(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
         let mut caster = None;
         let mut blocked = false;
         for e in s
@@ -32,7 +97,7 @@ impl Window {
             }
             match e.short_kind() {
                 "blaze" => {
-                    if d < 15. * 15. || caster.replace(e).is_some() {
+                    if caster.replace(e).is_some() {
                         self.caster = None;
                         return false;
                     }
@@ -52,6 +117,18 @@ impl Window {
         let Some(e) = caster else {
             return !blocked;
         };
+        if e.pos.distance_sqr(s.pos) < 15. * 15. {
+            // No timer or remembered shot carries across a near approach.
+            self.count = 0;
+            return !blocked
+                && !s.offhand_cooldown
+                && s.offhand().is_some_and(|i| {
+                    i.short() == "shield"
+                        && i.count > 0
+                        && i.durability_left().is_none_or(|n| n > 0)
+                })
+                && screened(s, w, e);
+        }
         if blocked {
             for shot in s.entities.iter().filter(|p| {
                 p.alive
@@ -102,7 +179,7 @@ impl Brain {
             *gap = Window::default();
             return;
         }
-        let quiet = gap.clear(s);
+        let quiet = gap.clear(s, w);
         let idle = quiet
             && c.phase == "endgame"
             && !c.awaiting
@@ -267,6 +344,86 @@ mod tests {
         }
         s.entities.truncate(1);
         s.tick = 137;
+    }
+
+    #[test]
+    fn covered_deck_regenerates_and_releases_food_on_changed_exposure() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for case in [
+                "complete", "open", "low", "corner", "approach", "rise", "closer", "second",
+                "shot", "shield", "hostile",
+            ] {
+                let (mut b, mut s, mut w) = waiting("fortress");
+                let cell = |side| s.feet().offset(dx - side * dz, 0, dz + side * dx);
+                for side in 0..=3 {
+                    w.set(cell(side), "nether_gold_ore");
+                    w.set(cell(side).up(), "nether_gold_ore");
+                }
+                let edge = cell(2);
+                let forward = Vec3::new(dx as f64, 0., dz as f64);
+                let lateral = Vec3::new(-dz as f64, 0., dx as f64);
+                s.entities.push(EntityInfo {
+                    id: 41,
+                    alive: true,
+                    hostile: true,
+                    kind: "minecraft:blaze".into(),
+                    pos: s.pos.add(forward.scale(5.1)).add(lateral.scale(7.35)),
+                    height: 1.8,
+                    ..Default::default()
+                });
+                b.campaign_tick(&s, &w);
+                assert_eq!(b.eating, Some((s.millis, 17, Some(3))), "{case}");
+                s.tick += 1;
+                s.selected = 3;
+                s.using_item = true;
+                match case {
+                    "complete" => {
+                        s.food = 20;
+                        s.tick += 32;
+                    }
+                    "open" => w.set(edge, "air"),
+                    "low" => w.set(edge.up(), "air"),
+                    "corner" => w.set(edge.up(), "nether_brick_fence"),
+                    "approach" => s.entities[0].vel = forward.scale(-0.08),
+                    "rise" => s.entities[0].pos.y += 1.,
+                    "closer" => s.entities[0].pos = s.pos.add(forward.scale(6.)),
+                    "second" => {
+                        let mut other = s.entities[0].clone();
+                        other.id = 42;
+                        s.entities.push(other);
+                    }
+                    "shot" => s.entities.push(EntityInfo {
+                        id: 92,
+                        alive: true,
+                        kind: "minecraft:small_fireball".into(),
+                        pos: s.pos.add(forward),
+                        ..Default::default()
+                    }),
+                    "shield" => s.inventory[OFFHAND] = None,
+                    "hostile" => s.entities.push(EntityInfo {
+                        id: 93,
+                        alive: true,
+                        hostile: true,
+                        kind: "minecraft:wither_skeleton".into(),
+                        pos: s.pos.add(lateral.scale(4.)),
+                        ..Default::default()
+                    }),
+                    _ => unreachable!(),
+                }
+                if case == "complete" {
+                    b.tick(&s, &w);
+                } else {
+                    b.campaign_tick(&s, &w);
+                }
+                assert!(b.eating.is_none(), "{case}");
+                let kind = if case == "complete" {
+                    "ate"
+                } else {
+                    "nether_meal_interrupted"
+                };
+                assert!(b.events.events.iter().any(|e| e.kind == kind), "{case}");
+            }
+        }
     }
 
     #[test]
