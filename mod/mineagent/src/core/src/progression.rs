@@ -2192,7 +2192,7 @@ impl<'a> Survey<'a> {
         if !(timber || next.s("tool")==Some("furnace.smelt")
             && next.get("arguments")?.s("input")==Some("minecraft:raw_iron"))
             || !self.fast_start || !self.survey_lakes || self.tier!=2 || !s.integrated
-            || s.feet().y>=48 || s.feet().y<12 || !s.on_ground || s.in_water || s.in_lava
+            || s.feet().y>=48 || s.feet().y<12 || s.in_water || s.in_lava
             || s.on_fire || s.screen_open || s.menu.is_some() || s.vehicle.is_some() || s.using_item
             || s.health<18. || s.food<18 || self.prepared_food()<TRAVEL_MINIMUM
             || s.count("iron_chestplate")==0 || s.count("shield")>0 || s.count("stone_axe")==0
@@ -2206,12 +2206,23 @@ impl<'a> Survey<'a> {
         if s.count("raw_iron")>=due {
             // The carried ore already funds the kit. Avoid an unfuelled
             // furnace job that would burn the last replacement handles.
-            return (!timber && s.count("coal")+s.count("charcoal")==0)
+            return (s.on_ground && !timber && s.count("coal")+s.count("charcoal")==0)
                 .then(|| self.gather(LOGS,"log"));
         }
         let uses: u32 = s.inventory.iter().take(36).flatten()
             .filter(|it| it.count>0 && pick_tier(it.short())>=2)
             .map(|it| it.durability_left().unwrap_or(0).saturating_sub(3)).sum();
+        let climb=3 * 64i32.abs_diff(s.feet().y) + 36;
+        if uses<=climb && s.count("stick")<2 && self.count("planks")<2 {
+            // The first few steps up reduce the estimated return cost. Tell
+            // the campaign why we chose timber so that crossing that budget
+            // boundary cannot immediately dispatch us back down the stair.
+            return timber.then(|| next.clone().with("returnForHandles", true)
+                .with("reason", "Restock handles before committing the remaining pick to another iron seam."));
+        }
+        // Marking an existing timber request is safe during a stair
+        // landing. New mining and workshop jobs still require dry footing.
+        if !s.on_ground { return None; }
         if uses <= 12 {
             // Craft only from the current inventory, once per successful
             // replacement. A refused station yields to the ordinary return.
@@ -2224,8 +2235,6 @@ impl<'a> Survey<'a> {
             let step = self.craft("stone_pickaxe",true);
             return (step.s("kind")==Some("craft")).then(||step.with("tripPick",true));
         }
-        let climb=3 * 64i32.abs_diff(s.feet().y) + 36;
-        if uses<=climb && s.count("stick")<2 && self.count("planks")<2 { return None; }
         Some(self.need("raw_iron",due).with("reason",
             "Carry iron for the shield, buckets and ignition before climbing for boards."))
     }
@@ -6137,6 +6146,38 @@ mod tests {
         s.food=20;
         s.inventory[3]=Some(Item::new("oak_log",6));
         assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("scout"));
+    }
+
+    #[test]
+    fn short_iron_pick_budget_marks_the_wood_return_across_stair_heights() {
+        let mut s=snapshot(&[("stone_pickaxe",1),("stone_axe",1),("cooked_mutton",2),
+            ("crafting_table",1),("furnace",1),("iron_chestplate",1),("jungle_planks",1),
+            ("cobblestone",70),("wooden_pickaxe",1),("iron_ingot",6)]);
+        s.integrated=true;
+        s.block_reach=4.5;
+        let pick=s.inventory[0].as_mut().unwrap();
+        pick.damage=pick.max_damage-119;
+        let a=mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut w=GridWorld::flat();
+        w.ground=36;
+        s.pos.y=36.;
+        let lower=go(&s,&w,a.clone());
+        assert_eq!(next(&lower).b("returnForHandles"),Some(true),"{lower}");
+        assert_eq!(next(&lower).get("lookFor"),Some(&Json::from(LOGS.to_vec())));
+        s.on_ground=false;
+        let landing=go(&s,&w,a.clone());
+        assert_eq!(next(&landing).b("returnForHandles"),Some(true),"{landing}");
+        assert_eq!(next(&landing).s("tool"),None);
+        s.on_ground=true;
+        w.ground=38;
+        s.pos.y=38.;
+        let higher=go(&s,&w,a.clone().with("returnForHandles",true));
+        assert_eq!(next(&higher).get("lookFor"),Some(&Json::from(LOGS.to_vec())),"{higher}");
+        // A fresh, unrelated request at the higher landing can still mine.
+        let fresh=go(&s,&w,a);
+        assert_eq!(next(&fresh).get("lookFor").and_then(Json::as_array).and_then(|v|v.first())
+            .and_then(Json::as_str),Some("iron_ore"),"{fresh}");
     }
 
     #[test]
