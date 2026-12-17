@@ -119,13 +119,24 @@ def verify(turn,case,rows,lit,changes,events):
           and len(changes)==1 and changes[0]["event"]=="dimension"
           and changes[0]["from"]==stair.OVER and changes[0]["to"]==stair.NETHER
           and len(end["pos"])==3 and all(type(v) is int for v in end["pos"]), "No physical transit")
-    check([e["id"] for e in events]==list(range(first["cursor"]+1,end["cursor"]+1))
-          and sum(e["type"]=="campaign_started" for e in events)==1
-          and all(e["type"] not in ("block_mined","player_died","world_left","disconnected",
-                                     "campaign_ended","player_hurt","damage_taken","stopped")
-                  and not (e["type"]=="mission_step_started" and e["data"].get("tool") in
-                           ("baritone.mine","crafting.craft","furnace.smelt")) for e in events),
-          "Lost history, interruption or resource diversion")
+    ids=[e["id"] for e in events]
+    check(ids==list(range(first["cursor"]+1,end["cursor"]+1)),
+          ("Lost native history",first["cursor"],end["cursor"],ids))
+    starts=[e["id"] for e in events if e["type"]=="campaign_started"]
+    check(len(starts)==1,("Campaign start count",starts))
+    # campaign_tick detaches the active campaign, stops stale movement and
+    # clicks on dimension change, then resumes the same campaign. Require
+    # that exact reset between the last Overworld sample and proven arrival.
+    stops=[(e["id"],e["data"].get("reason")) for e in events if e["type"]=="stopped"]
+    check(len(stops)==1 and stops[0][1]=="dimension_changed"
+          and starts[0]<=rows[-2]["cursor"]<stops[0][0]<=end["cursor"],
+          ("Missing dimension reset or unexpected interruption",stops,rows[-2]["cursor"],end["cursor"]))
+    for e in events:
+        check(e["type"] not in ("block_mined","player_died","world_left","disconnected",
+                                "campaign_ended","player_hurt","damage_taken")
+              and not (e["type"]=="mission_step_started" and e["data"].get("tool") in
+                       ("baritone.mine","crafting.craft","furnace.smelt")),
+              ("Interruption or resource diversion",e["id"],e["type"],e.get("data",{}).get("tool")))
     builds = [e for e in events if e["type"]=="builder_ended"]
     check(len(builds)==1,"Expected one repair")
     patches = clicks(builds[0]["data"],turn,case)
@@ -166,6 +177,10 @@ def trial(proc,epoch,cancelled,turn,case):
     else:
         raise RuntimeError("No Nether arrival before deadline")
     page=mq.call("agent.wait",after=first["cursor"],all=True,limit=128)
+    emit("history",start=first["cursor"],lastOverworld=rows[-2]["cursor"],arrival=rows[-1]["cursor"],
+         transitions=changes,pageCursor=page["cursor"],truncated=page["truncated"],
+         records=[dict(id=e["id"],type=e["type"],reason=(e.get("data") or {}).get("reason"),
+                       tool=(e.get("data") or {}).get("tool")) for e in page["events"]])
     check(page["epoch"]==epoch and page["truncated"] is False and page["cursor"]>=rows[-1]["cursor"],
           "Missing native repair history")
     check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")

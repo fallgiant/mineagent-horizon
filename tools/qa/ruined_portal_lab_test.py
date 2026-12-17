@@ -8,7 +8,7 @@ def evidence(turn=0,case="base"):
     start=dict(pos=list(lab.ORIGIN),hp=20,flint_and_steel=1,screen="playing",
                dim=lab.stair.OVER,tick=10,cursor=1,obsidian=len(gaps))
     rows=[start,dict(start,tick=55,cursor=3,obsidian=0),
-          dict(start,tick=160,cursor=3,obsidian=0,dim=lab.stair.NETHER,pos=[1,52,0])]
+          dict(start,tick=160,cursor=4,obsidian=0,dim=lab.stair.NETHER,pos=[1,52,0])]
     lit=dict(lab.stair.gate(lab.chamber(turn,case,True,True)),tick=55,cursor=3)
     changes=[dict(event="dimension",tick=152,**{"from":lab.stair.OVER,"to":lab.stair.NETHER})]
     cells=[]
@@ -22,7 +22,8 @@ def evidence(turn=0,case="base"):
                         clickedFrom=lab.ORIGIN,clickedTick=15+len(cells),beforeCount=len(gaps)-len(cells))
         cells.append(cell)
     builder=dict(tool="baritone.build",finished=True,completed=True,cells=cells)
-    events=[dict(id=2,type="campaign_started"),dict(id=3,type="builder_ended",data=builder)]
+    events=[dict(id=2,type="campaign_started"),dict(id=3,type="builder_ended",data=builder),
+            dict(id=4,type="stopped",data=dict(reason="dimension_changed"))]
     return turn,case,rows,lit,changes,events
 
 
@@ -35,12 +36,29 @@ class Repairs(unittest.TestCase):
                 self.assertIsNone(lab.stair.gate(lab.chamber(turn,case)))
                 self.assertIsNone(lab.stair.gate(lab.chamber(turn,case,True)))
 
+    def test_only_dimension_reset_at_transit(self):
+        for reason in ("death","cancelled","world_left",None):
+            args=evidence()
+            args[-1][-1]["data"]["reason"]=reason
+            with self.assertRaisesRegex(RuntimeError,"unexpected interruption"):
+                lab.verify(*args)
+        args=evidence()
+        args[2].insert(-1,dict(args[2][1],cursor=4,tick=88))
+        with self.assertRaisesRegex(RuntimeError,"dimension reset"):
+            lab.verify(*args)
+        for kind in ("stopped","campaign_started","mission_step_started","campaign_ended","block_mined"):
+            args=evidence()
+            args[2][-1]["cursor"]=5
+            args[-1].append(dict(id=5,type=kind,data=dict(reason="dimension_changed",tool="baritone.mine")))
+            with self.subTest(kind=kind),self.assertRaises(RuntimeError):
+                lab.verify(*args)
+
     def test_bad_click(self):
         for key,val in dict(clickedSupport=[0,0,0],clickedFace=[0,-1,0],clickedTick=16,
                             clickedFrom=[0,0,0],beforeCount=3,verified=False,breakConfirmed=True,
                             placementConfirmed=False,original="minecraft:obsidian").items():
             args=evidence()
-            args[-1][-1]["data"]["cells"][0][key]=val
+            args[-1][-2]["data"]["cells"][0][key]=val
             with self.subTest(key=key),self.assertRaises(RuntimeError):
                 lab.verify(*args)
 
@@ -50,7 +68,7 @@ class Repairs(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify(*args)
         args=evidence()
-        args[-1][-1]["data"]["cells"].append(dict(block="minecraft:cobblestone"))
+        args[-1][-2]["data"]["cells"].append(dict(block="minecraft:cobblestone"))
         with self.assertRaises(RuntimeError):
             lab.verify(*args)
 
