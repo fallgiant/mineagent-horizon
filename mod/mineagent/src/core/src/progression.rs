@@ -3107,6 +3107,25 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         next = step;
         stage = "end_beds";
     }
+    // Raw chicken needs cooking. Keep a nearby flock available through the
+    // first furnace handoff, but never preempt gathering edible food or a
+    // verified meal. Two handoffs cover a short approach and an engagement.
+    if fresh_miner && stage == "food" && survey.fast_start && survey.can_cast
+        && args.b("creditsRun") == Some(true) && (1..=2).contains(&s.count("chicken"))
+        && (next.get("arguments").and_then(|a| a.s("item")) == Some("minecraft:furnace")
+            || next.get("lookFor").or_else(|| next.get("arguments")?.get("blocks"))
+                .and_then(Json::as_array).is_some_and(|ids| ids.iter().any(|id|
+                    id.as_str().is_some_and(|id| matches!(short(id), "stone" | "cobblestone" | "deepslate" | "cobbled_deepslate")))))
+        && events.events.iter().rev().take_while(|e|
+            !matches!(e.kind.as_str(), "world_joined" | "world_left") && s.millis.saturating_sub(e.at_ms) < 60_000)
+            .filter(|e| e.kind == "mission_ended" && e.data.get("next")
+                .is_some_and(|n| n.i("batchChicken") == Some(i64::from(s.count("chicken")))))
+            .take(2).count() < 2
+        && crate::forage::batch_chicken(s,world).is_some()
+    {
+        next = advice("forage", "Collect a nearby adult chicken before the first furnace trip.", &[])
+            .with("batchChicken", s.count("chicken"));
+    }
     if goal == "dragon" && dim == "overworld"
         && (next.s("kind") == Some("locate") || next.s("kind") == Some("scout")
             && (next.b("seekLake") == Some(true) || !matches!(stage, "food" | "armor" | "iron" | "tools")
@@ -4454,6 +4473,41 @@ mod tests {
         assert_eq!(go(&s, &w, mining("dragon")).s("stage"), Some("iron"));
         s.inventory[0].as_mut().unwrap().damage = 130;
         assert_eq!(go(&s, &w, a).s("stage"), Some("tools"));
+    }
+
+    #[test]
+    fn first_furnace_batches_nearby_chickens_then_cooks_the_verified_load() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("crafting_table",1),("stone_axe",1),
+            ("birch_log",4),("birch_planks",1),("stick",2),("chicken",1),("cobblestone",8)]);
+        s.integrated = true;
+        s.recipes = vec![recipe("birch_planks",4,&["birch_log"],1,1),
+            recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        s.entities.push(EntityInfo { id:7, kind:"minecraft:chicken".into(), uuid:"bird".into(),
+            width:0.4, height:0.7, health:Some(4.), alive:true, pos:Vec3::new(9.5,64.,0.5),
+            ..Default::default() });
+        let w = GridWorld::flat();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut events = EventStore::new("batch".into());
+        for _ in 0..2 {
+            let r = plan(&s,&w,&events,&a);
+            assert_eq!(next(&r).i("batchChicken"),Some(1),"{r}");
+            events.push("mission_ended",0,Json::obj().with("next",next(&r).clone()));
+        }
+        let r = plan(&s,&w,&events,&a);
+        assert_eq!(next(&r).get("arguments").and_then(|a| a.s("item")),Some("minecraft:furnace"),"{r}");
+        s.inventory[6] = Some(Item::new("chicken",2));
+        assert_eq!(next(&plan(&s,&w,&events,&a)).i("batchChicken"),Some(2));
+        s.inventory[6] = Some(Item::new("chicken",3));
+        assert!(next(&go(&s,&w,a.clone())).get("batchChicken").is_none());
+        s.inventory[7] = Some(Item::new("furnace",1));
+        let r = go(&s,&w,a.clone());
+        assert_eq!(next(&r).b("mealBoards"),Some(true),"{r}");
+        s.inventory[4] = Some(Item::new("birch_planks",5));
+        let r = go(&s,&w,a);
+        let job = next(&r).get("arguments").unwrap();
+        assert_eq!(job.s("input"),Some("minecraft:chicken"),"{r}");
+        assert_eq!(job.i("count"),Some(3),"{r}");
     }
 
     #[test]

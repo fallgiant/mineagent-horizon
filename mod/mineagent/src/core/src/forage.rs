@@ -24,6 +24,7 @@ type CoveragePenalty = fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockP
 #[derive(Default)]
 pub struct Forage {
     fleece_tried: Vec<String>,
+    chicken_trip: Option<(u64, u32, bool)>,
     source: Option<Source>,
     banks: banks::Memory,
     timber: trees::Memory,
@@ -380,6 +381,48 @@ fn hunt<'a>(s: &'a Snapshot, w: &dyn BlockView, can_cook: bool, prefer_wool: boo
     None
 }
 
+// Finish a small first cook without committing to another distant herd.
+// Recheck the adult, approach and available fuel after every pickup.
+pub(crate) fn batch_chicken<'a>(s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
+    let raw = s.count("chicken");
+    if !(1..=2).contains(&raw) || !s.integrated || !s.in_world || s.dead || s.creative
+        || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        || s.food < 18 || s.health < 18. || !s.health.is_finite() || !s.pos.is_finite()
+        || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.gliding || s.vehicle.is_some()
+        || s.screen_open || s.menu.is_some() || s.using_item || s.hurt_time != 0 || s.damage_taken > 0.
+        || s.count("furnace") > 0 || s.count("crafting_table")==0 || s.feet().y < 48
+        || s.inventory.iter().take(36).filter(|i| i.is_none()).count() < 4
+        || !s.inventory.iter().take(36).flatten().any(|i|
+            matches!(i.short(), "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
+                && i.count > 0 && i.durability_left().is_some_and(|n| n >= 16))
+        || s.inventory.iter().take(36).flatten().any(|i|
+            i.count > 0 && i.short() != "chicken" && inventory::food_value(&i.id).is_some())
+        || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
+            || e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos)<144.))
+        || !safe(w,s.feet())
+    { return None; }
+    let fuel = workshop::choose_fuel(s, "minecraft:chicken", raw+1)?;
+    let available = s.count(&fuel).saturating_sub(if fuel=="minecraft:stick" {2} else {0});
+    if available * workshop::burn_ticks(&fuel)? < (raw+1)*200 {
+        // kitchen_prep can turn one spare log into four planks before
+        // placing the furnace. Never budget the final log or a missing recipe.
+        if !s.inventory.iter().take(36).flatten().any(|it| it.count>=2
+            && it.short().strip_suffix("_log").is_some_and(|wood| {
+                let boards = format!("minecraft:{wood}_planks");
+                workshop::burn_ticks(&boards)==Some(300)
+                    && workshop::find_recipe(s,&boards).is_some_and(|r| r.fits_2x2()
+                        && r.result_count==4 && r.ingredients.len()==1
+                        && r.ingredients[0].contains(&it.id))
+            })) { return None; }
+    }
+    hunt_candidates(s,w,0.0..=12.,true).into_iter()
+        .filter(|(_,_,drop)| *drop=="chicken").take(3)
+        .map(|(e,_,_)| e)
+        .find(|e| line_of_sight(w,s.eye(),e.eye()) && approach(s,w,e.pos))
+}
+
 // The campaign enables this only during fresh solo provisioning. Keep
 // both the approach and the pickup on a continuous, level, visible shelf.
 pub(crate) const EMERGENCY_MEAL: &str = "mineagent:emergency_meal:";
@@ -495,6 +538,18 @@ impl Forage {
             }))
     }
 
+    fn next_chicken<'a>(&self, s: &'a Snapshot, w: &dyn BlockView) -> Option<&'a EntityInfo> {
+        if !self.allow_kitchen { return None; }
+        let e = batch_chicken(s,w)?;
+        // Permit one approach and one engagement per observed raw count.
+        // A fleeing bird or failed pickup must yield to furnace preparation.
+        if let Some((tick,n,engaged)) = self.chicken_trip
+            && n==s.count("chicken") && s.tick.checked_sub(tick).is_some_and(|age| age<1200)
+            && (engaged || e.pos.distance(s.pos)>5.)
+        { return None; }
+        Some(e)
+    }
+
     pub(crate) fn hunt_available(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
         if s.health <= 6. {
             return self.emergency_meal(s, w).is_some();
@@ -514,7 +569,7 @@ impl Forage {
             return true;
         }
         let kitchen = self.can_cook_chicken(s);
-        if hunt(s, w, kitchen, false).is_some() {
+        if self.next_chicken(s,w).is_some() || hunt(s, w, kitchen, false).is_some() {
             return true;
         }
         // A herd can enter the entity feed and disappear again during a
@@ -1237,6 +1292,10 @@ impl Forage {
         if let Some(action) = self.collect(s, w) {
             return Some(action);
         }
+        if let Some(animal) = self.next_chicken(s,w) {
+            self.chicken_trip = Some((s.tick,s.count("chicken"),animal.pos.distance(s.pos)<=5.));
+            return Some(self.hunt_order(s,animal,"chicken",6));
+        }
         if s.on_ground
             && safe(w, s.feet())
             && let Some(action) = cook(s)
@@ -1309,20 +1368,24 @@ impl Forage {
             }
             return detour;
         };
+        Some(self.hunt_order(s,animal,drop,18))
+    }
+
+    fn hunt_order(&mut self, s:&Snapshot, animal:&EntityInfo, drop:&'static str, seconds:i32) -> Action {
         if animal.pos.distance(s.pos) > 5. {
-            return Some(walk(animal.pos.block(), 3.));
+            return walk(animal.pos.block(), 3.);
         }
         self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
-        Some((
+        (
             "combat.start_entity".into(),
             Json::obj()
                 .with("uuid", animal.uuid.as_str())
                 .with("continuous", false)
                 .with("allowAerial", false)
-                .with("seconds", 18)
+                .with("seconds", seconds)
                 .with("mode", "legit")
                 .with("style", "sword"),
-        ))
+        )
     }
 }
 
@@ -1891,6 +1954,46 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "furnace.smelt");
         s.inventory[0] = None;
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
+    }
+
+    #[test]
+    fn first_flock_uses_one_short_approach_and_engagement_per_pickup() {
+        let (mut s,mut w) = fixture();
+        s.integrated = true;
+        s.food = 20;
+        for (i,(id,n)) in [("stone_pickaxe",1),("crafting_table",1),("birch_planks",2),
+            ("chicken",1)].into_iter().enumerate() {
+            s.inventory[i] = Some(Item::new(id,n));
+        }
+        s.entities.push(EntityInfo { height:0.7, width:0.4, ..entity("chicken",9,9) });
+        let mut f = Forage::default();
+        assert!(f.next_chicken(&s,&w).is_none());
+        f.allow_kitchen = true;
+        assert!(f.hunt_available(&s,&w));
+        assert_eq!(f.next(&s,&w).unwrap().0,"baritone.goto");
+        assert!(f.next_chicken(&s,&w).is_none());
+        s.pos.x += 6.;
+        let attack = f.next(&s,&w).unwrap();
+        assert_eq!(attack.0,"combat.start_entity");
+        assert_eq!(attack.1.i("seconds"),Some(6));
+        assert!(f.next_chicken(&s,&w).is_none());
+        s.inventory[3] = Some(Item::new("chicken",2));
+        s.entities[0].uuid = "second".into();
+        assert!(f.next_chicken(&s,&w).is_some());
+        s.inventory[2] = Some(Item::new("birch_planks",1));
+        assert!(batch_chicken(&s,&w).is_none());
+        s.inventory[2] = Some(Item::new("birch_planks",2));
+        s.food = 17;
+        assert!(batch_chicken(&s,&w).is_none());
+        s.food = 20;
+        s.entities[0].height = 0.35;
+        assert!(batch_chicken(&s,&w).is_none());
+        s.entities[0].height = 0.7;
+        s.entities.push(EntityInfo { hostile:true, ..entity("zombie",10,12) });
+        assert!(batch_chicken(&s,&w).is_none());
+        s.entities.pop();
+        w.set(s.feet().offset(1,-1,0),"lava");
+        assert!(batch_chicken(&s,&w).is_none());
     }
 
     #[test]
