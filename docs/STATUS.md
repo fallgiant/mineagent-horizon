@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-e20bf12b11b6` with bridge SHA-256 `ffa3b86c7451f10b825d7b16bbca6bfdca46c73095622cc2a093afc216ab1253`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-67f851dc467a` with bridge SHA-256 `fc5f2eeb6d883eee98880cf0feb3128096718ee4cf6e936b12885314b0229e03`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,15 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `67f851dc467a`, the [compact edge cast](compact-edge.md) passed in all four orientations on a supplied 4 × 6 flat lake. Timings start at the campaign handoff with an equipped player. Every crossing required an intact aperture, 20 health, one recovered water bucket and one empty bucket. These trials do not measure time spent finding or gathering supplies.
+
+| Turn | Ignition (s) | Nether entry (s) | Peak scaffold | Lake cobble generated |
+| --- | ---: | ---: | ---: | ---: |
+| [0°](results/dec17/edge_cast5.jsonl) | 49.139 | 54.261 | 13 | 4 |
+| [90°](results/dec17/edge_cast6.jsonl) | 51.018 | 56.256 | 13 | 5 |
+| [180°](results/dec17/edge_cast7.jsonl) | 48.625 | 54.137 | 13 | 0 |
+| [270°](results/dec17/edge_cast8.jsonl) | 51.840 | 56.982 | 13 | 0 |
 
 The first fresh trial in this batch stopped at step 156 after more than three minutes in a gravel pit with ten obsidian and flint and steel. The [supplied replay](results/dec17/portal_pit2.jsonl) on `25100dc72528` reproduced the local terrain and inventory, with a centered start, normalized foliage and mob spawning off. It escaped in 1.55 seconds, lit a new frame in 10.296 seconds and entered the Nether in 16.133 seconds. The original run remains a failed attempt.
 
