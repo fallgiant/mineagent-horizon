@@ -117,6 +117,11 @@ class Arrival(BastionVariant):
 def run(version, cases, gold, seconds, require_eye, cancelled):
     check(mq.INSTANCE == LAB and cases and all(c in CASES for c in cases)
           and 1 <= gold <= 32 and 15 <= seconds <= 600, "Invalid supplied trial")
+    run_cases(version, cases, gold, seconds, require_eye, cancelled, Arrival)
+
+
+def run_cases(version, cases, gold, seconds, require_eye, cancelled, trial_type):
+    check(mq.INSTANCE == LAB and cases and 15 <= seconds <= 600, "Invalid supplied trial")
     course.private_display()
     folder = course.build(version)
     check((course.RESOURCES/"horizon-resources.json").is_file(), "Missing pinned resources")
@@ -141,7 +146,7 @@ def run(version, cases, gold, seconds, require_eye, cancelled):
                 for case in cases:
                     check(not cancelled(), "Interrupted")
                     report("checkpoint", case=case, gold=gold, seconds=seconds, version=version)
-                    trial = Arrival(epoch, case, gold, proc, cancelled)
+                    trial = trial_type(epoch, case, gold, proc, cancelled)
                     trial.run(seconds)
                     guard(proc, LAB, epoch)
                     scores.append(trial.metrics)
