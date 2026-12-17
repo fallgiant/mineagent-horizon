@@ -37,7 +37,14 @@ struct Session {
     prepare_until: u64,
     moves: u8,
     spent: u8,
+    limit: u8,
     offer: Option<Offer>,
+}
+
+fn solo(s: &Snapshot) -> bool {
+    s.integrated
+        && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
 }
 
 struct Offer {
@@ -120,13 +127,11 @@ pub(crate) fn protected(s: &Snapshot) -> bool {
 }
 
 fn room(s: &Snapshot) -> bool {
-    MAIN.map(|i| match s.item(i) {
-        None => 16,
-        Some(it) if it.short() == PEARL => 16u32.saturating_sub(it.count),
-        _ => 0,
-    })
-    .sum::<u32>()
-        >= 4
+    // A partial pearl stack cannot accept boots, potions or other rolls.
+    // A single remaining main-hand ingot frees its slot on acceptance.
+    MAIN.into_iter().any(|i| s.item(i).is_none())
+        || (s.count(GOLD) == 1
+            && s.held().is_some_and(|it| it.short() == GOLD && it.count == 1))
 }
 
 // Keep a grounded retreat lane. Refuse blind corners, edge cells and adjacent
@@ -482,12 +487,20 @@ impl Barter {
                 prepare_until: s.tick + 120,
                 moves: 0,
                 spent: 0,
+                // A full set of eyes often takes more than 32 offers. Only an
+                // explicit large solo goal can keep the same merchant longer.
+                limit: if matches!(plan.i("required"), Some(12..=16)) && solo(s) {
+                    128
+                } else {
+                    32
+                },
                 offer: None,
             }
         };
         if s.count(PEARL) >= session.required
             || s.tick < session.started
-            || s.tick - session.started > 6400
+            || s.tick - session.started > u64::from(session.limit) * 200
+            || session.limit > 32 && !solo(s)
             || s.pos.distance(session.origin) > 10.
         {
             return None;
@@ -571,8 +584,13 @@ impl Session {
             self.offer = None;
             self.prepare_until = s.tick + 80;
             self.moves = 0;
+            if gold > 0 && !room(s) {
+                // Give the campaign a single maintenance window between
+                // verified receipts. Revalidate inventory before any payment.
+                return Some(("game.get_state".into(), Json::obj().with("barterPack", true)));
+            }
         }
-        if self.spent >= 32
+        if self.spent >= self.limit
             || gold == 0
             || !room(s)
             || s.tick >= self.prepare_until
@@ -768,6 +786,68 @@ mod tests {
             }
             assert!(b.next(&s, &w, &p).is_none());
             assert!(b.last_market.is_none());
+        }
+    }
+
+    #[test]
+    fn a_partial_pearl_stack_does_not_cover_an_unpredictable_reward() {
+        let (mut s, w, plan) = scene();
+        for i in 1..36 {
+            s.inventory[i] = Some(Item::new("stone", 64));
+        }
+        s.inventory[1] = Some(Item::new(PEARL, 1));
+        assert!(Barter::default().next(&s, &w, &plan).is_none());
+        s.inventory[0] = Some(Item::new(GOLD, 1));
+        assert_eq!(Barter::default().next(&s, &w, &plan).unwrap().0, "player.interact_crosshair");
+        s.selected = 1;
+        assert!(!room(&s));
+        s.inventory[35] = None;
+        assert!(room(&s));
+    }
+
+    #[test]
+    fn packing_window_opens_once_only_after_a_confirmed_pickup() {
+        let (mut s, w, plan) = scene();
+        for i in 1..35 {
+            s.inventory[i] = Some(Item::new("stone", 64));
+        }
+        let mut b = Barter::default();
+        assert_eq!(b.next(&s, &w, &plan).unwrap().0, "player.interact_crosshair");
+        s.inventory[0] = Some(Item::new(GOLD, 2));
+        s.tick += 2;
+        assert_eq!(b.next(&s, &w, &plan).unwrap().1.b("barterPack"), None);
+        s.tick += 130;
+        s.inventory[35] = Some(Item::new("potion", 1));
+        assert_eq!(b.next(&s, &w, &plan).unwrap().1.b("barterPack"), Some(true));
+        assert!(b.next(&s, &w, &plan).is_none());
+    }
+
+    #[test]
+    fn long_runs_still_require_a_receipt_before_each_new_offer() {
+        for mode in ["large", "small", "remote", "unspecified", "join", "satisfied"] {
+            let (mut s,w,mut plan)=scene();
+            s.integrated=mode!="remote";
+            plan.set("required",12);
+            if mode=="small" { plan.set("required", 4); }
+            if mode=="unspecified" { plan=Json::Null; }
+            for slot in 0..3 { s.inventory[slot]=Some(Item::new(GOLD,64)); }
+            let mut b=Barter::default();
+            let mut step=b.next(&s,&w,&plan);
+            let limit=match mode {"large"=>128, "join"|"satisfied"=>50, _=>32};
+            for n in 1..=limit {
+                assert_eq!(step.unwrap().0,"player.interact_crosshair","{mode} {n}");
+                s.tick+=2;
+                let slot=(n-1)/64;
+                if n%64==0 { s.inventory[slot]=None; s.selected+=1; }
+                else { s.inventory[slot].as_mut().unwrap().count-=1; }
+                assert_eq!(b.next(&s,&w,&Json::Null).unwrap().0,"game.get_state");
+                s.tick+=135;
+                s.inventory[3+slot]=Some(Item::new("quartz", ((n-1)%64+1) as u32));
+                if n==limit && mode=="join" {s.players.push(("guest".into(),"visitor".into()));}
+                if n==limit && mode=="satisfied" {s.inventory[6]=Some(Item::new(PEARL,12));}
+                step=b.next(&s,&w,&Json::Null);
+            }
+            assert!(step.is_none() && !b.active(),"{mode}");
         }
     }
 
