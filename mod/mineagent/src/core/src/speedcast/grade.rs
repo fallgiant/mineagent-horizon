@@ -252,6 +252,12 @@ mod tests {
                 sim.world.set(p(x, z).down(), "lava");
             }
         }
+        // The long sides can now fund a clean perpendicular cast via
+        // wider donor lanes. Obstruct their rear strips, leaving the
+        // actual walking shores and all intended grade cells untouched.
+        for x in [-3, 4] {
+            sim.world.set(p(x, 4), "stone");
+        }
         for (i, (id, n)) in [
             ("cobblestone", 12),
             ("dirt", 2),
@@ -283,6 +289,20 @@ mod tests {
         h.with("freshWorld", true)
             .with("allowPlace", true)
             .with("allowBreak", true)
+    }
+
+    #[test]
+    fn open_perpendicular_bank_preempts_unnecessary_grading() {
+        for (a, b) in DIR {
+            let (s, mut w, _) = rim((a, b));
+            assert!(edge::hint(&s, &w).is_none());
+            for x in [-3, 4] {
+                w.set(BlockPos::new(x * b + 4 * a, 64, 4 * b - x * a), "air");
+            }
+            let h = hint_with_break(&s, &w, true).unwrap();
+            assert_eq!(h.b("compactEdge"), Some(true));
+            assert!(h.get("gradeRear").is_none());
+        }
     }
 
     #[test]
