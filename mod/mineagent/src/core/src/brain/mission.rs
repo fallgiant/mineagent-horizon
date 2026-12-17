@@ -585,6 +585,13 @@ impl Brain {
         {
             m.next_check = 0;
         }
+        if m.phase == "settling_iron" && (s.on_ground || s.in_water || s.in_lava || s.on_fire
+            || s.hurt_time > 0 || s.damage_taken > 0. || s.fall_distance > 4.
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.))
+        {
+            m.next_check = 0;
+        }
         if s.millis < m.next_check {
             return None;
         }
@@ -994,9 +1001,12 @@ impl Brain {
             if !s.on_ground && m.next.b("settleIron") == Some(true) && m.phase != "settling_iron" {
                 // No movement, job or stale scout while landing. Replan
                 // once, then allow the ordinary fallback even if airborne.
+                // Armor has no fallback action in flight. Allow the
+                // short drop to finish, waking on first grounded tick.
+                let wait = if m.next.s("kind") == Some("settle") { 500 } else { 50 };
                 m.phase = "settling_iron";
                 m.next = Json::Null;
-                m.next_check = s.millis.saturating_add(50);
+                m.next_check = s.millis.saturating_add(wait);
                 return None;
             }
             let Some(tool) = m.next.s("tool") else {
@@ -1938,6 +1948,43 @@ mod tests {
         sim.entities[0].is_player = true;
         sim.world.blocks.clear();
         assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn optional_armor_landing_wakes_early_and_rechecks_real_supplies() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 28., 0.5));
+        sim.world.ground = 28;
+        for (slot,id,n) in [(0,"iron_pickaxe",1), (1,"water_bucket",1), (2,"flint_and_steel",1),
+            (3,"crafting_table",1), (4,"stone_axe",1), (5,"cooked_porkchop",2), (6,"cobblestone",64),
+            (7,"furnace",1), (8,"oak_planks",2), (9,"stone_pickaxe",1), (10,"bucket",1),
+            (11,"birch_planks",1), (12,"stick",2), (13,"leaf_litter",2), (14,"raw_iron",5),
+            (36,"iron_boots",1), (37,"iron_leggings",1), (38,"iron_chestplate",1), (40,"shield",1)]
+        {
+            sim.give(slot,id,n);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.on_ground = false;
+        s.block_reach = 4.5;
+        let mut b = Brain::new("trial", "epoch".into());
+        let a = Json::obj().with("goal","dragon").with("pinnedGather",true)
+            .with("allowBreak",true).with("allowPlace",true).with("freshWorld",true)
+            .with("fastStart",true).with("surveyLakes",false).with("creditsRun",true);
+        b.mission_start(&a,&s,&sim.world);
+        for _ in 0..3 {
+            b.mission_tick(&s,&sim.world);
+            assert_eq!(b.mission_status().s("phase"),Some("settling_iron"));
+            assert!(b.nav_task.is_none() && b.jobs.running().is_none());
+            s.tick += 1;
+            s.millis += 50;
+        }
+        s.on_ground = true;
+        b.mission_tick(&s,&sim.world);
+        let result = b.mission_status();
+        assert_eq!(result.s("phase"),Some("needs_assistance"),"{result}");
+        assert_eq!(result.get("next").unwrap().get("lookFor").unwrap().as_array().unwrap()[0].as_str(),
+            Some("diamond_ore"),"{result}");
+        assert!(b.jobs.running().is_none());
     }
 
     #[test]

@@ -3179,7 +3179,7 @@ impl<'a> Survey<'a> {
         self.fast_credits && !self.survey_lakes && self.tier >= 3
             && s.health >= 16. && s.food >= 15
             && !s.in_lava && !s.on_fire && !s.gliding && s.vehicle.is_none()
-            && !s.in_water && s.on_ground && !s.using_item && s.damage_taken == 0. && s.hurt_time == 0
+            && !s.in_water && !s.using_item && s.damage_taken == 0. && s.hurt_time == 0
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) < 144.)
             && [(38,6),(37,5)].into_iter().all(|(slot,points)| s.item(slot).is_some_and(|it|
@@ -3310,6 +3310,13 @@ impl<'a> Survey<'a> {
             && missing.iter().all(|id| matches!(*id, "iron_helmet" | "iron_boots"))
             && self.deep_armor_equipped();
         if optional_armor && self.prepared_food() >= TRAVEL_MINIMUM {
+            // Losing contact with a stair is not a loss of armor. The
+            // ordinary recipe path may otherwise burn the remaining fuel
+            // on half a helmet. Do not authorize any optional work in air.
+            if !s.on_ground {
+                return Some(("armor", advice("settle", "Recheck optional armor after landing.", &[])
+                    .with("settleIron", true)));
+            }
             if s.food == 15 { return Some(("food", self.provision())); }
             // Four ready ingots buy boots even if a helmet is first in
             // recipe order. Never consume the last handles for a partial
@@ -6681,6 +6688,33 @@ mod tests {
         w.set(p,"air");
         s.on_fire = true;
         assert_eq!(step(&s,&w,a).s("kind"), Some("escape"));
+    }
+
+    #[test]
+    fn short_stair_landing_does_not_force_a_partial_helmet_load() {
+        let (mut s, mut w, a) = deep_armor_kit();
+        w.ground = 28;
+        s.pos.y = 28.;
+        s.inventory[36] = Some(Item::new("iron_boots", 1));
+        for (slot, id, count) in [(8,"oak_planks",2), (11,"birch_planks",1),
+            (12,"stick",2), (13,"leaf_litter",2), (14,"raw_iron",5)]
+        {
+            s.inventory[slot] = Some(Item::new(id,count));
+        }
+        s.on_ground = false;
+        let air = go(&s,&w,a.clone());
+        assert_eq!(next(&air).b("settleIron"),Some(true),"{air}");
+        assert!(next(&air).s("tool").is_none());
+        s.on_fire = true;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("escape"));
+        s.on_fire = false;
+        s.on_ground = true;
+        let dry = go(&s,&w,a.clone());
+        assert_eq!(dry.s("stage"),Some("eyes"),"{dry}");
+        s.inventory[15] = Some(Item::new("coal",1));
+        let funded = go(&s,&w,a);
+        assert_eq!(next(&funded).s("tool"),Some("furnace.smelt"),"{funded}");
+        assert_eq!(next(&funded).get("arguments").unwrap().i("count"),Some(5));
     }
 
     #[test]
