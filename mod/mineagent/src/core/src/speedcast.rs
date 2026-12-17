@@ -464,6 +464,21 @@ impl Speedcast {
         igniter(s).is_some_and(|id| id == "flint_and_steel" || self.charge.is_none())
     }
 
+    // campaign_plan is idle while Goto or combat owns the controls. Latch
+    // a threat on the observation tick so a bank trip cannot carry lava
+    // toward it or quietly miss the interruption if combat clears it.
+    pub(crate) fn interrupt_walk(&mut self, s: &Snapshot) -> bool {
+        let Some(r) = self.run.as_ref() else { return false };
+        if !fit_to_cast(s) || safe(s) || self.charge.is_some() || !r.can_hold(s) {
+            return false;
+        }
+        if self.suspended.is_none() {
+            self.suspended = Some(s.tick);
+            self.interruptions += 1;
+        }
+        true
+    }
+
     pub(crate) fn mould_report(&self) -> Json {
         self.run.as_ref().map_or(Json::Null, |r| Json::obj()
             .with("confirmed", r.index)
@@ -613,12 +628,7 @@ impl Speedcast {
         let danger = !safe(s);
         if danger || interrupted.is_some() {
             let since = interrupted.unwrap_or(s.tick);
-            if s.tick.checked_sub(since)? > 20 * 15 || s.food <= 10 || s.in_water
-                || s.vehicle.is_some() || s.feet().dist_sqr(r.site.base) > 16 * 16
-                || self.charge.is_some() || r.pending.is_some() || r.water.is_some()
-                || r.index == 0 || r.index >= CAST.len()
-                || s.count("water_bucket") == 0 || s.count("bucket") + s.count("lava_bucket") == 0
-            {
+            if s.tick.checked_sub(since)? > 20 * 15 || self.charge.is_some() || !r.can_hold(s) {
                 return None;
             }
             if danger || !s.on_ground || s.hurt_time > 0 || s.using_item || s.screen_open || s.menu.is_some() {
@@ -706,6 +716,14 @@ fn prepare_collection(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<St
     None
 }
 impl Run {
+    fn can_hold(&self, s: &Snapshot) -> bool {
+        s.food > 10 && !s.in_water && s.vehicle.is_none()
+            && s.feet().dist_sqr(self.site.base) <= 16 * 16
+            && self.pending.is_none() && self.water.is_none()
+            && (1..CAST.len()).contains(&self.index)
+            && s.count("water_bucket") > 0 && s.count("bucket") + s.count("lava_bucket") > 0
+    }
+
     fn collect(&mut self, s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
         if s.count("bucket") == 0 {
             return None;
@@ -1049,6 +1067,41 @@ mod tests {
         assert_eq!(policy.mould_report().b("suspended"), Some(true));
         sim.tick = 120;
         (sim, policy, site)
+    }
+
+    #[test]
+    fn interruption_is_recorded_mid_walk_before_combat_owns_the_next_tick() {
+        let (mut sim, mut policy, site) = interrupted_mould();
+        sim.pos = site.bank.bottom_center();
+        let mut s = sim.snapshot();
+        assert_eq!(policy.resume(&s, &sim.world).unwrap().0, "baritone.goto");
+        assert!(!policy.interrupt_walk(&s));
+        s.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:zombie".into(),
+            alive: true,
+            hostile: true,
+            pos: s.pos.add(Vec3::new(0., 0., 5.)),
+            ..Default::default()
+        });
+        for t in 121..132 {
+            s.tick = t;
+            assert!(policy.interrupt_walk(&s));
+            assert_eq!(policy.suspended, Some(121));
+            assert_eq!(policy.mould_report().i("interruptions"), Some(2));
+        }
+        assert_eq!(policy.resume(&s, &sim.world).unwrap(), pause());
+        s.entities.clear();
+        s.tick += 1;
+        assert_eq!(policy.resume(&s, &sim.world).unwrap(), walk(site.p(2, 2, -2)));
+        assert!(policy.suspended.is_none());
+        assert_eq!(policy.mould_report().i("confirmed"), Some(7));
+        s.entities.push(crate::snapshot::EntityInfo {
+            kind: "minecraft:zombie".into(), alive: true, hostile: true,
+            pos: s.pos.add(Vec3::new(0., 0., 5.)), ..Default::default()
+        });
+        policy.run.as_mut().unwrap().pending = Some((site.base, s.tick, 1));
+        assert!(!policy.interrupt_walk(&s));
+        assert!(policy.suspended.is_none());
     }
 
     #[test]

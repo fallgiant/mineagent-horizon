@@ -1115,6 +1115,15 @@ impl Brain {
             c.phase = "replanning";
             c.next = s.millis + 250;
         }
+        // Interrupt only the current mould walk. Ordinary combat, evasion
+        // and meal controls retain priority over the resumed cast.
+        if c.phase == "speedcasting" && c.last.s("action") == Some("baritone.goto")
+            && matches!(self.nav_task, Some(NavTask::Goto)) && c.speedcast.interrupt_walk(s)
+        {
+            self.nav.stop();
+            self.nav_task = None;
+            c.next = s.millis;
+        }
         // Aiming at a portal's upper cell can trigger repeated jumps. Stop
         // approaching as soon as the feet intersect the aperture.
         if c.phase == "endgame" && s.in_world && matches!(self.nav_task, Some(NavTask::Goto))
