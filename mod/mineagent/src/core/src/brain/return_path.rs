@@ -4,6 +4,7 @@ use crate::blocks::{BlockView, Fluid};
 use crate::geom::BlockPos;
 use crate::path::{Move, MoveKind, cost};
 use crate::snapshot::Snapshot;
+use crate::progression::deep_meal::{BANK_Y, FLIGHT, LONG_GALLERY};
 use std::collections::{BTreeSet, VecDeque};
 
 pub(super) const CAPACITY: usize = 128;
@@ -235,18 +236,57 @@ impl ReturnPath {
         self.footprint.contains(&p)
     }
 
+    // The new cuts must not evict any of the original mine exit. Revalidate
+    // the complete observed spine, including the two treads over the mouth
+    // after a diamond pocket rejoin. Never splice across a gap or side job.
+    pub(super) fn gallery_spine(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        origin: BlockPos,
+        remaining: usize,
+    ) -> bool {
+        if self.trail.back() != Some(&s.feet())
+            || self.dimension != s.dimension
+            || self.tick > s.tick
+            || self.surface_mouth.is_some()
+            || !safe(s, w, s.feet())
+        {
+            return false;
+        }
+        let mut from = s.feet();
+        let mut found = false;
+        for (index, &to) in self.trail.iter().rev().enumerate().skip(1) {
+            if index + remaining >= CAPACITY || to.y < from.y {
+                return false;
+            }
+            let Some(kind) = reverse_kind(from, to) else {
+                return false;
+            };
+            if dry_step(s, w, from, to, kind).is_none() {
+                return false;
+            }
+            if found && to.y >= origin.y + 2 {
+                return true;
+            }
+            found |= to == origin;
+            from = to;
+        }
+        false
+    }
+
     // Only the return phase may look for a new connection. Recording
     // never links observations separated by a job, tick gap or detour.
     pub(super) fn route(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
         if !grounded(s) || s.screen_open || s.menu.is_some() || s.tick < self.tick
             || s.dimension != self.dimension || !safe(s, w, s.feet()) { return None; }
         let start = s.feet();
-        if let Some(moves) = replay(s, w, &self.trail, start, LEG) {
+        if let Some(moves) = stair_replay(s, w, &self.trail, start) {
             return Some(moves);
         }
         if self.last_ground.is_some() { return None; }
         for trail in self.stairs.iter().rev() {
-            if let Some(moves) = replay(s,w,trail,start,LEG) { return Some(moves); }
+            if let Some(moves) = stair_replay(s,w,trail,start) { return Some(moves); }
         }
 
         // After a downhill evasion climb the verified steps before
@@ -344,6 +384,31 @@ impl ReturnPath {
         }
         None
     }
+}
+
+// The ordinary return leg must end higher than it starts. Extend it
+// *only* to cross a witnessed, contiguous bank-level floor to its stair.
+// An interruption cannot turn a partial or level reversal into an exit.
+fn stair_replay(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    trail: &VecDeque<BlockPos>,
+    start: BlockPos,
+) -> Option<Vec<Move>> {
+    let mut limit = LEG;
+    if start.y == BANK_Y
+        && let Some(i) = trail.iter().rposition(|&p| p == start)
+    {
+        let flat = trail.range(..i).rev().take_while(|p| p.y == BANK_Y).count();
+        if flat < i
+            && flat >= LEG
+            && flat <= (LONG_GALLERY as usize * FLIGHT as usize)
+            && trail.get(i - flat - 1).is_some_and(|p| p.y == BANK_Y + 1)
+        {
+            limit = flat + FLIGHT as usize;
+        }
+    }
+    replay(s, w, trail, start, limit)
 }
 
 fn replay(s:&Snapshot,w:&dyn BlockView,trail:&VecDeque<BlockPos>,start:BlockPos,limit:usize)->Option<Vec<Move>> {

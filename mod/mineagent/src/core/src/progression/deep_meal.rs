@@ -7,6 +7,17 @@ pub(crate) const FLIGHT: i32 = 4;
 // Keep the entire flat part within a reverse trail leg (24), with room
 // for a rising step. A horizontal dead end must retain a route up.
 pub(crate) const FLAT_LEGS: u32 = 5;
+// Beyond the ordinary survey, fund every remaining cut before starting
+// another flight. The caller must independently prove a dry stair return.
+pub(crate) const LONG_GALLERY: u32 = 12;
+
+pub(crate) fn gallery_ready(s: &Snapshot, flat: u32) -> bool {
+    (FLAT_LEGS..LONG_GALLERY).contains(&flat)
+        && s.feet().y == BANK_Y
+        && reserve(s) >= 12
+        && s.inventory.iter().take(36).filter(|i| i.is_none()).count() >= 2
+        && equipped_with_return(s, FLAT_LEGS, 2 * FLIGHT as u32 * (LONG_GALLERY - flat))
+}
 
 fn prepared(id: &str) -> bool {
     matches!(

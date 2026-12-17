@@ -570,6 +570,7 @@ impl Probe {
             .with("origin", origin.arr())
             .with("tick", tick)
             .with("decision", self.decision)
+            .with("galleryLegs", self.flat)
             .with("stairReturn", self.returned_to_stair)
             .with("relocations", self.relocations)
             .with("freshSurveys", self.fresh_banks.len())
@@ -887,7 +888,22 @@ impl Probe {
                 .div_ceil(FLIGHT as u32)
                 .max(12)
         };
-        let denied = if self.legs >= limit + FLAT_LEGS || self.flat >= FLAT_LEGS {
+        let extend = self.flat >= FLAT_LEGS
+            && !surface
+            && !self.shaft
+            && self.end == Some(start)
+            && stage.get("lakeSearchLegs").is_none()
+            && self
+                .columns
+                .first()
+                .is_some_and(|p| p.y <= 0 && p.y > BANK_Y)
+            && deep_meal::gallery_ready(s, self.flat);
+        let budget = if extend {
+            deep_meal::LONG_GALLERY
+        } else {
+            FLAT_LEGS
+        };
+        let denied = if self.legs >= limit + budget || self.flat >= budget {
             "leg_budget"
         } else if w.min_y() > BANK_Y - 2 {
             "world_floor"
@@ -899,7 +915,7 @@ impl Probe {
             "damage"
         } else if !s.on_ground || s.using_item || s.screen_open || s.menu.is_some() {
             "busy"
-        } else if !deep_meal::equipped(s, self.flat) {
+        } else if !extend && !deep_meal::equipped(s, self.flat) {
             if s.count("water_bucket") == 0 {
                 "no_water"
             } else if s.count("obsidian") == 0 && s.inventory.iter().take(36).all(Option::is_some) {
@@ -939,6 +955,12 @@ impl Probe {
         self.rejoining = false;
         if !opening {
             self.decision = "no_return";
+            if extend {
+                let remaining = (deep_meal::LONG_GALLERY - self.flat) as usize * FLIGHT as usize;
+                if !trail.gallery_spine(s, w, self.columns[0], remaining) {
+                    return None;
+                }
+            }
             let exit = trail
                 .route(s, w)
                 .or_else(|| super::return_path::branch_ascent(s, w, &[]));
@@ -985,7 +1007,7 @@ impl Probe {
             .columns
             .windows(2)
             .last()
-            .filter(|pair| (surface || self.shaft) && pair[1] == start)
+            .filter(|pair| (surface || self.shaft || self.flat > 0) && pair[1] == start)
             .and_then(|pair| {
                 AXES.iter()
                     .position(|&(x, z)| pair[0].x + x == start.x && pair[0].z + z == start.z)
@@ -1867,7 +1889,9 @@ mod tests {
     #[test]
     fn deep_probe_finishes_at_the_bank_horizon_with_a_dry_way_out() {
         for level in [-12, -6, 4] {
-            let (mut s, mut w, mut trail, stage) = mine_at(level);
+            let (mut s, mut w, mut trail, mut stage) = mine_at(level);
+            // An explicit survey cap always keeps the ordinary budget.
+            stage.set("lakeSearchLegs", 50);
             let mut probe = Probe::default();
             let mut visited = vec![s.feet()];
             let mut cuts = 0;
@@ -1894,6 +1918,110 @@ mod tests {
             assert_eq!(probe.flat, FLAT_LEGS);
             assert_eq!(cuts, (level - BANK_Y) * 3 + 20 * 2);
             assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn recovered_pocket_surveys_straight_and_replays_every_tread_back_to_the_exit() {
+        use crate::snapshot::Item;
+        for (axis, (dx, dz)) in AXES.into_iter().enumerate() {
+            let (mut s, _, _, stage) = mine_at(-6);
+            let mut w = GridWorld::flat();
+            let mut trail = ReturnPath::default();
+            let mut probe = Probe::default();
+            let base = s.feet();
+            let mid = base.offset(-dx, 1, -dz);
+            let top = mid.offset(-dx, 1, -dz);
+            // Reproduce a two-step cut returning to a diamond pocket, not
+            // an assumed portal to the surface or a fabricated trail.
+            for q in [base, mid, top] {
+                for y in 0..=2 {
+                    w.set(q.offset(0, y, 0), "air");
+                }
+                s.tick += 40;
+                s.pos = q.bottom_center();
+                if q != top {
+                    assert!(probe.leg(&s, &w, &stage, &trail, axis as u32).is_none());
+                }
+            }
+            let down = probe.leg(&s, &w, &stage, &trail, axis as u32).unwrap();
+            assert!(probe.returned_to_stair);
+            trail.observe(&s, &w, true);
+            for m in down {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert_eq!(s.feet(), base);
+            // Keep only the carried cooked mutton and three free slots.
+            s.inventory[2] = Some(Item::new("cooked_mutton", 2));
+            for slot in 3..33 {
+                s.inventory[slot] = Some(Item::new("cobblestone", 64));
+            }
+            assert_eq!(deep_meal::reserve(&s), 12);
+            let mut expected = vec![top, mid, base];
+            let mut bank = None;
+            for n in 0..24 {
+                // Campaign re-evaluation between legs can leave recording
+                // off briefly at the same observed position.
+                trail.observe(&s, &w, false);
+                if n == 12 {
+                    bank = Some(s.feet());
+                }
+                if n == 17 {
+                    assert_eq!(probe.flat, FLAT_LEGS);
+                    for reason in ["rations", "wear", "storage", "wet", "cap"] {
+                        let mut denied = probe.clone();
+                        let mut poor = s.clone();
+                        let mut world = w.clone();
+                        let mut args = stage.clone();
+                        match reason {
+                            "rations" => poor.inventory[2].as_mut().unwrap().count = 1,
+                            "wear" => poor.inventory[0].as_mut().unwrap().damage = 1450,
+                            "storage" => {
+                                for slot in 33..35 {
+                                    poor.inventory[slot] = Some(Item::new("dirt", 1));
+                                }
+                            }
+                            "wet" => world.set(mid, "water"),
+                            _ => args.set("lakeSearchLegs", 30),
+                        }
+                        assert!(
+                            denied.leg(&poor, &world, &args, &trail, 0).is_none(),
+                            "{reason}"
+                        );
+                    }
+                }
+                let heading = if n <= 12 { axis as u32 } else { n % 4 };
+                let moves = probe
+                    .leg(&s, &w, &stage, &trail, heading)
+                    .unwrap_or_else(|| panic!("leg {n} failed: {}", probe.decision));
+                trail.observe(&s, &w, true);
+                assert_eq!(moves.len(), 4);
+                for m in moves {
+                    if n >= 12 {
+                        assert_eq!(m.to, m.from.offset(dx, 0, dz));
+                    }
+                    s.inventory[0].as_mut().unwrap().damage += m.breaks.len() as u32;
+                    land(&mut s, &mut w, &mut trail, &m);
+                    expected.push(m.to);
+                }
+            }
+            assert_eq!(probe.flat, deep_meal::LONG_GALLERY);
+            assert_eq!(s.feet(), bank.unwrap().offset(48 * dx, 0, 48 * dz));
+            assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+            // The 48th landing still has a complete observed return.
+            let mut flooded = w.clone();
+            flooded.set(bank.unwrap(), "water");
+            assert!(trail.route(&s, &flooded).is_none());
+            while s.feet() != top {
+                let back = trail.route(&s, &w).unwrap();
+                assert!(back.len() <= 52 && back.last().unwrap().to.y > s.feet().y);
+                for m in back {
+                    assert!(m.breaks.is_empty() && m.place.is_none());
+                    assert_eq!(expected.pop(), Some(m.from));
+                    land(&mut s, &mut w, &mut trail, &m);
+                }
+            }
+            assert_eq!(expected, vec![top]);
         }
     }
 
