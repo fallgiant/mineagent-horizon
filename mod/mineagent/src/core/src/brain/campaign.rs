@@ -1669,6 +1669,7 @@ impl Brain {
                         Some((tool, args))
                     } else if forage || before_mining {
                         c.forage.next(s, w)
+                            .or_else(|| c.endgame.food_return(s, w, &stage))
                     } else if next.s("kind") == Some("cast_obsidian") {
                         let step = c.casting.start(s, w, &next);
                         // The last walking tick can carry us across a block
@@ -1782,7 +1783,9 @@ impl Brain {
                             c.portal_memory.building(&args);
                         }
                         c.last.set("action", t);
-                        if args.b("breathEscape") == Some(true) {
+                        if args.b("foodReturn") == Some(true) {
+                            c.last.set("strategy", "return_for_food");
+                        } else if args.b("breathEscape") == Some(true) {
                             c.last.set("strategy", "breath_escape");
                         } else if args.b("perchApproach") == Some(true) {
                             c.last.set("strategy", "perch_approach");
@@ -1802,6 +1805,7 @@ impl Brain {
                                 self.nav.segment_complete = true;
                                 c.last.set("oceanCut", true);
                             } else if (forage || before_mining) && t == "baritone.goto"
+                                && args.b("foodReturn") != Some(true)
                                 && let Some(p) = c.detour.prepare(s, w, &mut self.nav)
                             {
                                 c.last.set("detour", p.arr());
