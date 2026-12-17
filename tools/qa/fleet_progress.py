@@ -5,6 +5,8 @@ Seconds are relative to spawn or resume_start, through the last observation
 of play. OPEN means no terminal evidence, not that a process is alive. Item
 times are first observations (possibly inherited in a resume). A plateau is
 a span of samples with unchanged step count; travel can still be productive.
+Short routes report the longest observed repeat of a 3–12 block segment
+with no inventory, goal or step change. This is diagnostic only.
 Only an exact managed single-world audit can earn verified-win. This report
 never evaluates a streak. Paths, identities, seeds and arbitrary log text
 are deliberately excluded from both output formats.
@@ -82,6 +84,78 @@ def verified(directory, digest):
         return False
 
 
+class ShortRoutes:
+    """Recognize A→B→A→B→A from observed feet, never planned waypoints.
+
+    Keep just 16 distinct recent cells and at most 120 candidate pairs.
+    Intermediate samples may deviate one diagonal block from the segment.
+    A wide detour or a change of objective starts a new observation.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.points = {}
+        self.pairs = {}
+        self.key = self.last = None
+
+    @staticmethod
+    def near(a, b, p):
+        delta = tuple(y-x for x, y in zip(a, b))
+        offset = tuple(y-x for x, y in zip(a, p))
+        length2 = sum(v*v for v in delta)
+        along = min(length2, max(0, sum(v*w for v, w in zip(delta, offset))))
+        return sum((v*length2 - w*along)**2 for v, w in zip(offset, delta)) <= 2*length2**2
+
+    def observe(self, r, dt, goal, stock, report):
+        pos = r.get("position")
+        if (r.get("phase") not in {"exploring", "mission", "retrying", "foraging"}
+                or goal.get("kind") not in ("scout", "forage")
+                or not isinstance(pos, list) or len(pos) != 3
+                or any(type(v) is not int for v in pos) or not isinstance(r.get("inventory"), dict)
+                or type(r.get("steps")) is not int or type(r.get("attempts")) is not int):
+            self.reset()
+            return
+        p = tuple(pos)
+        attempts = report["attempts"]
+        key = (r.get("dimension"), r["steps"], r.get("respawns"), report["stage"],
+               goal["kind"], goal.get("lookFor"), stock)
+        # Typical movement samples are 1–3 seconds apart. Do not bridge
+        # unobserved gaps, even when the same island reappears afterward.
+        if self.key != key or dt - self.last[0] > 15 or attempts < self.last[1]:
+            self.points.clear()
+            self.pairs.clear()
+        self.key, self.last = key, (dt, attempts)
+        if self.points and next(reversed(self.points)) == p:
+            return
+        self.points.pop(p, None)
+        if len(self.points) >= 16:
+            del self.points[next(iter(self.points))]
+        self.points[p] = self.last
+        for a, b in list(self.pairs):
+            if a not in self.points or b not in self.points or not self.near(a, b, p):
+                del self.pairs[a, b]
+                continue
+            start, base, legs, previous = self.pairs[a, b]
+            if p not in (a, b) or previous == p:
+                continue
+            legs += 1
+            self.pairs[a, b] = start, base, legs, p
+            if legs < 4 or legs % 2 or attempts - base < 4 or dt <= start:
+                continue
+            duration = round(dt-start, 2)
+            if duration > (report.get("shortRoute") or {}).get("seconds", 0):
+                report["shortRoute"] = dict(seconds=duration, roundTrips=legs//2,
+                    blocks=round(sum((x-y)**2 for x,y in zip(a,b))**0.5, 1),
+                    retries=attempts-base, stage=report["stage"], lastReturnSeconds=dt)
+        for a, (start, base) in self.points.items():
+            if (p, a) in self.pairs or (a, p) in self.pairs:
+                continue
+            if (9 <= sum((x-y)**2 for x, y in zip(a, p)) <= 144
+                    and all(self.near(a, p, q) for q, (t, _) in self.points.items() if t > start)):
+                self.pairs[a, p] = start, base, 1, p
+
+
 class Attempt:
     def __init__(self, tag):
         self.data = dict(id=tag, stage="-", phase="-", steps=0, attempts=0, activeSeconds=0,
@@ -95,6 +169,7 @@ class Attempt:
         self.supplied = self.resumed = self.invalid = False
         self.last_event = None
         self.supplied_result = None
+        self.routes = ShortRoutes()
 
     def add(self, r, line):
         key = r.get("event", "")
@@ -133,6 +208,7 @@ class Attempt:
             marks.setdefault(dimension, dt)
         if key in {"death", "dimension"}:
             self.anchor = None
+            self.routes = ShortRoutes()
             d.update(plateauSeconds=0, currentRetries=0, currentAction="-")
             d["deaths"] += int(key == "death")
         if key != "campaign":
@@ -174,6 +250,7 @@ class Attempt:
             d["stage"] = label(stage or action)
         d.update(phase=label(r.get("phase")), attempts=natural(r.get("attempts")),
                  lakeLegs=natural(r.get("lakeLegs")), lakeStalls=natural(r.get("lakeStalls")))
+        self.routes.observe(r, dt, goal, stock, d)
         steps = natural(r.get("steps"))
         if self.anchor is None or steps != d["steps"]:
             self.anchor = (dt, d["attempts"])
@@ -278,7 +355,7 @@ def main(argv=None):
         print(json.dumps(rows, allow_nan=False))
     else:
         print("Lane.series/world  Origin  Outcome  Active(s)  Stage/phase  Steps/attempts  "
-              "Lake legs/stalls  Current plateau(s)/retries  Longest plateau(s)/retries  First observed(s) [peak]")
+              "Lake legs/stalls  Current plateau(s)/retries  Longest plateau(s)/retries  Repeated route(s)/round trips/span  First observed(s) [peak]")
         for d in rows:
             if "origin" not in d:
                 print(d["id"], d["result"])
@@ -286,11 +363,15 @@ def main(argv=None):
             times = " ".join(f"{k}={v:g}" + (f"[{d['peak'][k]}]" if k in d["peak"] else "")
                              for k, v in sorted(d["milestones"].items(), key=lambda x:x[1]))
             result = d['result'] + ("/"+d['failure'] if "failure" in d else "")
+            repeated = "-"
+            if loop := d.get("shortRoute"):
+                repeated = (f"{loop['stage']}={loop['seconds']:g}/{loop['roundTrips']}/"
+                            f"{loop['blocks']:g}blocks@{loop['lastReturnSeconds']:g}s")
             print(f"{d['id']}  {d['origin']}  {result}  {d['activeSeconds']:g}  "
                   f"{d['stage']}/{d['phase']}  {d['steps']}/{d['attempts']}  "
                   f"{d['lakeLegs']}/{d['lakeStalls']}  "
                   f"{d['currentAction']}={d['plateauSeconds']:g}/{d['currentRetries']}  "
-                  f"{d['bottleneck']}={d['longestSeconds']:g}/{d['retries']}  {times}")
+                  f"{d['bottleneck']}={d['longestSeconds']:g}/{d['retries']}  {repeated}  {times}")
     return int(not rows or any(d["result"] == "invalid" for d in rows))
 
 

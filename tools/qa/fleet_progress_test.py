@@ -82,6 +82,55 @@ class Progress(unittest.TestCase):
         self.assertEqual((d["deaths"],d["longestSeconds"],d["retries"]), (1,40,13))
         self.assertEqual((d["currentAction"], d["plateauSeconds"],d["currentRetries"]), ("approach_bank",7,2))
 
+    @staticmethod
+    def shore(i, z, x=0):
+        return campaign(6+3*i, 18, 90+i, dimension="minecraft:overworld",
+                        position=[212345+x, 63, 623456+z], inventory={"minecraft:bucket": 2},
+                        phase="exploring", strategy="change_bearing", planSnapshot={"stage":"armor"},
+                        next={"kind":"scout", "lookFor":["iron_ore", "deepslate_iron_ore"]})
+
+    def test_repeated_narrow_island_with_stationary_retries_and_angled_middle_steps(self):
+        rows = [self.shore(i, z, int(z==3)) for i,z in enumerate(
+            [0,6,6,6,4,3,0,0,2,3,6,6,4,3,0])]
+        for i in [2, 3, 7, 11]:
+            rows[i].update(phase="retrying", strategy="no_dry_survey_route")
+        d, = self.read(*START, *rows)
+        self.assertEqual(d["shortRoute"], dict(seconds=42, roundTrips=2, blocks=6,
+                         retries=14, stage="armor", lastReturnSeconds=43))
+        self.assertEqual((d["result"], d["plateauSeconds"]), ("open", 42))
+        for flags in [[], ["--json"]]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fp.main(flags+[str(self.path)]), 0)
+            self.assertNotIn("212345", out.getvalue())
+            self.assertNotIn("623456", out.getvalue())
+            self.assertIn("shortRoute" if flags else "armor=42/2/6blocks@43s", out.getvalue())
+
+    def test_no_loop_from_travel_standing_single_return_or_wide_detours(self):
+        for seq in [range(20), [0]*8, [0,6,0,6], [0,1,0,1,0], [0,13,0,13,0]]:
+            rows = [self.shore(i, z) for i,z in enumerate(seq)]
+            d, = self.read(*START, *rows)
+            self.assertNotIn("shortRoute", d)
+        rows = [self.shore(i,z,x) for i,(z,x) in enumerate(
+            [(0,0),(0,6),(6,6),(6,0),(0,0),(0,6),(6,6),(6,0),(0,0)])]
+        self.assertNotIn("shortRoute", self.read(*START, *rows)[0])
+
+    def test_real_progress_and_incomplete_evidence_break_the_loop(self):
+        for change in [dict(inventory={"minecraft:iron_ingot":1}), dict(steps=19),
+                       dict(phase="smelting"), dict(position=None), dict(attempts=0),
+                       dict(dimension="minecraft:the_nether"), dict(planSnapshot={"stage":"food"}),
+                       dict(next={"kind":"scout", "lookFor":["lava"]})]:
+            rows = [self.shore(i,z) for i,z in enumerate([0,6,0,6,0])]
+            rows[2].update(change)
+            self.assertNotIn("shortRoute", self.read(*START, *rows)[0], change)
+        rows = [self.shore(i,z) for i,z in enumerate([0,6,0,6,0])]
+        for boundary in ["death", "dimension"]:
+            d, = self.read(*START, *rows[:2], event(boundary,10), *rows[2:])
+            self.assertNotIn("shortRoute", d)
+        for row in rows[2:]:
+            row["seconds"] += 20
+        self.assertNotIn("shortRoute", self.read(*START, *rows)[0])
+
     def test_supplied_and_resumes_never_verify(self):
         with patch.object(fp, "verified") as verify:
             test, = self.read(dict(event="start", supplied=True), dict(event="verdict", supplied=True,passed=True))
