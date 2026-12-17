@@ -4,6 +4,8 @@ The December 18 fleet selector was updated to `native-7ec3f5b-f1857ad38446` with
 
 Build 209 comes from `f4ae895`. The integrated suite passed 2,066 Rust core tests, 15 native adapter tests and 1,087 Python tests. This version protects named inventory stacks, reserves cooking space and remembers the route back to unfinished End portal frames.
 
+The [supplied portal-room trial](results/dec18/portal-room-v216.jsonl) on build 216 (`dc22c2b`) reached the End in 76.19 seconds with 20 health. After silverfish interrupted the last eye, the bot returned and finished the ring. The independent audit confirmed 12 eyes consumed, nine active portal cells, one dimension transition and a clean shutdown. This checkpoint starts near the ring and excludes stronghold discovery and the fresh-world streak.
+
 The [supplied mixed End trial](results/dec18/end-mixed-v205.jsonl) on build 205 reached credits in 1,399.4 seconds. One bed hit dealt 36.05 damage. The bot cleared the crystals and finished the fight after the bed setup failed. The input sequence remained at 36. The saved-world audit confirmed the dragon kill and credits. This is a fallback win with a supplied iron kit and contributes zero fresh wins.
 
 The [sulfur recovery replay](results/dec18/sulfur-recovery-v205.jsonl) on build 205 climbed from Y −12 to Y 65 at full health in 163.13 seconds. The original run failed after 229 retries without movement. The replay reached its time limit while scouting. Neither counts toward the streak.
