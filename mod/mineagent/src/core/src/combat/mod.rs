@@ -372,8 +372,22 @@ impl Combat {
         let previous = self.tactics.action;
         let shoreline = self.order.as_ref().and_then(|o|o.request_id.as_deref())
             .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE));
+        let hold_bank = self.survival.hold_bank && self.order.is_none() && self.guard.is_none()
+            && self.survival.walker_this_tick(s).is_some();
         let mut c = self.decide(s, world, trust)?;
-        if !shoreline { self.volley.apply(s, world, &mut c); }
+        if hold_bank {
+            // The survival controller approved a dry interception only.
+            // Suppress chase, jump and strafe on every exit from decide(),
+            // including hotbar swaps and the tick after knockback.
+            self.nav.stop();
+            self.w_tap = 0;
+            self.movement = "guard_shore";
+            c.forward = 0.;
+            c.strafe = 0.;
+            c.jump = false;
+            c.sprint = false;
+            c.sneak = true;
+        } else if !shoreline { self.volley.apply(s, world, &mut c); }
         // Log input and observed flight separately from damage and victory.
         // A short technique can begin and end between two status requests.
         if c.attack_click
@@ -903,6 +917,10 @@ impl Combat {
         if c.use_hold {
             self.tactics.active = Style::Shield;
             self.tactics.action = "block";
+        }
+        if interceptor == Some(target.id) && self.survival.hold_bank {
+            // Never ask the navigator for an underwater approach.
+            return Some(c);
         }
         if hunting && !meal && in_reach {
             // Hold the charged contact instead of backing up, jumping or
@@ -1765,6 +1783,57 @@ mod tests {
             if !sim.attacks.is_empty(){break;}
         }
         assert_eq!(sim.attacks.first().map(|hit|hit.1),Some(Some(227)));
+    }
+
+    #[test]
+    fn lone_drowned_can_be_intercepted_without_stepping_into_water() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "stone_axe", 1);
+        sim.give(38, "iron_chestplate", 1);
+        sim.give(40, "shield", 1);
+        sim.world.set(BlockPos::new(0, 63, 0), "sand");
+        for z in 1..=4 {
+            for y in 62..=63 {
+                sim.world.set(BlockPos::new(0, y, z), "water");
+            }
+        }
+        let mut mob = zombie(91, Vec3::new(0.5, 62., 3.9));
+        mob.kind = "drowned".into();
+        sim.entities.push(mob);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut combat = Combat::default();
+        assert!(combat.prepare_defense(&s, &sim.world, 9.));
+        let wait = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+        assert!(wait.sneak && !wait.moving() && !wait.sprint && !wait.attack_click);
+        s.entities[0].pos.z = 2.6;
+        let mut struck = false;
+        for _ in 0..8 {
+            s.tick += 1;
+            s.millis += 50;
+            assert!(combat.prepare_defense(&s, &sim.world, 9.));
+            let c = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+            assert!(c.sneak && !c.moving() && !c.sprint);
+            if c.attack_click {
+                struck = true;
+                break;
+            }
+        }
+        assert!(struck);
+        for hazard in ["trident", "pack", "wet", "falling", "injury", "too_deep", "no_progress"] {
+            let mut bad = s.clone();
+            let mut w = sim.world.clone();
+            match hazard {
+                "trident" => bad.entities[0].main_hand = Some("minecraft:trident".into()),
+                "pack" => bad.entities.push(zombie(92, Vec3::new(0.5, 64., 9.))),
+                "wet" => bad.in_water = true,
+                "falling" => w.set(s.feet().down().down(), "air"),
+                "injury" => bad.hurt_time = 1,
+                "too_deep" => bad.entities[0].pos.y -= 1.,
+                _ => bad.millis = 6_500,
+            }
+            assert!(!combat.prepare_defense(&bad, &w, 9.), "{hazard}");
+        }
     }
 
     #[test]

@@ -14,6 +14,29 @@ fn walker(e: &EntityInfo) -> bool {
         .is_some_and(|item| item.ends_with("trident"))
 }
 
+// A lone unarmed drowned can stay just below a one-block-wide beach.
+// Hold the supported bank for contact, never path down to the mob.
+fn shore_guard(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    let p = s.feet();
+    e.short_kind() == "drowned" && walker(e) && e.using_item != Some(true)
+        && s.integrated && s.on_ground && !s.eye_in_water && s.health >= 16. && s.food >= 12
+        && s.hurt_time == 0 && s.damage_taken == 0. && s.vel.horizontal_length() < 0.18
+        && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|t| t.is_player || t.short_kind() == "player"
+            || t.alive && t.id != e.id && (t.hostile || t.targeting_me || t.fuse_lit)
+                && t.pos.distance_sqr(s.pos) < 256.)
+        && (0.25..=2.25).contains(&(s.pos.y - e.pos.y))
+        && e.pos.sub(s.pos).horizontal_length() <= 3.6
+        && [e.pos.block(), e.pos.block().up()].into_iter().any(|q|
+            w.block(q).is_some_and(|b| b.is_water() && !b.dangerous))
+        && [p, p.up()].into_iter().all(|q| w.block(q).is_some_and(|b|
+            b.passable() && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
+        && w.block(p.down()).is_some_and(|b| b.full() && b.standable()
+            && b.fluid == crate::blocks::Fluid::None && !b.id.ends_with("_ice") && b.id != "ice"
+            && (!b.falls || w.block(p.down().down()).is_some_and(|base| base.full() && base.standable())))
+        && incoming_arrow(s, w).is_none()
+}
+
 // Keep the shield facing an isolated walker while recovering a little
 // room for the next axe swing. Check the whole swept player box, including
 // coasting margin. Never trade a mob hit for a drop or a step into fluid.
@@ -153,6 +176,7 @@ pub(super) struct Defense {
     retreat: retreat_guard::Watch,
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
+    pub(super) hold_bank: bool,
     attempt: Option<(i32, u64, Option<f32>)>,
     spider_swing: Option<(u64, i32, String, f32)>,
 }
@@ -202,6 +226,7 @@ impl Combat {
         retreat: f32,
     ) -> bool {
         self.survival.selected = None;
+        self.survival.hold_bank = false;
         if !self.self_defense
             || self.order.is_some()
             || self.guard.is_some()
@@ -245,10 +270,11 @@ impl Combat {
         let Some(e) = s.entity(id) else {
             return false;
         };
+        let shore = prepared && shore_guard(s, w, e);
         if (!walker(e) && !archer(e))
-            || armor < 10 && !matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager" | "spider")
+            || armor < 10 && !shore && !matches!(e.short_kind(), "zombie" | "husk" | "zombie_villager" | "spider")
             || e.fuse_lit
-            || (e.pos.y - s.pos.y).abs() > 1.25
+            || !shore && (e.pos.y - s.pos.y).abs() > 1.25
             || e.pos.distance_sqr(s.pos) > 49.
             || s.entities.iter().any(|other| {
                 other.id != id
@@ -282,6 +308,7 @@ impl Combat {
             self.survival.attempt = Some((id, s.millis, e.health));
         }
         self.survival.selected = Some((s.tick, id));
+        self.survival.hold_bank = shore;
         true
     }
 }
