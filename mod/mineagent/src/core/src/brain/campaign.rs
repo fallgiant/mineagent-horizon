@@ -43,6 +43,8 @@ mod refuge;
 mod bed_supply;
 #[path = "gateway.rs"]
 mod gateway;
+#[path = "gate_return.rs"]
+mod gate_return;
 #[path = "portal_camp.rs"]
 mod portal_camp;
 pub(crate) use bed_supply::craft as bed_craft;
@@ -297,6 +299,7 @@ pub(super) struct Campaign {
     portal_memory: crate::portal::Memory,
     sea: crate::endgame::clearance::sea::Crossing,
     gateway: gateway::Gateway,
+    gate_return: gate_return::GateReturn,
     forage: crate::forage::Forage,
     endgame: crate::endgame::Endgame,
     travel: stronghold::Travel,
@@ -612,6 +615,7 @@ impl Campaign {
     }
 
     fn reset_stage_routes(&mut self) {
+        self.gate_return = Default::default();
         self.pack = Default::default();
         self.departure = Default::default();
         self.return_for_handles = false;
@@ -989,6 +993,7 @@ impl Brain {
             portal_memory: Default::default(),
             sea: Default::default(),
             gateway: Default::default(),
+            gate_return: Default::default(),
             shore: None,
             gravel: Default::default(),
             endgame: Default::default(),
@@ -1132,6 +1137,7 @@ impl Brain {
         // Higher-priority reflexes can consume a tick. Never replay skipped movement.
         c.campaign_input = None;
         c.gateway.observe(s, w, &c.dimension, c.index, &c.stages[c.index]);
+        c.gate_return.poll(s, w, &c.stages[c.index]);
         if s.in_world && !s.dimension.is_empty() && c.dimension != s.dimension {
             c.reclaim = Default::default();
             c.lost_lake_kit = None;
@@ -1341,7 +1347,7 @@ impl Brain {
                 } else if c.last.s("strategy") == Some("leave_timber_pocket") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
                         .any(|m| !forage_exit::retain_timber_step(s, w, m))
-                } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "leave_sand_shelf" | "surface_forage"))
+                } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "leave_sand_shelf" | "surface_forage" | "return_lit_gate"))
                     && c.last.b("surfaceWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
@@ -2052,6 +2058,12 @@ impl Brain {
             }
             let finished = c.last.b("complete") == Some(true);
             let mut next = c.last.get("next").cloned().unwrap_or(Json::Null);
+            if next.s("kind") == Some("enter_portal")
+                && let Some(at) = next.get("observedAt")
+                && let Some(p) = pos_arg(&Json::obj().with("pos", at.clone()))
+            {
+                c.gate_return.observe(s, w, &stage, p);
+            }
             // A dragon defeat can arrive after the child mission handed back
             // an observation request. Re-read the event before scouting away.
             if finished || credits && matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") {
@@ -2340,6 +2352,10 @@ impl Brain {
                         let r = self.call_inner(t, &args, s, w);
                         if t == "baritone.build" && next.s("kind") == Some("build_portal") && r.get("error").is_none() {
                             c.portal_memory.building(&args);
+                        } else if t == "world.use_block" && next.s("kind") == Some("build_portal")
+                            && r.get("error").is_none() && let Some(p) = pos_arg(&args)
+                        {
+                            c.gate_return.ignition(s, p);
                         }
                         c.last.set("action", t);
                         if args.b("gateExit") == Some(true) {
@@ -2512,6 +2528,7 @@ impl Brain {
             args.set("maxSteps", 256);
         }
         c.portal_memory.hint(s, &mut args);
+        c.gate_return.hint(s, w, &c.stages[c.index], &mut args);
         c.gateway.hint(s, w, &mut args);
         c.endgame.frame_hint(s, &mut args);
         let r = self.mission_start(&args, s, w);
@@ -3455,7 +3472,13 @@ impl Brain {
                 && w.block(p.down().down()).is_some_and(|b| b.is_water()))
             && [(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)|
                 w.block(origin.offset(x,1,z)).is_some_and(|b|b.is_air()));
-        if let Some(moves)=dune_exit {
+        if fresh_scout && !food_search && !dune_return && (seek_bank || seek_lake && ids.as_slice()==["lava"])
+            && let Some(moves) = c.gate_return.route(s, w, stage, span)
+        {
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "return_lit_gate";
+        } else if let Some(moves)=dune_exit {
             if c.lake_recovery.retries>=LakeRecovery::LIMIT && c.survey_budget_available(stage) {
                 c.lake_recovery.underground_exit=true;
             }
