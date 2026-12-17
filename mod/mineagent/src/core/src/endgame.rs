@@ -1010,6 +1010,12 @@ impl Hunt {
             if self.kind=="blaze" && fortress::under_cage(w,item.pos) {
                 return fortress::cage_pickup(s,w,item.pos);
             }
+            if self.kind == "blaze" && item.pos.block().y == s.feet().y + 2
+                && w.block(item.pos.block().down()).is_some_and(|b| b.id == "spawner")
+                && w.block(item.pos.block().down().down()).is_some_and(|b| b.id == "nether_bricks")
+            {
+                return fortress::ranged::top_pickup(s, w, item.pos);
+            }
             return Some(if s.feet() == item.pos.block() {
                 observe()
             } else {

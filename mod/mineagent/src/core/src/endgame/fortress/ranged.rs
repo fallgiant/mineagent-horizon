@@ -59,6 +59,94 @@ fn landing(w: &dyn BlockView, at: Vec3) -> Option<BlockPos> {
     None
 }
 
+// An active spawner often sits on one brick above the deck. A rod
+// resting on it is within a standing player's item pickup box from
+// an adjacent deck tile. Never ask A* to jump onto a two-high plinth.
+// Require the entire ring for a dry exit whichever way the mob recoils.
+fn plinth(w: &dyn BlockView, top: BlockPos) -> bool {
+    let base = top.down().down();
+    w.block(top.down())
+        .is_some_and(|b| b.id == "spawner" && b.full())
+        && dry(w, top)
+        && w.block(base)
+            .is_some_and(|b| b.id == "nether_bricks" && b.full())
+        && masonry(w, base.down())
+        && (-1..=1).all(|x| {
+            (-1..=1).all(|z| {
+                let q = base.offset(x, 0, z);
+                x == 0 && z == 0
+                    || dry(w, q)
+                        && protected_deck(w, q)
+                        && w.block(q.down())
+                            .is_some_and(|b| b.full() && !b.unsafe_floor)
+                        && w.block(q.up().up()).is_some_and(|b| b.is_air())
+            })
+        })
+}
+
+fn approach(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+    checked_leg(s, w, p, false, |route| {
+        route.moves.len() <= 18
+            && route.moves.iter().all(|m| {
+                protected_deck(w, m.to)
+                    && m.from.y.abs_diff(m.to.y) <= 1
+                    && !near_piglin(s, m.to, false)
+            })
+    })
+}
+
+pub(in crate::endgame) fn top_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
+    if !drop.is_finite()
+        || !plinth(w, drop.block())
+        || !s.on_ground
+        || s.health <= 10.
+        || s.in_lava
+        || s.in_water
+        || s.on_fire
+        || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+        || s.entities.iter().any(|e| {
+            e.alive
+                && (e.is_player || e.hostile || e.fuse_lit || e.targeting_me)
+                && (e.pos.distance_sqr(s.pos) < 64. || e.pos.distance_sqr(drop) < 64.)
+        })
+    {
+        return None;
+    }
+    if drop.y - drop.y.floor() > 0.15 {
+        return Some(observe());
+    }
+    adjacent_step(s, w, drop)
+}
+
+// Pre-shot callers have already excluded other hostiles in the lane.
+// Actual pickup must pass the separate post-kill threat check above.
+fn adjacent_step(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
+    let base = drop.block().down().down();
+    let mut sides = [
+        base.offset(1, 0, 0),
+        base.offset(-1, 0, 0),
+        base.offset(0, 0, 1),
+        base.offset(0, 0, -1),
+    ];
+    sides.sort_by_key(|q| q.dist_sqr(s.feet()));
+    for q in sides
+        .into_iter()
+        .filter(|q| {
+            let delta = q.bottom_center().sub(drop);
+            delta.x.abs() <= 1.15 && delta.z.abs() <= 1.15 && !piglin_exposure(s, *q)
+        })
+        .take(2)
+    {
+        if q == s.feet() && (s.pos.x - drop.x).abs() < 1.3 && (s.pos.z - drop.z).abs() < 1.3 {
+            return Some(observe());
+        }
+        if let Some(step) = approach(s, w, q) {
+            return Some(step);
+        }
+    }
+    None
+}
+
 pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool) -> bool {
     if s.dimension.trim_start_matches("minecraft:") != "the_nether"
         || !s.in_world
@@ -124,23 +212,28 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
         return false;
     };
     let dir = prediction.sub(s.pos).horizontal().normalize();
+    let elevated = plinth(w, target);
+    let deck = if elevated {
+        target.down().down()
+    } else {
+        target
+    };
     if landing(w, e.pos).is_none()
         || ![1., 2.].into_iter().all(|d| {
-            landing(w, prediction.add(dir.scale(d))).is_some_and(|p| p.y.abs_diff(target.y) <= 1)
+            landing(w, prediction.add(dir.scale(d)))
+                .is_some_and(|p| p == target || p.y.abs_diff(deck.y) <= 1)
         })
     {
         return false;
     }
-    !full
-        || checked_leg(s, w, target, false, |route| {
-            route.moves.len() <= 18
-                && route.moves.iter().all(|m| {
-                    protected_deck(w, m.to)
-                        && m.from.y.abs_diff(m.to.y) <= 1
-                        && !near_piglin(s, m.to, false)
-                })
-        })
-        .is_some()
+    if !full {
+        return true;
+    }
+    if elevated {
+        adjacent_step(s, w, Vec3::new(prediction.x, target.y as f64, prediction.z)).is_some()
+    } else {
+        approach(s, w, target).is_some()
+    }
 }
 
 impl Endgame {
@@ -253,6 +346,66 @@ mod tests {
         assert!(b.tick(&s, &w).use_hold);
         s.using_item = true;
         (b, policy, s, w)
+    }
+
+    #[test]
+    fn supported_cage_has_an_adjacent_pickup_route_before_and_after_the_shot() {
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let (mut s, mut w) = field();
+            let pos = |x, z| s.feet().offset(dx * z + dz * x, 0, dz * z - dx * x);
+            let base = pos(-2, 11);
+            for x in -6..=6 {
+                for z in 2..=13 {
+                    w.set(pos(x, z).down(), "nether_bricks");
+                    w.set(pos(x, z).offset(0, 6, 0), "nether_bricks");
+                }
+            }
+            for x in -6..=0 {
+                for z in 14..=17 {
+                    w.set(pos(x, z).down(), "lava");
+                }
+            }
+            w.set(base, "nether_bricks");
+            w.set(base.up(), "spawner");
+            let item = base.up().up().bottom_center().add(Vec3::new(
+                0.28 * dz as f64,
+                0.,
+                -0.28 * dx as f64,
+            ));
+            s.entities[0].pos = item.add(Vec3::new(0., 2.19, 0.));
+            assert!(
+                approach(&s, &w, item.block()).is_none(),
+                "no direct two-block leap"
+            );
+            let mut policy = Endgame::default();
+            let (tool, args) = policy.intercept_blaze(&s, &w).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert!(args.s("requestId").unwrap().starts_with(HUNT_BOW));
+            s.entities[0].alive = false;
+            s.entities[0].health = Some(0.);
+            s.entities.push(EntityInfo {
+                id: 89,
+                kind: "minecraft:item".into(),
+                alive: true,
+                pos: item,
+                ..Default::default()
+            });
+            let (tool, args) = policy.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let q = BlockPos::new(
+                args.i("x").unwrap() as i32,
+                args.i("y").unwrap() as i32,
+                args.i("z").unwrap() as i32,
+            );
+            assert_eq!(q.dist_sqr(base), 1);
+            assert_eq!(q.y, base.y);
+            assert_eq!(args.b("allowBreak"), Some(false));
+            s.entities[0].alive = true;
+            s.entities[0].health = Some(20.);
+            w.set(base.offset(dx, -1, dz), "lava");
+            assert!(!route(&s, &w, &s.entities[0], true));
+            assert!(top_pickup(&s, &w, item).is_none());
+        }
     }
 
     #[test]
