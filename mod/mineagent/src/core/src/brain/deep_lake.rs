@@ -47,6 +47,7 @@ pub(super) struct Probe {
     pub(super) rejoining: bool,
     columns: Vec<BlockPos>,
     shaft_checks: Vec<BlockPos>,
+    approached_shaft: bool,
     shaft: bool,
 }
 
@@ -316,7 +317,102 @@ impl Probe {
         Some(walk)
     }
 
+    // The centre of a shaft deliberately lacks the rock ceiling used
+    // to identify existing mines. Require a recorded landing, a narrow
+    // air column, and a freshly proved pillar exit in its place.
+    fn shaft_floor(w: &dyn BlockView, p: BlockPos, trail: &ReturnPath) -> bool {
+        p.y <= 0
+            && p.y > BANK_Y
+            && trail.recorded(p)
+            && (2..=8).all(|dy| {
+                let q = p.offset(0, dy, 0);
+                w.block(q).is_some_and(|b| b.is_air())
+                    && AXES
+                        .iter()
+                        .filter(|&&(x, z)| {
+                            w.block(q.offset(x, 0, z)).is_some_and(|b| {
+                                b.full()
+                                    && b.standable()
+                                    && !b.falls
+                                    && b.fluid == Fluid::None
+                                    && super::soil_or_rock(&b.id)
+                            })
+                        })
+                        .take(2)
+                        .count()
+                        == 2
+            })
+    }
+
     pub(super) fn leg(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        trail: &ReturnPath,
+        heading: u32,
+    ) -> Option<Vec<Move>> {
+        let direct = self.direct(s, w, stage, trail, heading);
+        let start = s.feet();
+        if direct.is_some()
+            || !self.untried()
+            || self.relocated()
+            || self.approached_shaft
+            || !(BANK_Y + 1..=0).contains(&start.y)
+            || !authorized(stage)
+            || stage.get("lakeSearchLegs").is_some()
+            || self.shaft_checks.len() >= SHAFT_CHECKS
+            || !deep_meal::equipped_with_return(s, 0, PILLAR)
+            || deep_meal::reserve(s) < 8
+            || s.using_item
+            || s.damage_taken > 0.
+            || !super::return_path::safe(s, w, start)
+        {
+            return direct;
+        }
+        // Mining diamonds moves the player sideways from the actual shaft.
+        // Check one recorded base within four reversible dry steps. Preview
+        // the complete shaft proof and first flight, but commit no cuts
+        // until we have arrived and checked both again.
+        use std::collections::{BTreeSet, VecDeque};
+        let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
+        let mut seen = BTreeSet::from([start]);
+        while let Some((from, path)) = queue.pop_front() {
+            for (dx, dz) in AXES {
+                let to = from.offset(dx, 0, dz);
+                if !seen.insert(to) {
+                    continue;
+                }
+                let Some(m) = super::return_path::dry_step(s, w, from, to, MoveKind::Traverse)
+                else {
+                    continue;
+                };
+                if super::return_path::dry_step(s, w, to, from, MoveKind::Traverse).is_none() {
+                    continue;
+                }
+                let mut moves = path.clone();
+                moves.push(m);
+                if !self.shaft_checks.contains(&to) && Self::shaft_floor(w, to, trail) {
+                    self.approached_shaft = true;
+                    let mut arrival = s.clone();
+                    arrival.pos = to.bottom_center();
+                    let mut preview = Self::default();
+                    preview.direct(&arrival, w, stage, trail, heading)?;
+                    if !preview.shaft {
+                        return None;
+                    }
+                    self.rejoining = true;
+                    return Some(moves);
+                }
+                if moves.len() < 4 {
+                    queue.push_back((to, moves));
+                }
+            }
+        }
+        None
+    }
+
+    fn direct(
         &mut self,
         s: &Snapshot,
         w: &dyn BlockView,
@@ -330,7 +426,9 @@ impl Probe {
         let start = s.feet();
         // A replacement is surface-only. Passing under an overhang after
         // the last survey must not bypass its new-mouth and meal checks.
-        let opening = self.legs == 0 && (self.relocated() || !deep_meal::mine_cover(w, start));
+        let uncovered = self.legs == 0 && !deep_meal::mine_cover(w, start);
+        let shaft_floor = uncovered && Self::shaft_floor(w,start,trail);
+        let opening = self.legs == 0 && (self.relocated() || uncovered && !shaft_floor);
         if opening {
             if !(48..=MAX_MOUTH).contains(&start.y)
                 || !self.surface_ready(s, stage)
@@ -397,7 +495,7 @@ impl Probe {
             let exit = trail
                 .route(s, w)
                 .or_else(|| super::return_path::branch_ascent(s, w, &[]));
-            let rising = exit
+            let rising = !shaft_floor && exit
                 .as_ref()
                 .is_some_and(|moves| moves.last().is_some_and(|m| m.to.y > start.y));
             if self.legs > 0 {
@@ -1125,6 +1223,76 @@ mod tests {
             s.inventory[4 + i] = Some(crate::snapshot::Item::new("cobblestone", n));
         }
         (s, w, ReturnPath::default(), stage)
+    }
+
+    #[test]
+    fn diamond_side_pocket_rejoins_only_a_proven_open_shaft() {
+        for (dx, dz) in AXES {
+            for fault in [
+                "ok",
+                "unrecorded",
+                "wet_cap",
+                "gap",
+                "change",
+                "stock",
+                "cap",
+            ] {
+                let (mut s, mut w, mut trail, mut stage) = shaft_mine();
+                let base = s.feet().offset(0, 8, 0);
+                let side = base.offset(dx * 2, 0, dz * 2);
+                for i in 0..=28 {
+                    w.set(base.offset(0, i, 0), "air");
+                }
+                for i in 1..=2 {
+                    let p = base.offset(dx * i, 0, dz * i);
+                    w.set(p, "air");
+                    w.set(p.up(), "air");
+                }
+                // A first vertical escape from the craft cell is blocked.
+                w.set(side.offset(0, 30, 0), "gravel");
+                s.pos = base.bottom_center();
+                if fault != "unrecorded" {
+                    trail.observe(&s, &w, true);
+                }
+                s.pos = side.bottom_center();
+                match fault {
+                    "wet_cap" => w.set(base.offset(0, 36, 0), "water"),
+                    "gap" => w.set(base.offset(dx, -1, dz), "air"),
+                    "stock" => s.inventory[6].as_mut().unwrap().count -= 1,
+                    "cap" => stage.set("lakeSearchLegs", 1),
+                    _ => (),
+                }
+                let mut probe = Probe::default();
+                let result = probe.leg(&s, &w, &stage, &trail, 0);
+                if !matches!(fault, "ok" | "change") {
+                    assert!(result.is_none(), "{fault}");
+                    continue;
+                }
+                let approach = result.unwrap();
+                assert_eq!(approach.len(), 2);
+                assert!(probe.rejoining && probe.legs == 0);
+                for m in approach {
+                    assert_eq!(m.from, s.feet());
+                    assert!(
+                        m.kind == MoveKind::Traverse && m.breaks.is_empty() && m.place.is_none()
+                    );
+                    s.pos = m.to.bottom_center();
+                    s.tick += 10;
+                    trail.observe(&s, &w, true);
+                }
+                assert_eq!(s.feet(), base);
+                if fault == "change" {
+                    w.set(base.offset(0, 36, 0), "water");
+                }
+                let flight = probe.leg(&s, &w, &stage, &trail, 0);
+                if fault == "change" {
+                    assert!(flight.is_none());
+                    continue;
+                }
+                assert_eq!(flight.unwrap().last().unwrap().to.y, base.y - FLIGHT);
+                assert!(probe.shaft && !probe.rejoining && probe.legs == 1);
+            }
+        }
     }
 
     #[test]
