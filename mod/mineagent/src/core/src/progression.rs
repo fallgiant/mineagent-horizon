@@ -165,6 +165,7 @@ struct Survey<'a> {
     survey_lakes: bool,
     fast_start: bool,
     sight_limited_stronghold: bool,
+    portal_foot: Option<Json>,
     sources: BTreeMap<String, Vec<BlockPos>>,
     surveyed: bool,
     unknown: u32,
@@ -210,6 +211,7 @@ impl<'a> Survey<'a> {
             survey_lakes: false,
             fast_start: false,
             sight_limited_stronghold: false,
+            portal_foot: None,
             sources: BTreeMap::new(),
             deficits: Vec::new(),
             stack: Vec::new(),
@@ -2296,21 +2298,6 @@ impl<'a> Survey<'a> {
         Some((stage, step))
     }
 
-    // A blocked aperture, a missing igniter or a player standing in the
-    // frame can make portal::next unavailable. Preserve an intact rim even
-    // then. Only the builder decides whether it is safe to light.
-    fn intact_rim(&self) -> bool {
-        let obsidian = |p| self.world.block(p).is_some_and(|b| b.id == "obsidian");
-        self.sources.get("obsidian").into_iter().flatten().any(|&base| {
-            [(1, 0), (0, 1), (-1, 0), (0, -1)].into_iter().any(|(x, z)| {
-                obsidian(base.offset(x, 0, z))
-                    && obsidian(base.offset(0, 4, 0))
-                    && obsidian(base.offset(x, 4, z))
-                    && (1..=3).all(|y| obsidian(base.offset(-x, y, -z)) && obsidian(base.offset(2 * x, y, 2 * z)))
-            })
-        })
-    }
-
     fn lake_scout(water: bool) -> Json {
         advice("scout", "Survey safe surface banks before committing to a diamond mine.",
             &["Fall back to a diamond pick after the search budget"])
@@ -2439,12 +2426,21 @@ impl<'a> Survey<'a> {
         };
         // A previous build may already have consumed every block. Ask the
         // builder about a repair or ignition before mining the frame itself.
-        let frame = self.intact_rim();
-        if igniter && (frame || (self.near("obsidian").is_some() && crate::portal::next(s, self.world).is_some())) {
+        if let Some((foot, gate)) = crate::portal::find_frame(s, self.world,
+            self.sources.get("obsidian").map(Vec::as_slice).unwrap_or_default(), self.portal_foot.as_ref())
+        {
+            if let Some(p) = gate {
+                return advice("enter_portal", "Return to the verified active gate.", &[])
+                    .with("observedAt", p.arr()).with("portalFoot", foot.arr());
+            }
+            let step = if igniter { build() } else { self.need("flint_and_steel", s.count("flint_and_steel") + 1) };
+            return step.with("portalFoot", foot.arr());
+        }
+        if igniter && self.near("obsidian").is_some() && crate::portal::next(s, self.world).is_some() {
             return build();
         }
         let obsidian = self.stock.get("minecraft:obsidian").copied().unwrap_or(0);
-        if !frame && obsidian < 10 {
+        if obsidian < 10 {
             if let Some(step) = self.direct_frame() {
                 return step;
             }
@@ -2610,6 +2606,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     let mut survey = Survey::new(s, world);
     survey.sight_limited_stronghold = args.b("sightLimitedStronghold") == Some(true);
     survey.pinned = args.b("pinnedGather") == Some(true);
+    if short(&s.dimension) == "overworld" { survey.portal_foot = args.get("portalFoot").cloned(); }
     survey.dig = survey.pinned && args.b("allowBreak") == Some(true);
     survey.can_cast = survey.dig && args.b("allowPlace") != Some(false);
     survey.speedcast = survey.can_cast && args.b("speedcast") != Some(false);
@@ -4887,6 +4884,29 @@ mod tests {
         w.set(BlockPos::new(-2,63,0),"water");
         let s = snapshot(&[("iron_pickaxe",1),("bucket",2),("flint_and_steel",1),("cobblestone",40)]);
         assert_eq!(next(&go(&s,&w,mining("portal"))).s("operation"),Some("fill_bucket"));
+    }
+
+    #[test]
+    fn after_a_detour_reuse_the_verified_rim_without_replacing_the_pick_or_obsidian() {
+        let mut w=GridWorld::flat();
+        let mut s=snapshot(&[("flint_and_steel",1)]);
+        let bottom=s.feet().offset(0,0,12);
+        for x in [0,1] {
+            for y in [0,4] { w.set(bottom.offset(x,y,0),"obsidian"); }
+        }
+        for x in [-1,2] {
+            for y in 1..=3 { w.set(bottom.offset(x,y,0),"obsidian"); }
+        }
+        let args=mining("portal").with("portalFoot",bottom.arr());
+        assert_eq!(next(&go(&s,&w,args.clone())).s("kind"),Some("build_portal"));
+        w.set(bottom.up(),"nether_portal");
+        assert_eq!(next(&go(&s,&w,args.clone())).s("kind"),Some("enter_portal"));
+        w.set(bottom.up(),"air");
+        // Only the upper side post is inside the normal survey sphere.
+        s.pos=bottom.offset(-6,3,0).bottom_center();
+        assert_eq!(next(&go(&s,&w,mining("portal"))).s("kind"),Some("build_portal"));
+        w.set(bottom,"air");
+        assert_ne!(next(&go(&s,&w,args)).s("kind"),Some("build_portal"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Plan one overworld portal step. Builder verifies every placement; only
 //! observed portal blocks in the world constitute a successful ignition.
 mod casting;
+mod recovery;
+pub(crate) use recovery::{Memory, find_frame};
 mod alcove;
 pub(crate) use alcove::Alcove;
 pub(crate) use casting::{Casting, hint as casting_hint};
@@ -75,7 +77,14 @@ impl Site {
 
     fn light(self, s: &Snapshot, w: &dyn BlockView, igniter: &str) -> Option<Step> {
         if !self.aperture(s, w) {
-            return None;
+            // A builder can finish while straddling the aperture. Step
+            // outside before lighting, never click into a blocked frame.
+            if (1..=2).any(|x| (1..=3).any(|y| {
+                let p = self.at(x, y, 0);
+                !clear(w, p) || s.entities.iter().any(|e| e.alive && e.short_kind() != "item"
+                    && Aabb::block(p).intersects(&e.aabb()))
+            })) { return None; }
+            return self.approach(s, w);
         }
         for x in [1, 2] {
             let p = self.at(x, 0, 0);
@@ -99,26 +108,7 @@ impl Site {
                 );
             }
         }
-        [1, 2]
-            .into_iter()
-            .flat_map(|x| [-1, 1].map(|z| self.at(x, 0, z)))
-            .filter(|&p| {
-                p != s.feet()
-                    && safe_floor(w, p.down())
-                    && clear(w, p)
-                    && clear(w, p.up())
-                    && !occupied(s, p)
-            })
-            .min_by_key(|p| p.dist_sqr(s.feet()))
-            .map(|p| {
-                (
-                    "baritone.goto".into(),
-                    coords(p)
-                        .with("radius", 0.)
-                        .with("allowBreak", false)
-                        .with("allowPlace", false),
-                )
-            })
+        self.approach(s, w)
     }
 
     fn blueprint(self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
@@ -206,7 +196,7 @@ pub fn next(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
     let f = s.feet();
     let axes = [(1, 0), (0, 1), (-1, 0), (0, -1)];
     // Find earlier builds even if the builder ended on top of a step.
-    for y in -4..=1 {
+    for y in -5..=1 {
         for x in -5..=5 {
             for z in -5..=5 {
                 let p = f.offset(x, y, z);
