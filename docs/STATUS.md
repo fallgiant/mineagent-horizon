@@ -1,6 +1,8 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-e25edd704f97` with bridge SHA-256 `d56a7a3ed34a02e24790d6d789782597c78846ee634d0a38b6f889411d96e9aa`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-f64acc468ac4` with bridge SHA-256 `4ae582c238327660be5295890790d1ac0d0c791b81da2d640447440741f139ac`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+
+Build 193 comes from `f091832`. The integrated suite passed 1,951 Rust and 1,065 Python tests. This build adds a temporary refuge during prolonged unarmed pursuit, recognizes lower doorways in strongholds and keeps funded diamond searches underground. Fresh runs have yet to demonstrate three consecutive wins.
 
 Build 189 comes from `4bd8545`. The integrated suite passed 1,929 Rust and 1,064 Python tests. After 605 seconds of repeated trips over the same narrow bank on the older client, the [island replay](results/dec18/island-v189.jsonl) recorded a crossing at 99.39 seconds, a landing at 102.06 seconds and gathering on the mainland at 107.73 seconds. It retained full health and air in these observations. This resumed trial is ineligible for the streak.
 
