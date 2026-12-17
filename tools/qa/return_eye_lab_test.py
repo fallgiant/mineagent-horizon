@@ -123,6 +123,27 @@ class ReturnTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.audit_result(bad)
 
+        rows[0].update(reach=True,seconds=120,campaign=lab.Travel.policy)
+        rows[-5].update(player=[0,66,317], remaining=3)
+        rows.insert(-4,dict(event="arrival_check",command=lab.boat.command([0,320]),
+                            chat=["Test passed. Count: 1"]))
+        ride = dict(phase="Sail", active=True, outcome="crossing", returning=False, id=3)
+        water = [dict(event="water",elapsed=10+i,player=[0,66,30+10*i],
+                      vehicleObserved=True,vehicle="oak_boat",vehicleId=3,
+                      vehicleYaw=0,boat=ride,inWater=False) for i in range(4)]
+        rows[-7:-7] = [
+            dict(event="travel",elapsed=5,player=origin,remaining=320),
+            *water,
+            dict(event="arrived",elapsed=105,player=[0,66,317],observed=[0,66,317],remaining=3)]
+        verdict = lab.audit_result(rows)
+        self.assertEqual(verdict["netBlocksPerSecond"],3.17)
+        self.assertEqual(verdict["bestRide"]["blocks"],30)
+        water[1]["vehicleId"]=9
+        self.assertIsNone(lab.audit_result(rows)["bestRide"])
+        rows[-5]["chat"] = ["Test failed"]
+        with self.assertRaises(RuntimeError):
+            lab.audit_result(rows)
+
     def test_equip_menu_only_during_approach(self):
         state = self.state(lab.NETHER,[.5,112,.5])
         state["screen"] = "inventory"

@@ -13,6 +13,7 @@ import signal
 import time
 
 import eye_lab as eye
+import boat_lab as boat
 from field import check
 
 NETHER = "minecraft:the_nether"
@@ -143,9 +144,57 @@ class Return(eye.Trial):
         eye.emit("crafted", powder=14, eyes=14, carried=stock["ender_eye"])
 
 
+class Travel(Return):
+    """Permit autonomous material gathering for boats. Never give a hull."""
+    policy = dict(Return.policy, freshWorld=True, allowBreak=True, allowPlace=True)
+    header = dict(Return.header, campaign=policy)
+    next_sample = 0.
+
+    def travel_sample(self, state, status, elapsed):
+        if elapsed < self.next_sample:
+            return
+        self.next_sample = elapsed + .4
+        bridge = self.native("mineagent.bridge_status")
+        check(bridge["instance"] == eye.NAME and bridge["epoch"] == self.epoch
+              and bridge["inWorld"] is True, "Lost vehicle observation session")
+        adapter = bridge["adapter"]
+        eye.emit("water", elapsed=elapsed, player=state["position"], boat=status["boat"],
+                 inWater="water=true" in adapter["motion"].split(),
+                 **{k:adapter[k] for k in ("vehicleObserved","vehicle","vehicleId","vehicleYaw")})
+
+    def after_stop(self, target):
+        chat = self.control("command", boat.command(target))["chat"]
+        check(chat[-1:] == ["Test passed. Count: 1"], "Server did not confirm arrival")
+        eye.emit("arrival_check", command=boat.command(target), chat=chat)
+
+
 def audit_result(rows):
     check(len(rows) >= 11 and all(rows[0].get(k) == v for k,v in Return.header.items())
           and rows[0]["maxError"] == 32 and rows[0]["seed"] == "990671", "Invalid supplied trial")
+    extra = {}
+    if rows[0].get("reach"):
+        check(rows[0].get("campaign") == Travel.policy, "Wrong travel policy")
+        frozen = next(r for r in rows if r["event"] == "frozen")
+        arrived = next(r for r in rows if r["event"] == "arrived")
+        receipt = rows[-5]
+        check(receipt["event"] == "arrival_check" and receipt["command"] == boat.command(frozen["target"])
+              and receipt["chat"][-1:] == ["Test passed. Count: 1"], "Missing arrival receipt")
+        sailing, swimming = boat.Evidence("supplied"), 0
+        previous = frozen["elapsed"]
+        for row in rows:
+            if row["event"] != "water":
+                continue
+            check(previous <= row["elapsed"] <= arrived["elapsed"], "Reordered crossing")
+            previous = row["elapsed"]
+            sailing.observe(row)
+            swimming += int(row["inWater"] and row["vehicleObserved"] and row["vehicle"] is None)
+        check(previous > frozen["elapsed"], "Missing water observations")
+        rows = [r for r in rows[:-5] if r["event"] != "water"] + rows[-4:]
+        travel = next(r for r in rows if r["event"] == "travel")
+        duration = arrived["elapsed"] - travel["elapsed"]
+        check(duration > 0, "Missing trip")
+        extra.update(bestRide=sailing.best, unmountedWetSamples=swimming, travelSeconds=duration,
+                     netBlocksPerSecond=(travel["remaining"]-arrived["remaining"])/duration)
     contact, returned, crafted, stopped = rows[1],rows[2],rows[-6],rows[-5]
     check(contact["event"] == "contact" and returned["event"] == "returned"
           and crafted["event"] == "crafted" and stopped["event"] == "stopped"
@@ -159,7 +208,7 @@ def audit_result(rows):
     check(crafted["powder"] == crafted["eyes"] == 14 and 12 <= crafted["carried"] <= 14,
           "Bad crafting receipt")
     score = eye.audit_result([rows[0], *rows[3:-6], *rows[-5:]], kit=GEAR)
-    return dict(**score, supplied=True, creditsEligible=False, returnSeconds=returned["elapsed"])
+    return dict(**score, supplied=True, creditsEligible=False, returnSeconds=returned["elapsed"], **extra)
 
 
 if __name__ == "__main__":
@@ -178,7 +227,7 @@ if __name__ == "__main__":
                 eye.emit("verified", **audit_result([json.loads(line) for line in f]))
             raise SystemExit(0)
         check(args.version, "Missing version")
-        error = eye.run(args, trial_type=Return)
+        error = eye.run(args, trial_type=Travel if args.reach else Return)
     except (Exception, KeyboardInterrupt) as exc:
         eye.emit("failed", reason=str(exc), supplied=True, creditsEligible=False)
         raise SystemExit(1)
