@@ -241,12 +241,241 @@ impl Brain {
     }
 }
 
+// A recent hit keeps automatic combat tracking the attacker for ten seconds.
+// The ground evader cannot act in water. Keep the actual melee aim and swing,
+// but swim away from a mixed pack if a nearby bank has dry running room.
+fn escape_bank(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+    let mut surface = s.feet();
+    if w.block(surface)?.is_water() {
+        surface = surface.up();
+    }
+    let open = |p: BlockPos| w.block(p).is_some_and(|b| b.is_air());
+    let wet = |p: BlockPos| w.block(p).is_some_and(|b| b.id == "water" && !b.dangerous);
+    if !wet(surface.down()) || !open(surface) || !open(surface.up()) {
+        return None;
+    }
+    let threats: Vec<_> = s
+        .entities
+        .iter()
+        .filter(|e| s.automatic_threat(e) && e.pos.distance_sqr(s.pos) < 16. * 16.)
+        .collect();
+    if threats.len() < 2
+        || !threats.iter().any(|e| {
+            matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager")
+                && (e.targeting_me
+                    || s.attacker == Some(e.id)
+                    || crate::combat::line_of_sight(w, s.eye(), e.eye()))
+        })
+    {
+        return None;
+    }
+    let mut best = None;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let axis = Vec3::new(dx as f64, 0., dz as f64);
+        if threats.iter().any(|e| e.pos.sub(s.pos).dot(axis) > 0.) {
+            continue;
+        }
+        for n in 1..=8 {
+            let p = surface.offset(n * dx, 0, n * dz);
+            if wet(p.down()) && open(p) && open(p.up()) {
+                continue;
+            }
+            let lip = if open(p) { p } else { p.up() };
+            if lip != p && !open(p.offset(-dx, 2, -dz)) {
+                break;
+            }
+            if !(0..=2).all(|i| crate::brain::shore::landing(s, w, lip.offset(dx * i, 0, dz * i))) {
+                break;
+            }
+            let delta = lip.bottom_center().sub(s.pos).horizontal();
+            // Including the subcell centering correction, no portion of
+            // this swim should take us closer to either pursuer.
+            if threats.iter().any(|e| e.pos.sub(s.pos).dot(delta) > 0.) {
+                break;
+            }
+            let gap = threats
+                .iter()
+                .map(|e| lip.bottom_center().sub(e.pos).horizontal_length())
+                .fold(12., f64::min);
+            let score = gap - 1.5 * delta.horizontal_length();
+            if best.is_none_or(|(old, _)| score > old) {
+                best = Some((score, lip));
+            }
+            break;
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+impl Brain {
+    pub(in crate::brain) fn swim_from_pack(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        input: &mut Controls,
+    ) {
+        if !s.in_water
+            || s.eye_in_water
+            || s.in_lava
+            || s.gliding
+            || s.vehicle.is_some()
+            || s.health > 12.
+            || s.dead
+            || !s.integrated
+            || s.creative
+            || s.screen_open
+            || s.menu.is_some()
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            || self.combat.order.is_some()
+            || self.combat.guard.is_some()
+            || !self.combat.self_defense
+            || self.extra.paused
+            || self.extra.busy()
+            || self.workshop.busy()
+            || input.use_click
+            || input.use_hold
+            || s.using_item
+            || s.blocking
+            || s.count("shield") > 0
+            || s.offhand().is_some_and(|it| it.short() == "shield")
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.fuse_lit)
+            || !self
+                .campaign
+                .as_ref()
+                .and_then(|c| c.stages.get(c.index))
+                .is_some_and(|stage| {
+                    stage.s("goal") == Some("credits")
+                        && stage.b("freshWorld") == Some(true)
+                        && stage.b("explore") != Some(false)
+                })
+        {
+            return;
+        }
+        let Some(p) = escape_bank(s, w) else {
+            return;
+        };
+        let yaw = input.yaw.unwrap_or(s.yaw);
+        let heading = p.bottom_center().sub(s.pos).horizontal().normalize();
+        input.forward = heading.dot(crate::geom::view_vector(yaw, 0.)) as f32;
+        input.strafe = heading.dot(crate::geom::view_vector(yaw - 90., 0.)) as f32;
+        input.jump = true;
+        input.sprint = false;
+        input.sneak = false;
+        input.active = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::path::MoveKind;
     use crate::sim::{GridWorld, Sim};
     use crate::snapshot::EntityInfo;
+
+    #[test]
+    fn mixed_pursuit_keeps_the_axe_hit_while_swimming_to_a_clear_bank() {
+        use crate::geom::view_vector;
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for rise in [0, 1] {
+                let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 63.3, 0.5));
+                sim.give(0, "stone_axe", 1);
+                sim.give(38, "iron_chestplate", 1);
+                let mut s = sim.snapshot();
+                s.integrated = true;
+                let mut b = Brain::new("qa", "session".into());
+                let args = Json::obj().with("goal", "credits").with("freshWorld", true);
+                assert_eq!(
+                    b.call("agent.campaign_start", &args, &s, &sim.world)
+                        .b("active"),
+                    Some(true)
+                );
+                s.in_water = true;
+                s.on_ground = false;
+                s.eye_in_water = false;
+                s.health = 8.;
+                s.food = 12;
+                s.attacker = Some(2);
+                let axis = Vec3::new(dx as f64, 0., dz as f64);
+                for (id, kind, d) in [(1, "zombie", 2.5), (2, "skeleton", 8.)] {
+                    s.entities.push(EntityInfo {
+                        id,
+                        kind: format!("minecraft:{kind}"),
+                        alive: true,
+                        hostile: true,
+                        pos: s.pos.sub(axis.scale(d)).add(Vec3::new(0., 0.7, 0.)),
+                        width: 0.6,
+                        height: 1.9,
+                        ..Default::default()
+                    });
+                }
+                let surface = s.feet().up();
+                for i in 0..4 {
+                    sim.world.set(surface.offset(dx * i, -1, dz * i), "water");
+                }
+                if rise == 1 {
+                    for i in 4..=6 {
+                        sim.world.set(surface.offset(dx * i, 0, dz * i), "stone");
+                    }
+                }
+                let exit = surface.offset(4 * dx, rise, 4 * dz);
+                assert_eq!(escape_bank(&s, &sim.world), Some(exit));
+                let yaw = crate::geom::yaw_of(axis.scale(-1.));
+                let original = Controls {
+                    forward: 1.,
+                    yaw: Some(yaw),
+                    attack_click: true,
+                    ..Controls::idle()
+                };
+                let mut c = original.clone();
+                b.swim_from_pack(&s, &sim.world, &mut c);
+                assert!(c.jump && c.attack_click && c.yaw == Some(yaw));
+                let v = view_vector(yaw, 0.)
+                    .scale(c.forward as f64)
+                    .add(view_vector(yaw - 90., 0.).scale(c.strafe as f64));
+                assert!(axis.dot(v) > 0.99);
+                for gate in [
+                    "shield",
+                    "solo_enemy",
+                    "submerged",
+                    "shared",
+                    "healthy",
+                    "dry",
+                    "flank",
+                ] {
+                    let mut bad = s.clone();
+                    match gate {
+                        "shield" => {
+                            bad.inventory[40] = Some(crate::snapshot::Item::new("shield", 1))
+                        }
+                        "solo_enemy" => {
+                            bad.entities.remove(0);
+                        }
+                        "submerged" => bad.eye_in_water = true,
+                        "shared" => bad.integrated = false,
+                        "healthy" => bad.health = 20.,
+                        "dry" => bad.in_water = false,
+                        _ => bad.entities[0].pos = s.pos.add(axis.scale(1.5)),
+                    }
+                    let mut c = original.clone();
+                    b.swim_from_pack(&bad, &sim.world, &mut c);
+                    assert!(c.forward == 1. && !c.jump, "{gate}");
+                }
+                for (p, id) in [
+                    (exit.down(), "magma_block"),
+                    (exit.offset(2 * dx, 0, 2 * dz), "lava"),
+                    (surface.offset(2 * dx, 1, 2 * dz), "stone"),
+                    (surface.offset(dx, -1, dz), "lava"),
+                ] {
+                    let mut w = sim.world.clone();
+                    w.set(p, id);
+                    assert!(escape_bank(&s, &w).is_none(), "{p:?}");
+                }
+            }
+        }
+    }
 
     fn reversal() -> (Pack, Snapshot, GridWorld, Navigator, Controls) {
         let sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));

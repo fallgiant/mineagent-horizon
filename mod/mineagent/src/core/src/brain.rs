@@ -1142,6 +1142,7 @@ impl Brain {
             self.event(&kind, data);
         }
         if let Some(mut c) = combat {
+            self.swim_from_pack(s, world, &mut c);
             if exposed { self.combat.release_meal(s, &mut c); }
             return c;
         }
