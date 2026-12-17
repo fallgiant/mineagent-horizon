@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+Build `23d0595cc701` completed the [eight-block shaft return](results/dec17/shaft4.jsonl) in 326 ticks versus 493 on the earlier run. It [recovered dry gravel](results/dec17/shallow_gravel1.jsonl). In matched underground rooms it [slept until dawn](results/dec17/rest_cave1.jsonl) and [made no bed clicks for 104 ticks with a nearby zombie](results/dec17/rest_cave2.jsonl). These tests used supplied fixtures.
+
 Build `74c2fbb933d2` passed two supplied survival trials. Server counters confirmed [one table placement and one break for four iron armor recipes](results/dec17/armor_batch2.jsonl). With [oak plank fuel](results/dec17/iron_overlap3.jsonl), the bot mined one adjacent ore while smelting, added it to the same furnace within 33 ticks and retrieved three ingots. This covers a checked nearby seam. Longer mining trips away from the furnace remain unverified.
 
 Build `native-7ec3f5b-74ce0e256791` passed four [precision landings](results/7ec3f5b-74ce0e256791/course71.jsonl) in a disposable world. Both drift directions and both recovery directions finished at full health.
