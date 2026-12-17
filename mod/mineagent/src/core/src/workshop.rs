@@ -636,6 +636,7 @@ pub struct StationJob {
     explicit_fuel: bool,
     mixed: Option<MixedBatch>,
     vein: Option<overlap::Vein>,
+    plank_load: Option<overlap::PlankLoad>,
     count: u32,
     starting_output: u32,
     loaded: bool,
@@ -678,6 +679,7 @@ impl StationJob {
             explicit_fuel: false,
             mixed: None,
             vein: None,
+            plank_load: None,
             count: 0,
             starting_output: 0,
             loaded: false,
@@ -1207,6 +1209,9 @@ impl StationJob {
                 return Step::Run(c);
             }
         }
+        if self.plank_load.is_some() {
+            return self.load_overlap_planks(s, menu, world, ledger);
+        }
         if menu.slot(1).is_none() && !lit {
             if let Some(c) = self.quick_move_player(menu, &fuel) {
                 return Step::Run(c);
@@ -1305,6 +1310,9 @@ impl StationJob {
             return Step::Wait;
         };
         if self.mixed.is_some() { return self.mixed_tick(s, menu); }
+        if self.plank_load.is_some() && let Some(step) = self.check_overlap_planks(s, menu, world, ledger) {
+            return step;
+        }
         if self.vein.is_some() && let Some(step) = self.overlap_tick(s, world, ledger, menu) {
             return step;
         }
@@ -1344,6 +1352,9 @@ impl StationJob {
         let lit = self.pos.is_some_and(|p| furnace_lit(world, p));
         if !lit && menu.slot(1).is_none() && menu.slot(0).is_some() && self.ticks - self.last_load >= 5 {
             let fuel = self.fuel.clone().unwrap();
+            if self.plank_load.is_some() {
+                return self.fail(s, world, ledger, "overlap_plank_budget_exhausted");
+            }
             let replacement = if self.explicit_fuel { (s.count(&fuel) > 0).then_some(fuel) } else { choose_fuel(s, &input, self.count - collected) };
             match replacement {
                 None => return self.fail(s, world, ledger, "fuel_exhausted_before_target"),

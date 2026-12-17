@@ -5,6 +5,43 @@ use super::*;
 const RAW: &str = "minecraft:raw_iron";
 const INGOT: &str = "minecraft:iron_ingot";
 
+pub(super) enum PlankLoad {
+    Ready,
+    Pending { left: u32, amount: u32, tick: u64 },
+    Confirmed,
+}
+
+// Cover the entire original stack and one extra drop, with no refuel
+// while the player is mining. Keep the same handle reserve as mixed iron.
+fn boards_needed(ore: u32) -> u32 {
+    ((ore + 1) * 200).div_ceil(300)
+}
+
+fn funded(s: &Snapshot, id: &str, ore: u32) -> bool {
+    let needed = boards_needed(ore);
+    id.ends_with("_planks")
+        && automatic_fuel(id, RAW)
+        && s.inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|i| i.id == id && i.count >= needed)
+        && plank_supply(s).iter().map(|(_, n)| *n).sum::<u32>() >= needed
+}
+
+fn overlap_fuel(s: &Snapshot, ore: u32) -> Option<&str> {
+    let stock = || s.inventory.iter().take(36).flatten();
+    ["minecraft:coal", "minecraft:charcoal"]
+        .into_iter()
+        .find(|id| stock().any(|i| i.id == *id && i.count > 0))
+        .or_else(|| {
+            stock()
+                .filter(|i| funded(s, &i.id, ore))
+                .max_by_key(|i| i.count)
+                .map(|i| i.id.as_str())
+        })
+}
+
 pub(super) struct Vein {
     target: BlockPos,
     origin: Option<BlockPos>,
@@ -76,6 +113,12 @@ fn safe_face(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
 pub(crate) fn iron_overlap(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Json> {
     let n = s.count(RAW);
     if !(2..8).contains(&n)
+        || !s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|i| i.id == RAW && i.count == n)
         || !quiet(s)
         || s.menu.is_some()
         || s.screen_open
@@ -86,9 +129,7 @@ pub(crate) fn iron_overlap(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
     {
         return None;
     }
-    let fuel = ["minecraft:coal", "minecraft:charcoal"]
-        .into_iter()
-        .find(|id| s.count(id) > 0)?;
+    let fuel = overlap_fuel(s, n)?;
     let args = Json::obj()
         .with("input", RAW)
         .with("output", INGOT)
@@ -119,12 +160,15 @@ impl Workshop {
             && st.mixed.is_none()
             && st.input.as_deref() == Some(RAW)
             && st.output.as_deref() == Some(INGOT)
-            && matches!(
-                st.fuel.as_deref(),
-                Some("minecraft:coal" | "minecraft:charcoal")
-            )
+            && st.fuel.as_deref().is_some_and(|id| {
+                matches!(id, "minecraft:coal" | "minecraft:charcoal")
+                    || id.ends_with("_planks") && automatic_fuel(id, RAW)
+            })
             && (2..8).contains(&st.count)
         {
+            if st.fuel.as_deref().is_some_and(|id| id.ends_with("_planks")) {
+                st.plank_load = Some(PlankLoad::Ready);
+            }
             st.vein = Some(Vein {
                 target,
                 origin: None,
@@ -144,6 +188,87 @@ impl StationJob {
                     && block_is(w, p, "furnace")
                     && interact::reachable(s, p)
             })
+    }
+
+    pub(super) fn load_overlap_planks(
+        &mut self,
+        s: &Snapshot,
+        m: &MenuView,
+        w: &dyn BlockView,
+        l: &Ledger,
+    ) -> Step {
+        let id = self.fuel.as_deref().unwrap();
+        if (m.slot(0).is_none() || s.count(RAW) != 0) && self.since() < 40 {
+            return Step::Wait;
+        }
+        if !self.owned_here(s, w, l)
+            || !Interrupted::solo(s)
+            || m.kind != "minecraft:furnace"
+            || m.container != 3
+            || m.slots.len() != 39
+            || !matches!(self.plank_load, Some(PlankLoad::Ready))
+            || !funded(s, id, self.count)
+            || !m
+                .slot(0)
+                .is_some_and(|i| i.id == RAW && i.count == self.count)
+            || m.slot(2).is_some()
+        {
+            return self.abandon_mixed("overlap_plank_load_changed");
+        }
+        let amount = boards_needed(self.count);
+        let Some(c) = transfer(m, id, amount, 1) else {
+            return self.abandon_mixed("overlap_plank_transfer_unavailable");
+        };
+        self.plank_load = Some(PlankLoad::Pending {
+            left: s.count(id) - amount,
+            amount,
+            tick: self.ticks,
+        });
+        self.enter("smelting");
+        Step::Run(c)
+    }
+
+    // The adapter may still be placing individual planks. Never close
+    // the menu until the cursor is empty and the first board has ignited.
+    pub(super) fn check_overlap_planks(
+        &mut self,
+        s: &Snapshot,
+        m: &MenuView,
+        w: &dyn BlockView,
+        l: &Ledger,
+    ) -> Option<Step> {
+        let Some(PlankLoad::Pending { left, amount, tick }) = self.plank_load else {
+            return if matches!(self.plank_load, Some(PlankLoad::Ready)) {
+                Some(self.abandon_mixed("overlap_plank_load_interrupted"))
+            } else {
+                None
+            };
+        };
+        let id = self.fuel.as_deref().unwrap();
+        if !self.owned_here(s, w, l)
+            || !Interrupted::solo(s)
+            || m.kind != "minecraft:furnace"
+            || m.container != 3
+            || m.slots.len() != 39
+            || m.slot(1).is_some_and(|i| i.id != id || i.count > amount)
+            || !m
+                .slot(0)
+                .is_some_and(|i| i.id == RAW && i.count == self.count)
+            || m.slot(2).is_some()
+            || self.ticks.saturating_sub(tick) > 80
+        {
+            return Some(self.abandon_mixed("overlap_plank_transfer_unconfirmed"));
+        }
+        if m.carried.is_some()
+            || s.count(id) != left
+            || !m.slot(1).is_some_and(|i| i.count == amount - 1)
+            || !furnace_lit(w, self.pos.unwrap())
+        {
+            return Some(Step::Wait);
+        }
+        self.plank_load = Some(PlankLoad::Confirmed);
+        self.last_load = self.ticks;
+        None
     }
 
     pub(super) fn overlap_tick(
@@ -209,6 +334,7 @@ impl StationJob {
         let n = s.count(RAW);
         if n == 0
             || self.count + n > 8
+            || self.plank_load.is_some() && n > 1
             || !quiet(s)
             || !furnace_lit(w, self.pos?)
             || m.slot(m.player_slot_with(RAW)?)?.count != n
@@ -287,6 +413,10 @@ mod tests {
         let (mut b, p) = bench();
         let mut s = b.snapshot();
         assert!(iron_overlap(&s, &b.sim.world, p).is_some());
+        s.inventory[1] = Some(Item::new(RAW, 1));
+        s.inventory[4] = Some(Item::new(RAW, 1));
+        assert!(iron_overlap(&s, &b.sim.world, p).is_none());
+        s.inventory[4] = None;
         s.inventory[1] = Some(Item::new(RAW, 8));
         assert!(iron_overlap(&s, &b.sim.world, p).is_none());
         for (q, id) in [
@@ -301,59 +431,102 @@ mod tests {
         }
     }
 
+    const OAK: &str = "minecraft:oak_planks";
+
+    #[test]
+    fn reserve_handles_and_fund_the_extra_drop_in_one_stack() {
+        let (mut b, _) = bench();
+        b.sim.give(4, OAK, 12);
+        assert_eq!(overlap_fuel(&b.snapshot(), 7), Some("minecraft:coal"));
+        b.sim.give(2, "minecraft:crimson_planks", 64);
+        for n in 2..8 {
+            let needed = boards_needed(n);
+            assert!(needed * 300 >= (n + 1) * 200 && (needed - 1) * 300 < (n + 1) * 200);
+            b.sim.give(4, OAK, needed + 1);
+            assert_eq!(overlap_fuel(&b.snapshot(), n), None);
+            b.sim.give(4, OAK, needed + 2);
+            assert_eq!(overlap_fuel(&b.snapshot(), n), Some(OAK));
+        }
+        b.sim.give(4, OAK, 3);
+        b.sim.give(5, OAK, 3);
+        b.sim.give(6, "minecraft:stick", 2);
+        assert_eq!(overlap_fuel(&b.snapshot(), 7), None);
+        assert_eq!(overlap_fuel(&b.snapshot(), 3), Some(OAK));
+    }
+
     #[test]
     fn finish_private_load_with_confirmed_pickup_or_abort_on_live_flood() {
-        for flood in [false, true] {
-            let (mut b, p) = bench();
-            let mut ws = Workshop::default();
+        finish_load(false, false, 1);
+        finish_load(false, true, 1);
+    }
+
+    #[test]
+    fn planks_are_capped_even_with_surplus_wood_or_extra_ore() {
+        finish_load(true, false, 1);
+        finish_load(true, true, 1);
+        finish_load(true, false, 3);
+    }
+
+    fn finish_load(planks: bool, flood: bool, drop_count: u32) {
+        let (mut b, p) = bench();
+        if planks {
+            b.sim.give(2, OAK, 12);
+        }
+        let mut ws = Workshop::default();
+        let s = b.snapshot();
+        let plan = iron_overlap(&s, &b.sim.world, p).unwrap();
+        ws.start(
+            "ore",
+            "furnace.smelt",
+            plan.get("arguments").unwrap(),
+            &s,
+            &b.sim.world,
+        )
+        .unwrap();
+        ws.mine_while_lit(p);
+        let mut started = false;
+        let mut added = false;
+        let mut receipt = false;
+        let mut completed = false;
+        for _ in 0..1400 {
             let s = b.snapshot();
-            let plan = iron_overlap(&s, &b.sim.world, p).unwrap();
-            ws.start(
-                "ore",
-                "furnace.smelt",
-                plan.get("arguments").unwrap(),
-                &s,
-                &b.sim.world,
-            )
-            .unwrap();
-            ws.mine_while_lit(p);
-            let mut started = false;
-            let mut added = false;
-            let mut receipt = false;
-            let mut completed = false;
-            for _ in 0..1400 {
-                let s = b.snapshot();
-                let result = ws.tick(&s, &b.sim.world);
-                for (event, _) in result.events {
-                    if event == "iron_overlap_started" {
-                        started = true;
-                        if flood {
-                            b.sim.world.set(p.offset(1, 0, 0), "water");
-                        }
+            let result = ws.tick(&s, &b.sim.world);
+            for (event, _) in result.events {
+                if event == "iron_overlap_started" {
+                    started = true;
+                    if planks {
+                        assert_eq!(s.count(OAK), 10);
                     }
-                    if event == "iron_overlap_loaded" {
-                        receipt = true;
+                    if flood {
+                        b.sim.world.set(p.offset(1, 0, 0), "water");
                     }
                 }
-                b.step(&result.controls.unwrap_or_default());
-                if !added && b.sim.world.block(p).unwrap().is_air() {
-                    assert!(started && !flood);
-                    // The simulator omits ordinary mining drops.
-                    b.add(Item::new(RAW, 1));
-                    added = true;
-                }
-                if let Some((_, ok, r)) = result.finished {
-                    assert!(ok, "{r}");
-                    completed = true;
-                    break;
+                if event == "iron_overlap_loaded" {
+                    receipt = true;
                 }
             }
-            assert!(started && completed);
-            assert_eq!(receipt, !flood);
-            let s = b.snapshot();
-            assert_eq!(s.count(INGOT), if flood { 2 } else { 3 });
-            assert_eq!(s.count("furnace"), 1);
-            assert_eq!(s.count(RAW), 0);
+            b.step(&result.controls.unwrap_or_default());
+            if !added && b.sim.world.block(p).unwrap().is_air() {
+                assert!(started && !flood);
+                // The simulator omits ordinary mining drops.
+                b.add(Item::new(RAW, drop_count));
+                added = true;
+            }
+            if let Some((_, ok, r)) = result.finished {
+                assert!(ok, "{r}");
+                completed = true;
+                break;
+            }
+        }
+        assert!(started && completed);
+        let extended = !flood && drop_count == 1;
+        assert_eq!(receipt, extended);
+        let s = b.snapshot();
+        assert_eq!(s.count(INGOT), if extended { 3 } else { 2 });
+        assert_eq!(s.count("furnace"), 1);
+        assert_eq!(s.count(RAW), if flood || extended { 0 } else { drop_count });
+        if planks {
+            assert_eq!(s.count(OAK), 10);
         }
     }
 }
