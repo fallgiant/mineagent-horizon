@@ -14,7 +14,7 @@ impl Rim {
     }
     // Only one side outlet at the source height, above the second drain.
     // The front pocket replaces the verified dirt plug after the columns set.
-    fn collar(self, w: &dyn BlockView, src: BlockPos) -> bool {
+    fn collar(self, w: &dyn BlockView, src: BlockPos, material: &str) -> bool {
         let cobble = |x, z| {
             w.block(self.p(x, 4, z))
                 .is_some_and(|b| b.id == "cobblestone")
@@ -23,7 +23,7 @@ impl Rim {
             cobble(1, 1)
                 && cobble(0, 0)
                 && cobble(2, 1)
-                && w.block(self.p(1, 4, -1)).is_some_and(|b| b.id == "dirt")
+                && w.block(self.p(1, 4, -1)).is_some_and(|b| b.id == material)
                 && w.block(self.p(2, 4, 0)).is_some_and(|b| {
                     b.is_air()
                         || b.id == "obsidian"
@@ -185,6 +185,41 @@ fn plug_hand(s: &Snapshot) -> Option<&'static str> {
             .any(|i| i.short() == *id && i.count > 0 && i.durability_left() != Some(0))
     })
 }
+fn pick(s: &Snapshot, uses: u32) -> Option<&'static str> {
+    [
+        "stone_pickaxe",
+        "iron_pickaxe",
+        "diamond_pickaxe",
+        "netherite_pickaxe",
+    ]
+    .into_iter()
+    .find(|id| {
+        let mut stock = s
+            .inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .filter(|i| i.short() == *id && i.count > 0);
+        // Hotbar selection is by ID. Every matching pick must be usable.
+        stock.clone().next().is_some()
+            && stock.all(|i| i.durability_left().is_some_and(|n| n >= uses))
+    })
+}
+fn material(s: &Snapshot) -> Option<&'static str> {
+    let dirt = s
+        .inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|i| i.short() == "dirt")
+        .map(|i| i.count)
+        .sum::<u32>();
+    if dirt >= 2 {
+        Some("dirt")
+    } else {
+        pick(s, 2).map(|_| "cobblestone")
+    }
+}
 struct Plan {
     rim: Rim,
     supply: Vec<(BlockPos, BlockPos)>,
@@ -205,8 +240,7 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, before_fill: bool) -> Option<Plan
         || [
             ("water_bucket", if before_fill { 0 } else { 1 }),
             ("bucket", if before_fill { 2 } else { 1 }),
-            ("dirt", 2),
-            ("cobblestone", 12),
+            ("cobblestone", if material(s)? == "dirt" { 12 } else { 14 }),
         ]
         .iter()
         .any(|&(id, n)| {
@@ -257,6 +291,7 @@ pub(super) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
         Json::obj()
             .with("kind", "speedcast")
             .with("compactEdge", true)
+            .with("plug", material(s)?)
             .with("observedAt", plan.rim.p(1, 1, -1).arr())
             .with("base", plan.rim.origin.arr())
             .with("blocksNeeded", 14)
@@ -287,13 +322,13 @@ enum Act {
 }
 
 type Job = (BlockPos, Act);
-fn program(r: Rim) -> Vec<Job> {
+fn program(r: Rim, material: &'static str) -> Vec<Job> {
     let p = |x, y, z| r.p(x, y, z);
     let edge = |x| p(x, 1, -1);
     let high = p(1, 3, -2);
     let low = p(2, 2, -2);
     let mut v = vec![
-        (edge(1), Act::Place(p(1, 0, 0), p(1, -1, 0), "dirt")),
+        (edge(1), Act::Place(p(1, 0, 0), p(1, -1, 0), material)),
         (edge(2), Act::Place(p(2, 0, 0), p(1, 0, 0), "water_bucket")),
         (edge(1), Act::Remove(p(1, 0, 0))),
         (edge(2), Act::Scoop(p(2, 0, 0), true)),
@@ -322,7 +357,7 @@ fn program(r: Rim) -> Vec<Job> {
     v.extend([
         (edge(0), Act::Place(p(0, 4, 0), p(0, 4, 1), "cobblestone")),
         (edge(0), Act::Place(p(0, 4, -1), p(0, 4, 0), "cobblestone")),
-        (edge(1), Act::Place(corner, p(0, 4, -1), "dirt")),
+        (edge(1), Act::Place(corner, p(0, 4, -1), material)),
         (edge(1), Act::Place(src, p(1, 4, 1), "water_bucket")),
     ]);
     for (side, wx) in [(0, 1), (3, 2)] {
@@ -338,7 +373,7 @@ fn program(r: Rim) -> Vec<Job> {
     // x=1 keeps both drains wet while the last two buckets are collected.
     v.extend([
         (edge(2), Act::Cast(p(2, 4, 0), p(2, 4, 1), src)),
-        (edge(2), Act::Cast(p(2, 0, 0), p(2, -1, 0), p(1, 0, 0))),
+        (edge(1), Act::Cast(p(2, 0, 0), p(2, -1, 0), p(1, 0, 0))),
         (edge(1), Act::Cast(p(1, 0, 0), p(1, -1, 0), p(1, 1, 0))),
         (edge(1), Act::Scoop(src, true)),
         (edge(1), Act::Remove(corner)),
@@ -387,6 +422,8 @@ pub(super) struct Run {
     progress: u64,
     receipt: Option<Receipt>,
     water: Option<BlockPos>,
+    plug: &'static str,
+    owned: Option<BlockPos>,
     cut: Option<u64>,
 }
 impl Run {
@@ -400,14 +437,18 @@ impl Run {
         }
         let plan = choose(s, w)?;
         let r = plan.rim;
-        if j.get("base") != Some(&Json::from(r.origin.arr()))
+        let plug = material(s)?;
+        if j.s("plug") != Some(plug)
+            || j.get("base") != Some(&Json::from(r.origin.arr()))
             || j.get("observedAt") != Some(&Json::from(r.p(1, 1, -1).arr()))
         {
             return None;
         }
         Some(Self {
             plan,
-            jobs: program(r),
+            jobs: program(r, plug),
+            plug,
+            owned: None,
             i: 0,
             started: s.tick,
             progress: s.tick,
@@ -489,6 +530,12 @@ impl Run {
             }
             match receipt.act {
                 Act::Place(p, _, "water_bucket") => self.water = Some(p),
+                Act::Place(p, _, id)
+                    if id == self.plug
+                        && (p == self.plan.rim.p(1, 0, 0) || p == self.plan.rim.p(1, 4, -1)) =>
+                {
+                    self.owned = Some(p)
+                }
                 Act::Scoop(_, true) => self.water = None,
                 _ => {}
             }
@@ -522,7 +569,7 @@ impl Run {
         if let Some(src) = self.water
             && src.y == r.origin.y + 4
             && !matches!(act, Act::Scoop(_, true))
-            && (!r.collar(w, src)
+            && (!r.collar(w, src, self.plug)
                 || (src == p(1, 4, 0) && r.leak(w))
                 || s.tick - self.progress > 150)
         {
@@ -583,7 +630,8 @@ impl Run {
         }
         let (id, step) = match act {
             Act::Remove(q) => {
-                if !w.block(q).is_some_and(|b| b.id == "dirt") {
+                if !w.block(q).is_some_and(|b| b.id == self.plug) {
+                    self.owned = None;
                     if self.cut.is_none() {
                         return None;
                     }
@@ -609,7 +657,14 @@ impl Run {
                 {
                     return None;
                 }
-                let tool = plug_hand(s)?;
+                if self.owned != Some(q) {
+                    return None;
+                }
+                let tool = if self.plug == "cobblestone" {
+                    pick(s, if q.y == r.origin.y { 2 } else { 1 })?
+                } else {
+                    plug_hand(s)?
+                };
                 if !held(s, tool) {
                     return Some(ready(tool));
                 }
@@ -621,7 +676,7 @@ impl Run {
                     ));
                 }
                 self.cut.get_or_insert(s.tick);
-                return Some(("edge.break".into(), xyz(q)));
+                return Some(("edge.break".into(), xyz(q).with("expected", self.plug)));
             }
             Act::Scoop(q, water) => {
                 if s.count("bucket") == 0 || !source(w, q, water) || water && self.water != Some(q)
@@ -642,7 +697,10 @@ impl Run {
             _ => {
                 let (q, support, id) = match act {
                     Act::Place(q, support, id) => {
-                        if id == "water_bucket" && q.y == r.origin.y + 4 && !r.collar(w, q) {
+                        if id == "water_bucket"
+                            && q.y == r.origin.y + 4
+                            && !r.collar(w, q, self.plug)
+                        {
                             return None;
                         }
                         if q == p(1, 0, 0) || q == p(2, 0, 0) {
@@ -655,8 +713,23 @@ impl Run {
                         (q, support, id)
                     }
                     Act::Cast(q, support, coolant) => {
-                        if q == p(2, 0, 0) && !(1..=3).all(|y| air(w, p(2, y, 0))) {
-                            return Some(pause());
+                        // The primary chute continuously replenishes the
+                        // second from the side, even after its cap sets.
+                        // A flowing chute is safe above a supported pour,
+                        // provided the low backstop still protects the pool.
+                        if q == p(2, 0, 0)
+                            && (!obs(w, p(2, 4, 0))
+                                || !(1..=2).all(|x| {
+                                    w.block(p(x, 1, 1)).is_some_and(|b| b.id == "cobblestone")
+                                })
+                                || !(1..=3).all(|y| {
+                                    w.block(p(2, y, 0)).is_some_and(|b| {
+                                        b.is_air()
+                                            || matches!(b.fluid, Fluid::Water { source: false, .. })
+                                    })
+                                }))
+                        {
+                            return None;
                         }
                         if self.water.is_none()
                             || !w.block(q).is_some_and(|b| {
@@ -898,15 +971,50 @@ mod tests {
             sim.world.set(r.p(x, 4, z), "cobblestone");
         }
         sim.world.set(r.p(1, 4, -1), "dirt");
-        assert!(r.collar(&sim.world, src));
+        assert!(r.collar(&sim.world, src, "dirt"));
         assert!(!r.leak(&sim.world));
         sim.world.set(r.p(1, 4, -1), "water[level=1]");
-        assert!(!r.collar(&sim.world, src));
+        assert!(!r.collar(&sim.world, src, "dirt"));
         assert!(r.leak(&sim.world));
         let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
         assert_eq!(tool, "inventory.ensure_hotbar");
         assert_eq!(args.s("item"), Some("bucket"));
         assert_eq!(run.i + 1, run.jobs.len());
+    }
+
+    #[test]
+    fn capped_column_can_remain_wet_until_source_pickup() {
+        let (r, mut sim) = fixture((0, 1));
+        let mut run = launch(&sim);
+        let src = r.p(1, 4, 0);
+        let target = r.p(2, 0, 0);
+        run.i = run
+            .jobs
+            .iter()
+            .position(|(_, a)| matches!(a,Act::Cast(q,_,_) if *q==target))
+            .unwrap();
+        run.water = Some(src);
+        sim.pos = run.jobs[run.i].0.bottom_center();
+        sim.give(2, "lava_bucket", 1);
+        sim.selected = 2;
+        for (x, z) in [(0, 0), (3, 0), (1, 1), (2, 1)] {
+            sim.world.set(r.p(x, 0, z), "obsidian");
+        }
+        for x in [1, 2] {
+            sim.world.set(r.p(x, 1, 1), "cobblestone");
+            sim.world.set(r.p(x, 4, 1), "cobblestone");
+            for y in 0..4 {
+                sim.world.set(r.p(x, y, 0), "water[level=8]");
+            }
+        }
+        sim.world.set(r.p(1, 4, -1), "dirt");
+        sim.world.set(r.p(0, 4, 0), "cobblestone");
+        sim.world.set(src, "water");
+        sim.world.set(r.p(2, 4, 0), "obsidian");
+        let (tool, _) = run.next(&snapshot(&sim), &sim.world).unwrap();
+        assert!(matches!(tool.as_str(), "player.look" | "world.use_block"));
+        sim.world.set(r.p(2, 1, 1), "air");
+        assert!(run.next(&snapshot(&sim), &sim.world).is_none());
     }
 
     #[test]
@@ -924,6 +1032,7 @@ mod tests {
         sim.inventory[2] = None;
         sim.selected = 1;
         run.i = 2;
+        run.owned = Some(q);
         run.water = Some(src);
         let mut s = snapshot(&sim);
         s.crosshair = Some(Crosshair::Block {
@@ -940,6 +1049,50 @@ mod tests {
         s.tick += 1;
         assert_eq!(run.next(&s, &sim.world).unwrap().0, "game.get_state");
         assert_eq!(run.i, 2);
+    }
+
+    #[test]
+    fn cobble_alternative_requires_durable_pick_and_own_confirmed_placement() {
+        let (r, mut sim) = fixture((0, 1));
+        sim.inventory[0] = None;
+        sim.give(1, "cobblestone", 14);
+        assert!(hint(&snapshot(&sim), &sim.world).is_none());
+        sim.give(4, "stone_pickaxe", 1);
+        let pick = sim.inventory[4].as_mut().unwrap();
+        pick.damage = pick.max_damage - 1;
+        assert!(hint(&snapshot(&sim), &sim.world).is_none());
+        sim.inventory[4].as_mut().unwrap().damage -= 1;
+        let mut run = launch(&sim);
+        let q = r.p(1, 0, 0);
+        assert_eq!(run.plug, "cobblestone");
+        assert!(matches!(run.jobs[0].1,Act::Place(pos,_,"cobblestone") if pos==q));
+        sim.world.set(q, "cobblestone");
+        sim.give(1, "cobblestone", 13);
+        sim.pos = r.p(1, 1, -1).bottom_center();
+        sim.tick = 5;
+        run.receipt = Some(Receipt {
+            act: run.jobs[0].1,
+            clicked: 0,
+            before: 14,
+            empty: 1,
+        });
+        run.next(&snapshot(&sim), &sim.world).unwrap();
+        assert_eq!(run.owned, Some(q));
+        run.i = 2;
+        let mut s = snapshot(&sim);
+        s.selected = 4;
+        s.crosshair = Some(Crosshair::Block {
+            pos: q,
+            face: [0, 1, 0],
+        });
+        let (tool, args) = run.next(&s, &sim.world).unwrap();
+        assert_eq!(tool, "edge.break");
+        assert_eq!(args.s("expected"), Some("cobblestone"));
+        // A replacement at the same coordinates is never ours again.
+        sim.world.set(q, "air");
+        run.next(&s, &sim.world).unwrap();
+        sim.world.set(q, "cobblestone");
+        assert!(run.next(&s, &sim.world).is_none());
     }
 
     #[test]
@@ -988,7 +1141,7 @@ mod tests {
         for dir in DIR {
             let (r, mut sim) = fixture(dir);
             let mut casts = 0;
-            for (stand, act) in program(r) {
+            for (stand, act) in program(r, "dirt") {
                 sim.pos = stand.bottom_center();
                 assert!(
                     solid(&sim.world, stand.down()) && air(&sim.world, stand),
