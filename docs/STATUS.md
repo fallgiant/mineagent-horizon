@@ -4,6 +4,8 @@ The December 18 fleet selector was updated to `native-7ec3f5b-a9f6c56b5a5f` with
 
 Build 206 comes from `b27aa3c`. The integrated suite passed 2,053 Rust and 1,080 Python tests. Changes include sulfur escape checks, recovery after a lost portal approach, shielded movement under blaze crossfire and additional shots at the final healing crystal.
 
+The [supplied mixed End trial](results/dec18/end-mixed-v205.jsonl) on build 205 reached credits in 1,399.4 seconds. One bed hit dealt 36.05 damage. The bot cleared the crystals and finished the fight after the bed setup failed. The input sequence remained at 36. The saved-world audit confirmed the dragon kill and credits. This is a fallback win with a supplied iron kit and contributes zero fresh wins.
+
 The [sulfur recovery replay](results/dec18/sulfur-recovery-v205.jsonl) on build 205 climbed from Y −12 to Y 65 at full health in 163.13 seconds. The original run failed after 229 retries without movement. The replay reached its time limit while scouting. Neither counts toward the streak.
 
 The [low-ceiling lava trial](results/dec18/shelf-v201.jsonl) passed in 285.849 seconds on build 201. The server recorded ten obsidian mined and zero damage. MineAgent lit the portal and entered the Nether without mining the roof or floor. This supplied test is ineligible for the streak.
