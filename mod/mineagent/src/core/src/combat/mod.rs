@@ -833,6 +833,9 @@ impl Combat {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {
                 c.use_hold = false;
                 c.attack_click = true;
+                if intercept {
+                    self.survival.struck_at(s.tick, &target);
+                }
                 self.cadence.sent(s.millis);
                 self.weapons.attacked(held.ends_with("_axe"));
                 self.sword_probe = (target.is_player
@@ -1703,6 +1706,42 @@ mod tests {
             }
             assert_eq!(sim.attacks.len(), 1);
         }
+    }
+
+    #[test]
+    fn spider_knockback_does_not_drop_the_guard_during_axe_recharge() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.give(0, "stone_axe", 1);
+        sim.give(38, "iron_chestplate", 1);
+        sim.give(40, "shield", 1);
+        sim.tick = 300;
+        sim.entities.push(EntityInfo {
+            kind: "minecraft:spider".into(), health: Some(16.), height: 0.9, width: 1.4,
+            targeting_me: false, vel: Vec3::new(0., 0., -0.18),
+            ..zombie(46, Vec3::new(0.5, 64., 3.))
+        });
+        let mut combat = Combat::default();
+        let mut s = sim.snapshot();
+        for _ in 0..8 {
+            assert!(combat.prepare_defense(&s, &sim.world, 9.));
+            let input = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+            if input.attack_click { break; }
+            s.yaw = input.yaw.unwrap_or(s.yaw);
+            s.pitch = input.pitch.unwrap_or(s.pitch);
+            s.tick += 1;
+            s.millis += 50;
+        }
+        assert_eq!(combat.last_swing_tick, Some(s.tick));
+        s.tick += 4;
+        s.millis += 200;
+        s.attack_strength = 0.16;
+        s.entities[0].vel.z = 0.18;
+        s.entities[0].pos = s.pos.add(Vec3::new(0., 0.7, 2.15));
+        s.entities[0].health = Some(7.);
+        assert!(combat.prepare_defense(&s, &sim.world, 9.));
+        let input = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+        assert!(input.use_hold && !input.attack_click && !input.jump && !input.sprint);
+        assert_eq!(combat.state, "recharging");
     }
 
     #[test]

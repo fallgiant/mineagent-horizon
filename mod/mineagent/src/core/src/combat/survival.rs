@@ -153,9 +153,33 @@ pub(super) struct Defense {
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
     attempt: Option<(i32, u64, Option<f32>)>,
+    spider_swing: Option<(u64, i32, String, f32)>,
 }
 
 impl Defense {
+    pub(super) fn struck_at(&mut self, tick: u64, e: &EntityInfo) {
+        self.spider_swing = if e.short_kind() == "spider" && !e.uuid.is_empty() {
+            e.health.filter(|hp| hp.is_finite() && *hp > 0.)
+                .map(|hp| (tick, e.id, e.uuid.clone(), hp))
+        } else {
+            None
+        };
+    }
+
+    // An approaching spider can stop or move away during knockback. Keep
+    // guarding at melee range through one axe recharge only after seeing
+    // its health fall. A click alone never authorizes this continuation.
+    fn knocked_back_spider(&self, s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
+        let (tick, id, uuid, before) = self.spider_swing.as_ref()?;
+        let age = s.tick.checked_sub(*tick)?;
+        let e = s.entity(*id)?;
+        ((1..=30).contains(&age)
+            && !e.is_player && e.short_kind() == "spider" && &e.uuid == uuid
+            && s.automatic_threat(e) && e.health.is_some_and(|hp| hp > 0. && hp < *before)
+            && e.pos.is_finite() && e.pos.distance_sqr(s.pos) <= 3.5 * 3.5
+            && line_of_sight(w, s.eye(), e.eye())).then_some(*id)
+    }
+
     pub(super) fn walker_this_tick(&self, s: &Snapshot) -> Option<i32> {
         let (tick, id) = self.selected?;
         let e = s.entity(id)?;
@@ -213,7 +237,8 @@ impl Combat {
         }
         // Acquire before the first hit and retain the target through
         // knockback. Workshop interruption keeps its ordinary radius.
-        let Some(id) = detect(s, w, if prepared { 7. } else { 5.5 }) else {
+        let Some(id) = detect(s, w, if prepared { 7. } else { 5.5 })
+            .or_else(|| self.survival.knocked_back_spider(s, w)) else {
             return false;
         };
         let Some(e) = s.entity(id) else {
@@ -386,6 +411,41 @@ mod tests {
         let mut other = s.entities[0].clone();
         other.id += 1;
         s.entities.push(other);
+        assert!(!c.prepare_defense(&s, &w, 9.));
+    }
+
+    #[test]
+    fn damaged_spider_continuation_needs_the_same_close_visible_target_and_healthy_defender() {
+        let (mut c, mut s, mut w) = equipped();
+        let e = &mut s.entities[0];
+        e.kind = "minecraft:spider".into();
+        e.uuid = "spider1".into();
+        e.pos.z = 3.;
+        e.health = Some(16.);
+        c.survival.struck_at(100, e);
+        s.tick = 105;
+        assert!(!c.prepare_defense(&s, &w, 9.)); // swing without damage
+        s.entities[0].health = Some(7.);
+        assert!(c.prepare_defense(&s, &w, 9.));
+        assert!(incoming(&s, &w).is_none()); // no wider workshop alerts
+        for reason in ["expired", "changed", "missing", "distant", "injured", "crowded", "dead"] {
+            let mut shot = s.clone();
+            match reason {
+                "expired" => shot.tick = 131,
+                "changed" => shot.entities[0].uuid = "other".into(),
+                "missing" => shot.entities[0].health = None,
+                "distant" => shot.entities[0].pos.z = 4.5,
+                "injured" => shot.health = 9.,
+                "crowded" => {
+                    let mut second = shot.entities[0].clone();
+                    second.id += 1;
+                    shot.entities.push(second);
+                }
+                _ => shot.entities[0].health = Some(0.),
+            }
+            assert!(!c.prepare_defense(&shot, &w, 9.), "{reason}");
+        }
+        w.set(BlockPos::new(0, 65, 2), "stone");
         assert!(!c.prepare_defense(&s, &w, 9.));
     }
 
