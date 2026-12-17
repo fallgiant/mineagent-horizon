@@ -591,6 +591,47 @@ impl Navigator {
         }).min().map(|(_, _, slot)| slot)
     }
 
+    // A ray to the next tread can hit grass within our own cell before
+    // reaching the cover above that tread. Only trim the observed blocker,
+    // never the floor below our feet or a plant in an adjacent column.
+    fn stair_trim(&self, s: &Snapshot, w: &dyn BlockView, b: BlockPos, hit: Vec3, p: BlockPos) -> bool {
+        let Some(m) = self.moves.get(self.index) else { return false };
+        let protected = |q| self.settings.no_break.iter().any(|r| r.contains(q));
+        if !self.settings.allow_break || m.kind != MoveKind::Descend || m.to != b
+            || !m.breaks.contains(&b) || m.from != s.feet() || m.from.y != b.y + 1
+            || m.from.dist_sqr(b) != 2 || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+            || protected(b) || protected(p)
+            || !w.block(b).is_some_and(|v| v.breakable() && !v.passable() && !v.dangerous)
+        { return false; }
+        let Some(plant) = w.block(p).filter(|v| v.breakable() && v.passable()) else { return false };
+        if p == b.up() && (matches!(plant.id.as_str(),"leaf_litter"|"wildflowers"|"pink_petals")
+            || plant.id == "snow" && matches!(w.state_string(p).as_deref(),
+                Some("minecraft:snow[layers=1]" | "snow[layers=1]")))
+        { return true; }
+        let root = if p == m.from || p == m.from.up() { m.from }
+            else if p == b.up() || p == b.up().up() { b.up() }
+            else { return false };
+        // A stale crosshair during a turn is not evidence that this plant
+        // blocks the commanded ray. Check the actual segment to the cut.
+        let ray = hit.sub(s.eye()).normalize();
+        if crate::geom::view_vector(s.yaw, s.pitch).dot(ray) < 0.999
+            || !crate::geom::Aabb::block(p).ray_hit(s.eye(),ray)
+                .is_some_and(|t| t < s.eye().distance(hit))
+        {
+            return false;
+        }
+        if matches!(plant.id.as_str(), "short_grass" | "fern") {
+            return p == root;
+        }
+        if !matches!(plant.id.as_str(), "tall_grass" | "large_fern") { return false; }
+        // Breaking either half also removes the other. Validate the pair
+        // and enforce both protection regions, even for an upper hit.
+        [(root,"lower"), (root.up(),"upper")].into_iter().all(|(q,half)|
+            !protected(q) && w.block(q).is_some_and(|v| v.id == plant.id && v.breakable() && v.passable())
+                && w.state_string(q).is_some_and(|state|
+                    state.strip_prefix("minecraft:").unwrap_or(&state) == format!("{}[half={half}]",plant.id)))
+    }
+
     fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
         let info = world.block(b).unwrap_or_else(BlockInfo::air);
         if let Some(i) = self.tunnel_pick(s, &info)
@@ -616,23 +657,21 @@ impl Navigator {
         // A host crosshair sample may still point at the previous block
         // while the view turns. In particular never mine our own support
         // when aiming at the next step of a downwards staircase.
-        // A plant or a thin snow layer has no collision but still intercepts
-        // the pick ray. Clear only exact cover over a permitted stair cut.
-        // The block classifier gives every snow depth zero collision, so
-        // require the full state before treating snow as walk-through.
         if let Some(Crosshair::Block { pos, .. }) = s.crosshair
-            && pos == b.up() && pos != s.feet()
-            && self.settings.allow_break && s.on_ground
-            && self.moves.get(self.index).is_some_and(|m| m.kind == MoveKind::Descend
-                && m.to == b && m.breaks.contains(&b))
-            && !self.settings.no_break.iter().any(|r| r.contains(pos) || r.contains(b))
-            && world.block(pos).is_some_and(|v| v.breakable() && v.passable()
-                && (matches!(v.id.as_str(), "leaf_litter" | "short_grass" | "wildflowers" | "pink_petals" | "fern")
-                    || v.id == "snow" && matches!(world.state_string(pos).as_deref(),
-                        Some("minecraft:snow[layers=1]" | "snow[layers=1]"))))
+            && pos != b && self.stair_trim(s, world, b, hit, pos)
         {
+            // Hold the exact observed aim for this tick. Turning and
+            // swinging together can switch to the next cell mid-action.
+            c.yaw = Some(s.yaw);
+            c.pitch = Some(s.pitch);
             c.attack_hold = true;
             self.pending_block = Some(Phase::Break(pos));
+            return;
+        }
+        if s.crosshair.is_none() && self.moves.get(self.index).is_some_and(|m|
+            m.kind == MoveKind::Descend && m.to == b && [m.from, m.from.up(), b.up(), b.up().up()]
+                .into_iter().any(|p| world.block(p).is_none_or(|v| !v.is_air())))
+        {
             return;
         }
         if matches!(s.crosshair, Some(Crosshair::Block {pos, ..}) if pos != b)
@@ -1165,6 +1204,80 @@ mod tests {
             let mut c = Controls::idle();
             nav.mine(&snap, &sim.world, b, &mut c);
             assert_eq!(c.attack_hold, expected, "{id} {allowed} {protected}");
+        }
+    }
+
+    #[test]
+    fn grass_at_origin_and_on_next_tread_requires_a_fresh_hit_for_each_cut() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,64.,0.5));
+            let mut s = sim.snapshot();
+            let from = s.feet();
+            let b = from.offset(dx,-1,dz);
+            for p in [from,b.up()] {
+                sim.world.set(p,"minecraft:short_grass");
+                sim.world.set(p.down(),"minecraft:grass_block[snowy=false]");
+            }
+            let mut nav = Navigator::default();
+            nav.start(Goal::Block(b), NavSettings { allow_break:true, ..Default::default() });
+            nav.moves.push(Move { from, to:b, kind:MoveKind::Descend, breaks:vec![b],
+                cost:1., sprint:false, place:None });
+            let aim = |pos| Some(Crosshair::Block { pos, face:[0,1,0] });
+            s.crosshair = None;
+            let c = nav.tick(&s,&sim.world);
+            assert!(!c.attack_hold);
+            (s.yaw,s.pitch) = (c.yaw.unwrap(),c.pitch.unwrap());
+            for p in [from,b.up(),b] {
+                s.tick += 1;
+                s.crosshair = aim(p);
+                assert!(nav.tick(&s,&sim.world).attack_hold,"{p:?}");
+                assert!(matches!(nav.pending_block,Some(Phase::Break(q)) if q==p));
+                sim.world.set(p,"air");
+                if p != b {
+                    s.tick += 1;
+                    assert!(!nav.tick(&s,&sim.world).attack_hold,"stale plant hit");
+                }
+            }
+            assert_eq!(sim.world.block(from.down()).unwrap().id,"grass_block");
+        }
+    }
+
+    #[test]
+    fn tall_grass_checks_both_halves_and_protection_even_on_an_upper_hit() {
+        for offset in [0.5,0.9] {
+            let mut sim = Sim::new(GridWorld::flat(),Vec3::new(offset,64.,0.5));
+            let mut s = sim.snapshot();
+            let from = s.feet();
+            let b = from.offset(1,-1,0);
+            let low = b.up();
+            let high = low.up();
+            let mut n = Navigator::default();
+            n.moves.push(Move { from, to:b, kind:MoveKind::Descend, breaks:vec![b],
+                cost:1., sprint:false, place:None });
+            sim.world.set(low,"minecraft:tall_grass[half=lower]");
+            sim.world.set(high,"minecraft:tall_grass[half=upper]");
+            let hit = crate::interact::exposed_hit(&sim.world,s.eye(),b).unwrap();
+            (s.yaw,s.pitch) = look_angles(s.eye(),hit);
+            let p = if offset == 0.9 { high } else { low };
+            s.crosshair = Some(Crosshair::Block { pos:p, face:[0,1,0] });
+            let swings = |n:&mut Navigator,w:&GridWorld| {
+                let mut c = Controls::idle();
+                n.mine(&s,w,b,&mut c);
+                c.attack_hold
+            };
+            n.settings.allow_break = false;
+            assert!(!swings(&mut n,&sim.world));
+            n.settings.allow_break = true;
+            for q in [b, low, high] {
+                n.settings.no_break = vec![Region::new(q,q)];
+                assert!(!swings(&mut n,&sim.world));
+            }
+            n.settings.no_break.clear();
+            assert!(swings(&mut n,&sim.world));
+            for bad in ["air","wheat","tall_grass","tall_grass[half=lower]","large_fern[half=upper]","lava"] {
+                sim.world.set(high,bad);
+                assert!(!swings(&mut n,&sim.world),"{bad}");
+            }
         }
     }
 
