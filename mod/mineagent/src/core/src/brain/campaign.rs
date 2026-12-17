@@ -2902,6 +2902,12 @@ impl Brain {
             return_step = Some(m);
             strategy = "cut_workshop";
         } else if next.s("kind") == Some("build_portal")
+            && let Some(moves) = portal_exit(s, w)
+        {
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "leave_portal_seam";
+        } else if next.s("kind") == Some("build_portal")
             && let Some(p) = portal_site(s, w, c.heading)
         {
             goal = Goal::Block(p);
@@ -3296,6 +3302,56 @@ fn workshop_stance(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<Bloc
     None
 }
 
+// A flint seam can have a two-high exit across several stacked gravel
+// columns. The surface survey rejects gravel, and targeting the hillside
+// above the seam misses this exit. Walk a short, verified prefix out first.
+// Never relax the foundation rules for the portal or the final stance.
+fn portal_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<crate::path::Move>> {
+    let start = s.feet();
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !(buried(w, start) || w.block(start.down()).is_some_and(|b| b.falls))
+        || !ascent_departure(w, start)
+    {
+        return None;
+    }
+    let mut ctx = crate::path::PathContext::new(w, &|_| None);
+    ctx.allow_break = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    ctx.max_fall = 1;
+    ctx.max_fall_water = 0;
+    let mut seen = std::collections::BTreeSet::from([start]);
+    let mut queue = VecDeque::from([(start, Vec::new())]);
+    let mut neighbours = Vec::new();
+    while let Some((p, path)) = queue.pop_front() {
+        if seen.len() >= 128 { break; }
+        ctx.neighbours(p, &mut neighbours);
+        for m in &neighbours {
+            let q = m.to;
+            if q.y < start.y - 1 || q.y > start.y + 4
+                || (q.x - p.x).abs() + (q.z - p.z).abs() != 1
+                || !m.breaks.is_empty() || m.place.is_some() || !seen.insert(q)
+                || !ascent_departure(w, q)
+                || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(q.center()) < 36.)
+            { continue; }
+            let mut leg = path.clone();
+            leg.push(m.clone());
+            if footing(w, q) && !buried(w, q)
+                && (2..=4).all(|dy| w.block(q.offset(0, dy, 0))
+                    .is_some_and(|b| b.passable() && b.fluid == crate::blocks::Fluid::None))
+            {
+                return Some(leg);
+            }
+            if leg.len() < 10 { queue.push_back((q, leg)); }
+        }
+    }
+    None
+}
+
 fn portal_site(s: &Snapshot, w: &dyn BlockView, heading: u32) -> Option<BlockPos> {
     // Match the builder's foundation and headroom without starting a build.
     // Only inspect dry clearings, never mine or place during relocation.
@@ -3348,8 +3404,8 @@ fn dry_route(w: &dyn BlockView, start: BlockPos, end: BlockPos) -> bool {
 
 // Gathering flint can leave us on a stack of gravel at the bottom of
 // an intact stair. Confirm a dry, load-bearing base before walking off.
-// This exception applies only to the origin of an edit-free return leg,
-// never to a digging stance, landing or construction site.
+// Use only for edit-free departure or transit, never as permission to
+// excavate or to use a falling block as a construction site.
 fn ascent_departure(w: &dyn BlockView, p: BlockPos) -> bool {
     if footing(w, p) {
         return true;
@@ -7211,6 +7267,38 @@ mod tests {
         assert_eq!(c.failures.len(), 16);
         assert_eq!(c.failure_count, 20);
         assert_eq!(c.next, 2400);
+    }
+
+    #[test]
+    fn portal_relocation_crosses_only_supported_gravel_to_a_stable_open_exit() {
+        for (x, z) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            let (mut b, s, mut w) = fixture();
+            let f = s.feet();
+            let at = |i: i32| f.offset(i*x, 0, i*z);
+            // Three gravel layers on stone, with a low ceiling and side
+            // walls. Only the third step reaches an open dirt shoulder.
+            for i in 0..3 {
+                for dy in 1..=3 { w.set(at(i).offset(0, -dy, 0), "gravel"); }
+                w.set(at(i).up().up(), "dirt");
+                for side in [-1, 1] {
+                    for h in 0..=2 { w.set(at(i).offset(z*side, h, -x*side), "stone"); }
+                }
+            }
+            for h in 0..=2 { w.set(at(-1).offset(0, h, 0), "stone"); }
+            w.set(at(3).down(), "dirt");
+            let stage = goal("credits");
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            b.scout(&mut c, &s, &w, &stage, &Json::obj().with("kind", "build_portal"));
+            assert_eq!(c.last.s("strategy"), Some("leave_portal_seam"));
+            assert_eq!(b.nav.moves.iter().map(|m| m.to).collect::<Vec<_>>(), vec![at(1), at(2), at(3)]);
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            for hazard in ["air", "water", "lava"] {
+                w.set(at(2).offset(0, -4, 0), hazard);
+                assert!(portal_exit(&s, &w).is_none(), "{hazard}");
+            }
+        }
     }
 
     #[test]
