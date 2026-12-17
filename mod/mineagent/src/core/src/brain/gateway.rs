@@ -17,7 +17,7 @@ fn active(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
         && [p.up(), p.up().up()]
             .into_iter()
             .all(|q| w.block(q).is_some_and(|b| b.id == "nether_portal"))
-        && crate::portal::find_frame(s, w, &[], Some(&p.arr())).is_some_and(|(_, a)| a.is_some())
+        && crate::portal::find_frame(s, w, &[], Some(&Json::from(p.arr()))).is_some_and(|(_, a)| a.is_some())
 }
 
 fn arrival_floor(s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
