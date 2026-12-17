@@ -1335,7 +1335,22 @@ impl<'a> Survey<'a> {
     // survey or Nether crossing. Never start a food, fuel or station search.
     fn portal_meal(&mut self, next: &Json, events: &EventStore, args: &Json) -> Option<Json> {
         let s = self.s;
-        let deep = self.can_cast && deep_meal::before_probe(s,self.world,next,args);
+        // A cooked chicken plus raw beef covers ordinary travel but not
+        // the cooked reserve for the deep probe. Use an existing dry site
+        // before a blind descent rather than hoping the shaft has one.
+        let descending = self.fast_credits && !self.survey_lakes && self.tier == 3
+            && args.b("prepareDeepMeal") == Some(true) && args.b("explore") != Some(false)
+            && args.b("returnForHandles") != Some(true) && next.i("nearbyMatches") == Some(0)
+            && matches!(self.ore_trip(next), Some((3, 1..)))
+            && self.pickup_safe() && s.health >= 18. && s.food >= 18 && s.damage_taken == 0.
+            && !s.dead && !s.gliding && s.vehicle_id.is_none()
+            && s.count("water_bucket") > 0 && s.count("crafting_table") > 0
+            && s.count("shield") > 0 && s.count("iron_chestplate") > 0
+            && crate::speedcast::igniter(s).is_some()
+            && (s.count("stick") >= 2 || self.count("planks") >= 2 || self.plank_source(LOGS).is_some())
+            && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) <= 144.);
+        let deep = descending || self.can_cast && deep_meal::before_probe(s,self.world,next,args);
         if !(deep || next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
@@ -1373,6 +1388,26 @@ impl<'a> Survey<'a> {
             };
             (capacity > 0).then_some((id.clone(), capacity))
         }).max_by_key(|(id, n)| (matches!(short(id), "coal" | "charcoal"), *n));
+        let batch = |capacity: u32| COOK.iter().copied().filter_map(|(raw, cooked)| {
+            let value = food_value(cooked)?.0;
+            let count = stock(raw).min(capacity).min((target - ready).div_ceil(value));
+            (count > 0 && (!deep || ready + count * value >= target))
+                .then_some((raw, cooked, count, value))
+        }).max_by_key(|&(_, _, n, value)| (n * value, value));
+        // One log yields four boards. Even with two reserved for handles
+        // the remaining pair cooks three items. Require a complete meal,
+        // room for the boards and the same safe furnace site as a real job.
+        if deep && fuel.as_ref().is_none_or(|(_,n)| batch(*n).is_none())
+            && batch(3).is_some() && self.pickup_ready(events,"deepMealBoards")
+            && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 3
+        {
+            let log = LOGS.iter().copied().find(|id| stock(id) > 0 && self.usable_meal_log(id))?;
+            workshop::station_site(s,self.world,&[])?;
+            let step = self.craft(&planks(log),false);
+            return (step.s("tool")==Some("crafting.craft")).then(||
+                step.with("deepMealBoards",true)
+                    .with("reason","Use one carried log to cook a deep mining ration and keep two handles."));
+        }
         let Some((fuel, capacity)) = fuel else {
             if next.b("seekLake") != Some(true) || ready >= TRAVEL_MINIMUM
                 || !COOK.iter().any(|&(raw, _)| stock(raw) > 0)
@@ -1380,17 +1415,11 @@ impl<'a> Survey<'a> {
             workshop::station_site(s, self.world, &[])?;
             return self.bank_meal_timber(events);
         };
-        let (raw, cooked, count, _) = COOK.iter().copied().filter_map(|(raw, cooked)| {
-            let value = food_value(cooked)?.0;
-            let count = stock(raw).min(capacity).min((target - ready).div_ceil(value));
-            // Do not interrupt the exit for a partial batch that would still
-            // fail the deep guard, or burn additional fuel above its minimum.
-            (count > 0 && (!deep || ready + count * value >= target))
-                .then_some((raw, cooked, count, value))
-        }).max_by_key(|&(_, _, n, value)| (n * value, value))?;
+        let (raw, cooked, count, _) = batch(capacity)?;
         workshop::station_site(s, self.world, &[])?;
         Some(self.smelt_job(raw, cooked, count, Some(fuel))
-            .with("reason", "Cook carried food before the bank survey or Nether crossing."))
+            .with("reason", if deep { "Cook a carried ration for the deep mining route." }
+                else { "Cook carried food before the bank survey or Nether crossing." }))
     }
 
     // Only the gain over the raw food already carried counts toward the
@@ -5127,6 +5156,71 @@ mod tests {
         }
         w.set(s.feet().offset(1,0,0),"nether_portal");
         assert_eq!(next(&go(&s,&w,a)).s("kind"),Some("enter_portal"));
+    }
+
+    #[test]
+    fn diamond_descent_converts_one_log_then_cooks_only_the_missing_ration() {
+        let (mut s, mut w, a) = deep_armor_kit();
+        let a = a.with("prepareDeepMeal",true);
+        s.inventory[36] = Some(Item::new("iron_boots",1));
+        s.inventory[39] = Some(Item::new("iron_helmet",1));
+        s.inventory[5] = Some(Item::new("cooked_chicken",1));
+        s.inventory[8] = Some(Item::new("birch_log",2));
+        s.inventory[11] = Some(Item::new("beef",3));
+        let step = |s: &Snapshot, w: &GridWorld, a: &Json| next(&go(s,w,a.clone())).clone();
+        let boards = step(&s,&w,&a);
+        assert_eq!(boards.b("deepMealBoards"),Some(true),"{boards}");
+        assert_eq!(boards.s("recipe"),Some("minecraft:birch_planks"));
+        let mut history = EventStore::new("boards".into());
+        history.push("mission_step_started",0,boards);
+        assert_ne!(next(&plan(&s,&w,&history,&a)).b("portalMeal"),Some(true));
+        for key in ["prepareDeepMeal","freshWorld","creditsRun","fastStart","allowBreak","allowPlace","explore"] {
+            let n = step(&s,&w,&a.clone().with(key,false));
+            assert_ne!(n.b("portalMeal"),Some(true),"{key}: {n}");
+        }
+        let p = s.feet().offset(1,0,0);
+        w.set(p,"diamond_ore");
+        assert_eq!(step(&s,&w,&a).get("observedAt"),Some(&Json::from(p.arr())));
+        w.set(p,"air");
+        s.inventory[8] = Some(Item::new("birch_log",1));
+        s.inventory[12] = Some(Item::new("birch_planks",4));
+        let meal = next(&plan(&s,&w,&history,&a)).clone();
+        assert_eq!(meal.b("portalMeal"),Some(true),"{meal}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("fuel"),Some("minecraft:birch_planks"));
+        assert_eq!(job.s("output"),Some("minecraft:cooked_beef"));
+        assert_eq!(job.i("count"),Some(1));
+        assert_eq!(job.b("cleanupAfter"),Some(true));
+        s.inventory[12] = Some(Item::new("birch_planks",3));
+        s.inventory[11] = Some(Item::new("beef",2));
+        s.inventory[13] = Some(Item::new("cooked_beef",1));
+        let depart = step(&s,&w,&a);
+        assert_eq!(depart.get("lookFor"),Some(&Json::from(vec!["diamond_ore","deepslate_diamond_ore"])),"{depart}");
+    }
+
+    #[test]
+    fn upgraded_pick_cooks_from_carried_timber_without_spending_reserved_boards() {
+        let (mut s,mut w,a) = deep_armor_kit();
+        let a = a.with("prepareDeepMeal",true);
+        s.inventory[0] = Some(Item::new("diamond_pickaxe",1));
+        s.inventory[5] = Some(Item::new("cooked_chicken",1));
+        s.inventory[11] = Some(Item::new("beef",3));
+        s.inventory[12] = Some(Item::new("birch_log",1));
+        s.inventory[36] = Some(Item::new("iron_boots",1));
+        s.inventory[39] = Some(Item::new("iron_helmet",1));
+        s.pos.y = -17.;
+        w.ground = -17;
+        for y in [4,5] { w.set(s.feet().offset(0,y,0),"stone"); }
+        let n = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(n.b("deepMealBoards"),Some(true),"{n}");
+        s.inventory[12] = None;
+        let unfunded = next(&go(&s,&w,a.clone())).clone();
+        assert_eq!(unfunded.s("kind"),Some("scout"),"{unfunded}");
+        assert_ne!(unfunded.b("portalMeal"),Some(true));
+        s.inventory[8] = Some(Item::new("birch_planks",6));
+        let meal = next(&go(&s,&w,a)).clone();
+        assert_eq!(meal.s("tool"),Some("furnace.smelt"),"{meal}");
+        assert_eq!(meal.get("arguments").unwrap().i("count"),Some(1));
     }
 
     #[test]
