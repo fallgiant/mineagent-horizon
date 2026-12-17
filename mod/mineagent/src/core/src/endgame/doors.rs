@@ -15,6 +15,7 @@ struct Attempt {
 pub(super) struct Doors {
     attempt: Option<Attempt>,
     alignment: Option<(BlockPos, u64)>,
+    crossing: Option<(BlockPos, BlockPos, u64)>,
     recent: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
@@ -240,6 +241,7 @@ impl Doors {
                         // must still confirm both halves of the open door.
                         attempt.tries += 1;
                         attempt.click = Some(s.tick);
+                        self.crossing = Some((p, exit, s.tick));
                         self.attempt = Some(attempt);
                         return Some(("player.interact_crosshair".into(), Json::obj()));
                     }
@@ -259,6 +261,9 @@ impl Doors {
                 }
                 attempt.tries += 1;
                 attempt.click = c.use_click.then_some(s.tick);
+                if door.id == "iron_door" && c.use_click {
+                    self.crossing = Some((p, exit, s.tick));
+                }
                 self.attempt = Some(attempt);
                 return Some(("world.use_block".into(), args));
             }
@@ -304,6 +309,49 @@ impl Doors {
             }
         }
         None
+    }
+}
+
+impl Endgame {
+    // A stone button's pulse barely covers the three-block walk from
+    // clicking distance. Start on the first observed open tick, without
+    // another campaign planning round or pausing to recenter in the door.
+    pub(crate) fn door_crossing(&mut self, s:&Snapshot, w:&dyn BlockView) -> Option<crate::snapshot::Controls> {
+        let (p, exit, tick) = self.doors.crossing?;
+        let f = s.feet();
+        let dx = exit.x-p.x;
+        let dz = exit.z-p.z;
+        if s.tick<tick || s.tick-tick>=20 || !s.on_ground || s.dead || s.creative
+            || s.in_lava || s.in_water || s.on_fire || s.screen_open || s.vehicle.is_some()
+            || s.damage_taken>0. || s.hurt_time>0 || s.using_item || s.health<12.
+            || !matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
+            || !(-2..=1).any(|k| f==p.offset(dx*k,0,dz*k))
+            || ![f,p,exit,p.offset(-dx,0,-dz)].into_iter().all(|q|masonry(w,q.down()))
+            || !dry(w,exit) || !dry(w,p.offset(-dx,0,-dz))
+            || s.entities.iter().any(|e|e.alive && (e.hostile || e.fuse_lit || e.targeting_me)
+                && (e.pos.distance_sqr(s.pos)<49. || e.pos.distance_sqr(exit.center())<49.))
+        {
+            self.doors.crossing=None;
+            return None;
+        }
+        if f==exit {
+            self.doors.crossing=None;
+            self.doors.pause(p,s.tick);
+            return None;
+        }
+        if !dry(w,p) || ![(p,"lower"),(p.up(),"upper")].into_iter().all(|(q,half)|
+            w.block(q).is_some_and(|b| b.id=="iron_door")
+            && w.state_string(q).is_some_and(|state|
+                property(&state,"half")==Some(half) && property(&state,"open")==Some("true")
+                && [face(dx,dz),face(-dx,-dz)].contains(&property(&state,"facing").unwrap_or(""))))
+        {
+            return None;
+        }
+        let offset = exit.bottom_center().sub(s.pos);
+        Some(crate::snapshot::Controls {
+            active:true, forward:1., yaw:Some(crate::geom::yaw_of(offset)),
+            sprint:s.food>6 && f!=p, ..Default::default()
+        })
     }
 }
 
@@ -391,6 +439,32 @@ mod tests {
         }
         door(&mut w, p, "oak", false);
         assert!(policy.doors.next(&s, &w).is_none());
+    }
+
+    #[test]
+    fn crossing_uses_only_the_confirmed_open_pulse_and_stops_on_the_exit() {
+        let (mut s,mut w,p) = corridor("iron");
+        let mut policy = Endgame::default();
+        let exit = p.offset(1,0,0);
+        policy.doors.crossing = Some((p,exit,s.tick));
+        assert!(policy.door_crossing(&s,&w).is_none());
+        w.set(p,"iron_door[half=lower,facing=east,open=true]");
+        assert!(policy.door_crossing(&s,&w).is_none());
+        door(&mut w,p,"iron",true);
+        let c = policy.door_crossing(&s,&w).unwrap();
+        assert!(c.forward>0. && c.sprint && !c.attack_hold && !c.use_click);
+        s.pos=p.bottom_center();
+        assert!(policy.door_crossing(&s,&w).unwrap().forward>0.);
+        s.pos=exit.bottom_center();
+        assert!(policy.door_crossing(&s,&w).is_none());
+        assert!(policy.doors.crossing.is_none());
+        s.pos=p.offset(-2,0,0).bottom_center();
+        policy.doors.crossing=Some((p,exit,s.tick));
+        s.tick+=20;
+        assert!(policy.door_crossing(&s,&w).is_none());
+        policy.doors.crossing=Some((p,exit,s.tick));
+        w.set(exit.down(),"lava");
+        assert!(policy.door_crossing(&s,&w).is_none());
     }
 
     #[test]

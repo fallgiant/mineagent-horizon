@@ -1482,6 +1482,14 @@ impl Brain {
             None
         } else if !c.awaiting && !c.creative && !c.reclaim.active()
             && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
+            && let Some(input) = c.endgame.door_crossing(s,w)
+        {
+            c.campaign_input = Some(input);
+            c.phase = "crossing_door";
+            c.next = s.millis;
+            None
+        } else if !c.awaiting && !c.creative && !c.reclaim.active()
+            && self.combat.guard.is_none() && self.clear.is_none() && self.jobs.running().is_none()
             && let Some(input) = c.endgame.clearance_tick(s, w, &c.stages[c.index])
         {
             c.campaign_input = Some(input);
