@@ -33,6 +33,23 @@ def evidence():
 
 
 class IgnitionStair(unittest.TestCase):
+    def test_transfer_requires_same_server_epoch_and_named_live_player(self):
+        state = dict(world=d.lab.WORLD, gamemode="survival", dimension=d.OVER)
+        server = dict(address="local", name="CourseQA2", players=["CourseQA2"], dimension=d.NETHER)
+        bridge = dict(instance=d.NAME, epoch="abc", player="", inWorld=False)
+        with patch.object(d.lab, "owns_control", return_value=True), patch.object(
+            d.mq, "ctl", side_effect=lambda k: state if k=="state" else dict(server=server)
+        ), patch.object(d.mq, "call", return_value=bridge):
+            self.assertIsNone(d.sample(None,"abc",True))
+            with self.assertRaises(RuntimeError):
+                d.sample(None,"changed",True)
+            bridge["inWorld"]=True
+            with self.assertRaises(RuntimeError):
+                d.sample(None,"abc",True)
+            bridge.update(inWorld=False, player="Other")
+            with self.assertRaises(RuntimeError):
+                d.sample(None,"abc",True)
+
     def test_gate_accepts_both_axes_but_not_an_arbitrary_block_count(self):
         for axis in (0,1):
             cells=frame(axis)

@@ -118,8 +118,13 @@ def sample(proc,epoch,running):
     dim=state["dimension"]
     check(state["world"]==lab.WORLD and dim in (OVER,NETHER) and state["gamemode"]=="survival"
           and server["address"]=="local" and server["players"]==[server["name"]]==["CourseQA2"]
-          and bridge["instance"]==NAME and bridge["epoch"]==epoch and bridge["player"]=="CourseQA2",
+          and bridge["instance"]==NAME and bridge["epoch"]==epoch,
           "Changed world, player or bridge")
+    # During the client level swap the native Snapshot has no player.
+    # Keep auditing the server and epoch. Never accept a nameless live sample.
+    if not bridge["inWorld"] and not bridge.get("player"):
+        return None
+    check(bridge["player"]=="CourseQA2", "Changed native player")
     if not bridge["inWorld"] or not state.get("player") or server["dimension"]!=dim:
         return None
     status=mq.call("agent.campaign_status")
