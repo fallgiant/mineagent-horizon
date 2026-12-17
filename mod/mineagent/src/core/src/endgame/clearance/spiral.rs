@@ -107,6 +107,59 @@ pub(crate) fn route(
     Some(feet.split_off(1))
 }
 
+// From a cardinal riser, only the forward corner is usable. The other
+// corner is the preceding step and a block there would seal its headroom.
+// Turn a second time only outside the ring, where there are no older steps.
+pub(super) fn spur(
+    summit: BlockPos,
+    axis: BlockPos,
+    clockwise: bool,
+    sideways: bool,
+    length: usize,
+) -> Option<(Vec<BlockPos>, (i32, i32))> {
+    if !(1..=9).contains(&length) {
+        return None;
+    }
+    let radial = (summit.x - axis.x, summit.z - axis.z);
+    if !super::DIRS.contains(&radial) {
+        return None;
+    }
+    let (x, z) = radial;
+    let tangent = if clockwise { (-z, x) } else { (z, -x) };
+    let (advance, facing) = if sideways {
+        (radial, tangent)
+    } else {
+        (tangent, radial)
+    };
+    let mut p = summit;
+    let mut path = Vec::with_capacity(length);
+    for i in 0..length {
+        let (dx, dz) = if i == 0 { tangent } else { advance };
+        p = p.offset(dx, 0, dz);
+        path.push(p);
+    }
+    Some((path, facing))
+}
+
+// Only inspect the lateral run after a ray actually sees usable land.
+// An empty heading costs no body, headroom or flank reads on the spur.
+pub(super) fn spur_cost(w: &dyn BlockView, path: &[BlockPos]) -> Option<usize> {
+    let mut cost = 0;
+    for &p in path {
+        let floor = w.block(p.down())?;
+        if !solid(&floor) {
+            if !air(&floor) || !harmless(&w.block(p.down().down())?) {
+                return None;
+            }
+            cost += 1;
+        }
+        if !air(&w.block(p)?) || !air(&w.block(p.up())?) || !super::sea::margin(w, p) {
+            return None;
+        }
+    }
+    Some(cost)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +174,57 @@ mod tests {
         let start = p.offset(1, 0, 1);
         w.set(start.down(), "basalt");
         (w, start, p)
+    }
+
+    #[test]
+    fn both_outward_corner_rays_keep_the_previous_tread_clear() {
+        for cw in [false, true] {
+            for rise in 1..=8 {
+                let (mut w, start, pillar) = islet();
+                let path = route(&w, start, pillar, cw, rise).unwrap();
+                let top = *path.last().unwrap();
+                let prior = path.iter().rev().nth(1).copied().unwrap_or(start);
+                for &q in &path {
+                    w.set(q.down(), "cobblestone");
+                }
+                for length in [1, 4, 9] {
+                    for sideways in [false, true] {
+                        let (cells, dir) = spur(top, pillar, cw, sideways, length).unwrap();
+                        assert_eq!(spur_cost(&w, &cells), Some(length));
+                        assert_eq!(cells[0].dist_sqr(top), 1);
+                        assert_ne!(cells[0].down(), prior);
+                        let end = cells.last().unwrap();
+                        assert!(
+                            end.offset(dir.0, 0, dir.1).dist_sqr(pillar) > end.dist_sqr(pillar)
+                        );
+                        for q in cells {
+                            assert!(
+                                path.iter()
+                                    .chain([&start])
+                                    .all(|&t| t.x != q.x || t.z != q.z || q.y - t.y >= 4)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spurs_refuse_missing_footing_clearance_and_lava() {
+        let (mut w, _, pillar) = islet();
+        let top = pillar.offset(1, 8, 0);
+        let (cells, _) = spur(top, pillar, true, false, 4).unwrap();
+        assert!(spur(top, pillar, true, false, 10).is_none());
+        assert!(spur(pillar, pillar, true, false, 4).is_none());
+        for (dy, id) in [(-2, "lava"), (-1, "gravel"), (0, "stone"), (1, "fire")] {
+            let at = cells[2].offset(0, dy, 0);
+            w.set(at, id);
+            assert!(spur_cost(&w, &cells).is_none());
+            w.set(at, "air");
+        }
+        w.limit = 3;
+        assert!(spur_cost(&w, &cells).is_none());
     }
 
     #[test]

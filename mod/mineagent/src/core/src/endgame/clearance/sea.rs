@@ -14,6 +14,13 @@ pub(crate) struct Crossing {
     blocked: Option<(BlockPos, u64)>,
     retreat: bool,
     reached: bool,
+    apron: bool,
+    height: i32,
+    max_rise: i32,
+    rays: u32,
+    offset: usize,
+    reason: &'static str,
+    repeats: u32,
 }
 
 fn ready(s: &Snapshot) -> bool {
@@ -79,7 +86,7 @@ fn vacant(s: &Snapshot, to: BlockPos) -> bool {
 
 // Same margin as safe() except for the still-air support being placed.
 // Reject fluid flowing in from beside the next tread before clicking.
-fn margin(w: &dyn BlockView, to: BlockPos) -> bool {
+pub(super) fn margin(w: &dyn BlockView, to: BlockPos) -> bool {
     DIRS.into_iter().chain([(0, 0)]).all(|(x, z)| {
         (-1..=2).all(|y| {
             w.block(to.offset(x, y, z)).is_some_and(|b| {
@@ -146,9 +153,36 @@ fn step(w: &dyn BlockView, from: BlockPos, to: BlockPos, outbound: bool) -> Opti
 }
 
 impl Crossing {
+    pub(crate) fn report(&self) -> Json {
+        Json::obj()
+            .with("apron", self.apron)
+            .with("height", self.height)
+            .with("maxRise", self.max_rise)
+            .with("shoreAttempts", self.rays)
+            .with(
+                "reason",
+                if self.reason.is_empty() {
+                    "idle"
+                } else {
+                    self.reason
+                },
+            )
+            .with("attempts", self.issued.map_or(0, |(_, _, n)| u32::from(n)))
+            .with("repeats", self.repeats)
+            .with("offset", self.offset as u32)
+            .with("pathLength", self.route.len() as u32)
+            .with("retreat", self.retreat)
+            .with("reached", self.reached)
+    }
+
     fn survey(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<BlockPos>> {
         let f = s.feet();
-        let axis = apron(w, f)?;
+        let Some(axis) = apron(w, f) else {
+            self.apron = false;
+            self.reason = "no_apron";
+            return None;
+        };
+        self.apron = true;
         let budget = funded(s);
         let start = match self.survey {
             Some((p, _, t)) if p == f && s.tick < t => return None,
@@ -156,31 +190,84 @@ impl Crossing {
             _ => 1,
         };
         self.survey = Some((f, start + 2, s.tick + if start >= 47 { 200 } else { 1 }));
-        // Two heights per poll bound the cost of a tall, shoreless pillar.
+        let mut climbs = Vec::with_capacity(4);
+        // Reuse each verified stair across all rays. A missing pillar
+        // anchor rules out every higher turn until the terrain refreshes.
+        self.reason = "no_spiral";
         for rise in start..start + 2 {
+            self.height = rise;
+            if !w
+                .block(axis.offset(0, rise - 1, 0))
+                .is_some_and(|b| b.id == "basalt")
+            {
+                self.survey = Some((f, 1, s.tick + 200));
+                self.reason = "pillar_end";
+                break;
+            }
             for cw in [true, false] {
-                let Some(mut path) = spiral::route(w, f, axis, cw, rise) else {
+                let Some(path) = spiral::route(w, f, axis, cw, rise) else {
                     continue;
                 };
-                let launch = *path.last()?;
-                let dir = (launch.x - axis.x, launch.z - axis.z);
+                self.max_rise = self.max_rise.max(rise);
                 let used = path.iter().filter(|&&q| !stable(w, q)).count();
                 let Some(left) = budget.checked_sub(used) else {
+                    self.reason = "stair_stock";
                     continue;
                 };
-                let Some(span) = shore::span(w, launch, dir, left) else {
-                    continue;
-                };
-                path.extend(span);
-                if path.iter().any(|p| {
-                    s.entities
-                        .iter()
-                        .any(|e| e.alive && e.hostile && e.pos.distance_sqr(p.center()) < 144.)
-                }) {
-                    continue;
+                climbs.push((path, cw, left));
+            }
+        }
+        // Both straight rays at both heights precede any corner launch.
+        // The extra lanes do not expand the 64-block support budget.
+        for offset in [0, 1, 4, 9] {
+            for (path, cw, left) in &climbs {
+                let summit = *path.last()?;
+                for sideways in [false, true] {
+                    if offset == 0 && sideways {
+                        continue;
+                    }
+                    let (spur, dir) = if offset == 0 {
+                        (Vec::new(), (summit.x - axis.x, summit.z - axis.z))
+                    } else {
+                        let Some(candidate) = spiral::spur(summit, axis, *cw, sideways, offset)
+                        else {
+                            continue;
+                        };
+                        candidate
+                    };
+                    let remaining = (*left).min(64);
+                    let launch = spur.last().copied().unwrap_or(summit);
+                    self.rays = self.rays.saturating_add(1);
+                    let Some(span) = shore::span(w, launch, dir, remaining) else {
+                        self.reason = "no_landing";
+                        continue;
+                    };
+                    let Some(cost) = spiral::spur_cost(w, &spur) else {
+                        self.reason = "corner_obstructed";
+                        continue;
+                    };
+                    if cost + span.iter().filter(|&&q| !stable(w, q)).count() > remaining {
+                        self.reason = "corner_stock";
+                        continue;
+                    }
+                    if path.iter().chain(&spur).chain(&span).any(|p| {
+                        s.entities
+                            .iter()
+                            .any(|e| e.alive && e.hostile && e.pos.distance_sqr(p.center()) < 144.)
+                    }) {
+                        self.reason = "threat";
+                        continue;
+                    }
+                    self.offset = offset;
+                    self.height = summit.y - f.y;
+                    self.reason = "verified";
+                    let mut route = Vec::with_capacity(1 + path.len() + spur.len() + span.len());
+                    route.push(f);
+                    route.extend_from_slice(path);
+                    route.extend(spur);
+                    route.extend(span);
+                    return Some(route);
                 }
-                path.insert(0, f);
-                return Some(path);
             }
         }
         None
@@ -204,6 +291,7 @@ impl Crossing {
             && (s.pos.y - f.y as f64).abs() < 0.02
         {
             self.reached = true;
+            self.reason = "landed";
             self.blocked = None;
         }
         if back && self.route.first() == Some(&f) && s.on_ground && stable(w, f) {
@@ -251,6 +339,7 @@ impl Crossing {
 
     fn blocked_ticks(&mut self, s: &Snapshot) -> u64 {
         let at = s.feet();
+        self.reason = "blocked";
         if self.blocked.is_none_or(|(p, _)| p != at) {
             self.blocked = Some((at, s.tick));
         }
@@ -264,6 +353,7 @@ impl Crossing {
 
     pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> Option<Move> {
         if !ready(s) || !s.on_ground {
+            self.reason = "not_ready";
             return None;
         }
         let from = s.feet();
@@ -271,7 +361,14 @@ impl Crossing {
             if back {
                 return None;
             }
-            self.route = self.survey(s, w)?;
+            let prior = self.reason;
+            let route = self.survey(s, w);
+            self.repeats = if prior == self.reason {
+                self.repeats.saturating_add(1)
+            } else {
+                0
+            };
+            self.route = route?;
         }
         if !self.underway(s, w, back) {
             return None;
@@ -326,6 +423,8 @@ impl Crossing {
             }
             _ => 1,
         };
+        self.reason = if back { "return" } else { "crossing" };
+        self.repeats = 0;
         self.issued = Some((from, to, n));
         self.blocked = None;
         Some(m)
@@ -568,6 +667,92 @@ mod tests {
         }
         assert!(a.route.is_empty());
     }
+    #[test]
+    fn shifted_landing_requires_a_verified_spur_in_both_directions() {
+        let (mut s, mut w) = setup();
+        let start = s.feet();
+        // Direct eastern line at z=-2 passes by the entire shore.
+        for x in 9..=15 {
+            for z in 1..=3 {
+                for y in 32..=39 {
+                    w.set(BlockPos::new(x, y, z), "netherrack");
+                }
+            }
+        }
+        let mut c = Crossing::default();
+        for tick in 0..3 {
+            s.tick = tick;
+            assert!(c.next(&s, &w, false).is_none());
+        }
+        s.tick = 3;
+        let path = c.survey(&s, &w).unwrap();
+        assert_eq!(c.offset, 4);
+        assert_eq!(path.last(), Some(&BlockPos::new(10, 40, 2)));
+        assert!(path.contains(&BlockPos::new(-1, 40, 2)));
+        let count = path.iter().skip(1).filter(|&&p| !stable(&w, p)).count();
+        for fault in ["lava", "short", "obstructed"] {
+            let (mut low, mut blocked) = (s.clone(), w.clone());
+            match fault {
+                "lava" => blocked.set(BlockPos::new(-1, 38, 1), "lava"),
+                "short" => {
+                    low.inventory = vec![Some(Item::new("cobblestone", (count + 31) as u32))]
+                }
+                _ => blocked.set(BlockPos::new(-1, 41, 1), "basalt"),
+            }
+            let mut other = Crossing {
+                survey: Some((start, 7, 3)),
+                ..Default::default()
+            };
+            assert!(other.survey(&low, &blocked).is_none(), "{fault}");
+        }
+        c.route = path.clone();
+        for &q in path.iter().skip(1) {
+            let m = c.next(&s, &w, false).unwrap();
+            assert_eq!(m.to, q);
+            assert!(c.valid(&s, &w, &m));
+            if let Some(at) = m.place {
+                w.set(at, "cobblestone");
+            }
+            s.pos = q.bottom_center();
+            s.tick += 20;
+        }
+        assert!(!c.underway(&s, &w, false));
+        for &q in path.iter().rev().skip(1) {
+            let m = c.next(&s, &w, true).unwrap();
+            assert_eq!(m.to, q);
+            assert!(m.place.is_none() && m.breaks.is_empty());
+            s.pos = q.bottom_center();
+            s.tick += 20;
+        }
+        assert_eq!(s.feet(), start);
+    }
+
+    #[test]
+    fn empty_sea_checks_at_most_seven_headings_per_climb_and_report_is_passive() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let (s, w) = setup();
+        let w = Count(w, Cell::new(0));
+        let mut c = Crossing {
+            survey: Some((s.feet(), 7, 0)),
+            ..Default::default()
+        };
+        assert!(c.next(&s, &w, false).is_none());
+        let reads = w.1.get();
+        assert!(reads < 5000, "{reads} reads");
+        let report = c.report();
+        assert_eq!(report.b("apron"), Some(true));
+        assert_eq!(report.i("maxRise"), Some(8));
+        assert!((7..=28).contains(&report.i("shoreAttempts").unwrap()));
+        assert_eq!(reads, w.1.get());
+    }
+
     #[test]
     fn round_trip_uses_confirmed_risers_and_spans() {
         let (mut s, mut w) = setup();
