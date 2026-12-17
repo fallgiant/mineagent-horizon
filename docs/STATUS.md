@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+Fresh run 23 on `fec74e88ebf4` ended after 2,003 seconds with a full pack at Y −17. Fresh run 24 on `0c333a098ba3` failed its cursor audit at 325.5 seconds with a container open. The other client closed in the same second. Causation is unknown. Both clients exited cleanly and neither world earned credits. The [isolated launcher](../tools/qa/isolated_lane.py) assigns a separate visible desktop per run and preserves the input checks.
+
+The [supported and suspended beach controls](results/dec17/beach_water1.jsonl) on candidate `130ece309f74` recorded a single successful water pickup in 103 ticks on supported sand and zero bucket uses on suspended sand.
+
 The [quarter-turn rerun](results/dec17/edge_cast27.jsonl) on `0c333a098ba3` passed in 45.007 seconds after synchronizing the two observations. The original failed audit is retained. All four orientations now have at least one verified Nether entry. The [uneven-bank run](results/dec17/edge_cast26.jsonl) took 47.502 seconds with both cuts and all 22 protected cells verified. These tests supply gear and a lake. They do not measure the probability of locating one in fresh survival.
 
 The [first isolated approach](results/dec17/oak_start3.jsonl) failed on an inventory screen. The [settled inventory replay](results/dec17/oak_start4.jsonl) on `0c333a098ba3` accounted for all twelve boards including crafting expenses and completed the wooden pick in 576 ticks.
