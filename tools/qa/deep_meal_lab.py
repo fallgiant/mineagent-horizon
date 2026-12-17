@@ -292,16 +292,21 @@ def prepare_surface(proc, epoch, cancelled):
     field.cmd("gamerule minecraft:spawn_mobs false")
     # Cover a wide strip along the ordinary starting bearing. No visible
     # fluid, survey waypoints, counters or preloaded campaign state.
-    region = "-96 -48 159 47"
+    # The second survey crosses Z=47 before the ninth leg. Keep the
+    # entire approach on prepared stone, within the 256 chunk limit.
+    region = "-96 -80 159 143"
     field.cmd("forceload add "+region)
     field.ticks(25)
     for x in range(-96, 160, 16):
         check(not cancelled(), "Interrupted surface setup")
-        field.cmd(f"fill {x} 52 -48 {x+15} 63 47 stone")
-        field.cmd(f"fill {x} 64 -48 {x+15} 79 47 air")
+        for z in (-80, 32):
+            field.cmd(f"fill {x} 52 {z} {x+15} 63 {z+111} stone")
+            field.cmd(f"fill {x} 64 {z} {x+15} 79 {z+111} air")
+            field.expect((x, 63, z+111), "stone")
+            field.expect((x, 64, z+111), "air")
         field.expect((x, 63, 0), "stone")
         field.expect((x, 64, 0), "air")
-    field.cmd("kill @e[type=minecraft:item,x=-96,y=52,z=-48,dx=255,dy=27,dz=95]")
+    field.cmd("kill @e[type=minecraft:item,x=-96,y=52,z=-80,dx=255,dy=27,dz=223]")
     field.tp(*SURFACE_START)
     field.ticks(10)
     field.cmd("forceload remove "+region)
@@ -343,7 +348,7 @@ def verify_surface(rows, epoch, page):
         x, y, z = r["pos"]
         check(not r["wet"] and 0 <= r["tick"]-prev["tick"] <= 35 and r["cursor"] >= prev["cursor"]
               and prev["misses"] <= r["misses"] <= min(12, prev["misses"]+1)
-              and prev["legs"] <= r["legs"] <= 2 and 60 <= y <= 64 and -96 <= x <= 159 and -48 <= z <= 47
+              and prev["legs"] <= r["legs"] <= 2 and 60 <= y <= 64 and -96 <= x <= 159 and -80 <= z <= 143
               and abs(y-prev["pos"][1]) <= 1 and abs(x-prev["pos"][0])+abs(z-prev["pos"][2]) <= 8,
               ("Discontinuous or unsafe surface run", r))
         if r["misses"] > prev["misses"]:
