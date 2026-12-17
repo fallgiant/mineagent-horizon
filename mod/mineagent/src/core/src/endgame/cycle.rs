@@ -3602,6 +3602,59 @@ mod tests {
     }
 
     #[test]
+    fn rising_wing_recoil_starts_braking_before_the_descending_frame() {
+        for cause in ["rising","center","side","late","fast","jump","no_damage","no_wing","fire","edge"] {
+            let (mut c,mut s,mut w,stage)=raised_first_use();
+            let site=c.site.unwrap();
+            w.set(site.foot,"air");
+            w.set(site.head,"air");
+            s.entities[0].health=Some(160.125);
+            s.tick+=2;
+            c.observe(&s,&w);
+            // V155 samples at +1 and +4 bracket the rising frame.
+            // Reconstruct it from +4 using airborne drag and gravity.
+            s.on_ground=false;
+            s.pos=Vec3::new(1.745,64.000,0.517);
+            s.vel=Vec3::new(0.241,0.04077,0.029);
+            s.damage_taken=2.5;
+            s.hurt_time=10;
+            s.entities.push(EntityInfo {
+                id:s.entities[0].id+6,kind:"minecraft:ender_dragon".into(),alive:true,
+                width:4.,height:2.,pos:Vec3::new(-3.3,69.984,4.406),..Default::default()
+            });
+            match cause {
+                "center"=>s.pos.x=1.585,
+                "side"=>s.pos.z=0.63,
+                "late"=>s.tick+=3,
+                "fast"=>s.vel.x=0.33,
+                "jump"=>s.vel.y=0.24,
+                "no_damage"=>{ s.damage_taken=0.;s.hurt_time=0; }
+                "no_wing"=>{s.entities.pop();}
+                "fire"=>w.set(site.stand.offset(1,-2,0),"fire"),
+                "edge"=>{s.pos.x=1.98;s.vel.x=0.28;}
+                _=>{}
+            }
+            let action=c.tick(&s,&w,&stage);
+            if !matches!(cause,"rising"|"center") {
+                assert!(action.is_none() && !c.lift.active(),"{cause}");
+                continue;
+            }
+            let action=action.unwrap();
+            assert!(action.sneak && action.forward>0. && !action.use_click && !action.jump);
+            assert!(crate::geom::view_vector(action.yaw.unwrap(),0.).x < -0.95);
+            assert_eq!(c.lift.report().i("risingBraceFrames"),Some(1));
+            s.tick+=2;
+            s.pos=Vec3::new(2.206,64.002,0.572);
+            s.vel=Vec3::new(0.2,-0.116,0.024);
+            s.damage_taken=0.;
+            let next=c.tick(&s,&w,&stage).unwrap();
+            assert!(next.sneak && next.forward>0. && !next.use_click && !next.jump);
+            assert_eq!(c.lift.report().i("wingBraceFrames"),Some(2));
+            assert_eq!((c.uses,c.confirmed),(1,1));
+        }
+    }
+
+    #[test]
     fn only_a_recent_observed_sweep_extends_the_landing_brace() {
         for delay in [3, 6] {
             let (mut c, mut s, mut w, stage) = raised_first_use();
