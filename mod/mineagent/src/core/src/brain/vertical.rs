@@ -218,13 +218,33 @@ fn walk_through(b: &BlockInfo) -> bool {
 // Require an uninterrupted upright column rooted in soil and a dry way off
 // it. Only cut one log, then test the shorter side drop on the next survey.
 pub(super) fn trunk(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
-    let from = s.feet();
+    ready(s, w).then_some(())?;
+    rooted_step(s, w, s.feet())
+}
+
+// A natural leaf cap immediately above an upright trunk is safe to remove
+// underfoot. A suspended crown with air underneath is never a dig target.
+fn rooted_step(s: &Snapshot, w: &dyn BlockView, from: BlockPos) -> Option<Move> {
     let first = from.down();
-    let log = w.block(first)?;
-    if !log.id.ends_with("_log") || !ready(s, w) {
+    let support = w.block(first)?;
+    let cap = support.id.ends_with("_leaves");
+    let log = if cap {
+        if !support.breakable()
+            || !support.standable()
+            || !support.full()
+            || !safe_ring(w, first)
+            || !w.state_string(first)?.contains("persistent=false")
+        {
+            return None;
+        }
+        w.block(first.down())?
+    } else {
+        support.clone()
+    };
+    if !log.id.ends_with("_log") {
         return None;
     }
-    for depth in 1..=32 {
+    for depth in (if cap { 2 } else { 1 })..=32 {
         let p = from.offset(0, -depth, 0);
         let b = w.block(p)?;
         if b.id != log.id
@@ -259,13 +279,58 @@ pub(super) fn trunk(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
             from,
             to: first,
             kind: MoveKind::Downward,
-            cost: inventory::route_break_ticks(s, &log)? + cost::fall_ticks(1.),
+            cost: inventory::route_break_ticks(s, &support)? + cost::fall_ticks(1.),
             breaks: vec![first],
             place: None,
             sprint: false,
         });
     }
     None
+}
+
+// When the block directly below would drop us through thin leaves, walk
+// along a continuous natural cap toward a proven trunk instead of selecting
+// another arbitrary bearing. Only dispatch the first step on each survey.
+fn approach(s: &Snapshot, w: &dyn BlockView) -> Option<Move> {
+    let from = s.feet();
+    SIDES
+        .into_iter()
+        .filter_map(|(x, z)| {
+            for distance in 1..=4 {
+                let q = from.offset(x * distance, 0, z * distance);
+                if !clear(w, q) || !clear(w, q.up()) || !safe_ring(w, q) {
+                    return None;
+                }
+                if rooted_step(s, w, q).is_some() {
+                    return Some((
+                        distance,
+                        Move {
+                            from,
+                            to: from.offset(x, 0, z),
+                            kind: MoveKind::Traverse,
+                            cost: cost::WALK_ONE_BLOCK,
+                            breaks: Vec::new(),
+                            place: None,
+                            sprint: false,
+                        },
+                    ));
+                }
+                let b = w.block(q.down())?;
+                let state = w.state_string(q.down())?;
+                if !b.standable()
+                    || !b.full()
+                    || !b.id.ends_with("_leaves")
+                    || b.is_water()
+                    || !state.contains("persistent=false")
+                    || state.contains("distance=7")
+                {
+                    return None;
+                }
+            }
+            None
+        })
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, m)| m)
 }
 
 // A tree spawn can have no other connected tread. Check the entire drop
@@ -333,7 +398,11 @@ pub(super) fn crown(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Optio
             None
         })
         .min_by_key(|m| (m.breaks.len(), from.y - m.to.y))
-        .or_else(|| allow_break.then(|| trunk(s, w)).flatten())
+        .or_else(|| {
+            allow_break
+                .then(|| trunk(s, w).or_else(|| approach(s, w)))
+                .flatten()
+        })
 }
 
 #[cfg(test)]
@@ -485,6 +554,40 @@ mod tests {
                 [p.offset(x, 0, z)]
             );
             sim.world.set(q.offset(x, -1, z), "air");
+            assert!(crown(&sim.snapshot(), &sim.world, true).is_none());
+        }
+    }
+
+    #[test]
+    fn walks_on_a_connected_cap_before_cutting_only_the_leaf_on_a_rooted_trunk() {
+        for (x, z) in SIDES {
+            let mut sim = rig(73);
+            let p = sim.snapshot().feet();
+            for i in 0..=3 {
+                sim.world.set(
+                    p.offset(x * i, -1, z * i),
+                    "birch_leaves[distance=3,persistent=false,waterlogged=false]",
+                );
+            }
+            let q = p.offset(x * 3, 0, z * 3);
+            for i in 2..=9 {
+                sim.world.set(q.offset(0, -i, 0), "birch_log[axis=y]");
+            }
+            sim.world.set(q.offset(0, -10, 0), "grass_block");
+            let first = crown(&sim.snapshot(), &sim.world, true).unwrap();
+            assert_eq!(first.to, p.offset(x, 0, z));
+            assert!(first.breaks.is_empty());
+            sim.pos = q.bottom_center();
+            let cap = crown(&sim.snapshot(), &sim.world, true).unwrap();
+            assert_eq!(cap.kind, MoveKind::Downward);
+            assert_eq!(cap.breaks, [q.down()]);
+            sim.world.set(
+                q.down(),
+                "birch_leaves[distance=1,persistent=true,waterlogged=false]",
+            );
+            assert!(trunk(&sim.snapshot(), &sim.world).is_none());
+            sim.pos = p.bottom_center();
+            sim.world.set(p.offset(x, -1, z), "air");
             assert!(crown(&sim.snapshot(), &sim.world, true).is_none());
         }
     }
