@@ -21,7 +21,9 @@ nor observed bed damage certifies a pure cycle. Use --suite cycle for that.
 Compare like kits only. This is a modeled loadout, not a measured fresh arrival.
 Use --suite cycle --seconds 1200 to supply beds and test a zero or one cycle.
 Add --stop-failed-cycle to end failed attempts after collecting window evidence.
-Cycle requires all ten crystals after the win plus persisted fight evidence.
+Pure cycle requires all ten crystals after the win plus persisted fight evidence.
+For the separate recovery benchmark use --suite cycle --iron-kit --warm-start
+--elevated-cycle --require-fallback --seconds 1200. See end_fallback.py.
 All End kits require a clean initial save and persisted kill and credits on exit.
 Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
@@ -46,6 +48,7 @@ from credits_lab import owns_control, shutdown
 from duel import stop
 from field import check
 import end_arena
+import end_fallback
 import mq
 from nether_field import rod_failure
 
@@ -239,7 +242,28 @@ def emit(row, suite, epoch):
     print(json.dumps({**row, **tags}, allow_nan=False), flush=True)
 
 
-def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False):
+def verify_fallback(rows, epoch, metrics):
+    # The ordinary auditor rejects ammunition events in a pure bed win.
+    # Verify their exact deltas separately, then reuse all other receipts.
+    check(rows[0].get("ironKit") is True and rows[0].get("elevatedRequested") is True
+          and "warmStart" in rows[0], "Missing fallback loadout or handoff")
+    check(metrics == end_fallback.measure(rows), "Changed fallback measurements")
+    base = verify_cycle([r for r in rows if r["event"] != "cycle_ammo_loss"], epoch)
+    check(base == "crystal_clearance" and metrics["cleared"] and metrics["afterClearDamage"] > 0,
+          "Missing post-bed crystal clearance or subsequent dragon damage")
+    check(rows[-2]["spectatorProbe"] is True and rows[-2]["crystals"] in (
+          [["Test failed"]] + [[f"Test passed. Count: {n}"] for n in range(1,10)]),
+          "Missing server confirmation of fewer than ten crystals")
+    return "supplied_fallback_win"
+
+
+def fallback_options(required, suite, stop_failed, iron, elevated, warm):
+    check(not required or suite == "cycle" and not stop_failed and iron and elevated and warm,
+          "--require-fallback needs --suite cycle --iron-kit --elevated-cycle --warm-start and no early stop")
+
+
+def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False, require_fallback=False):
+    fallback_options(require_fallback, suite, stop_failed_cycle, iron_kit, elevated, warm_start)
     check(not warm_start or suite == "cycle", "--warm-start requires --suite cycle")
     end_arena.check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
@@ -264,6 +288,7 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         args.append("--warm-start")
     if stop_failed_cycle:
         args.append("--stop-failed-cycle")
+    metrics = None
     rows = []
     deadline = time.monotonic() + seconds + 240
     # Spool outside the game directory so a verbose runner cannot block on stdout.
@@ -292,6 +317,9 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
                 reason = blaze_diagnostic(rows, epoch)
                 emit(dict(event="diagnostic", passed=False, outcome=reason), suite, epoch)
                 raise RuntimeError(f"Unsuccessful blaze trial: {reason}")
+            if require_fallback and not pending and any(r["event"] == "cycle_trace" for r in rows):
+                metrics = end_fallback.measure(rows)
+                emit(dict(event="fallback_metrics", **metrics), suite, epoch)
             check(not pending and runner.returncode == 0, "Incomplete or unsuccessful trial")
         finally:
             stop(runner)
@@ -302,6 +330,9 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
     if suite == "cycle":
         check(rows and rows[0].get("elevatedRequested", False) is elevated, "Unexpected elevated cycle setting")
         check(rows and rows[0].get("ironKit", False) is iron_kit, "Unexpected cycle kit")
+    if require_fallback:
+        check(metrics is not None, "Missing fallback trace")
+        return verify_fallback(rows, epoch, metrics)
     return verify(rows, suite, epoch)
 
 
@@ -311,7 +342,8 @@ def valid_duration(suite, seconds):
     return suite in SUITES and type(seconds) is int and minimum <= seconds <= maximum
 
 
-def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False):
+def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False, require_fallback=False):
+    fallback_options(require_fallback, suite, stop_failed_cycle, iron_kit, elevated, warm_start)
     check(not warm_start or suite == "cycle", "--warm-start requires --suite cycle")
     end_arena.check_arrival(arrival_beds, minimal_kit)
     check(not minimal_kit or suite == "end", "--minimal-kit requires --suite end")
@@ -350,7 +382,7 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 course.wait_course(proc, cancelled)
                 epoch = guard(proc, name)
                 check(not cancelled(), "Interrupted")
-                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit, arrival_beds, warm_start)
+                outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit, arrival_beds, warm_start, require_fallback)
             finally:
                 shutdown(proc, name)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
@@ -359,14 +391,17 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 emit(dict(event=audit, **saved_cycle(game, True)), suite, epoch)
             if suite == "cycle":
                 save = saved_cycle(game, True)
-                emit(dict(event="cycle_audit", outcome=outcome, renderDistance=distance, warmStart=warm_start, **save), suite, epoch)
-                check(outcome in ("zero_cycle", "one_cycle"), f"Failed cycle: {outcome}")
+                audit = "fallback_audit" if require_fallback else "cycle_audit"
+                emit(dict(event=audit, outcome=outcome, renderDistance=distance, warmStart=warm_start, **save), suite, epoch)
+                allowed = ("supplied_fallback_win",) if require_fallback else ("zero_cycle", "one_cycle")
+                check(outcome in allowed, f"Failed cycle: {outcome}")
         finally:
             course.NAME, mq.RUN = previous
     emit(dict(event="verdict", passed=True, outcome=outcome, version=version,
               **({"saveAuditRequired": True} if suite == "end" else {}),
               **({"arrivalBeds": arrival_beds} if arrival_beds else {}),
               **({"minimalKit": True} if minimal_kit else {}),
+              **({"requireFallback": True} if require_fallback else {}),
               **({"warmStart": True} if warm_start else {}),
               **({"ironKit": True} if iron_kit else {})), suite, epoch)
 
@@ -375,6 +410,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
+    parser.add_argument("--require-fallback", action="store_true",
+                        help="Require a real failed bed attempt, tower clearance, further dragon damage and credits.")
     parser.add_argument("--warm-start", action="store_true", help="Cycle only. Wait for 360 loaded chunks at the supplied End platform.")
     parser.add_argument("--elevated-cycle", action="store_true", help="Request an experimental raised bed in the supplied End trial.")
     parser.add_argument("--arrival-beds", type=int, choices=end_arena.ARRIVAL_BEDS, default=0,
@@ -397,6 +434,6 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
-        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start)
+        run(args.version, lambda: interrupted, args.suite, args.seconds, args.stop_failed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start, args.require_fallback)
     except Exception as exc:
         sys.exit(f"Dimension trial failed: {exc}")

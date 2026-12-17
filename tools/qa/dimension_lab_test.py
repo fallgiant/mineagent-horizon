@@ -292,7 +292,7 @@ class DimensionTests(unittest.TestCase):
         for bad in ([], ["Test passed"], ["Test passed. Count: 1", "Unknown command"]):
             self.assertEqual(nether.rod_failure(bad, {}, [], ["Test failed"], []), "inventory_unverified")
 
-    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0, warm=False):
+    def simulate(self, suite, code=0, tail=b"", cancel=False, exit_code=0, events=None, quick=False, iron=False, elevated=False, minimal=False, arrival=0, warm=False, fallback=False):
         client = Mock(returncode=exit_code)
         client.poll.return_value = None
         runner = Mock(returncode=code)
@@ -334,7 +334,7 @@ class DimensionTests(unittest.TestCase):
             (Path(tmp)/"horizon-resources.json").touch()
             try:
                 lab.run("version", lambda: cancel and guard.call_count > 0 and
-                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival, warm_start=warm)
+                        lab.subprocess.Popen.called, suite, stop_failed_cycle=quick, iron_kit=iron, elevated=elevated, minimal_kit=minimal, arrival_beds=arrival, warm_start=warm, require_fallback=fallback)
                 guard.assert_called_with(client, name, "session")
             finally:
                 stop.assert_called_once_with(runner)
