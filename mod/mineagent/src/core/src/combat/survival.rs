@@ -4,6 +4,7 @@ use super::*;
 mod retreat_guard;
 mod counter;
 mod ender_guard;
+mod silverfish;
 
 fn walker(e: &EntityInfo) -> bool {
     matches!(
@@ -231,6 +232,7 @@ fn detect(s: &Snapshot, w: &dyn BlockView, walker_range: f64) -> Option<i32> {
 pub(super) struct Defense {
     retreat: retreat_guard::Watch,
     ender: ender_guard::Watch,
+    rim: silverfish::Watch,
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
     pub(super) hold_bank: bool,
@@ -267,7 +269,7 @@ impl Defense {
         let (tick, id) = self.selected?;
         let e = s.entity(id)?;
         (tick == s.tick && !e.is_player && s.automatic_threat(e)
-            && (walker(e) || self.finish_archer && archer(e) || self.hold_bank && e.short_kind() == "enderman")).then_some(id)
+            && (walker(e) || self.finish_archer && archer(e) || self.hold_bank && matches!(e.short_kind(), "enderman" | "silverfish"))).then_some(id)
     }
 
     pub(super) fn take<'a>(&mut self, s: &'a Snapshot) -> Option<&'a EntityInfo> {
@@ -330,6 +332,11 @@ impl Combat {
         }
         // Acquire before the first hit and retain the target through
         // knockback. Workshop interruption keeps its ordinary radius.
+        if shield && armor>=14 && let Some(id) = self.survival.rim.guard(s,w) {
+            self.survival.selected = Some((s.tick,id));
+            self.survival.hold_bank = true;
+            return true;
+        }
         let can_finish=shield && armor>=10;
         let Some(id) = detect(s, w, if prepared { 7. } else { 5.5 })
             .or_else(|| self.survival.knocked_back_spider(s, w))

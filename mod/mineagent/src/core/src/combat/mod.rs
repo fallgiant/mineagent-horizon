@@ -376,6 +376,8 @@ impl Combat {
             .is_some_and(|id|id.starts_with(crate::forage::fish::SHORE));
         let hold_bank = self.survival.hold_bank && self.order.is_none() && self.guard.is_none()
             && self.survival.walker_this_tick(s).is_some();
+        let rim = hold_bank && self.survival.walker_this_tick(s)
+            .and_then(|id|s.entity(id)).is_some_and(|e|e.short_kind()=="silverfish");
         let mut c = self.decide(s, world, trust)?;
         if hold_bank {
             // The survival controller approved a stationary interception only.
@@ -383,7 +385,14 @@ impl Combat {
             // including hotbar swaps and the tick after knockback.
             self.nav.stop();
             self.w_tap = 0;
-            self.movement = if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") { "guard_enderman" } else { "guard_shore" };
+            self.movement = if rim { "guard_portal" }
+                else if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") { "guard_enderman" }
+                else { "guard_shore" };
+            // Holding Use on a selected eye can throw it while aiming at
+            // a mob. Only a melee weapon may accompany the offhand shield.
+            if rim && !s.held().is_some_and(|it|it.short().ends_with("_sword") || it.short().ends_with("_axe")) {
+                c.use_hold = false;
+            }
             c.forward = 0.;
             c.strafe = 0.;
             c.jump = false;
@@ -568,7 +577,8 @@ impl Combat {
         }
         let allow_aerial = self.order.as_ref().is_some_and(|o| o.allow_aerial);
         self.tactics.order_deadline = self.order.as_ref().and_then(|o| o.deadline_ms);
-        if !hunting && !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
+        let rim_guard = interceptor == Some(target.id) && self.survival.hold_bank && target.short_kind()=="silverfish";
+        if !rim_guard && !hunting && !meal && let Some(mut special) = self.tactics.special(s, &target, world, allow_aerial, self.shield_enabled, explicit) {
             if self.tactics.action == "crystal_uncertain" {
                 self.stop_all("crystal_uncertain");
                 return Some(Controls::idle());
@@ -587,7 +597,7 @@ impl Combat {
         }
         // A shielded close interceptor on a checked End platform must
         // finish its charge even below the ordinary withdrawal threshold.
-        let withdraw = !hunting && !braced && self
+        let withdraw = !rim_guard && !hunting && !braced && self
             .motion
             .withdraw(s, &target, explicit, s.health <= 6. && Tactics::meal_slot(s).is_some(), meal);
         // A closing walker can cross the last block during a shield
@@ -706,7 +716,10 @@ impl Combat {
             && axe.is_some()
             && self.sword_probe.is_some_and(|(at, _)| s.tick.saturating_sub(at) >= 6);
         let want_axe = self.weapons.axe(s.millis, target.blocking, axe.is_some()) || probe;
-        let weapon = meal_weapon.or_else(|| self.tactics.preferred(s, want_axe)).or_else(|| best_weapon(s));
+        let weapon = if rim_guard {
+            best_weapon_for(s, |id|id.ends_with("_sword") && inventory::attack_damage(id)>=6.)
+                .or_else(||best_weapon_for(s, |id|id.ends_with("_axe") && inventory::attack_damage(id)>=6.))
+        } else { meal_weapon.or_else(|| self.tactics.preferred(s, want_axe)).or_else(|| best_weapon(s)) };
         self.tactics.active = match weapon.and_then(|i| s.item(i)).map(|i| i.short()) {
             Some("mace") => Style::Mace,
             Some("trident") => Style::Trident,
