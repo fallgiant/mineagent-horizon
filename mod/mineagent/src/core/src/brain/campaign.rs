@@ -1196,7 +1196,7 @@ impl Brain {
         if c.phase=="endgame" && c.last.s("action")==Some("baritone.goto")
             && c.last.s("strategy").is_none()
             && c.last.get("next").and_then(|n|n.s("kind"))==Some("fortress")
-            && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && matches!(stage.s("goal"),Some("credits"|"eyes"|"dragon")) && stage.b("freshWorld")==Some(true)
             && !self.extra.paused && !self.extra.busy() && s.in_world && !s.screen_open && s.menu.is_none()
             && self.combat.order.is_none() && self.combat.guard.is_none() && self.mission.is_none()
             && self.reflexes.active.is_none() && self.eating.is_none() && !self.workshop.busy()
@@ -6546,7 +6546,7 @@ mod tests {
 
     #[test]
     fn fortress_scout_intercepts_a_live_blaze_only_with_a_safe_approach() {
-        for case in ["open","lava","blocked","crowd","gold","pickup","unarmed"] {
+        for case in ["open","eyes","dragon","nonfresh","lava","blocked","crowd","gold","pickup","unarmed"] {
             let (mut b,mut s,mut w)=fixture();
             s.integrated=true;
             s.dimension="minecraft:the_nether".into();
@@ -6555,7 +6555,8 @@ mod tests {
             if case=="lava"{w.set(s.feet().offset(3,-1,0),"lava");}
             if case=="blocked"{w.set(s.feet().offset(2,1,0),"nether_bricks");}
             if case=="crowd"{s.entities.push(pressure_mob(26,"wither_skeleton",5.5,3.5));}
-            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            let goal_name=if matches!(case,"eyes"|"dragon"){case}else{"credits"};
+            start(&mut b,&s,&w,goal(goal_name).with("freshWorld",case!="nonfresh"));
             let c=b.campaign.as_mut().unwrap();
             c.entered=true;
             c.phase="endgame";
@@ -6566,8 +6567,8 @@ mod tests {
             b.nav.start(Goal::Block(s.feet().offset(-9,0,0)),NavSettings::default());
             b.nav_task=Some(NavTask::Goto);
             b.campaign_tick(&s,&w);
-            assert_eq!(b.combat.order.is_some(),case=="open","{case}: {}",b.campaign.as_ref().unwrap().last);
-            assert_eq!(b.nav_task.is_none(),case=="open","{case}");
+            assert_eq!(b.combat.order.is_some(),matches!(case,"open"|"eyes"|"dragon"),"{case}: {}",b.campaign.as_ref().unwrap().last);
+            assert_eq!(b.nav_task.is_none(),matches!(case,"open"|"eyes"|"dragon"),"{case}");
         }
     }
 
