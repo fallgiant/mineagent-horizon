@@ -32,6 +32,56 @@ def log():
 
 
 class Tests(unittest.TestCase):
+    def test_armor_requires_separate_header_kit_and_exact_receipts(self):
+        rows = log()
+        rows[0].update(kit=ocean.ArmoredOcean.kit, **ocean.ArmoredOcean.header)
+        rows.insert(1, dict(event="equipped", slots={slot: item for slot, (_, item)
+                                                    in ocean.ArmoredOcean.gear.items()}))
+        score = ocean.audit_result(rows)
+        self.assertEqual(score["case"], "ocean_entry_armored")
+        self.assertFalse(score["creditsEligible"])
+        for op in ("label", "absent", "shield", "kit", "missing_hold"):
+            changed = deepcopy(rows)
+            if op == "label":
+                changed[0].update(ocean.Ocean.header)
+            elif op == "absent":
+                changed.pop(1)
+            elif op == "shield":
+                changed[1]["slots"].pop("weapon.offhand")
+            elif op == "kit":
+                changed[0]["kit"] = ocean.Ocean.kit
+            else:
+                changed.pop(next(i for i,r in enumerate(changed) if r["event"] == "hold"))
+            with self.subTest(op=op), self.assertRaises(RuntimeError):
+                ocean.audit_result(changed)
+
+    def test_armor_requires_server_and_local_equipment(self):
+        for fault in ("none", "server", "client"):
+            t = ocean.ArmoredOcean(Mock(), None, 1)
+            t.guard = Mock()
+            t.control = Mock(return_value=dict(chat=[] if fault=="server" else ["Test passed. Count: 1"]))
+            items = [dict(slot=i,item=item,count=n) for i,(item,n) in enumerate(ocean.Ocean.kit.items())]
+            items.extend(dict(slot=i,item=item,count=1) for i,item in t.gear.values())
+            if fault=="client":
+                items[-1]["slot"] = 7
+            t.native = Mock(return_value=dict(inventory=items))
+            with patch.object(ocean.eye.Trial,"setup") as base, patch.object(ocean.eye,"emit") as emit:
+                if fault == "none":
+                    t.setup()
+                    emit.assert_called_once()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        t.setup()
+                    emit.assert_not_called()
+                base.assert_called_once_with(initial_kit=ocean.Ocean.kit)
+
+    def test_interruption_event_is_identified_without_player_data(self):
+        trial = ocean.Ocean(Mock(), None, 1)
+        for event in ("user-input", "teleport", "dimension", "death", "world"):
+            trial.control = Mock(return_value=dict(events=[dict(seq=4, event=event, name="private")]))
+            with self.assertRaisesRegex(RuntimeError, f"Interrupted trial by {event} at sequence 4$"):
+                trial.audit({"events": 3})
+
     def test_ocean_sample_copies_only_diagnostics_without_extra_calls(self):
         trial = ocean.Ocean(Mock(), None, 1)
         trial.epoch = "test"
@@ -39,12 +89,20 @@ class Tests(unittest.TestCase):
                      dimension=ocean.eye.OVERWORLD, health=20, position=[10, 63, 1],
                      onGround=True, air=300, navigation="moving")
         diag = dict(surface=63, entrance=[1, 63, 2], pending=[2, 62, 2], cuts=1)
-        status = dict(active=True, stronghold=dict(ocean=diag, shots=["excluded"]))
+        status = dict(active=True, stronghold=dict(ocean=diag, shots=["excluded"]),
+                      retreat=dict(state="moving", replans=2, unrelated="excluded"))
+        state.update(entities=[dict(id=77, type="skeleton", hostile=True, name="private", uuid="opaque"),
+                               dict(id=88, hostile=True, player=True)], blocking=True)
         bridge = dict(instance=ocean.eye.NAME, epoch=trial.epoch, inWorld=True,
                       adapter=dict(motion="water=false lava=false fire=false", vehicleObserved=True,
                                    vehicle=None, vehicleId=None, vehicleYaw=None))
         trial.native = Mock(side_effect=[state, status, bridge, state, dict(active=True), bridge])
-        self.assertEqual(trial.sample(True)["stronghold"], dict(ocean=diag))
+        row = trial.sample(True)
+        self.assertEqual(row["stronghold"], dict(ocean=diag))
+        self.assertEqual(row["defense"]["mobs"], [dict(id=77, type="skeleton")])
+        self.assertEqual(row["defense"]["sampleSize"], 2)
+        self.assertEqual(row["defense"]["retreat"], dict(state="moving", replans=2))
+        self.assertTrue(row["defense"]["blocking"])
         self.assertNotIn("stronghold", trial.sample(True))
         self.assertEqual(trial.native.call_count, 6)
 

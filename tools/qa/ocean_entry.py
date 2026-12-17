@@ -1,6 +1,7 @@
 """Optional supplied ocean entry trial on a disposable natural world.
 
 python3 -B -u tools/qa/ocean_entry.py VERSION --agent-display > ocean.jsonl
+python3 -B -u tools/qa/ocean_entry.py VERSION --agent-display --armored > armored.jsonl
 python3 -B tools/qa/ocean_entry.py --audit ocean.jsonl
 python3 -B tools/qa/ocean_entry.py VERSION --agent-display --probe-membership
 
@@ -197,7 +198,7 @@ class Ocean(boat.trial_type("supplied")):
     header = dict(case="ocean_entry", campaign=policy, supplied=True, creditsEligible=False)
 
     def sample(self, active):
-        state = self.native("game.get_state", entities=False)
+        state = self.native("game.get_state", entities=True)
         status = self.native("agent.campaign_status")
         bridge = self.native("mineagent.bridge_status")
         check(state["instance"] == bridge["instance"] == eye.NAME and bridge["epoch"] == self.epoch
@@ -212,6 +213,21 @@ class Ocean(boat.trial_type("supplied")):
                    inWater="water=false" not in motion, boat=status.get("boat"),
                    hazard="lava=false" not in motion or "fire=false" not in motion,
                    **{k: adapter[k] for k in ("vehicleObserved", "vehicleId", "vehicle", "vehicleYaw")})
+        # Keep the native nearest-24 sample separate from scoring. No names
+        # or UUIDs, and no additional calls while a campaign is running.
+        entities = state.get("entities", [])
+        retreat = status.get("retreat") or {}
+        row["defense"] = dict(
+            tick=state.get("tick"), food=state.get("food"), combat=state.get("combat"),
+            blocking=state.get("blocking"), survival=state.get("survival"),
+            held=next((i["item"] for i in state.get("inventory", [])
+                       if i["slot"] == state.get("selected")), None),
+            retreat={k: retreat[k] for k in ("state", "next", "goal", "lastReason", "replans")
+                     if k in retreat},
+            sampleSize=len(entities),
+            mobs=[{k: e[k] for k in ("id", "type", "pos", "distance", "health") if k in e}
+                  for e in entities if e.get("hostile") and not e.get("player")],
+        )
         stronghold = status.get("stronghold")
         if isinstance(stronghold, dict) and isinstance(stronghold.get("ocean"), dict):
             row["stronghold"] = dict(ocean=stronghold["ocean"])
@@ -334,10 +350,47 @@ def validate_hold(row, seconds, stop):
           and same_cell(row["player"], stop), "Lost safe room after cancellation")
 
 
+class ArmoredOcean(Ocean):
+    """A separately scored post-Nether loadout. Same survival and entry checks."""
+    gear = {
+        "armor.feet": (36, "iron_boots"), "armor.legs": (37, "iron_leggings"),
+        "armor.chest": (38, "iron_chestplate"), "armor.head": (39, "iron_helmet"),
+        "weapon.offhand": (40, "shield"), "hotbar.4": (4, "iron_sword"),
+    }
+    kit = dict(Ocean.kit, **{item: 1 for _, item in gear.values()})
+    header = dict(Ocean.header, case="ocean_entry_armored")
+
+    def setup(self):
+        super().setup(initial_kit=Ocean.kit)
+        for slot, (_, item) in self.gear.items():
+            self.guard()
+            self.control("command", f"item replace entity @s {slot} with minecraft:{item}")
+        self.control("wait", 10)
+        receipt = {}
+        for slot, (_, item) in self.gear.items():
+            self.guard()
+            text = f"execute if items entity @s {slot} minecraft:{item}"
+            check(self.control("command", text)["chat"][-1:] == ["Test passed. Count: 1"],
+                  f"Missing server equipment at {slot}")
+            receipt[slot] = item
+        observed = self.native("game.get_state", entities=False)["inventory"]
+        items = {i["slot"]: (i["item"].removeprefix("minecraft:"), i["count"]) for i in observed}
+        check(len(items) == len(observed) == len(self.kit)
+              and dict(items.values()) == self.kit
+              and all(items.get(slot) == (item, 1) for slot, item in self.gear.values()),
+              "Wrong equipped starting inventory")
+        eye.emit("equipped", slots=receipt)
+
+
 def audit_result(rows):
     check(rows, "Missing ocean trial")
     trial = rows[0]
-    check(trial["event"] == "trial" and trial["reach"] is True and trial["kit"] == Ocean.kit
+    variant = ArmoredOcean if trial.get("case") == "ocean_entry_armored" else Ocean
+    if variant is ArmoredOcean:
+        check(len(rows) > 1 and rows[1] == dict(event="equipped", slots={
+            slot: item for slot, (_, item) in variant.gear.items()}), "Missing equipment receipt")
+        rows = [trial, *rows[2:]]
+    check(trial["event"] == "trial" and trial["reach"] is True and trial["kit"] == variant.kit
           and all(type(v) is int for v in trial["kit"].values())
           and trial["supplied"] is True and trial["creditsEligible"] is False
           and type(trial["seconds"]) is int and trial["seconds"] > 0
@@ -345,7 +398,7 @@ def audit_result(rows):
           and isinstance(trial["version"], str) and trial["version"].strip()
           and isinstance(trial["seed"], str) and trial["seed"].isascii() and trial["seed"].isdecimal()
           and 0 < int(trial["seed"]) < 2**63
-          and all(trial[k] == v for k,v in Ocean.header.items())
+          and all(trial[k] == v for k,v in variant.header.items())
           and all(type(trial["campaign"][k]) is type(v) for k,v in Ocean.policy.items()),
           "Wrong ocean policy")
     freeze = next((i for i, row in enumerate(rows) if row["event"] == "frozen"), None)
@@ -358,7 +411,7 @@ def audit_result(rows):
     # Project just the triangulation and reference records onto EyeLab's
     # solver-only audit. Actual travel and room geometry are checked below.
     solver = [dict(trial, reach=False), *rows[1:freeze+1], stopped, *rows[-4:]]
-    score = eye.audit_result(solver, kit=Ocean.kit)
+    score = eye.audit_result(solver, kit=variant.kit)
     check(all(v % 16 == 0 for v in score["target"]), "Expected chunk corner")
     journey = Journey(score["target"])
     candidate = False
@@ -387,7 +440,7 @@ def audit_result(rows):
     for text, row in zip(CHECKS, checks, strict=True):
         check(row["command"] == text, "Wrong membership predicate")
         verify_membership(text, row["chat"], eye.point(row["player"], 3), player)
-    return dict(score, case="ocean_entry", supplied=True, creditsEligible=False, kit=Ocean.kit,
+    return dict(score, case=variant.header["case"], supplied=True, creditsEligible=False, kit=variant.kit,
                 crossing=journey.ride.result(), milestones=journey.milestones, dryBank=journey.bank,
                 entrySeconds=journey.last, survivedSeconds=last-hold[0]["elapsed"], player=player)
 
@@ -441,6 +494,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--audit", type=Path)
     modes.add_argument("--probe-membership", action="store_true")
+    modes.add_argument("--armored", action="store_true")
     parser.add_argument("--agent-display", action="store_true")
     parser.add_argument("--seed", type=int, default=990671)
     parser.add_argument("--seconds", type=int, default=1800)
@@ -458,7 +512,7 @@ def main():
         eye.run(args, trial_type=MembershipProbe)
         eye.emit("probe_complete", supplied=True, creditsEligible=False)
         return
-    error = eye.run(args, trial_type=Ocean)
+    error = eye.run(args, trial_type=ArmoredOcean if args.armored else Ocean)
     eye.emit("passed", errorBlocks=error)
 
 

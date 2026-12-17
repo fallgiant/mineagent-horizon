@@ -175,7 +175,8 @@ class Trial:
               and server["name"] == bridge["player"], "Wrong session, player or world")
         return state
 
-    def setup(self):
+    def setup(self, *, initial_kit=None):
+        initial_kit = self.kit if initial_kit is None else initial_kit
         check(not self.control("worlds")["worlds"], "Existing world")
         self.control("open", WORLD, self.seed, "creative", timeout=180)
         self.control("wait-ready", 180, timeout=200)
@@ -184,7 +185,7 @@ class Trial:
         self.control("save", timeout=120)
         verify_save(self.game, self.seed)
         for command in ("gamemode survival @s", "difficulty normal",
-                        *(f"give @s {item} {n}" for item, n in self.kit.items())):
+                        *(f"give @s {item} {n}" for item, n in initial_kit.items())):
             self.guard()
             self.control("command", command)
         self.control("wait", 10)
@@ -192,7 +193,7 @@ class Trial:
               "Expected normal difficulty")
         check(self.guard()["gamemode"] == "survival", "Expected survival")
         inventory = self.control("inventory")
-        check({k.removeprefix("minecraft:"): v for k, v in inventory["counts"].items()} == self.kit
+        check({k.removeprefix("minecraft:"): v for k, v in inventory["counts"].items()} == initial_kit
               and inventory["carried"] is None, "Wrong starting inventory")
 
     def audit(self, cursors):
@@ -205,7 +206,7 @@ class Trial:
                     check(event["origin"] == "game" and event["kind"] != "command", "External input")
                 else:
                     check(event["event"] not in ("user-input", "world", "dimension", "teleport", "death"),
-                          "Interrupted trial")
+                          f"Interrupted trial by {event['event']} at sequence {cursor}")
             check(cursor == batch["last"], "Missing trace")
             cursors[stream] = cursor
 
