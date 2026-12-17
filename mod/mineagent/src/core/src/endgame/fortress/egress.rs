@@ -1,0 +1,426 @@
+//! Escape a dead-end Nether ledge by cutting a short, reversible stair
+//! to a confirmed upper shelf. Never commit a blind heading into rock.
+use super::*;
+use crate::path::{Move, MoveKind, PathContext};
+use std::collections::{BTreeSet, VecDeque};
+
+const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+#[derive(Default)]
+pub(in crate::endgame) struct Egress {
+    active: Option<Vec<BlockPos>>,
+    checked: Option<(u64, Move)>,
+    last_scan: Option<(BlockPos, u64)>,
+    issued: Option<(BlockPos, u8)>,
+}
+
+fn ready(s: &Snapshot) -> bool {
+    s.integrated
+        && s.in_world
+        && !s.dead
+        && !s.creative
+        && s.on_ground
+        && !s.screen_open
+        && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+        && !s.in_water
+        && !s.in_lava
+        && !s.on_fire
+        && !s.using_item
+        && s.menu.is_none()
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && s.health >= 16.
+        && s.food >= 14
+        && s.damage_taken == 0.
+        && s.hurt_time == 0
+        && s.pos.is_finite()
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| {
+            e.is_player
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 144.
+        })
+        && s.inventory
+            .iter()
+            .take(36)
+            .flatten()
+            .any(|i| i.short().ends_with("_pickaxe") && i.durability_left().is_some_and(|d| d > 32))
+}
+
+fn natural(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down()).is_some_and(|b| {
+        b.full()
+            && b.standable()
+            && !b.falls
+            && !b.dangerous
+            && !b.unsafe_floor
+            && b.fluid == Fluid::None
+            && matches!(
+                b.id.as_str(),
+                "netherrack"
+                    | "soul_soil"
+                    | "basalt"
+                    | "blackstone"
+                    | "crimson_nylium"
+                    | "warped_nylium"
+            )
+    })
+}
+fn empty(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.is_air() && b.fluid == Fluid::None)
+}
+fn dry_cell(w: &dyn BlockView, p: BlockPos) -> bool {
+    natural(w, p) && empty(w, p) && empty(w, p.up())
+}
+fn clean(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        !b.falls
+            && !b.dangerous
+            && !b.unsafe_floor
+            && b.fluid == Fluid::None
+            && !matches!(b.id.as_str(), "nether_portal" | "void_air")
+    })
+}
+fn margin(w: &dyn BlockView, p: BlockPos) -> bool {
+    DIRS.into_iter()
+        .all(|(x, z)| (-1..=1).all(|y| clean(w, p.offset(x, y, z))))
+}
+fn cuttable(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.is_air() || b.id == "netherrack" && b.breakable() && !b.avoid_break)
+        && clean(w, p.up())
+        && DIRS.into_iter().all(|(x, z)| clean(w, p.offset(x, 0, z)))
+}
+
+// The last two cells are unedited land. A second lane at the landing
+// gives room to turn. The lower tread has three clear cells for a jump
+// in either direction, with only plain netherrack in the swept volume.
+fn valid(s: &Snapshot, w: &dyn BlockView, path: &[BlockPos]) -> bool {
+    let n = path.len();
+    if n < 5 || !dry_cell(w, path[0]) || !dry_cell(w, path[n - 1]) || !dry_cell(w, path[n - 2]) {
+        return false;
+    }
+    let end = path[n - 2];
+    let dx = path[n - 1].x - end.x;
+    let dz = path[n - 1].z - end.z;
+    if ![-1, 1]
+        .into_iter()
+        .any(|k| dry_cell(w, end.offset(k * dz, 0, k * dx)))
+    {
+        return false;
+    }
+    for (i, &p) in path.iter().enumerate() {
+        if !natural(w, p)
+            || !margin(w, p)
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && e.short_kind() != "item"
+                    && e.pos.distance_sqr(p.center())
+                        < if e.hostile || e.targeting_me || e.fuse_lit {
+                            144.
+                        } else {
+                            4.
+                        }
+            })
+        {
+            return false;
+        }
+        if i < n - 2
+            && (!cuttable(w, p) || !cuttable(w, p.up()) || i < n - 3 && !cuttable(w, p.up().up()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<BlockPos>> {
+    let mut queue = VecDeque::from([(s.feet(), 0)]);
+    let mut seen = BTreeSet::from([s.feet()]);
+    let mut choices = Vec::new();
+    while let Some((base, depth)) = queue.pop_front() {
+        for (dx, dz) in DIRS {
+            if depth < 12 && seen.len() < 56 {
+                for dy in [0, 1, -1] {
+                    let next = base.offset(dx, dy, dz);
+                    if seen.contains(&next)
+                        || !dry_cell(w, next)
+                        || dy != 0
+                            && !empty(
+                                w,
+                                if dy > 0 {
+                                    base.up().up()
+                                } else {
+                                    next.up().up()
+                                },
+                            )
+                        || !margin(w, next)
+                    {
+                        continue;
+                    }
+                    seen.insert(next);
+                    queue.push_back((next, depth + 1));
+                    break;
+                }
+            }
+            // Reject air and gaps before the more expensive safety proof.
+            let mut path = vec![base];
+            for i in 1..=8 {
+                let p = base.offset(dx * i, i, dz * i);
+                if !natural(w, p) {
+                    break;
+                }
+                path.push(p);
+                if i < 2 {
+                    continue;
+                }
+                let landing = p.offset(dx, 0, dz);
+                if !dry_cell(w, landing) {
+                    continue;
+                }
+                let mut candidate = path.clone();
+                candidate.extend([landing, landing.offset(dx, 0, dz)]);
+                if !dry_cell(w, *candidate.last().unwrap()) {
+                    continue;
+                }
+                let cuts = path
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &q)| {
+                        (0..=if j + 1 < path.len() { 2 } else { 1 })
+                            .filter(|&y| !empty(w, q.offset(0, y, 0)))
+                            .count()
+                    })
+                    .sum::<usize>();
+                if cuts > 0 {
+                    choices.push((cuts * 3 + depth + i as usize, candidate));
+                }
+            }
+        }
+    }
+    choices.sort_unstable();
+    choices
+        .into_iter()
+        .take(8)
+        .map(|(_, p)| p)
+        .find(|p| valid(s, w, p) && (s.feet() == p[0] || outbound_leg(s, w, p[0]).is_some()))
+}
+
+impl Egress {
+    pub(in crate::endgame) fn pending(&self) -> bool {
+        self.active.is_some()
+    }
+    pub(in crate::endgame) fn dispatch(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.checked = None;
+        if !ready(s) {
+            return None;
+        }
+        let f = s.feet();
+        let path = if let Some(active) = self.active.take() {
+            if !valid(s, w, &active) {
+                return None;
+            }
+            active
+        } else {
+            if self
+                .last_scan
+                .is_some_and(|(at, t)| f.dist_sqr(at) < 9 && s.tick.saturating_sub(t) < 80)
+            {
+                return None;
+            }
+            self.last_scan = Some((f, s.tick));
+            find(s, w)?
+        };
+        let tries = self
+            .issued
+            .filter(|&(p, _)| p == f)
+            .map_or(1, |(_, n)| n.saturating_add(1));
+        if tries > 3 {
+            self.last_scan = Some((f, s.tick));
+            self.issued = None;
+            return None;
+        }
+        let step = if let Some(i) = path.iter().position(|&p| p == f) {
+            let to = *path.get(i + 1)?;
+            let cost = |b: &crate::blocks::BlockInfo| crate::inventory::route_break_ticks(s, b);
+            let mut ctx = PathContext::new(w, &cost);
+            ctx.allow_place = false;
+            ctx.allow_break = true;
+            ctx.allow_sprint = false;
+            ctx.allow_water = false;
+            ctx.allow_parkour = false;
+            ctx.max_fall = 1;
+            let mut moves = Vec::new();
+            ctx.neighbours(f, &mut moves);
+            let m = moves.into_iter().find(|m| {
+                m.to == to
+                    && m.place.is_none()
+                    && matches!(m.kind, MoveKind::Ascend | MoveKind::Traverse)
+                    && m.breaks
+                        .iter()
+                        .all(|&q| (q == f.up().up() || q == to || q == to.up()) && cuttable(w, q))
+            })?;
+            let mut step = travel(to);
+            step.1.set("netherCut", true);
+            step.1.set("allowSprint", false);
+            step.1.set("allowBreak", !m.breaks.is_empty());
+            self.checked = Some((s.tick, m));
+            step
+        } else {
+            outbound_leg(s, w, path[0])?
+        };
+        self.active = Some(path);
+        self.issued = Some((f, tries));
+        Some(step)
+    }
+    pub(in crate::endgame) fn checked(&self, s: &Snapshot, to: BlockPos) -> Option<Move> {
+        let (tick, m) = self.checked.as_ref()?;
+        (*tick == s.tick && m.from == s.feet() && m.to == to).then(|| m.clone())
+    }
+}
+
+pub(in crate::endgame) fn cornered(w: &dyn BlockView, p: BlockPos) -> bool {
+    DIRS.into_iter()
+        .filter(|&(x, z)| {
+            [0, 1, -1]
+                .into_iter()
+                .any(|y| dry_cell(w, p.offset(x, y, z)))
+        })
+        .take(2)
+        .count()
+        < 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sim::GridWorld, snapshot::Item};
+
+    fn target_cell(j: &Json) -> BlockPos {
+        BlockPos::new(
+            j.i("x").unwrap() as i32,
+            j.i("y").unwrap() as i32,
+            j.i("z").unwrap() as i32,
+        )
+    }
+
+    fn cliff(dx: i32, dz: i32) -> (Snapshot, GridWorld, BlockPos) {
+        let mut w = GridWorld::flat();
+        w.ground = 32;
+        let foot = BlockPos::new(0, 60, 0);
+        // A two-level descending ledge ends eight blocks beyond the
+        // only climb. The first ascending step has a low ceiling.
+        for n in 0..=8 {
+            let dy = if n >= 6 {
+                -2
+            } else if n >= 2 {
+                -1
+            } else {
+                0
+            };
+            let q = foot.offset(n * dz, dy, -n * dx);
+            w.set(q.down(), "netherrack");
+            w.set(q.offset(0, 3, 0), "netherrack");
+        }
+        for n in 1..=5 {
+            for y in 0..=if n == 5 { 5 } else { 6 } {
+                w.set(foot.offset(dx * n, y, dz * n), "netherrack");
+            }
+        }
+        w.set(foot.offset(dx, 1, dz), "air");
+        for n in 6..=7 {
+            for side in [-1, 0] {
+                w.set(
+                    foot.offset(dx * n + side * dz, 4, dz * n - side * dx),
+                    "netherrack",
+                );
+            }
+        }
+        let s = Snapshot {
+            pos: foot.offset(8 * dz, -2, -8 * dx).bottom_center(),
+            dimension: "minecraft:the_nether".into(),
+            in_world: true,
+            integrated: true,
+            on_ground: true,
+            health: 20.,
+            food: 20,
+            inventory: vec![Some(Item::new("iron_pickaxe", 1))],
+            ..Default::default()
+        };
+        (s, w, foot)
+    }
+    #[test]
+    fn dead_end_finds_graded_exit_then_reverses_without_a_single_extra_cut() {
+        for (dx, dz) in DIRS {
+            let (mut s, mut w, foot) = cliff(dx, dz);
+            let mut policy = Endgame::default();
+            let plan = Json::obj()
+                .with("kind", "fortress")
+                .with("freshWorld", true)
+                .with("netherEgress", true)
+                .with("allowBreak", true);
+            assert!(cornered(&w, s.feet()));
+            let (_, approach) = policy.next(&s, &w, &plan).unwrap();
+            assert_eq!(target_cell(&approach), foot);
+            assert_eq!(approach.b("allowBreak"), Some(false));
+            s.pos = foot.bottom_center();
+            let mut count = 0;
+            for i in 1..=7 {
+                s.tick += 30;
+                let (_, args) = policy.next(&s, &w, &plan).unwrap();
+                let target = foot.offset(i * dx, i.min(5), i * dz);
+                assert_eq!(target_cell(&args), target);
+                assert_eq!(args.b("netherCut"), Some(true));
+                let m = policy.nether_move(&s, target).unwrap();
+                for cut in m.breaks {
+                    assert_eq!(w.block(cut).unwrap().id, "netherrack");
+                    assert_ne!(cut, s.feet().down());
+                    count += 1;
+                    w.set(cut, "air");
+                }
+                s.pos = target.bottom_center();
+                assert!(dry_cell(&w, target));
+            }
+            assert!(count > 0);
+            assert!(nether_leg(&s, &w, foot, false).is_some());
+        }
+    }
+    #[test]
+    fn rechecks_the_entire_exit_before_each_step() {
+        let (mut s, w, foot) = cliff(0, 1);
+        let mut state = Egress::default();
+        assert!(state.dispatch(&s, &w).is_some());
+        s.pos = foot.bottom_center();
+        for (p, id) in [
+            (foot.offset(1, 4, 3), "lava"),
+            (foot.offset(0, 5, 5), "nether_gold_ore"),
+            (foot.offset(0, 4, 7), "air"),
+            (foot.offset(0, 4, 5), "gravel"),
+            (foot.offset(0, 4, 3), "obsidian"),
+        ] {
+            let mut damaged = w.clone();
+            damaged.set(p, id);
+            assert!(!valid(&s, &damaged, state.active.as_ref().unwrap()), "{id}");
+        }
+        let mut order = Json::obj()
+            .with("kind", "fortress")
+            .with("freshWorld", true)
+            .with("netherEgress", true)
+            .with("allowBreak", true);
+        for key in ["allowBreak", "netherEgress", "freshWorld"] {
+            order.set(key, false);
+            let mut policy = Endgame::default();
+            policy.next(&s, &w, &order);
+            assert!(!policy.cliff.pending());
+            order.set(key, true);
+        }
+        let mut damaged = w.clone();
+        damaged.set(foot.offset(1, 4, 3), "lava");
+        assert!(state.dispatch(&s, &damaged).is_none());
+        assert!(!state.pending());
+    }
+}

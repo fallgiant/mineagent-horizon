@@ -2046,6 +2046,7 @@ impl Brain {
                         let protect = credits && next.s("kind")==Some("fortress")
                             && next.b("freshWorld")==Some(true)
                             && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether");
+                        next.set("netherEgress", credits && stage.b("explore")!=Some(false));
                         let back = next.s("kind")==Some("return");
                         let crossing = (protect || back) && credits && next.b("freshWorld")==Some(true)
                             && next.b("allowPlace")==Some(true) && stage.b("explore")!=Some(false)
@@ -2159,8 +2160,15 @@ impl Brain {
                         }
                         let t = if tool == "walk" { "baritone.goto" } else { &tool };
                         // A generic shortest path may dig out the block under us.
-                        // Bind a checked ocean tread to this exact dispatch tick.
-                        let tread = if t == "baritone.goto" && args.b("oceanCut") == Some(true) {
+                        // Bind only the checked tread to this exact dispatch tick.
+                        let nether_cut = args.b("netherCut") == Some(true);
+                        let tread = if t == "baritone.goto" && nether_cut {
+                            let Some(m) = pos_arg(&args).and_then(|p| c.endgame.nether_move(s, p)) else {
+                                c.phase = "replanning";
+                                return None;
+                            };
+                            Some(m)
+                        } else if t == "baritone.goto" && args.b("oceanCut") == Some(true) {
                             let Some(m) = pos_arg(&args).and_then(|p| c.endgame.ocean_move(s, p).or_else(|| c.endgame.roof_move(s, p))) else {
                                 c.phase = "replanning";
                                 return None;
@@ -2202,7 +2210,11 @@ impl Brain {
                                 self.nav.settings.no_break.push(crate::path::moves::Region::new(floor, floor));
                                 self.nav.moves = vec![m];
                                 self.nav.segment_complete = true;
-                                c.last.set("oceanCut", true);
+                                if nether_cut {
+                                    c.last.set("strategy", "nether_egress");
+                                } else {
+                                    c.last.set("oceanCut", true);
+                                }
                             } else if (forage || before_mining) && t == "baritone.goto"
                                 && args.b("foodReturn") != Some(true)
                                 && let Some(p) = c.detour.prepare(s, w, &mut self.nav)

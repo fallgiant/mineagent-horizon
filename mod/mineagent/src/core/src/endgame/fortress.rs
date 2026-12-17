@@ -1,6 +1,7 @@
 //! Outbound scouting beyond the local search for standable fortress floors.
 //! A visible bridge, wall or mob is a bearing, never a walk or attack goal.
 use super::*;
+pub(super) mod egress;
 
 fn masonry(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| {

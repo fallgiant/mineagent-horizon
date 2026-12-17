@@ -898,6 +898,8 @@ pub struct Endgame {
     off_gate_since: Option<u64>,
     nether_bearing: u32,
     fortress_hint: Option<BlockPos>,
+    cliff: fortress::egress::Egress,
+    cliff_enabled: bool,
     sea_return: std::sync::Arc<std::collections::BTreeSet<BlockPos>>,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
@@ -2496,6 +2498,10 @@ impl Endgame {
         }
     }
 
+    pub(crate) fn nether_move(&self, s: &Snapshot, to: BlockPos) -> Option<crate::path::Move> {
+        self.cliff.checked(s, to)
+    }
+
     fn acquire(&mut self, s: &Snapshot, w: &dyn BlockView, kind: &'static str) -> Option<Step> {
         if let Some(h) = self.hunt.as_mut().filter(|h| h.kind == kind)
             && let Some(step) = h.pickup(s, w)
@@ -2610,6 +2616,11 @@ impl Endgame {
         } else {
             &view
         };
+        if self.cliff_enabled && self.cliff.pending()
+            && let Some(step) = self.cliff.dispatch(s, w)
+        {
+            return Some(step);
+        }
         // Offset each scan after a missed cue to cover thin stairs and bridges
         // between grid samples, and look several storeys above/below our level.
         let feet = s.feet();
@@ -2662,6 +2673,13 @@ impl Endgame {
             return Some(step);
         }
         let leg = self.surface_leg(s, w, None);
+        // A terminal shelf can still see a long dry route back along its
+        // own bridge, particularly after restarting without visit history.
+        if self.cliff_enabled && (leg.is_none() || fortress::egress::cornered(w, feet))
+            && let Some(step) = self.cliff.dispatch(s, w)
+        {
+            return Some(step);
+        }
         if let Some((p, step)) = leg {
             self.visit(p);
             self.last_survey = Some(p);
@@ -3691,6 +3709,10 @@ impl Endgame {
             .strip_prefix("minecraft:")
             .unwrap_or(&s.dimension);
         let kind = plan.s("kind")?;
+        self.cliff_enabled = dim == "the_nether" && matches!(kind, "fortress" | "pearls")
+            && plan.b("netherEgress") == Some(true) && plan.b("freshWorld") == Some(true)
+            && plan.b("allowBreak") == Some(true);
+        if !self.cliff_enabled { self.cliff = Default::default(); }
         if plan.b("sightLimitedStronghold") == Some(true) && !self.sight_survey {
             // A mission may opt in after a previous unrestricted survey.
             // Discard its target and any readings gathered without sight.
