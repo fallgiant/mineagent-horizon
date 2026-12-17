@@ -1,6 +1,10 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-740ee9c44d23` with bridge SHA-256 `5f8ce7b15cf5f36202167a1c4c34c4bb722513d091abf486337b9a05b70f28f9`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-5a2b7577e346` with bridge SHA-256 `425df2267f20b4f34bca87e9070bfb53652baa8ecf74e6121b9a011b8f01ef25`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+
+Build 173 comes from `992a59b`. All 1,828 Rust tests and 1,017 Python tests passed. A village path above water held a fresh run at the same position for 603 seconds across 223 retries. On replay, the new build moved over 16 horizontal blocks by 9.55 seconds without breaking or placing blocks. This replay is ineligible for the streak.
+
+Build 172 stepped off the active Nether portal onto the sheltered basalt apron by 4.99 seconds in a resumed world. A distant neutral strider rider had previously blocked the exit. Reaching the apron still left the bot stranded over lava. Build 171 passed the previously blocked stronghold stair door but timed out before finding the portal room.
 
 Build 164 comes from `00b16f4`. Its 1,770 Rust and 999 Python tests passed. The replay of the stranded riverbank save left the bank after a single dirt cut and moved over 60 blocks within 94 seconds. It was a resumed game. The fresh streak remains unverified.
 
