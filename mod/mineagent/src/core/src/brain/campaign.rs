@@ -1006,7 +1006,7 @@ impl Brain {
         let recording = stage.b("allowBreak").unwrap_or(stage.s("goal")==Some("credits"))
             && (matches!(self.nav_task, Some(NavTask::Mine { .. }))
                 || c.phase == "exploring" && matches!(c.last.s("strategy"),
-                    Some("stone_stair" | "shaft_down" | "prospect_level" | "change_stair_origin" | "deep_lake_probe")));
+                    Some("stone_stair" | "shaft_down" | "prospect_level" | "change_stair_origin" | "deep_lake_probe" | "rejoin_lake_probe")));
         c.trail.observe(s,w,recording);
         if !recording && (c.phase == "exploring" || c.evade.active())
             && matches!(c.last.s("strategy"), Some("leave_stone_stair" | "cut_return_step" | "reach_return_step" | "shaft_up"))
@@ -1086,7 +1086,7 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if c.last.s("strategy") == Some("leave_bank_pocket") {
+                || if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "rejoin_lake_probe")) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::dry_step(s,w,m.from,m.to,m.kind).is_none())
                 } else if let Some(p) = c.last.get("gravelStair").and_then(pos_arg) {
@@ -1227,7 +1227,7 @@ impl Brain {
             if c.phase == "exploring"
                 && !matches!(
                     c.last.s("strategy"),
-                    Some("stone_stair" | "shaft_up" | "shaft_down" | "leave_canopy" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin")
+                    Some("stone_stair" | "shaft_up" | "shaft_down" | "leave_canopy" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin" | "rejoin_lake_probe")
                 )
                 // After repeated surveys from the same cell, let navigation
                 // reach a different stance before retrying the visible face.
@@ -2970,8 +2970,8 @@ impl Brain {
                 // verified bucket preview takes precedence on every handoff.
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
-                strategy = "deep_lake_probe";
-                if c.deep_lake.legs == 1 && origin.y >= 48 {
+                strategy = if c.deep_lake.rejoining { "rejoin_lake_probe" } else { "deep_lake_probe" };
+                if !c.deep_lake.rejoining && c.deep_lake.legs == 1 && origin.y >= 48 {
                     c.stair_exit = Some((s.dimension.clone(), origin));
                 }
                 if stage.i("lakeSearchLegs").is_some() { c.lake_legs += 1; }
@@ -3430,7 +3430,7 @@ impl Brain {
                 allow_break: allow_break && (!precision || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,

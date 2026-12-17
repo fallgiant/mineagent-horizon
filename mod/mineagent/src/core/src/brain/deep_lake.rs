@@ -32,6 +32,10 @@ pub(super) struct Probe {
     flat: u32,
     done: bool,
     end: Option<BlockPos>,
+    flight_start: usize,
+    starting_obsidian: u32,
+    rejoins: u8,
+    pub(super) rejoining: bool,
     columns: Vec<BlockPos>,
     shaft_checks: Vec<BlockPos>,
     shaft: bool,
@@ -200,6 +204,56 @@ impl Probe {
         super::vertical::up(&arrival, w, Some(beyond)).is_some()
     }
 
+    // Resume an interrupted flight only from a real landing. An ore
+    // detour may follow the recorded exit back to that tread, but never
+    // authorize a new cut, jump, or a search for the endpoint itself.
+    fn resume(&mut self, s: &Snapshot, w: &dyn BlockView, trail: &ReturnPath) -> Option<Vec<Move>> {
+        use super::return_path::{dry_step, safe};
+        if self.rejoining || self.rejoins >= 2 || !safe(s, w, s.feet()) {
+            return None;
+        }
+        let flight = self.columns.get(self.flight_start..)?;
+        let index = |p| flight.iter().position(|&q| q == p && trail.recorded(q));
+        let (i, walk) = if let Some(i) = index(s.feet()) {
+            (i, Vec::new())
+        } else {
+            if s.count("obsidian") <= self.starting_obsidian {
+                return None;
+            }
+            let mut path = trail.route(s, w)?;
+            let (n, i) = path
+                .iter()
+                .take(6)
+                .enumerate()
+                .find_map(|(n, m)| Some((n, index(m.to)?)))?;
+            path.truncate(n + 1);
+            for m in &path {
+                let back = match m.kind {
+                    MoveKind::Ascend => MoveKind::Descend,
+                    MoveKind::Descend => MoveKind::Ascend,
+                    MoveKind::Traverse | MoveKind::Diagonal => m.kind,
+                    _ => return None,
+                };
+                if !m.breaks.is_empty()
+                    || m.place.is_some()
+                    || !trail.recorded(m.from)
+                    || dry_step(s, w, m.to, m.from, back).is_none()
+                {
+                    return None;
+                }
+            }
+            (i, path)
+        };
+        // Abandon only the unwalked suffix. Neither the flight nor the
+        // lateral allowance is refunded. The usual return proof runs
+        // again at the actual landing before the next pick swing.
+        self.end = Some(flight[i]);
+        self.columns.truncate(self.flight_start + i + 1);
+        self.rejoins += 1;
+        self.rejoining = !walk.is_empty();
+        Some(walk)
+    }
+
     pub(super) fn leg(
         &mut self,
         s: &Snapshot,
@@ -253,7 +307,6 @@ impl Probe {
         };
         if self.legs >= limit + FLAT_LEGS
             || self.flat >= FLAT_LEGS
-            || self.end.is_some_and(|end| end != start)
             || w.min_y() > BANK_Y - 2
             || !authorized(stage)
             || !deep_meal::equipped(s, self.flat)
@@ -268,6 +321,14 @@ impl Probe {
         // exit at the foot of the ore shaft must not disqualify the next
         // dry landing, or the first fully verified stair found later.
         self.done = self.legs > 0;
+        if self.end.is_some_and(|end| end != start) {
+            let walk = self.resume(s, w, trail)?;
+            if !walk.is_empty() {
+                self.done = false;
+                return Some(walk);
+            }
+        }
+        self.rejoining = false;
         if !opening {
             let exit = trail
                 .route(s, w)
@@ -385,6 +446,8 @@ impl Probe {
         }
         best.truncate(length as usize);
         self.end = Some(best.last()?.to);
+        self.starting_obsidian = s.count("obsidian");
+        self.flight_start = self.columns.len();
         self.columns.extend(best.iter().map(|m| m.to));
         self.legs += 1;
         if !descending {
@@ -962,6 +1025,92 @@ mod tests {
                     .is_none(),
                 "{id}"
             );
+        }
+    }
+
+    fn land(s: &mut Snapshot, w: &mut GridWorld, trail: &mut ReturnPath, m: &Move) {
+        assert_eq!(s.feet(), m.from);
+        for &q in &m.breaks {
+            w.set(q, "air");
+        }
+        s.tick += 10;
+        s.pos = m.to.bottom_center();
+        trail.observe(s, w, true);
+    }
+
+    #[test]
+    fn partial_progress_reuses_only_confirmed_treads_and_never_refunds_a_flight() {
+        let (mut s, mut w, mut trail, stage) = mine();
+        let mut p = Probe::default();
+        for n in 0..3 {
+            let flight = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(p.legs, n + 1);
+            assert_eq!(p.rejoins as u32, n);
+            assert!(!p.rejoining);
+            assert_eq!(flight.len(), 4);
+            land(&mut s, &mut w, &mut trail, &flight[0]);
+        }
+        assert!(p.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert!(p.done);
+        assert_eq!(p.rejoins, 2);
+        assert_eq!(p.legs, 3);
+    }
+
+    #[test]
+    fn ore_detour_rejoins_only_with_inventory_gain_and_a_dry_recorded_reverse() {
+        for fault in [
+            "ok",
+            "no_gain",
+            "wet",
+            "unseen",
+            "second_interrupt",
+            "lost_exit",
+        ] {
+            let (mut s, mut w, mut trail, stage) = mine();
+            let mut p = Probe::default();
+            let flight = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in &flight {
+                land(&mut s, &mut w, &mut trail, m);
+            }
+            let end = s.feet();
+            let side = end.offset(0, 0, 1);
+            w.set(side, "air");
+            w.set(side.up(), "air");
+            s.pos = side.bottom_center();
+            s.tick += 5;
+            if fault != "unseen" {
+                trail.observe(&s, &w, true);
+            }
+            if fault != "no_gain" {
+                s.inventory[5] = Some(crate::snapshot::Item::new("obsidian", 3));
+            }
+            if fault == "wet" {
+                w.set(end.down(), "water");
+            }
+            let walk = p.leg(&s, &w, &stage, &trail, 0);
+            if matches!(fault, "no_gain" | "wet" | "unseen") {
+                assert!(walk.is_none() && p.done, "{fault}");
+                continue;
+            }
+            let walk = walk.unwrap();
+            assert!(p.rejoining && p.legs == 1 && p.rejoins == 1);
+            assert_eq!(walk.len(), 1);
+            assert_eq!(walk[0].to, end);
+            assert!(walk[0].breaks.is_empty() && walk[0].place.is_none());
+            if fault != "second_interrupt" {
+                land(&mut s, &mut w, &mut trail, &walk[0]);
+            }
+            if fault == "lost_exit" {
+                w.set(flight[2].to.down(), "water");
+            }
+            let next = p.leg(&s, &w, &stage, &trail, 0);
+            assert_eq!(next.is_some(), fault == "ok", "{fault}");
+            if let Some(moves) = next {
+                assert!(!p.rejoining && p.legs == 2 && p.rejoins == 1);
+                assert_eq!(moves[0].from, end);
+            } else {
+                assert!(p.done);
+            }
         }
     }
 

@@ -186,6 +186,10 @@ impl ReturnPath {
             .or_else(|| self.cover(s, w))
     }
 
+    pub(super) fn recorded(&self, p: BlockPos) -> bool {
+        self.footprint.contains(&p)
+    }
+
     // Only the return phase may look for a new connection. Recording
     // never links observations separated by a job, tick gap or detour.
     pub(super) fn route(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
