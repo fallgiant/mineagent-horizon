@@ -72,6 +72,10 @@ pub mod feed {
 
     #[derive(Clone)]
     pub struct PlayerFrame {
+        pub sneaking: bool,
+        pub hurt_time: u32,
+        pub difficulty: u8,
+        pub absorption: f32,
         pub integrated: bool,
         pub fleet_lab: bool,
         pub dragon_phase: Option<u8>,
@@ -563,6 +567,12 @@ fn observe_player_frame(s: &mut Snapshot, f: &feed::Feed, serial: &mut u64) {
     let Some(frame) = f.frame.as_ref().filter(|r| !s.dimension.is_empty() && r.dimension == s.dimension) else {
         return;
     };
+    s.sneaking = frame.sneaking;
+    s.hurt_time = frame.hurt_time;
+    s.difficulty = frame.difficulty;
+    if frame.absorption.is_finite() && frame.absorption >= 0. {
+        s.absorption = frame.absorption;
+    }
     s.integrated = frame.integrated;
     s.fleet_lab = frame.integrated && frame.fleet_lab;
     if s.integrated && s.dimension == "minecraft:the_end" {
@@ -635,6 +645,21 @@ fn observe_end_clouds(s: &mut Snapshot, f: &feed::Feed, local_id: u32) {
             ..Default::default()
         });
     }
+}
+
+// The local hurt animation lasts several ticks. Report a loss only once,
+// independent of that timer. Absorption expiring alone is not a hit.
+fn observed_damage(prev: &Snapshot, now: &Snapshot) -> f32 {
+    if !prev.in_world || !now.in_world || prev.dead || prev.dimension != now.dimension
+        || now.dimension.is_empty() || now.player_uuid.is_empty() || prev.player_uuid != now.player_uuid
+        || prev.tick.checked_add(1) != Some(now.tick)
+        || ![prev.health, prev.absorption, now.health, now.absorption].into_iter()
+            .all(|v| v.is_finite() && v >= 0.)
+    {
+        return 0.;
+    }
+    let absorbed = if now.hurt_time > 0 { (prev.absorption - now.absorption).max(0.) } else { 0. };
+    (prev.health - now.health + absorbed).max(0.)
 }
 
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
@@ -1274,7 +1299,10 @@ impl Hooks for Mod {
         self.with_state(|st| {
             let tick_start = Instant::now();
             let prior_epoch = st.recipe_epoch;
-            let s = snapshot(st, host);
+            let mut s = snapshot(st, host);
+            if prior_epoch.is_some() && prior_epoch == st.recipe_epoch && let Some(prev) = &st.last {
+                s.damage_taken = observed_damage(prev, &s);
+            }
             // Use Horizon's video switch once per client. Respect manual changes
             // after joining and leave remote server policy to the host.
             if st.fullbright_pending && s.in_world && s.integrated {
@@ -1342,6 +1370,8 @@ impl Hooks for Mod {
                             .with("snapshotUs", st.timing.last[0]).with("brainUs", st.timing.last[1]).with("tickUs", st.timing.last[2])
                             .with("peakSnapshotUs", st.timing.peaks[0]).with("peakBrainUs", st.timing.peaks[1]).with("peakTickUs", st.timing.peaks[2])
                             .with("timingDetail", st.timing.detail())
+                            .with("sneaking", s.sneaking).with("hurtTime", s.hurt_time)
+                            .with("damageTaken", s.damage_taken).with("difficulty", s.difficulty as u32)
                             .with("vehicleObserved", s.vehicle_observed).with("vehicle", s.vehicle.clone())
                             .with("vehicleId", s.vehicle_id).with("vehicleYaw", s.vehicle_yaw)
                             .with("lastControls", st.last_controls.as_str()).with("invQueue", st.inv_queue.len()).with("useClicks", st.use_clicks).with("clickYs", format!("{:.2?}", st.click_ys)).with(
@@ -1458,6 +1488,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn damage_is_a_single_observation_even_during_a_long_hurt_animation() {
+        let prev = Snapshot {
+            tick: 10, in_world: true, player_uuid: "solo".into(), dimension: "minecraft:the_end".into(),
+            health: 20., absorption: 2., ..Default::default()
+        };
+        let mut now = prev.clone();
+        now.tick += 1;
+        now.absorption = 0.;
+        assert_eq!(observed_damage(&prev, &now), 0.);
+        now.hurt_time = 10;
+        assert_eq!(observed_damage(&prev, &now), 2.);
+        now.health = 17.5;
+        assert_eq!(observed_damage(&prev, &now), 4.5);
+        let mut later = now.clone();
+        later.hurt_time = 9;
+        later.tick += 1;
+        assert_eq!(observed_damage(&now, &later), 0.);
+        now.hurt_time = 0;
+        assert_eq!(observed_damage(&prev, &now), 2.5);
+        for change in 0..5 {
+            let mut stale = prev.clone();
+            match change {
+                0 => stale.tick -= 1,
+                1 => stale.dimension = "minecraft:overworld".into(),
+                2 => stale.player_uuid = "visitor".into(),
+                3 => stale.dead = true,
+                _ => stale.health = f32::NAN,
+            }
+            assert_eq!(observed_damage(&stale, &now), 0.);
+        }
+    }
+
+    #[test]
     fn timing_keeps_independent_peak_ticks_and_every_slow_count() {
         let mut t = TickTiming::default();
         t.observe(123, 40, Duration::from_millis(50), || Json::obj().with("tick", 91));
@@ -1534,6 +1597,7 @@ mod tests {
         let mut f = feed::Feed {
             serial: 1, dragon_id: Some(100), players: vec![(11, 0, "player".into())],
             frame: Some(feed::PlayerFrame {
+                sneaking: false, hurt_time: 0, difficulty: 2, absorption: 0.,
                 dimension: "minecraft:the_end".into(), mounted: None, boats: vec![],
                 integrated: true, fleet_lab: false, dragon_phase: None,
                 day_time: 0, can_sleep_now: false, sleeping_head: None,
@@ -1577,10 +1641,11 @@ mod tests {
     }
 
     #[test]
-    fn sleep_requires_a_fresh_player_frame_in_the_same_dimension() {
+    fn sleep_and_survival_signals_require_a_fresh_frame_in_the_same_dimension() {
         let mut f = feed::Feed {
             serial: 1,
             frame: Some(feed::PlayerFrame {
+                sneaking: true, hurt_time: 8, difficulty: 3, absorption: 2.,
                 dimension: "minecraft:overworld".into(), mounted: None, boats: vec![],
                 integrated: true, fleet_lab: false, dragon_phase: None, clouds: vec![],
                 day_time: 38_500, can_sleep_now: true, sleeping_head: Some([-12, 64, 3]),
@@ -1592,6 +1657,8 @@ mod tests {
             let mut s = Snapshot { dimension: "minecraft:overworld".into(), ..Default::default() };
             observe_player_frame(&mut s, feed, &mut serial);
             assert_eq!(s.integrated, s.day_time.is_some());
+            assert_eq!((s.sneaking, s.hurt_time, s.difficulty, s.absorption),
+                if s.integrated { (true, 8, 3, 2.) } else { (false, 0, 0, 0.) });
             assert!(!s.fleet_lab);
             (s.day_time, s.can_sleep_now, s.sleeping_head)
         };
@@ -1622,6 +1689,7 @@ mod tests {
         let mut f = feed::Feed {
             serial: 1,
             frame: Some(feed::PlayerFrame {
+                sneaking: false, hurt_time: 0, difficulty: 2, absorption: 0.,
                 dimension: "minecraft:overworld".into(), mounted: Some(8),
                 integrated: true, fleet_lab: false, dragon_phase: None, clouds: vec![],
                 day_time: 0, can_sleep_now: false, sleeping_head: None,

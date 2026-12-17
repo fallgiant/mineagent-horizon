@@ -147,6 +147,10 @@ fn feed(game: &Game<'_>) {
         }
         mod_mineagent::feed::PlayerFrame {
             dimension: game.dim.id().to_string(),
+            sneaking: p.shift_key_down,
+            hurt_time: p.health.hurt_animation_time.max(0) as u32,
+            difficulty: game.ui.difficulty,
+            absorption: p.health.absorption(),
             clouds,
             // The display clock may be overridden by local visual settings.
             // ClientHost's DragonRef is server-only. Read only the synced
