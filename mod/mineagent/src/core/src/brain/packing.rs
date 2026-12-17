@@ -584,6 +584,53 @@ impl Brain {
         true
     }
 
+    // The caller must be processing the one-tick receipt from Barter.
+    // Never touch a paid offer, or make a room check itself authorize a drop.
+    pub(super) fn pack_after_barter(&mut self, stage: &Json, receipt: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if receipt.b("barterPack") != Some(true) || stage.s("goal") != Some("credits")
+            || stage.b("freshWorld") != Some(true) || stage.b("discardSurplus") != Some(true)
+            || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+            || s.count("gold_ingot") <= 1 || !crate::barter::protected(s)
+            || (0..36).any(|slot| s.item(slot).is_none()) || s.eye_in_water || s.vehicle_id.is_some()
+            || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
+        { return false; }
+        let args = stage.clone().with("goal","dragon").with("creditsRun",true).with("pinnedGather",true);
+        if !solo_run(&args,s) || !self.can_pack(&args,s) { return false; }
+        // Try one ordinary cross-inventory merge before sacrificing anything.
+        if let Some(ops) = self.packing.merge_mode(s,true) {
+            self.pending_inventory.extend(ops);
+            self.event("packing_merge_requested",Json::obj().with("barter",true));
+            return true;
+        }
+        // Prefer a small duplicate pile. Keep at least one full regular stack
+        // for flint. Never remove potions, books, boots or any hotbar item.
+        if s.millis < self.packing.discard_after || self.packing.nearby_spoil(s)
+            || !s.yaw.is_finite() || !(-20.0..=25.0).contains(&s.pitch)
+        { return false; }
+        let gravel = |slot| s.item(slot).filter(|it| regular(it) && it.short()=="gravel");
+        let Some((count,index)) = (9..36).filter_map(|slot| {
+            let it = gravel(slot)?;
+            (0..36).any(|j| j != slot && gravel(j).is_some_and(|i| i.count == 64))
+                .then_some((it.count,slot))
+        }).min() else { return false; };
+        // Never turn away from the trader or depend on a future aim command.
+        // A closed wall could return the pile as a spurious next receipt.
+        let forward = crate::geom::view_vector(s.yaw,0.);
+        if !(0..=8).all(|step| {
+            let p = s.pos.add(forward.scale(step as f64 * 0.5)).block();
+            w.block(p).is_some_and(|b| b.is_air()) && w.block(p.up()).is_some_and(|b| b.is_air())
+                && w.block(p.down()).is_some_and(|b| b.full() && b.standable() && !b.falls
+                    && !b.dangerous && !b.unsafe_floor && b.fluid==crate::blocks::Fluid::None)
+        }) { return false; }
+        self.packing.last_spoil = Some(("minecraft:gravel".into(),s.count("gravel")-count,s.feet()));
+        self.packing.discard_after = s.millis + 5000;
+        self.packing.retried_spoil = false;
+        self.pending_inventory.push_back(InvOp::Throw{index,all:true});
+        self.event("packing_discard_requested",Json::obj().with("item","minecraft:gravel")
+            .with("slot",index).with("count",count).with("barter",true));
+        true
+    }
+
     // Do not replace the pending verification with a maintenance job.
     // Re-open the pickup window only for a completely full pack.
     pub(super) fn make_pickup_room(&mut self, args: &Json, s: &Snapshot, w: &dyn BlockView) -> bool {
@@ -715,6 +762,52 @@ mod tests {
         s.inventory[16] = Some(Item::new("cobbled_deepslate",1));
         s.inventory[32..35].fill(Some(Item::new("iron_pickaxe",1)));
         (s,args)
+    }
+
+    #[test]
+    fn barter_only_packs_after_a_receipt_with_consent_and_a_dry_release_lane() {
+        let (mut s,_) = nether_load();
+        s.inventory[..36].fill(Some(Item::new("potion",1)));
+        s.inventory[0]=Some(Item::new("gold_ingot",41));
+        s.inventory[36]=Some(Item::new("golden_boots",1));
+        s.inventory[1]=Some(Item::new("gravel",64));
+        s.inventory[9]=Some(Item::new("gravel",8));
+        s.inventory[10]=Some(Item::new("enchanted_book",1));
+        s.inventory[11]=Some(Item::new("iron_boots",1));
+        s.yaw=0.;
+        s.pitch=12.;
+        let stage=Json::obj().with("goal","credits").with("freshWorld",true).with("discardSurplus",true);
+        let receipt=Json::obj().with("barterPack",true);
+        let mut w=GridWorld::flat();
+        let mut b=Brain::new("test","epoch".into());
+        assert!(!b.pack_after_barter(&stage,&Json::Null,&s,&w));
+        for a in [stage.clone().with("goal","eyes"),stage.clone().with("freshWorld",false),
+                  stage.clone().with("discardSurplus",false)] {
+            assert!(!b.pack_after_barter(&a,&receipt,&s,&w));
+        }
+        for fault in 0..6 {
+            let mut t=s.clone();
+            match fault {
+                0=>t.inventory[1]=Some(Item::new("potion",1)),
+                1=>t.inventory[9].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1)),
+                2=>t.players.push(("other".into(),"other".into())),
+                3=>t.inventory[36]=None,
+                4=>t.hurt_time=1,
+                _=>t.inventory[35]=None,
+            }
+            assert!(!b.pack_after_barter(&stage,&receipt,&t,&w),"{fault}");
+        }
+        let q=s.feet().offset(0,0,2);
+        w.set(q,"blackstone");
+        assert!(!b.pack_after_barter(&stage,&receipt,&s,&w));
+        w.set(q,"air");
+        assert!(b.pack_after_barter(&stage,&receipt,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
+        s.millis+=6000;
+        assert!(!b.pack_after_barter(&stage,&receipt,&s,&w));
+        s.inventory[9]=None;
+        assert_eq!(s.count("gravel"),64);
+        assert!(!b.pack_after_barter(&stage,&receipt,&s,&w));
     }
 
     #[test]

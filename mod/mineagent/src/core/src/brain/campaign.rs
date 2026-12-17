@@ -1749,6 +1749,12 @@ impl Brain {
         }
         if c.barter.active() {
             if let Some((tool, args)) = c.barter.next(s, w, &Json::Null) {
+                if tool == "game.get_state" && self.pack_after_barter(&stage, &args, s, w) {
+                    c.phase = "packing";
+                    c.last.set("strategy","barter_room");
+                    c.next = s.millis + 700;
+                    return None;
+                }
                 let reply = self.call_inner(&tool, &args, s, w);
                 c.last.set("action", tool);
                 c.last.set("reply", reply);
