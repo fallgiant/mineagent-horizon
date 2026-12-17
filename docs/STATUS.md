@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+On `3a7f8144ccd6`, the [ridge cast](results/dec17/edge_approach3.jsonl) started 20 blocks away, two blocks above the lake, with 14 cobblestone, no shovel and no dirt. The campaign chose its own bank, began casting in 6.878 seconds and entered the Nether in 53.656 seconds. An earlier test reached the Nether but its scaffold check failed because it counted naturally cooled cobble. The new trial required the native use counter to stay unchanged across wet lake cells when a recovered plug remained in inventory. The 44-block gully test on this build reached the lake but abandoned its incomplete frame.
+
 On `67f851dc467a`, the [compact edge cast](compact-edge.md) passed in all four orientations on a supplied 4 × 6 flat lake. Timings start at the campaign handoff with an equipped player. Every crossing required an intact aperture, 20 health, one recovered water bucket and one empty bucket. These trials do not measure time spent finding or gathering supplies.
 
 | Turn | Ignition (s) | Nether entry (s) | Peak scaffold | Lake cobble generated |
