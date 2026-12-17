@@ -94,6 +94,7 @@ pub struct Flight {
     jump: bool,
     deploy_ticks: u32,
     swapped: bool,
+    refill_tick: Option<u32>,
     distance: f64,
     best: f64,
     stalled: u32,
@@ -144,6 +145,7 @@ impl Flight {
             jump: false,
             deploy_ticks: 0,
             swapped: false,
+            refill_tick: None,
             distance,
             best: distance,
             stalled: 0,
@@ -280,13 +282,42 @@ impl Flight {
         let range = delta.horizontal_length();
         let height = -delta.y;
         let fuel = self.rockets > self.reserve && rocket_slot(s).is_some();
+        // A spent first stack should not force a diversion while spare
+        // rockets are in storage. Fill ONLY an observed empty selected
+        // slot, retaining normal steering throughout the acknowledgement.
+        // Never repeat an unconfirmed swap (it could undo a late receipt).
+        if fuel {
+            self.refill_tick = None;
+        } else if self.refill_tick.is_none()
+            && self.rockets > self.reserve
+            && self.emergency.is_none()
+            && self.stalled <= 240
+            && wear(s) > MIN_WEAR
+            && !s.on_ground && !s.on_fire && s.hurt_time == 0 && s.damage_taken == 0.
+            && s.vehicle_id.is_none() && !s.eye_in_water
+            && !s.screen_open && s.menu.is_none() && !s.using_item && !s.blocking
+            && s.selected < 9 && s.inventory.len() >= 36 && s.held().is_none()
+            && s.action_errors.is_empty()
+            && range > (height * 4. + 16.).clamp(32., 90.)
+            && speed >= 0.35 && s.vel.y >= -0.35
+            && let Some(index) = (9..36).find(|&i| s.item(i).is_some_and(|it| it.id == ROCKET && it.count > 0))
+            && corridor(world, s.pos, Vec3::new(0., -5., 0.))
+            && corridor(world, s.pos, s.vel.scale(6.))
+            && corridor(world, s.pos, s.vel.scale(8.).add(Vec3::new(0., -3., 0.)))
+            && corridor(world, s.pos, view_vector(yaw, 0.).scale((speed * 12.).clamp(8., 28.)))
+        {
+            c.inventory.push(InvOp::Swap { index, hotbar: s.selected });
+            self.refill_tick = Some(self.ticks);
+        }
+        let pending = self.refill_tick.is_some_and(|tick| self.ticks - tick < 6)
+            && s.held().is_none() && self.rockets > self.reserve && s.action_errors.is_empty();
         let reason = if wear(s) <= MIN_WEAR {
             Some("low_durability")
         } else if self.stalled > 240 {
             Some("no_progress")
         } else if range < 24. && height.abs() < 24. && !pad(world, self.goal.block()) {
             Some("unsafe_destination")
-        } else if !fuel && self.cooldown == 0 && range > height.max(0.) * 7. + speed * 42. + 8. {
+        } else if !fuel && !pending && self.cooldown == 0 && range > height.max(0.) * 7. + speed * 42. + 8. {
             Some("rocket_reserve")
         } else {
             None
@@ -344,7 +375,7 @@ impl Flight {
             1.
         };
         c.yaw = Some(heading);
-        self.phase = "cruise";
+        self.phase = if pending { "refilling" } else { "cruise" };
         if approach {
             self.phase = if self.emergency.is_none() {
                 "approach"
@@ -482,6 +513,60 @@ mod tests {
         f.tick(&s, &w);
         assert_eq!(f.phase, "emergency_landed");
         assert_eq!(f.tick(&s, &w), Controls::idle());
+    }
+
+    #[test]
+    fn empty_hotbar_refills_once_before_resuming_boosts_or_diverting() {
+        let (mut s, w, a) = setup(180.);
+        s.gliding = true;
+        s.on_ground = false;
+        s.pos.y = 72.;
+        s.vel = Vec3::new(0., -0.05, 0.6);
+        s.selected = 2;
+        s.inventory.swap(2, 12);
+        let mut f = Flight::start(&s, &a).unwrap();
+        let c = f.tick(&s, &w);
+        assert_eq!(c.inventory, vec![InvOp::Swap { index: 12, hotbar: 2 }]);
+        assert!(!c.use_click && f.emergency.is_none());
+        for _ in 0..5 {
+            let c = f.tick(&s, &w);
+            assert!(c.inventory.is_empty() && !c.use_click && f.emergency.is_none());
+        }
+        assert!(f.tick(&s, &w).inventory.is_empty());
+        assert_eq!(f.emergency, Some("rocket_reserve"));
+
+        let mut f = Flight::start(&s, &a).unwrap();
+        assert_eq!(f.tick(&s, &w).inventory.len(), 1);
+        s.inventory.swap(2, 12);
+        let c = f.tick(&s, &w);
+        assert!(c.inventory.is_empty() && c.use_click && f.emergency.is_none());
+    }
+
+    #[test]
+    fn never_restock_on_approach_under_pressure_or_over_an_unsafe_corridor() {
+        let (mut s, mut w, a) = setup(180.);
+        s.gliding = true;
+        s.on_ground = false;
+        s.pos.y = 72.;
+        s.vel = Vec3::new(0., -0.05, 0.6);
+        s.selected = 2;
+        s.inventory.swap(2, 12);
+        for change in 0..8 {
+            let mut shot = s.clone();
+            let mut f = Flight::start(&s, &a).unwrap();
+            match change {
+                0 => shot.using_item = true,
+                1 => shot.screen_open = true,
+                2 => shot.inventory[2] = Some(Item::new("iron_sword", 1)),
+                3 => shot.hurt_time = 1,
+                4 => shot.inventory[12].as_mut().unwrap().count = 2,
+                5 => shot.pos.z = 160.,
+                6 => shot.pos.y = 66.,
+                _ => w.set(BlockPos::new(0, 72, 4), "stone"),
+            }
+            let c = f.tick(&shot, &w);
+            assert!(c.inventory.is_empty() && !c.use_click, "unsafe refill {change}");
+        }
     }
 
     #[test]
