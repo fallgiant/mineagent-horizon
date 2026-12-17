@@ -2873,6 +2873,7 @@ impl Endgame {
             self.gallery.limited |= route.reason == "time_budget";
             if route.complete && !route.moves.is_empty() && route.moves.iter().all(|m| dry(w, m.to) && gallery::steady_tread(w,m.to))
             {
+                if self.sight_corridor && gallery::runs_into_pack(s,w,&route) { return None; }
                 let mut step = travel(p);
                 if frame {
                     step.1.set("radius", 3.);

@@ -7,6 +7,55 @@ pub(super) fn steady_tread(w: &dyn BlockView, p: BlockPos) -> bool {
     w.block(p).is_some_and(|b| b.id != "iron_door")
 }
 
+// A room endpoint can be clear while the opening moves turn straight
+// back into a pack we just outran. Test the actual path, not a radius
+// around the destination. Walls veto exposure and an outward route
+// stays available even inside the ordinary safety margin.
+pub(super) fn runs_into_pack(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    route: &crate::path::PlanResult,
+) -> bool {
+    let mut fish = 0;
+    let mut closing = false;
+    let here = s.feet().bottom_center();
+    for e in &s.entities {
+        if !e.alive
+            || !e.hostile
+            || e.health.is_some_and(|hp| hp <= 0.)
+            || !matches!(e.short_kind(), "silverfish" | "creeper")
+            || (e.pos.y - s.pos.y).abs() > 2.5
+            || e.pos.distance_sqr(s.pos) > 100.
+        {
+            continue;
+        }
+        let creeper = e.short_kind() == "creeper";
+        let start = here.distance_sqr(e.pos).sqrt();
+        let margin = if creeper { 4.5_f64 } else { 4.0_f64 };
+        let unsafe_turn = route.moves.iter().take(5).any(|m| {
+            let landing = m.to.bottom_center();
+            let d = landing.distance_sqr(e.pos);
+            d < margin.powi(2)
+                && d.sqrt() + 0.5 < start
+                && crate::combat::line_of_sight(w, landing.add(Vec3::new(0., 1.62, 0.)), e.eye())
+        });
+        if creeper {
+            if unsafe_turn {
+                return true;
+            }
+        } else {
+            if unsafe_turn || (fish < 2 && crate::combat::line_of_sight(w, s.eye(), e.eye())) {
+                fish += 1;
+            }
+            closing |= unsafe_turn;
+            if closing && fish >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Straight stronghold stairs use cobblestone, distinct from the spiral.
 // Recognize only their centerline between two masonry walls. The ordinary
 // sight ray and complete route remain mandatory before dispatch.
@@ -485,6 +534,52 @@ impl Trail {
 mod tests {
     use super::*;
     use crate::sim::GridWorld;
+    #[test]
+    fn room_walk_does_not_reverse_into_pursuers_or_a_visible_creeper() {
+        use crate::snapshot::EntityInfo;
+        let mut w = GridWorld::flat();
+        let f = BlockPos::new(0, 64, 0);
+        let to = f.offset(9, 0, 0);
+        let away = f.offset(-5, 0, 0);
+        for x in -5..=9 {
+            w.set(f.offset(x, -1, 0), "stone_bricks");
+        }
+        let mut s = Snapshot {
+            on_ground: true,
+            pos: f.bottom_center(),
+            ..Default::default()
+        };
+        let enemy = |id: i32, kind: &str, x: i32, z: i32| EntityInfo {
+            id,
+            kind: format!("minecraft:{kind}"),
+            hostile: true,
+            alive: true,
+            height: 0.3,
+            pos: f.offset(x, 0, z).bottom_center(),
+            ..Default::default()
+        };
+        let walk = |s: &Snapshot, w: &GridWorld, p| {
+            Endgame {
+                sight_corridor: true,
+                ..Default::default()
+            }
+            .room_leg(s, w, p, false)
+        };
+        s.entities.push(enemy(1, "silverfish", 6, 0));
+        assert!(walk(&s, &w, to).is_some());
+        s.entities.push(enemy(2, "silverfish", 7, 1));
+        assert!(walk(&s, &w, to).is_none());
+        assert!(walk(&s, &w, away).is_some());
+        s.entities = vec![enemy(3, "creeper", 6, 2)];
+        assert!(walk(&s, &w, to).is_none());
+        for x in 0..=9 {
+            for y in 0..=1 {
+                w.set(f.offset(x, y, 1), "stone_bricks");
+            }
+        }
+        assert!(walk(&s, &w, to).is_some());
+    }
+
     #[test]
     fn slab_aisle_uses_a_witnessed_side_tread_then_resurveys_from_there() {
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
