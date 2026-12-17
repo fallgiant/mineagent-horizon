@@ -1,0 +1,201 @@
+//! Shared readiness criteria for a conventional deep lava search. Cooking
+//! may cover the ration deficit. It cannot waive the original travel checks.
+use super::*;
+
+pub(crate) const BANK_Y: i32 = -54; // the player's feet, one above the deep lava surface
+pub(crate) const FLIGHT: i32 = 4;
+// Keep the entire flat part within a reverse trail leg (24), with room
+// for a rising step. A horizontal dead end must retain a route up.
+pub(crate) const FLAT_LEGS: u32 = 5;
+
+pub(crate) fn reserve(s: &Snapshot) -> u32 {
+    s.inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|it| {
+            matches!(
+                it.short(),
+                "cooked_beef"
+                    | "cooked_porkchop"
+                    | "cooked_chicken"
+                    | "cooked_mutton"
+                    | "cooked_cod"
+                    | "cooked_salmon"
+                    | "cooked_rabbit"
+                    | "bread"
+                    | "baked_potato"
+                    | "apple"
+                    | "golden_carrot"
+            )
+        })
+        .map(|it| it.nutrition * it.count)
+        .sum()
+}
+
+pub(crate) fn ready_except_food(s: &Snapshot, flat: u32) -> bool {
+    if !s.integrated
+        || !s.in_world
+        || s.dead
+        || s.creative
+        || !s.on_ground
+        || s.screen_open
+        || s.menu.is_some()
+        || s.in_water
+        || s.in_lava
+        || s.on_fire
+        || s.hurt_time > 0
+        || s.gliding
+        || s.vehicle.is_some()
+        || s.vehicle_id.is_some()
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || !(BANK_Y..=-8).contains(&s.feet().y)
+        || s.health < 18.
+        || s.food < 18
+        || s.count("water_bucket") == 0
+        || s.count("obsidian") >= 10
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) <= 144.
+        })
+    {
+        return false;
+    }
+    // Three cuts per descent, two per level step and a fresh reserve
+    // for the actual obsidian and an obstructed return.
+    let wear = 3 * (s.feet().y - BANK_Y) as u32 + 2 * FLIGHT as u32 * (FLAT_LEGS - flat) + 96;
+    let pack = &s.inventory[..s.inventory.len().min(36)];
+    pack.iter().flatten().any(|it| {
+        matches!(it.short(), "diamond_pickaxe" | "netherite_pickaxe")
+            && it.durability_left().is_some_and(|n| n >= wear)
+    }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
+}
+
+pub(super) fn before_probe(s: &Snapshot, next: &Json, args: &Json) -> bool {
+    args.b("creditsRun") == Some(true)
+        && args.b("prepareDeepMeal") == Some(true)
+        && next.s("kind") == Some("scout")
+        && next.b("seekLake") != Some(true)
+        && next
+            .get("lookFor")
+            .and_then(Json::as_array)
+            .is_some_and(|targets| {
+                ["obsidian", "lava"]
+                    .iter()
+                    .all(|&id| targets.iter().any(|v| v.as_str() == Some(id)))
+            })
+        && ready_except_food(s, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geom::Vec3,
+        sim::{GridWorld, Sim},
+        snapshot::{EntityInfo, Item},
+    };
+
+    fn setup() -> (Snapshot, GridWorld, Json) {
+        let mut world = GridWorld::flat();
+        world.ground = -17;
+        let mut sim = Sim::new(world, Vec3::new(0.5, -17., 0.5));
+        for (i, (id, n)) in [
+            ("diamond_pickaxe", 1),
+            ("water_bucket", 1),
+            ("iron_chestplate", 1),
+            ("iron_leggings", 1),
+            ("iron_boots", 1),
+            ("iron_helmet", 1),
+            ("iron_sword", 1),
+            ("shield", 1),
+            ("furnace", 1),
+            ("porkchop", 3),
+            ("dark_oak_planks", 2),
+            ("stick", 2),
+            ("bucket", 1),
+            ("crafting_table", 1),
+            ("cobblestone", 40),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.give(i, id, n);
+        }
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let a = Json::obj()
+            .with("goal", "dragon")
+            .with("freshWorld", true)
+            .with("creditsRun", true)
+            .with("allowBreak", true)
+            .with("allowPlace", true)
+            .with("surveyLakes", false)
+            .with("pinnedGather", true)
+            .with("prepareDeepMeal", true);
+        (s, sim.world, a)
+    }
+    #[test]
+    fn conventional_scout_cooks_one_pork_then_requires_a_receipt() {
+        let (mut s, w, a) = setup();
+        let mut history = EventStore::new("qa".into());
+        let run =
+            |s: &Snapshot, a: &Json, h: &EventStore| plan(s, &w, h, a).get("next").unwrap().clone();
+        let old = run(&s, &a.clone().with("prepareDeepMeal", false), &history);
+        assert_eq!(old.s("kind"), Some("scout"), "{old}");
+        assert_eq!(reserve(&s), 0);
+        let meal = run(&s, &a, &history);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{meal}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("output"), Some("minecraft:cooked_porkchop"));
+        assert_eq!(job.i("count"), Some(1));
+        assert_eq!(job.b("cleanupAfter"), Some(true));
+        history.push("mission_ended", 0, Json::obj().with("next", meal));
+        assert_eq!(run(&s, &a, &history), old);
+        s.inventory[9] = Some(Item::new("porkchop", 2));
+        s.inventory[15] = Some(Item::new("cooked_porkchop", 1));
+        assert_eq!(reserve(&s), 8);
+        assert_eq!(
+            run(&s, &a, &EventStore::new("qa".into())).s("kind"),
+            Some("scout")
+        );
+    }
+    #[test]
+    fn deep_meal_preserves_handles_and_refuses_unsafe_or_incomplete_batches() {
+        let (s, w, a) = setup();
+        for guard in ["fuel", "single", "wear", "water", "hostile", "injury"] {
+            let mut t = s.clone();
+            match guard {
+                "fuel" => t.inventory[11] = None,
+                "single" => {
+                    t.inventory[9] = Some(Item::new("salmon", 1));
+                }
+                "wear" => t.inventory[0].as_mut().unwrap().damage = 1500,
+                "water" => t.inventory[1] = None,
+                "hostile" => t.entities.push(EntityInfo {
+                    hostile: true,
+                    alive: true,
+                    pos: t.pos.add(Vec3::new(11., 0., 0.)),
+                    ..Default::default()
+                }),
+                _ => t.health = 17.,
+            }
+            let mut survey = Survey::new(&t, &w);
+            survey.can_cast = true;
+            let scout = Json::obj()
+                .with("kind", "scout")
+                .with("lookFor", vec!["obsidian", "lava"]);
+            assert!(
+                survey
+                    .portal_meal(&scout, &EventStore::new("qa".into()), &a)
+                    .is_none(),
+                "{guard}"
+            );
+        }
+    }
+}

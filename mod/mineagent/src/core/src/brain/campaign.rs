@@ -1773,7 +1773,14 @@ impl Brain {
         }
         c.attempts += 1;
         let returning = c.reserve_return(s, &stage);
-        let mut args = stage.with("pinnedGather", true).with("returnForHandles",returning);
+        // Preserve explicit survey limits before the surface search budget
+        // is folded into surveyLakes. A full surface pass can expire while
+        // the single conventional deep route remains available.
+        let prepare = credits && c.deep_lake.untried() && stage.b("surveyLakes") != Some(false)
+            && stage.b("explore") != Some(false)
+            && (stage.i("lakeSearchLegs").is_none() || c.survey_budget_available(&stage));
+        let mut args = stage.with("pinnedGather", true).with("returnForHandles",returning)
+            .with("prepareDeepMeal",prepare);
         // Bound surface detours independently of the total campaign budget.
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {

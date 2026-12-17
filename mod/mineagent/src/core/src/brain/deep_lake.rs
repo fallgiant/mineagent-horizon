@@ -7,11 +7,7 @@ use crate::{
     path::{Move, MoveKind, PathContext, cost},
 };
 
-const BANK_Y: i32 = -54; // the player's feet, one above the deep lava surface
-const FLIGHT: i32 = 4;
-// Keep the entire flat part within a reverse trail leg (24), with room
-// for a rising step. A horizontal dead end must retain a route up.
-const FLAT_LEGS: u32 = 5;
+use crate::progression::deep_meal::{self, BANK_Y, FLAT_LEGS, FLIGHT};
 const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
 #[derive(Default)]
@@ -24,64 +20,20 @@ pub(super) struct Probe {
 }
 
 fn ready(s: &Snapshot, stage: &Json, flat: u32) -> bool {
-    if stage.s("goal") != Some("credits")
-        || stage.b("freshWorld") != Some(true)
-        || ["allowBreak", "allowPlace", "surveyLakes", "explore"]
+    stage.s("goal") == Some("credits")
+        && stage.b("freshWorld") == Some(true)
+        && ["allowBreak", "allowPlace", "surveyLakes", "explore"]
             .iter()
-            .any(|k| stage.b(k) == Some(false))
-        || !s.integrated
-        || !s.in_world
-        || s.dead
-        || s.creative
-        || !s.on_ground
-        || s.screen_open
-        || s.menu.is_some()
-        || s.in_water
-        || s.in_lava
-        || s.on_fire
-        || s.hurt_time > 0
-        || s.gliding
-        || s.vehicle.is_some()
-        || s.vehicle_id.is_some()
-        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
-        || !(BANK_Y..=-8).contains(&s.feet().y)
-        || s.health < 18.
-        || s.food < 18
-        || s.count("water_bucket") == 0
-        || s.count("obsidian") >= 10
-        || s.players
-            .iter()
-            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
-        || s.entities.iter().any(|e| {
-            e.is_player
-                || e.alive
-                    && (e.hostile || e.targeting_me || e.fuse_lit)
-                    && e.pos.distance_sqr(s.pos) <= 144.
-        })
-    {
-        return false;
-    }
-    // Three cuts per descent, two per level step and a fresh reserve
-    // for the actual obsidian and an obstructed return.
-    let wear = 3 * (s.feet().y - BANK_Y) as u32 + 2 * FLIGHT as u32 * (FLAT_LEGS - flat) + 96;
-    let pack = &s.inventory[..s.inventory.len().min(36)];
-    let mut meals = 0;
-    let mut pick = false;
-    for it in pack.iter().flatten() {
-        match it.short() {
-            "diamond_pickaxe" | "netherite_pickaxe" => {
-                pick |= it.durability_left().is_some_and(|n| n >= wear)
-            }
-            "cooked_beef" | "cooked_porkchop" | "cooked_chicken" | "cooked_mutton"
-            | "cooked_cod" | "cooked_salmon" | "cooked_rabbit" | "bread" | "baked_potato"
-            | "apple" | "golden_carrot" => meals += it.nutrition * it.count,
-            _ => {}
-        }
-    }
-    pick && meals >= 8 && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
+            .all(|k| stage.b(k) != Some(false))
+        && deep_meal::ready_except_food(s, flat)
+        && deep_meal::reserve(s) >= 8
 }
 
 impl Probe {
+    pub(super) fn untried(&self) -> bool {
+        !self.done && self.legs == 0
+    }
+
     pub(super) fn leg(
         &mut self,
         s: &Snapshot,

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 mod bed_stock;
 pub(crate) mod obsidian;
 pub(crate) mod deep_supply;
+pub(crate) mod deep_meal;
 pub(crate) mod fleece;
 
 const LOGS: &[&str] = &[
@@ -1278,9 +1279,10 @@ impl<'a> Survey<'a> {
     // Three raw beef pass the ordinary eight-point travel gate. Once the
     // mining bill is paid, turn them into a real reserve before a long bank
     // survey or Nether crossing. Never start a food, fuel or station search.
-    fn portal_meal(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
+    fn portal_meal(&mut self, next: &Json, events: &EventStore, args: &Json) -> Option<Json> {
         let s = self.s;
-        if !(next.s("kind") == Some("enter_portal")
+        let deep = self.can_cast && deep_meal::before_probe(s,next,args);
+        if !(deep || next.s("kind") == Some("enter_portal")
             || next.s("kind") == Some("scout") && next.b("seekLake") == Some(true))
             || !s.on_ground || s.in_water || s.in_lava || s.on_fire || s.vehicle.is_some()
             || s.using_item || s.health < 16. || s.food <= 14
@@ -1289,13 +1291,14 @@ impl<'a> Survey<'a> {
         {
             return None;
         }
-        let ready = self.prepared_food();
+        let ready = if deep { deep_meal::reserve(s) } else { self.prepared_food() };
+        let target = if deep { TRAVEL_MINIMUM } else { FOOD_RESERVE };
         if s.food < 18 && ready >= FOOD_RESERVE {
             // Even the largest meal leaves the eight-point travel minimum.
             return Some(self.provision());
         }
         let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
-        if ready >= FOOD_RESERVE || !self.can_cast || stock("furnace") == 0 || stock("raw_iron") > 0
+        if ready >= target || !self.can_cast || stock("furnace") == 0 || stock("raw_iron") > 0
             || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
         {
             return None;
@@ -1325,8 +1328,11 @@ impl<'a> Survey<'a> {
         };
         let (raw, cooked, count, _) = COOK.iter().copied().filter_map(|(raw, cooked)| {
             let value = food_value(cooked)?.0;
-            let count = stock(raw).min(capacity).min((FOOD_RESERVE - ready).div_ceil(value));
-            (count > 0).then_some((raw, cooked, count, value))
+            let count = stock(raw).min(capacity).min((target - ready).div_ceil(value));
+            // Do not interrupt the exit for a partial batch that would still
+            // fail the deep guard, or burn additional fuel above its minimum.
+            (count > 0 && (!deep || ready + count * value >= target))
+                .then_some((raw, cooked, count, value))
         }).max_by_key(|&(_, _, n, value)| (n * value, value))?;
         workshop::station_site(s, self.world, &[])?;
         Some(self.smelt_job(raw, cooked, count, Some(fuel))
@@ -2973,7 +2979,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 && s.millis.saturating_sub(e.at_ms) < 90_000)
             .any(|e| e.kind == "mission_ended"
                 && e.data.get("next").is_some_and(|n| n.b("portalMeal") == Some(true)))
-        && let Some(step) = survey.portal_meal(&next, events)
+        && let Some(step) = survey.portal_meal(&next, events, args)
     {
         stage = "food";
         next = step.with("portalMeal", true);
