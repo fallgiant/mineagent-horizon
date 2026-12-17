@@ -94,6 +94,46 @@ def grade_evidence(turn):
 
 
 class EdgeCast(unittest.TestCase):
+    def test_unchanged_fan_plug_retains_crosshair_swing_and_separate_timestamps(self):
+        turn=0
+        cells=fixture(turn)
+        for p in lab.STOPS:
+            cells[lab.at(turn,*p)]="stone"
+        plug=lab.at(turn,1,-1,0)
+        cells[plug]="dirt"
+        cells[lab.at(turn,2,-1,0)]="water"
+        state=dict(world=lab.lab.WORLD,gamemode="survival",ticks=268,dimension=lab.stair.OVER,
+                   player=dict(position=[-28.67,156,-0.52],sneaking=True),
+                   looking_at=dict(kind="block",block=dict(pos=plug)),mining=dict(progress=.2))
+        row=dict(tick=260,cursor=78,phase="speedcasting",items={"bucket":2},
+                 compactEdgeTrace=dict(status="active",stage="removePlug",tick=265,index=2))
+        prior=dict(row)
+        with patch.object(lab,"observe",return_value=cells), patch.object(lab.mq,"ctl",return_value=state) as ctl:
+            row.update(lab.shore_read(turn,"fan",row,prior,{},[]))
+            ctl.assert_called_once_with("state")
+        result=dict(action="edge.break",reply=dict(swing=plug))
+        ctx=lab.opening_context(turn,row,dict(row),result)
+        self.assertEqual((ctx["tick"],ctx["statusTick"],ctx["shoreReadTick"]),(260,265,268))
+        self.assertEqual(ctx["swing"],plug)
+        self.assertEqual(ctx["observation"]["plug"],"dirt")
+        self.assertEqual(ctx["observation"]["block"]["pos"],plug)
+        self.assertEqual(ctx["observation"]["mining"],dict(progress=.2))
+        self.assertEqual(ctx["buckets"]["bucket"],2)
+        self.assertFalse(ctx["leftCasting"])
+
+    def test_terminal_trace_survives_replan_once_even_without_terrain_change(self):
+        _,(_,live,_,_),_,_=evidence()
+        prior=dict(live,compactEdgeTrace=dict(status="active",index=2,stage="receipt"))
+        for trace in (None,dict(status="actionRejected",index=2),dict(status="stopped",index=3,stage="programEnd")):
+            row=dict(live,phase="exploring",compactEdgeTrace=trace)
+            ctx=lab.opening_context(0,row,prior,dict(reply=dict(error="changed")))
+            self.assertEqual(ctx["priorTrace"],prior["compactEdgeTrace"])
+            self.assertEqual(ctx["error"],"changed")
+            self.assertTrue(ctx["leftCasting"])
+            self.assertIsNone(lab.opening_context(0,row,row,{}))
+        later=dict(live,compactEdgeTrace=dict(status="active",index=20))
+        self.assertIsNone(lab.opening_context(0,later,prior,{}))
+
     def test_only_audited_crossing_can_invalidate_a_terrain_read(self):
         _,(_,live,lit,_),changes,_ = evidence()
         end = dict(world=lab.lab.WORLD,gamemode="survival",ticks=507,dimension=lab.stair.NETHER)

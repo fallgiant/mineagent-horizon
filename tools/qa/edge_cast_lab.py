@@ -450,6 +450,30 @@ def verify(turn, rows, changes, events, case="standard"):
                 frame=proof["frame"], portal=proof["portal"], transition=changes[0], arrival=last["pos"])
 
 
+def opening_context(turn, row, previous, result):
+    """Keep evidence even when a stalled cut leaves the terrain unchanged.
+
+    The campaign trace and terrain snapshot are separate reads. Preserve
+    their own ticks, and never infer a successful cut from an input alone.
+    """
+    trace = row.get("compactEdgeTrace") or {}
+    prior = previous.get("compactEdgeTrace") or {}
+    terminal = trace.get("status") in ("actionRejected","stopped","gradeRejected","gradeStopped")
+    left = previous.get("phase") == "speedcasting" and row.get("phase") != "speedcasting"
+    opening = trace.get("status") == "active" and trace.get("index") in range(5)
+    if not (opening or left or terminal and trace != prior):
+        return None
+    reply = result.get("reply") or {}
+    return dict(turn=turn, tick=row["tick"], cursor=row["cursor"], phase=row["phase"],
+                leftCasting=left, terminal=terminal, action=result.get("action"),
+                swing=reply.get("swing"), error=reply.get("error"), reason=result.get("reason"),
+                statusTick=trace.get("tick"), shoreReadTick=row.get("shoreReadTick"),
+                observation=row.get("openingObservation"), trace=trace,
+                priorTrace=prior if left or terminal else None,
+                cooled=len(row["cooled"]), water=len(row["water"]),
+                buckets={k:row["items"].get(k,0) for k in ("bucket","water_bucket","lava_bucket")})
+
+
 def shore_read(turn,case,row,previous,cursors,changes):
     cells = observe(turn)
     if case in ("grade","fan"):
@@ -471,6 +495,18 @@ def shore_read(turn,case,row,previous,cursors,changes):
             return None  # require a new fully guarded Nether sample
         check(end["dimension"]==stair.OVER, "Unexpected shoreline dimension")
         row["shoreReadTick"] = end["ticks"]
+        # Reuse the transition guard read. No extra calls, commands or
+        # material-change requirement during the short cut window.
+        trace = row.get("compactEdgeTrace") or {}
+        if (trace.get("index") in range(5) and trace.get("status") == "active"
+                or previous.get("phase") == "speedcasting" and trace.get("status") != "active"):
+            player = end.get("player") or {}
+            pick = end.get("looking_at") or {}
+            row["openingObservation"] = dict(
+                plug=cells.get(at(turn,1,-1,0)), source=cells.get(at(turn,2,-1,0)),
+                position=player.get("position"), yaw=player.get("yaw"), pitch=player.get("pitch"),
+                sneaking=player.get("sneaking"), grounded=player.get("on_ground"),
+                pickKind=pick.get("kind"), block=pick.get("block"), mining=end.get("mining"))
     return read_scene(turn,cells,case)
 
 
@@ -500,6 +536,9 @@ def trial(proc, epoch, turn, case="standard"):
                 if scene is None:
                     continue
                 row.update(scene, phase=status["phase"], plan=result.get("next") or {})
+                context = opening_context(turn,row,rows[-1],result)
+                if context is not None:
+                    emit("opening_context", **context)
                 if case=="grade":
                     row.update(action=result.get("action"), gradeSwing=(result.get("reply") or {}).get("swing"))
                 if row["phase"] == "speedcasting":
