@@ -312,6 +312,65 @@ pub(crate) fn outbound_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Opti
 }
 
 impl Endgame {
+    // The moving search may run for several seconds after a blaze
+    // becomes visible. Stop before walking past a verified fight, while
+    // preserving loot recovery and safety decisions made at dispatch.
+    pub(crate) fn intercept_blaze(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if self.hunt.is_some()
+            || !s.integrated
+            || s.creative
+            || s.dead
+            || !s.on_ground
+            || s.health <= 10.
+            || s.in_lava
+            || s.in_water
+            || s.on_fire
+            || s.vehicle.is_some()
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || !s
+                .inventory
+                .iter()
+                .flatten()
+                .any(|i| i.short().ends_with("_axe") || i.short().ends_with("_sword"))
+        {
+            return None;
+        }
+        let target = s
+            .entities
+            .iter()
+            .filter(|e| {
+                e.short_kind() == "blaze"
+                    && e.alive
+                    && e.health.is_none_or(|v| v > 0.)
+                    && !e.is_player
+                    && !e.custom_named
+                    && !e.tamed
+                    && !e.uuid.trim().is_empty()
+                    && e.pos.distance_sqr(s.pos) <= 81.
+                    && !self
+                        .cooldown
+                        .as_ref()
+                        .is_some_and(|(id, t)| id == &e.uuid && s.tick < *t)
+            })
+            .min_by_key(|e| e.pos.block().dist_sqr(s.feet()))?;
+        if !dry(w, s.feet())
+            || !protected_deck(w, s.feet())
+            || s.entities.iter().any(|e| {
+                e.id != target.id
+                    && e.alive
+                    && (e.is_player || e.targeting_me || e.hostile || e.fuse_lit)
+                    && (e.pos.distance_sqr(s.pos) < 100. || e.pos.distance_sqr(target.pos) < 100.)
+            })
+            || piglin_exposure(s, target.pos.block())
+            || !safe_chase(s, w, target)
+        {
+            return None;
+        }
+        let action = fight(s, "blaze", Some(&target.uuid), None)?;
+        self.record_hunt(s, "blaze", &action)?;
+        Some(action)
+    }
+
     // A nearby blaze on another floor is outside both the direct melee
     // test and the distant mob survey. Find a reachable fighting stance,
     // never an attack through the ceiling or a remembered mob coordinate.
@@ -344,8 +403,8 @@ impl Endgame {
                     && Some(e.uuid.as_str()) != skip
                     && e.health.is_none_or(|hp| hp > 0.)
                     && e.pos.is_finite()
-                    && (e.pos.y - s.pos.y).abs() > 2.
                     && e.pos.distance_sqr(s.pos) < 144.
+                    && ((e.pos.y - s.pos.y).abs() > 2. || !safe_chase(s, w, e))
             })
             .take(4)
             .find(|e| sight(w, s.eye(), e.eye(), None))?;
@@ -540,6 +599,39 @@ mod tests {
         s.dimension = "minecraft:the_nether".into();
         (s, sim.world)
     }
+    #[test]
+    fn a_same_deck_blaze_across_lava_needs_a_reversible_flank() {
+        let (mut s, mut w) = valley();
+        for x in -3..=13 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 63, z), "nether_bricks");
+            }
+        }
+        w.set(BlockPos::new(3, 63, 0), "lava");
+        s.entities.push(EntityInfo {
+            kind: "minecraft:blaze".into(),
+            id: 34,
+            uuid: "hot".into(),
+            pos: Vec3::new(8.5, 64., 0.5),
+            height: 1.8,
+            width: 0.6,
+            alive: true,
+            hostile: true,
+            health: Some(20.),
+            ..Default::default()
+        });
+        assert!(!safe_chase(&s, &w, &s.entities[0]));
+        let origin = s.feet();
+        let (landing, (_, args)) = Endgame::default()
+            .blaze_landing(&s, &w, None)
+            .expect("safe flank");
+        assert_eq!(args.b("allowBreak"), Some(false));
+        assert_eq!(args.b("allowPlace"), Some(false));
+        s.pos = landing.bottom_center();
+        assert!(safe_chase(&s, &w, &s.entities[0]));
+        assert!(outbound_leg(&s, &w, origin).is_some());
+    }
+
     #[test]
     fn stair_to_live_blaze_rechecks_the_landing_before_fighting() {
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {

@@ -1190,6 +1190,25 @@ impl Brain {
             self.nav.stop();
             self.nav_task = None;
         }
+        // A fortress search can pass a newly spawned blaze before its
+        // next waypoint. Only interrupt the search, never a retreat, loot
+        // retrieval, defensive equipment route or active interaction.
+        if c.phase=="endgame" && c.last.s("action")==Some("baritone.goto")
+            && c.last.s("strategy").is_none()
+            && c.last.get("next").and_then(|n|n.s("kind"))==Some("fortress")
+            && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && !self.extra.paused && !self.extra.busy() && s.in_world && !s.screen_open && s.menu.is_none()
+            && self.combat.order.is_none() && self.combat.guard.is_none() && self.mission.is_none()
+            && self.reflexes.active.is_none() && self.eating.is_none() && !self.workshop.busy()
+            && !c.evade.active() && matches!(self.nav_task,Some(NavTask::Goto))
+            && let Some((tool,args))=c.endgame.intercept_blaze(s,w)
+        {
+            self.nav.stop();
+            self.nav_task=None;
+            let reply=self.call_inner(&tool,&args,s,w);
+            if reply.get("error").is_some(){c.phase="replanning";c.next=s.millis;}
+            c.last=Json::obj().with("action",tool).with("reply",reply).with("strategy","blaze_intercept");
+        }
         // Check the active path between mission polls. The endgame policy
         // exempts outward movement through the edge of an existing cloud.
         if in_end && c.phase == "endgame" && s.in_world && !s.dead && !s.screen_open
@@ -6523,6 +6542,33 @@ mod tests {
         let Some(Goal::Block(p)) = b.nav.goal else { panic!("missing stance") };
         assert_ne!(p, s.feet());
         assert!(dry_route(&w, s.feet(), p));
+    }
+
+    #[test]
+    fn fortress_scout_intercepts_a_live_blaze_only_with_a_safe_approach() {
+        for case in ["open","lava","blocked","crowd","gold","pickup","unarmed"] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.dimension="minecraft:the_nether".into();
+            if case!="unarmed" {s.inventory[0]=Some(Item::new("iron_sword",1));}
+            s.entities.push(pressure_mob(25,"blaze",6.5,0.5));
+            if case=="lava"{w.set(s.feet().offset(3,-1,0),"lava");}
+            if case=="blocked"{w.set(s.feet().offset(2,1,0),"nether_bricks");}
+            if case=="crowd"{s.entities.push(pressure_mob(26,"wither_skeleton",5.5,3.5));}
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            let c=b.campaign.as_mut().unwrap();
+            c.entered=true;
+            c.phase="endgame";
+            c.next=s.millis+2000;
+            c.last=Json::obj().with("action","baritone.goto").with("next",Json::obj().with("kind","fortress"));
+            if case=="gold"{c.last.set("strategy","protective_gold");}
+            if case=="pickup"{c.last.set("strategy","pickup");}
+            b.nav.start(Goal::Block(s.feet().offset(-9,0,0)),NavSettings::default());
+            b.nav_task=Some(NavTask::Goto);
+            b.campaign_tick(&s,&w);
+            assert_eq!(b.combat.order.is_some(),case=="open","{case}: {}",b.campaign.as_ref().unwrap().last);
+            assert_eq!(b.nav_task.is_none(),case=="open","{case}");
+        }
     }
 
     #[test]
