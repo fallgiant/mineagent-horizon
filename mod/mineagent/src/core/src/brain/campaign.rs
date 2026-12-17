@@ -2276,7 +2276,7 @@ impl Brain {
                 || crate::progression::neutral_piglin(s, e)
             { continue; }
             let d = e.pos.distance_sqr(s.pos);
-            let shooter = matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "pillager" | "witch");
+            let shooter = matches!(e.short_kind(), "skeleton" | "stray" | "bogged" | "parched" | "pillager" | "witch");
             // Build room for a moving shooter to close while the next
             // action starts. Reacquire before firing range, but do not let
             // unrelated distant mobs chain the retreat across the map.
@@ -2321,7 +2321,7 @@ impl Brain {
             if d >= radius_sq { continue; }
             if shooter {
                 visible_shooters.push((e.id, e.pos.block()));
-                engaged |= known;
+                engaged |= known || Combat::drawing_bow(s, e);
             }
             shooter_near_or_multiple |= shooter && (d < 100. || ranged);
             ranged |= shooter;
@@ -5160,6 +5160,40 @@ mod tests {
                 && !route.settings.allow_parkour && route.settings.max_fall == 1);
         assert!(b.combat.order.is_none());
         assert_eq!(b.campaign_status(&s).s("phase"), Some("evading_mobs"));
+    }
+
+    #[test]
+    fn distant_draw_blocks_new_work_and_interrupts_an_open_furnace_before_damage() {
+        for (drawing, covered) in [(true, false), (false, false), (true, true)] {
+            let (mut b, mut s, mut w) = fixture();
+            s.inventory[0] = Some(Item::new("raw_iron", 4));
+            s.inventory[1] = Some(Item::new("furnace", 1));
+            s.inventory[2] = Some(Item::new("spruce_planks", 1));
+            let args = goal("iron").with("freshWorld", true);
+            start(&mut b, &s, &w, args.clone());
+            b.mission_start(&args, &s, &w);
+            let mut shooter = pressure_mob(1, "skeleton", 14.5, 0.5);
+            shooter.using_item = Some(drawing);
+            s.entities.push(shooter);
+            let cover = s.feet().offset(3, 1, 0);
+            if covered { w.set(cover, "stone"); }
+            // Simulate a new observation between escape arbitration and dispatch.
+            b.mission_tick(&s, &w);
+            if drawing && !covered {
+                assert_eq!(b.mission_status().s("phase"), Some("recovering"));
+                assert!(b.jobs.running().is_none());
+                assert!(b.mission_escape(&s, &w).is_some());
+                assert!(b.campaign_work_unsafe(&s));
+            } else {
+                assert_eq!(b.mission_status().s("phase"), Some("smelting"));
+                b.workshop.observe_threat(&s, &w);
+                assert!(!b.workshop.emergency(&s));
+                w.set(cover, "air");
+                s.entities[0].using_item = Some(true);
+                b.workshop.observe_threat(&s, &w);
+                assert!(b.workshop.emergency(&s));
+            }
+        }
     }
 
     #[test]

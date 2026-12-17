@@ -8,7 +8,7 @@ pub(super) struct Watch {
     draw: Option<(i32, u64, u64)>,
 }
 
-fn arrow_time(s: &Snapshot, e: &EntityInfo) -> Option<f64> {
+pub(super) fn arrow_time(s: &Snapshot, e: &EntityInfo) -> Option<f64> {
     if !e.alive
         || !matches!(e.short_kind(), "arrow" | "spectral_arrow")
         || !e.pos.is_finite()
@@ -50,7 +50,7 @@ fn face(s: &Snapshot, c: &mut Controls, aim: Vec3) {
     c.sprint = false;
 }
 
-fn drawing(e: &EntityInfo) -> Option<bool> {
+pub(super) fn drawing(e: &EntityInfo) -> Option<bool> {
     match e.short_kind() {
         "skeleton" | "stray" | "bogged" | "parched" => e.using_item,
         _ => None,

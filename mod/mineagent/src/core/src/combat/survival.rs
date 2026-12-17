@@ -14,7 +14,27 @@ fn walker(e: &EntityInfo) -> bool {
 }
 
 pub(crate) fn incoming(s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
-    detect(s, w, 5.5)
+    detect(s, w, 5.5).or_else(|| incoming_arrow(s, w))
+}
+
+fn incoming_arrow(s: &Snapshot, w: &dyn BlockView) -> Option<i32> {
+    // The bow drops before the arrow lands. Do not reopen a menu
+    // during that gap even if the shooter has ducked behind a wall.
+    s.entities.iter().find(|e| retreat_guard::arrow_time(s, e).is_some()
+        && line_of_sight(w, s.eye(), e.pos)).map(|e| e.id)
+}
+
+impl Combat {
+    // Called by the campaign after checking the current line of sight.
+    pub(crate) fn drawing_bow(s: &Snapshot, e: &EntityInfo) -> bool {
+        archer(e) && s.automatic_threat(e) && retreat_guard::drawing(e) == Some(true)
+    }
+
+    pub(crate) fn exposed_to_bow(s: &Snapshot, w: &dyn BlockView) -> bool {
+        s.entities.iter().any(|e| Self::drawing_bow(s, e)
+            && e.pos.distance_sqr(s.pos) < 16. * 16. && e.health.is_none_or(|hp| hp > 0.)
+            && line_of_sight(w, s.eye(), e.eye())) || incoming_arrow(s, w).is_some()
+    }
 }
 
 fn detect(s: &Snapshot, w: &dyn BlockView, walker_range: f64) -> Option<i32> {
@@ -28,7 +48,14 @@ fn detect(s: &Snapshot, w: &dyn BlockView, walker_range: f64) -> Option<i32> {
             {
                 return false;
             }
-            let radius = if archer(e)
+            // A known idle skeleton beyond the close alert radius need
+            // not repeatedly close the same furnace. Keep the existing
+            // conservative radius for unknown metadata and direct aggro.
+            let radius = if archer(e) && retreat_guard::drawing(e) == Some(false)
+                && !e.targeting_me && s.attacker != Some(e.id)
+            {
+                10.
+            } else if archer(e)
                 || matches!(e.short_kind(), "blaze" | "witch" | "ghast")
                 || e.main_hand
                     .as_deref()
@@ -207,6 +234,49 @@ mod tests {
             ..Default::default()
         });
         (Combat::default(), s, w)
+    }
+
+    #[test]
+    fn distant_bow_metadata_distinguishes_missing_idle_draw_and_melee() {
+        let (_, mut s, w) = equipped();
+        s.entities[0].kind = "minecraft:parched".into();
+        s.entities[0].pos.z = 14.5;
+        assert_eq!(incoming(&s, &w), Some(123));
+        assert!(!Combat::exposed_to_bow(&s, &w));
+        s.entities[0].using_item = Some(false);
+        assert_eq!(incoming(&s, &w), None);
+        s.entities[0].targeting_me = true;
+        assert_eq!(incoming(&s, &w), Some(123));
+        s.entities[0].targeting_me = false;
+        s.entities[0].using_item = Some(true);
+        assert!(Combat::exposed_to_bow(&s, &w));
+        s.entities[0].pos.z = 17.;
+        assert!(!Combat::exposed_to_bow(&s, &w));
+        s.entities[0].pos.z = 14.5;
+        s.entities[0].main_hand = Some("minecraft:stone_sword".into());
+        assert!(!Combat::exposed_to_bow(&s, &w));
+        assert_eq!(incoming(&s, &w), None);
+    }
+
+    #[test]
+    fn menu_stays_closed_for_an_incoming_arrow_only_while_exposed() {
+        let (_, mut s, mut w) = equipped();
+        s.entities[0].kind = "minecraft:arrow".into();
+        s.entities[0].hostile = false;
+        s.entities[0].pos = s.pos.add(Vec3::new(10., 1.5, 0.));
+        s.entities[0].vel = Vec3::new(-1.6, 0., 0.);
+        assert!(Combat::exposed_to_bow(&s, &w));
+        assert_eq!(incoming(&s, &w), Some(123));
+        let cover = s.feet().offset(3, 1, 0);
+        w.set(cover, "stone");
+        assert!(!Combat::exposed_to_bow(&s, &w));
+        assert_eq!(incoming(&s, &w), None);
+        w.set(cover, "air");
+        for v in [0., 1.6] {
+            s.entities[0].vel.x = v;
+            assert!(!Combat::exposed_to_bow(&s, &w));
+            assert_eq!(incoming(&s, &w), None);
+        }
     }
 
     #[test]

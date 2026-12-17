@@ -802,7 +802,8 @@ impl Brain {
                     let recent_hit = tool == "furnace.smelt" && self.campaign.is_some()
                         && m.args.b("freshWorld") == Some(true) && args.b("privateFurnace") == Some(true)
                         && s.health < 12. && s.millis < self.workshop.smelt_after;
-                    if tool != "player.eat" && (recent_hit || self.campaign_work_unsafe(s)) {
+                    if tool != "player.eat" && (recent_hit || self.campaign_work_unsafe(s)
+                        || Combat::exposed_to_bow(s, w)) {
                         // No job started, so discard its unissued verification
                         // conditions and replan with the next safe observation.
                         m.next = Json::Null;
