@@ -1,0 +1,258 @@
+"""One bounded lane running independent fresh credits_streak series until verified 3/3.
+
+Run via isolated_lane.py. Each rejection ends a series, including any wins
+in its prefix. The world limit applies separately to all three trials.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import bounded
+import credits
+import credits_lab
+import credits_resume
+import credits_streak as streak
+from credits import check
+
+
+def parse(line):
+    return json.loads(line, object_pairs_hook=streak.unique_object)
+
+
+class Plateau:
+    """Only stationary failed dry-route retries can be retired early."""
+    def __init__(self):
+        self.key = self.first = self.last = None
+
+    def observe(self, row):
+        nav = row.get("navigation") or {}
+        goal = row.get("lastNext") or {}
+        plan = row.get("previousPlanSnapshot") or {}
+        if not (row["event"] == "campaign" and row["phase"] == "retrying"
+                and row["strategy"] in ("no_dry_survey_route", "no_dry_forage_route")
+                and row["active"] is True and row["complete"] is False
+                and row["screen"] == "playing" and row["onGround"] is True
+                and row["planSnapshot"] is None and not row.get("deepLakeProbe")
+                and row["combat"] == "idle" and row["threats"] == []
+                and all(row[k] is False for k in ("inWater", "eyeInWater", "usingItem", "blocking"))
+                and all(row[k] is None for k in ("destination", "next", "action", "jobFailure"))
+                and nav.get("state") == "idle" and nav["task"] is None and nav["planning"] is False
+                and nav["pathLength"] == 0 and goal.get("kind") in ("scout", "forage")
+                and plan.get("stage") and plan.get("block") == row["position"]
+                and len(row["position"]) == 3 and isinstance(row["inventory"], dict)
+                and all(type(row[k]) is int for k in ("steps", "attempts", "observedTick"))):
+            self.key = None
+            return False
+        keys = (
+            "instance", "strategy", "steps", "dimension", "position", "health", "food", "air",
+            "inventory", "pickWear", "respawns", "lastNext", "lastPhase", "foodAnimals",
+            "lakeLegs", "deepLakeLegs", "freeSlots", "dragonPhase", "bedSupply", "fleece")
+        if not all(k in row for k in keys):
+            self.key = None
+            return False
+        stable = {k: row[k] for k in keys}
+        stable["plan"] = {k: v for k, v in plan.items() if k != "tick"}
+        now, attempts, tick = row["seconds"], row["attempts"], row["observedTick"]
+        if (self.key != stable or not 0 <= now - self.last[0] <= 15
+                or attempts < self.last[1] or tick <= self.last[2]):
+            self.first = now, attempts, tick
+        self.key, self.last = stable, (now, attempts, tick)
+        return (now - self.first[0] >= 600 and attempts - self.first[1] >= 40
+                and tick - self.first[2] >= 6000)
+
+
+def rejected(game, policy, series, index, events, retirement):
+    config = parse(credits_resume.regular(game / "config.json").read_bytes())
+    check(streak.exact(config, dict(policy, series=series, ordinal=index, inherited=None))
+          and not (game / "resumes").exists(), "Unexpected trial policy or resume")
+    # history checks fresh spawn, profiles, game mode, passive events, shutdown
+    # and the recovery budget. This reads evidence only and never calls prepare.
+    info = credits_resume.history(game, policy["instance"])
+    check(info["attempt"] == 1 and info["difficulty"] == "normal", "Not a fresh Normal run")
+    launch, create = events[:2]
+    shutdown, failure = events[-2:]
+    check(launch["version"] == policy["version"] and create["seed"] == str(info["seed"])
+          and streak.exact(shutdown["exitCode"], 0), "Unverified client shutdown or version")
+    clock = -1
+    plateau = Plateau()
+    for i, row in enumerate(events):
+        check(math.isfinite(row["seconds"]) and row["seconds"] >= clock, "Invalid audit clock")
+        clock = row["seconds"]
+        if i < len(events) - 2:
+            stalled = plateau.observe(row)
+    end = events[-3]
+    check(end["event"] == "campaign" and end["complete"] is False, "Missing campaign tail")
+    reason = failure["reason"]
+    if retirement is not None:
+        check(stalled and retirement == (str(game), end["observedTick"])
+              and reason == "KeyboardInterrupt: SIGTERM", "Unproven plateau retirement")
+        return "plateau"
+    if end["active"] is True:
+        spawn = next(r for r in events if r["event"] == "spawn")
+        check(reason == f"RuntimeError: Timeout in {end['phase']}"
+              and shutdown["seconds"] - spawn["seconds"] >= policy["seconds"]
+              and end["seconds"] - spawn["seconds"] >= policy["seconds"] - 15,
+              "Interrupted or premature timeout")
+        return "timeout"
+    check(end["active"] is False and end["phase"] in ("inventory_full", "attempt_limit", "respawn_limit")
+          and reason.startswith("RuntimeError: Campaign stopped before confirmed credits: "),
+          "Unexpected campaign stop")
+    return end["phase"]
+
+
+def verdict(out, code, policy, retirement, prior):
+    """Cross-check the worker transcript byte-for-byte with every private audit."""
+    with out.open("rb") as stream:
+        header = parse(stream.readline())
+        path = Path(header["evidence"])
+        check(header == dict(event="series", evidence=str(path)) and path.name == "series.jsonl"
+              and path.parent.parent == credits.LAB_ROOT and path.parent.name.startswith("streak-")
+              and path not in prior and code in (0, 1), "Unexpected series, reuse or worker failure")
+        credits_resume.private(path.parent)
+        prior.add(path)
+        rows = [parse(line) for line in credits_resume.regular(path).read_bytes().splitlines()]
+        check(streak.exact(rows[0], dict(policy=policy)), "Series policy changed")
+        if code == 0:
+            check(retirement is None, "Unexpected win after retirement")
+            seeds = streak.audit(path)
+            count = streak.REQUIRED
+        else:
+            count = len(rows) // 2
+            check(1 <= count <= streak.REQUIRED and len(rows) == count * 2 + 1
+                  and streak.exact(rows[-1], dict(failed=count)), "Incomplete failed series")
+        seen = set()
+        for i in range(1, count+1):
+            start = rows[2*i-1]
+            game = Path(start["game"])
+            check(streak.exact(start, dict(begin=i, game=str(game))), "Missing or reordered trial")
+            credits_resume.managed(game, policy["instance"])
+            events = []
+            with credits_resume.regular(game / "audit.jsonl").open("rb") as audit:
+                for line in audit:
+                    check(line.endswith(b"\n") and stream.readline() == line, "Audit transcript mismatch")
+                    if code and i == count:
+                        events.append(parse(line))
+            if code and i < count:
+                seed = streak.verify(game, policy, path.parent.name, i, seen)
+                check(streak.exact(rows[2*i], dict(won=i, seed=seed)), "Invalid prefix victory")
+        if code:
+            result = rejected(game, policy, path.parent.name, count, events, retirement)
+        else:
+            check(streak.exact(parse(stream.readline()), dict(verifiedConsecutiveCredits=3, seeds=seeds)),
+                  "Unverified success summary")
+            result = "credits"
+        check(stream.read(1) == b"", "Trailing evidence")
+    return dict(result=result, evidence=str(path), worlds=count)
+
+
+def resources(admit=False):
+    proc = Path("/proc")
+    group = bounded.group_path()
+    unit = Path((proc/"self/cgroup").read_text().strip()).name
+    bounded.verify_service(unit, proc)
+    bounded.check_workspace(unit, claimed=True)
+    if admit:
+        credits_lab.private_display(credits_lab.USER_RUNTIME)
+        bounded.disk_cache()
+        check(bounded.allocation(group / unit)[1] == 1, "Need one isolated client lane")
+        bounded.admission(group, bounded.job_limit(group / unit, bounded.limits(group)), unit)
+    else:
+        bounded.pressure(proc/"pressure/memory")
+        bounded.pressure(group/"memory.pressure")
+        free = next(int(r.split()[1]) for r in (proc/"meminfo").read_text().splitlines()
+                    if r.startswith("MemAvailable:"))
+        check(free >= 4096*1024, "Host memory reserve reached")
+    check(shutil.disk_usage(credits.LAB_ROOT).free >= 4096*bounded.MIB
+          and shutil.disk_usage("/tmp").free >= 256*bounded.MIB, "Low disk space")
+
+
+def emit(**record):
+    print(json.dumps(record), flush=True)
+
+
+def run_one(policy, folder, index, prior, stopped):
+    resources(admit=True)
+    out = folder / f"series-{index}.jsonl"
+    cmd = [sys.executable, "-B", "-u", str(Path(streak.__file__).resolve()), policy["version"],
+           "--instance", policy["instance"], "--seconds", str(policy["seconds"])]
+    emit(series=index, transcript=str(out))
+    plateau, retirement = Plateau(), None
+    with out.open("xb") as log, out.with_suffix(".stderr").open("xb") as err, out.open("rb") as reader:
+        check(not stopped(), "Lane stopped")
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=err,
+                                 start_new_session=True)
+        try:
+            next_check = time.monotonic() + 20
+            while child.poll() is None:
+                check(not stopped(), "Lane interrupted")
+                if time.monotonic() >= next_check:
+                    resources()
+                    next_check = time.monotonic() + 20
+                ready = False
+                while True:
+                    offset = reader.tell()
+                    line = reader.readline()
+                    if not line.endswith(b"\n"):
+                        reader.seek(offset)
+                        break
+                    row = parse(line)
+                    if row["event"] == "launch":
+                        game = row["directory"]
+                    ready = plateau.observe(row)
+                if ready and not line and child.poll() is None:
+                    emit(retirement=(game, row["observedTick"]), reason="stationary dry-route retries")
+                    child.terminate()
+                    retirement = (game, row["observedTick"])
+                    break
+                time.sleep(0.3)
+        finally:
+            if child.poll() is None and retirement is None:
+                child.terminate()
+            child.wait(timeout=100)
+    check(not stopped(), "Lane interrupted")
+    return verdict(out, child.returncode, policy, retirement, prior)
+
+
+def run(policy, attempts, stopped):
+    streak.validate_policy(policy)
+    check(1 <= attempts <= 24 and 3600 <= policy["seconds"] <= 21600, "Invalid run bounds")
+    credits_resume.private(credits.LAB_ROOT)
+    folder = Path(tempfile.mkdtemp(prefix="overnight-", dir=credits.LAB_ROOT))
+    prior = set()
+    for i in range(1, attempts+1):
+        check(not stopped(), "Lane stopped")
+        result = run_one(policy, folder, i, prior, stopped)
+        emit(series=i, **result)
+        check(not stopped(), "Lane stopped")
+        if result["result"] == "credits":
+            return 0
+    emit(event="exhausted", attempts=attempts)
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("--instance", choices=credits.ISOLATED, required=True)
+    parser.add_argument("--seconds", type=int, default=14400, help="Per-world limit, 3600..21600")
+    parser.add_argument("--attempts", type=int, default=3, help="Maximum independent series, 1..24")
+    args = parser.parse_args()
+    os.umask(0o077)
+    stopped = []
+    for sig in bounded.STOP_SIGNALS:
+        signal.signal(sig, lambda signum, frame: stopped.append(signum))
+    return run(dict(version=args.version, instance=args.instance, seconds=args.seconds,
+                    fast_start=True, recovery=True, agent_display=True, seed=None, resume=None),
+               args.attempts, lambda: bool(stopped))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
