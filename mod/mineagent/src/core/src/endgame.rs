@@ -3182,6 +3182,7 @@ impl Endgame {
         if self.sight_corridor && self.roof_edge.is_none()
             && !seen.first().is_some_and(|(priority, _, _)| *priority == 0)
         {
+            if let Some(step) = self.gallery.spiral_down(s, w) { return Some(step); }
             // Six distant visible floors across a chasm can exhaust the
             // shared search slice before even a four-step return. On the
             // next observation spend that slice on the nearest actual tread.

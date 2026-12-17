@@ -171,6 +171,62 @@ impl Trail {
         span.max(1)
     }
 
+    // A spiral's next landing is often inside both exclusion radii
+    // although it is on a different level. Require a seen smooth half
+    // step and an unvisited full tread immediately below, with no edits
+    // or detours. Do not reverse back down a flight we just climbed.
+    pub(super) fn spiral_down(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if self.returning.is_some() || !dry(w, f) {
+            return None;
+        }
+        let slab = |p: BlockPos| {
+            w.block(p.down()).is_some_and(|b| {
+                b.id == "smooth_stone_slab" && b.collision == 0.5 && b.fluid == Fluid::None
+            })
+        };
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)] {
+            let mid = f.offset(x, 0, z);
+            if !slab(mid)
+                || !dry(w, mid)
+                || !stronghold_visible(s, w, mid.down())
+                || (mid != f && Endgame::room_cue(w, f) != Some(1))
+            {
+                continue;
+            }
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let q = mid.offset(dx, -1, dz);
+                if q == f.down()
+                    || self.floors.contains(&q)
+                    || self.surveyed.contains(&q)
+                    || Endgame::room_cue(w, q) != Some(1)
+                    || !w
+                        .block(q.down())
+                        .is_some_and(|b| b.full() && b.id.ends_with("stone_bricks"))
+                    || !stronghold_visible(s, w, q.down())
+                    || ![mid, q].into_iter().all(|p| {
+                        w.block(p).is_some_and(|b| b.is_air())
+                            && !s.entities.iter().any(|e| {
+                                e.alive
+                                    && (e.hostile || e.fuse_lit || e.targeting_me)
+                                    && e.pos.distance_sqr(p.center()) < 16.
+                            })
+                    })
+                {
+                    continue;
+                }
+                if let Some((tool, args)) = checked_leg(s, w, q, false, |r| {
+                    (mid == f && r.moves.len() == 1 || r.moves.len() == 2 && r.moves[0].to == mid)
+                        && r.moves.last().is_some_and(|m| m.from == mid && m.to == q)
+                }) {
+                    self.returning = Some((q, s.tick));
+                    return Some((tool, args.with("gallerySpiral", true)));
+                }
+            }
+        }
+        None
+    }
+
     // Looking down the straight staircase often reveals just the next
     // tread. A whole survey radius at the same elevation is too coarse.
     pub(super) fn stair_step(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
@@ -593,6 +649,58 @@ mod tests {
         assert!(trail.back(&s, &w).is_none());
         assert_eq!(trail.floors, vec![start]);
     }
+    #[test]
+    fn descending_spiral_takes_the_seen_near_corner_before_an_old_upper_floor() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut w = GridWorld::flat();
+            let f = BlockPos::new(0, 64, 0);
+            let mid = f.offset(x, 0, z);
+            let lower = mid.offset(z, -1, -x);
+            w.set(f.down(), "stone_bricks");
+            w.set(
+                mid.down(),
+                "smooth_stone_slab[type=bottom,waterlogged=false]",
+            );
+            w.set(lower, "air");
+            w.set(lower.down(), "cracked_stone_bricks");
+            // Face the right-angle turn from the forward edge of the landing.
+            let mut s = Snapshot {
+                pos: f
+                    .bottom_center()
+                    .add(Vec3::new(0.25 * x as f64, 0., 0.25 * z as f64)),
+                on_ground: true,
+                ..Default::default()
+            };
+            let mut policy = Endgame {
+                sight_corridor: true,
+                ..Default::default()
+            };
+            policy.gallery.observe(&s, &w);
+            policy.visit(f);
+            w.set(lower, "water");
+            assert!(policy.gallery.spiral_down(&s, &w).is_none());
+            w.set(lower, "air");
+            w.set(lower.down(), "air");
+            assert!(policy.gallery.spiral_down(&s, &w).is_none());
+            w.set(lower.down(), "cracked_stone_bricks");
+            // The adjacent diagonal is a drop, not a diagonal shortcut.
+            for i in -4..=0 {
+                w.set(f.offset(z, i, -x), "air");
+            }
+            let (_, args) = policy.sight_room(&s, &w, false).unwrap();
+            assert_eq!(args.b("gallerySpiral"), Some(true));
+            assert_eq!(args.i("y"), Some(63));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert_eq!(args.i("maxFall"), Some(1));
+            s.pos = lower.bottom_center();
+            policy.gallery.observe(&s, &w);
+            policy.gallery.mark(lower);
+            s.pos = mid.bottom_center();
+            assert!(policy.gallery.spiral_down(&s, &w).is_none());
+        }
+    }
+
     #[test]
     fn blind_slab_spiral_descends_to_the_seen_corner() {
         let mut w = GridWorld::flat();
