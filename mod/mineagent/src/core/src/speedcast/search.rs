@@ -598,6 +598,65 @@ pub(super) fn approach_bank(s: &Snapshot, world: &dyn BlockView) -> Option<Block
     Speedcast::default().approach_bank(s, world)
 }
 
+// A five-wide surface pool fits entirely between the six-block valley
+// rays. Reuse the first occupied height from each of those rays to sample
+// adjacent columns which were still open at the ordinary depth limit.
+// No new ray through a roof, route, or remembered observation is inferred.
+// Only route() can accept a source, after checking sight and dry access.
+fn valley_infill(s: &Snapshot, w: &Survey<'_>) -> Vec<BlockPos> {
+    let f = s.feet();
+    let mut candidates = Vec::new();
+    let seen = w.seen.borrow();
+    let open = |p| seen.get(&p).and_then(Option::as_ref).is_some_and(|b| b.is_air());
+    for dx in (-30..=30).step_by(6) {
+        for dz in (-30..=30).step_by(6) {
+            if !(12 * 12..=RADIUS * RADIUS).contains(&(dx * dx + dz * dz)) {
+                continue;
+            }
+            let anchor = f.offset(dx, -9, dz);
+            if !open(anchor) {
+                continue;
+            }
+            let mut floor = anchor;
+            while floor.y > f.y - 18 && open(floor) {
+                floor = floor.down();
+            }
+            let Some(block) = seen.get(&floor).and_then(Option::as_ref) else {
+                continue;
+            };
+            if block.is_air() {
+                // From a high ridge even the deepest ray can end in air.
+                // Try one additional elevation near sea level, on the
+                // original coarse ray only (at most 80 more samples).
+                if (82..=89).contains(&f.y) {
+                    candidates.push(BlockPos::new(anchor.x, 63, anchor.z));
+                }
+                continue;
+            }
+            for x in [-2, 0, 2] {
+                for z in [-2, 0, 2] {
+                    if (x != 0 || z != 0) && open(anchor.offset(x, 0, z)) {
+                        candidates.push(floor.offset(x, 0, z));
+                    }
+                }
+            }
+        }
+    }
+    drop(seen);
+    candidates.sort_unstable_by_key(|p| p.dist_sqr(f));
+    let cap = (w.seen.borrow().len() + 640).min(LIMIT - 4000);
+    let mut seeds = Vec::new();
+    for p in candidates {
+        if w.seen.borrow().len() >= cap {
+            break;
+        }
+        if source(w, p, false) {
+            seeds.push(p);
+        }
+    }
+    seeds
+}
+
 fn survey(
     s: &Snapshot,
     world: &dyn BlockView,
@@ -643,6 +702,9 @@ fn survey(
             }
         }
         nearby.sort_by_key(|p| p.dist_sqr(f));
+    }
+    if !water && nearby.is_empty() && w.seen.borrow().len() < LIMIT - 4000 {
+        nearby = valley_infill(s, w);
     }
     if let Some(route) = route(s, w, purpose, nearby, failed, &mut compact_probes) {
         return (route.0 != s.feet()).then_some(route);
@@ -1343,6 +1405,60 @@ mod tests {
         assert_eq!(dry_route(&s, &sim.world, bank), Some(bank));
         s.pos = bank.bottom_center();
         assert!(hint(&s, &sim.world).is_some());
+    }
+
+    #[test]
+    fn offset_valley_lake_requires_an_open_ray_and_reachable_bank() {
+        let mut sim = prep();
+        sim.pos.y = 76.;
+        for x in 0..12 {
+            for y in 64..76 - x {
+                for z in -2..=2 {
+                    sim.world.set(BlockPos::new(x, y, z), "stone");
+                }
+            }
+        }
+        // No multiple of six in either interval. The original valley
+        // pass sees ordinary stone beside the entire five-wide lake.
+        for x in 19..=23 {
+            for z in 1..=5 {
+                sim.world.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        let s = sim.snapshot();
+        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::default() };
+        assert!(leads(&s, &world, false).is_empty());
+        let inner = world.seen.borrow().len();
+        let seeds = valley_infill(&s, &world);
+        assert!(seeds.iter().any(|&p| visible(&s, &world, p)));
+        assert!(world.seen.borrow().len() <= inner + 640);
+        let bank = approach_bank(&s, &sim.world).expect("visible offset lake");
+        assert_eq!(bank.y, 64);
+        assert_eq!(dry_route(&s, &sim.world, bank), Some(bank));
+
+        for z in -4..=6 {
+            for y in 64..=78 {
+                sim.world.set(BlockPos::new(14, y, z), "stone");
+            }
+        }
+        assert!(seeds.iter().all(|&p| !visible(&s, &sim.world, p)));
+        assert!(approach_bank(&s, &sim.world).is_none());
+    }
+
+    #[test]
+    fn high_ridge_infill_reserves_horizon_and_rejects_cliffs() {
+        let mut sim = prep();
+        sim.pos.y = 85.;
+        sim.world.set(BlockPos::new(0, 84, 0), "stone");
+        pond(&mut sim.world, (1, 0), 24, "lava");
+        let s = sim.snapshot();
+        let world = Survey { world: &sim.world, limit: LIMIT, seen: RefCell::default() };
+        assert!(leads(&s, &world, false).is_empty());
+        let inner = world.seen.borrow().len();
+        let seeds = valley_infill(&s, &world);
+        assert!(seeds.contains(&BlockPos::new(24, 63, 0)));
+        assert!(world.seen.borrow().len() <= (inner + 80).min(LIMIT - 4000));
+        assert!(approach_bank(&s, &sim.world).is_none());
     }
 
     #[test]
