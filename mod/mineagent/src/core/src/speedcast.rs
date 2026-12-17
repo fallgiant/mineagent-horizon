@@ -258,6 +258,12 @@ fn choose_for(s: &Snapshot, w: &dyn BlockView, allow_break: bool) -> Option<Site
     choose_bank(s, w, allow_break)
 }
 
+// A stack of empty buckets needs one extra slot for the first fill.
+// This is only a supply check. A real cast still requires a bank preview.
+pub(crate) fn compact_before_fill(s: &Snapshot) -> bool {
+    s.count("water_bucket") == 0 && edge::kit(s, true).is_some()
+}
+
 // An empty bucket pair may be one water pickup away from a runnable bank.
 // Only preview the terrain here. Execution still requires a real water
 // bucket and a second complete inspection in choose_for.

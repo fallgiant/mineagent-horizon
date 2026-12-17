@@ -2515,9 +2515,9 @@ impl<'a> Survey<'a> {
             // pool on their original fallback instead of circling them.
             if searching && self.dig && s.feet().y >= 48
                 && self.near("lava").is_none()
-                && crate::speedcast::Speedcast::compact_stock(s)
+                && (crate::speedcast::Speedcast::compact_stock(s) || crate::speedcast::compact_before_fill(s))
             {
-                return Some(Self::lake_scout(true));
+                return Some(Self::lake_scout(water));
             }
         }
         None
@@ -3857,6 +3857,51 @@ mod tests {
         w.set(s.feet().offset(1, 0, 0), "stone");
         w.set(s.feet().offset(1, -1, 0), "dirt");
         assert_eq!(check(&s, &w, true).unwrap().s("tool"), Some("baritone.mine"));
+    }
+
+    #[test]
+    fn compact_survey_seeks_water_first_on_soil_and_switches_after_real_fill() {
+        let mut s = snapshot(&[("stone_pickaxe", 1), ("bucket", 2), ("cobblestone", 14), ("flint_and_steel", 1)]);
+        s.integrated = true;
+        let mut w = GridWorld::flat();
+        w.ground = 48;
+        for x in -2..=20 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "dirt");
+            }
+        }
+        for x in 18..=20 {
+            for z in -1..=1 {
+                w.set(BlockPos::new(x, 63, z), "water");
+            }
+        }
+        let check = |s: &Snapshot| {
+            let mut survey = Survey::new(s, &w);
+            survey.pinned = true;
+            survey.dig = true;
+            survey.speedcast = true;
+            survey.can_cast = true;
+            survey.survey_lakes = true;
+            survey.direct_frame()
+        };
+        // The two stacked empties split into separate slots on the first fill.
+        for slot in 4..34 {
+            s.inventory[slot] = Some(Item::new("stick", 1));
+        }
+        assert!(check(&s).is_none(), "two free slots cannot cover both fill and cast");
+        s.inventory[33] = None;
+        let water = check(&s).unwrap();
+        assert_eq!(water.b("seekLake"), Some(true));
+        assert_eq!(water.get("lookFor"), Some(&Json::from(vec!["water"])));
+        s.pos = BlockPos::new(16, 64, 0).bottom_center();
+        assert_eq!(check(&s).unwrap().s("operation"), Some("fill_bucket"));
+        s.inventory[1] = Some(Item::new("bucket", 1));
+        s.inventory[33] = Some(Item::new("water_bucket", 1));
+        let lava = check(&s).unwrap();
+        assert_eq!(lava.b("seekLake"), Some(true));
+        assert_eq!(lava.get("lookFor"), Some(&Json::from(vec!["lava"])));
+        s.inventory[34] = Some(Item::new("stick", 1));
+        assert!(check(&s).is_none(), "one free slot cannot cover the cast");
     }
 
     #[test]
