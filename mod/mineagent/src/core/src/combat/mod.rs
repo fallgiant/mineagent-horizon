@@ -814,10 +814,15 @@ impl Combat {
         // visible melee equipment, close at full speed before the first
         // exchange too. Keep guarding unknown hands and pending impacts.
         let melee = target.main_hand.as_deref().is_some_and(|id| id.ends_with("_axe") || id.ends_with("_sword"));
-        let approach = target.is_player && melee && !withdraw && distance > reach + 1.2
+        let approach = (target.is_player && melee || intercept) && !withdraw && distance > reach + 1.2
             && impact.is_none_or(|at| s.tick > at.saturating_add(1));
-        let winding_up = poised && held.ends_with("_sword") && s.attack_strength >= 0.8
-            && self.last_swing_tick.is_some() && impact.is_none_or(|at| s.tick > at.saturating_add(1));
+        // The first observation of an already charged axe still owes the
+        // cadence tracker a tick. Don't start a three-tick shield cycle
+        // just before contact. Cover the long part of the recharge.
+        let winding_up = poised && impact.is_none_or(|at| s.tick > at.saturating_add(1))
+            && (held.ends_with("_sword") && s.attack_strength >= 0.8 && self.last_swing_tick.is_some()
+                || intercept && s.attack_strength >= 0.93
+                    && self.last_swing_tick.is_none_or(|t| s.tick.saturating_sub(t) >= 3));
         let guard_now = !dragon && !meal && shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
             ShieldAction::ReleaseAndAttack | ShieldAction::Attack => {

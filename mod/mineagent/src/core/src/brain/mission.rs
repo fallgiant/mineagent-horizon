@@ -1095,6 +1095,42 @@ mod tests {
     }
 
     #[test]
+    fn shielded_iron_scout_beats_the_stalled_retreat_to_first_contact() {
+        for (weapon, full) in [("stone_axe", false), ("iron_sword", true)] {
+            let (mut b, mut sim) = waiting_mission();
+            sim.give(0, weapon, 1);
+            sim.give(38, "iron_chestplate", 1);
+            sim.give(40, "shield", 1);
+            if full {
+                sim.give(36, "iron_boots", 1);
+                sim.give(37, "iron_leggings", 1);
+                sim.give(39, "iron_helmet", 1);
+            }
+            sim.tick = 40;
+            let mut s = sim.snapshot();
+            s.attack_strength = 1.;
+            s.entities[0].pos.x = 5.;
+            // Even if the planner's safety wait expired, close the gap
+            // at ordinary speed rather than raising a shield out of range.
+            b.mission.as_mut().unwrap().safety_since = Some(0);
+            let advance = b.tick(&s, &sim.world);
+            assert!(advance.forward > 0. && !advance.use_hold && !advance.jump);
+            assert!(!b.mission.as_ref().unwrap().escape.active());
+            s.tick += 1;
+            s.millis += 50;
+            s.entities[0].pos.x = 3.5;
+            let hit = b.tick(&s, &sim.world);
+            assert!(hit.attack_click && !hit.use_hold && !hit.jump && !hit.moving());
+            assert!(b.combat.order.is_none());
+            s.tick += 4;
+            s.millis += 200;
+            s.attack_strength = 0.2;
+            let guard = b.tick(&s, &sim.world);
+            assert!(guard.use_hold && !guard.attack_click);
+        }
+    }
+
+    #[test]
     fn single_persistent_pocket_threat_releases_the_wait_without_a_fight() {
         let (mut b, mut sim) = waiting_mission();
         // A narrow dry mine, with a protected wall between the mob and us.
