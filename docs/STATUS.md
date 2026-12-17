@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The reference is the December 15 fleet bridge with SHA-256 `ef0e9f4296d986a369d4a38588bd7550b93840ea9dbd46f924f2dff1ecab8ff8`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-81a24bf242b6` with bridge SHA-256 `38dbc8b2be681bb4f1363966bfae754e75179833c76d3001aabff2c07057936b`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -29,6 +29,10 @@ A survival replay started inside the unlit frame from a failed underground trial
 | [90°](results/7ec3f5b-74ce0e256791/portal_recovery2.jsonl) | 66 | 167 |
 | [180°](results/7ec3f5b-74ce0e256791/portal_recovery3.jsonl) | 64 | 169 |
 | [270°](results/7ec3f5b-74ce0e256791/portal_recovery4.jsonl) | 64 | 165 |
+
+The [rooted tree](results/dec17/canopy1.jsonl) test on `8ff42800830e` took 106 ticks and two log cuts. On `81a24bf242b6`, the bot landed in 31 ticks on the [open side](results/dec17/canopy3.jsonl) and 28 ticks on a [safer side when a pit blocked the runout](results/dec17/canopy2.jsonl). All three landings retained 20 health.
+
+In the [furnace ambush](results/dec17/workshop_ambush3.jsonl) on `81a24bf242b6`, the bot closed its lit furnace with an approaching zombie 4.48 blocks away. It hit the zombie 13 ticks later with no damage taken. The trial ends after that hit and does not test finishing the fight or recovering the furnace.
 
 ## Running the installed build
 
