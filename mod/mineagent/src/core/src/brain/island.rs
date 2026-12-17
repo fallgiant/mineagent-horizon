@@ -1,4 +1,4 @@
-//! Empty-handed ocean departure after repeated fruitless coastal surveys.
+//! Empty-handed ocean departure and short supply crossings to observed banks.
 //! A prefix with no visible bank is a probe, never a promised landing.
 //! Every outward edge has a dry or open-water reverse and a finite budget.
 use super::{BlockPos, BlockView, Controls, Json, Snapshot, shore};
@@ -204,13 +204,7 @@ impl Island {
             .with("bankVisible", self.landed)
     }
 
-    pub(super) fn start(
-        &mut self,
-        s: &Snapshot,
-        w: &dyn BlockView,
-        stage: &Json,
-        past: &VecDeque<(BlockPos, u64)>,
-    ) -> Option<BlockPos> {
+    fn ready(&self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<()> {
         if stage.s("goal") != Some("credits")
             || stage.b("freshWorld") != Some(true)
             || stage.b("explore") == Some(false)
@@ -227,7 +221,6 @@ impl Island {
             || !(62..=66).contains(&s.feet().y)
             || self.failed.len() >= TRIPS
             || s.tick < self.next
-            || s.inventory.iter().flatten().any(|it| it.count > 0)
             || s.entities.iter().any(|e| {
                 e.alive
                     && (e.short_kind().ends_with("_boat") || e.short_kind().ends_with("_raft"))
@@ -238,6 +231,106 @@ impl Island {
         {
             return None;
         }
+        Some(())
+    }
+
+    // A supplied survey can be trapped on a spit too small to establish
+    // long-range history. Never launch an open-water probe with this kit.
+    // Follow at most four dry steps along the spit to a perpendicular lane.
+    pub(super) fn supply_exit(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+    ) -> Option<BlockPos> {
+        if !s.inventory.iter().flatten().any(|item| item.count > 0) {
+            return None;
+        }
+        self.ready(s, w, stage)?;
+        let f = s.feet();
+        self.next = s.tick + 40;
+        let mut best: Option<Ray> = None;
+        for heading in [0, 2, 4, 6] {
+            let (x, z) = HEADINGS[heading];
+            for sign in [-1, 1] {
+                let mut approach = Vec::new();
+                let mut at = f;
+                for n in 0..=4 {
+                    if n > 0 {
+                        at = at.offset(-sign * z, 0, sign * x);
+                        if !shore::landing(s, w, at) || unsafe_near(s, at) {
+                            break;
+                        }
+                        approach.push(at);
+                    } else if sign == 1 {
+                        continue;
+                    }
+                    // Require water on both sides of the narrow strip.
+                    if !(1..=2).any(|d| water(w, at.offset(-d * x, 0, -d * z))) {
+                        continue;
+                    }
+                    let lip = at.offset(x, 0, z);
+                    let mut path = approach.clone();
+                    if shore::landing(s, w, lip) && !unsafe_near(s, lip) {
+                        path.push(lip);
+                    }
+                    let start = path.last().copied().unwrap_or(f);
+                    for i in 1..=17 {
+                        let q = start.offset(i * x, 0, i * z);
+                        if unsafe_near(s, q) {
+                            break;
+                        }
+                        if water(w, q) {
+                            path.push(q);
+                            continue;
+                        }
+                        // Three connected dry treads with an exposed soil
+                        // landing, never a lone gravel pillar or the old spit.
+                        if i >= 4
+                            && self.failed.iter().all(|&(p, _)| q.dist_sqr(p) >= 25)
+                            && w.block(q.down()).is_some_and(|b| {
+                                matches!(
+                                    b.id.as_str(),
+                                    "grass_block" | "dirt" | "podzol" | "moss_block"
+                                )
+                            })
+                            && (0..3).all(|d| {
+                                let p = q.offset(x * d, 0, z * d);
+                                shore::landing(s, w, p) && !unsafe_near(s, p)
+                            })
+                        {
+                            path.push(q);
+                            let score = -(path.len() as i32 + i);
+                            if best.as_ref().is_none_or(|r| score > r.score) {
+                                best = Some(Ray {
+                                    path,
+                                    dry: true,
+                                    score,
+                                    heading,
+                                });
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let target = self.depart(s, best?)?;
+        self.status = "supply_crossing";
+        Some(target)
+    }
+
+    pub(super) fn start(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        past: &VecDeque<(BlockPos, u64)>,
+    ) -> Option<BlockPos> {
+        if s.inventory.iter().flatten().any(|it| it.count > 0) {
+            return None;
+        }
+        self.ready(s, w, stage)?;
         let mut history = Vec::new();
         for &(p, tick) in past.iter().rev().take(16) {
             if s.tick.checked_sub(tick).is_some_and(|n| n < 600)
@@ -279,7 +372,11 @@ impl Island {
                 best = Some(r);
             }
         }
-        let r = best?;
+        self.depart(s, best?)
+    }
+
+    fn depart(&mut self, s: &Snapshot, r: Ray) -> Option<BlockPos> {
+        let f = s.feet();
         self.failed.push((f, r.heading));
         self.heading = r.heading;
         self.route = vec![f];
@@ -382,7 +479,8 @@ impl Island {
             }
         }
         let next = *self.route.get(self.index + 1).unwrap_or(&from);
-        if !edge(s, w, from, next)
+        if (self.status == "supply_crossing" && (!shore::landing(s, w, end) || unsafe_near(s, end)))
+            || !edge(s, w, from, next)
             || (next == *self.route.last()? && self.landed && !shore::landing(s, w, next))
         {
             if !self.turn(s, "blocked") {
@@ -448,6 +546,73 @@ mod tests {
         s.in_water = true;
         s.on_ground = false;
         s.pos = pos.bottom_center().add(Vec3::new(0., -0.85, 0.));
+    }
+
+    #[test]
+    fn equipped_survey_turns_on_a_spit_and_crosses_only_to_confirmed_turf() {
+        for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let (mut s, _, stage, _) = coast(0, 0);
+            let mut w = GridWorld::flat();
+            s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+            s.inventory[1] = Some(Item::new("lava_bucket", 1));
+            let f = s.feet();
+            let p = |i, j| f.offset(i * x + j * z, 0, i * z - j * x);
+            // Rotated narrow island. Walk four along the spine before a
+            // five-source gap and a grassy bank with stable onward footing.
+            for i in -2..=10 {
+                for j in -1..=6 {
+                    let floor = match (i, j) {
+                        (0, 0..=2) | (-2..=-1, 0) | (7..=9, 4..=6) => "grass_block",
+                        (0, 3..=6) | (1, 3..=5) => "sand",
+                        _ => "water",
+                    };
+                    w.set(p(i, j).down(), floor);
+                    w.set(
+                        p(i, j).down().down(),
+                        if floor == "sand" { "sand" } else { "dirt" },
+                    );
+                }
+            }
+            for i in 3..=5 {
+                w.set(p(i, 4).down().down(), "water");
+            }
+            let end = p(7, 4);
+            for (cell, id) in [
+                (p(4, 4).down(), "water[level=4]"),
+                (p(4, 4).down().down(), "magma_block"),
+                (p(4, 4).up(), "stone"),
+                (p(9, 4).down(), "water"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(cell, id);
+                assert!(
+                    Island::default().supply_exit(&s, &bad, &stage).is_none(),
+                    "{id}"
+                );
+            }
+            assert!(
+                Island::default()
+                    .supply_exit(&s, &w, &stage.clone().with("allowWater", false))
+                    .is_none()
+            );
+            let mut pilot = Island::default();
+            assert_eq!(pilot.supply_exit(&s, &w, &stage), Some(end));
+            assert!(pilot.landed && pilot.route.len() == 12);
+            for &q in &pilot.route.clone()[1..11] {
+                if water(&w, q) {
+                    swim_to(&mut s, q);
+                } else {
+                    s.pos = q.bottom_center();
+                    s.tick += 5;
+                }
+                let input = pilot.tick(&s, &w).unwrap();
+                assert!(input.forward > 0. && !input.use_click && !input.attack_click);
+            }
+            w.set(end.down(), "water");
+            assert!(pilot.tick(&s, &w).is_some());
+            assert!(pilot.returning);
+            assert_eq!(pilot.route.last(), Some(&f));
+        }
     }
 
     #[test]

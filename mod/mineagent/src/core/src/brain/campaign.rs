@@ -481,7 +481,7 @@ impl Campaign {
     fn charge_lake_leg(&mut self, s: &Snapshot, stage: &Json, lava: bool, strategy: &str, goal: &Goal) -> bool {
         if self.lake_recovery.charged
             || !matches!(strategy, "surface_forage" | "approach_bank" | "approach_gravel"
-                | "survey_gravel_valley" | "leave_sand_shelf" | "leave_bank_pocket")
+                | "survey_gravel_valley" | "leave_sand_shelf" | "leave_bank_pocket" | "island_departure")
         {
             return true;
         }
@@ -553,6 +553,25 @@ impl Campaign {
                 dim == &s.dimension && mouth.y > feet.y && within_mine(feet, *mouth))
             && (2..=7).all(|y| w.block(feet.offset(0,y,0)).is_some_and(|b|
                 (b.is_air() || b.id.ends_with("_leaves")) && b.fluid == crate::blocks::Fluid::None))
+    }
+
+    fn survey_crossing(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json, lake: bool) -> bool {
+        if self.ocean_target(s).is_some() || !(62..=66).contains(&s.feet().y)
+            || self.stair_exit.as_ref().is_some_and(|(dim, p)| *dim == s.dimension && p.y > s.feet().y)
+            || buried(w, s.feet())
+        {
+            return false;
+        }
+        let Some(to) = self.island.supply_exit(s, w, stage) else { return false };
+        if lake {
+            self.charge_lake_leg(s, stage, true, "island_departure", &Goal::Block(to));
+        }
+        self.remember_surface(s.feet(), s.tick);
+        self.phase = "island_departure";
+        self.last.set("strategy", self.phase);
+        self.last.set("destination", to.arr());
+        self.next = s.millis;
+        true
     }
 
     fn remember_surface(&mut self, p: BlockPos, tick: u64) {
@@ -4102,6 +4121,8 @@ impl Brain {
                     goal = Goal::Block(moves.last().unwrap().to);
                     surface_walk = Some(moves);
                     c.last.set("lakeDetour",true);
+                } else if c.survey_crossing(s, w, stage, true) {
+                    return;
                 } else {
                     // Fall back to conventional progression without charging
                     // another loop or renewing the default surface allowance.
@@ -4194,6 +4215,10 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
+            } else if safe_iron_scout && c.stationary_surveys >= 2
+                && c.survey_crossing(s, w, stage, false)
+            {
+                return;
             } else {
                 c.search_origin = Some(origin);
                 c.last.set("strategy", "no_dry_survey_route");
@@ -6922,6 +6947,33 @@ mod tests {
             let first=&b.nav.moves[0];
             w.set(first.to.down(),"water");
             assert!(return_path::surface_step(&s,&w,first.from,first.to,first.kind).is_none());
+        }
+    }
+
+    #[test]
+    fn supply_crossing_charges_only_a_lake_search_and_never_renews_its_budget() {
+        for lake in [false, true] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+            let f = s.feet();
+            for x in [-1, 1, 2, 3, 4, 5, 6] {
+                w.set(f.offset(x, -1, 0), "water");
+            }
+            for x in 7..=9 {
+                w.set(f.offset(x, -1, 0), "grass_block");
+            }
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            c.lake_legs = 13;
+            assert!(c.survey_crossing(&s, &w, &stage, lake));
+            assert_eq!(c.phase, "island_departure");
+            assert_eq!(c.lake_legs, if lake { 14 } else { 13 });
+            assert_eq!(c.island.report().b("bankVisible"), Some(true));
+            assert!(!c.survey_crossing(&s, &w, &stage, lake));
+            assert_eq!(c.lake_legs, if lake { 14 } else { 13 });
         }
     }
 
