@@ -467,6 +467,13 @@ def guard(name, epoch):
         time.sleep(.1)
 
 
+def campaign_attempts(seconds):
+    # A successful boss fight alone can need hundreds of short handoffs.
+    # Allow one replan per two seconds on long trials. Stage-specific limits,
+    # progress checks and the external wall-clock deadline remain independent.
+    return min(10_000, max(2048, int(seconds) // 2))
+
+
 def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=False, resume=None):
     if lab_game_dir is None:
         check(INSTANCE in LABS, f"Refusing non-lab instance {INSTANCE}")
@@ -548,6 +555,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                        name, INSTANCE, epoch, START, control)
     try:
         receipt = native("agent.campaign_start", goal="credits", freshWorld=True, discardSurplus=True,
+               maxAttempts=campaign_attempts(seconds),
                autoShelter=True, autoRespawn=recovery and remaining > 0,
                portalCamp=bool(lab_game_dir is not None and resume is None and recovery and remaining > 0),
                maxRespawns=max(remaining, 1), fastStart=fast_start, **search)

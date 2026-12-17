@@ -3,6 +3,13 @@ import unittest
 import credits
 
 
+class CampaignBudget(unittest.TestCase):
+    def test_long_trials_allow_time_for_short_endgame_handoffs(self):
+        self.assertEqual(credits.campaign_attempts(190), 2048)
+        self.assertEqual(credits.campaign_attempts(14400), 7200)
+        self.assertEqual(credits.campaign_attempts(21600), 10000)
+
+
 class RetreatEvidence(unittest.TestCase):
     def test_distant_shooters_are_separate_and_bounded(self):
         observed = dict(entities=[dict(type="minecraft:skeleton", distance=d, hostile=True,
