@@ -3126,8 +3126,23 @@ impl Brain {
             && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
         {
             c.remember_surface(origin, s.tick);
-            if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
-                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }) {
+            let wood_only = fresh_scout && stage.b("explore") != Some(false)
+                && ids.iter().any(|id| id.ends_with("_log"))
+                && ids.iter().all(|id| id.ends_with("_log") || id.ends_with("_stem"));
+            let downhill = wood_only && strategy == "change_bearing"
+                && highland_timber(w, origin, &c.surface_surveys);
+            if wood_only && strategy == "change_bearing" && c.stationary_surveys >= 1
+                && let Some(moves) = forage_exit::wood_route(s, w, span, &c.surface_surveys)
+                && let Some(last) = moves.last()
+            {
+                // Retry a verified short exit before repeating the same long
+                // searches or attempting to dig out of a surface depression.
+                goal = Goal::Block(last.to);
+                c.remember_surface(last.to, s.tick);
+                surface_walk = Some(moves);
+                strategy = "leave_timber_pocket";
+            } else if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
+                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }, downhill) {
                 let end = moves.last().unwrap().to;
                 goal = Goal::Block(end);
                 surface_walk = Some(moves);
@@ -3794,13 +3809,23 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
     best.map(|(_,m)| m)
 }
 
+// Bare bands of rock frequently divide snowfields. Carry the downhill
+// preference across those handoffs only while a nearby survey still
+// observes a frozen surface, never through a mine or a distant excursion.
+fn highland_timber(w: &dyn BlockView, origin: BlockPos, recent: &VecDeque<(BlockPos, u64)>) -> bool {
+    let frozen = |p: BlockPos| [p, p.down()].into_iter().any(|q| w.block(q)
+        .is_some_and(|b| matches!(b.id.as_str(), "snow" | "snow_block" | "ice" | "packed_ice" | "blue_ice")));
+    origin.y >= 96 && !buried(w, origin) && (frozen(origin)
+        || recent.iter().rev().any(|&(p, _)| p != origin && p.dist_sqr(origin) <= 24*24 && frozen(p)))
+}
+
 // Resolve exact dry stances, never a partial path into another layer.
 // Bound the attempts independently of stride. A blocked bearing can still
 // advance along a short shoulder. Falling back to a new bearing must never
 // silently grant edit permissions or cross a hostile pocket.
 fn survey_walk(
     s: &Snapshot, w: &dyn BlockView, preferred: &Goal, bearing: f64, span: f64,
-    recent: &VecDeque<(BlockPos, u64)>, jump_depth: i32,
+    recent: &VecDeque<(BlockPos, u64)>, jump_depth: i32, downhill: bool,
 ) -> Option<(Vec<crate::path::Move>, bool)> {
     if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
     let start = s.feet();
@@ -3821,12 +3846,16 @@ fn survey_walk(
                 && e.pos.distance_sqr(m.to.center()) < 36.))
         { return None; }
         if let Some(stop) = path.moves.iter().position(|m| m.to.y < start.y - 3) {
-            // A complete, open hillside route to an actual trunk can be
-            // walked in stages. Never follow a deep XZ match into a mine.
-            let Goal::GetTo(tree) = goal else { return None; };
-            if stop == 0 || !w.block(*tree).is_some_and(|b| b.id.ends_with("_log") || b.id.ends_with("_stem"))
-                || path.moves.iter().any(|m| buried(w, m.to))
-                || path.moves[stop - 1].to.dist_sqr(*tree) >= start.dist_sqr(*tree)
+            // Walk a proven open downhill route in stages. Only the
+            // first three blocks of elevation loss may be committed.
+            let toward = match goal {
+                Goal::GetTo(tree) if w.block(*tree).is_some_and(|b|
+                    b.id.ends_with("_log") || b.id.ends_with("_stem")) => *tree,
+                Goal::Block(p) if downhill && p.y < start.y => *p,
+                _ => return None,
+            };
+            if stop == 0 || path.moves.iter().any(|m| buried(w, m.to))
+                || path.moves[stop - 1].to.dist_sqr(toward) >= start.dist_sqr(toward)
             { return None; }
             path.moves.truncate(stop);
         }
@@ -3835,12 +3864,13 @@ fn survey_walk(
     if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred, jump_depth) {
         return Some((moves, true));
     }
-    for radius in [span.min(24.), (span / 2.).clamp(4., 12.), 3.] {
+    let mut ranked = Vec::new();
+    for (ring, radius) in [span.min(24.), (span / 2.).clamp(4., 12.), 3.].into_iter().enumerate() {
         let mut candidates = Vec::new();
         for turn in [0., 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, std::f64::consts::PI] {
             let (sin, cos) = (bearing + turn).sin_cos();
             let q = start.offset((cos * radius).round() as i32, 0, (sin * radius).round() as i32);
-            if let Some(p) = (-3..=5).rev().map(|y| q.offset(0, y, 0))
+            if let Some(p) = (if downhill { -7 } else { -3 }..=5).rev().map(|y| q.offset(0, y, 0))
                 .find(|&p| crate::forage::safe(w, p) && !buried(w, p))
             {
                 // Reject the old endpoint even when a newly rounded bearing
@@ -3848,14 +3878,33 @@ fn survey_walk(
                 // so a short shoulder remains available on steep ground.
                 let clearance = recent.iter().filter(|(q, _)| q.dist_sqr(start) > 4)
                     .map(|(q, _)| q.dist_sqr(p)).min().unwrap_or(144).min(144);
-                if clearance > 16 { candidates.push((std::cmp::Reverse(clearance), p)); }
+                if clearance > 16 {
+                    let dy = if downhill { p.y - start.y } else { 0 };
+                    candidates.push(((dy.signum(), ring, dy, std::cmp::Reverse(clearance)), p));
+                }
             }
         }
-        // Keep the original bearing as the tie breaker and the same path budget.
+        // Compare lower shoulders across rings before following a long
+        // uphill bearing. Keep three attempts per ring, preserving ties.
         candidates.sort_by_key(|entry| entry.0);
-        for (_, p) in candidates.into_iter().take(3) {
-            if let Some(moves) = route(&Goal::Block(p), 0) { return Some((moves, false)); }
+        if downhill {
+            // A cliff can dominate every low sample. Reserve one of the
+            // three attempts for a contour or rising route in that case.
+            if candidates.get(2).is_some_and(|(_, p)| p.y < start.y)
+                && let Some(other) = candidates.iter().position(|(_, p)| p.y >= start.y)
+            {
+                candidates.swap(2, other);
+            }
+            ranked.extend(candidates.into_iter().take(3));
+        } else {
+            for (_, p) in candidates.into_iter().take(3) {
+                if let Some(moves) = route(&Goal::Block(p), 0) { return Some((moves, false)); }
+            }
         }
+    }
+    ranked.sort_by_key(|entry| entry.0);
+    for (_, p) in ranked {
+        if let Some(moves) = route(&Goal::Block(p), 0) { return Some((moves, false)); }
     }
     None
 }
@@ -7843,6 +7892,79 @@ mod tests {
     }
 
     #[test]
+    fn empty_wood_scout_descends_frozen_slopes_across_stone_handoffs() {
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 136.;
+            let origin = s.feet();
+            w.ground = 124;
+            for f in -18i32..=34 {
+                let y = -f.div_euclid(3);
+                for side in -18..=18 {
+                    let at = origin.offset(dx*f-dz*side, y, dz*f+dx*side);
+                    for h in w.ground..at.y {
+                        w.set(BlockPos::new(at.x, h, at.z), "stone");
+                    }
+                    if f <= 4 {
+                        w.set(at.down(), if dx == 0 { "snow_block" } else { "packed_ice" });
+                        if dx == 0 { w.set(at, "snow[layers=1]"); }
+                    }
+                }
+            }
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let hint = Json::obj().with("kind","scout")
+                .with("lookFor",vec!["oak_log","spruce_log","warped_stem"]);
+            for leg in 0..2 {
+                let here = s.feet();
+                if leg == 1 {
+                    assert!(w.block(here.down()).is_some_and(|v| v.id=="stone"));
+                    assert!(!highland_timber(&w, here, &VecDeque::new()));
+                    assert!(highland_timber(&w, here, &c.surface_surveys));
+                }
+                b.scout(&mut c, &s, &w, &stage, &hint);
+                assert_eq!(c.last.s("strategy"),Some("change_bearing"),"{}",c.last);
+                let end = b.nav.moves.last().unwrap().to;
+                assert!(end.y < here.y && end.y >= here.y-3, "{here:?} -> {end:?}");
+                assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+                assert!(b.nav.moves.iter().all(|m| m.to.y >= m.from.y-1
+                    && m.to.y>=here.y-3 && m.place.is_none() && m.breaks.is_empty()));
+                s.pos = end.bottom_center();
+                s.tick += 80;
+                b.nav.stop();
+                b.nav_task = None;
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_wood_survey_prefers_lower_nearby_steps_but_never_a_cliff() {
+        let (_, mut s, mut w) = fixture();
+        s.pos.y = 145.;
+        let start = s.feet();
+        w.ground = start.y;
+        w.set(start.down(), "packed_ice");
+        // The far ring is level or inaccessible. A short western
+        // shelf is reachable until the unsupported four-block lip.
+        for x in -22..=-2 {
+            for z in -18..=18 {
+                let depth = if x < -9 { 5 } else { 1 };
+                for n in 1..=depth { w.set(start.offset(x,-n,z), "air"); }
+            }
+        }
+        let preferred = Goal::Xz { x:start.x+16, z:start.z };
+        let survey = |downhill| survey_walk(&s,&w,&preferred,0.,16.,
+            &VecDeque::new(),0,downhill).unwrap().0;
+        assert_eq!(survey(false).last().unwrap().to, start.offset(16,0,0));
+        let path = survey(true);
+        assert_eq!(path.last().unwrap().to.y, start.y-1);
+        assert!(path.iter().all(|m| m.to.x>=start.x-9 && m.to.y>=m.from.y-1));
+    }
+
+    #[test]
     fn dry_survey_can_leave_sandstone_across_supported_dunes_only() {
         let (_, s, mut w) = fixture();
         let start = s.feet();
@@ -7859,14 +7981,14 @@ mod tests {
             }
         }
         let goal = Goal::Block(start.offset(4, 0, 0));
-        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0).unwrap();
+        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false).unwrap();
         assert!(preferred && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
         for x in -1..=1 {
             for z in -1..=1 {
                 if x != 0 || z != 0 { w.set(start.offset(x, -3, z), "water"); }
             }
         }
-        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0).is_none());
+        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0, false).is_none());
     }
 
     #[test]
@@ -7887,7 +8009,7 @@ mod tests {
         // landing is a block or two away from the rounded radial sample.
         for offset in [0, 2] {
             let (moves, preferred) = survey_walk(&s, &w, &Goal::Xz { x: first.x, z: first.z },
-                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys, 0).unwrap();
+                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys, 0, false).unwrap();
             assert!(!preferred);
             assert!(moves.last().unwrap().to.dist_sqr(first) >= 100);
             assert!(moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
@@ -7915,7 +8037,7 @@ mod tests {
         assert!(nearest_tree(&s, &w, &["birch_log"]).is_none());
         let goal = Goal::GetTo(tree);
         for _ in 0..2 {
-            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new(), 0).unwrap();
+            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new(), 0, false).unwrap();
             assert!(preferred);
             assert!(moves.iter().all(|m| m.to.y >= s.feet().y - 3
                 && m.to.y >= m.from.y - 1 && m.breaks.is_empty() && m.place.is_none()));
