@@ -31,6 +31,8 @@ All three were stopped by the test coordinator and recorded as failures. Trial 2
 
 ## December 17 replay evidence
 
+The [hungry dune replay](results/dec17/dune-v131-hungry-1.jsonl) recovered from hunger 9 to 15 before descending and retrieved a stone pick and table in 2,671 ticks without damage. The separate [bastion bridge replay](results/dec17/bastion_checkpoint7.jsonl) completed the crossing and four verified pickups in 36.77 seconds, including the previously missed potion. Both used `83e04889a35b`. No pearls dropped.
+
 The [linked portal replay](results/dec17/portal_barter9.jsonl) on `83e04889a35b` ran three supplied starts without ingots or nuggets. After crossing and mining, the west and east traders yielded leather and a fire charge in 39.86 and 41.66 seconds respectively. With no trader the agent kept its ingot. These cases check recovery of payment and loot. Neither trade produced pearls.
 
 The [healthy desert replay](results/dec17/dune-v131-healthy-1.jsonl) on `83e04889a35b` reached stone beneath four layers of sand and twelve of sandstone. Starting with a wooden pick, it made the first descent in 42 ticks and completed the stone pickaxe and table recovery in 1,566 ticks without damage.
