@@ -814,6 +814,18 @@ impl Forage {
         }))
     }
 
+    fn spent_pasture(&self, s: &Snapshot, pos: Vec3) -> bool {
+        if self.empty_ground.len() < 6 { return false; }
+        let mut first = None;
+        for &(t, p) in self.empty_ground.iter().rev() {
+            if s.tick.checked_sub(t).is_none_or(|dt| dt>=1200)
+                || p.bottom_center().distance_sqr(pos)>18.*18. { continue; }
+            let anchor = *first.get_or_insert(p);
+            if anchor.dist_sqr(p)>=64 { return true; }
+        }
+        false
+    }
+
     fn missed_food(&mut self, s: &Snapshot) {
         let at = s.feet();
         self.empty_ground.retain(|&(tick, _)| s.tick >= tick && s.tick - tick < 2400);
@@ -981,7 +993,8 @@ impl Forage {
             Self::empty_boundary(s, &self.empty_surface)
         } else { None };
         let wounded = food_search && s.health <= 6.;
-        if wounded {
+        let hungry = food_search && self.allow_kitchen && s.food <= 14;
+        if wounded || hungry {
             // Even a visible herd can be unusable from a cliff or across
             // a stream. Count the actual failed observation, not a dispatch.
             self.missed_food(s);
@@ -999,6 +1012,10 @@ impl Forage {
                         && matches!(e.short_kind(), "cow" | "pig" | "sheep")
                         && !self.empty_ground.iter().any(|&(tick, p)|
                             s.tick - tick < 1200 && p.bottom_center().distance(e.pos) <= 8.))
+                    // After several failed approaches, a visible herd on an
+                    // inaccessible bank is a poor bearing. This only filters
+                    // distant hints. A reachable local hunt always runs first.
+                    && !(hungry && !wounded && self.spent_pasture(s, e.pos))
                     // A rabbit beyond hunting range can lead us in circles
                     // across an entire dune while the wood goal is pending.
                     && !(desert && e.short_kind() == "rabbit" && e.pos.distance_sqr(s.pos) > 32. * 32.)
@@ -1013,11 +1030,11 @@ impl Forage {
             .find(|e| line_of_sight(w, s.eye(), e.eye()))
             .map(|e| e.pos);
         let remembered = if self.allow_kitchen && food_search && herd.is_none() {
-            self.herd.recall(s)
+            self.herd.recall(s).filter(|&p| !hungry || !self.spent_pasture(s, p))
         } else { None };
         let herd = herd.or(remembered);
         let boundary = if herd.is_none() && !desert && food_search {
-            if !wounded { self.missed_food(s); }
+            if !wounded && !hungry { self.missed_food(s); }
             Self::empty_boundary(s, &self.empty_ground)
         } else {
             wood_edge.or(surface_edge)
@@ -3039,6 +3056,37 @@ mod tests {
             let mut f = empty_clearing(&mut s, &w, dx, dz);
             let p = f.frontier(&s, &w, 0, 16., None).unwrap();
             assert!(p.x * dx + p.z * dz <= -12, "{dx} {dz} {p:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_missed_meals_stop_steering_back_to_the_same_bank() {
+        for sign in [-1,1] {
+            let (mut s,mut w)=fixture();
+            let mut f=empty_clearing(&mut s,&w,sign,0);
+            f.allow_kitchen=true;
+            s.food=12;
+            let origin=s.feet();
+            s.entities.push(entity("cow",5,6*sign));
+            let at=s.entities[0].pos;
+            assert!(!f.spent_pasture(&s,at));
+            s.tick+=100;
+            s.pos=origin.offset(10*sign,0,0).bottom_center();
+            f.missed_food(&s);
+            s.pos=origin.bottom_center();
+            s.tick+=100;
+            for z in -40..=40 {
+                for x in 2..=4 { w.set(origin.offset(x*sign,-1,z),"lava"); }
+            }
+            assert!(f.next(&s,&w).is_none());
+            assert!(f.spent_pasture(&s,at));
+            let q=f.frontier(&s,&w,0,16.,None).unwrap();
+            assert!(q.x*sign<=-12,"{q:?}");
+            w.blocks.clear();
+            s.tick+=1;
+            assert!(f.next(&s,&w).is_some());
+            s.tick+=1200;
+            assert!(!f.spent_pasture(&s,at));
         }
     }
 
