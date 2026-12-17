@@ -443,6 +443,129 @@ fn gallery_lip(s:&Snapshot,w:&dyn BlockView,from:BlockPos,to:BlockPos)->Option<M
     Some(step)
 }
 
+// A spent mine can have a low, unbroken roof over a pocket of settled
+// gravel. Walk to a verified stone riser before cutting. Never promote
+// gravel to generic mining footing, especially for a downward probe.
+fn ramp_tread(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    gravel_base(w, p) && dry_tread(s, w, p)
+}
+
+fn ramp_clearance(s: &Snapshot, w: &dyn BlockView, from: BlockPos, to: BlockPos) -> bool {
+    let cells = [from.up().up(), to, to.up()];
+    let solid = |p| {
+        w.block(p)
+            .is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+    };
+    from.x.abs_diff(to.x) + from.z.abs_diff(to.z) == 1
+        && to.y == from.y + 1
+        && solid(to.down())
+        && cells.iter().all(|&p| {
+            safe_ring(w, p)
+                && (clear(w, p)
+                    || solid(p) && w.block(p).is_some_and(|b| b.breakable() && !b.avoid_break))
+        })
+        && [from.up().up().up(), to.up().up()]
+            .into_iter()
+            .all(|p| clear(w, p) || solid(p))
+        && !super::return_path::exposed(s, &AfterStep(w, &cells), to)
+}
+
+pub(super) fn retain_ramp(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    quiet_gravel(s)
+        && !m.sprint
+        && m.place.is_none()
+        && ramp_tread(s, w, m.from)
+        && match m.kind {
+            MoveKind::Traverse => {
+                m.from.dist_sqr(m.to) == 1
+                    && m.to.y == m.from.y
+                    && m.breaks.is_empty()
+                    && ramp_tread(s, w, m.to)
+            }
+            MoveKind::Ascend => {
+                ramp_clearance(s, w, m.from, m.to)
+                    && [m.from.up().up(), m.to, m.to.up()]
+                        .into_iter()
+                        .all(|p| clear(w, p) || m.breaks.contains(&p))
+            }
+            _ => false,
+        }
+}
+
+pub(super) fn gravel_ramp(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    use std::collections::{BTreeMap, VecDeque};
+    let start = s.feet();
+    if !quiet_gravel(s)
+        || !ready(s, w)
+        || !ramp_tread(s, w, start)
+        || !s.inventory.iter().take(36).flatten().any(|it| {
+            it.short().ends_with("_pickaxe") && it.durability_left().is_some_and(|n| n >= 8)
+        })
+    {
+        return None;
+    }
+    let cost = |b: &BlockInfo| {
+        (soil_or_rock(&b.id) && stable(b) && !b.avoid_break)
+            .then(|| inventory::best_break_ticks(s, b))
+            .flatten()
+    };
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    let mut queue = VecDeque::from([(start, 0)]);
+    let mut prev = BTreeMap::<BlockPos, Move>::new();
+    for _ in 0..12 {
+        let (from, n) = queue.pop_front()?;
+        let mut moves = Vec::new();
+        ctx.neighbours(from, &mut moves);
+        if let Some(step) = moves
+            .into_iter()
+            .filter(|m| {
+                m.kind == MoveKind::Ascend && m.place.is_none() && ramp_clearance(s, w, from, m.to)
+            })
+            .min_by_key(|m| m.breaks.len())
+        {
+            if from == start {
+                return Some(vec![step]);
+            }
+            let mut path = Vec::new();
+            let mut p = from;
+            while p != start {
+                let m = prev.remove(&p)?;
+                p = m.from;
+                path.push(m);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        if n >= 3 {
+            continue;
+        }
+        for (x, z) in SIDES {
+            let to = from.offset(x, 0, z);
+            if to == start || prev.contains_key(&to) || !ramp_tread(s, w, to) {
+                continue;
+            }
+            prev.insert(
+                to,
+                Move {
+                    from,
+                    to,
+                    kind: MoveKind::Traverse,
+                    cost: cost::WALK_ONE_BLOCK,
+                    breaks: vec![],
+                    place: None,
+                    sprint: false,
+                },
+            );
+            queue.push_back((to, n + 1));
+        }
+    }
+    None
+}
+
 pub(super) fn gravel_gallery(s: &Snapshot,w: &dyn BlockView,allow_cut:bool) -> Option<Vec<Move>> {
     use std::collections::{BTreeMap, VecDeque};
     let start=s.feet();

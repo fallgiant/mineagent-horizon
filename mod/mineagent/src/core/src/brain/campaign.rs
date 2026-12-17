@@ -1193,6 +1193,9 @@ impl Brain {
                         return_path::surface_step(s,w,m.from,m.to,m.kind).is_none())
                 } else if c.last.s("strategy")==Some("rejoin_gravel_gallery") {
                     !vertical::retain_gallery(s,w,&self.nav.moves,self.nav.index)
+                } else if c.last.b("gravelRamp") == Some(true) {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        !vertical::retain_ramp(s,w,m))
                 } else if c.last.b("gravelWalk") == Some(true) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         !vertical::retain_gravel_walk(s,w,m))
@@ -3257,6 +3260,8 @@ impl Brain {
             c.revisit.remember(s, w);
         }
         let mut gravel_lift = false;
+        let continuing_ramp = c.last.b("gravelRamp")==Some(true);
+        if continuing_ramp { c.last.set("gravelRamp",false); }
         if c.last.get("duneStair").is_some() { c.last.set("duneStair",false); }
         if c.last.get("gravelWalk").is_some() { c.last.set("gravelWalk",false); }
         let ore_escape = fresh_scout && stage.s("goal") == Some("credits")
@@ -3370,6 +3375,24 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = if gravel_lift { "shaft_up" } else { "leave_stone_stair" };
             c.last.set("gravelLift", gravel_lift);
+        } else if (c.stationary_surveys>0 || continuing_ramp)
+            && (food_search || next.s("kind")==Some("scout")
+                && (seek_lake || seek_bank || surface_supply || ids.iter().any(|id|id.ends_with("_ore"))))
+            && stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && allow_break && buried(w,origin)
+            && let Some(mut moves)=vertical::gravel_ramp(s,w)
+        {
+            // A dry walk is a separate receipt. Observe the new footing
+            // and clearances before handing the executor a rising cut.
+            c.last.set("gravelRamp",true);
+            goal=Goal::Block(moves.last().unwrap().to);
+            if moves[0].kind==crate::path::MoveKind::Ascend {
+                return_step=moves.pop();
+                strategy="cut_return_step";
+            } else {
+                surface_walk=Some(moves);
+                strategy="leave_stone_stair";
+            }
         } else if stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
             && stage.b("explore")!=Some(false) && next.b("optionalTimber")==Some(true)
             && c.stationary_surveys < 2 && c.trunk_attempt != Some(origin)
@@ -8059,6 +8082,95 @@ mod tests {
             s.pos=heel;
             sim.world.set(a.offset(0,-3,0),"air");
             assert!(vertical::gravel_walk(&s,&sim.world,false).is_none());
+        }
+    }
+
+    #[test]
+    fn stalled_supply_search_walks_a_settled_pocket_before_cutting_a_riser() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            // A two-high strip of air on gravel, mined through three walls
+            // at foot level. No direct ascent, even with permission to dig.
+            let f = BlockPos::new(0, 43, 0);
+            let side = f.offset(dx, 0, dz);
+            let dip = f.offset(dz, 0, -dx);
+            let mut sim = Sim::new(GridWorld::flat(), f.bottom_center());
+            sim.give(0, "stone_pickaxe", 1);
+            for (p, depth) in [
+                (f, 3),
+                (side, 2),
+                (dip, 3),
+                (f.offset(-dx, 0, -dz), 3),
+                (f.offset(-dz, 0, dx), 2),
+            ] {
+                for k in 1..=depth {
+                    sim.world.set(p.offset(0, -k, 0), "gravel");
+                }
+                sim.world.set(p, "air");
+                sim.world.set(
+                    p.up(),
+                    if [f, side, dip].contains(&p) {
+                        "air"
+                    } else {
+                        "diorite"
+                    },
+                );
+                sim.world.set(p.up().up(), "diorite");
+            }
+            sim.world.set(dip.down(), "air");
+            sim.world.set(side.offset(dx, -1, dz), "air");
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let stage = goal("credits")
+                .with("freshWorld", true)
+                .with("allowBreak", true);
+            for next in [
+                Json::obj()
+                    .with("kind", "scout")
+                    .with("lookFor", vec!["iron_ore", "deepslate_iron_ore"]),
+                Json::obj()
+                    .with("kind", "scout")
+                    .with("lookFor", vec!["water"])
+                    .with("seekLake", true),
+                Json::obj()
+                    .with("kind", "forage")
+                    .with("lookFor", vec!["wheat", "melon"]),
+            ] {
+                let mut brain = Brain::new("qa", "session".into());
+                s.pos = f.bottom_center();
+                start(&mut brain, &s, &sim.world, stage.clone());
+                let mut c = brain.campaign.take().unwrap();
+                c.last_survey = Some(f);
+                brain.scout(&mut c, &s, &sim.world, &stage, &next);
+                assert_eq!(c.last.b("gravelRamp"), Some(true), "{}", c.last);
+                assert_eq!(brain.nav.moves.len(), 1);
+                let walk = &brain.nav.moves[0];
+                assert_eq!(walk.to, side);
+                assert!(walk.breaks.is_empty() && !brain.nav.settings.allow_break);
+                assert!(vertical::retain_ramp(&s, &sim.world, walk));
+                let mut changed = sim.world.clone();
+                changed.set(side.offset(0, -3, 0), "air");
+                assert!(!vertical::retain_ramp(&s, &changed, walk));
+                assert!(vertical::gravel_ramp(&s, &changed).is_none());
+
+                s.pos = side.bottom_center();
+                brain.scout(&mut c, &s, &sim.world, &stage, &next);
+                assert_eq!(c.last.s("strategy"), Some("cut_return_step"), "{}", c.last);
+                let m = &brain.nav.moves[0];
+                assert!(brain.nav.settings.allow_break);
+                assert_eq!(m.kind, crate::path::MoveKind::Ascend);
+                assert_eq!(m.breaks.len(), 3);
+                assert!(vertical::retain_ramp(&s, &sim.world, m));
+                for (p, id) in [
+                    (m.to.up().up(), "gravel"),
+                    (side.up().up().up(), "water"),
+                    (f.down(), "lava"),
+                ] {
+                    let mut changed = sim.world.clone();
+                    changed.set(p, id);
+                    assert!(!vertical::retain_ramp(&s, &changed, m), "{p:?} {id}");
+                }
+                assert_eq!(c.lake_legs, 0);
+            }
         }
     }
 
