@@ -51,7 +51,7 @@ def cage(case):
     return point(case,26,113+rise,offset)
 
 
-def geometry(case):
+def geometry(case, spawner=SPAWNER):
     _,_,lane,rise,offset,blind=CASES[case]
     def box(x,y,z,u,v,t,block):
         start,stop=point(case,x,y,z),point(case,u,v,t)
@@ -68,7 +68,7 @@ def geometry(case):
     for z in (-12,12):
         yield box(9,112+rise,z,35,114+rise,z,"nether_bricks")
     yield box(24,112+rise,offset,24,113+rise,offset,"nether_bricks")
-    yield f"setblock {xyz(cage(case))} {SPAWNER}"
+    yield f"setblock {xyz(cage(case))} {spawner}"
 
 
 def verify(case, rows):
@@ -102,16 +102,20 @@ def verify(case, rows):
 
 
 class Hunt(Arrival):
+    spawner = SPAWNER
+    policy = POLICY
+    kit = KIT
+
     def setup(self):
         spawn=xyz([v+.5 if i!=1 else v for i,v in enumerate(point(self.case,-30,112,0))])
         self.command("gamerule minecraft:spawn_mobs false", OVER)
         self.command("gamemode spectator @s",OVER)
         self.transfer(OVER,NETHER,spawn)
-        for cmd in (*geometry(self.case),"kill @e[type=item,distance=..80]",f"tp @s {spawn} 90 0",
+        for cmd in (*geometry(self.case,self.spawner),"kill @e[type=item,distance=..80]",f"tp @s {spawn} 90 0",
                     "gamemode survival @s","clear @s","effect clear @s",
                     "effect give @s instant_health 1 10 true","effect give @s saturation 1 20 true"):
             self.command(cmd,NETHER)
-        for slot,stack in KIT.items():
+        for slot,stack in self.kit.items():
             self.command(f"item replace entity @s {slot} with {stack}",NETHER)
         for key,stat in [("kills","killed:minecraft.blaze"),("rods","picked_up:minecraft.blaze_rod"),
                          ("hurt","custom:minecraft.damage_dealt")]:
@@ -124,9 +128,9 @@ class Hunt(Arrival):
         ticks(25)
         self.command(f"execute if block {xyz(cage(self.case))} spawner",NETHER,"Test passed")
         self.command("execute unless entity @e[type=blaze,distance=..75]",NETHER,"Test passed")
-        hint=mq.call("agent.progression",**dict(POLICY,goal="dragon",pinnedGather=True,creditsRun=True))
+        hint=mq.call("agent.progression",**dict(self.policy,goal="dragon" if self.policy["goal"]=="credits" else self.policy["goal"],pinnedGather=True,creditsRun=self.policy["goal"]=="credits"))
         check(hint["next"]["kind"]=="fortress",("Unexpected goal",hint["next"]))
-        report("ready", case=self.case,policy=POLICY,kit=KIT)
+        report("ready", case=self.case,policy=self.policy,kit=self.kit)
 
     def fight(self,seconds):
         rows,transitions=[],[]
