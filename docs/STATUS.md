@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [shore fire trial](results/dec17/edge_approach20.jsonl) on `0cdb94723299` started at the rear of a supplied bank with a flame above the grass. The fixture requested rain, kept scheduled fire and fluid updates, and set random tick speed to zero. Five wait samples and zero use clicks preceded a new bank check. The bot ignited at 42.535 seconds and entered the Nether at 46.701 seconds. This test covers a transient fire.
+
+The [open flock](results/dec17/poultry3.jsonl) and [obstructed flock](results/dec17/poultry4.jsonl) tests on the same version started with one chicken item. The first confirmed two kills and one three-piece furnace load. The second confirmed zero kills and one cooked piece. Both verified furnace cleanup. These are supplied trials.
+
 The [late lake test](results/dec17/edge_approach17.jsonl) on `09ffaad684a3` began with a diamond pick, three obsidian, no survey legs left and 22 deep lava sources. The bot selected the compact edge, cleared two grass cells and used at most 13 scaffold blocks. It ignited at 43.711 seconds and entered the Nether at 48.142 seconds. An earlier trial detected a shore fire above intact grass. The successful fixture disabled random ticks to isolate casting while retaining scheduled fluid updates. It does not verify fire recovery.
 
 The [hunger return](results/dec17/hungry_return1.jsonl) on `5a70fc344c9c` used a pretrial hunger effect. The bot entered the Nether at tick 652, left the portal, and returned to the Overworld at tick 968 with 14 hunger points and an empty inventory. Both tests used supplied worlds and are excluded from the credits streak.
