@@ -4,6 +4,7 @@ mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
+mod food_return;
 pub(crate) mod ocean;
 mod triangulation;
 use crate::{
@@ -887,6 +888,7 @@ pub struct Endgame {
     return_portal: Option<BlockPos>,
     trail: std::collections::VecDeque<BlockPos>,
     returning: bool,
+    off_gate_since: Option<u64>,
     nether_bearing: u32,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
@@ -2003,6 +2005,13 @@ impl Endgame {
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
         self.cycle.observe(s, w);
+        if self.off_gate_since.is_some()
+            && (!s.in_world || s.dead || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+                || !s.pos.is_finite() || self.off_gate_since.is_some_and(|t| t > s.tick)
+                || food_return::touching_gate(s,w))
+        {
+            self.off_gate_since = None;
+        }
         if (self.ocean.is_some() || self.landing.is_some() || !self.room_branches.is_empty() || self.roof_edge.is_some())
             && (s.dead || !s.in_world
             || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld"))
