@@ -341,6 +341,35 @@ fn grazing_step(w: &dyn BlockView, origin: BlockPos, x: i32, z: i32) -> bool {
         && pad(lower.offset(z, 0, -x)) && pad(lower.offset(-z, 0, x))
 }
 
+// A single two-high natural bank beside a small animal blocks pursuit
+// in that direction. It is not a drop. Require level dry footing on all
+// other sides, including the approach, and never infer safety from a fence,
+// overhead lip, falling block, cliff or a second enclosing wall.
+fn grazing_room(s: &Snapshot, w: &dyn BlockView, animal: &EntityInfo) -> bool {
+    let p = animal.pos.block();
+    let sides = [(0, 1), (0, -1), (1, 0), (-1, 0)];
+    let Some((x,z)) = sides.into_iter().find(|&(x,z)| !grazing_step(w,p,x,z)) else {
+        return true;
+    };
+    if !matches!(animal.short_kind(), "rabbit" | "chicken")
+        || !s.integrated || !s.in_world || s.creative || s.food < 12 || s.health < 14.
+        || s.hurt_time > 0 || s.damage_taken > 0. || s.in_water || s.on_fire
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+    { return false; }
+    let wall = p.offset(x,0,z);
+    [wall,wall.up()].into_iter().all(|q| w.block(q).is_some_and(|b|
+        b.full() && !b.dangerous && !b.falls && b.fluid == Fluid::None
+        && (matches!(b.id.as_str(), "stone" | "dirt" | "grass_block" | "podzol" | "snow_block")
+            || b.id.ends_with("_log"))))
+        && sides.into_iter().all(|(dx,dz)| {
+            let q = p.offset(dx,0,dz);
+            q == wall || safe(w,q) && w.block(q.down()).is_some_and(|b|
+                b.full() && !b.falls && !b.id.ends_with("_leaves"))
+        })
+}
+
 fn hunt_candidates<'a>(
     s: &'a Snapshot,
     w: &dyn BlockView,
@@ -371,9 +400,7 @@ fn hunt_candidates<'a>(
                                     }))
                                 && other.pos.distance_sqr(e.pos) < 16.)
                 })
-                || [(0, 1), (0, -1), (1, 0), (-1, 0)].iter().any(|&(x, z)| {
-                    !grazing_step(w, e.pos.block(), x, z)
-                })
+                || !grazing_room(s,w,e)
             {
                 return None;
             }
@@ -685,8 +712,20 @@ impl Forage {
         // next() must check live animals and the actual detour budget again.
         let Some((_, goal)) = self.pending_leg else { return false };
         let ahead = goal.bottom_center().sub(s.pos).horizontal();
-        if self.survey_dimension != s.dimension || ahead.length() < 4.
-            || self.herd_probe.is_some_and(|(at, delay)| s.tick >= at && s.tick - at < delay)
+        if self.survey_dimension != s.dimension || ahead.length() < 4. { return false; }
+        // hunt() intentionally skips indirect pursuit inside five blocks.
+        // Do not walk away from a known short dry bend while surveying.
+        // Reserve the cooldown on failed probes. A successful hint must
+        // still pass the live recheck in next() before any movement.
+        if self.allow_kitchen && s.entities.iter().any(|e| {
+            let delta = e.pos.sub(s.pos);
+            (4.0..=25.0).contains(&delta.length_sqr()) && ahead.dot(delta) <= 0.
+                && prey(s,e,kitchen).is_some()
+        }) && self.round_cover(s,w,kitchen).is_some() {
+            self.cover_probe = None;
+            return true;
+        }
+        if self.herd_probe.is_some_and(|(at, delay)| s.tick >= at && s.tick - at < delay)
             || !s.entities.iter().any(|e| {
                 let delta = e.pos.sub(s.pos);
                 (32.0..=64.0).contains(&delta.length()) && ahead.dot(delta) <= 0.
@@ -2102,6 +2141,69 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
         s.entities[0].custom_named = true;
         assert!(decision(&s, &w).is_none());
+    }
+
+    #[test]
+    fn empty_food_survey_checks_a_short_bend_before_walking_away() {
+        for x in [4,-4] {
+            let (mut s,mut w)=fixture();
+            s.food=14;
+            s.integrated=true;
+            s.entities=vec![EntityInfo {width:0.4,height:0.5,..entity("rabbit",4,x)}];
+            for y in 64..=68 { w.set(BlockPos::new(x/2,y,0),"spruce_log"); }
+            let mut f=Forage {allow_kitchen:true,..Default::default()};
+            f.record_survey(&s);
+            f.issue_leg(s.feet(),s.feet().offset(-x*3,0,0));
+            assert!(hunt(&s,&w,false,false).is_none(),"no direct pursuit");
+            assert!(f.hunt_available(&s,&w));
+            let (tool,args)=f.next(&s,&w).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.b("herdWalk"),Some(true));
+            for k in ["allowBreak","allowPlace","allowParkour","allowWater"] {
+                assert_eq!(args.b(k),Some(false));
+            }
+            assert!(!f.hunt_available(&s,&w),"no repeated interruption");
+            s.tick+=201;
+            s.entities[0].custom_named=true;
+            assert!(!f.hunt_available(&s,&w));
+            s.entities[0].custom_named=false;
+            for z in -10..=10 { w.set(BlockPos::new(x/2,63,z),"lava"); }
+            assert!(!f.hunt_available(&s,&w));
+        }
+    }
+
+    #[test]
+    fn small_game_on_a_level_shelf_beside_one_natural_wall_is_reachable() {
+        let (mut s,mut w)=fixture();
+        s.integrated=true;
+        s.food=14;
+        for (kind,height) in [("rabbit",0.5),("chicken",0.7)] {
+            s.entities=vec![EntityInfo {width:0.4,height,..entity(kind,4,4)}];
+            let p=s.entities[0].pos.block();
+            let wall=p.offset(0,0,1);
+            for id in ["spruce_log","stone","dirt","snow_block"] {
+                w.set(wall,id);
+                w.set(wall.up(),id);
+                assert!(hunt(&s,&w,true,false).is_some(),"{kind} {id}");
+                for (q,hazard) in [(wall,"gravel"),(wall,"oak_fence"),(wall.up(),"lava"),
+                    (p.offset(0,-1,-1),"air"),(p.offset(1,-1,0),"powder_snow")] {
+                    let mut bad=w.clone();
+                    bad.set(q,hazard);
+                    assert!(hunt(&s,&bad,true,false).is_none(),"{kind} {hazard}");
+                }
+                let mut boxed=w.clone();
+                boxed.set(p.offset(0,0,-1),"stone");
+                boxed.set(p.offset(0,1,-1),"stone");
+                assert!(hunt(&s,&boxed,true,false).is_none());
+            }
+            let mut changed=s.clone();
+            changed.entities[0].tamed=true;
+            assert!(hunt(&changed,&w,true,false).is_none());
+            changed=s.clone();
+            changed.integrated=false;
+            assert!(hunt(&changed,&w,true,false).is_none());
+            if kind=="chicken" { assert!(hunt(&s,&w,false,false).is_none()); }
+        }
     }
 
     #[test]
