@@ -2708,7 +2708,12 @@ impl Endgame {
         {
             return Some(step);
         }
-        let leg = self.surface_leg(s, w, None);
+        let mut leg = self.surface_leg(s, w, None);
+        if kind == "blaze" {
+            let stale = leg.as_ref().is_none_or(|(p, _)| self.stale_frontier(feet, *p)
+                || self.nether_coverage.covered(feet, *p));
+            leg = self.nether_coverage.escape(s, w, stale, self.nether_bearing).or(leg);
+        }
         // A terminal shelf can still see a long dry route back along its
         // own bridge, particularly after restarting without visit history.
         if self.cliff_enabled && (leg.is_none() || fortress::egress::cornered(w, feet))

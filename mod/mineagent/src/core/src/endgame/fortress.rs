@@ -2,6 +2,7 @@
 //! A visible bridge, wall or mob is a bearing, never a walk or attack goal.
 use super::*;
 pub(super) mod egress;
+mod frontier;
 
 // Outbound coverage is independent of the reversible route to the gate.
 // Returning to a junction loop-erases that route, not the explored valley.
@@ -10,6 +11,8 @@ pub(super) mod egress;
 pub(super) struct Coverage {
     samples: std::collections::VecDeque<BlockPos>,
     last: Option<BlockPos>,
+    pending: Option<(BlockPos, BlockPos, u64)>,
+    probe_tick: Option<u64>,
 }
 
 impl Coverage {

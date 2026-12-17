@@ -1,0 +1,282 @@
+//! Seek dry ground beyond the local survey when every reachable nearby
+//! bearing has gone stale. Never treat the remembered gate path as a goal.
+use super::*;
+use crate::path::MoveKind;
+use std::cell::Cell;
+
+const READ_LIMIT: usize = 16_384;
+
+struct Probe<'a>(&'a dyn BlockView, Cell<usize>);
+impl BlockView for Probe<'_> {
+    fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+        let n = self.1.get();
+        if n >= READ_LIMIT {
+            return None;
+        }
+        self.1.set(n + 1);
+        self.0.block(p)
+    }
+    fn min_y(&self) -> i32 {
+        self.0.min_y()
+    }
+    fn max_y(&self) -> i32 {
+        self.0.max_y()
+    }
+}
+
+// Require the whole route, even though checked_leg issues at most
+// eighteen moves. A descent needs head clearance on the reverse jump.
+// Never rely on a diagonal with an open corner over a pit.
+fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(BlockPos, Step)> {
+    if !open_turn(s, w, to) || piglin_exposure(s, to) || exposed(s, to) {
+        return None;
+    }
+    let safe = |p: BlockPos| {
+        dry(w, p)
+            && protected_deck(w, p)
+            && w.block(p.down())
+                .is_some_and(|b| b.full() && !b.unsafe_floor && !b.dangerous)
+            && !near_piglin(s, p, false)
+            && !s.entities.iter().any(|e| {
+                e.alive
+                    && (e.hostile || e.fuse_lit || e.targeting_me || e.is_player)
+                    && e.pos.distance_sqr(p.center()) < 64.
+            })
+    };
+    let origin = travel_origin(s, w);
+    if !safe(origin) {
+        return None;
+    }
+    let step = checked_leg(s, w, to, false, |r| {
+        if r.moves.len() > 36 {
+            return false;
+        }
+        let dest = r.moves[r.moves.len().min(18) - 1].to;
+        if dest.dist_sqr(to) >= origin.dist_sqr(to)
+            || exposed(s, dest)
+            || piglin_exposure(s, dest)
+            || !open_turn(s, w, dest)
+        {
+            return false;
+        }
+        r.moves.iter().all(|m| {
+            safe(m.to)
+                && match m.kind {
+                    MoveKind::Traverse => true,
+                    MoveKind::Diagonal => {
+                        safe(BlockPos::new(m.from.x, m.from.y, m.to.z))
+                            && safe(BlockPos::new(m.to.x, m.to.y, m.from.z))
+                    }
+                    MoveKind::Descend | MoveKind::Ascend => {
+                        let low = if m.from.y < m.to.y { m.from } else { m.to };
+                        w.block(low.up().up()).is_some_and(|b| b.is_air())
+                    }
+                    _ => false,
+                }
+        })
+    })?;
+    let p = BlockPos::new(
+        step.1.i("x")? as i32,
+        step.1.i("y")? as i32,
+        step.1.i("z")? as i32,
+    );
+    Some((p, step))
+}
+
+impl Coverage {
+    pub(in crate::endgame) fn escape(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stale: bool,
+        phase: u32,
+    ) -> Option<(BlockPos, Step)> {
+        let pending = self.pending.take();
+        if self.samples.len() < 6
+            || !s.on_ground
+            || s.health < 14.
+            || s.food < 12
+            || s.in_lava
+            || s.on_fire
+            || s.in_water
+            || s.damage_taken > 0.
+            || s.hurt_time > 0
+            || s.vehicle.is_some()
+            || !s.pos.is_finite()
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || !stale && pending.is_none()
+        {
+            return None;
+        }
+        let probe = Probe(w, Cell::new(0));
+        let w = &probe;
+        let f = travel_origin(s, w);
+        if let Some((stop, target, tick)) = pending
+            && f == stop
+            && s.tick.checked_sub(tick).is_some_and(|v| v <= 300)
+        {
+            // Interrupted travel, changed terrain and newly arrived patrols
+            // cancel the continuation rather than steering on stale evidence.
+            return route(s, w, target).filter(|(p, _)| *p == target);
+        }
+        if !stale
+            || self
+                .probe_tick
+                .is_some_and(|t| s.tick.checked_sub(t).is_some_and(|age| age < 80))
+        {
+            return None;
+        }
+        self.probe_tick = Some(s.tick);
+        let mut options = Vec::new();
+        for i in 0..16 {
+            let angle = i as f64 * std::f64::consts::TAU / 16.;
+            let (z, x) = angle.sin_cos();
+            for r in [24., 30.] {
+                let at = f.offset((x * r).round() as i32, 0, (z * r).round() as i32);
+                for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8] {
+                    let p = at.offset(0, y, 0);
+                    if !dry(w, p) {
+                        continue;
+                    }
+                    let nearest = self.samples.iter().map(|q| q.dist_sqr(p)).min()?;
+                    if nearest >= 100 && !exposed(s, p) && !piglin_exposure(s, p) {
+                        let fresh = nearest.min(24 * 24);
+                        let rank = fresh
+                            - 12 * i64::from(y.abs())
+                            - if open_bearing(w, f, angle) { 0 } else { 200 };
+                        options.push((rank, (i + phase % 16) % 16, p));
+                    }
+                    break;
+                }
+            }
+        }
+        options.sort_unstable();
+        for (_, _, target) in options.into_iter().rev().take(2) {
+            if let Some((stop, step)) = route(s, w, target) {
+                if stop != target {
+                    self.pending = Some((stop, target, s.tick));
+                }
+                return Some((stop, step));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{GridWorld, Sim};
+    use crate::snapshot::EntityInfo;
+
+    fn worn_lane(dx: i32, dz: i32) -> (Snapshot, GridWorld, Coverage) {
+        let f = BlockPos::new(0, 64, 0);
+        let mut w = GridWorld::flat();
+        w.ground = 0;
+        for x in -16..=34 {
+            for z in -2..=2 {
+                w.set(f.offset(x * dx - z * dz, -1, x * dz + z * dx), "netherrack");
+            }
+        }
+        let sim = Sim::new(w, f.bottom_center());
+        let mut s = sim.snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        let mut coverage = Coverage::default();
+        for k in [-15, -10, -5, 0, 5, 10, 15, 10, 5, 0] {
+            s.pos = f.offset(dx * k, 0, dz * k).bottom_center();
+            coverage.record(&s, &sim.world);
+        }
+        (s, sim.world, coverage)
+    }
+
+    #[test]
+    fn all_local_goals_spent_preserves_the_second_leg_to_new_terrain() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, -1), (0, 1)] {
+            let (mut s, w, coverage) = worn_lane(dx, dz);
+            let f = s.feet();
+            let mut policy = Endgame {
+                nether_coverage: coverage,
+                ..Default::default()
+            };
+            for i in [-14, -8, -4, 4, 8, 14] {
+                policy.visit(f.offset(i * dx, 0, i * dz));
+            }
+            assert!(policy.surface_leg(&s, &w, None).is_none());
+            let (tool, args) = policy.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "baritone.goto");
+            for k in [
+                "allowBreak",
+                "allowPlace",
+                "allowParkour",
+                "allowSprint",
+                "allowWater",
+            ] {
+                assert_eq!(args.b(k), Some(false));
+            }
+            let (stop, target, _) = policy.nether_coverage.pending.unwrap();
+            assert_eq!(stop, f.offset(dx * 18, 0, dz * 18));
+            assert_eq!(target, f.offset(dx * 30, 0, dz * 30));
+            s.pos = stop.bottom_center();
+            s.tick += 100;
+            let (dest, _) = policy.nether_coverage.escape(&s, &w, false, 2).unwrap();
+            assert_eq!(dest, target);
+            assert!(policy.nether_coverage.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn broken_return_or_a_new_patrol_cancels_the_remaining_route() {
+        for issue in ["gap", "lava", "piglin", "interrupted", "late", "hurt"] {
+            let (mut s, mut w, mut coverage) = worn_lane(1, 0);
+            let (first, _) = coverage.escape(&s, &w, true, 1).unwrap();
+            s.pos = first.bottom_center();
+            s.tick += 100;
+            match issue {
+                "gap" => {
+                    for z in -2..=2 {
+                        w.set(first.offset(6, -1, z), "air");
+                    }
+                }
+                "lava" => w.set(first.offset(12, 0, 0), "lava"),
+                "piglin" => s.entities.push(EntityInfo {
+                    alive: true,
+                    hostile: true,
+                    kind: "minecraft:piglin".into(),
+                    pos: first.offset(14, 0, 0).bottom_center(),
+                    ..Default::default()
+                }),
+                "interrupted" => s.pos = first.offset(-2, 0, 0).bottom_center(),
+                "late" => s.tick += 301,
+                _ => s.hurt_time = 3,
+            }
+            assert!(coverage.escape(&s, &w, false, 2).is_none(), "{issue}");
+            assert!(coverage.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn sealed_terrain_stays_within_budget_and_does_not_rescan_each_handoff() {
+        struct Count<'a>(&'a GridWorld, Cell<usize>);
+        impl BlockView for Count<'_> {
+            fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let (mut s, mut w, mut coverage) = worn_lane(1, 0);
+        for z in -2..=2 {
+            for y in 0..=3 {
+                w.set(s.feet().offset(6, y, z), "blackstone");
+            }
+        }
+        let view = Count(&w, Cell::new(0));
+        assert!(coverage.escape(&s, &view, false, 4).is_none());
+        assert_eq!(view.1.get(), 0);
+        assert!(coverage.escape(&s, &view, true, 4).is_none());
+        let n = view.1.get();
+        assert!((1..=READ_LIMIT).contains(&n));
+        s.tick += 30;
+        assert!(coverage.escape(&s, &view, true, 5).is_none());
+        assert!(view.1.get() <= n + 1);
+    }
+}
