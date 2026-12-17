@@ -912,6 +912,72 @@ mod tests {
     }
 
     #[test]
+    fn pearl_survey_can_turn_out_of_the_last_rod_corridor() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = valley();
+            w.ground = 0;
+            let start = s.feet();
+            let at = |x, z| start.offset(dx*x - dz*z, 0, dx*z + dz*x);
+            // The exit lies one block off every long survey ray. Its
+            // guard walls exclude a diagonal shortcut through the bend.
+            for x in -1..=1 { w.set(at(x,0).down(), "netherrack"); }
+            for z in 1..=12 { w.set(at(1,z).down(), "netherrack"); }
+            for z in [-1,1] {
+                w.set(at(0,z), "blackstone");
+                w.set(at(0,z).up(), "blackstone");
+            }
+            let mut policy = Endgame {
+                last_survey: Some(start),
+                survey_origin: Some(at(-8,0)),
+                ..Default::default()
+            };
+            policy.visit(start);
+            assert!(policy.surface_leg(&s,&w,None).is_none());
+            let pearls = Json::obj().with("kind","pearls");
+            let goal = |j: &Json| BlockPos::new(j.i("x").unwrap() as i32,
+                j.i("y").unwrap() as i32,j.i("z").unwrap() as i32);
+            let (tool,args)=policy.next(&s,&w,&pearls).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(goal(&args),at(1,0));
+            for k in ["allowPlace","allowBreak","allowWater","allowParkour","allowSprint"] {
+                assert_eq!(args.b(k),Some(false));
+            }
+            // A failed dispatch must not pin planning to the same turn.
+            let mut short = w.clone();
+            for z in 3..=12 { short.set(at(1,z).down(),"air"); }
+            let mut failed = Endgame::default();
+            assert_eq!(failed.next(&s,&short,&pearls).unwrap().0,"baritone.goto");
+            s.tick+=1;
+            assert_eq!(failed.next(&s,&short,&pearls).unwrap().0,"game.get_state");
+            s.pos=at(1,0).bottom_center();
+            s.tick+=12;
+            let (tool,args)=policy.next(&s,&w,&pearls).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(goal(&args),at(1,8));
+        }
+    }
+
+    #[test]
+    fn short_frontier_only_exempts_the_current_landing() {
+        let (s,mut w)=valley();
+        let origin=s.feet();
+        w.ground=0;
+        for x in 0..=4 { w.set(origin.offset(x,-1,0),"netherrack"); }
+        let mut policy=Endgame::default();
+        policy.visit(origin);
+        let target=origin.offset(4,0,0);
+        assert_eq!(policy.surface_leg(&s,&w,None).unwrap().0,target);
+        policy.trail.push_back(target);
+        assert!(policy.surface_leg(&s,&w,None).is_none());
+        policy.trail.clear();
+        w.set(origin.offset(2,-1,1),"lava");
+        assert!(policy.surface_leg(&s,&w,None).is_none());
+        w.set(origin.offset(2,-1,1),"air");
+        policy.visit(target);
+        assert!(policy.surface_leg(&s,&w,None).is_none());
+    }
+
+    #[test]
     fn behind_a_railing_retrace_only_to_a_verified_dry_opening() {
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let (s, mut w) = valley();

@@ -898,6 +898,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     last_survey: Option<BlockPos>,
     survey_origin: Option<BlockPos>,
+    alley_attempt: Option<(BlockPos, BlockPos, u64)>,
     last_portal_scan: Option<u64>,
     nether_arrival: Option<(BlockPos, u64)>,
     hunt: Option<Hunt>,
@@ -2475,7 +2476,15 @@ impl Endgame {
             self.survey_origin = Some(s.feet());
             return Some(step);
         }
-        if kind=="blaze" && let Some((p,step))=fortress::alley_exit(s,w) {
+        // A last rod can leave us in the same narrow corridor that
+        // required a checked turn on the inbound hunt. The switch to
+        // pearls must not disable that exit. Avoid repeatedly issuing
+        // a failed walk while the ordinary survey rays rotate.
+        if let Some((p,step))=fortress::alley_exit(s,w)
+            && !self.alley_attempt.is_some_and(|(from,to,t)| from == feet && to == p
+                && s.tick.checked_sub(t).is_some_and(|dt| dt < 100))
+        {
+            self.alley_attempt=Some((feet,p,s.tick));
             self.visit(p);
             self.last_survey=Some(p);
             self.survey_origin=Some(s.feet());
@@ -2510,7 +2519,11 @@ impl Endgame {
             let d = to.center().sub(s.pos);
             d.z.atan2(d.x)
         } else if let Some(last) = self.last_survey.filter(|q| q.dist_sqr(feet) <= 4)
-            && let Some(prev) = self.survey_origin.filter(|q| q.dist_sqr(last) >= 9)
+            // A confirmed short alley turn establishes the corridor
+            // axes even when the landing is only one or two tiles away.
+            && let Some(prev) = self.survey_origin.filter(|&q| q.dist_sqr(last) >= 9
+                || feet == last && q != last && self.alley_attempt.is_some_and(|(from,to,_)|
+                    from == q && to == last))
                 .or_else(|| self.trail.iter().rev().copied().find(|q| q.dist_sqr(last) >= 64))
         {
             let d = last.center().sub(prev.center());
@@ -2535,12 +2548,15 @@ impl Endgame {
                         }
                         p.dist_sqr(to)
                     } else {
-                        if self.visited.iter().any(|q| q.dist_sqr(p) < 25) {
+                        // All four-block rays lie inside the five-block
+                        // exclusion around our own landing. Ignore that
+                        // single footprint only for a genuinely fresh bend.
+                        let stale = self.stale_frontier(feet, p);
+                        if self.visited.iter().any(|&q| q.dist_sqr(p) < 25 && (q != feet || stale)) {
                             continue;
                         }
                         // Prefer a fresh short bend over a longer reverse along
                         // the approach. Keep the reverse available in a cul-de-sac.
-                        let stale = self.stale_frontier(feet, p);
                         let danger = fortress::piglin_exposure(s, p);
                         -r as i64 * 5 + 2 * i64::from(y.abs()) + i.min(12 - i) * 12
                             + if stale { 140 } else { 0 } + if danger { 300 } else { 0 }
@@ -3479,6 +3495,7 @@ impl Endgame {
                 self.nether_arrival = None;
                 self.trail.clear();
                 self.visited.clear();
+                self.alley_attempt = None;
                 self.returning = false;
                 self.fortress_hint = None;
                 self.last_survey = None;
