@@ -68,6 +68,18 @@ class DiamondPack(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 qa.verify(*args)
 
+    def test_observed_diamond_does_not_extend_verification_deadline(self):
+        args = trace("shaft")
+        rows, page = args[1], args[3]
+        row = dict(rows[-1], cursor=4, tick=rows[0]["tick"]+qa.TICK_LIMIT)
+        self.assertFalse(qa.finished(rows[0],row,page))
+        self.assertTrue(qa.finished(rows[0],dict(row,cursor=5),page))
+        row["tick"] += 1
+        self.assertTrue(qa.finished(rows[0],row,page))
+        rows.append(dict(row,cursor=5))
+        with self.assertRaisesRegex(RuntimeError,"Timed out awaiting pinned diamond verification"):
+            qa.verify(*args)
+
     def test_rejects_nonspoil_and_wrong_slot(self):
         for data in (dict(slot=9),dict(slot=5),dict(count=32),dict(item="minecraft:iron_pickaxe")):
             args = trace()

@@ -24,6 +24,7 @@ from poplar_bank_lab import stock
 from reserve_lab import playing_tick
 
 CASES = ("gallery", "shaft")
+TICK_LIMIT = 240
 Y = -17
 START = [X, Y, Z]
 ORE = [X-1, Y, Z]
@@ -103,6 +104,10 @@ def verify(case, rows, epoch, page):
     check(case in CASES and first["pos"]==START and first["ground"] and first["food"]==20
           and first["cobble"]==256 and len(first["stacks"])==4 and not first["empty"]
           and first["diamonds"]==0, "Wrong starting inventory")
+    elapsed = last["tick"] - first["tick"]
+    picked = next((r["tick"] - first["tick"] for r in rows if r["diamonds"]), None)
+    check(elapsed <= TICK_LIMIT, ("Timed out awaiting pinned diamond verification",
+          dict(elapsedTicks=elapsed, pickupTicks=picked, limit=TICK_LIMIT)))
     events = page["events"]
     check(page["epoch"]==epoch and page["truncated"] is False and page["cursor"]>=last["cursor"]
           and [e["id"] for e in events]==list(range(first["cursor"]+1,page["cursor"]+1))
@@ -142,11 +147,19 @@ def verify(case, rows, epoch, page):
                   and (r["empty"]==[slot] or r["diamonds"]==1), "Wrong slot released")
             releases.append(r["tick"])
         previous = r
-    check(len(releases)==len(drops) and last["diamonds"]==1 and last["cobble"]==192
-          and last["ground"] and not last["empty"] and last["tick"]-first["tick"]<=240,
+    check(len(releases)==len(drops), ("Missing observed release", releases, drops))
+    check(last["diamonds"]==1 and last["cobble"]==192 and last["ground"] and not last["empty"],
           "Diamond not secured with three stacks reserved")
-    return dict(case=case, drops=len(drops), releaseTicks=releases, diamond=1,
-                elapsedTicks=last["tick"]-first["tick"], cobble=last["cobble"])
+    return dict(case=case, drops=len(drops), releaseTicks=releases, diamond=1, pickupTicks=picked,
+                verificationWaitTicks=elapsed-picked, elapsedTicks=elapsed, cobble=last["cobble"])
+
+
+def finished(first, row, page):
+    # Stop even when the diamond is present but an unrelated item keeps
+    # the mission in pickup. verify() still requires the pin and receipt.
+    return row["tick"] - first["tick"] > TICK_LIMIT or (row["diamonds"] and any(
+        e["type"]=="mission_step_verified" and e["id"]<=row["cursor"]
+        and e["data"].get("observedAt")==ORE for e in page["events"]))
 
 
 def trial(proc, epoch, cancelled, case):
@@ -161,10 +174,9 @@ def trial(proc, epoch, cancelled, case):
         rows.append(r)
         if len(rows)%8==0:
             audit(cursors)
-        if r["diamonds"] or r["tick"]-rows[0]["tick"]>240:
+        if r["diamonds"] or r["tick"]-rows[0]["tick"]>TICK_LIMIT:
             page = mq.call("agent.wait", after=rows[0]["cursor"], all=True, limit=128)
-            if any(e["type"]=="mission_step_verified" and e["id"]<=r["cursor"]
-                   and e["data"].get("observedAt")==ORE for e in page["events"]) or not r["diamonds"]:
+            if finished(rows[0], r, page):
                 break
     else:
         raise RuntimeError("No verified diamond pickup")
