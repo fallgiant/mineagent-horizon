@@ -268,6 +268,228 @@ pub(super) fn back(s: &Snapshot, w: &dyn BlockView, entry: &[BlockPos]) -> Optio
         .collect()
 }
 
+// The bottom of an old dune stair can be mined out while gathering ore.
+// Look for the *open risers* first. Approach their low end from the side
+// so the horizontal cuts never remove any of the surviving treads.
+pub(super) fn roof(w: &dyn BlockView, p: BlockPos) -> bool {
+    (2..=4).any(|h| {
+        w.block(p.offset(0, h, 0))
+            .is_some_and(|b| matches!(b.id.as_str(), "sandstone" | "red_sandstone"))
+    })
+}
+
+fn stable(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        rock(&b.id)
+            && b.full()
+            && b.standable()
+            && !b.avoid_break
+            && !b.falls
+            && b.fluid == Fluid::None
+    })
+}
+
+fn safe_cut(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p)
+        .is_some_and(|b| b.is_air() || b.breakable() && stable(w, p))
+        && dry(w, p)
+}
+
+fn step(w: &dyn BlockView, from: BlockPos, to: BlockPos) -> Option<Move> {
+    if !stable(w, from.down()) || !stable(w, to.down()) {
+        return None;
+    }
+    let mut cells = vec![to.up(), to];
+    let rise = to.y > from.y;
+    if rise {
+        cells = vec![from.up().up(), to, to.up()];
+    }
+    // Both ceilings must be fixed before any swing. A sand/gravel cap
+    // cannot be safely stripped from below even when adjacent to the exit.
+    for p in [from.offset(0, if rise { 3 } else { 2 }, 0), to.up().up()] {
+        if !w.block(p).is_some_and(|b| b.is_air() || stable(w, p)) {
+            return None;
+        }
+    }
+    if !cells.iter().all(|&p| safe_cut(w, p)) {
+        return None;
+    }
+    let breaks = cells
+        .into_iter()
+        .filter(|&p| w.block(p).is_some_and(|b| !b.is_air()))
+        .collect();
+    Some(Move {
+        from,
+        to,
+        kind: if rise {
+            MoveKind::Ascend
+        } else {
+            MoveKind::Traverse
+        },
+        cost: cost::WALK_ONE_BLOCK,
+        breaks,
+        place: None,
+        sprint: false,
+    })
+}
+
+pub(super) fn retain(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    if s.entities.iter().any(|e| {
+        e.alive
+            && (e.hostile || e.targeting_me || e.fuse_lit || e.is_player)
+            && e.pos.distance_sqr(m.to.center()) < 64.
+    }) {
+        return false;
+    }
+    if m.kind == MoveKind::Pillar {
+        return stable(w, m.from.down())
+            && w.block(m.from).is_some_and(|b| {
+                b.is_air()
+                    || crate::inventory::is_throwaway(&b.id)
+                        && b.full()
+                        && b.standable()
+                        && !b.falls
+                        && b.fluid == Fluid::None
+            })
+            && [m.to, m.to.up(), m.to.up().up()]
+                .into_iter()
+                .all(|p| w.block(p).is_some_and(|b| b.is_air()) && dry(w, p));
+    }
+    if m.breaks.is_empty() {
+        return support(w, m.to) && return_path::surface_step(s, w, m.from, m.to, m.kind).is_some();
+    }
+    step(w, m.from, m.to).is_some_and(|checked| checked.breaks.iter().all(|p| m.breaks.contains(p)))
+}
+
+fn stair(s: &Snapshot, w: &dyn BlockView, base: BlockPos, x: i32, z: i32) -> Option<Vec<Move>> {
+    if !stable(w, base.down()) || !w.block(base).is_some_and(|b| b.is_air()) {
+        return None;
+    }
+    let lift = Move {
+        from: base,
+        to: base.up(),
+        kind: MoveKind::Pillar,
+        cost: cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
+        breaks: vec![],
+        place: Some(base),
+        sprint: false,
+    };
+    if !retain(s, w, &lift) {
+        return None;
+    }
+    let mut moves = vec![lift];
+    let mut from = base.up();
+    for i in 1..=10 {
+        let to = from.offset(-x, 1, -z);
+        if !support(w, to) {
+            return None;
+        }
+        moves.push(return_path::surface_step(s, w, from, to, MoveKind::Ascend)?);
+        if i >= 3
+            && (i == 10 || !w.block(to.offset(-x, 0, -z)).is_some_and(|b| b.full()))
+            && (2..=7).all(|h| w.block(to.offset(0, h, 0)).is_some_and(|b| b.is_air()))
+        {
+            return Some(moves);
+        }
+        from = to;
+    }
+    None
+}
+
+pub(super) fn rejoin(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Vec<Move>> {
+    let start = s.feet();
+    if !s.integrated
+        || !s.in_world
+        || !s.on_ground
+        || s.creative
+        || s.dead
+        || s.screen_open
+        || s.menu.is_some()
+        || s.on_fire
+        || s.gliding
+        || s.in_water
+        || s.in_lava
+        || s.vehicle.is_some()
+        || s.vehicle_id.is_some()
+        || s.using_item
+        || s.damage_taken > 0.
+        || s.hurt_time > 0
+        || s.health < 12.
+        || s.food < 12
+        || start.y < 48
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || stage.s("goal") != Some("credits")
+        || stage.b("freshWorld") != Some(true)
+        || ["allowBreak", "allowPlace", "explore"]
+            .iter()
+            .any(|k| stage.b(k) == Some(false))
+        || !stable(w, start.down())
+        || !return_path::safe(s, w, start)
+        || crate::inventory::throwaway_count(s) == 0
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities
+            .iter()
+            .any(|e| e.is_player || e.short_kind() == "player")
+    {
+        return None;
+    }
+    let wear = s
+        .inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|i| {
+            matches!(
+                i.short(),
+                "stone_pickaxe" | "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe"
+            )
+        })
+        .filter_map(|i| i.durability_left())
+        .max()?;
+    let mut best = None;
+    let mut cost = usize::MAX;
+    for (x, z) in AXES {
+        for rise in 0..=1 {
+            for len in 3..=8 {
+                let base = start.offset(x * len, rise, z * len);
+                if !w.block(base).is_some_and(|b| b.is_air()) {
+                    continue;
+                }
+                let Some(exit) = stair(s, w, base, x, z) else {
+                    continue;
+                };
+                for side in [-1, 1] {
+                    let at = |n, b| start.offset(x * n - z * b, rise, z * n + x * b);
+                    let route = std::iter::once(at(1, 0))
+                        .chain((1..=len).map(|n| at(n, side)))
+                        .chain([base]);
+                    let mut from = start;
+                    let Some(mut path) = route
+                        .map(|to| {
+                            let m = step(w, from, to)?;
+                            from = to;
+                            retain(s, w, &m).then_some(m)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let cuts = path.iter().map(|m| m.breaks.len()).sum::<usize>();
+                    if cuts > 14 || cuts + 3 > wear as usize || cuts >= cost {
+                        continue;
+                    }
+                    cost = cuts;
+                    path.extend(exit.iter().cloned());
+                    best = Some(path);
+                }
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +592,96 @@ mod tests {
         let mut wet = w.clone();
         wet.set(s.feet().offset(4, -4, 1), "water");
         assert!(!valid(&wet, &selected[3]));
+    }
+
+    #[test]
+    fn sandstone_shoulder_rejoins_mined_stair_without_disturbing_sand() {
+        for (x, z) in AXES {
+            let (mut s, _, stage) = desert();
+            s.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+            s.inventory[1] = Some(Item::new("cobblestone", 17));
+            let mut w = GridWorld::flat();
+            w.ground = s.feet().y;
+            let at = |a, b, h| s.feet().offset(a * x - b * z, h, a * z + b * x);
+            // Vertical columns from a mined-out pocket and the adjacent
+            // gallery. # is stone, S sandstone, s sand and . open air.
+            for (b, columns) in [
+                (
+                    0,
+                    [
+                        "..SSSsss.",
+                        "##SSSss..",
+                        "##SSSs...",
+                        "###SS....",
+                        "#SSS.....",
+                        "#.S......",
+                        "#........",
+                    ],
+                ),
+                (
+                    1,
+                    [
+                        "#SSSSssss",
+                        "###SSSsss",
+                        "##SSSssss",
+                        "###SSSsss",
+                        "###SSSsss",
+                        "#.#SSSsss",
+                        "#..SSSsss",
+                    ],
+                ),
+            ] {
+                for (a, col) in columns.iter().enumerate() {
+                    for (h, id) in col.bytes().enumerate() {
+                        w.set(
+                            at(a as i32, b, h as i32),
+                            match id {
+                                b'#' => "stone",
+                                b'S' => "sandstone",
+                                b's' => "sand",
+                                _ => "air",
+                            },
+                        );
+                    }
+                }
+            }
+            assert!(roof(&w, s.feet()));
+            let path = rejoin(&s, &w, &stage).unwrap();
+            assert_eq!(
+                path.iter().filter_map(|m| m.place).collect::<Vec<_>>(),
+                vec![at(6, 0, 1)]
+            );
+            assert_eq!(path.last().unwrap().to, at(0, 0, 8));
+            assert_eq!(path.iter().map(|m| m.breaks.len()).sum::<usize>(), 12);
+            let mut live = w.clone();
+            for m in &path {
+                assert!(retain(&s, &live, m));
+                for &p in &m.breaks {
+                    assert!(stable(&live, p));
+                    assert!(!path.iter().any(|other| other.to.down() == p));
+                    live.set(p, "air");
+                    assert!(retain(&s, &live, m));
+                }
+                if let Some(p) = m.place {
+                    live.set(p, "cobblestone");
+                }
+            }
+            for (p, id) in [
+                (at(1, 0, 3), "sand"),
+                (at(3, 1, 3), "gravel"),
+                (at(3, 1, 2), "chest"),
+                (at(3, 2, 1), "water"),
+                (at(6, 0, 0), "air"),
+                (at(5, 0, 2), "air"),
+                (at(4, 0, 3), "lava"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(p, id);
+                assert!(rejoin(&s, &bad, &stage).is_none(), "{id} {p:?}");
+            }
+            for key in ["allowPlace", "allowBreak", "explore"] {
+                assert!(rejoin(&s, &w, &stage.clone().with(key, false)).is_none());
+            }
+        }
     }
 }
