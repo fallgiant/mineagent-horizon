@@ -1360,6 +1360,35 @@ impl<'a> Survey<'a> {
             .filter_map(|(id, n)| Some(food_value(id)?.0 * *n)).sum()
     }
 
+    // The reserve protects long descents and dimension changes. A full
+    // bar plus one substantial cooked meal can fund another surface leg
+    // while we watch for food. Only called after provision() found no
+    // direct meal and gear() confirmed the expedition is already equipped.
+    fn rationed_bank(&mut self) -> Option<Json> {
+        let s = self.s;
+        if !self.fast_credits || !self.survey_lakes || s.food < 18 || s.health < 18.
+            || s.feet().y < 48 || s.on_fire || s.in_water || s.in_lava || s.gliding
+            || s.vehicle.is_some() || s.using_item || s.damage_taken > 0. || s.hurt_time > 0
+            || s.count("water_bucket") == 0 || s.count("bucket") == 0
+            || s.count("shield") == 0 || crate::speedcast::igniter(s).is_none()
+            || !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
+                && it.short().starts_with("cooked_") && food_value(&it.id).is_some_and(|(v,_)| v >= 6))
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 144.)
+            || !self.lake_route()
+        { return None; }
+        // Real local food still wins. Don't divert for a distant animal
+        // or one that cannot be hunted safely from the observed terrain.
+        if s.entities.iter().any(|e| e.pos.distance_sqr(s.pos) <= 32.*32.
+            && crate::forage::prey(s,e,true).is_some())
+            && crate::forage::Forage::default().hunt_available(s,self.world)
+        { return None; }
+        // Keep the normal lake debit and cast validation. A completed
+        // frame or a spent survey falls back to ordinary provisioning.
+        self.direct_frame().filter(|step| step.s("kind") == Some("speedcast")
+            || step.s("kind") == Some("scout") && step.b("seekLake") == Some(true))
+    }
+
     // Two raw steaks or porkchops are six safe food points. Do not lose
     // an immediately castable bank to a distant fuel scout. This permits
     // construction only: the normal reserve check still precedes entry.
@@ -3399,10 +3428,15 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         } else if dim == "overworld"
             && s.food >= 18
             && meal.s("kind") == Some("forage")
-            && let Some((stage, step)) = survey.gear()
-            && step.s("tool").is_some()
         {
-            (stage, step)
+            match survey.gear() {
+                Some((stage, step)) if step.s("tool").is_some() => (stage, step),
+                None if args.b("explore") != Some(false) => match survey.rationed_bank() {
+                    Some(step) => ("eyes", step),
+                    None => ("food", meal),
+                },
+                _ => ("food", meal),
+            }
         } else {
             ("food", meal)
         }
@@ -4874,6 +4908,54 @@ mod tests {
         assert_eq!(go(&s,&w,a.clone()).s("stage"),Some("combat"));
         s.inventory[3] = None;
         assert_eq!(go(&s,&w,a).s("stage"),Some("armor"));
+    }
+
+    #[test]
+    fn last_cooked_mutton_funds_only_the_equipped_surface_lake_survey() {
+        // S33 immediately after eating one of two cooked mutton at leg 23.
+        let mut s = snapshot(&[
+            ("stone_pickaxe",1), ("stone_axe",1), ("shield",1), ("iron_chestplate",1),
+            ("cooked_mutton",1), ("water_bucket",1), ("bucket",1), ("flint_and_steel",1),
+            ("cobblestone",53), ("crafting_table",1), ("furnace",1), ("birch_planks",2),
+            ("raw_iron",1), ("white_wool",1), ("egg",1),
+        ]);
+        s.integrated=true;
+        let a=mining("dragon").with("freshWorld",true).with("creditsRun",true)
+            .with("fastStart",true).with("surveyLakes",true);
+        let w=GridWorld::flat();
+        for food in [20,18] {
+            s.food=food;
+            let result=go(&s,&w,a.clone());
+            let step=next(&result);
+            assert_eq!(step.b("seekLake"),Some(true),"{result}");
+            assert_eq!(step.get("lookFor"),Some(&Json::from(vec!["lava"])));
+        }
+        s.food=17;
+        assert_eq!(next(&go(&s,&w,a.clone())).s("kind"),Some("eat"));
+        s.food=20;
+        for flag in ["creditsRun","surveyLakes","allowBreak","allowPlace","explore","speedcast"] {
+            let result=go(&s,&w,a.clone().with(flag,false));
+            assert_ne!(next(&result).b("seekLake"),Some(true),"{flag}: {result}");
+        }
+        for case in 0..7 {
+            let mut other=s.clone();
+            let mut world=w.clone();
+            match case {
+                0 => other.inventory[4]=None,
+                1 => other.inventory[4]=Some(Item::new("cooked_cod",1)),
+                2 => other.inventory[5]=None,
+                3 => other.health=17.,
+                4 => other.hurt_time=1,
+                5 => world.set(s.feet().offset(3,0,0),"nether_portal"),
+                _ => other.entities.push(EntityInfo {
+                    id:7, uuid:"fresh-sheep".into(), kind:"minecraft:sheep".into(),
+                    alive:true, height:1.3, width:0.9, pos:Vec3::new(3.5,64.,0.5),
+                    ..Default::default()
+                }),
+            }
+            let result=go(&other,&world,a.clone());
+            assert_eq!(next(&result).s("kind"),Some("forage"),"{case}: {result}");
+        }
     }
 
     #[test]
