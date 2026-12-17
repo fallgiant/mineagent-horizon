@@ -1,8 +1,8 @@
 # Horizon MineAgent verification
 
-The December 18 fleet selector was updated to `native-7ec3f5b-a9f6c56b5a5f` with bridge SHA-256 `3afd1140d079d0547dad9f1d66251c59db237f70982dd5ab969e6eece5f85645`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-f1857ad38446` with bridge SHA-256 `95bed7e30cf567ed39a38b59b38f719a75eb59ce9f9a53c32088fe2307f5edb0`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
-Build 206 comes from `b27aa3c`. The integrated suite passed 2,053 Rust and 1,080 Python tests. Changes include sulfur escape checks, recovery after a lost portal approach, shielded movement under blaze crossfire and additional shots at the final healing crystal.
+Build 209 comes from `f4ae895`. The integrated suite passed 2,066 Rust core tests, 15 native adapter tests and 1,087 Python tests. This version protects named inventory stacks, reserves cooking space and remembers the route back to unfinished End portal frames.
 
 The [supplied mixed End trial](results/dec18/end-mixed-v205.jsonl) on build 205 reached credits in 1,399.4 seconds. One bed hit dealt 36.05 damage. The bot cleared the crystals and finished the fight after the bed setup failed. The input sequence remained at 36. The saved-world audit confirmed the dragon kill and credits. This is a fallback win with a supplied iron kit and contributes zero fresh wins.
 
