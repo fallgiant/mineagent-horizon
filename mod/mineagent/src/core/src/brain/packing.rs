@@ -367,6 +367,17 @@ impl Brain {
             && (s.count("diamond_pickaxe") > 0 || s.count("netherite_pickaxe") > 0)
             && self.packing.spoil_candidate(args,s,free).is_some()
         {
+            // Between deep probe flights the water bucket is reused in
+            // place. All ten obsidian fit in one slot. A stocked, fed
+            // miner need not discard another stack for a hypothetical
+            // workshop after the throw cooldown expires. A new material
+            // consuming that last slot immediately restores eligibility.
+            if free > 0 && crate::progression::deep_meal::equipped(s, 0)
+                && crate::progression::deep_meal::reserve(s) >= 8
+            {
+                self.packing.aiming = None;
+                return false;
+            }
             // Never keep an authorized throw queued across a turn. On
             // every snapshot re-check stock, ground, threats and the stair.
             let aim = stair_throw(s,w);
@@ -622,6 +633,41 @@ mod tests {
             assert!(b.pack_supplies(&args,&s,&w));
             assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw{index:9,all:true}));
         }
+    }
+
+    #[test]
+    fn fed_probe_keeps_one_slot_and_does_not_discard_again_after_a_flight() {
+        let (mut s, args) = credits_spoil();
+        s.pos.y = -50.;
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[1] = Some(Item::new("water_bucket", 1));
+        s.inventory[2] = Some(Item::new("cooked_beef", 4));
+        s.inventory[3] = Some(Item::new("furnace", 1));
+        s.inventory[9..15].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[15] = Some(Item::new("cobblestone", 13));
+        s.inventory[16] = Some(Item::new("tuff", 2));
+        s.inventory[32..36].fill(Some(Item::new("stone_pickaxe", 1)));
+        let mut b = Brain::new("test", "epoch".into());
+        let w = GridWorld::flat();
+        assert_eq!(s.count("cobblestone"), 397);
+        assert!(b.pack_supplies(&args, &s, &w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index:9, all:true}));
+        s.inventory[9] = None;
+        s.inventory[16] = Some(Item::new("tuff", 5));
+        s.pos.y -= 4.;
+        s.pos.x += 4.;
+        s.millis += 10_100;
+        assert_eq!(s.count("cobblestone"), 333);
+        assert!(crate::progression::deep_meal::equipped(&s, 0));
+        assert!(!b.pack_supplies(&args, &s, &w));
+        assert!(b.pending_inventory.is_empty() && b.pending_look.is_none());
+        assert!(crate::workshop::can_accept(&s, &Item::new("obsidian", 10)));
+        // A genuinely new drop can consume the spare. Keep the same
+        // cooldown, permissions, health and minimum remaining stock.
+        s.inventory[9] = Some(Item::new("redstone", 4));
+        assert!(!b.pack_supplies(&args.clone().with("discardSurplus", false), &s, &w));
+        assert!(b.pack_supplies(&args, &s, &w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index:10, all:true}));
     }
 
     #[test]
