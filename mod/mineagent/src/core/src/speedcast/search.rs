@@ -343,6 +343,37 @@ fn overlap(origin: BlockPos, end: BlockPos, surveys: &VecDeque<BlockPos>) -> f64
     (6. * (f64::from(RADIUS) - nearest.sqrt())).min(120.)
 }
 
+// Prefer a clear forward view once a full dry leg is possible. Each of
+// three short eye-height rays ends at the first obstruction or unknown
+// cell. Only geometry matters here, never the identity or location of a
+// hidden source. At most 16 long endpoints x 12 cells, from the existing
+// frontier cache before its local escape reserve is released.
+fn outlook(w: &dyn BlockView, from: BlockPos, end: BlockPos) -> f64 {
+    let dx = end.x - from.x;
+    let dz = end.z - from.z;
+    if end.y < 48 || dx*dx + dz*dz <= 12*12 {
+        return 0.;
+    }
+    // Pick the nearest octant. Rays follow the next four full cells of
+    // that lane and its two neighbors. Partial sight still has value.
+    let x = if dx.abs()*5 < dz.abs()*2 { 0 } else { dx.signum() };
+    let z = if dz.abs()*5 < dx.abs()*2 { 0 } else { dz.signum() };
+    let mut blocked = 0;
+    for side in [-1, 0, 1] {
+        let a = (x - side*z).signum();
+        let b = (z + side*x).signum();
+        for n in 1..=4 {
+            if !w.block(end.offset(a*n,1,b*n)).is_some_and(|cell|
+                cell.collision == 0. && cell.fluid == Fluid::None && !cell.dangerous)
+            {
+                blocked += 5-n;
+                break;
+            }
+        }
+    }
+    4. * f64::from(blocked)
+}
+
 // A sequence of locally fresh parallel tracks can still close a large
 // loop. Rank prolonged searches by progress toward the nearest edge of
 // the actual bank observations. Include the origin so an outbound leg
@@ -495,8 +526,9 @@ impl Speedcast {
         let planner = &mut self.survey.mining_frontier;
         if s.count("water_bucket") > 0 {
             let old = self.survey.old_lanes.nearby(s.tick, s.feet());
-            let result = planner.scored_frontier(&terrain, w, heading, span, exit, Some(&|from,p,trail|
-                lava_coverage(from,p,trail) + old_lane_cost(from,p,&old)));
+            let result = planner.view_frontier(&terrain, w, heading, span, exit,
+                Some((&|from,p,trail| lava_coverage(from,p,trail) + old_lane_cost(from,p,&old),
+                    Some(outlook))));
             if result.is_some() {
                 self.survey.old_lanes.record(s.tick, s.feet());
             }
@@ -1535,6 +1567,49 @@ mod tests {
         assert!(history.nearby(3001,old.offset(0,17,0)).is_empty());
         assert!(history.nearby(3001,BlockPos::new(299*16,64,0)).is_empty());
         assert!(history.nearby(1,old).is_empty() && history.points.is_empty());
+    }
+
+    #[test]
+    fn lookout_stops_at_occlusion_and_never_uses_hidden_source_identity() {
+        for (x,z) in DIR {
+            let mut sim = prep();
+            let origin = sim.snapshot().feet();
+            let end = origin.offset(16*x,0,16*z);
+            let open = Survey::new(&sim.world, 13);
+            assert_eq!(outlook(&open,origin,end),0.);
+            assert_eq!(open.seen.borrow().len(),12);
+            for side in -1..=1 {
+                sim.world.set(end.offset(x+side*z,1,z-side*x),"stone");
+            }
+            for id in ["air","lava","water","stone"] {
+                sim.world.set(end.offset(2*x,1,2*z),id);
+                let blocked = Survey::new(&sim.world, 4);
+                assert_eq!(outlook(&blocked,origin,end),48.);
+                assert_eq!(blocked.seen.borrow().len(),3);
+            }
+            let unknown = Survey::new(&sim.world,0);
+            assert_eq!(outlook(&unknown,origin,end),48.);
+            assert_eq!(outlook(&unknown,origin,origin.offset(9*x,0,9*z)),0.);
+        }
+    }
+
+    #[test]
+    fn surface_lava_scout_picks_an_open_lane_over_a_blind_wall() {
+        let mut sim = prep();
+        let s = sim.snapshot();
+        // The initial direction is +X. A wall beyond the endpoint does
+        // not interfere with the dry approach, but blocks onward sight.
+        for z in -24..=24 {
+            for y in 64..=68 {
+                sim.world.set(BlockPos::new(17,y,z),"stone");
+            }
+        }
+        let mut policy = Speedcast::default();
+        let counted = Survey::new(&sim.world,LIMIT+1);
+        let p = policy.mining_frontier(&s,&counted,0,16.,None).unwrap();
+        assert_eq!(outlook(&sim.world,s.feet(),p),0.,"{p:?}");
+        assert!(p.x < 16 && p.dist_sqr(s.feet()) > 12*12,"{p:?}");
+        assert!(!counted.denied.get() && counted.seen.borrow().len()<=LIMIT);
     }
 
     #[test]

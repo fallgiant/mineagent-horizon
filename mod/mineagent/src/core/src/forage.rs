@@ -20,6 +20,7 @@ mod trees;
 pub(crate) use trees::canopy_matches;
 
 type Action = (String, Json);
+type ViewPenalty = fn(&dyn BlockView, BlockPos, BlockPos) -> f64;
 type CoveragePenalty<'a> = &'a dyn Fn(BlockPos, BlockPos, &std::collections::VecDeque<BlockPos>) -> f64;
 
 #[derive(Default)]
@@ -908,6 +909,21 @@ impl Forage {
         exit: Option<BlockPos>,
         coverage: Option<CoveragePenalty<'_>>,
     ) -> Option<BlockPos> {
+        self.view_frontier(s,w,heading,span,exit,coverage.map(|score| (score,None)))
+    }
+
+    // Keep the visibility preference separate from the route history.
+    // The caller sees only the same read-limited view as the pathfinder.
+    pub(crate) fn view_frontier(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        heading: u32,
+        span: f64,
+        exit: Option<BlockPos>,
+        ranking: Option<(CoveragePenalty<'_>, Option<ViewPenalty>)>,
+    ) -> Option<BlockPos> {
+        let coverage = ranking.map(|(score,_)|score);
         let origin = s.feet();
         if !can_survey(s, w, exit) {
             return None;
@@ -1125,6 +1141,9 @@ impl Forage {
                     }
                     if let Some(penalty) = coverage_cost {
                         cost += penalty;
+                        if let Some((_, Some(view_cost))) = ranking {
+                            cost += view_cost(w,origin,p);
+                        }
                     } else if shore {
                         // A visible landmark beats a blind 16-block outward
                         // gain (10 per block) plus heading (3 per block).
