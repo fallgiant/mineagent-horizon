@@ -264,9 +264,11 @@ impl Packing {
                     .map(|other| other.count).sum::<u32>() >= 256
         }))?;
         // A refused click or an immediate pickup leaves the quantity
-        // unchanged. Don't keep dropping into the same wall. Emergency
-        // packing stays available under its original, stricter slot gate.
-        if free > 2 && self.last_spoil.as_ref().is_some_and(|(id,before,at)|
+        // unchanged. Don't keep dropping into the same wall. Apply the
+        // same guard to healthy solo credits runs down to the last slot.
+        // Emergency food packing retains its original stricter slot gate.
+        if (free > 2 || early_room(args, s))
+            && self.last_spoil.as_ref().is_some_and(|(id,before,at)|
             s.count(id).saturating_add(64) > *before && at.dist_sqr(s.feet()) < 36)
         {
             return None;
@@ -439,6 +441,22 @@ mod tests {
         let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
             .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
         (s,args)
+    }
+
+    #[test]
+    fn cramped_healthy_scout_does_not_repeat_a_wall_pickup() {
+        for free in 0..=2 {
+            let (mut s, args) = credits_spoil();
+            s.inventory[32..36-free].fill(Some(Item::new("stone_pickaxe",1)));
+            let mut b = Brain::new("test","epoch".into());
+            let w = GridWorld::flat();
+            assert!(b.pack_supplies(&args,&s,&w));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw {index:9,all:true}));
+            s.millis += 6000;
+            assert!(!b.pack_supplies(&args,&s,&w));
+            s.pos.x += 7.;
+            assert!(b.pack_supplies(&args,&s,&w));
+        }
     }
 
     #[test]

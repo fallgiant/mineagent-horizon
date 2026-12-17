@@ -436,6 +436,16 @@ impl Brain {
             m.step_deadline = 0;
             m.safe_ticks = 0;
         }
+        // A thrown stack can bounce off the tunnel face. Resume travel
+        // promptly on an observed free slot, while retaining the normal
+        // timeout if the operation was refused or the drop was recovered.
+        if s.millis < m.next_check && m.phase == "packing"
+            && let Some(slot) = m.next.i("discardSlot")
+            && self.pending_inventory.is_empty() && s.on_ground
+            && s.item(slot as usize).is_none()
+        {
+            m.next_check = 0;
+        }
         if s.millis < m.next_check {
             return None;
         }
@@ -653,6 +663,11 @@ impl Brain {
         if !self.campaign_work_unsafe(s) && self.pack_supplies(&m.args, s, w) {
             m.phase = "packing";
             m.next = Json::obj().with("kind", "packing");
+            if m.args.b("creditsRun") == Some(true) && s.feet().y < 48
+                && let Some(InvOp::Throw { index, all: true }) = self.pending_inventory.front()
+            {
+                m.next.set("discardSlot", *index as u32);
+            }
             m.job = self.jobs.running().map(|j| j.id.clone());
             m.next_check = s.millis + 1500;
             return None;

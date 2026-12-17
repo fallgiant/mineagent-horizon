@@ -396,10 +396,12 @@ impl Campaign {
     }
 
     // A downhill goal can register when the feet enter its block, several
-    // ticks before landing. The compact controller requires ground contact.
-    // Wait only on a dry final step, never while falling into unknown terrain.
+    // ticks before landing. Both casting and inventory maintenance require
+    // ground contact. Skipping packing between stair flights can spend the
+    // entire probe on a transient full pack. Wait only above dry support.
     fn settling_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
-        if self.awaiting || self.phase != "exploring" || self.last.s("strategy") != Some("approach_bank")
+        if self.awaiting || self.phase != "exploring"
+            || !matches!(self.last.s("strategy"), Some("approach_bank" | "deep_lake_probe" | "rejoin_lake_probe"))
             || s.on_ground || s.vel.y > 0. || s.gliding || s.vehicle.is_some()
             || s.in_water || s.in_lava || s.on_fire || s.damage_taken > 0. || s.hurt_time > 0
             || s.health < 16. || s.food < 16
@@ -5618,6 +5620,49 @@ mod tests {
         assert!(!c.survey_lakes(&stage));
         s.food = 15;
         assert_ne!(plan(&c, &s).get("next").unwrap().b("seekLake"), Some(true));
+    }
+
+    #[test]
+    fn deep_probe_packs_on_the_first_grounded_snapshot_before_replanning() {
+        for strategy in ["deep_lake_probe", "rejoin_lake_probe"] {
+            let (mut b, mut s, mut w) = fixture();
+            w.ground = -47;
+            s.pos.y = -47.;
+            s.integrated = true;
+            s.inventory[..36].fill(Some(Item::new("stone_pickaxe", 1)));
+            s.inventory[9..15].fill(Some(Item::new("cobblestone", 64)));
+            s.inventory[15] = Some(Item::new("cobblestone", 13));
+            s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+            s.inventory[1] = Some(Item::new("water_bucket", 1));
+            s.inventory[2] = Some(Item::new("cooked_beef", 1));
+            start(&mut b, &s, &w, goal("credits").with("freshWorld",true).with("discardSurplus",true));
+            let mut c = b.campaign.take().unwrap();
+            c.phase = "exploring";
+            c.last = Json::obj().with("strategy", strategy);
+            s.on_ground = false;
+            s.pos.y = -46.72;
+            s.vel.y = -0.21;
+            assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+            assert!(!c.awaiting && b.mission.is_none());
+            s.pos.y = -47.;
+            s.on_ground = true;
+            s.vel.y = 0.;
+            s.millis += 100;
+            assert_eq!(b.campaign_plan(&mut c,&s,&w),None);
+            assert!(c.awaiting);
+            assert_eq!(s.count("cobblestone"),397);
+            b.mission_tick(&s,&w);
+            assert_eq!(b.mission_status().s("phase"),Some("packing"));
+            assert_eq!(b.pending_inventory.pop_front(),Some(InvOp::Throw { index:9, all:true }));
+            s.millis += 100;
+            b.mission_tick(&s,&w);
+            assert_eq!(b.mission_status().s("phase"),Some("packing"),"no receipt yet");
+            s.inventory[9] = None;
+            s.millis += 50;
+            b.mission_tick(&s,&w);
+            assert_ne!(b.mission_status().s("phase"),Some("packing"));
+            assert!(b.pending_inventory.is_empty());
+        }
     }
 
     #[test]
