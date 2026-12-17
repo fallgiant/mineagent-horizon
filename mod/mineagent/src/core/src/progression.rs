@@ -1367,7 +1367,13 @@ impl<'a> Survey<'a> {
             return Some(self.provision());
         }
         let stock = |id: &str| self.stock.get(&normalize(id)).copied().unwrap_or(0);
-        if ready >= target || !self.can_cast || stock("furnace") == 0 || stock("raw_iron") > 0
+        // Loose ore from the return stair need not veto the only
+        // conventional lava probe. Charge a whole cold coal item for
+        // the meal and reserve enough separate fuel for every ingot.
+        let ore = stock("raw_iron");
+        let coal = stock("coal") + stock("charcoal");
+        let spare = deep && self.tier >= 4 && coal.saturating_sub(1) >= ore.div_ceil(8);
+        if ready >= target || !self.can_cast || stock("furnace") == 0 || (ore > 0 && !spare)
             || s.inventory.iter().take(36).filter(|it| it.is_none()).count() < 2
         {
             return None;

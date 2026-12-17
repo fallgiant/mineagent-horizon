@@ -123,7 +123,9 @@ pub(crate) fn equipped_with_return(s: &Snapshot, flat: u32, extra_cuts: u32) -> 
     let pack = &s.inventory[..s.inventory.len().min(36)];
     pack.iter().flatten().any(|it| {
         matches!(it.short(), "diamond_pickaxe" | "netherite_pickaxe")
-            && it.durability_left().is_some_and(|n| n >= wear.saturating_add(extra_cuts))
+            && it
+                .durability_left()
+                .is_some_and(|n| n >= wear.saturating_add(extra_cuts))
     }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
 }
 
@@ -145,7 +147,15 @@ pub(super) fn before_probe(s: &Snapshot, w: &dyn BlockView, next: &Json, args: &
                     .all(|&id| targets.iter().any(|v| v.as_str() == Some(id)))
             })
         && equipped(s, 0)
-        && mine_cover(w, s.feet())
+        && (mine_cover(w, s.feet())
+            || args.b("prepareSurfaceProbe") == Some(true)
+                && args.i("lakeSearchLegs").is_none()
+                && s.feet().y >= 48
+                && w.min_y() <= BANK_Y - 2
+                && (2..=6).all(|dy| {
+                    w.block(s.feet().offset(0, dy, 0))
+                        .is_some_and(|b| b.is_air())
+                }))
 }
 
 #[cfg(test)]
@@ -227,6 +237,40 @@ mod tests {
             w.set(s.feet().offset(0, 3, 0), "gravel");
             assert!(!before_probe(&s, &w, &scout, &a));
         }
+    }
+
+    #[test]
+    fn late_bank_scout_cooks_beef_with_incidental_ore_only_when_fuel_covers_both() {
+        let (mut s, _, a) = setup();
+        let w = GridWorld::flat();
+        s.pos = BlockPos::new(0, 64, 0).bottom_center();
+        s.inventory[9] = Some(Item::new("beef", 3));
+        s.inventory[11] = Some(Item::new("oak_planks", 2));
+        s.inventory[15] = Some(Item::new("cooked_chicken", 1));
+        s.inventory[16] = Some(Item::new("raw_iron", 1));
+        s.inventory[17] = Some(Item::new("coal", 8));
+        let step = |s: &Snapshot, args: &Json| {
+            plan(s, &w, &EventStore::new("qa".into()), args)
+                .get("next")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(step(&s, &a).s("kind"), Some("scout"));
+        let a = a.with("prepareSurfaceProbe", true);
+        let meal = step(&s, &a);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{meal}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("input"), Some("minecraft:beef"));
+        assert_eq!(job.s("fuel"), Some("minecraft:coal"));
+        assert_eq!(job.i("count"), Some(1));
+        for (fuel, ore) in [(1, 1), (2, 9)] {
+            s.inventory[17] = Some(Item::new("coal", fuel));
+            s.inventory[16] = Some(Item::new("raw_iron", ore));
+            assert_ne!(step(&s, &a).b("portalMeal"), Some(true));
+        }
+        s.inventory[17] = Some(Item::new("coal", 8));
+        s.inventory[18] = Some(Item::new("cooked_beef", 1));
+        assert_ne!(step(&s, &a).b("portalMeal"), Some(true));
     }
 
     #[test]

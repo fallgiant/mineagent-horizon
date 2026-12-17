@@ -1956,8 +1956,9 @@ impl Brain {
         let prepare = credits && c.deep_lake.untried() && stage.b("surveyLakes") != Some(false)
             && stage.b("explore") != Some(false)
             && (stage.i("lakeSearchLegs").is_none() || c.survey_budget_available(&stage));
+        let surface_meal = prepare && c.deep_lake.needs_surface_meal(s, &stage);
         let mut args = stage.with("pinnedGather", true).with("returnForHandles",returning)
-            .with("prepareDeepMeal",prepare);
+            .with("prepareDeepMeal",prepare).with("prepareSurfaceProbe",surface_meal);
         // Bound surface detours independently of the total campaign budget.
         // Even an unlucky desert must eventually return to conventional mining.
         if credits || args.b("freshWorld") == Some(true) {

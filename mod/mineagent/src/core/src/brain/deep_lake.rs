@@ -63,19 +63,28 @@ impl Probe {
         self.misses.len()
     }
 
-    fn surface_ready(&self, s: &Snapshot, stage: &Json) -> bool {
+    fn surface_candidate(&self, s: &Snapshot, stage: &Json) -> bool {
         self.untried()
             && self.misses.len() == MISSES
             && authorized(stage)
             && stage.i("lakeSearchLegs").is_none()
             && deep_meal::equipped(s, 0)
-            && deep_meal::reserve(s) >= 8
             && !s.using_item
             && s.damage_taken <= 0.
             && !self
                 .rejected
                 .iter()
                 .any(|p| super::horizontal_dist_sqr(*p, s.feet()) <= 36)
+    }
+
+    fn surface_ready(&self, s: &Snapshot, stage: &Json) -> bool {
+        self.surface_candidate(s, stage) && deep_meal::reserve(s) >= 8
+    }
+
+    // After a real conventional survey, a missing cooked ration can
+    // prevent both the first flight and the dry walk down from a ridge.
+    pub(super) fn needs_surface_meal(&self, s: &Snapshot, stage: &Json) -> bool {
+        s.feet().y >= 48 && self.surface_candidate(s, stage) && deep_meal::reserve(s) < 8
     }
 
     // A high ridge would overrun the return trail before reaching the
@@ -501,6 +510,30 @@ mod tests {
             probe.missed_bank(s.feet().offset(-8 * (i as i32 + 1), 0, 0));
         }
         (s, w, probe, stage)
+    }
+
+    #[test]
+    fn surface_cooking_needs_twelve_distinct_misses_and_actual_ration_debt() {
+        for y in [64, MAX_MOUTH + 1] {
+            let (mut s, _, mut probe, stage) = surface(y);
+            assert!(!probe.needs_surface_meal(&s, &stage));
+            s.inventory[3] = None;
+            assert!(!probe.surface_ready(&s, &stage));
+            assert!(probe.needs_surface_meal(&s, &stage));
+            for a in [
+                stage.clone().with("allowBreak", false),
+                stage.clone().with("surveyLakes", false),
+                stage.clone().with("lakeSearchLegs", 12),
+                stage.clone().with("explore", false),
+            ] {
+                assert!(!probe.needs_surface_meal(&s, &a));
+            }
+            probe.misses.pop();
+            assert!(!probe.needs_surface_meal(&s, &stage));
+            probe.missed_bank(s.feet());
+            probe.legs = 1;
+            assert!(!probe.needs_surface_meal(&s, &stage));
+        }
     }
 
     #[test]
