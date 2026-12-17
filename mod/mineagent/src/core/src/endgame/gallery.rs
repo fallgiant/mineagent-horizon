@@ -80,6 +80,7 @@ pub(super) fn stair_center(w: &dyn BlockView, p: BlockPos) -> bool {
 pub(super) struct Trail {
     floors: Vec<BlockPos>,
     surveyed: Vec<BlockPos>,
+    regions: Vec<BlockPos>,
     returning: Option<(BlockPos, u64)>,
     failed: Option<(BlockPos, u64, usize)>,
     pub(super) limited: bool,
@@ -97,8 +98,24 @@ impl Trail {
     pub(super) fn mark(&mut self, at: BlockPos) {
         if self.surveyed.len() < 192 && !self.surveyed.contains(&at) {
             self.surveyed.push(at);
+            // Credit a region only on physical survey. Neither button
+            // retries nor walking the same corridor can renew the budget.
+            if self.regions.len() < 48 && !self.regions.iter().any(|p| p.dist_sqr(at) < 36) {
+                self.regions.push(at);
+            }
         }
     }
+    // Wide, branching structures spend multiple handoffs looking, opening
+    // and passing each door. Fund at most four more per new six-block
+    // region, with no extension for blind roof or column searches.
+    pub(super) fn search_budget(&self, corridor: bool) -> usize {
+        if corridor {
+            192 + 4 * self.regions.len()
+        } else {
+            192
+        }
+    }
+
     pub(super) fn known(&self, p: BlockPos) -> bool {
         self.surveyed
             .iter()
@@ -109,6 +126,7 @@ impl Trail {
         Json::obj()
             .with("treads", self.floors.len())
             .with("surveyed", self.surveyed.len())
+            .with("regions", self.regions.len())
             .with("failedSurveys", self.failed.map_or(0, |(_, _, n)| n))
             .with("searchLimited", self.limited)
             .with("returning", self.returning.map(|(p, _)| p.arr()))
@@ -616,6 +634,24 @@ impl Trail {
 mod tests {
     use super::*;
     use crate::sim::GridWorld;
+    #[test]
+    fn survey_budget_only_rewards_distinct_observed_regions_and_stays_bounded() {
+        let mut trail = Trail::default();
+        let f = BlockPos::new(0, 64, 0);
+        assert_eq!(trail.search_budget(true), 192);
+        for i in 0..500 {
+            trail.mark(f.offset(i % 6, 0, 0));
+        }
+        assert_eq!(trail.search_budget(true), 196);
+        trail.mark(f.offset(0, -6, 0));
+        assert_eq!(trail.search_budget(true), 200);
+        for i in 1..=200 {
+            trail.mark(f.offset(i * 6, 0, 0));
+        }
+        assert_eq!(trail.search_budget(true), 384);
+        assert_eq!(trail.search_budget(false), 192);
+    }
+
     #[test]
     fn room_walk_does_not_reverse_into_pursuers_or_a_visible_creeper() {
         use crate::snapshot::EntityInfo;

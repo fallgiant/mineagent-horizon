@@ -3162,7 +3162,7 @@ impl Endgame {
             || s.in_lava
             || s.on_fire
             || s.vehicle.is_some()
-            || self.room_search >= 192
+            || self.room_search >= self.gallery.search_budget(self.sight_corridor && self.roof_edge.is_none())
         {
             return None;
         }
