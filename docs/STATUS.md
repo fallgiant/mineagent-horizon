@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-eacff7bb7c8d` with bridge SHA-256 `87c72e103ff81d53080184fea1f380a14d23ec139702c10ddc12eb90043575e7`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-d9a4f49bee32` with bridge SHA-256 `64bb79631656367d931ea457db80a26326c5804af92bbd801fe188866009480c`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,8 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+Fresh series 19 and 20 failed before entering the Nether. I stopped both after [72 additional attempts each](results/dec17/stalls19-20.json) without changes in sampled position, inventory or verified steps. The first stalled beneath poplar trees. The second crafted two buckets and ignition but abandoned its water search at Y39 before any surface leg. A [supplied gravel pocket reconstruction](results/dec17/gravel_egress1.jsonl) on `d9a4f49bee32` verified an autonomous 24-level ascent in 704 ticks, all 83 water cells intact, zero damage and a continued water search on the surface. It does not test lake discovery or count as a win.
 
 The [dry obsidian pickup](results/dec17/obsidian_fringe1.jsonl) on `bcdb1241cd99` used a supplied diamond pick to reach the first safe block 13 blocks away. The server recorded one mined block, one obsidian in inventory, a sealed nearby lava source and no damage in 294 ticks. A [second nine-donor portal](results/dec17/edge_cast10.jsonl) on `9f02921defa4` took 882 ticks to enter, compared with 877 previously. These trials show successful transit but no demonstrated speed gain.
 
