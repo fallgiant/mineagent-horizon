@@ -1008,6 +1008,7 @@ pub struct Endgame {
     // Head identity, observed health and the tick of its last change.
     steady_dragon: Option<(i32, f32, u64)>,
     next_outer_pass: u64,
+    high_watch: Option<(i32, u64)>,
     next_flank: u64,
     flank_leg: Option<(BlockPos, String, u64)>,
     flank_miss: Option<(BlockPos, BlockPos, u64)>,
@@ -1670,7 +1671,17 @@ impl Endgame {
             // of the island. Start drawing before it crosses the survey ring
             // only when it will enter the ordinary lane by release.
             let early = s.tick - since < 600;
-            if early && (s.dragon_phase != Some(0) || s.using_item
+            // On the way up to a landing, the head can cross the near
+            // side of the tower ring just outside ordinary draw range.
+            // Only spend surplus after the tower survey, and insist that
+            // the projected release is back inside the ordinary envelope.
+            let inbound = (early || !Self::bow_reserve(s, Some(hp)))
+                && s.dragon_phase == Some(2) && self.flight_surplus(s, head.health, arrows)
+                && head.pos.distance(s.pos) > 40. && head.pos.y >= s.pos.y + 15.
+                && head.vel.y >= 0. && !s.using_item
+                && w.block(s.feet().down()).is_some_and(|b| b.id=="end_stone")
+                && !s.entities.iter().any(|e| Self::incoming_fireball(s,e));
+            if early && !inbound && (s.dragon_phase != Some(0) || s.using_item
                 || head.pos.horizontal_length() <= 36. || arrows < 32
                 || !w.block(s.feet().down()).is_some_and(|b| b.id == "end_stone")
                 || s.entities.iter().any(|e| Self::incoming_fireball(s, e)))
@@ -1680,7 +1691,7 @@ impl Endgame {
                 || !head.vel.is_finite() || head.vel.length() > 1.2
                 || s.health < 18. || s.food < 16 || s.hurt_time > 0 || s.damage_taken > 0.
                 || self.arena_hurt.is_some_and(|(t,_)| s.tick.saturating_sub(t) < 100)
-                || !Self::bow_reserve(s, Some(hp)) || !dry(w,s.feet())
+                || !(inbound || Self::bow_reserve(s, Some(hp))) || !dry(w,s.feet())
                 || s.entities.iter().any(|e| e.alive && e.id != head.id &&
                     (e.is_player || e.tamed || e.custom_named
                         || (e.hostile || e.short_kind() == "area_effect_cloud")
@@ -1688,7 +1699,10 @@ impl Endgame {
             { return None; }
             for ticks in [0., 12., 24.] {
                 let p = head.pos.add(head.vel.scale(ticks));
-                if early && (p.y < s.pos.y + 11. || p.distance(s.pos) > 40.
+                if inbound && (ticks == 24. && (p.distance(s.pos)>40. || p.horizontal_length()>36.)
+                    || p.distance(s.pos) > head.pos.distance(s.pos))
+                { return None; }
+                if early && !inbound && (p.y < s.pos.y + 11. || p.distance(s.pos) > 40.
                     || (ticks == 24. && p.horizontal_length() > 36.))
                 { return None; }
                 if p.y < s.pos.y + 7. || p.horizontal_length() < 15.
@@ -2098,6 +2112,65 @@ impl Endgame {
         None
     }
 
+    // Phase 2 sometimes climbs well above even a vertical full draw.
+    // After surveying all towers, running another circuit cannot close
+    // a vertical gap. Keep a short watch at a safe inner stance instead.
+    fn watch_climb(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> bool {
+        if s.dragon_phase != Some(2)
+            || self.shots.len() < 10
+            || s.tick < self.wait_for_arrow
+            || !s.on_ground
+            || s.using_item
+            || s.hurt_time > 0
+            || s.damage_taken != 0.
+            || s.health < 17.
+            || s.food < 14
+            || s.on_fire
+            || s.in_water
+            || s.in_lava
+            || !(9.0..=18.).contains(&s.pos.horizontal_length())
+            || self
+                .arena_hurt
+                .is_some_and(|(at, _)| s.tick.saturating_sub(at) < 100)
+            || !dry(w, s.feet())
+            || !w
+                .block(s.feet().down())
+                .is_some_and(|b| b.id == "end_stone")
+        {
+            return false;
+        }
+        let Some(head) = plan.s("uuid").and_then(|id| s.entity_by_uuid(id)) else {
+            return false;
+        };
+        if !head.alive
+            || !head.hostile
+            || head.short_kind() != "ender_dragon"
+            || !(0.9..=1.1).contains(&head.width)
+            || !head.health.is_some_and(|h| h > 0.)
+            || !head.pos.is_finite()
+            || !head.vel.is_finite()
+            || head.vel.y < 0.
+            || head.pos.y - s.pos.y < 51.
+            || self.interrupt_for_breath(s, s.feet())
+            || s.entities.iter().any(|e| {
+                e.alive
+                    && (e.is_player
+                        || e.tamed
+                        || e.custom_named
+                        || matches!(e.short_kind(), "end_crystal" | "dragon_fireball")
+                        || (e.hostile || e.short_kind() == "area_effect_cloud")
+                            && e.pos.distance_sqr(s.pos) < 144.)
+            })
+        {
+            return false;
+        }
+        let (id, start) = *self.high_watch.get_or_insert((head.id, s.tick));
+        head.id == id
+            && s.tick
+                .checked_sub(start)
+                .is_some_and(|elapsed| elapsed < 200)
+    }
+
     // The entity feed has a finite radius. Survey the ring from the inside
     // instead of pursuing an airborne dragon off the rim to find the fight.
     fn arena(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -2153,6 +2226,9 @@ impl Endgame {
         }
         if !staging && !perched && let Some(step) = self.volley(s, w, plan) {
             return Some(step);
+        }
+        if !staging && self.watch_climb(s,w,plan) {
+            return Some(observe());
         }
         // A short quiver must not bypass the checked approach and dispatch
         // a long chase through the breath lane. Keep the verified flank
@@ -2280,6 +2356,9 @@ impl Endgame {
     /// The first mission after crossing can be food or recovery, and by
     /// the next eye-material request the original portal may be unloaded.
     pub(crate) fn observe(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if s.dragon_phase != Some(2) || s.dimension.trim_start_matches("minecraft:") != "the_end" {
+            self.high_watch = None;
+        }
         self.cycle.observe(s, w);
         if let Some(lower) = self.cliff.landed(s, w) {
             if self.lower_stairs.len() == 8 { self.lower_stairs.pop_front(); }
@@ -5465,6 +5544,102 @@ mod tests {
         s.entities.pop();
         w.set(s.feet().down(),"air");
         assert!(policy.volley(&s,&w,&plan).is_none());
+    }
+
+    #[test]
+    fn high_landing_watch_is_bounded_and_rechecks_the_arena() {
+        let (mut s, mut w, plan) = ordinary_perch();
+        s.pos = Vec3::new(-10.5, 64., -6.5);
+        s.dragon_phase = Some(2);
+        s.entities[0].pos = Vec3::new(-32., 120., 5.);
+        s.entities[0].vel = Vec3::new(0.2, 0.065, 0.);
+        let mut policy = Endgame::default();
+        policy.observe(&s, &w);
+        assert!(!policy.watch_climb(&s, &w, &plan));
+        for id in 0..10 {
+            policy.shots.insert(id.to_string(), 1);
+        }
+        assert_eq!(policy.arena(&s, &w, &plan).unwrap().0, "game.get_state");
+        assert!(policy.high_watch.is_some());
+        s.tick += 199;
+        assert!(policy.watch_climb(&s, &w, &plan));
+        for kind in [
+            "end_crystal",
+            "dragon_fireball",
+            "area_effect_cloud",
+            "enderman",
+        ] {
+            let mut e = mob(kind, 500);
+            e.pos = s.pos.add(Vec3::new(5., 0., 0.));
+            e.hostile = kind == "enderman";
+            s.entities.push(e);
+            assert!(!policy.watch_climb(&s, &w, &plan), "{kind}");
+            s.entities.pop();
+        }
+        w.set(s.feet().down(), "air");
+        assert!(!policy.watch_climb(&s, &w, &plan));
+        w.set(s.feet().down(), "end_stone");
+        s.entities[0].vel.y = -0.1;
+        assert!(!policy.watch_climb(&s, &w, &plan));
+        s.entities[0].vel.y = 0.065;
+        s.tick += 1;
+        assert!(!policy.watch_climb(&s, &w, &plan));
+        s.dragon_phase = Some(3);
+        policy.observe(&s, &w);
+        assert!(policy.high_watch.is_none());
+        assert!(!policy.watch_climb(&s, &w, &plan));
+    }
+
+    #[test]
+    fn inbound_climb_needs_surplus_and_a_verified_release_lane() {
+        for case in [
+            "clear",
+            "leaving",
+            "wide",
+            "scarce",
+            "hurt",
+            "pending",
+            "crystal",
+            "descending",
+            "wall",
+        ] {
+            let (mut s, mut w, plan) = ordinary_perch();
+            s.pos = Vec3::new(10.5, 64., 0.5);
+            s.dragon_phase = Some(2);
+            s.entities[0].pos = Vec3::new(40.5, 95., 0.5);
+            s.entities[0].vel = Vec3::new(-0.55, 0.065, 0.);
+            s.entities[0].health = Some(155.);
+            let mut policy = Endgame::default();
+            for id in 0..10 {
+                policy.shots.insert(id.to_string(), 1);
+            }
+            match case {
+                "leaving" => s.entities[0].vel.x = 0.2,
+                "wide" => s.entities[0].vel.x = -0.12,
+                "scarce" => s.inventory[4] = Some(Item::new("arrow", 32)),
+                "hurt" => s.hurt_time = 1,
+                "pending" => policy.wait_for_arrow = s.tick + 10,
+                "crystal" => s.entities.push(mob("end_crystal", 500)),
+                "descending" => s.entities[0].vel.y = -0.2,
+                "wall" => {
+                    for y in 70..100 {
+                        w.set(BlockPos::new(20, y, 0), "obsidian");
+                    }
+                }
+                _ => {}
+            }
+            policy.observe(&s, &w);
+            let step = policy.volley(&s, &w, &plan);
+            if case == "clear" {
+                let (tool, args) = step.unwrap();
+                assert_eq!(tool, "combat.start_entity");
+                assert_eq!(args.i("seconds"), Some(2));
+                s.tick += 40;
+                assert!(policy.volley(&s, &w, &plan).is_none());
+            } else {
+                assert!(step.is_none(), "{case}");
+            }
+        }
     }
 
     #[test]
