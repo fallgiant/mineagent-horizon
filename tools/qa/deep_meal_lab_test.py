@@ -83,6 +83,22 @@ class TestDeepMeal(unittest.TestCase):
             with self.subTest(line=mutation.__code__.co_firstlineno), self.assertRaises(RuntimeError):
                 m.verify(rows, epoch, page)
 
+    def test_pickup_jump_requires_station_receipt_then_prompt_return(self):
+        rows, epoch, page = example()
+        row = dict(rows[0], pos=[m.START[0], m.START[1]+1, m.Z], ground=False,
+                   tick=105, cursor=55, items=dict(m.LEFT, furnace=0))
+        rows.insert(1, row)
+        with self.assertRaises(RuntimeError):
+            m.verify(rows, epoch, page)
+        page["events"][5]["data"]["position"] = ", ".join(map(str, m.tread(-1)))
+        rows.insert(2, dict(rows[2], tick=113, pos=m.tread(-1)))
+        self.assertEqual(m.verify(rows, epoch, page)["landing"], m.tread(4))
+        rows.insert(3, dict(rows[2], tick=137))
+        for r in rows[4:]:
+            r["tick"] += 20
+        with self.assertRaises(RuntimeError):
+            m.verify(rows, epoch, page)
+
     def test_idle_does_not_score(self):
         rows, epoch, page = example()
         with self.assertRaises(RuntimeError):

@@ -158,14 +158,24 @@ def verify(rows, epoch, page):
           and cooked["phase"] == "cleaned" and cooked["ownedStations"] == []
           and cooked["placedByHelper"] and not cooked.get("failure"), "Wrong meal or lost furnace")
     prev = first
-    probe = None
+    probe = pickup = None
     for r in rows:
         x, y, z = r["pos"]
         check(0 <= r["tick"]-prev["tick"] <= 35 and r["cursor"] >= prev["cursor"]
               and prev["legs"] <= r["legs"] <= 2 and not r["wet"]
-              and START[1]-4 <= y <= START[1] and z == Z and START[0] <= x <= START[0]+4
+              and START[1]-4 <= y <= START[1]+1 and z == Z and START[0]-1 <= x <= START[0]+4
               and abs((x-START[0])+(y-START[1])) <= 1 and abs(y-prev["pos"][1]) <= 1
               and r["strategy"] in (None, "deep_lake_probe"), ("Ascent, detour or discontinuity", r))
+        if y > START[1] or x < START[0]:
+            # A furnace on the first return tread forces a pickup jump.
+            # Confirm the actual site, cooked food and return to the seam.
+            if pickup is None:
+                pickup = r["tick"]
+            check(cooked.get("position") == ", ".join(map(str, tread(-1)))
+                  and r["tick"]-pickup <= 30 and r["cursor"] >= smelt["id"]
+                  and r["items"]["cooked_beef"] == 1 and x <= START[0]
+                  and (not r["ground"] or r["pos"] == tread(-1)),
+                  "Unrelated or sustained ascent during furnace pickup")
         if r["legs"]:
             check(r["strategy"] == "deep_lake_probe" and r["cursor"] >= smelt_ok["id"]
                   and r["items"] == LEFT, "Unfunded probe")
@@ -173,7 +183,7 @@ def verify(rows, epoch, page):
                 check(r["legs"] == 1, "Skipped first probe")
                 probe = r["tick"]
         else:
-            check(r["pos"] == START, "Moved before provisioning")
+            check(r["pos"] == START or y > START[1] or x < START[0], "Moved before provisioning")
         prev = r
     check(probe is not None and end["pos"] == tread(4) and end["ground"] and end["tick"] > probe,
           "Missing first grounded probe landing")
@@ -192,7 +202,7 @@ def trial(proc, epoch, cancelled):
         rows.append(row)
         if len(rows) % 10 == 0:
             audit(cursors)
-        check(row["pos"][1] <= START[1], "Climbed out of supplied mine")
+        check(row["pos"][1] <= START[1]+1, "Climbed out of supplied mine")
         if row["ground"] and row["pos"] == tread(4):
             break
         time.sleep(.035)
