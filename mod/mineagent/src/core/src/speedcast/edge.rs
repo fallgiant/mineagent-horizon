@@ -1066,6 +1066,41 @@ impl Run {
         best
     }
 
+    // Stay on the dry opening-water stance for the cut, the pickup
+    // and the low mould. Reprove each ray at the observed offset. If
+    // it clips the growing mould, the normal first-column route resumes.
+    fn opening_stance(&self, s: &Snapshot, w: &dyn BlockView, act: Act) -> bool {
+        let r = self.plan.rim;
+        if s.feet() != r.p(2, 1, -1)
+            || !s.on_ground || s.in_water || s.eye_in_water
+            || !r.dry(w, 2, -1) || !air(w, s.feet())
+            || matches!(s.crosshair, Some(Crosshair::Entity { .. }))
+        {
+            return false;
+        }
+        match act {
+            Act::Remove(q) if q == r.p(1, 0, 0) => {
+                let src = r.p(2, 0, 0);
+                self.water == Some(src) && source(w, src, true)
+                    && (self.cut.is_some()
+                        || self.owned == Some(q)
+                            && s.tick.saturating_sub(self.progress) < 12
+                            && w.block(q).is_some_and(|b| b.id == self.plug)
+                            && crate::interact::exposed_hit(w, s.eye(), q).is_some())
+            }
+            Act::Place(q, support, "cobblestone") if self.water.is_none()
+                && support == q.down() && s.tick.saturating_sub(self.progress) < 12
+                && [r.p(2,1,1), r.p(1,1,1), r.p(1,2,1), r.p(1,1,-2), r.p(1,2,-2)].contains(&q)
+                && air(w, q) && bank(w, support) && !occupied(s, q) =>
+            {
+                let args = xyz(support).with("face", "up");
+                crate::utility::command("world.use_block", &args, s, w)
+                    .is_some_and(|(reply, _)| reply.get("error").is_none())
+            }
+            _ => false,
+        }
+    }
+
     // After a scoop, the low pillars can often be poured directly from the
     // lateral bank. The first drain may also be visible from the lintel
     // stance. Never move to a new shortcut or change the prescribed face.
@@ -1385,7 +1420,7 @@ impl Run {
             if !solid(w, stand.down()) || !transit(w, stand) || !air(w, stand.up()) {
                 return Some(pause());
             }
-            if !self.bank_cast(s, w, act) {
+            if !self.bank_cast(s, w, act) && !self.opening_stance(s, w, act) {
                 return Some(walk(stand));
             }
         }
@@ -2877,6 +2912,95 @@ mod tests {
 
     // Geometry only. The simulated world cannot model vanilla fluid ticks.
     // Check actual ray picks from all prescribed stances after each edit.
+    #[test]
+    fn opening_stays_on_water_bank_through_six_receipted_placements() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let plug = r.p(1, 0, 0);
+            let src = r.p(2, 0, 0);
+            // Opening water click in the supplied fan trial was 0.17
+            // towards the plug and 0.02 back from cell centre.
+            sim.pos = r.p(2, 1, -1).bottom_center()
+                .add(Vec3::new(-0.17 * dir.1 as f64, 0., 0.17 * dir.0 as f64))
+                .add(Vec3::new(-0.02 * dir.0 as f64, 0., -0.02 * dir.1 as f64));
+            sim.world.set(plug, "dirt");
+            sim.world.set(src, "water");
+            sim.selected = 4;
+            sim.inventory[2] = None;
+            sim.give(3, "bucket", 2);
+            run.i = 2;
+            run.water = Some(src);
+            run.owned = Some(plug);
+            let s = snapshot(&sim);
+            assert!(run.opening_stance(&s, &sim.world, run.jobs[2].1));
+            let (yaw, pitch) = crate::geom::look_angles(s.eye(), plug.center());
+            sim.yaw = yaw;
+            sim.pitch = pitch;
+            assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0, "edge.break");
+            sim.world.set(plug, "water[level=1]");
+            sim.tick += 1;
+            run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(run.i, 2, "Four cooled supports are required");
+            for (x,z) in [(0,0),(3,0),(1,1),(2,1)] {
+                sim.world.set(r.p(x,0,z), "obsidian");
+            }
+            run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(run.i, 3);
+            assert!(can_collect(&snapshot(&sim), &sim.world, src));
+            sim.world.set(src, "air");
+            sim.world.set(plug, "air");
+            sim.selected = 1;
+            sim.give(2, "water_bucket", 1);
+            sim.give(3, "bucket", 1);
+            run.receipt = Some(Receipt {
+                nearby: vec![], act: run.jobs[3].1, clicked: sim.tick, before: 0, empty: 2,
+            });
+            for i in 4..=9 {
+                sim.tick += 5;
+                let mut step = run.next(&block_pick(&sim), &sim.world).unwrap();
+                assert_eq!(run.i, i);
+                if step.0 == "player.look" {
+                    sim.yaw = step.1.f("yaw").unwrap() as f32;
+                    sim.pitch = step.1.f("pitch").unwrap() as f32;
+                    sim.tick += 1;
+                    step = run.next(&block_pick(&sim), &sim.world).unwrap();
+                }
+                assert_eq!(step.0, "world.use_block", "{dir:?} step {i}");
+                let Act::Place(q, _, id) = run.receipt.as_ref().unwrap().act else { panic!() };
+                assert_eq!(id, "cobblestone");
+                sim.world.set(q, id);
+                sim.inventory[1].as_mut().unwrap().count -= 1;
+                assert!(run.receipt.as_ref().unwrap().done(&snapshot(&sim), &sim.world));
+            }
+        }
+    }
+
+    #[test]
+    fn opening_stance_expires_and_rejects_changed_terrain_or_ownership() {
+        let (r, mut sim) = fixture((0,1));
+        let mut run = launch(&sim);
+        let plug = r.p(1,0,0);
+        let src = r.p(2,0,0);
+        sim.pos = r.p(2,1,-1).bottom_center();
+        sim.world.set(plug, "dirt");
+        sim.world.set(src, "water");
+        run.water = Some(src);
+        let act = Act::Remove(plug);
+        let mut s = snapshot(&sim);
+        assert!(!run.opening_stance(&s, &sim.world, act));
+        run.owned = Some(plug);
+        assert!(run.opening_stance(&s, &sim.world, act));
+        sim.world.set(s.feet().down(), "lava");
+        assert!(!run.opening_stance(&s, &sim.world, act));
+        sim.world.set(s.feet().down(), "stone");
+        sim.world.set(src, "air");
+        assert!(!run.opening_stance(&s, &sim.world, act));
+        sim.world.set(src, "water");
+        s.tick = run.progress + 12;
+        assert!(!run.opening_stance(&s, &sim.world, act));
+    }
+
     #[test]
     fn every_edge_click_has_a_visible_support_in_all_four_rotations() {
         for dir in DIR {
