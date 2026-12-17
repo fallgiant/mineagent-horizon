@@ -338,6 +338,7 @@ impl Brain {
             && matches!(m.args.s("goal"),Some("eyes"|"dragon"))
             && (fleeing_volley || s.health<=retreat.max(10.)
                 || (s.health<=12. && (s.on_fire || s.hurt_time>0 || s.damage_taken>0.)));
+        let quiet = crate::progression::quiet_zombified_group(s, &m.args);
         let mut volley = false;
         let mut threats = Vec::new();
         let mut close = false;
@@ -345,6 +346,7 @@ impl Brain {
         for e in &s.entities {
             if !e.hostile
                 || crate::progression::neutral_piglin(s, e)
+                || (quiet && e.short_kind() == "zombified_piglin")
                 || !e.alive
                 || e.is_player
                 || e.short_kind() == "player"
@@ -883,7 +885,13 @@ impl Brain {
             // take priority above, including after a tracking gap.
             let arena = m.args.s("goal") == Some("dragon")
                 && matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end");
-            let args = if urgent && !fresh && !arena { &food } else { &m.args };
+            // Preserve the Nether meal planner and its restricted furnace
+            // permissions. The generic food goal looks for Overworld fuel.
+            let args = if urgent && !fresh && !arena && !crate::progression::fresh_nether(s, &m.args) {
+                &food
+            } else {
+                &m.args
+            };
             let plan = if let Some(plan) = roast {
                 // Keep normal job verification and station recovery. A failed
                 // attempt must not block the next ordinary emergency bite.
@@ -1819,6 +1827,69 @@ mod tests {
         sim.entities[0].is_player = true;
         sim.world.blocks.clear();
         assert!(b.combat.creeper_guard(&sim.snapshot(), &sim.world).is_none());
+    }
+
+    #[test]
+    fn urgent_nether_mission_keeps_the_funded_private_recovery_job() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        for (i, (item, count)) in [("chicken", 3), ("furnace", 2), ("wooden_pickaxe", 1),
+            ("stick", 1), ("white_wool", 1), ("diamond_pickaxe", 1)].into_iter().enumerate()
+        {
+            sim.give(i, item, count);
+        }
+        let mut s = sim.snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        s.integrated = true;
+        s.food = 10;
+        s.health = 1.78;
+        let mut b = Brain::new("trial", "epoch".into());
+        let args = Json::obj().with("goal", "dragon").with("pinnedGather", true)
+            .with("freshWorld", true).with("creditsRun", true)
+            .with("allowBreak", true).with("allowPlace", true);
+        b.mission_start(&args, &s, &sim.world);
+        b.mission_tick(&s, &sim.world);
+        let m = b.mission.as_ref().unwrap();
+        assert_eq!(m.phase, "smelting");
+        let job = m.next.get("arguments").unwrap();
+        assert_eq!(job.b("netherChicken"), Some(true));
+        assert_eq!(job.i("count"), Some(2));
+    }
+
+    #[test]
+    fn low_health_nether_survey_responds_to_pressure_not_the_static_hostile_flag() {
+        for case in ["quiet", "closing", "contact", "hit", "hurt_group", "attacker",
+                     "target", "other_mob", "remote", "noncredits"] {
+            let (mut b, sim) = waiting_mission();
+            let mut s = sim.snapshot();
+            s.integrated = case != "remote";
+            s.dimension = "minecraft:the_nether".into();
+            s.health = 1.78;
+            s.food = 10;
+            s.entities[0].kind = "minecraft:zombified_piglin".into();
+            s.entities[0].pos.x = 5.42;
+            let mut second = s.entities[0].clone();
+            second.id += 1;
+            second.pos.x = 7.33;
+            s.entities.push(second);
+            match case {
+                "closing" => s.entities[1].vel.x = -0.13,
+                "contact" => s.entities[0].pos.x = 4.4,
+                "hit" => s.damage_taken = 1.,
+                "hurt_group" => s.entities[1].hurt_time = 4,
+                "attacker" => s.attacker = Some(s.entities[1].id),
+                "target" => s.entities[1].targeting_me = true,
+                "other_mob" => s.entities[0].kind = "minecraft:piglin_brute".into(),
+                _ => {}
+            }
+            let m = b.mission.as_mut().unwrap();
+            m.dimension = s.dimension.clone();
+            m.args.set("freshWorld", true);
+            m.args.set("creditsRun", case != "noncredits");
+            let plan = crate::progression::plan(&s, &sim.world, &b.events, &m.args);
+            assert_eq!(plan.get("next").and_then(|n| n.s("kind")) == Some("escape"),
+                case != "quiet", "planner {case}");
+            assert_eq!(b.mission_escape(&s, &sim.world).is_some(), case != "quiet", "{case}");
+        }
     }
 
     #[test]

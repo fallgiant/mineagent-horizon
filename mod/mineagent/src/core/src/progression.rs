@@ -3420,6 +3420,29 @@ pub(crate) fn neutral_piglin(s: &Snapshot, e: &crate::snapshot::EntityInfo) -> b
         && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
 }
 
+pub(crate) fn fresh_nether(s: &Snapshot, args: &Json) -> bool {
+    matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+        && s.in_world && s.integrated && !s.creative
+        && args.s("goal") == Some("dragon") && args.b("freshWorld") == Some(true)
+        && args.b("creditsRun") == Some(true)
+        && s.players.iter().all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+}
+
+// The client classifies even passive zombified piglins as hostile. For
+// retreat decisions only, keep the whole group suspect if one member is
+// near, hurt, targeted us or is closing. Never infer that a trade, a mine
+// or a route through the herd is safe from these observations.
+pub(crate) fn quiet_zombified_group(s: &Snapshot, args: &Json) -> bool {
+    fresh_nether(s, args) && s.damage_taken <= 0. && s.hurt_time == 0 && !s.on_fire
+        && s.entities.iter().filter(|e| e.alive && e.short_kind() == "zombified_piglin").all(|e| {
+            let toward = s.pos.sub(e.pos);
+            e.pos.is_finite() && !e.targeting_me && !e.fuse_lit && s.attacker != Some(e.id)
+                && e.hurt_time == 0 && e.vel.is_finite() && e.pos.distance_sqr(s.pos) >= 16.
+                && e.vel.horizontal().dot(toward.horizontal().normalize()) < 0.08
+        })
+}
+
 /// Plan a step from real game observations. `count` means a carried total,
 /// unlike the relative output count of a crafting job. `eyeReserve` is the
 /// additional allowance for travel beyond the twelve empty frames.
@@ -3503,7 +3526,10 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     } else {
         None
     };
-    let mut nearby = s.entities.iter().filter(|e| e.alive && e.hostile && !neutral_piglin(s, e) && e.pos.distance_sqr(s.pos) < 25.0);
+    let quiet = quiet_zombified_group(s, args);
+    let mut nearby = s.entities.iter().filter(|e| e.alive && e.hostile
+        && e.pos.distance_sqr(s.pos) < 25.0 && !neutral_piglin(s, e)
+        && !(quiet && e.short_kind() == "zombified_piglin"));
     let contact = nearby.next();
     let danger = s.in_lava
         || s.on_fire
