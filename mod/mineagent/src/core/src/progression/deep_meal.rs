@@ -150,6 +150,38 @@ pub(crate) fn equipped_with_return(s: &Snapshot, flat: u32, extra_cuts: u32) -> 
     s.food >= 18 && equipped_except_hunger(s, flat, extra_cuts)
 }
 
+fn wear(y: i32, flat: u32) -> u32 {
+    3 * (y - BANK_Y) as u32 + 2 * FLIGHT as u32 * (FLAT_LEGS - flat) + 96
+}
+
+fn diamond_left(s: &Snapshot) -> u32 {
+    s.inventory.iter().take(36).flatten()
+        .filter(|it| matches!(it.short(), "diamond_pickaxe" | "netherite_pickaxe"))
+        .filter_map(|it| it.durability_left()).max().unwrap_or(0)
+}
+
+pub(crate) fn iron_left(s: &Snapshot, slot: usize) -> Option<u32> {
+    let it = s.item(slot)?;
+    (slot < 9 && it.short() == "iron_pickaxe" && it.count == 1
+        && it.plain_tool && it.enchantments.is_empty())
+        .then(|| it.durability_left()).flatten()
+}
+
+// Underwrite only the above-zero stair cuts with one immediately selectable
+// pick. Return its slot and stop-wear for this flight. Air or cheap soil
+// reduces the deficit automatically on the next grounded handoff.
+pub(crate) fn probe_iron(s: &Snapshot) -> Option<(usize, u32)> {
+    let y = s.feet().y;
+    if !(1..=320).contains(&y) { return None; }
+    let left = diamond_left(s);
+    if left < wear(0, 0) || left >= wear(y, 0) { return None; }
+    let shortfall = wear(y, 0) - left;
+    (0..9).find_map(|slot| {
+        let floor = iron_left(s, slot)?.checked_sub(shortfall)?;
+        (floor >= 3).then_some((slot, floor))
+    })
+}
+
 fn equipped_except_hunger(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
     if !s.integrated
         || !s.in_world
@@ -185,14 +217,10 @@ fn equipped_except_hunger(s: &Snapshot, flat: u32, extra_cuts: u32) -> bool {
     }
     // Three cuts per descent, two per level step and a fresh reserve
     // for the actual obsidian and an obstructed return.
-    let wear = 3 * (s.feet().y - BANK_Y) as u32 + 2 * FLIGHT as u32 * (FLAT_LEGS - flat) + 96;
     let pack = &s.inventory[..s.inventory.len().min(36)];
-    pack.iter().flatten().any(|it| {
-        matches!(it.short(), "diamond_pickaxe" | "netherite_pickaxe")
-            && it
-                .durability_left()
-                .is_some_and(|n| n >= wear.saturating_add(extra_cuts))
-    }) && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
+    (diamond_left(s) >= wear(s.feet().y, flat).saturating_add(extra_cuts)
+        || extra_cuts == 0 && flat == 0 && probe_iron(s).is_some())
+        && (s.count("obsidian") > 0 || pack.iter().any(Option::is_none))
 }
 
 // Cooking while searching for a replacement probe does not authorize
@@ -288,6 +316,56 @@ mod tests {
             .with("prepareDeepMeal", true);
         (s, sim.world, a)
     }
+
+    #[test]
+    fn iron_funds_only_a_verified_upper_stair_shortfall() {
+        let (mut s, _, _) = setup();
+        s.pos.y = 68.;
+        s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+        let pick = s.inventory[0].as_mut().unwrap();
+        pick.damage = pick.max_damage - 469;
+        let iron = s.inventory[2].as_mut().unwrap();
+        iron.damage = iron.max_damage - 135;
+        assert_eq!(probe_iron(&s), Some((2, 102)));
+        assert!(equipped(&s, 0));
+        assert!(!equipped_with_return(&s, 0, 1));
+        s.inventory.swap(2, 20);
+        assert!(!equipped(&s, 0));
+        s.inventory.swap(2, 20);
+        s.inventory[2].as_mut().unwrap().plain_tool = false;
+        assert!(!equipped(&s, 0));
+        s.inventory[2].as_mut().unwrap().plain_tool = true;
+        s.inventory[0].as_mut().unwrap().damage += 172;
+        s.inventory[2].as_mut().unwrap().damage = 0;
+        assert!(!equipped(&s, 0), "lower mine requires its own diamond budget");
+        s.inventory[0].as_mut().unwrap().damage -= 172;
+        let iron = s.inventory[2].as_mut().unwrap();
+        iron.damage = iron.max_damage - 35;
+        assert!(!equipped(&s, 0));
+        s.inventory[2].as_mut().unwrap().damage -= 1;
+        while s.feet().y > BANK_Y {
+            assert!(equipped(&s, 0));
+            let assist = probe_iron(&s);
+            let steps = FLIGHT.min(s.feet().y - BANK_Y);
+            for _ in 0..steps * 3 {
+                let slot = assist.filter(|&(i, floor)| iron_left(&s, i).unwrap() > floor)
+                    .map_or(0, |(i, _)| i);
+                s.inventory[slot].as_mut().unwrap().damage += 1;
+            }
+            s.pos.y -= f64::from(steps);
+        }
+        assert_eq!(iron_left(&s, 2), Some(3));
+        assert!(probe_iron(&s).is_none());
+        for flat in 0..FLAT_LEGS {
+            assert!(equipped(&s, flat));
+            s.inventory[0].as_mut().unwrap().damage += 2 * FLIGHT as u32;
+        }
+        assert_eq!(diamond_left(&s), 96);
+        assert!(equipped(&s, FLAT_LEGS));
+        s.inventory[0].as_mut().unwrap().damage += 1;
+        assert!(!equipped(&s, FLAT_LEGS));
+    }
+
     #[test]
     fn meal_requires_mine_cover_even_below_zero_and_respects_the_campaign_gate() {
         let (mut s, _, a) = setup();

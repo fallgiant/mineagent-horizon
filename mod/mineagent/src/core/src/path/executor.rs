@@ -104,6 +104,7 @@ pub struct Navigator {
     dimension: Option<String>,
     return_cut: bool,
     diamond_survey: bool,
+    probe_iron: Option<(usize, u32)>,
 }
 
 impl Default for Navigator {
@@ -137,6 +138,7 @@ impl Default for Navigator {
             dimension: None,
             return_cut: false,
             diamond_survey: false,
+            probe_iron: None,
         }
     }
 }
@@ -153,6 +155,7 @@ impl Navigator {
     pub fn start(&mut self, goal: Goal, settings: NavSettings) {
         self.return_cut = false;
         self.diamond_survey = false;
+        self.probe_iron = None;
         // Refreshing the same active request must not restart the watchdog.
         if self.active() && self.goal.as_ref() == Some(&goal) && self.settings == settings {
             return;
@@ -162,6 +165,7 @@ impl Navigator {
     pub fn stop(&mut self) {
         self.return_cut = false;
         self.diamond_survey = false;
+        self.probe_iron = None;
         self.pending_block = None;
         self.pending_search = None;
         self.goal = None;
@@ -590,6 +594,20 @@ impl Navigator {
         self.diamond_survey = true;
     }
 
+    pub(crate) fn mark_lake_stair(&mut self, s: &Snapshot) {
+        self.probe_iron = crate::progression::deep_meal::probe_iron(s);
+    }
+
+    fn lake_pick(&self, s: &Snapshot, block: &BlockInfo, p: BlockPos) -> Option<usize> {
+        let (slot, floor) = self.probe_iron?;
+        let m = self.moves.get(self.index)?;
+        (self.settings.allow_break && self.replans == 0
+            && m.kind == MoveKind::Descend && m.from.y > 0 && m.breaks.contains(&p)
+            && matches!(block.id.as_str(), "stone" | "deepslate" | "tuff" | "granite" | "diorite" | "andesite")
+            && crate::progression::deep_meal::iron_left(s, slot)? > floor)
+            .then_some(slot)
+    }
+
     fn tunnel_pick(&self, s: &Snapshot, block: &BlockInfo) -> Option<usize> {
         if !self.diamond_survey || !self.settings.allow_break
             || !matches!(block.id.as_str(), "stone" | "deepslate" | "granite" | "andesite" | "diorite" | "tuff" | "calcite")
@@ -648,6 +666,7 @@ impl Navigator {
     fn mine(&mut self, s: &Snapshot, world: &dyn BlockView, b: BlockPos, c: &mut Controls) {
         let info = world.block(b).unwrap_or_else(BlockInfo::air);
         if let Some(i) = self.tunnel_pick(s, &info)
+            .or_else(|| self.lake_pick(s, &info, b))
             .or_else(|| inventory::best_tool_for(s, &info))
             .or_else(|| self.last_return_pick(s,b,&info)) {
             let (sel, ops) = inventory::hold(s, i, inventory::staging_slot(s));
@@ -977,6 +996,42 @@ mod tests {
         let mut c = Controls::idle();
         walk(&s,&sim.world,&m,&mut c,false);
         assert!(!c.sprint && c.sneak && c.forward > 0.);
+    }
+
+    #[test]
+    fn only_pinned_upper_lake_cuts_use_the_reserved_iron() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 68., 0.5));
+        sim.give(0, "diamond_pickaxe", 1);
+        sim.give(2, "iron_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let diamond = s.inventory[0].as_mut().unwrap();
+        diamond.damage = diamond.max_damage - 469;
+        let from = s.feet();
+        let to = from.offset(1,-1,0);
+        sim.world.set(to, "stone");
+        let rock = crate::blocks::classify("stone");
+        assert_eq!(inventory::best_tool_for(&s, &rock), Some(0));
+        let mut nav = Navigator::default();
+        nav.start(Goal::Block(to), NavSettings::default());
+        nav.moves.push(Move { from, to, kind: MoveKind::Descend, cost: 1.,
+            breaks: vec![to], place: None, sprint: false });
+        assert_eq!(nav.lake_pick(&s, &rock, to), None);
+        nav.mark_lake_stair(&s);
+        let mut c = Controls::default();
+        nav.mine(&s, &sim.world, to, &mut c);
+        assert_eq!(c.select, Some(2));
+        assert_eq!(nav.lake_pick(&s, &rock, to.up()), None);
+        assert_eq!(nav.lake_pick(&s, &crate::blocks::classify("diamond_ore"), to), None);
+        s.inventory[2].as_mut().unwrap().damage += 33;
+        assert_eq!(nav.lake_pick(&s, &rock, to), None);
+        s.inventory[2].as_mut().unwrap().damage -= 1;
+        assert_eq!(nav.lake_pick(&s, &rock, to), Some(2));
+        nav.replans = 1;
+        assert_eq!(nav.lake_pick(&s, &rock, to), None);
+        nav.replans = 0;
+        nav.start(Goal::Block(to), NavSettings::default());
+        assert_eq!(nav.lake_pick(&s, &rock, to), None);
     }
 
     #[test]

@@ -4117,6 +4117,11 @@ impl Brain {
         {
             self.nav.mark_diamond_survey();
         }
+        if strategy == "deep_lake_probe" && allow_break && stage.s("goal") == Some("credits")
+            && stage.b("freshWorld") == Some(true)
+        {
+            self.nav.mark_lake_stair(s);
+        }
         if let Some(moves) = surface_walk {
             self.nav.moves = moves;
             self.nav.segment_complete = true;
