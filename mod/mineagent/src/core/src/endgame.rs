@@ -3146,7 +3146,7 @@ impl Endgame {
         }
         if !dry(w, f) {
             if !self.sight_corridor || self.roof_edge.is_some() { return None; }
-            let step = self.gallery.off_slab(s,w)?;
+            let step = self.doors.next(s,w).or_else(|| self.gallery.off_slab(s,w))?;
             self.room_search += 1;
             return Some(step);
         }

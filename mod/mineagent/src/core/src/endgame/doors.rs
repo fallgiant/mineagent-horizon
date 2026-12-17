@@ -65,6 +65,21 @@ fn face(x: i32, z: i32) -> &'static str {
     }
 }
 
+// The adapter classifies a stair by its highest surface. At the foot
+// of a straight flight the player can instead be on the low half, two
+// blocks from an iron door and level with the operating button.
+fn falling_tread(w:&dyn BlockView, f:BlockPos, dx:i32, dz:i32)->bool {
+    w.block(f).is_some_and(|b|b.id=="cobblestone_stairs" && b.fluid==Fluid::None)
+        && w.state_string(f).is_some_and(|state|
+            property(&state,"half")==Some("bottom")
+            && property(&state,"shape")==Some("straight")
+            && property(&state,"facing")==Some(face(-dx,-dz))
+            && property(&state,"waterlogged")==Some("false"))
+        && gallery::stair_center(w,f.up())
+        && footing(w,f.down()) && dry(w,f.offset(dx,0,dz))
+        && footing(w,f.offset(dx,-1,dz))
+}
+
 // Require the wall-mounted button on each side of the same brick jamb.
 // Neither a dangling button nor a lone switch is evidence of a return path.
 fn buttons(w: &dyn BlockView, door: BlockPos, x: i32, z: i32) -> Option<BlockPos> {
@@ -131,6 +146,7 @@ impl Doors {
 
     pub(super) fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         let f = s.feet();
+        let on_stair = !dry(w,f);
         if !s.on_ground
             || s.in_water
             || s.eye_in_water
@@ -140,7 +156,7 @@ impl Doors {
             || s.screen_open
             || s.menu.is_some()
             || s.using_item
-            || !dry(w, f)
+            || on_stair && (s.pos.y - f.y as f64 - 0.5).abs()>0.01
             || !footing(w, f.down())
             || s.entities.iter().any(|e| {
                 e.alive
@@ -160,6 +176,8 @@ impl Doors {
                 let p = f.offset(x * distance, 0, z * distance);
                 let near = p.offset(-x,0,-z);
                 let exit = p.offset(x, 0, z);
+                if on_stair && (distance!=2 || !falling_tread(w,f,x,z)
+                    || !w.block(p).is_some_and(|b|b.id=="iron_door")) {continue;}
                 if self.recent.iter().any(|&(q, _)| q == p)
                     || !footing(w, p.down())
                     || !w.block(p).is_some_and(|b| matches!(b.id.as_str(),"oak_door"|"iron_door"))
@@ -331,6 +349,7 @@ impl Doors {
                 return Some(("world.use_block".into(), args));
             }
         }
+        if on_stair {return None;}
         self.align_threshold(s,w)
     }
 
@@ -462,7 +481,12 @@ impl Endgame {
         let f = s.feet();
         let dx = exit.x-p.x;
         let dz = exit.z-p.z;
-        if s.tick<tick || s.tick-tick>=20 || !s.on_ground || s.dead || s.creative
+        // Permit only the half-block transition onto the already checked
+        // near tile. No jump, missing support, or continuation past it.
+        let settling = !s.on_ground && f==p.offset(-dx,0,-dz) && (-0.35..=0.).contains(&s.vel.y)
+            && (0.0..=0.501).contains(&(s.pos.y-f.y as f64))
+            && falling_tread(w,p.offset(-2*dx,0,-2*dz),dx,dz);
+        if s.tick<tick || s.tick-tick>=20 || (!s.on_ground && !settling) || s.dead || s.creative
             || s.in_lava || s.in_water || s.on_fire || s.screen_open || s.vehicle.is_some()
             || s.damage_taken>0. || s.hurt_time>0 || s.using_item || s.health<12.
             || !matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
@@ -742,6 +766,39 @@ mod tests {
         s.tick+=120;
         assert!(d.return_from_dead_end(&s,&w).is_none());
         assert!(d.next(&s,&w).is_none());
+    }
+
+    #[test]
+    fn low_stair_alignment_preserves_closed_door_and_short_fall_guards() {
+        let (mut s, mut w, p) = corridor("iron");
+        let f=s.feet();
+        let jamb=p.offset(0,1,1);
+        let button=jamb.offset(-1,0,0);
+        w.set(jamb,"stone_bricks");
+        w.set(button,"stone_button[face=wall,facing=west,powered=false]");
+        for side in [-2,2] {w.set(f.offset(0,1,side),"stone_bricks");}
+        let stair="cobblestone_stairs[facing=west,half=bottom,shape=straight,waterlogged=false]";
+        for side in -1..=1 {w.set(f.offset(0,0,side),stair);}
+        s.pos=f.bottom_center().add(Vec3::new(0.4,0.5,0.));
+        let mut policy=Endgame {sight_corridor:true,..Default::default()};
+        assert!(policy.sight_room(&s,&w,false).is_none());
+        w.set(jamb.offset(1,0,0),"stone_button[face=wall,facing=east,powered=false]");
+        w.set(f,"cobblestone_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]");
+        assert!(policy.sight_room(&s,&w,false).is_none());
+        w.set(f,stair);
+        s.crosshair=Some(Crosshair::Block{pos:button,face:[-1,0,0]});
+        let (tool,_)=policy.sight_room(&s,&w,false).unwrap();
+        assert!(matches!(tool.as_str(),"player.interact_crosshair"|"world.use_block"));
+        assert!(policy.door_crossing(&s,&w).is_none());
+        door(&mut w,p,"iron",true);
+        assert!(policy.door_crossing(&s,&w).unwrap().forward>0.);
+        s.pos=f.bottom_center().add(Vec3::new(0.9,0.42,0.));
+        s.on_ground=false;
+        s.vel.y= -0.08;
+        assert!(policy.door_crossing(&s,&w).unwrap().forward>0.);
+        s.vel.y=0.2;
+        assert!(policy.door_crossing(&s,&w).is_none());
+        assert!(policy.doors.crossing.is_none());
     }
 
     #[test]
