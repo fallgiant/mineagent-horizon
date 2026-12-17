@@ -887,7 +887,9 @@ fn route(
             // The nearest point on a lake need not be the centre of
             // a four-cell edge. Keep up to two distinct orientations
             // before the conventional position sampler drops them.
-            if *compact_probes > 0 && size >= 16 {
+            // Six working cells plus nine donors suffice when the second
+            // center can be salvaged. edge::hint proves the actual rays.
+            if *compact_probes > 0 && size >= 15 {
                 let mut faces = HashSet::new();
                 for &(cost, stance, (a, b), _) in &candidates {
                     if faces.len() == 2 { break; }
@@ -1758,6 +1760,28 @@ mod tests {
             sim.world.set(p.up(), "fern");
             assert_eq!(cover(&sim.world), None);
             sim.world.set(p.up(), "air");
+        }
+    }
+
+    #[test]
+    fn a_distant_fifteen_source_lake_still_gets_a_verified_compact_preview() {
+        for d in DIR {
+            let mut sim = compact_pool(d, 18);
+            let at = |x, z| BlockPos::new(d.0 * z + d.1 * x, 63, d.1 * z - d.0 * x);
+            for x in -1..=2 {
+                for z in 22..24 {
+                    sim.world.set(at(x, z), "stone");
+                }
+            }
+            sim.world.set(at(2, 21), "stone");
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let rear = at(0, 16).up();
+            assert_eq!(approach_bank(&s, &sim.world), Some(rear), "{d:?}");
+            s.pos = rear.bottom_center();
+            let plan = edge::hint(&s, &sim.world).unwrap();
+            assert_eq!(plan.b("salvageRim"), Some(true));
+            assert_eq!(plan.get("observedAt"), Some(&Json::from(at(0, 17).up().arr())));
         }
     }
 
