@@ -766,7 +766,8 @@ impl Brain {
                 m.failed_log_stance = None;
                 self.event("mission_step_verified", m.next.clone());
                 if let Some(origin) = m.split_origin.take()
-                    && m.next.b("secondFurnace") == Some(true) && m.steps < m.max_steps
+                    && (m.next.b("secondFurnace") == Some(true) || split_pick(&m.next))
+                    && m.steps < m.max_steps
                     && !self.campaign_work_unsafe(s) && !m.escape.active()
                     && crate::workshop::split_sites(s, w).is_none()
                     && crate::workshop::split_return_step(s, w, origin).is_some()
@@ -774,9 +775,15 @@ impl Brain {
                     let mut centered = s.clone();
                     centered.pos = origin.bottom_center();
                     let preview = crate::progression::plan(&centered, w, &self.events, &m.args);
-                    if preview.get("next").and_then(|n| n.b("splitFurnace")) == Some(true) {
+                    // The worksite cuts may have worn out
+                    // the stone pick. Return before replacing it so the next
+                    // table pickup remains a single checked step away.
+                    let replace = m.next.b("secondFurnace") == Some(true)
+                        && m.max_steps.saturating_sub(m.steps) >= 2
+                        && preview.get("next").is_some_and(split_pick);
+                    if replace || preview.get("next").and_then(|n| n.b("splitFurnace")) == Some(true) {
                         m.split_origin = Some(origin);
-                        m.tried_split_cut = true; // one recovery only, never excavate a new pair
+                        m.tried_split_cut = true; // never excavate a new pair after coming back
                         m.next = Json::obj().with("kind", "return_to_split").with("position", origin.arr());
                         m.phase = "returning_to_furnaces";
                         m.step_deadline = 0;
@@ -1077,7 +1084,15 @@ impl Brain {
                     } else if can_overlap && tool == "furnace.smelt" && m.last_plan.s("stage") == Some("armor") {
                         self.workshop.stockpile_while_lit(s, w);
                     }
-                    if tool == "crafting.craft" && m.next.b("secondFurnace") == Some(true) {
+                    // Record the actual stance again, never the earlier
+                    // prediction. Revalidate both sites and the paid split
+                    // after the pick is in inventory and cleanup has ended.
+                    if tool == "crafting.craft" && (m.next.b("secondFurnace") == Some(true)
+                        || split_pick(&m.next) && m.args.b("fastStart") == Some(true)
+                            && m.args.b("freshWorld") == Some(true) && m.args.b("splitFurnace") != Some(false)
+                            && s.count("furnace") >= 2 && s.count("raw_iron") >= 5
+                            && crate::workshop::split_sites(s, w).is_some())
+                    {
                         m.split_origin = Some(s.feet());
                     }
                     m.phase = match tool {
@@ -1183,6 +1198,11 @@ impl BlockView for ClearedSite<'_> {
     }
 }
 
+fn split_pick(next: &Json) -> bool {
+    next.s("tool") == Some("crafting.craft")
+        && next.get("arguments").and_then(|a| a.s("item")) == Some("minecraft:stone_pickaxe")
+}
+
 // A second furnace saves roughly forty seconds on a full iron batch.
 // Only consider the cell opposite an already usable adjacent station.
 // Reuse the real planner on a preview, never dispatch its speculative step.
@@ -1194,7 +1214,11 @@ fn split_worksite(s: &Snapshot, w: &dyn BlockView, m: &Mission, events: &EventSt
         || m.next.s("tool") != Some("furnace.smelt") || m.next.b("splitFurnace") == Some(true)
     { return None; }
     let a = m.next.get("arguments")?;
-    if a.s("input") != Some("minecraft:raw_iron") || a.i("count") != Some(8)
+    // Shorter loads must already own both stations. The planner
+    // below still verifies the exact split and private fuel budget.
+    let count = a.i("count")?;
+    if a.s("input") != Some("minecraft:raw_iron")
+        || !(count == 8 || (5..=7).contains(&count) && s.count("furnace") >= 2)
         || !a.s("fuel")?.ends_with("_planks") || a.b("privateFurnace") != Some(true)
         || a.b("cleanupAfter") != Some(true)
     { return None; }
@@ -2402,6 +2426,51 @@ mod tests {
     }
 
     #[test]
+    fn split_return_rechecks_both_table_pickups_across_a_worn_pick_replacement() {
+        use crate::snapshot::{Item, RecipeInfo};
+        for obstructed in [false, true] {
+            let (mut b, mut s, mut w, center) = retrieved_second_furnace();
+            s.inventory[0].as_mut().unwrap().damage = 128;
+            s.inventory[9] = Some(Item::new("wooden_pickaxe", 1));
+            s.recipes = vec![RecipeInfo {
+                id: "minecraft:stone_pickaxe".into(), result: "minecraft:stone_pickaxe".into(),
+                result_count: 1, width: 3, height: 3,
+                ingredients: ["cobblestone", "cobblestone", "cobblestone", "stick", "stick"]
+                    .map(|id| vec![format!("minecraft:{id}")]).into(),
+            }].into();
+            b.mission_tick(&s, &w);
+            assert_eq!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+            s.pos = center.bottom_center();
+            s.millis += 500;
+            b.mission_tick(&s, &w);
+            let m = b.mission.as_ref().unwrap();
+            assert!(split_pick(&m.next), "{}", m.status());
+            assert_eq!(m.split_origin, Some(center));
+            let id = m.job.clone().unwrap();
+            b.workshop = Default::default();
+            b.finish_work(&id, true, Json::obj());
+            s.inventory[8] = None;
+            s.inventory[6].as_mut().unwrap().count -= 3;
+            s.inventory[10] = Some(Item::new("stone_pickaxe", 1));
+            s.pos = center.offset(-1, 0, 0).bottom_center();
+            s.millis += 500;
+            if obstructed { w.set(center.offset(1, 0, 0), "water"); }
+            b.mission_tick(&s, &w);
+            if obstructed {
+                assert_ne!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+                continue;
+            }
+            assert_eq!(b.mission_status().s("phase"), Some("returning_to_furnaces"));
+            s.pos = center.bottom_center();
+            s.millis += 500;
+            b.mission_tick(&s, &w);
+            let status = b.mission_status();
+            assert_eq!(status.get("next").unwrap().b("splitFurnace"), Some(true), "{status}");
+            assert_eq!(status.i("steps"), Some(3));
+        }
+    }
+
+    #[test]
     fn split_return_never_moves_without_verified_supply_or_through_changed_terrain() {
         let (mut b, mut s, w, center) = retrieved_second_furnace();
         for (p, id) in [(center, "water"), (center.down(),"air"), (s.feet().up(),"gravel"),
@@ -2455,6 +2524,35 @@ mod tests {
             let status = b.mission_status();
             let flag = if stocked { "splitFurnace" } else { "secondFurnace" };
             assert_eq!(status.get("next").unwrap().b(flag), Some(true), "{status}");
+        }
+    }
+
+    #[test]
+    fn shorter_iron_loads_only_open_a_pair_when_already_stocked() {
+        for count in 5..=7 {
+            for stocked in [false, true] {
+                let (mut s, mut w, args, p) = iron_pocket();
+                s.integrated = true;
+                s.inventory[2].as_mut().unwrap().count = if stocked { 2 } else { 1 };
+                s.inventory[4].as_mut().unwrap().count = count;
+                s.inventory[9] = Some(crate::snapshot::Item::new("iron_ingot", 8 - count));
+                let mut b = Brain::new("test", "epoch".into());
+                b.mission_start(&args.with("creditsRun", true), &s, &w);
+                b.mission_tick(&s, &w);
+                let status = b.mission_status();
+                if !stocked {
+                    assert_eq!(status.s("phase"), Some("smelting"), "{status}");
+                    continue;
+                }
+                assert_eq!(status.s("phase"), Some("clearing_worksite"), "{status}");
+                w.set(p.up(), "air");
+                w.set(p, "air");
+                b.mission_tick(&s, &w);
+                let status = b.mission_status();
+                let next = status.get("next").unwrap();
+                assert_eq!(next.b("splitFurnace"), Some(true), "{status}");
+                assert_eq!(next.get("arguments").unwrap().i("count"), Some(count as i64));
+            }
         }
     }
 
