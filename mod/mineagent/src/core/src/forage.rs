@@ -31,6 +31,7 @@ pub struct Forage {
     desert: desert::Survey,
     herd: herds::Detour,
     herd_probe: Option<(u64, u64)>,
+    cover_probe: Option<u64>,
     food_miss: Option<u64>,
     empty_ground: std::collections::VecDeque<(u64, BlockPos)>,
     empty_surface: std::collections::VecDeque<(u64, BlockPos)>,
@@ -189,14 +190,18 @@ fn safe_route(s: &Snapshot, w: &dyn BlockView, route: &crate::path::PlanResult) 
 // Combat moves independently of navigation. Only initiate it on a short,
 // visible approach with continuous footing and room at the target.
 fn approach(s: &Snapshot, w: &dyn BlockView, at: Vec3) -> bool {
-    if !at.is_finite() || at.distance_sqr(s.pos) > 18. * 18. || near_threat(s, at) {
+    approach_from(s, w, s.pos, at)
+}
+
+fn approach_from(s: &Snapshot, w: &dyn BlockView, origin: Vec3, at: Vec3) -> bool {
+    if !at.is_finite() || at.distance_sqr(origin) > 18. * 18. || near_threat(s, at) {
         return false;
     }
-    let steps = (at.distance(s.pos) * 2.).ceil().max(1.) as i32;
-    let delta = at.sub(s.pos);
-    let mut last = s.feet();
+    let steps = (at.distance(origin) * 2.).ceil().max(1.) as i32;
+    let delta = at.sub(origin);
+    let mut last = origin.add(Vec3::new(0., 0.001, 0.)).block();
     for i in 1..=steps {
-        let pos = s.pos.add(delta.scale(i as f64 / steps as f64)).block();
+        let pos = origin.add(delta.scale(i as f64 / steps as f64)).block();
         if pos == last && i != steps {
             continue;
         }
@@ -1344,6 +1349,35 @@ impl Forage {
             .with("mode","legit").with("style","sword")))
     }
 
+    // A short bend around a tree can cost less than switching herds.
+    // Never return a combat order from a projected stance. On arrival,
+    // next() must confirm the live animal, sightline and pursuit again.
+    fn round_cover(&mut self, s: &Snapshot, world: &dyn BlockView, kitchen: bool) -> Option<Action> {
+        if !self.allow_kitchen || !s.integrated || s.food < 12 || s.health < 14.
+            || !s.on_ground || s.in_water || s.vehicle.is_some() || s.hurt_time > 0 || s.damage_taken > 0.
+            || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            || self.cover_probe.is_some_and(|t| s.tick.checked_sub(t).is_some_and(|age| age < 200))
+            || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id, &s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+        { return None; }
+        let w = &frontier::View::new(world);
+        let animals = hunt_candidates(s, w, 2.0..=8.0, kitchen);
+        let animal = animals.first()?.0;
+        self.cover_probe = Some(s.tick);
+        let target = crate::path::Goal::Block(animal.pos.block());
+        let path = crate::path::plan(&dry_context(w), s.feet(), &target, 96);
+        if path.moves.len() > 10 || !safe_route(s, w, &path) { return None; }
+        let eye = s.eye().sub(s.pos);
+        for step in path.moves.iter().take(5) {
+            let p = step.to.bottom_center();
+            if !(1.5..=4.5).contains(&p.distance(animal.pos))
+                || !line_of_sight(w, p.add(eye), animal.eye()) || !approach_from(s, w, p, animal.pos)
+            { continue; }
+            return Some(herd_walk(step.to, 0.));
+        }
+        None
+    }
+
     pub fn next(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<(String, Json)> {
         self.food_miss = None;
         if !s.in_world || s.dead || s.creative || !s.pos.is_finite() || s.health <= 0. {
@@ -1450,7 +1484,13 @@ impl Forage {
             return Some(action);
         }
         let can_cook = self.can_cook_chicken(s);
-        let Some((animal, drop)) = hunt(s, w, can_cook, self.prefer_wool) else {
+        let choice = hunt(s, w, can_cook, self.prefer_wool);
+        if choice.is_none_or(|(animal, _)| animal.pos.distance_sqr(s.pos) > 100.)
+            && let Some(step) = self.round_cover(s, w, can_cook)
+        {
+            return Some(step);
+        }
+        let Some((animal, drop)) = choice else {
             let detour = self.herd.approach(s, w, can_cook);
             if detour.is_none() && edible == 0 {
                 self.food_miss = Some(s.tick);
@@ -1844,6 +1884,47 @@ mod tests {
         assert_eq!(decision(&s, &w).unwrap().0, "combat.start_entity");
         s.entities[0].custom_named = true;
         assert!(decision(&s, &w).is_none());
+    }
+
+    #[test]
+    fn nearby_cow_behind_a_trunk_gets_one_dry_reposition_before_a_distant_herd() {
+        for dx in [-6, -4, 4, 6] {
+            let (mut s, mut w) = fixture();
+            s.integrated = true;
+            s.food = 20;
+            s.entities = vec![entity("cow", 3, dx), entity("pig", 5, -dx * 3)];
+            for y in 64..=68 { w.set(BlockPos::new(dx / 2, y, 0), "oak_log"); }
+            let mut f = Forage { allow_kitchen: true, ..Default::default() };
+            let (tool, args) = f.next(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("herdWalk"), Some(true));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowWater"), Some(false));
+            let p = BlockPos::new(args.i("x").unwrap() as i32, args.i("y").unwrap() as i32,
+                args.i("z").unwrap() as i32);
+            assert!(p.bottom_center().distance(s.entities[0].pos) <= 4.5);
+            assert!(f.round_cover(&s, &w, false).is_none());
+            s.pos = p.bottom_center();
+            s.entities.truncate(1);
+            s.entities[0].custom_named = true;
+            assert!(f.next(&s, &w).is_none());
+            s.entities[0].custom_named = false;
+            assert_eq!(f.next(&s, &w).unwrap().0, "combat.start_entity");
+        }
+    }
+
+    #[test]
+    fn short_herd_reposition_rejects_ravines_and_protected_animals() {
+        let (mut s,mut w) = fixture();
+        s.integrated = true;
+        s.food = 20;
+        s.entities = vec![entity("cow", 3, 4)];
+        let mut f = Forage { allow_kitchen: true, ..Default::default() };
+        s.entities[0].custom_named = true;
+        assert!(f.round_cover(&s, &w, false).is_none());
+        s.entities[0].custom_named = false;
+        for z in -10..=10 { w.set(BlockPos::new(2, 63, z), "lava"); }
+        assert!(f.round_cover(&s, &w, false).is_none());
     }
 
     #[test]
