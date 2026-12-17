@@ -2,6 +2,7 @@
 
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 420 -- python3 -B -u tools/qa/edge_cast_lab.py VERSION --turn 0
+Use --case salvage or --case deep for a nine-donor pool or a buried second source.
 Use --turn all for four sequential fresh worlds (increase the outer deadline to 1680s).
 """
 import argparse
@@ -43,8 +44,15 @@ def box(turn, low, high):
     return [min(v) for v in ends] + [max(v) for v in ends]
 
 
-def pool(turn):
-    return {at(turn, x, -1, z) for x in range(4) for z in range(6)}
+def pool(turn, case="standard"):
+    check(case in ("standard", "salvage", "deep"), "Unknown shoreline")
+    depth = 4 if case == "salvage" else 6
+    sources = {at(turn, x, -1, z) for x in range(4) for z in range(depth)}
+    if case == "salvage":
+        sources.remove(at(turn, 3, -1, 3))
+    elif case == "deep":
+        sources.add(at(turn, 2, -2, 0))
+    return sources
 
 
 def observe(turn):
@@ -62,8 +70,8 @@ def select(cells, name):
     return {p for p, b in cells.items() if b == name}
 
 
-def validate_start(turn, cells):
-    sources = pool(turn)
+def validate_start(turn, cells, case="standard"):
+    sources = pool(turn, case)
     check(select(cells, "lava") == sources, "Incorrect lava pool")
     for x in range(-5, 9):
         for z in range(-6, 11):
@@ -78,12 +86,18 @@ def check_plan(plan):
           ("Planner did not select edge cast", plan))
 
 
-def setup(proc, epoch, turn):
+def setup(proc, epoch, turn, case="standard"):
     field_lab.session(proc, epoch)
     field.reset()
-    for a, b, block in [((-16,-3,-16), (16,8,16), "glass hollow"),
-                        ((-15,-2,-15), (15,-1,15), "stone"),
-                        ((0,-1,0), (3,-1,5), "lava")]:
+    fills = [((-16,-3,-16), (16,8,16), "glass hollow"),
+             ((-15,-2,-15), (15,-1,15), "stone"),
+             ((0,-1,0), (3,-1,3 if case == "salvage" else 5), "lava")]
+    if case == "salvage":
+        fills.append(((3,-1,3), (3,-1,3), "stone"))
+    if case == "deep":
+        fills.append(((2,-3,0), (2,-3,0), "stone"))
+        fills.append(((2,-2,0), (2,-2,0), "lava"))
+    for a, b, block in fills:
         field.cmd(f"fill {field.xyz(box(turn, a, b))} {block}")
     start = at(turn, 1, 0, -2)
     field.cmd(f"tp @s {start[0]+.5} {start[1]} {start[2]+.5} {turn*90} 0")
@@ -94,13 +108,15 @@ def setup(proc, epoch, turn):
     check(field.player()["block_pos"] == list(start), "Wrong initial stance")
     for name in FORBIDDEN + ("lava_bucket", "bucket", "water_bucket", "flint_and_steel"):
         field.server_items(name, KIT.get(name, 0))
-    for point in sorted(pool(turn)):
+    for point in sorted(pool(turn, case)):
         field.expect(point, "lava[level=0]")
-    validate_start(turn, observe(turn))
+    if case == "deep":
+        field.expect(at(turn, 2, -3, 0), "stone")
+    validate_start(turn, observe(turn), case)
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
     plan = mq.call("agent.progression", **dict(POLICY, goal="dragon", pinnedGather=True))["next"]
     emit("fixture", epoch=epoch, turn=turn, start=start, kit=KIT, policy=POLICY, plan=plan,
-         sources=sorted(pool(turn)))
+         case=case, sources=sorted(pool(turn, case)))
     check_plan(plan)
 
 
@@ -130,11 +146,11 @@ def observed_recovery(prior, row):
             and prior["items"].get("water_bucket") == row["items"].get("water_bucket") == 1)
 
 
-def scaffold_counts(turn, frames):
+def scaffold_counts(turn, frames, case="standard"):
     # A flowing lava cell can turn to cobble after every block in the
     # hotbar has already been spent. Never discount a plug or an ambiguous
     # inventory transition. Keep every cell subject to the footprint check.
-    potential = pool(turn) - {at(turn, x, -1, 0) for x in range(4)}
+    potential = pool(turn, case) - {at(turn, x, -1, 0) for x in range(4)}
     generated = set()
     prior = frames[0]
     peak = 0
@@ -177,12 +193,55 @@ def gate(turn, scene):
     return stair.gate({p: "obsidian" for p in frame} | {p: "nether_portal" for p in aperture})
 
 
-def verify(turn, rows, changes, events):
+def irregular_receipts(turn, case, frames, lit):
+    """Cross-check the native three-action history with separate block and inventory reads."""
+    center = at(turn, 2, -1, 0)
+    below = at(turn, 2, -2, 0)
+    startup = {at(turn, x, -1, 0) for x in range(4)} | {at(turn, x, -1, 1) for x in (1, 2)}
+    donors = pool(turn, case) - startup - {below}
+    salvage = case == "salvage"
+    traces = [r.get("compactEdgeTrace") or {} for r in frames]
+    clicks = {}
+    for trace in traces:
+        for c in trace.get("clicks", []):
+            if c.get("kind") == "collectLava" and c.get("confirmed") is True:
+                clicks[c["tick"]] = c
+    receipts = []
+    for tick, c in sorted(clicks.items()):
+        check(c["unloadedSources"] == 0 and len(c["lostSources"]) == 1
+              and c["emptyBefore"] == c["emptyAfter"] + 1 and c["emptyAfter"] >= 0
+              and c["lavaBefore"] + 1 == c["lavaAfter"] and c["lavaBefore"] >= 0
+              and frames[0]["tick"] <= tick <= c["observedTick"] < lit["tick"],
+              ("Unproven lava pickup", c))
+        loss = tuple(c["lostSources"][0])
+        check(loss not in receipts and (loss in donors or (salvage and loss == center))
+              and loss not in set(map(tuple, lit["lava"])), ("Unaccounted source loss", c))
+        receipts.append(loss)
+    check(len(receipts) == 10, ("Missing ten distinct lava pickup receipts", receipts))
+    if salvage:
+        check(receipts[0] == center and set(receipts[1:]) == donors
+              and tuple(clicks[min(clicks)]["target"]) == center
+              and any(t.get("salvageRim") is True and t.get("salvaged") is True for t in traces),
+              "No verified center pickup before spending all nine donors")
+        # A short pickup-to-water interval can fall entirely between polls.
+        # Require both the separately observed held lava and all donors still intact.
+        check(any(r["items"].get("lava_bucket") == 1 and center not in set(map(tuple, r["lava"]))
+                  and donors <= set(map(tuple, r["lava"])) for r in frames),
+              "No carried salvage while donor field intact")
+    else:
+        check(any(t.get("deepDrain") is True and t.get("drainCooled") is True for t in traces)
+              and any(center in set(map(tuple, r["water"])) and below in set(map(tuple, r["cooled"]))
+                      and center not in set(map(tuple, r["cooled"])) for r in frames)
+              and below in set(map(tuple, lit["cooled"])), "Unproven buried drain conversion")
+    return dict(pickupSources=receipts, recoveredCenter=salvage, buriedConversion=not salvage)
+
+
+def verify(turn, rows, changes, events, case="standard"):
     first, last = rows[0], rows[-1]
     check(first["dim"] == stair.OVER and first["pos"] == list(at(turn, 1, 0, -2))
           and first["items"] == KIT and not first["cooled"] and not first["gate"]
           and not first["water"] and not first["scaffold"]
-          and set(map(tuple, first["lava"])) == pool(turn), "Unproven empty shoreline or starting inventory")
+          and set(map(tuple, first["lava"])) == pool(turn, case), "Unproven empty shoreline or starting inventory")
     check(last["dim"] == stair.NETHER and len(last["pos"]) == 3
           and all(type(v) is int for v in last["pos"]) and all(r["dim"] == stair.OVER for r in rows[:-1])
           and len(changes) == 1 and changes[0]["event"] == "dimension"
@@ -208,7 +267,7 @@ def verify(turn, rows, changes, events):
     proof = gate(turn, lit)
     rim = set(proof["frame"])
     permitted = {at(turn, x, y, z) for x in range(-3, 7) for y in range(-1, 6) for z in range(-3, 8)}
-    peak, generated = scaffold_counts(turn, frames)
+    peak, generated = scaffold_counts(turn, frames, case)
     check(peak <= KIT["cobblestone"] + KIT["dirt"]
           and all(set(map(tuple, r["scaffold"])) <= permitted for r in frames),
           "Excessive or distant mould")
@@ -220,19 +279,21 @@ def verify(turn, rows, changes, events):
     lava = next((r for r, _ in progress if r["items"].get("lava_bucket", 0)), None)
     check(wet and partial and lava and wet["tick"] < lit["tick"] and lava["tick"] < lit["tick"]
           and live[0]["tick"] <= partial["tick"] < lit["tick"]
-          and len(pool(turn) - set(map(tuple, lit["lava"]))) >= 10,
+          and len(pool(turn, case) - set(map(tuple, lit["lava"]))) >= 10,
           "Missing water contact, staged frame growth, lava pickup or source depletion")
     check(last["items"].get("water_bucket") == 1 and last["items"].get("bucket") == 1
           and not last["items"].get("lava_bucket"), "Did not recover water and both buckets")
-    return dict(turn=turn, ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"],
+    receipts = irregular_receipts(turn, case, frames, lit) if case != "standard" else {}
+    return dict(turn=turn, case=case, **receipts,
+                ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"],
                 ignitionTicks=lit["tick"]-first["tick"], entryTicks=last["tick"]-first["tick"],
                 firstWaterSeconds=wet["seconds"], firstLavaSeconds=lava["seconds"],
                 firstObsidianSeconds=partial["seconds"], peakScaffold=peak, generatedLakeCobble=generated,
                 frame=proof["frame"], portal=proof["portal"], transition=changes[0], arrival=last["pos"])
 
 
-def trial(proc, epoch, turn):
-    setup(proc, epoch, turn)
+def trial(proc, epoch, turn, case="standard"):
+    setup(proc, epoch, turn, case)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
@@ -271,7 +332,7 @@ def trial(proc, epoch, turn):
             raise RuntimeError("Timed out before Nether entry")
         check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
         stair.audit(cursors, changes)
-        return verify(turn, rows, changes, events)
+        return verify(turn, rows, changes, events, case)
     except Exception:
         emit("failure_context", turn=turn, elapsed=round(time.monotonic()-began, 3),
              last=rows[-1], changes=changes, samples=len(rows),
@@ -285,7 +346,7 @@ def trial(proc, epoch, turn):
         raise
 
 
-def run(version, turn):
+def run(version, turn, case="standard"):
     check(field.INSTANCE==mq.INSTANCE==NAME, "Wrong compact edge session")
     lab.private_display()
     folder = lab.build(version)
@@ -305,7 +366,7 @@ def run(version, turn):
             try:
                 lab.wait_course(proc, lambda:False)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, turn)
+                proof = trial(proc, epoch, turn, case)
             finally:
                 lab.shutdown(proc, NAME)
             check(proc.returncode==0, "Unclean shutdown")
@@ -319,6 +380,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--turn", choices=["0", "1", "2", "3", "all"], default="0")
+    parser.add_argument("--case", choices=("standard", "salvage", "deep"), default="standard")
     args = parser.parse_args()
 
     def interrupt(signum, frame):
@@ -329,9 +391,9 @@ if __name__ == "__main__":
     outcomes = []
     for turn in (range(4) if args.turn == "all" else [int(args.turn)]):
         try:
-            result = run(args.version, turn)
+            result = run(args.version, turn, args.case)
         except (Exception, KeyboardInterrupt) as exc:
-            result = dict(passed=False, version=args.version, turn=turn, reason=str(exc))
+            result = dict(passed=False, version=args.version, turn=turn, case=args.case, reason=str(exc))
             if isinstance(exc, KeyboardInterrupt):
                 emit("verdict", **result)
                 sys.exit(1)

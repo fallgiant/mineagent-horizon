@@ -42,6 +42,62 @@ def evidence(turn=0):
 
 
 class EdgeCast(unittest.TestCase):
+    def irregular(self, turn, case):
+        cells = fixture(turn)
+        for p in lab.pool(turn):
+            cells[p] = "stone"
+        for p in lab.pool(turn, case):
+            cells[p] = "lava"
+        lab.validate_start(turn, cells, case)
+        first = dict(tick=1, items=lab.KIT, **lab.read_scene(turn, cells))
+        center = lab.at(turn, 2, -1, 0)
+        below = lab.at(turn, 2, -2, 0)
+        donors = sorted(lab.at(turn, x, -1, z) for z in range(1, 6) for x in range(4)
+                        if not (z == 1 and x in (1, 2)) and cells[lab.at(turn, x, -1, z)] == "lava")
+        salvage = case == "salvage"
+        pickups = [center] + donors if salvage else donors[:10]
+        clicks = []
+        rows = [first]
+        if not salvage:
+            cells[below] = "obsidian"
+        cells[center] = "water"
+        for i, point in enumerate(pickups):
+            if point != center:
+                cells[point] = "air"
+            clicks.append(dict(kind="collectLava", target=point, tick=i*10+4, observedTick=i*10+6,
+                               confirmed=True, unloadedSources=0, lostSources=[point],
+                               emptyBefore=1, emptyAfter=0, lavaBefore=0, lavaAfter=1))
+            trace = dict(salvageRim=salvage, salvaged=salvage, deepDrain=not salvage,
+                         drainCooled=not salvage, clicks=clicks[-3:])
+            rows.append(dict(tick=i*10+7, items=dict(lava_bucket=1), compactEdgeTrace=trace,
+                             **lab.read_scene(turn, cells)))
+        cells[center] = "obsidian"
+        return turn, case, rows, dict(tick=180, **lab.read_scene(turn, cells))
+
+    def test_irregular_sources_in_every_rotation(self):
+        for turn in range(4):
+            for case in ("salvage", "deep"):
+                proof = lab.irregular_receipts(*self.irregular(turn, case))
+                self.assertEqual(proof["recoveredCenter"], case == "salvage")
+                self.assertEqual(len(set(proof["pickupSources"])), 10)
+
+    def test_refuse_missing_duplicate_or_ambiguous_receipts(self):
+        for change in [dict(confirmed=False), dict(emptyAfter=1), dict(lavaAfter=0),
+                       dict(lostSources=[]), dict(unloadedSources=1),
+                       dict(lostSources=[lab.at(0, 2, -1, 0)])]:
+            args = self.irregular(0, "salvage")
+            args[2][-1]["compactEdgeTrace"]["clicks"][-1].update(change)
+            with self.assertRaises(RuntimeError):
+                lab.irregular_receipts(*args)
+
+    def test_require_independent_salvage_inventory_and_buried_obsidian(self):
+        for case in ("salvage", "deep"):
+            args = self.irregular(0, case)
+            for row in args[2][1:]:
+                row["items" if case == "salvage" else "cooled"] = {}
+            with self.assertRaises(RuntimeError):
+                lab.irregular_receipts(*args)
+
     def test_no_discount_without_exhausted_stock_and_water_contact(self):
         for turn in range(4):
             lake = lab.at(turn, 2, -1, 2)
