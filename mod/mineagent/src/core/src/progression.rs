@@ -1381,9 +1381,16 @@ impl<'a> Survey<'a> {
     // bar plus one substantial cooked meal can fund another surface leg
     // while we watch for food. Only called after provision() found no
     // direct meal and gear() confirmed the expedition is already equipped.
-    fn rationed_bank(&mut self) -> Option<Json> {
+    fn rationed_bank(&mut self, args: &Json) -> Option<Json> {
         let s = self.s;
-        if !self.fast_credits || !self.survey_lakes || s.food < 18 || s.health < 18.
+        // A spent probe needs fresh bank observations to relocate. A food
+        // walk cannot make those observations. Allow only the normal dry
+        // surface survey, rechecking the meal and kit at every handoff.
+        let conventional = !self.survey_lakes && self.speedcast && self.tier >= 4
+            && args.b("conventionalSurvey") == Some(true) && args.get("lakeSearchLegs").is_none()
+            && s.health >= 20. && s.food == 20 && deep_meal::equipped(s, 0)
+            && deep_meal::reserve(s) >= 6 && !deep_meal::mine_cover(self.world, s.feet());
+        if !self.fast_credits || s.food < 18 || s.health < 18.
             || s.feet().y < 48 || s.on_fire || s.in_water || s.in_lava || s.gliding
             || s.vehicle.is_some() || s.using_item || s.damage_taken > 0. || s.hurt_time > 0
             || s.count("water_bucket") == 0 || s.count("bucket") == 0
@@ -1392,7 +1399,7 @@ impl<'a> Survey<'a> {
                 && it.short().starts_with("cooked_") && food_value(&it.id).is_some_and(|(v,_)| v >= 6))
             || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) < 144.)
-            || !self.lake_route()
+            || !(conventional || self.lake_route())
         { return None; }
         // Real local food still wins. Don't divert for a distant animal
         // or one that cannot be hunted safely from the observed terrain.
@@ -1400,6 +1407,15 @@ impl<'a> Survey<'a> {
             && crate::forage::prey(s,e,true).is_some())
             && crate::forage::Forage::default().hunt_available(s,self.world)
         { return None; }
+        if conventional {
+            // Leave construction, casting, digging and portal transit to
+            // the ordinary funded route. Never manufacture a new lake leg.
+            let step = self.portal();
+            return (step.s("kind") == Some("scout") && step.b("seekLake") != Some(true)
+                && step.get("tool").is_none()
+                && step.get("lookFor") == Some(&Json::from(vec!["obsidian", "lava"])))
+                .then(|| step.with("rationedBank", true));
+        }
         // Keep the normal lake debit and cast validation. A completed
         // frame or a spent survey falls back to ordinary provisioning.
         self.direct_frame().filter(|step| step.s("kind") == Some("speedcast")
@@ -3498,7 +3514,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
                 Some((stage, step)) if step.s("tool").is_some() => (stage, step),
                 Some((stage, step)) if args.b("explore") != Some(false) && survey.rationed_iron(&step)
                     => (stage, step.with("rationedIron",true)),
-                None if args.b("explore") != Some(false) => match survey.rationed_bank() {
+                None if args.b("explore") != Some(false) => match survey.rationed_bank(args) {
                     Some(step) => ("eyes", step),
                     None => ("food", meal),
                 },
@@ -5742,6 +5758,48 @@ mod tests {
         let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
             .with("creditsRun",true).with("surveyLakes",false);
         (s,GridWorld::flat(),a)
+    }
+
+    #[test]
+    fn spent_probe_can_survey_banks_with_one_meal_but_cannot_cross_or_dig() {
+        let (mut s, w, args) = deep_armor_kit();
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[5] = Some(Item::new("cooked_mutton", 1));
+        s.inventory[36] = Some(Item::new("iron_boots", 1));
+        s.inventory[39] = Some(Item::new("iron_helmet", 1));
+        let a = args.with("conventionalSurvey", true);
+        let result = go(&s, &w, a.clone());
+        assert_eq!(result.s("stage"), Some("eyes"), "{result}");
+        let step = next(&result);
+        assert_eq!(step.s("kind"), Some("scout"));
+        assert_eq!(step.b("rationedBank"), Some(true));
+        assert_ne!(step.b("seekLake"), Some(true));
+        assert_eq!(step.get("lookFor"), Some(&Json::from(vec!["obsidian", "lava"])));
+        assert!(step.get("tool").is_none());
+        assert_eq!(deep_meal::reserve(&s), 6);
+        for case in ["disabled", "capped", "explicit", "hungry", "low", "wounded", "portal", "sheep", "roof"] {
+            let (mut player, mut world, mut options) = (s.clone(), w.clone(), a.clone());
+            match case {
+                "disabled" => options.set("conventionalSurvey", false),
+                "capped" => options.set("lakeSearchLegs", 0),
+                "explicit" => options.set("creditsRun", false),
+                "hungry" => player.food = 19,
+                "low" => player.inventory[5] = Some(Item::new("cooked_cod", 1)),
+                "wounded" => player.health = 18.,
+                "portal" => world.set(player.feet().offset(3,0,0), "nether_portal"),
+                "sheep" => player.entities.push(EntityInfo {
+                    id:7, uuid:"fresh-sheep".into(), kind:"minecraft:sheep".into(),
+                    alive:true, height:1.3, width:0.9, pos:Vec3::new(3.5,64.,0.5),
+                    ..Default::default()
+                }),
+                _ => {
+                    world.set(player.feet().offset(0,2,0), "stone");
+                    world.set(player.feet().offset(0,3,0), "stone");
+                }
+            }
+            let denied = go(&player, &world, options);
+            assert_eq!(next(&denied).s("kind"), Some("forage"), "{case}: {denied}");
+        }
     }
 
     #[test]
