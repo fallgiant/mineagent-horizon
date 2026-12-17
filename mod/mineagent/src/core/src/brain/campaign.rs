@@ -3491,6 +3491,12 @@ impl Brain {
             strategy = "change_stair_origin";
         } else if ore_escape
             && let Some(mouth) = (match &c.stair_exit {
+                // A stair may turn before a vertical leg. Its original
+                // surface entry is not necessarily above the current hole.
+                // Return only to a proven intermediate side landing below
+                // that entry, never pillar toward an offset destination.
+                Some((dim,p)) if dim == &s.dimension && (p.x!=origin.x || p.z!=origin.z) =>
+                    vertical::open_mouth(s,w).filter(|q| q.y < p.y && within_mine(*q,*p)),
                 Some((dim, p)) => (dim == &s.dimension).then_some(*p),
                 None => vertical::open_mouth(s, w),
             })
@@ -8687,6 +8693,40 @@ mod tests {
             if climbs {
                 assert_eq!(b.nav.moves.len(),4);
                 assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place==Some(m.from)));
+            }
+        }
+    }
+
+    #[test]
+    fn ore_probe_under_a_turn_uses_the_lower_landing_and_preserves_the_seal() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            for case in ["open","roof","water","other_dimension"] {
+                let (mut b,mut s,mut w)=fixture();
+                s.integrated=true;
+                s.pos.y=59.;
+                w.ground=72;
+                let p=s.feet();
+                let landing=p.offset(0,5,0);
+                for dy in 0..=6 {w.set(p.offset(0,dy,0),"air");}
+                for x in -9..=9 {for z in -9..=9 {w.set(p.offset(x,-2,z),"water");}}
+                let side=landing.offset(dx,0,dz);
+                w.set(side,if case=="water" {"water"} else {"air"});
+                w.set(side.up(),"air");
+                if case=="roof" {w.set(landing.up(),"dirt");}
+                s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+                s.inventory[1]=Some(Item::new("dirt",12));
+                let stage=goal("credits").with("freshWorld",true);
+                start(&mut b,&s,&w,stage.clone());
+                let mut c=b.campaign.take().unwrap();
+                let dim=if case=="other_dimension" {"minecraft:the_nether".into()} else {s.dimension.clone()};
+                c.stair_exit=Some((dim,p.offset(dx*4,8,dz*4)));
+                c.last=Json::obj();
+                b.scout(&mut c,&s,&w,&stage,&Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]));
+                assert_eq!(c.ore_mouth, (case=="open").then_some(landing),"{case} {}",c.last);
+                if case=="open" {
+                    assert_eq!(b.nav.moves.len(),4);
+                    assert!(b.nav.moves.iter().all(|m|m.breaks.is_empty() && m.place==Some(m.from)));
+                }
             }
         }
     }
