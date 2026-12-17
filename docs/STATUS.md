@@ -36,6 +36,10 @@ In the [furnace ambush](results/dec17/workshop_ambush3.jsonl) on `81a24bf242b6`,
 
 From an off-center start, the bot [mined down eight levels and returned by pillaring](results/dec17/shaft1.jsonl) in 493 ticks on `81a24bf242b6`. It kept the shaft floor intact and took a staircase instead in both the [hidden pit](results/dec17/shaft2.jsonl) and [sealed lava](results/dec17/shaft3.jsonl) trials. The tests supplied a short-lived pick, blocks and food. All three ended on dry ground at full health.
 
+The same build passed all seven [gap and ladder courses](results/dec17/course73.jsonl). These include three-block sprint jumps, two consecutive gaps, a raised landing and both ladder approaches.
+
+On `4a9131a36f14`, the [two-spider pursuit](results/dec17/pillager_meal5.jsonl) ended with zero damage and server-confirmed eating. The runner required resumed travel after eating. The [coal furnace trial](results/dec17/iron_overlap1.jsonl) observed the same lit furnace holding two raw iron beside an intact ore block, then three raw iron and a mined block 28 ticks later. The bot collected three ingots and recovered the furnace. The trial covered one adjacent ore pickup.
+
 ## Running the installed build
 
 Run `horizon-multi 5` to open five independent profiles at their title screens. Use `horizon-multi --status` to list responding instances. Each instance has separate saves, trust settings, goals and sockets. Pass `instance` explicitly to tools whenever multiple games are running. A shared online server needs a separate account per player. The launcher reads its build ID from `~/.local/state/horizon-mineagent/native-version`.
