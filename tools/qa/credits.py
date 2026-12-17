@@ -48,6 +48,17 @@ def survey_receipt(campaign, previous, fluid="lava"):
     return previous
 
 
+def mould_telemetry(campaign):
+    """Copy native casting receipts without treating a placed bucket as confirmed obsidian."""
+    trace = campaign.get("speedcastTrace")
+    if not isinstance(trace, dict):
+        return {}
+    fields = {"confirmed": int, "interruptions": int, "suspended": bool,
+              "waterRecovered": bool, "pending": bool}
+    sample = {k: trace[k] for k, t in fields.items() if type(trace.get(k)) is t}
+    return {"speedcastTrace": sample} if "confirmed" in sample else {}
+
+
 def basalt_telemetry(campaign):
     """Keep compact diagnostics in existing samples without new audit events or probes."""
     trace = campaign.get("basaltCrossing")
@@ -542,7 +553,9 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             last_cast = receipt
             last_survey = survey_receipt(campaign, last_survey)
             last_water = survey_receipt(campaign, last_water, "water")
-            key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["player"]["health"],state["dimension"], campaign["active"], campaign["complete"])
+            mould = mould_telemetry(campaign)
+            key = (campaign["phase"], campaign["steps"], campaign["attempts"], state["player"]["health"],
+                   state["dimension"], campaign["active"], campaign["complete"], mould)
             if key != previous or time.monotonic() >= heartbeat:
                 heartbeat = time.monotonic() + 10
                 nav = native("baritone.get_status")
@@ -573,7 +586,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
                      conventionalBankMisses=campaign.get("conventionalBankMisses"),
                      island=campaign.get("island"), boat=campaign.get("boat"),
-                     **basalt_telemetry(campaign),
+                     **basalt_telemetry(campaign), **mould,
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),

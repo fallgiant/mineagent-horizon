@@ -5,6 +5,19 @@ import credits
 
 
 class SurveyReceiptTests(unittest.TestCase):
+    def test_mould_receipts_follow_interruptions_independently_of_campaign_phase(self):
+        with patch.object(credits, "native") as native:
+            for trace in (None, {"confirmed":True}, {"pending":True}, "stale"):
+                self.assertEqual(credits.mould_telemetry({"speedcastTrace":trace}), {})
+            trace = dict(confirmed=7, pending=True, suspended=False, interruptions=0, waterRecovered=False)
+            sample = credits.mould_telemetry(dict(speedcastTrace=trace))
+            trace.update(suspended=True, interruptions=1, unrelated="ignore")
+            later = credits.mould_telemetry(dict(speedcastTrace=trace))
+            self.assertNotEqual(sample, later)
+            self.assertEqual(later["speedcastTrace"], dict(confirmed=7, pending=True, suspended=True,
+                                                          interruptions=1, waterRecovered=False))
+            native.assert_not_called()
+
     def test_optional_trace_is_emitted_once_per_observed_scan_without_calls(self):
         first = dict(sequence=1, tick=80, outcome="no_sampled_source", seeds=0)
         second = dict(sequence=3, tick=101, outcome="no_bank", totals={"no_bank":2})
