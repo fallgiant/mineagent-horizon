@@ -10,7 +10,10 @@ pub(super) const CAPACITY: usize = 128;
 // Store the maximum lateral probe separately from the vertical budget.
 // Increasing CAPACITY itself would raise the permitted mouth by the same
 // number of blocks and recreate the shortfall.
-const SURFACE_CAPACITY: usize = CAPACITY
+// A surface probe reserves a longer stair from rolling uplands. This
+// does not extend shaft limits or ordinary exploration memory.
+pub(super) const PROBE_CAPACITY: usize = CAPACITY + 32;
+const SURFACE_CAPACITY: usize = PROBE_CAPACITY
     + crate::progression::deep_meal::FLAT_LEGS as usize * crate::progression::deep_meal::FLIGHT as usize;
 const LEG: usize = 24;
 const SEGMENTS: usize = 4;

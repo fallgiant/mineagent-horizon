@@ -26,7 +26,7 @@ const OPENING_DEPTH: i32 = 2 * FLIGHT;
 // Leave the entire return budget untouched by ordinary portal scaffolding.
 const PILLAR: u32 = 128;
 const SHAFT_CHECKS: usize = 8;
-const MAX_MOUTH: i32 = BANK_Y + super::return_path::CAPACITY as i32 - 1;
+const MAX_MOUTH: i32 = BANK_Y + super::return_path::PROBE_CAPACITY as i32 - 1;
 
 #[derive(Clone, Default)]
 pub(super) struct Probe {
@@ -878,7 +878,7 @@ impl Probe {
         }
         let surface = self.mouth.is_some();
         let limit = if surface {
-            (super::return_path::CAPACITY as u32).div_ceil(FLIGHT as u32) + 4
+            (super::return_path::PROBE_CAPACITY as u32).div_ceil(FLIGHT as u32) + 4
         } else {
             // Size the one-shot budget from the original departure. Do not
             // renew it at each handoff or let the estimate shrink on descent.
@@ -1565,6 +1565,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rolling_upland_probe_requires_full_tool_budget_and_verified_return() {
+        let (mut s,w,mut probe,stage)=surface(94);
+        let mut trail=ReturnPath::default();
+        trail.observe(&s,&w,true);
+        let mut worn=s.clone();
+        let tool=worn.inventory.iter_mut().flatten().find(|i|i.short()=="diamond_pickaxe").unwrap();
+        tool.damage=tool.max_damage-400;
+        assert!(probe.clone().leg(&worn,&w,&stage,&trail,0).is_none());
+        let moves=probe.leg(&s,&w,&stage,&trail,0).unwrap();
+        assert!(probe.opening_at(s.feet()));
+        assert_eq!(moves.len(),FLIGHT as usize);
+        s.pos=moves.last().unwrap().to.bottom_center();
+        assert!(probe.leg(&s,&w,&stage,&ReturnPath::default(),0).is_none());
     }
 
     #[test]
