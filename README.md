@@ -53,6 +53,20 @@ For several games, use one instance each. Add `--account NAME` to play each as a
 
 Trusted players can then use `!mineagent <bot> baritone.goto x=1 y=64 z=2`, `!mineagent <bot> status` and `stop`, and grant combat consent with `!mineagent allow-combat <bot>`.
 
+### Watch the plan
+
+Press **F8** or type `/mineagent-overlay` to toggle the in-game display. The key can be rebound under Options → Controls → MineAgent. A single activity label sits in the top right. The lines use world depth, so solid walls hide the route behind them.
+
+| Mark | Meaning |
+| --- | --- |
+| Cyan line and arrows | Planned direction for up to 36 moves |
+| Small square | Next foot position |
+| Green square and post | Destination with a known height |
+| Amber box | Block selected for mining or placement |
+| Red rings | Current combat target |
+
+From a controller, call `mineagent.debug_overlay` with `{"enabled":true}` or `{"enabled":false}`. The adapter section of `mineagent.bridge_status` reports microsecond timings for the latest snapshot, brain update and total mod tick, plus peak values. These timings exclude rendering and the rest of the game.
+
 ## Use from an agent
 
 The MCP server is registered in user scope as `mineagent-horizon`, alongside the Java `mineagent` server:

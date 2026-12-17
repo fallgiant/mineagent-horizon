@@ -403,6 +403,10 @@ impl Builder {
         Controls::idle()
     }
 
+    pub(crate) fn visual_target(&self) -> (&Navigator, Option<BlockPos>) {
+        (&self.nav, self.target.and_then(|i| self.cells.get(i)).map(|c| c.pos))
+    }
+
     pub fn status(&self) -> Json {
         let cells = self
             .cells

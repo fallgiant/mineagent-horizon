@@ -21,6 +21,19 @@ fn ring(lines: &mut Vec<Stroke>, [x, y, z]: Point, r: f64, color: u32) {
         lines.push((corners[i], corners[(i + 1) % 4], color, 2.));
     }
 }
+fn block_outline(lines: &mut Vec<Stroke>, p: BlockPos) {
+    let [x, y, z] = foot(p);
+    let low = y - 0.105;
+    let high = low + 1.03;
+    for height in [low, high] {
+        ring(lines, [x, height, z], 0.515, EDIT);
+    }
+    for dx in [-0.515, 0.515] {
+        for dz in [-0.515, 0.515] {
+            lines.push(([x + dx, low, z + dz], [x + dx, high, z + dz], EDIT, 2.));
+        }
+    }
+}
 impl Brain {
     pub fn visual_plan(&self, s: &Snapshot) -> (String, Vec<Stroke>) {
         if !s.in_world || s.dead {
@@ -39,16 +52,20 @@ impl Brain {
                 "idle"
             })
             .to_owned();
-        if matches!(self.nav.state, NavState::Moving) {
+        let (nav, mut edit) = if let Some(builder) = &self.extra.builder {
+            builder.visual_target()
+        } else {
+            (
+                &self.nav,
+                match &self.nav_task {
+                    Some(NavTask::Mine { target, .. }) => *target,
+                    _ => None,
+                },
+            )
+        };
+        if matches!(nav.state, NavState::Moving) {
             let mut prev = [s.pos.x, s.pos.y + 0.09, s.pos.z];
-            for (i, m) in self
-                .nav
-                .moves
-                .iter()
-                .skip(self.nav.index)
-                .take(36)
-                .enumerate()
-            {
+            for (i, m) in nav.moves.iter().skip(nav.index).take(36).enumerate() {
                 let next = foot(m.to);
                 let color = if m.place.is_some() || !m.breaks.is_empty() {
                     EDIT
@@ -59,21 +76,36 @@ impl Brain {
                 if i == 0 {
                     title = format!("{}  /  {}", title, m.kind.name());
                     ring(&mut lines, next, 0.27, color);
-                    if let Some(p) = m.breaks.first().copied().or(m.place) {
-                        let mut top = foot(p);
-                        top[1] += 0.94;
-                        ring(&mut lines, top, 0.49, EDIT);
+                    edit = m.breaks.first().copied().or(m.place).or(edit);
+                }
+                // Arrowheads every few cells show travel direction at crossings.
+                let dx = next[0] - prev[0];
+                let dz = next[2] - prev[2];
+                let len = dx.hypot(dz);
+                if i % 4 == 1 && len > 0.5 {
+                    for sign in [-1., 1.] {
+                        lines.push((
+                            next,
+                            [
+                                next[0] - (0.27 * dx + sign * 0.17 * dz) / len,
+                                next[1],
+                                next[2] - (0.27 * dz - sign * 0.17 * dx) / len,
+                            ],
+                            color,
+                            2.,
+                        ));
                     }
                 }
                 prev = next;
             }
-            if let Some(Goal::Block(p) | Goal::Near { pos: p, .. } | Goal::GetTo(p)) =
-                &self.nav.goal
-            {
+            if let Some(Goal::Block(p) | Goal::Near { pos: p, .. } | Goal::GetTo(p)) = &nav.goal {
                 let [x, y, z] = foot(*p);
                 ring(&mut lines, [x, y, z], 0.46, GOAL);
                 lines.push(([x, y, z], [x, y + 1.6, z], GOAL, 3.));
             }
+        }
+        if let Some(p) = edit {
+            block_outline(&mut lines, p);
         }
         if let Some(e) = s
             .entities
@@ -95,6 +127,31 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mining_marks_an_exact_block_even_while_stationary() {
+        let mut b = Brain::new("lab", "epoch".into());
+        let s = Snapshot {
+            in_world: true,
+            ..Default::default()
+        };
+        b.nav_task = Some(NavTask::Mine {
+            target: Some(BlockPos::new(-1, 63, 1)),
+            blocks: vec![],
+            quantity: 1,
+            mined: 0,
+            mined_at: vec![],
+            collecting: None,
+        });
+        let (_, lines) = b.visual_plan(&s);
+        assert_eq!(lines.len(), 12);
+        assert!(
+            lines
+                .iter()
+                .all(|(a, _, c, _)| *c == EDIT && a[0] < 0.02 && a[1] > 62.9 && a[2] > 0.98)
+        );
+        b.nav_task = None;
+        assert!(b.visual_plan(&s).1.is_empty());
+    }
     #[test]
     fn only_marks_active_world_and_remaining_route() {
         let mut b = Brain::new("lab", "epoch".into());
