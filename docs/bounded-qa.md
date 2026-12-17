@@ -13,6 +13,21 @@ The wrapper checks for the exact profile before treating `--mib` as a peak estim
 
 Use one disposable desktop per lane. Each qualifying series needs a distinct credits instance. Keep checkpoint tests on disposable lab profiles and mark them ineligible for the survival streak. Avoid changing display geometry while a menu is open.
 
+## Unattended fresh worlds
+
+Use a free credits instance for each lane and pin one installed version. The following example reserves one session and records the private evidence paths in a new directory. Replace VERSION with the installed native identifier.
+
+```sh
+umask 077
+logdir=$(mktemp -d) || exit 1
+echo "$logdir"
+python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 86400 -- \
+  python3 -B -u tools/qa/overnight.py VERSION --instance mineagent-credits-6 \
+  --seconds 14400 --attempts 3 >"$logdir/results.jsonl" 2>"$logdir/runner.log"
+```
+
+The outer 24-hour deadline covers the whole lane. Each of the three series can use up to four hours per world. Each starts at zero. Only a `credits` result with all three saves audited counts as a win streak. A recorded timeout, full inventory, exhausted attempt or respawn budget, or verified stationary route failure ends that series. The stationary check requires ten minutes, 6,000 ticks and 40 repeated attempts with unchanged game state. An interruption, unexpected failure, resource alarm or evidence mismatch stops the lane. Keep the transcript, evidence and world folders together for review.
+
 ## Base profile
 
 Use Linux with cgroup v2, PSI, findmnt and a systemd user manager. All workers share one slice. If the slice exists only under `$XDG_RUNTIME_DIR/systemd/user`, it disappears on logout or reboot. For persistence install this unit as `~/.config/systemd/user/mineagentqa.slice` after checking for existing settings.
