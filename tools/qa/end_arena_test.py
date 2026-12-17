@@ -331,6 +331,23 @@ class Capture(unittest.TestCase):
         self.assertEqual(arena.classify(trace, {'dragonCycle': {'confirmed': 1}}, 5, []),
                          'observation_gap')
 
+    def test_platform_chunk_diagnostic_preserves_nulls_and_tick_deduplication(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False] * 3 + [True]
+        frames = [self.frame(t, 0) for t in (40, 40, 41)]
+        for i, frame in enumerate(frames):
+            frame.update(render_distance=10, chunks=200+i, pending_chunks=22-i)
+            frame['player']['position'] = [100., 49., 0.]
+            frame['fight']['dragon']['position'] = [-20., 120., 50.]
+        frames[-1]['fight'] = {}
+        with patch.object(arena, 'ctl', side_effect=frames):
+            trace = arena.witness(stop)
+        self.assertEqual([s['tick'] for s in trace], [40,41])
+        self.assertEqual(trace[0]['approachView'],
+                         dict(horizontal=130., renderDistance=10, chunks=200, pending=22))
+        self.assertIsNone(trace[1]['approachView']['horizontal'])
+        self.assertIsNone(trace[1]['hp'])
+
     def test_long_landing_keeps_late_contact_samples_within_total_budget(self):
         with patch.object(arena.time, 'monotonic', side_effect=range(2000)):
             for tick,phase in enumerate([2]*100 + [3]*200 + [6]*200):

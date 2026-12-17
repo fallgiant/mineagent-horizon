@@ -205,6 +205,7 @@ def witness(stop, recorder=None):
     """Observe the game independently of campaign counters. No control writes."""
     trace = []
     last_tracked = None
+    previous = None
     while not stop.is_set():
         precompleted = recorder is not None and recorder.ready()
         status = ctl('status', timeout=5)
@@ -223,7 +224,20 @@ def witness(stop, recorder=None):
                    dying=boss.get('death_time', 0), beds=beds, fire=fire, y=y)
         if trace and row['tick'] < trace[-1]['tick']:
             raise RuntimeError('Clock reset during cycle')
-        if not trace or row != trace[-1]:
+        if row != previous:
+            previous = row
+            # Preserve the original scoring sample cadence even if the
+            # chunk queue changes during the same tick. These use only the
+            # status read above. Never estimate an absent dragon position.
+            if math.hypot(x, z) >= 40:
+                at = boss.get('position')
+                distance = None
+                if at is not None:
+                    p = status['player']['position']
+                    distance = round(math.hypot(p[0]-at[0], p[2]-at[2]), 3)
+                row = dict(row, approachView=dict(
+                    horizontal=distance, renderDistance=status.get('render_distance'),
+                    chunks=status.get('chunks'), pending=status.get('pending_chunks')))
             trace.append(row)
         check(len(trace) <= 50000, 'Oversized cycle trace')
         if recorder is not None:
