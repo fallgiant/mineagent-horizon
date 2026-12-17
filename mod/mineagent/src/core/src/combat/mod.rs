@@ -819,9 +819,14 @@ impl Combat {
         // The first observation of an already charged axe still owes the
         // cadence tracker a tick. Don't start a three-tick shield cycle
         // just before contact. Cover the long part of the recharge.
+        // At normal axe speed release two ticks before a charged
+        // interception. This leaves the full input gap after the last
+        // blocking tick, while an already close attacker still sees guard.
+        let release_axe = intercept && held.ends_with("_axe") && distance > 2.
+            && s.attack_strength >= 0.95 - (inventory::attack_speed(&held) * 0.1) as f32;
         let winding_up = poised && impact.is_none_or(|at| s.tick > at.saturating_add(1))
             && (held.ends_with("_sword") && s.attack_strength >= 0.8 && self.last_swing_tick.is_some()
-                || intercept && s.attack_strength >= 0.93
+                || intercept && (s.attack_strength >= 0.93 || release_axe)
                     && self.last_swing_tick.is_none_or(|t| s.tick.saturating_sub(t) >= 3));
         let guard_now = !dragon && !meal && shield_available && !witch && !archer_window && !advance && !approach && !winding_up && !(poised && cadence_ok && !attack_now);
         match shield_cycle(distance <= blocking_range, guard_now, s.blocking, attack_now) {
@@ -873,6 +878,25 @@ impl Combat {
             self.movement = "hunt";
             self.w_tap = 0;
             return Some(c);
+        }
+        // Equipping a stone axe costs 25 ticks. A full sprint straight to
+        // contact spends the reach advantage before the opener can land.
+        // Budget the mob's advance during recharge and our residual slide.
+        // Recompute every frame, including after knockback or a missed hit.
+        if intercept && !in_reach && s.on_ground && held.ends_with("_axe")
+            && s.attack_strength < 0.95
+        {
+            let toward = target.pos.sub(s.pos).horizontal().normalize();
+            let closing = (-target.vel.dot(toward)).clamp(0.115, 0.23);
+            let coast = s.vel.dot(toward).clamp(0., 0.35) * 1.3;
+            let remaining = ((0.95 - s.attack_strength) as f64 * 20.
+                / inventory::attack_speed(&held)).ceil();
+            if distance <= reach + closing * remaining + coast + 0.20 {
+                self.nav.stop();
+                self.movement = "hold_range";
+                self.w_tap = 0;
+                return Some(c);
+            }
         }
         if intercept && in_reach {
             // Stop closing into the mob's reach while the client settles
@@ -1636,6 +1660,40 @@ mod tests {
             if !sim.attacks.is_empty(){break;}
         }
         assert_eq!(sim.attacks.first().map(|hit|hit.1),Some(Some(227)));
+    }
+
+    #[test]
+    fn newly_equipped_axe_closes_without_exposing_the_shield_release() {
+        for step in [0.105, 0.125] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            sim.give(0, "stone_axe", 1);
+            sim.give(38, "iron_chestplate", 1);
+            sim.give(40, "shield", 1);
+            sim.attack_strength_ticks = 0;
+            sim.tick = 300;
+            sim.entities.push(zombie(46, Vec3::new(0.5, 64., 7.1)));
+            let mut combat = Combat::default();
+            let mut guarded = false;
+            for tick in 0..34 {
+                let s = sim.snapshot();
+                assert!(combat.prepare_defense(&s, &sim.world, 9.));
+                let input = combat.tick(&s, &sim.world, &NoTrust).unwrap();
+                assert!(!input.jump && input.forward >= 0.);
+                guarded |= input.use_hold;
+                let gap = s.pos.distance(s.entities[0].pos);
+                assert!(gap > 2.35, "gave away the first hit at tick {tick}: {gap}");
+                sim.apply(&input);
+                if input.attack_click {
+                    assert!(guarded && s.attack_strength >= 0.95 && !input.use_hold);
+                    assert!(combat.last_block_tick.is_some_and(|t| s.tick-t >= 3));
+                    assert_eq!(sim.attacks.last().unwrap().1, Some(46));
+                    assert!(s.pos.z > 1.0, "no deliberate approach");
+                    break;
+                }
+                sim.entities[0].pos.z -= step;
+            }
+            assert_eq!(sim.attacks.len(), 1);
+        }
     }
 
     #[test]
