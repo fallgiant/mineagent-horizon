@@ -4,6 +4,7 @@ from copy import deepcopy
 from inspect import getsource
 from math import prod
 import unittest
+from unittest.mock import patch
 
 import edge_approach_lab as qa
 from edge_cast_lab_test import evidence
@@ -34,6 +35,17 @@ def trace(case):
                    seconds=.5 + (z+distance)/2, pos=list(qa.at(x,y,z)),
                    destination=qa.at(1, 0, -12 if z < -12 and case == "gully" else -2))
         rows.append(row)
+    if case == "dry":
+        for row in rows:
+            z = row["pos"][2] - qa.edge.ORIGIN[2]
+            if -30 <= z <= -22:
+                row["pos"][0] = qa.at(4, 0, 0)[0]
+            if z < -24:
+                row.update(items=qa.DRY_KIT.copy(), spring=list(qa.SPRING), afterClicks=10)
+                if row.get("strategy"):
+                    row["destination"] = qa.at(4, 2, -25)
+            else:
+                row.update(spring=list(qa.SPRING[1:]), afterClicks=11)
     for stage in [live, lit, last]:
         stage["items"].pop("dirt", None)
         stage["items"].pop("iron_shovel", None)
@@ -84,6 +96,67 @@ class Approach(unittest.TestCase):
             self.assertEqual(len(proof["portal"]), 6)
             self.assertGreater(proof["entrySeconds"], proof["ignitionSeconds"])
             self.assertGreater(proof["sampledTravel"], qa.CASES[case][0]-3)
+
+    def test_dry_kit_refills_before_cast_and_preserves_control_kit(self):
+        self.assertEqual(qa.KIT["water_bucket"], 1)
+        self.assertEqual(qa.KIT["bucket"], 1)
+        self.assertEqual(qa.DRY_KIT["bucket"], 2)
+        self.assertNotIn("water_bucket", qa.DRY_KIT)
+        self.assertEqual(qa.DRY_KIT["cobblestone"], 14)
+        for p in qa.SPRING:
+            self.assertGreater(sum((a-b)**2 for a,b in zip(p,qa.start("dry"))),90)
+        proof = qa.verify("dry", *trace("dry"))
+        self.assertLess(proof["refillSeconds"], proof["approachSeconds"])
+        self.assertEqual(proof["springSource"], qa.SPRING[0])
+
+    def test_dry_spring_counts_only_still_sources(self):
+        a, b = qa.SPRING
+        with patch.object(qa.mq, "ctl", return_value={"blocks": [
+                [*a,"minecraft:water[level=1]"], [*b,"minecraft:water[level=0]"]]}) as read:
+            self.assertEqual(qa.spring(), [b])
+            read.assert_called_once_with("blocks", *a, *b)
+
+    def test_dry_requires_both_receipts_and_both_destinations(self):
+        rows, changes, events = trace("dry")
+        i = next(i for i, r in enumerate(rows) if r["items"].get("water_bucket"))
+        # A read of the spring can catch up one sample after the inventory.
+        skew = deepcopy(rows)
+        skew[i]["spring"] = list(qa.SPRING)
+        qa.verify("dry", skew, changes, events)
+        for fault in ("full", "spring", "water", "extra", "click", "far", "walk",
+                      "bank", "refill_lost", "early_lava", "early_plug", "renewed"):
+            bad = deepcopy(rows)
+            if fault == "full":
+                bad[0]["items"] = qa.KIT.copy()
+            elif fault == "spring":
+                for r in bad[i:-3]:
+                    r["spring"] = list(qa.SPRING)
+            elif fault == "water":
+                for r in bad[i:-3]:
+                    r["items"] = qa.DRY_KIT.copy()
+            elif fault == "extra":
+                bad[i]["items"]["bucket"] = 2
+            elif fault == "click":
+                bad[i]["afterClicks"] = 10
+            elif fault == "far":
+                for r in bad[i-1:i+1]:
+                    r["pos"][0] = qa.at(-1,0,0)[0]
+            elif fault == "walk":
+                for r in bad[1:i]:
+                    r["destination"] = qa.at(1,0,-2)
+            elif fault == "bank":
+                for r in bad[i:-3]:
+                    r["destination"] = qa.at(4,2,-25)
+            elif fault == "refill_lost":
+                bad[i+1]["items"] = qa.DRY_KIT.copy()
+            elif fault == "early_lava":
+                bad[2]["items"]["lava_bucket"] = 1
+            elif fault == "early_plug":
+                bad[2]["items"]["cobblestone"] -= 1
+            else:
+                bad[i+1]["spring"] = list(qa.SPRING)
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                qa.verify("dry", bad, changes, events)
 
     def test_mixed_requires_planned_selective_trim_while_dry(self):
         proof = qa.verify("mixed", *trace("mixed"))

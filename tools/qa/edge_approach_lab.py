@@ -1,7 +1,7 @@
 """Supplied autonomous compact lake approaches in disposable FleetLab copies.
 
 eval "$(agentdesk env)"
-python3 -B tools/qa/bounded.py --mib 2336 --seconds 1350 -- python3 -B -u tools/qa/edge_approach_lab.py VERSION --case all
+python3 -B tools/qa/bounded.py --mib 2336 --seconds 1800 -- python3 -B -u tools/qa/edge_approach_lab.py VERSION --case all
 
 The only campaign instruction is a credits goal with ordinary survival permissions.
 No supplied destinations, clicks, movement, gear changes or commands after setup.
@@ -24,7 +24,9 @@ from edge_cast_lab import NAME, lab, field, field_lab, mq, stair, check, emit
 KIT = {k: v for k, v in edge.KIT.items() if k not in ("dirt", "iron_shovel")}
 KIT["cobblestone"] = 14
 POLICY = dict(edge.POLICY)
-CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2)}
+CASES = {"ridge": (20, 2), "gully": (44, 3), "mixed": (24, 2), "dry": (34, 2)}
+DRY_KIT = dict(KIT, bucket=2)
+del DRY_KIT["water_bucket"]
 FORBIDDEN = edge.FORBIDDEN + ("dirt",)
 
 
@@ -38,6 +40,23 @@ WORK = {(1, 0, -1): "short_grass", (2, 0, -2): "fern"}
 SHOULDERS = {(0, 0, -2): "fern", (3, 0, -2): "short_grass"}
 PLANTS = WORK | SHOULDERS
 SHELF = {(0, -1, 4), (0, -1, 5), (1, -1, 5)}
+
+
+# Two adjacent sources, no infinite refill. The far source lies on a
+# survey ray while the nearer one is already outside the local fill scan.
+SPRING = (at(5, 1, -25), at(5, 1, -24))
+
+
+def spring():
+    blocks = mq.ctl("blocks", *SPRING[0], *SPRING[1])["blocks"]
+    sources = []
+    for x, y, z, state in blocks:
+        state = state.removeprefix("minecraft:")
+        check((x, y, z) in SPRING and (state == "air" or state.startswith("water[level=")),
+              "Unexpected spring block")
+        if state == "water[level=0]":
+            sources.append((x, y, z))
+    return sorted(sources)
 
 
 def pool(case):
@@ -89,6 +108,8 @@ def layout(case):
         yield (-10, h, rear), (10, h, end), "dirt"
     # An off-axis shoulder creates relief outside the chosen straight line.
     yield (-8, height, -distance-2), (-4, height, -distance+3), "grass_block"
+    if case == "dry":
+        yield (5, 1, -25), (5, 1, -24), "water"
     if case == "gully":
         # A three-block drop cuts the direct line. Both flanks remain open.
         yield (-1, -1, -32), (3, 1, -29), "air"
@@ -111,7 +132,8 @@ def setup(proc, epoch, case):
     x, y, z = start(case)
     field.cmd(f"tp @s {x+.5} {y} {z+.5} 137 0")
     field.ticks(12)
-    field.supply(**KIT)
+    kit = DRY_KIT if case == "dry" else KIT
+    field.supply(**kit)
     stair.playing_tick(proc, epoch, lambda: False)
     field_lab.session(proc, epoch)
     check(field.player()["block_pos"] == [x, y, z], "Wrong approach start")
@@ -125,7 +147,10 @@ def setup(proc, epoch, case):
         for i in (-2, 4):
             field.expect(at(i, 1, -30), "dirt")
     for name in FORBIDDEN + ("iron_shovel", "lava_bucket", "cobblestone", "water_bucket", "bucket"):
-        field.server_items(name, KIT.get(name, 0))
+        field.server_items(name, kit.get(name, 0))
+    if case == "dry":
+        for p in SPRING:
+            field.expect(p, "water[level=0]")
     if case == "mixed":
         for p, material in mixed_blocks():
             field.expect(at(*p), material)
@@ -133,7 +158,7 @@ def setup(proc, epoch, case):
         field.expect(p, "lava[level=0]")
     validate_start(case, edge.observe(0))
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
-    emit("fixture", epoch=epoch, case=case, start=start(case), goal=POLICY, kit=KIT, terrain=list(layout(case)))
+    emit("fixture", epoch=epoch, case=case, start=start(case), goal=POLICY, kit=kit, terrain=list(layout(case)))
 
 
 def verify_trim(frames, cast):
@@ -162,9 +187,47 @@ def verify_trim(frames, cast):
     return dict(trimSeconds=cleared, trimmed=expected)
 
 
+def verify_refill(walk):
+    first, cast = walk[0], walk[-1]
+    before = walk[:-1]
+    sources = [list(map(tuple, r.get("spring", []))) for r in before]
+    check(sources[0] == list(SPRING), "Missing initial water sources")
+    # Inventory and block reads are not atomic. Require both receipts on a
+    # pre-cast sample and an observed visit near the missing source.
+    filled = next((i for i, r in enumerate(before) if r["items"].get("water_bucket")), None)
+    depleted = next((i for i, cells in enumerate(sources) if len(cells) == 1), None)
+    check(filled and depleted and abs(filled-depleted) <= 1, "Missing paired refill receipts")
+    receipt = max(filled, depleted)
+    lost = set(SPRING) - set(sources[depleted])
+    check(len(lost) == 1, "Wrong refill source")
+    source = lost.pop()
+    for i, r in enumerate(before):
+        items = r["items"]
+        check(items.get("bucket") == (2 if i < filled else 1)
+              and items.get("water_bucket", 0) == int(i >= filled)
+              and items.get("cobblestone") == 14 and not items.get("lava_bucket")
+              and sources[i] == (list(SPRING) if i < depleted else sources[depleted]),
+              "Unverified refill or premature material use")
+    check(first["tick"] < before[receipt]["tick"] < cast["tick"]
+          and before[receipt]["afterClicks"] > first["afterClicks"]
+          and any(math.dist(r["pos"], source) <= 5 for r in before[min(filled,depleted)-1:receipt+1]),
+          "No nearby native bucket use")
+    # A fill can include a short stand adjustment or mission handoff.
+    # Require observed destinations on both independent approaches.
+    active = [(i, r) for i, r in enumerate(before) if r["phase"] == "exploring"]
+    check(all(r.get("strategy") in ("approach_bank", "surface_forage", "survey_bank")
+              and r.get("destination") for _, r in active)
+          and any(i < receipt and math.dist(r["destination"], source) <= 5 for i, r in active)
+          and any(i >= receipt and r["strategy"] == "approach_bank"
+                  and math.dist(r["destination"], at(1,0,-2)) <= 5 for i, r in active),
+          "Missing autonomous spring to lake handoff")
+    return dict(refillSeconds=before[receipt]["seconds"], refillTick=before[receipt]["tick"],
+                springSource=source)
+
+
 def verify(case, rows, changes, events):
     first, last = rows[0], rows[-1]
-    check(first["pos"] == list(start(case)) and first["items"] == KIT and first["dim"] == stair.OVER
+    check(first["pos"] == list(start(case)) and first["items"] == (DRY_KIT if case == "dry" else KIT) and first["dim"] == stair.OVER
           and not first["cooled"] and not first["water"] and not first["gate"] and not first["scaffold"]
           and set(map(tuple, first["lava"])) == pool(case), "Missing supplied ridge or untouched pool")
     check(last["dim"] == stair.NETHER and all(r["dim"] == stair.OVER for r in rows[:-1])
@@ -189,7 +252,7 @@ def verify(case, rows, changes, events):
         edge.check_plan(row["plan"])
         check(row["plan"].get("plug") == "cobblestone", "Unexpected plug")
     cast = live[0]
-    trim = verify_trim(frames, cast) if case == "mixed" else {}
+    extra = verify_trim(frames, cast) if case == "mixed" else {}
     walk = frames[:frames.index(cast)+1]
     legs = [r for r in walk if r.get("strategy") == "approach_bank"]
     # The gully spawn is beyond the bank scanner. An ordinary scout leg can
@@ -197,13 +260,16 @@ def verify(case, rows, changes, events):
     route = [r for r in walk[:-1] if r.get("strategy")]
     check(legs and route and math.dist(route[0]["pos"], first["pos"]) <= 5 and cast["tick"] > legs[0]["tick"]
           and math.dist(cast["pos"], at(1, 0, -2)) <= 4, "Missing autonomous route from the ridge")
-    split = walk.index(legs[0])
-    scouts = [r for r in walk[:split] if r.get("strategy")]
-    check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
-          and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
-          and all(r["phase"] == "exploring" and r.get("destination") for r in route)
-          and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
-          "Unverified survey to bank handoff")
+    if case == "dry":
+        extra = verify_refill(walk)
+    else:
+        split = walk.index(legs[0])
+        scouts = [r for r in walk[:split] if r.get("strategy")]
+        check((not scouts or case == "gully") and all(r["strategy"] in ("surface_forage", "survey_bank") for r in scouts)
+              and all(r.get("strategy") == "approach_bank" for r in walk[split:-1])
+              and all(r["phase"] == "exploring" and r.get("destination") for r in route)
+              and all(r.get("strategy") or r["pos"] == first["pos"] for r in walk[:split]),
+              "Unverified survey to bank handoff")
     check(all(not r["water"] and not r["cooled"] and not r["scaffold"] and not r["gate"]
               and set(map(tuple, r["lava"])) == pool(case) for r in walk[:-1]), "Premature world edits")
     travel = 0.
@@ -239,7 +305,7 @@ def verify(case, rows, changes, events):
     return dict(approachSeconds=cast["seconds"], approachTicks=cast["tick"]-first["tick"],
                 sampledTravel=round(travel, 2), approachSamples=len(walk), firstWaterSeconds=wet["seconds"],
                 ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"], entryTicks=last["tick"]-first["tick"],
-                peakScaffold=peak, generatedLakeCobble=generated, transition=changes[0], arrival=last["pos"], **trim, **proof)
+                peakScaffold=peak, generatedLakeCobble=generated, transition=changes[0], arrival=last["pos"], **extra, **proof)
 
 
 def clicks(epoch):
@@ -256,6 +322,10 @@ def trial(proc, epoch, case):
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
     first.update(scene(case, edge.observe(0)), items=field.counts(), seconds=0, plan={})
+    if case == "dry":
+        first.update(spring=spring(), afterClicks=clicks(epoch))
+        check(first["spring"] == list(SPRING) and first["items"] == DRY_KIT, "Invalid dry departure")
+        emit("spring_start", case=case, **first)
     rows, events, changes = [first], [], []
     after = first["cursor"]
     began = time.monotonic()
@@ -275,6 +345,8 @@ def trial(proc, epoch, case):
                 row["beforeClicks"] = clicks(epoch)
                 row.update(scene(case, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
                            strategy=result.get("strategy"), destination=result.get("destination"))
+                if case == "dry" and row["phase"] != "speedcasting" and "spring" in rows[-1]:
+                    row["spring"] = spring()
                 row["afterClicks"] = clicks(epoch)
                 if row["strategy"] in ("surface_forage", "survey_bank", "approach_bank"):
                     emit("approach", case=case, strategy=row["strategy"], pos=row["pos"], destination=row["destination"],
@@ -282,7 +354,7 @@ def trial(proc, epoch, case):
                 if row["phase"] == "speedcasting":
                     edge.check_plan(row["plan"])
                 if any(row.get(k) != rows[-1].get(k) for k in
-                       ("water", "cooled", "gate", "lava", "scaffold", "items", "plants")):
+                       ("water", "cooled", "gate", "lava", "scaffold", "items", "plants", "spring")):
                     emit("shore", case=case, **row)
             rows.append(row)
             if row["cursor"]-after >= 64 or row["dim"] == stair.NETHER:
