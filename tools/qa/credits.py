@@ -406,6 +406,8 @@ def guard(name, epoch):
             timing = {k: adapter[k] for k in (
                 "snapshotUs", "brainUs", "tickUs", "peakSnapshotUs", "peakBrainUs", "peakTickUs"
             ) if type(adapter.get(k)) is int and adapter[k] >= 0}
+            if type(adapter.get("fullbright")) is bool:
+                state = dict(state, fullbright=adapter["fullbright"])
             return dict(state, agentTimingUs=timing) if timing else state
         check(time.monotonic() < deadline, "Player did not load after a dimension transition")
         time.sleep(.1)
@@ -509,7 +511,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 emit("campaign", threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
                                           for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength", "planning", "searchExpanded")},
-                     agentTimingUs=state.get("agentTimingUs"),
+                     agentTimingUs=state.get("agentTimingUs"), fullbright=state.get("fullbright"),
                      jobFailure=job, action=prior.get("action"), phase=campaign["phase"], dimension=state["dimension"],
                      steps=campaign["steps"], attempts=campaign["attempts"], active=campaign["active"],
                      complete=campaign["complete"], screen=state["screen"],

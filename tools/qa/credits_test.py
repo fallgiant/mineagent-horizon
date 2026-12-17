@@ -121,13 +121,15 @@ class TransitionTests(unittest.TestCase):
 
     def test_guard_attaches_only_valid_timing_from_the_same_observation(self):
         bridge = dict(self.bridge, adapter=dict(brainUs=90, peakTickUs=6800, tickUs=-2,
-                                              peakBrainUs=True, held="jump"))
+                                              peakBrainUs=True, held="jump", fullbright=True))
         with patch.object(credits,"control",side_effect=[self.state,self.status]), patch.object(
             credits,"native",return_value=bridge) as native:
             result = credits.guard("fresh","same")
             native.assert_called_once_with("mineagent.bridge_status")
             self.assertEqual(result["agentTimingUs"], dict(brainUs=90, peakTickUs=6800))
             self.assertNotIn("agentTimingUs",self.state)
+            self.assertIs(result["fullbright"], True)
+            self.assertNotIn("fullbright", self.state)
 
     def test_no_client_or_server_change_during_gap(self):
         for state,status,bridge in [

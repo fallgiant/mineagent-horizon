@@ -227,6 +227,7 @@ struct State {
     // Last tick and lifetime high-water marks for each client-thread phase.
     tick_us: [u64; 3],
     peak_us: [u64; 3],
+    fullbright_pending: bool,
     last_controls: String,
     use_clicks: u64,
     click_ys: Vec<f64>,
@@ -367,6 +368,7 @@ impl State {
             held: HashMap::new(),
             tick_us: [0; 3],
             peak_us: [0; 3],
+            fullbright_pending: std::env::var_os("MINEAGENT_FULLBRIGHT").as_deref() != Some(std::ffi::OsStr::new("0")),
             last_controls: String::new(),
             use_clicks: 0,
             click_ys: Vec::new(),
@@ -1220,6 +1222,14 @@ impl Hooks for Mod {
             let tick_start = Instant::now();
             let prior_epoch = st.recipe_epoch;
             let s = snapshot(st, host);
+            // Use Horizon's video switch once per client. Respect manual changes
+            // after joining and leave remote server policy to the host.
+            if st.fullbright_pending && s.in_world && s.integrated {
+                st.fullbright_pending = false;
+                if !host.fullbright() {
+                    let _ = host.set_fullbright(true);
+                }
+            }
             let snapshot_us = tick_start.elapsed().as_micros() as u64;
             if let Ok(mut o) = self.overlay.lock() {
                 if o.enabled {
@@ -1272,7 +1282,7 @@ impl Hooks for Mod {
                             r.set("course", feed::course(action));
                         }
                         let held: Vec<&str> = st.held.iter().filter(|(_, d)| **d).map(|(k, _)| *k).collect();
-                        r.set("adapter", Json::obj().with("held", held.join(","))
+                        r.set("adapter", Json::obj().with("held", held.join(",")).with("fullbright", world.host.fullbright())
                             .with("snapshotUs", st.tick_us[0]).with("brainUs", st.tick_us[1]).with("tickUs", st.tick_us[2])
                             .with("peakSnapshotUs", st.peak_us[0]).with("peakBrainUs", st.peak_us[1]).with("peakTickUs", st.peak_us[2])
                             .with("vehicleObserved", s.vehicle_observed).with("vehicle", s.vehicle.clone())

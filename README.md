@@ -55,6 +55,8 @@ Trusted players can then use `!mineagent <bot> baritone.goto x=1 y=64 z=2`, `!mi
 
 ### Watch the plan
 
+MineAgent enables Horizon’s saved **Fullbright** video option once when joining a local world. You can turn it off in Video settings during play. Launch with `MINEAGENT_FULLBRIGHT=0` to leave your saved preference alone. Server restrictions still apply.
+
 Press **F8** or type `/mineagent-overlay` to toggle the in-game display. The key can be rebound under Options → Controls → MineAgent. A single activity label sits in the top right. The lines use world depth, so solid walls hide the route behind them.
 
 | Mark | Meaning |
