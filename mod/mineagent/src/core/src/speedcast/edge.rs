@@ -54,6 +54,9 @@ impl Rim {
     }
     fn inspect(self, s: &Snapshot, w: &dyn BlockView) -> Result<Plan, &'static str> {
         let mut trim = Vec::new();
+        // Only the plug needs a bottom click during setup. On the other
+        // side water clicks the plug itself and may cool a source below.
+        let deep_drain = source(w, self.p(2, -1, 0), false);
         for x in 0..4 {
             if !source(w, self.p(x, 0, 0), false) {
                 return Err("rimSource");
@@ -68,7 +71,8 @@ impl Rim {
                 });
             }
             if (1..=2).contains(&x)
-                && (!bank(w, self.p(x, -1, 0)) || !source(w, self.p(x, 0, 1), false))
+                && (!(x == 2 && deep_drain) && !bank(w, self.p(x, -1, 0))
+                    || !source(w, self.p(x, 0, 1), false))
             {
                 return Err("supportOrDrain");
             }
@@ -173,6 +177,7 @@ impl Rim {
         }
         (supply.len() >= 9).then_some(Plan {
             rim: self,
+            deep_drain,
             supply,
             trim,
         }).ok_or("supplyRays")
@@ -295,6 +300,7 @@ fn material(s: &Snapshot) -> Option<&'static str> {
 }
 struct Plan {
     rim: Rim,
+    deep_drain: bool,
     supply: Vec<(BlockPos, BlockPos)>,
     trim: Vec<(BlockPos, &'static str)>,
 }
@@ -410,6 +416,7 @@ pub(super) fn preview(s: &Snapshot, w: &dyn BlockView) -> Result<Json, &'static 
             .with("blocksNeeded", 14)
             .with("trim", plan.trim_json())
             .with("salvageRim", plan.salvage())
+            .with("deepDrain", plan.deep_drain)
             .with("sources", plan.supply.len() + usize::from(plan.salvage())),
     )
 }
@@ -720,6 +727,7 @@ pub(super) struct Run {
     trim_sent: Option<u64>,
     ledge_rejected: bool,
     salvaged: bool,
+    drain_cooled: bool,
 }
 impl Run {
     pub(super) fn report(&self, status: &str) -> Json {
@@ -732,6 +740,8 @@ impl Run {
             .with("index", self.i)
             .with("salvageRim", self.plan.salvage())
             .with("salvaged", self.salvaged)
+            .with("deepDrain", self.plan.deep_drain)
+            .with("drainCooled", self.drain_cooled)
             .with("started", self.started)
             .with("job", self.jobs.get(self.i).map(|(_, act)| act.describe()))
             .with("selected", self.trace.selected.map(Act::describe))
@@ -776,6 +786,7 @@ impl Run {
             trim_sent: None,
             ledge_rejected: false,
             salvaged: false,
+            drain_cooled: false,
         }
     }
 
@@ -1094,6 +1105,42 @@ impl Run {
         }
         let r = self.plan.rim;
         let p = |x, y, z| r.p(x, y, z);
+        let floor = p(2, -1, 0);
+        if self.i == 1 {
+            let intact = if self.plan.deep_drain {
+                source(w, floor, false)
+            } else {
+                bank(w, floor)
+            };
+            if !intact {
+                self.trace.stage = "drainChanged";
+                return None;
+            }
+        }
+        // Confirm the solid floor while the plug still contains the water.
+        // Missing cooling or lost donors must lead to water recovery, never
+        // a blind cut, and never a second attempt at the same pickup.
+        if self.i == 2 && matches!(self.jobs.get(2), Some((_, Act::Remove(_)))) {
+            let mut supported = bank(w, floor);
+            if self.plan.deep_drain {
+                self.drain_cooled = obs(w, floor);
+                supported = self.drain_cooled;
+                if !supported && source(w, floor, false)
+                    && s.tick.saturating_sub(self.progress) < 24
+                {
+                    self.trace.stage = "coolDrain";
+                    return Some(pause());
+                }
+            }
+            if !supported || self.salvaged && !self.plan.donors_intact(w) {
+                let src = p(2, 0, 0);
+                if self.water != Some(src) {
+                    return None;
+                }
+                self.jobs.truncate(3);
+                self.jobs[2] = (p(2, 1, -1), Act::Scoop(src, true));
+            }
+        }
         // If the plug won't break or its replacement never wets both sides,
         // reclaim our own source before abandoning the mould. Do not keep
         // attacking indefinitely or start excavating a cobblestone plug.
@@ -1152,9 +1199,10 @@ impl Run {
         self.trace.stage = "footings";
         if self.i >= 4
             && !matches!(act, Act::Scoop(_, true))
-            && ![(0, 0), (3, 0), (1, 1), (2, 1)]
-                .into_iter()
-                .all(|(x, z)| obs(w, p(x, 0, z)))
+            && (self.plan.deep_drain && !obs(w, floor)
+                || ![(0, 0), (3, 0), (1, 1), (2, 1)]
+                    .into_iter()
+                    .all(|(x, z)| obs(w, p(x, 0, z))))
         {
             return None;
         }
@@ -1548,6 +1596,68 @@ mod tests {
                 sim.world.set(r.p(x, 0, 3), "stone");
             }
             assert!(matches!(r.inspect(&snapshot(&sim), &sim.world), Err("supplyRays")));
+        }
+    }
+
+    #[test]
+    fn deep_second_drain_requires_a_source_then_observed_obsidian_before_cutting() {
+        for d in DIR {
+            let (r, mut sim) = fixture(d);
+            let plug = r.p(1, 0, 0);
+            let src = r.p(2, 0, 0);
+            for id in ["air", "water", "lava[level=1]", "sand"] {
+                sim.world.set(src.down(), id);
+                assert!(r.plan(&snapshot(&sim), &sim.world).is_none(), "{d:?} {id}");
+            }
+            sim.world.set(src.down(), "lava");
+            sim.world.set(plug.down(), "lava");
+            assert!(r.plan(&snapshot(&sim), &sim.world).is_none());
+            sim.world.set(plug.down(), "stone");
+            let mut run = launch(&sim);
+            assert!(run.plan.deep_drain && !run.plan.salvage());
+            run.i = 1;
+            run.owned = Some(plug);
+            sim.world.set(plug, "dirt");
+            sim.world.set(src.down(), "air");
+            assert!(run.next(&snapshot(&sim), &sim.world).is_none());
+            sim.world.set(src.down(), "lava");
+            sim.world.set(src, "water");
+            sim.inventory[2] = None;
+            sim.tick = 6;
+            sim.pos = r.p(1, 1, -1).bottom_center();
+            run.i = 2;
+            run.water = Some(src);
+            assert_eq!(run.next(&snapshot(&sim), &sim.world).unwrap().0, "game.get_state");
+            assert!(!run.drain_cooled);
+            assert!(run.cut.is_none());
+            sim.world.set(src.down(), "obsidian");
+            let step = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(step.1.s("item"), Some("iron_shovel"));
+            assert!(run.drain_cooled);
+            assert!(matches!(run.jobs[2].1, Act::Remove(_)));
+        }
+    }
+
+    #[test]
+    fn failed_cooling_reclaims_the_owned_source_instead_of_breaking_the_plug() {
+        for (id, tick) in [("lava", 24), ("cobblestone", 6), ("air", 6)] {
+            let (r, mut sim) = fixture((0, 1));
+            let src = r.p(2, 0, 0);
+            sim.world.set(src.down(), "lava");
+            let mut run = launch(&sim);
+            sim.world.set(src.down(), id);
+            sim.world.set(src, "water");
+            sim.world.set(r.p(1, 0, 0), "dirt");
+            sim.tick = tick;
+            sim.pos = r.p(2, 1, -1).bottom_center();
+            sim.inventory[2] = None;
+            run.i = 2;
+            run.water = Some(src);
+            let step = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(step.1.s("item"), Some("bucket"));
+            assert!(run.cut.is_none());
+            assert_eq!(run.jobs.len(), 3);
+            assert!(matches!(run.jobs[2].1, Act::Scoop(q, true) if q == src));
         }
     }
 

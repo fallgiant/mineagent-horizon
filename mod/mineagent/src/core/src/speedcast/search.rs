@@ -1698,6 +1698,10 @@ mod tests {
         assert_eq!(Speedcast::mining_bank_for(&s,&w,true),None);
         s.food=20;
         w.0.set(BlockPos::new(1,62,18),"lava");
+        // The second drain can cool a source, but the plug always needs
+        // a solid support at the time of the first placement.
+        assert!(Speedcast::mining_bank_for(&s,&w,true).is_some());
+        w.0.set(BlockPos::new(0,62,18),"lava");
         assert_eq!(Speedcast::mining_bank_for(&s,&w,true),None);
         // Expose the backed source across a short deep channel. A single
         // flush source is hidden by the near bank at this grazing angle.
