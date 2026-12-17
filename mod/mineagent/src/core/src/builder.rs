@@ -265,6 +265,23 @@ fn viewpoints(w: &dyn BlockView, c: &Cell, s: &Snapshot, reach: f64) -> Vec<Goal
 }
 
 impl Builder {
+    fn reach(s: &Snapshot) -> f64 {
+        if s.block_reach > 0. {
+            s.block_reach.min(6.)
+        } else {
+            4.5
+        }
+    }
+
+    /// A portal repair may skip its staircase only if every missing cell
+    /// already has a visible supporting face from this exact stance.
+    pub(crate) fn directly_reachable(&self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let reach = Self::reach(s);
+        self.cells.iter().filter(|c| !c.matches()).all(|c| {
+            !c.needs_break() && aim(w, c, s.pos, s.eye(), reach).is_some()
+        })
+    }
+
     pub fn start(tool: &str, a: &Json, s: &Snapshot, w: &dyn BlockView) -> Result<Self, String> {
         if tool != "baritone.build" || !s.in_world || s.dead {
             return Err("expected baritone.build in a live world".into());
@@ -580,11 +597,7 @@ impl Builder {
         {
             return self.stop("target_obstructed");
         }
-        let reach = if s.block_reach > 0. {
-            s.block_reach.min(6.)
-        } else {
-            4.5
-        };
+        let reach = Self::reach(s);
         // A block shape or a delayed crouch can disagree with the estimated
         // ray. Relocate instead of repeating an unconfirmed pick indefinitely.
         let relocate = self

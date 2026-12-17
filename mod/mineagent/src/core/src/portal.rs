@@ -111,6 +111,38 @@ impl Site {
         self.approach(s, w)
     }
 
+    // A damaged rim with exposed supports can be patched from the bank.
+    // Preserve all ten cells in the blueprint for revalidation and memory.
+    fn patch(self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if !self.aperture(s, w) || !safe_floor(w, s.feet().down()) || s.on_fire {
+            return None;
+        }
+        for x in 1..=2 {
+            if !safe_floor(w, self.at(x, -1, 0)) {
+                return None;
+            }
+        }
+        for p in self.rim() {
+            let b = w.block(p)?;
+            if b.id == "obsidian" {
+                continue;
+            }
+            if !b.is_air() || occupied(s, p) {
+                return None;
+            }
+            for (dx, dy, dz) in [(1,0,0),(-1,0,0),(0,0,1),(0,0,-1),(0,1,0),(0,-1,0)] {
+                let near = w.block(p.offset(dx, dy, dz))?;
+                if near.dangerous || near.fluid != crate::blocks::Fluid::None || dy == 1 && near.falls {
+                    return None;
+                }
+            }
+        }
+        let rows: Vec<_> = self.rim().map(|p| coords(p).with("block", "obsidian")).collect();
+        let args = Json::obj().with("cells", rows).with("timeoutSeconds", 30);
+        let b = Builder::start("baritone.build", &args, s, w).ok()?;
+        (!b.finished() && b.directly_reachable(s, w)).then(|| ("baritone.build".into(), args))
+    }
+
     fn blueprint(self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         self.plan(s, w, false)
     }
@@ -256,6 +288,7 @@ pub fn next(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
             .flatten()
             .any(|i| i.short() == id && i.count > 0 && i.durability_left() != Some(0))
     })?;
+    let stock = s.count("obsidian");
     let mut sites = vec![];
     let f = s.feet();
     let axes = [(1, 0), (0, 1), (-1, 0), (0, -1)];
@@ -274,6 +307,19 @@ pub fn next(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
                     continue;
                 }
                 for axis in axes {
+                    // An intact pair of columns can identify the base even
+                    // when neither bottom block survived. Ignore massive
+                    // obsidian floors and unpaired scraps.
+                    if stock >= 2 && y >= -3
+                        && clear(w, p.offset(axis.0, -1, axis.1))
+                        && clear(w, p.offset(2 * axis.0, -1, 2 * axis.1))
+                        && w.block(p.offset(3 * axis.0, 0, 3 * axis.1)).is_some_and(|b| b.id == "obsidian")
+                    {
+                        let site = Site { base: p.down(), axis };
+                        if site.rim().skip(2).all(|q| w.block(q).is_some_and(|b| b.id == "obsidian")) {
+                            sites.push((8, site));
+                        }
+                    }
                     let site = Site {
                         base: p.offset(-axis.0, 0, -axis.1),
                         axis,
@@ -294,13 +340,16 @@ pub fn next(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         return site.light(s, w, igniter);
     }
     for (n, site) in sites {
-        if s.count("obsidian") >= 10 - n as u32 {
+        if stock >= 10 - n as u32 {
+            if n >= 7 && let Some(action) = site.patch(s, w) {
+                return Some(action);
+            }
             if let Some(action) = site.blueprint(s, w) {
                 return Some(action);
             }
         }
     }
-    if s.count("obsidian") < 10 {
+    if stock < 10 {
         return None;
     }
     for d in 2..=4 {
@@ -495,6 +544,43 @@ mod tests {
                 sim.world.set(site.at(0, -3, 0), hazard);
                 assert!(terrace(&s, &sim.world, &stage).is_none(), "{hazard}");
             }
+        }
+    }
+
+    #[test]
+    fn exposed_repairs_reuse_columns_without_scaffolding() {
+        for axis in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for holes in [1, 2] {
+                let mut sim = equipped();
+                let site = frame(&mut sim, axis);
+                for p in site.rim().take(holes) {
+                    sim.world.set(p, "air");
+                }
+                sim.give(0, "obsidian", holes as u32);
+                let plan = next(&sim.snapshot(), &sim.world).unwrap();
+                assert_eq!(plan.1.get("cells").unwrap().as_array().unwrap().len(), 10);
+                exercise_plan(sim, holes as u64, plan);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_requires_both_stock_and_visible_dry_support() {
+        let mut sim = equipped();
+        let site = frame(&mut sim, (1, 0));
+        let a = site.at(1, 0, 0);
+        let b = site.at(2, 0, 0);
+        sim.world.set(a, "air");
+        sim.world.set(b, "air");
+        sim.give(0, "obsidian", 1);
+        assert!(next(&sim.snapshot(), &sim.world).is_none());
+        sim.give(0, "obsidian", 2);
+        for (p, id) in [(a.down(), "air"), (a, "crying_obsidian"),
+                        (a.up(), "stone"), (a.offset(0, 0, -1), "lava"),
+                        (a.offset(0, 0, -1), "stone")] {
+            sim.world.set(p, id);
+            assert!(next(&sim.snapshot(), &sim.world).is_none(), "{p:?} {id}");
+            sim.world.set(p, if p == a.down() { "stone" } else { "air" });
         }
     }
 
