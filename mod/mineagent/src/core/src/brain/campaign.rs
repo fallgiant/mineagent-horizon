@@ -1155,7 +1155,9 @@ impl Brain {
                 || c.last.b("surfaceWalk") == Some(true))))
             && self.nav_task.is_some()
             && (self.nav.replans > 0
-                || if c.last.s("strategy") == Some("leave_timber_pocket") {
+                || if c.last.b("duneReturn")==Some(true) {
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|!dune::retain(s,w,m))
+                } else if c.last.s("strategy") == Some("leave_timber_pocket") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
                         .any(|m| !forage_exit::retain_timber_step(s, w, m))
                 } else if matches!(c.last.s("strategy"), Some("leave_bank_pocket" | "leave_forage_pocket" | "surface_forage"))
@@ -1418,7 +1420,7 @@ impl Brain {
             let long_return = c.last.s("strategy") == Some("leave_stone_stair")
                 && c.last.b("surfaceWalk") == Some(true)
                 && self.nav.moves.len() > 24;
-            let timeout = if c.last.b("duneStair") == Some(true) {
+            let timeout = if c.last.b("duneStair") == Some(true) || c.last.b("duneReturn") == Some(true) {
                 // One fixed budget for the planned top-down cuts; normal
                 // stuck/replan detection still applies throughout.
                 12000 + self.nav.moves.iter().map(|m| m.breaks.len() as u64).sum::<u64>() * 1250
@@ -2939,7 +2941,13 @@ impl Brain {
             && matches!(stage.s("goal"), Some("credits" | "dragon" | "portal" | "eyes"))
             && matches!(ids.as_slice(), ["gravel" | "water" | "lava"])
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
-        if seek_lake {
+        let dune_exit = (allow_break && next.s("kind")==Some("scout") && origin.y>=48
+            && stage.b("freshWorld")==Some(true)
+            && (seek_lake || c.lake_recovery.retries>=LakeRecovery::LIMIT && ids.contains(&"iron_ore"))
+            && dune::roof(w,origin)).then(||dune::rejoin(s,w,stage)).flatten();
+        let dune_return = dune_exit.is_some();
+        c.last.set("duneReturn",dune_return);
+        if seek_lake && !dune_return {
             c.lake_recovery.revisit(origin, s);
             if !c.survey_lakes(stage) {
                 let paused = c.lake_recovery.retries >= LakeRecovery::LIMIT
@@ -3008,7 +3016,14 @@ impl Brain {
         // A capped aquifer is still below us when the first pillar leg ends.
         // Recheck the escape before surveying our own fresh pillar as ore terrain.
         c.ore_mouth = c.ore_mouth.filter(|p| p.x == origin.x && p.z == origin.z && p.y >= origin.y);
-        if ore_escape && c.stationary_surveys < 2
+        if let Some(moves)=dune_exit {
+            if c.lake_recovery.retries>=LakeRecovery::LIMIT && c.survey_budget_available(stage) {
+                c.lake_recovery.underground_exit=true;
+            }
+            goal=Goal::Block(moves.last().unwrap().to);
+            surface_walk=Some(moves);
+            strategy="leave_stone_stair";
+        } else if ore_escape && c.stationary_surveys < 2
             && let Some(mouth) = c.ore_mouth
             && let Some(moves) = vertical::ore_return(s, w, mouth)
         {
@@ -3774,8 +3789,8 @@ impl Brain {
         self.nav.start(
             goal,
             NavSettings {
-                allow_break: allow_break && !gravel_lift && (!precision || stair || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
-                allow_place: strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
+                allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return || matches!(strategy, "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
                 allow_sprint: sprint && !gravel_lift && (shortcut || !matches!(strategy, "leave_stone_stair" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
