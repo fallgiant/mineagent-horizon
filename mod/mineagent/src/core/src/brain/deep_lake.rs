@@ -516,6 +516,70 @@ impl Probe {
         Some(vec![down, last])
     }
 
+    // A shortened descent can enter a pocket with no safe forward cut.
+    // Try an observed tread just above it before abandoning the full mine.
+    // Keep the spent branch in columns, so it is never a fresh heading.
+    fn branch(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        trail: &ReturnPath,
+        heading: u32,
+    ) -> Option<Vec<Move>> {
+        use super::return_path::dry_step;
+        let last_len = self.columns.len().checked_sub(self.flight_start)?;
+        if self.flight_start == 0
+            || self.shaft
+            || self.legs < 2
+            || self.flat > 0
+            || self.rejoins >= 2
+            || self.columns.last() != Some(&s.feet())
+            || self.end != Some(s.feet())
+            || !(1..FLIGHT as usize).contains(&last_len)
+            || stage.get("lakeSearchLegs").is_some()
+        {
+            return None;
+        }
+        let mut path = trail.route(s, w)?;
+        let mut arrival = s.clone();
+        let mut preview = self.clone();
+        for (i, m) in path.iter().take(last_len).enumerate() {
+            if m.kind != MoveKind::Ascend
+                || m.place.is_some()
+                || !m.breaks.is_empty()
+                || !trail.recorded(m.from)
+                || !trail.recorded(m.to)
+                || self.columns[self.columns.len() - 2 - i] != m.to
+                || dry_step(s, w, m.to, m.from, MoveKind::Descend).is_none()
+            {
+                return None;
+            }
+            // Validate a whole onward flight *and* a continuing ascent
+            // from the proposed stance. This is a preview only. Real
+            // gear, visibility and live block checks run again on arrival.
+            arrival.pos = m.to.bottom_center();
+            preview.done = false;
+            preview.end = Some(m.to);
+            let onward = preview.direct(&arrival, w, stage, trail, heading);
+            if onward.as_ref().is_some_and(|v| v.len() == FLIGHT as usize) {
+                self.end = Some(m.to);
+                self.done = false;
+                self.rejoining = true;
+                self.rejoins += 1;
+                self.decision = "branch_above_pocket";
+                path.truncate(i + 1);
+                return Some(path);
+            }
+            // The unsuccessful preview may have proposed a shorter
+            // flight. Never charge it, retain it, or move along it.
+            preview.columns.truncate(self.columns.len());
+            preview.legs = self.legs;
+            preview.flight_start = self.flight_start;
+        }
+        None
+    }
+
     pub(super) fn leg(
         &mut self,
         s: &Snapshot,
@@ -526,6 +590,9 @@ impl Probe {
     ) -> Option<Vec<Move>> {
         self.attempted = Some((s.feet(), s.tick));
         let direct = self.direct(s, w, stage, trail, heading);
+        if direct.is_none() && self.decision == "no_safe_flight" && self.done {
+            return self.branch(s, w, stage, trail, heading);
+        }
         if self.decision == "no_return" {
             if let Some(moves) = self.revisit_stair(s,w,stage,trail,heading) {
                 return Some(moves);
@@ -1979,6 +2046,93 @@ mod tests {
         assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
         assert_eq!(probe.report().s("decision"), Some("no_water"));
         assert_eq!(probe.legs, 0);
+    }
+
+    #[test]
+    fn a_short_blocked_descent_branches_only_after_witnessed_dry_return_and_preview() {
+        for fault in [
+            "dry",
+            "budget",
+            "changed",
+            "unrecorded",
+            "cap",
+            "low_food",
+            "no_branch",
+        ] {
+            let (mut s, mut w, mut trail, stage) = mine();
+            let mut probe = Probe::default();
+            let first = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in first {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            // Remove the fourth landing ahead and the two turns at the
+            // first endpoint. Keep the way back clear throughout.
+            let turn = s.feet();
+            for (x, z) in [(4, 0), (0, 1), (0, -1)] {
+                let k = x.max(1);
+                w.set(turn.offset(x, -k - 1, z), "air");
+            }
+            let second = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(second.len(), 3);
+            for m in second {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            let bottom = s.feet();
+            for dz in [-1, 1] {
+                w.set(bottom.offset(0, -2, dz), "air");
+            }
+            let mut stage = stage;
+            match fault {
+                "budget" => probe.rejoins = 2,
+                "unrecorded" => trail = ReturnPath::default(),
+                "cap" => stage.set("lakeSearchLegs", 20),
+                "low_food" => s.food = 15,
+                "no_branch" => {
+                    for k in 1..=2 {
+                        for dz in [-1, 1] {
+                            w.set(bottom.offset(-k, k - 2, dz), "air");
+                        }
+                    }
+                }
+                _ => (),
+            }
+            let attempt = probe.leg(&s, &w, &stage, &trail, 0);
+            if !matches!(fault, "dry" | "changed") {
+                assert!(attempt.is_none(), "{fault}");
+                continue;
+            }
+            let steps = attempt.unwrap();
+            assert_eq!(steps.len(), 1);
+            assert!(
+                steps[0].breaks.is_empty()
+                    && steps[0].place.is_none()
+                    && steps[0].kind == MoveKind::Ascend
+            );
+            assert!(probe.rejoining && probe.rejoins == 1 && probe.legs == 2);
+            land(&mut s, &mut w, &mut trail, &steps[0]);
+            if fault == "changed" {
+                for dz in [-1, 1] {
+                    w.set(s.feet().offset(0, -2, dz), "lava");
+                }
+            }
+            let onward = probe.leg(&s, &w, &stage, &trail, 0);
+            if fault == "changed" {
+                assert!(onward.is_none());
+            } else {
+                let flight = onward.unwrap();
+                assert_eq!(flight.len(), 4);
+                assert!(
+                    flight
+                        .iter()
+                        .all(|m| m.to.x == s.feet().x && m.to.z != s.feet().z)
+                );
+                assert!(probe.legs == 3 && probe.columns.contains(&bottom));
+                for m in flight {
+                    land(&mut s, &mut w, &mut trail, &m);
+                }
+                assert!(trail.route(&s, &w).is_some());
+            }
+        }
     }
 
     #[test]
