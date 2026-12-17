@@ -34,6 +34,65 @@ def stock_trace(rolls, gold=128):
     return rows
 
 
+class PackedTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("nether_field.INSTANCE", lab.LAB))
+        self.enterContext(patch.object(lab,"report"))
+        self.trial = lab.Packed("test","bridge",1,None,lambda:False)
+
+    def frame(self, tick, ingot, selected=0):
+        slots = {i: ("stone",64) for i in range(36)}
+        slots.update({0:("iron_sword",1), 1:("cooked_beef",12), 2:("blaze_powder",1)})
+        if ingot is not None:
+            slots[ingot] = ("gold_ingot",1)
+        else:
+            del slots[8]
+        return dict(tick=tick, selected=selected, inventory=[
+            dict(slot=i,item="minecraft:"+item,count=count) for i,(item,count) in slots.items()])
+
+    def test_full_kit_only_one_ingot_outside_hotbar(self):
+        kit = self.trial.kit()
+        self.assertEqual(kit["inventory.26"],"gold_ingot")
+        self.assertEqual(sum(k.startswith(("hotbar.", "inventory.")) for k in kit),36)
+        self.assertEqual(Counter(kit.values())["stone 64"],32)
+        self.assertEqual(sum(i.startswith("gold_ingot") for i in kit.values()),1)
+
+    def test_selected_before_payment_then_server_checks(self):
+        for frame in [(100,35),(150,8),(152,8,8),(155,None,8)]:
+            self.trial.observe_pack(self.frame(*frame))
+        self.trial.metrics = dict(spent=1,pickups={"quartz":6},eye=False)
+        with patch.object(lab.Arrival,"fight"), patch.object(self.trial,"command") as server:
+            self.trial.fight(90)
+            server.assert_any_call("execute if items entity @s container.* stone",lab.NETHER,"Test passed. Count: 2048")
+            server.assert_any_call("execute if items entity @s inventory.26 stone",lab.NETHER,"Test passed. Count: 64")
+            server.assert_any_call("execute if items entity @s hotbar.8 quartz",lab.NETHER,"Test passed. Count: 6")
+        self.assertEqual(self.trial.metrics["heldTick"],152)
+        self.assertEqual(self.trial.metrics["paidTick"],155)
+
+    def test_unverified_movement_or_payment(self):
+        for frames in [[(100,8)],[(100,35),(105,None,8)],[(100,35),(105,8),(106,None,8)],
+                       [(100,35),(105,8,8),(106,35)],[(100,35),(105,8,8),(105,None,8)],
+                       [(100,35),(105,8,8),(106,None,7)],[(100,35),(105,8,8),(106,7,7)]]:
+            trial = lab.Packed("test","bridge",1,None,lambda:False)
+            with self.subTest(frames=frames), self.assertRaises(RuntimeError):
+                for frame in frames:
+                    trial.observe_pack(self.frame(*frame))
+
+    def test_missing_filler_or_extra_payment(self):
+        for change in [dict(item="minecraft:gold_ingot",count=1),dict(count=63),dict(item="minecraft:air")]:
+            frame = self.frame(100,35)
+            frame["inventory"][12].update(change)
+            with self.assertRaises(RuntimeError):
+                self.trial.observe_pack(frame)
+
+    def test_preflight_requires_isolated_single_offer(self):
+        with patch.object(lab.mq,"INSTANCE",lab.LAB), patch.object(lab.course,"private_display") as display:
+            for cases,gold,strict in [(["stable"],1,False),(["bridge"],2,False),(["bridge"],1,True)]:
+                with self.assertRaises(RuntimeError):
+                    lab.run_cases("test",cases,gold,90,strict,lambda:False,lab.Packed)
+            display.assert_not_called()
+
+
 class StockTests(unittest.TestCase):
     def test_rolls_across_stacks_and_excess_pearls(self):
         rows=stock_trace([{"gravel":8}]*64+[{"ender_pearl":n} for n in (3,4,4,3)])

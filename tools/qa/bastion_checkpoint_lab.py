@@ -3,6 +3,7 @@
 python3 -B tools/qa/isolated_lane.py --mib 2030 --seconds 760 -- \
   python3 -B -u tools/qa/bastion_checkpoint_lab.py VERSION --case all
 
+Use --case bridge --full-pack to require one ingot staged from full storage.
 Only a final verdict after shutdown counts. A verified non-pearl roll is a
 successful trade. --require-eye additionally requires at least one crafted eye.
 For a sustained vanilla barter run with no supplied pearls or loot overrides:
@@ -147,6 +148,72 @@ class Arrival(BastionVariant):
                    pearls=self.metrics["pickups"]["ender_pearl"], goldSpent=self.metrics["spent"])
 
 
+class Packed(Arrival):
+    """One storage ingot, no spare slots, no partial reward stacks."""
+    def __init__(self, epoch, case, gold, proc, cancelled):
+        check(case == "bridge" and gold == 1, "Expected the single-ingot bridge checkpoint")
+        super().__init__(epoch, case, gold, proc, cancelled)
+        self.storage_tick = self.held_tick = self.hotbar = self.paid_tick = None
+
+    def kit(self):
+        kit = super().kit()
+        for i in range(3, 35):
+            kit[f"hotbar.{i}" if i < 9 else f"inventory.{i-9}"] = "stone 64"
+        kit["inventory.26"] = "gold_ingot"
+        return kit
+
+    def observe_pack(self, game):
+        if self.paid_tick is not None:
+            return
+        slots = {i["slot"]: (i["item"].removeprefix("minecraft:"), i["count"])
+                 for i in game["inventory"] if 0 <= i["slot"] < 36}
+        tick = game["tick"]
+        gold = [i for i, (item, _) in slots.items() if item == "gold_ingot"]
+        check(sum(stack == ("stone",64) for stack in slots.values()) == 32
+              and slots.get(0) == ("iron_sword",1) and slots.get(1) == ("cooked_beef",12)
+              and slots.get(2) == ("blaze_powder",1), "Filler or travel kit changed")
+        if self.storage_tick is None:
+            check(gold == [35] and slots[35] == ("gold_ingot",1), "Wrong starting ingot")
+            self.storage_tick = tick
+            report("storage", tick=tick, slot=35, occupied=len(slots))
+        if gold:
+            slot = gold[0]
+            check(len(gold) == 1 and slots[slot] == ("gold_ingot",1) and len(slots) == 36,
+                  "Pack changed before payment")
+            if slot == 35:
+                check(self.hotbar is None, "Swap was reversed")
+                return
+            check(3 <= slot < 9 and self.hotbar in (None, slot) and slots[35] == ("stone",64)
+                  and tick > self.storage_tick, "No direct swap into the hotbar")
+            self.hotbar = slot
+            if game["selected"] == slot and self.held_tick is None:
+                self.held_tick = tick
+                report("held", tick=tick, slot=slot, occupied=len(slots), replacedBy="stone")
+            check(self.held_tick is None or game["selected"] == slot, "Lost selection")
+            return
+        check(self.held_tick is not None and tick > self.held_tick
+              and game["selected"] == self.hotbar and set(range(36)) - slots.keys() == {self.hotbar},
+              "Missing held-ingot payment or wrong slot freed")
+        self.paid_tick = tick
+        report("freed", tick=tick, slot=self.hotbar)
+
+    def fight(self, seconds):
+        super().fight(seconds)
+        check(self.paid_tick is not None and self.metrics["spent"] == 1, "No staged offer")
+        item, amount = next(iter(self.metrics["pickups"].items()))
+        # The base trial independently checks the merchant, ingot delta and
+        # every server pickup counter, including pearls later crafted away.
+        self.command("execute if items entity @s container.* stone", NETHER,
+                     "Test passed. Count: 2048")
+        self.command("execute if items entity @s inventory.26 stone", NETHER,
+                     "Test passed. Count: 64")
+        if not self.metrics["eye"]:
+            self.command(f"execute if items entity @s hotbar.{self.hotbar} {item}", NETHER,
+                         f"Test passed. Count: {amount}")
+        self.metrics.update(storageTick=self.storage_tick, heldTick=self.held_tick,
+                            paidTick=self.paid_tick, hotbar=self.hotbar, fullPack=True)
+
+
 class PearlStock(Arrival):
     eye_target = 12
 
@@ -182,6 +249,8 @@ def run(version, cases, gold, seconds, require_eye, cancelled):
 def run_cases(version, cases, gold, seconds, require_eye, cancelled, trial_type):
     stock = trial_type is PearlStock
     check(mq.INSTANCE == LAB and cases and 15 <= seconds <= (1500 if stock else 600), "Invalid supplied trial")
+    if trial_type is Packed:
+        check(cases == ["bridge"] and gold == 1 and not require_eye, "Invalid full pack trial")
     if stock:
         check(3 <= gold <= 128 and all(c in CASES for c in cases) and require_eye, "Invalid pearl stock run")
     course.private_display()
@@ -229,7 +298,9 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=(*CASES, "all"), default="all")
     parser.add_argument("--gold", type=int)
     parser.add_argument("--seconds", type=int)
-    parser.add_argument("--pearl-stock", action="store_true", help="Require 12 eyes from live trades; defaults to 128 ingots, 1500 seconds per case")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--full-pack", action="store_true", help="One unselected storage ingot on --case bridge")
+    variants.add_argument("--pearl-stock", action="store_true", help="Require 12 eyes from live trades; defaults to 128 ingots, 1500 seconds per case")
     parser.add_argument("--require-eye", action="store_true")
     args = parser.parse_args()
     interrupted = False
@@ -241,7 +312,10 @@ if __name__ == "__main__":
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     cases = CASES if args.case == "all" else [args.case]
-    if args.pearl_stock:
+    if args.full_pack:
+        run_cases(args.version, cases, 1 if args.gold is None else args.gold,
+                  90 if args.seconds is None else args.seconds, args.require_eye, lambda: interrupted, Packed)
+    elif args.pearl_stock:
         run_cases(args.version, cases, 128 if args.gold is None else args.gold,
                   1500 if args.seconds is None else args.seconds, True, lambda: interrupted, PearlStock)
     else:

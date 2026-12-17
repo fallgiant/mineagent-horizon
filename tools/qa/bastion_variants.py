@@ -29,6 +29,7 @@ BRICKS = "polished_blackstone_bricks"
 class BastionVariant(Barter):
     allowed_instances = ("mineagent-lab-4",)
     eye_target = 1
+    observe_pack = None
 
     def kit(self):
         kit = dict(KIT, **{"hotbar.3": f"gold_ingot {min(self.gold, 64)}"})
@@ -143,6 +144,8 @@ class BastionVariant(Barter):
         self.playing = True
         cursors = {key: ctl(key)["last"] for key in ("input-log", "events")}
         previous = call("game.get_state")
+        if self.observe_pack:
+            self.observe_pack(previous)
         initial = inventory(previous)
         check(initial["gold_ingot"] == self.gold and initial["blaze_powder"] == self.eye_target
               and not initial["ender_eye"] and not any(initial[k] for k in REWARDS), initial)
@@ -173,6 +176,8 @@ class BastionVariant(Barter):
             check(state["gamemode"] == "survival", "left survival")
             campaign = call("agent.campaign_status")
             game = call("game.get_state")
+            if self.observe_pack:
+                self.observe_pack(game)
             audit(cursors)
             elapsed = round(time.monotonic() - start, 3)
             dt = state["ticks"] - tick
@@ -236,7 +241,8 @@ class BastionVariant(Barter):
                 break
             if spent == self.gold and pending is None and totals["ender_pearl"] < self.eye_target:
                 break
-            time.sleep(.1)
+            # The selection may be held for just two ticks before payment.
+            time.sleep(.01 if self.observe_pack and not spent else .1)
         audit(cursors)
         self.stop()
         complete = campaign["complete"] and not campaign["active"] and inv["ender_eye"] == self.eye_target
