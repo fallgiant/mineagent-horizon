@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [meal interruption](results/dec17/meal_guard2.jsonl) on `d2c7510e3be1` recorded food use at tick 6, a skeleton drawing at tick 26, release at 27 and active shield at 32 relative to the start of observation. The server confirmed shield absorption, no damage and a single food use. The same meal job resumed at tick 178 and ended at 20 hunger. This was a supplied scenario against a skeleton.
+
 The [emergency night shelter](results/dec17/night_cover3.jsonl) on `d2c7510e3be1` began with 10.2 health, two wool and insufficient food for healing. The runner centered itself, dug three blocks down, spent 1,698 ticks sealed inside and returned to surface level after dawn without taking damage. The supplied scenario did not contain attacking mobs.
 
 The [two-log first bed](results/dec17/night_cover2.jsonl) on `6f88e08f1838` confirmed eight new birch planks, one white bed, sleep through dawn and retained equipment. A [riverbank replay](results/dec17/herd_bank1.jsonl) on `a42cbce11343` used a terrain sample from a fresh game and supplied pigs. It recorded a kill and one pork pickup in 387 ticks.
