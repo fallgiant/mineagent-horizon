@@ -2964,13 +2964,23 @@ impl Brain {
             surface_walk = Some(moves);
             strategy = "change_stair_origin";
         }
+        // Tree scouting resolves and pins its walk before the navigator
+        // starts. Apply the same jump policy to that search and execution.
+        let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
+        let can_jump = sprint && self.extra.settings.allow_parkour
+            && self.extra.settings.max_fall >= 1 && stage.b("allowParkour") != Some(false)
+            && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
+            && return_step.is_none() && c.stationary_surveys == 0
+            && matches!(strategy, "surface_forage" | "survey_bank" | "tree_waypoint" | "approach_field")
+            && crate::path::surface::ready(s);
         // A surface target's column can intersect a deep mine. Resolve a
         // real stance and pin the checked walk, including intermediate Y.
         if matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && matches!(strategy, "approach_trunk" | "tree_waypoint" | "change_bearing" | "approach_resource")
         {
             c.remember_surface(origin, s.tick);
-            if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys) {
+            if let Some((moves, preferred)) = survey_walk(s, w, &goal, survey_angle.unwrap_or(angle), span, &c.surface_surveys,
+                if can_jump { self.extra.settings.max_fall.min(2) } else { 0 }) {
                 let end = moves.last().unwrap().to;
                 goal = Goal::Block(end);
                 surface_walk = Some(moves);
@@ -3103,15 +3113,8 @@ impl Brain {
                 }
             }
         }
-        // Keep pinned approaches, recovery and edits on their original
-        // movement policy. Only unconstrained surface scouting may jump.
-        let sprint = self.extra.settings.allow_sprint && stage.b("allowSprint") != Some(false);
-        let shortcut = sprint && self.extra.settings.allow_parkour
-            && self.extra.settings.max_fall >= 1 && stage.b("allowParkour") != Some(false)
-            && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
-            && surface_walk.is_none() && return_step.is_none() && c.stationary_surveys == 0
-            && matches!(strategy, "surface_forage" | "survey_bank" | "tree_waypoint" | "approach_field")
-            && crate::path::surface::ready(s);
+        let shortcut = can_jump && matches!(strategy,
+            "surface_forage" | "survey_bank" | "tree_waypoint" | "approach_field");
         self.nav.start(
             goal,
             NavSettings {
@@ -3561,19 +3564,20 @@ fn lateral_escape(s: &Snapshot, w: &dyn BlockView) -> Option<crate::path::Move> 
 // silently grant edit permissions or cross a hostile pocket.
 fn survey_walk(
     s: &Snapshot, w: &dyn BlockView, preferred: &Goal, bearing: f64, span: f64,
-    recent: &VecDeque<(BlockPos, u64)>,
+    recent: &VecDeque<(BlockPos, u64)>, jump_depth: i32,
 ) -> Option<(Vec<crate::path::Move>, bool)> {
     if !s.on_ground || s.in_water || s.in_lava || s.on_fire { return None; }
     let start = s.feet();
-    let mut ctx = crate::path::PathContext::new(w, &|_| None);
-    ctx.allow_break = false;
-    ctx.allow_place = false;
-    ctx.allow_water = false;
-    ctx.allow_parkour = false;
-    ctx.allow_sprint = s.food > 6;
-    ctx.max_fall = 1;
-    ctx.max_fall_water = 0;
-    let route = |goal: &Goal| {
+    let route = |goal: &Goal, depth: i32| {
+        let mut ctx = crate::path::PathContext::new(w, &|_| None);
+        ctx.allow_break = false;
+        ctx.allow_place = false;
+        ctx.allow_water = false;
+        ctx.allow_parkour = depth > 0;
+        ctx.surface_parkour = depth > 0;
+        ctx.allow_sprint = s.food > 6;
+        ctx.max_fall = depth.max(1);
+        ctx.max_fall_water = 0;
         let mut path = crate::path::plan(&ctx, start, goal, 384);
         if !path.complete || path.moves.is_empty() || !path.moves.iter().all(|m|
             crate::forage::safe(w, m.to) && m.breaks.is_empty() && m.place.is_none()
@@ -3592,7 +3596,7 @@ fn survey_walk(
         }
         Some(path.moves)
     };
-    if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred) {
+    if !matches!(preferred, Goal::Xz { .. }) && let Some(moves) = route(preferred, jump_depth) {
         return Some((moves, true));
     }
     for radius in [span.min(24.), (span / 2.).clamp(4., 12.), 3.] {
@@ -3614,7 +3618,7 @@ fn survey_walk(
         // Keep the original bearing as the tie breaker and the same path budget.
         candidates.sort_by_key(|entry| entry.0);
         for (_, p) in candidates.into_iter().take(3) {
-            if let Some(moves) = route(&Goal::Block(p)) { return Some((moves, false)); }
+            if let Some(moves) = route(&Goal::Block(p), 0) { return Some((moves, false)); }
         }
     }
     None
@@ -6468,6 +6472,29 @@ mod tests {
     }
 
     #[test]
+    fn pinned_tree_scout_chooses_a_dry_shortcut_only_when_allowed() {
+        for enabled in [false, true] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            for z in -8..=8 {
+                w.set(s.feet().offset(4, -1, z), "air");
+            }
+            for y in 0..5 {
+                w.set(s.feet().offset(15, y, 0), "oak_log");
+            }
+            let stage = goal("credits").with("freshWorld", true).with("allowParkour", enabled);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj();
+            let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_eq!(c.last.s("strategy"), Some("tree_waypoint"));
+            assert!(!b.nav.moves.is_empty());
+            assert_eq!(b.nav.moves.iter().any(|m| m.kind == crate::path::MoveKind::Parkour), enabled);
+        }
+    }
+
+    #[test]
     fn surface_shortcuts_obey_campaign_and_navigation_opt_outs() {
         for key in [
             "ready",
@@ -7284,14 +7311,14 @@ mod tests {
             }
         }
         let goal = Goal::Block(start.offset(4, 0, 0));
-        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new()).unwrap();
+        let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0).unwrap();
         assert!(preferred && moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
         for x in -1..=1 {
             for z in -1..=1 {
                 if x != 0 || z != 0 { w.set(start.offset(x, -3, z), "water"); }
             }
         }
-        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new()).is_none());
+        assert!(survey_walk(&s, &w, &goal, 0., 4., &VecDeque::new(), 0).is_none());
     }
 
     #[test]
@@ -7312,7 +7339,7 @@ mod tests {
         // landing is a block or two away from the rounded radial sample.
         for offset in [0, 2] {
             let (moves, preferred) = survey_walk(&s, &w, &Goal::Xz { x: first.x, z: first.z },
-                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys).unwrap();
+                std::f64::consts::PI, 16. - offset as f64, &c.surface_surveys, 0).unwrap();
             assert!(!preferred);
             assert!(moves.last().unwrap().to.dist_sqr(first) >= 100);
             assert!(moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
@@ -7340,7 +7367,7 @@ mod tests {
         assert!(nearest_tree(&s, &w, &["birch_log"]).is_none());
         let goal = Goal::GetTo(tree);
         for _ in 0..2 {
-            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new()).unwrap();
+            let (moves, preferred) = survey_walk(&s, &w, &goal, 0., 16., &VecDeque::new(), 0).unwrap();
             assert!(preferred);
             assert!(moves.iter().all(|m| m.to.y >= s.feet().y - 3
                 && m.to.y >= m.from.y - 1 && m.breaks.is_empty() && m.place.is_none()));
