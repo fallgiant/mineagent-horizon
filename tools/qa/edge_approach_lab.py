@@ -385,7 +385,14 @@ def trial(proc, epoch, case):
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 row["beforeClicks"] = clicks(epoch)
-                row.update(scene(case, edge.observe(0)), phase=status["phase"], plan=result.get("next") or {},
+                cells = edge.observe(0)
+                # Terrain reads can straddle a dimension change. Once a lit
+                # frame is recorded, bracket subsequent reads with dimension
+                # checks. Never score Nether blocks as Overworld terrain.
+                if rows[-1].get("gate") and mq.call("agent.campaign_status")["dimension"] == stair.NETHER:
+                    emit("crossing_sample", tick=row["tick"], case=case)
+                    continue
+                row.update(scene(case, cells), phase=status["phase"], plan=result.get("next") or {},
                            strategy=result.get("strategy"), destination=result.get("destination"))
                 if case == "dry" and row["phase"] != "speedcasting" and "spring" in rows[-1]:
                     row["spring"] = spring()

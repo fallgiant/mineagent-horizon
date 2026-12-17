@@ -115,6 +115,21 @@ def read_scene(turn, cells):
                 lava=sorted(select(cells, "lava")), scaffold=sorted(scaffold))
 
 
+def observed_recovery(prior, row):
+    """Require the same confirmed water pickup on both sides of a terrain change."""
+    if prior.get("action") != "player.use_item" or row.get("action") != "game.get_state":
+        return False
+    a = (prior.get("compactEdgeTrace") or {}).get("clicks")
+    b = (row.get("compactEdgeTrace") or {}).get("clicks")
+    if not a or not b or a[-1] != b[-1]:
+        return False
+    use = a[-1]
+    return (use.get("kind") == "recoverWater" and use.get("confirmed") is True
+            and use.get("tick") == prior.get("tick") and type(use.get("tick")) is int
+            and use["tick"] <= use.get("observedTick", -1) <= row["tick"]
+            and prior["items"].get("water_bucket") == row["items"].get("water_bucket") == 1)
+
+
 def scaffold_counts(turn, frames):
     # A flowing lava cell can turn to cobble after every block in the
     # hotbar has already been spent. Never discount a plug or an ambiguous
@@ -131,7 +146,8 @@ def scaffold_counts(turn, frames):
         # from before the previous terrain read through the current one.
         same_clicks = (type(prior.get("beforeClicks")) is int
                        and prior["beforeClicks"] == row.get("afterClicks")
-                       and prior.get("action") == row.get("action") == "game.get_state")
+                       and (prior.get("action") == row.get("action") == "game.get_state"
+                            or observed_recovery(prior, row)))
         stock = prior["items"].get("cobblestone", 0)
         if (stock == row["items"].get("cobblestone", 0) and (not stock or same_clicks)
                 and prior["items"].get("dirt", 0) == row["items"].get("dirt", 0)):

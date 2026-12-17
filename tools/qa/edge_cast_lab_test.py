@@ -61,6 +61,19 @@ class EdgeCast(unittest.TestCase):
                        dict(items={})]:
             self.assertEqual(lab.scaffold_counts(0, [before, dict(after, **change)]), (1, 0))
 
+    def test_confirmed_pickup_is_not_a_placement(self):
+        click = dict(kind="recoverWater", tick=1070, observedTick=1074, confirmed=True)
+        before = dict(items={"cobblestone":1, "water_bucket":1}, water=[lab.at(0,2,0,2)], scaffold=[],
+                      beforeClicks=37, action="player.use_item", tick=1070, compactEdgeTrace=dict(clicks=[click]))
+        after = dict(before, tick=1079, action="game.get_state", scaffold=[lab.at(0,2,-1,2)], afterClicks=37)
+        self.assertEqual(lab.scaffold_counts(0, [before, after]), (0, 1))
+        for change in [dict(afterClicks=38), dict(compactEdgeTrace=None), dict(tick=1073)]:
+            self.assertEqual(lab.scaffold_counts(0, [before, dict(after, **change)]), (1, 0))
+        for change in [dict(tick=1060), dict(confirmed=False), dict(kind="place")]:
+            click2 = dict(click, **change)
+            pair = [dict(r, compactEdgeTrace=dict(clicks=[click2])) for r in (before, after)]
+            self.assertEqual(lab.scaffold_counts(0, pair), (1, 0))
+
     def test_rotations_and_proof_of_real_transit(self):
         for turn in range(4):
             lab.validate_start(turn, fixture(turn))
