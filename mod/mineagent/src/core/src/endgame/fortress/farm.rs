@@ -38,6 +38,37 @@ fn deck(w: &dyn BlockView, p: BlockPos) -> bool {
             })
 }
 
+impl Endgame {
+    // After rod pickup a nearby active blaze can prevent a safe gold
+    // approach. Clear a single exposed attacker before scouting away.
+    // Never initiate a new fortress search or follow one over a trench.
+    pub(in crate::endgame) fn defend_deck(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if s.tick < self.next_deck_defense || !s.integrated || !s.in_world || s.dead || s.creative
+            || !s.on_ground || s.in_lava || s.in_water || s.on_fire || s.using_item
+            || s.health < 15. || s.food < 16 || s.screen_open || s.menu.is_some()
+            || s.count("blaze_rod") + s.count("blaze_powder") == 0
+            || !s.offhand().is_some_and(|it| it.short() == "shield") || s.offhand_cooldown
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+            || self.hunt.as_ref().is_some_and(|h| h.kind == "enderman")
+            || !deck(w, s.feet())
+        { return None; }
+        let mut hostiles = s.entities.iter().filter(|e| e.alive && (e.hostile || e.targeting_me)
+            && e.pos.distance_sqr(s.pos) <= 12. * 12.);
+        let e = hostiles.next()?;
+        if hostiles.next().is_some() || e.short_kind() != "blaze"
+            || e.pos.distance_sqr(s.pos) > 36. || !safe_chase(s, w, e) || drop_risk(s, w, e.pos)
+        { return None; }
+        let mut step = fight(s, "blaze", Some(&e.uuid), None)?;
+        let farm = Farm::armed(s, w, &step)?;
+        step.1.set("seconds", 6);
+        self.record_hunt(s, "blaze", &step)?;
+        self.blaze_farm = Some(farm);
+        self.next_deck_defense = s.tick.saturating_add(300);
+        Some(step)
+    }
+}
+
 // Only the campaign's own one-shot spawner hunt can be released. The
 // combat controller remains free to block projectiles or defend itself.
 impl Endgame {
@@ -393,6 +424,32 @@ mod tests {
             ..Default::default()
         });
         (s, w, cage)
+    }
+
+    #[test]
+    fn pearl_handoff_defends_one_open_deck_without_restarting_a_hunt_loop() {
+        for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s, mut w, _) = deck_hunt(dx, dz);
+            s.integrated = true;
+            s.inventory[1] = Some(Item::new("blaze_rod",1));
+            s.inventory[crate::snapshot::OFFHAND] = Some(Item::new("shield",1));
+            let mut bot = Endgame::default();
+            let step = bot.defend_deck(&s, &w).unwrap();
+            assert_eq!(step.0,"combat.start_entity");
+            assert_eq!(step.1.i("seconds"),Some(6));
+            assert!(bot.defend_deck(&s, &w).is_none());
+            s.tick += 301;
+            s.health = 10.;
+            assert!(bot.defend_deck(&s, &w).is_none());
+            s.health = 20.;
+            let mut other = s.entities[0].clone();
+            other.id += 1;
+            s.entities.push(other);
+            assert!(bot.defend_deck(&s, &w).is_none());
+            s.entities.pop();
+            w.set(s.feet().offset(2*dx,-1,2*dz),"lava");
+            assert!(bot.defend_deck(&s, &w).is_none());
+        }
     }
 
     #[test]

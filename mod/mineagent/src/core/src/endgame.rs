@@ -978,6 +978,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
     next_cage_probe: u64,
+    next_deck_defense: u64,
     nether_coverage: fortress::Coverage,
     cliff: fortress::egress::Egress,
     cliff_enabled: bool,
@@ -4257,6 +4258,9 @@ impl Endgame {
                 self.survey_origin = None;
                 let gate = position(plan.get("observedAt")?)?;
                 self.rearm.exit(s,w,gate).or_else(|| enter(s,w,gate,"nether_portal"))
+            }
+            ("the_nether", "pearls") if plan.b("freshWorld") == Some(true) => {
+                self.defend_deck(s, w).or_else(|| self.acquire(s, w, "enderman"))
             }
             ("overworld" | "the_nether", "pearls") => self.acquire(s, w, "enderman"),
             _ => None,
