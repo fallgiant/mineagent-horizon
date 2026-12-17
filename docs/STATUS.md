@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-0390eb8a5dea` with bridge SHA-256 `368a641d8a7a484ee2e736e203418c66a74588f67b9aa1d089b71675e56b14b1`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-9ada5a395bf2` with bridge SHA-256 `a85215e9a18359df0a42fd6eba1da8f064c1e643d833616ffa84c96313dae9fd`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -19,6 +19,8 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [timber ascent](results/dec17/timber_ascent1.jsonl) on `9ada5a395bf2` crossed the same tool budget boundary as series 16. With 119 uses on a stone pick, a spare wooden pick, one plank and six ingots, the bot chose timber at Y 36, retained that goal at Y 38 and obtained a log at Y 48 in 218 ticks. In the [paired furnace trials](results/dec17/iron_stockpile1.jsonl) the server verified two extra raw iron pickups during an eight-ore cook and no extra ore mined when the neighboring vein was backed by water. Both games returned all eight ingots and recovered the furnace. These replays supplied equipment.
+
 The [extended post-diamond test](results/dec17/post_diamond2.jsonl) on `0390eb8a5dea` started with a supplied pick and equipment at Y −6. It ran one uninterrupted campaign through a 48-level descent, converting and mining ten obsidian blocks, clearing headroom and building a gate beside the mine. It entered the Nether 362 ticks after the last pickup, 285.612 seconds from the start, with no damage. It did not need to return to the surface.
 
 Fresh series 16 on `82cac05596fb` failed after step 53. With six iron ingots and one plank the bot alternated between fetching wood at Y 36 and searching for iron at Y 38 for over three minutes. The campaign now preserves the timber request across the change in estimated climb cost.
@@ -27,7 +29,7 @@ The [original riverbank replay](results/dec17/forage_bank1.jsonl) on `82cac05596
 
 On `82cac05596fb`, the [44-block gully](results/dec17/edge_approach12.jsonl) and [24-block irregular shore](results/dec17/edge_approach13.jsonl) runs reached the Nether in 56.747 and 50.838 seconds respectively, at full health. Each started with 14 cobblestone, no dirt and no shovel. Both peaked at 13 scaffold blocks and recovered both buckets. The irregular shore required clearing a fern and short grass without disturbing two plants outside the work area. Both trials supplied equipment and terrain. Earlier gully runs failed at a partial frame or failed verification during scouting or runoff. The new runs retain the separate travel, inventory and native click checks.
 
-Fresh series 15 on `e20bf12b11b6` ended as a failure at 3,764 seconds. After making a diamond pick and mining three obsidian, it repeatedly surveyed familiar terrain. Its subsequent food search retried from the same riverbank cell for over three minutes. The operator stopped the stalled harness. No credits were reached.
+Fresh series 15 on `e20bf12b11b6` ended as a failure at 3,764 seconds. After making a diamond pick and mining three obsidian, it repeatedly surveyed familiar terrain. Its subsequent food search retried from the same riverbank cell for over three minutes. The coordinator stopped the stalled harness. No credits were reached.
 
 The [two-empty-bucket trial](results/dec17/edge_approach8.jsonl) on `4024dce33fd7` began 34 blocks from a lake with 14 cobblestone, no shovel and no dirt. The campaign collected water from the spring at 5.261 seconds and started the compact cast at 12.582 seconds. After the cast stopped at the final ignition check, the ordinary portal controller reused the frame. The gate was lit at 53.725 seconds. The bot reached the Nether at full health at 59.066 seconds with a water bucket and an empty bucket. The short test supplied equipment and terrain.
 
