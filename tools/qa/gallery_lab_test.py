@@ -19,7 +19,7 @@ def ring(n):
 def evidence():
     return [dict(event="trial",seed=str(g.SEED),version="test",seconds=90,kit=g.Gallery.kit,**g.Gallery.header),
             dict(event="equipped",slots={slot:item for slot,(_,item) in g.Gallery.gear.items()}),
-            dict(event="handoff",player=g.START,eyes=12,piece=True),
+            dict(event="handoff",player=[-333.5,-24,-1375.5],eyes=12,piece=True),
             dict(event="step",elapsed=29,health=20,eyes=12,player=[1,4,2],ring=g.ring(ring(2))),
             dict(event="step",elapsed=31,health=19,eyes=2,player=[1,4,2],ring=g.ring(ring(12))),
             dict(event="arrival",elapsed=34,health=18,player=[100,49,0],eyes=2,transitions=1,
@@ -29,6 +29,13 @@ def evidence():
 
 
 class Tests(TestCase):
+    def test_choose_interior_over_exposed_roof(self):
+        cells=[[x,y,z,"minecraft:mossy_stone_bricks"] for y in (-19,-24)
+               for x in range(-335,-331) for z in range(-1378,-1374)]
+        self.assertEqual(g.landing(cells),[-333.5,-23,-1375.5])
+        with self.assertRaises(RuntimeError):
+            g.landing([q for q in cells if q[1]==-19])
+
     def test_necessary_receipts(self):
         self.assertEqual(g.audit(evidence())["eyesUsed"],10)
         for i,change in [(0,dict(creditsEligible=True)),(1,dict(slots={})),(2,dict(eyes=11)),

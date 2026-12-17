@@ -22,6 +22,29 @@ GROUND = eye.OVERWORLD
 BASE = dict(ender_eye=12, cooked_beef=32, diamond_pickaxe=1, cobblestone=64)
 
 
+def landing(cells):
+    # The first visible brick layer is the roof. Rank only dry, interior,
+    # naturally generated floor patches below it by distance to the stair.
+    blocks = {tuple(q[:3]):q[3].split("[")[0].removeprefix("minecraft:") for q in cells}
+    def floor(x,y,z):
+        return (blocks.get((x,y-1,z)) in ocean.BRICKS
+                and (x,y,z) not in blocks and (x,y+1,z) not in blocks)
+    choices = []
+    for x in range(-337,-330):
+        for z in range(-1379,-1372):
+            for y in range(-26,-19):
+                if not floor(x,y,z):
+                    continue
+                p = [x+.5,y,z+.5]
+                patch = {(x+i,y-1,z+j) for i in range(-2,3) for j in range(-2,3)
+                         if floor(x+i,y,z+j)}
+                if len(patch)>=5 and any(blocks[q] in {"mossy_stone_bricks","cracked_stone_bricks"}
+                                         for q in patch):
+                    choices.append((math.dist(p,START),p))
+    check(choices,"No interior dry floor in generated stair")
+    return min(choices)[1]
+
+
 def ring(cells):
     """Identify a complete natural ring in one sample. No terrain sent to the campaign."""
     frames, portals = {}, set()
@@ -100,13 +123,17 @@ class Gallery(ocean.ArmoredOcean):
             self.guard()
             self.control("command", command)
         self.control("wait", 60)
-        check(math.dist(self.guard()["player"]["position"], START) < .2, "Wrong checkpoint")
+        point = landing(self.control("blocks",-339,-27,-1381,-329,-18,-1371)["blocks"])
+        self.guard()
+        self.control("command","tp @s "+" ".join(map(str,point)))
+        self.control("wait",8)
+        check(math.dist(self.guard()["player"]["position"], point) < .2, "Wrong checkpoint")
         for cmd in ocean.CHECKS[:2]:
             check(self.control("command",cmd)["chat"][-1:] == ["Test passed"], "Outside generated piece")
         self.control("command","gamemode survival @s")
         self.control("wait",10)
         pos = eye.verified_player(self.guard())
-        check(math.dist(pos,START)<.25, "Moved before handoff")
+        check(math.dist(pos,point)<.25, "Moved before handoff")
         check(self.native("agent.campaign_status")["active"] is False, "Existing campaign")
         eye.emit("handoff", player=pos, piece=True, eyes=self.count())
         self.crossings = 0
@@ -208,7 +235,7 @@ def audit(rows):
           "Wrong trial policy")
     check(equip==dict(event="equipped",slots={slot:item for slot,(_,item) in Gallery.gear.items()})
           and start["event"]=="handoff" and start["piece"] is True and start["eyes"]==12
-          and math.dist(eye.point(start["player"],3),START)<.25,"Missing verified handoff")
+          and math.dist(eye.point(start["player"],3),START)<10 and -26<=start["player"][1]<=-20,"Missing verified handoff")
     proof=Proof()
     for row in steps:
         check(row["event"]=="step","Unexpected event")
