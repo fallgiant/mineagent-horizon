@@ -170,6 +170,23 @@ pub(super) fn down(
     Some(moves)
 }
 
+struct AfterStep<'a>(&'a dyn BlockView, &'a [BlockPos]);
+impl BlockView for AfterStep<'_> {
+    fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+        if self.1.contains(&p) {
+            Some(BlockInfo::air())
+        } else {
+            self.0.block(p)
+        }
+    }
+    fn min_y(&self) -> i32 {
+        self.0.min_y()
+    }
+    fn max_y(&self) -> i32 {
+        self.0.max_y()
+    }
+}
+
 // Rank at most four legal stair landings, in the caller's usual order.
 // Forecast only their pinned cuts. No future drops count as scaffolding.
 // The campaign commits the stair alone and reruns up() on the real landing.
@@ -185,22 +202,6 @@ pub(super) fn shaft_landing(
         || !ready(s, w)
     {
         return None;
-    }
-    struct AfterStep<'a>(&'a dyn BlockView, &'a [BlockPos]);
-    impl BlockView for AfterStep<'_> {
-        fn block(&self, p: BlockPos) -> Option<BlockInfo> {
-            if self.1.contains(&p) {
-                Some(BlockInfo::air())
-            } else {
-                self.0.block(p)
-            }
-        }
-        fn min_y(&self) -> i32 {
-            self.0.min_y()
-        }
-        fn max_y(&self) -> i32 {
-            self.0.max_y()
-        }
     }
     let mut arrival = s.clone();
     steps.iter().take(4).position(|m| {
@@ -289,6 +290,42 @@ fn quiet_gravel(s:&Snapshot)->bool{
         && !s.entities.iter().any(|e|e.is_player || e.short_kind()=="player")
 }
 
+// A gravel floor cannot fund an ordinary rising cut. Permit one level
+// move onto a solid floor only if the newly opened stance can launch a
+// normal stair. Never commit that stair until the real landing is seen.
+fn gravel_passage(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    from: BlockPos,
+    to: BlockPos,
+    allow_open: bool,
+) -> Option<f64> {
+    let head = to.up();
+    if from.y != to.y || from.x.abs_diff(to.x) + from.z.abs_diff(to.z) != 1
+        || (s.feet() != from && s.feet() != to)
+        || !gravel_base(w, from) || !dry_tread(s, w, from)
+        || !clear(w, to) || !safe_ring(w, head)
+        || !w.block(to.down()).is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+        || !w.block(head.up()).is_some_and(|b| stable(&b) && soil_or_rock(&b.id))
+    { return None; }
+    let b = w.block(head)?;
+    let cut = if b.is_air() && allow_open {
+        0.
+    } else {
+        if s.feet() != from || !ready(s,w) || b.id != "dirt" || !stable(&b) || !b.breakable() || b.avoid_break
+            || crate::interact::exposed_hit(w, s.eye(), head).is_none()
+        { return None; }
+        inventory::route_break_ticks(s, &b)? + cost::BREAK_ADDITIONAL
+    };
+    let pins = [head];
+    let view = AfterStep(w, &pins);
+    if !dry_tread(s, &view, to) { return None; }
+    let mut landed = s.clone();
+    landed.pos = to.bottom_center();
+    super::upwards_step(&landed, &view, 0, None)?;
+    Some(cut)
+}
+
 // Walk the open flight first. Even a confirmed obstruction must be
 // observed again on the final landing before a separate cut can start.
 pub(super) fn gravel_walk(s:&Snapshot,w:&dyn BlockView,allow_cut:bool)->Option<Vec<Move>>{
@@ -320,11 +357,24 @@ pub(super) fn gravel_walk(s:&Snapshot,w:&dyn BlockView,allow_cut:bool)->Option<V
         from=to;
         if cut{break;}
     }
+    if steps.is_empty() && allow_cut && gravel_base(w, from) {
+        for (x,z) in SIDES {
+            let to = from.offset(x,0,z);
+            if let Some(cut) = gravel_passage(s,w,from,to,false) {
+                return Some(vec![Move { from, to, kind: MoveKind::Traverse,
+                    cost: cost::WALK_ONE_BLOCK + cut, breaks: vec![to.up()], place: None, sprint: false }]);
+            }
+        }
+    }
     (!steps.is_empty()).then_some(steps)
 }
 
 pub(super) fn retain_gravel_walk(s:&Snapshot,w:&dyn BlockView,m:&Move)->bool{
-    if !quiet_gravel(s) || m.place.is_some() || m.sprint || !dry_tread(s,w,m.to){return false;}
+    if !quiet_gravel(s) || m.place.is_some() || m.sprint {return false;}
+    if m.kind == MoveKind::Traverse && m.breaks == [m.to.up()] {
+        return gravel_passage(s,w,m.from,m.to,true).is_some();
+    }
+    if !dry_tread(s,w,m.to){return false;}
     if m.kind==MoveKind::Traverse {
         return m.breaks.is_empty() && gravel_base(w,m.to)
             && (s.feet()==m.to || s.feet()==m.from && heel(s,w,m.to));
@@ -1014,6 +1064,69 @@ mod tests {
         }
         assert_eq!(nav.replans, 0, "{}", nav.status());
         assert_eq!(nav.state, NavState::Arrived, "{}", nav.status());
+    }
+
+    #[test]
+    fn gravel_bank_clears_only_the_level_dirt_head_before_rechecking_the_stair() {
+        for (dx,dz) in SIDES {
+            let mut sim = rig(63);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let from = s.feet();
+            let at = |side, y, along| from.offset(side * dz + along * dx, y, along * dz - side * dx);
+            let to = at(0,0,1);
+            let rise = at(-1,1,1);
+            // S32. Gravel at our feet and under the other open cell.
+            // The forward stone tread faces a hollow, but the left
+            // column has a solid first step underneath its rock face.
+            let w = &mut sim.world;
+            for side in -2..=2 {
+                for along in -1..=2 {
+                    for y in 1..=3 { w.set(at(side,y,along),"dirt"); }
+                }
+            }
+            for y in [-1,-2] { w.set(at(0,y,0),"gravel"); }
+            w.set(from.up(),"air");
+            w.set(at(0,0,-1),"gravel");
+            w.set(at(0,1,-1),"gravel");
+            w.set(at(-1,0,0),"gravel");
+            w.set(at(-1,1,0),"air");
+            for along in 0..=1 {
+                w.set(at(1,-1,along),"gravel");
+                w.set(at(1,0,along),"air");
+                w.set(at(1,1,along),"air");
+            }
+            w.set(to,"air");
+            w.set(at(0,0,2),"air");
+            w.set(at(0,-1,2),"air");
+            w.set(rise,"stone");
+            assert!(gravel_walk(&s,w,false).is_none());
+            let moves = gravel_walk(&s,w,true).unwrap();
+            assert_eq!(moves.len(),1);
+            let step = &moves[0];
+            assert_eq!(step.kind,MoveKind::Traverse);
+            assert_eq!(step.to,to);
+            assert_eq!(step.breaks,[to.up()]);
+            assert!(step.place.is_none() && !step.sprint);
+            assert!(retain_gravel_walk(&s,w,step));
+            for (p,id) in [
+                (to.up(),"chest"), (to.up(),"furnace"), (to.up(),"stone"),
+                (to.up().up(),"gravel"), (to.down(),"gravel"), (to.down(),"air"),
+                (at(0,-3,0),"water"), (at(0,-3,0),"air"),
+                (at(1,1,1),"water"), (at(1,0,1),"lava"),
+                (rise,"chest"), (rise.down(),"air"), (rise.up(),"water")
+            ] {
+                let mut changed = w.clone();
+                changed.set(p,id);
+                assert!(!retain_gravel_walk(&s,&changed,step),"{p:?} {id}");
+                assert!(gravel_walk(&s,&changed,true).is_none(),"{p:?} {id}");
+            }
+            w.set(to.up(),"air");
+            assert!(retain_gravel_walk(&s,w,step));
+            s.pos=to.bottom_center();
+            assert!(retain_gravel_walk(&s,w,step));
+            assert_eq!(super::super::upwards_step(&s,w,0,None).unwrap().to,rise);
+        }
     }
 
     #[test]
