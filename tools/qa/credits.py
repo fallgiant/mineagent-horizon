@@ -70,6 +70,23 @@ def basalt_telemetry(campaign):
     return {"basaltCrossing": sample} if sample else {}
 
 
+def retreat_telemetry(observed, campaign):
+    """The controller can keep tracking a known shooter beyond the 16-block alert."""
+    retreat = campaign.get("retreat")
+    if not isinstance(retreat, dict):
+        return {}
+    shooters = []
+    for e in observed.get("entities", []):
+        distance = e.get("distance")
+        if (e.get("hostile") and isinstance(distance, (int, float)) and 16 < distance <= 24
+                and str(e.get("type")).removeprefix("minecraft:") in
+                {"skeleton", "stray", "bogged", "parched", "pillager", "witch"}):
+            shooters.append({k: e.get(k) for k in ("type", "distance", "pos", "health")})
+    return dict(retreat={k: retreat[k] for k in
+                         ("state", "replans", "lastReason", "index", "pathLength") if k in retreat},
+                distantShooters=sorted(shooters, key=lambda e: e["distance"])[:8])
+
+
 def forage_telemetry(observed):
     """Report observations only. Native prey checks also use size, taming and other hidden data."""
     inventory = observed.get("inventory")
@@ -566,7 +583,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 threats = sorted((e for e in observed.get("entities", []) if e.get("hostile")
                                   and e.get("distance", 99) <= 16), key=lambda e: e["distance"])[:8]
                 inventory = control("inventory")
-                emit("campaign", threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
+                emit("campaign", **retreat_telemetry(observed, campaign), threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
                                           for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength", "planning", "searchExpanded")},
                      agentTimingUs=state.get("agentTimingUs"), agentTimingDetail=state.get("agentTimingDetail"),
