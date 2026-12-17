@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-bc6d86c988a8` with bridge SHA-256 `e028b516bafcafffc1ea6570a5aaa383562dff189fc3a84805b7078c76195201`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 18 fleet selector was updated to `native-7ec3f5b-fa7b7faac04a` with bridge SHA-256 `aa6ea16efe7e616bdd890e015e53ad8b88ab12c50f4efa9f0b1a96b710b8db65`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -22,6 +22,7 @@ Keep qualifying games at normal speed. On this build the local server and client
 These trials used supplied items or resumed worlds. None counts toward the fresh streak.
 
 * In the [return and triangulation trial](results/dec17/return-eye-v142.jsonl), the bot crossed back from the Nether in 7.60 seconds, crafted 14 eyes and kept 12 after two throws. It committed to the target at 42.55 seconds. After cancellation the independent location check matched both horizontal coordinates exactly. The trial ended before travel to the stronghold.
+* In a longer supplied trial on build `6e547977aa9f`, the server confirmed arrival above the stronghold at 399.25 seconds. Two throws gave zero horizontal prediction error. The bot stopped aboard a boat with 13 eyes, 5.11 blocks from the start in the horizontal plane. No room entry was tested.
 * In the [supplied dragon trial](results/dragon/v140-supplied-win-gap.jsonl), the bot reached credits in 118.41 seconds. A gap in observations prevents certification of the cycle timing.
 * The first replay of world 35 climbed out through sandstone by 99.81 seconds. The subsequent surface search still encountered repeated route failures.
 
