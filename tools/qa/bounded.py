@@ -130,8 +130,12 @@ def admission(group, requested, unit=None, proc=Path("/proc"), slots=1):
     require(scale == "kB" and int(amount)*1024 >= 6144*MIB + requested,
             "Host needs 6 GiB of available memory beyond the job's budget")
     used = working_set(group)
-    require(int((group / "memory.swap.current").read_text()) < 128*MIB,
-            "QA slice is already swapping")
+    # A resident swap charge can persist long after any paging has stopped.
+    # The elastic profile already enforces kernel swap ceilings and checks
+    # both host and group pressure above. Keep the base profile unchanged.
+    if not elastic:
+        require(int((group / "memory.swap.current").read_text()) < 128*MIB,
+                "QA slice is already swapping")
     # Check twice. Inside the service every concurrent launch has its own
     # kernel-visible reservation before the payload is allowed to execute.
     if unit is not None:

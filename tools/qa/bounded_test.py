@@ -91,6 +91,14 @@ class Admission(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Six Horizon"):
             self.admit()
 
+    def test_cold_swap_is_not_memory_pressure_in_elastic_profile(self):
+        self.elastic()
+        (self.group/"memory.swap.current").write_text(str(140*b.MIB))
+        self.admit()
+        (self.group/"memory.pressure").write_text("some avg10=6\nfull avg10=0\n")
+        with self.assertRaisesRegex(RuntimeError, "pressure"):
+            self.admit()
+
     def test_elastic_host_pressure_and_headroom(self):
         self.elastic()
         self.reserve(self.unit, 2048)
