@@ -5311,6 +5311,24 @@ mod tests {
     }
 
     #[test]
+    fn wounded_scout_leaves_a_visible_pair_before_the_first_hit() {
+        for (hp,second,expected) in [(12.72,5.5,true),(18.,5.5,false),(12.72,9.,false)] {
+            let (mut b,mut s,w)=fixture();
+            s.integrated=true;
+            s.food=15;
+            s.health=hp;
+            s.inventory[0]=Some(Item::new("stone_axe",1));
+            s.inventory[40]=Some(Item::new("shield",1));
+            start(&mut b,&s,&w,goal("credits").with("freshWorld",true));
+            s.entities.push(pressure_mob(41,"zombie",3.5,0.5));
+            s.entities.push(pressure_mob(42,"zombie",second,1.5));
+            let ctrl=b.mission_escape(&s,&w);
+            assert_eq!(b.escaping_pack(&s),expected,"{hp} {second}");
+            if expected {assert!(ctrl.is_some());}
+        }
+    }
+
+    #[test]
     fn pack_commitment_expires_and_does_not_replace_normal_duels() {
         let (mut b,mut s,w)=fixture();
         s.integrated=true;

@@ -1,4 +1,4 @@
-//! Short, damage-triggered commitment to outrunning a melee pack. Keep
+//! Short, bounded commitment to outrunning a melee pack. Keep
 //! identities across a blind corner, never steer from stale coordinates.
 use super::*;
 
@@ -45,7 +45,13 @@ impl Pack {
             *self = Self::default();
         }
         let hit = s.hurt_time > 0 || s.damage_taken > 0.;
-        if !hit && self.ids.is_empty() {
+        // A compromised scout without a meal used to stand still between
+        // the normal duel and escape policies until the first damage event.
+        // Require two visible walkers, one already in striking distance.
+        // Once started, proximity alone cannot extend the deadline.
+        let anticipate = self.ids.is_empty() && !eating && s.health <= 14.
+            && s.on_ground && !s.using_item && !s.blocking;
+        if !hit && !anticipate && self.ids.is_empty() {
             return vec![];
         }
         let mut visible = vec![];
@@ -72,7 +78,9 @@ impl Pack {
         }
         visible.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
         visible.truncate(8);
-        if hit
+        let imminent = anticipate && visible.len() >= 2
+            && visible[0].2 <= 3.5 * 3.5 && visible[1].2 < 7. * 7.;
+        if (hit || imminent)
             && visible.first().is_some_and(|e| e.2 < 5. * 5.)
             && (visible.len() >= 2 || s.health <= 10. || !self.ids.is_empty())
         {
