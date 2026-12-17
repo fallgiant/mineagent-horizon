@@ -538,6 +538,10 @@ impl Probe {
         // Climb only recorded treads, far enough that a full descent in
         // *any* heading still ends outside the twelve-block exclusion.
         let lower_threat = self.decision == "threat";
+        // After several flights, a narrow pocket can block both side
+        // cuts all the way through the last flight. Reuse the same three
+        // previews at increasing distances up the proven return stair.
+        let deep_pocket = !lower_threat && self.legs >= 4;
         let mut clear_above = f64::NEG_INFINITY;
         if lower_threat {
             for e in s.entities.iter().filter(|e| e.alive
@@ -563,7 +567,7 @@ impl Probe {
             || self.columns.last() != Some(&s.feet())
             || self.end != Some(s.feet())
             || !(1..=FLIGHT as usize).contains(&last_len)
-            || (!lower_threat && last_len == FLIGHT as usize)
+            || (!lower_threat && !deep_pocket && last_len == FLIGHT as usize)
             || stage.get("lakeSearchLegs").is_some()
         {
             return None;
@@ -571,7 +575,7 @@ impl Probe {
         let mut path = trail.route(s, w)?;
         let mut arrival = s.clone();
         let mut preview = self.clone();
-        let steps = if lower_threat { (2 * FLIGHT) as usize } else { last_len };
+        let steps = if lower_threat { (2 * FLIGHT) as usize } else if deep_pocket { 6 } else { last_len };
         let mut previews = 0;
         for (i, m) in path.iter().take(steps.min(self.columns.len()-1)).enumerate() {
             if m.kind != MoveKind::Ascend
@@ -584,6 +588,7 @@ impl Probe {
             {
                 return None;
             }
+            if deep_pocket && !matches!(i, 0 | 2 | 5) { continue; }
             if f64::from(m.to.y) <= clear_above {
                 continue;
             }
@@ -2143,6 +2148,47 @@ mod tests {
             assert_eq!(flight.len(),4);
             assert!(flight.iter().all(|m|m.to.z != bottom.z && m.to.bottom_center().distance_sqr(creeper)>144.));
             assert_eq!((p.legs,p.rejoins),(4,1));
+        }
+    }
+
+    #[test]
+    fn a_deep_pocket_can_branch_before_the_last_flight_without_refunding_it() {
+        for case in ["clear","missing_tread","sealed","changed"] {
+            let (mut s,mut w,mut trail,stage)=mine();
+            let mut probe=Probe::default();
+            for _ in 0..5 {
+                let flight=probe.leg(&s,&w,&stage,&trail,0).unwrap();
+                assert_eq!(flight.len(),4);
+                for m in flight {land(&mut s,&mut w,&mut trail,&m);}
+            }
+            let bottom=s.feet();
+            w.set(bottom.offset(1,-2,0),"air");
+            for k in 0..=if case=="sealed" {6} else {5} {
+                for dz in [-1,1] {w.set(bottom.offset(-k,k-2,dz),"air");}
+            }
+            if case=="missing_tread" {w.set(bottom.offset(-4,3,0),"air");}
+            let path=probe.leg(&s,&w,&stage,&trail,0);
+            if matches!(case,"missing_tread"|"sealed") {
+                assert!(path.is_none(),"{case}");
+                continue;
+            }
+            let walk=path.unwrap();
+            assert_eq!(walk.len(),6);
+            assert_eq!((probe.legs,probe.rejoins),(5,1));
+            for m in walk {
+                assert!(m.breaks.is_empty() && m.place.is_none() && m.kind==MoveKind::Ascend);
+                land(&mut s,&mut w,&mut trail,&m);
+            }
+            if case=="changed" {
+                for dz in [-1,1] { w.set(s.feet().offset(0,-2,dz),"lava"); }
+            }
+            let next=probe.leg(&s,&w,&stage,&trail,0);
+            if case=="changed" {assert!(next.is_none());}
+            else {
+                assert_eq!(next.unwrap().len(),4);
+                assert_eq!(probe.legs,6);
+                assert!(probe.columns.contains(&bottom));
+            }
         }
     }
 
