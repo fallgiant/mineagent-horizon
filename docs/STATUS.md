@@ -19,6 +19,10 @@ Keep qualifying games at normal speed. On this build the local server and client
 
 ## December 17 replay evidence
 
+The [extended post-diamond test](results/dec17/post_diamond2.jsonl) on `0390eb8a5dea` started with a supplied pick and equipment at Y −6. It ran one uninterrupted campaign through a 48-level descent, converting and mining ten obsidian blocks, clearing headroom and building a gate beside the mine. It entered the Nether 362 ticks after the last pickup, 285.612 seconds from the start, with no damage. It did not need to return to the surface.
+
+Fresh series 16 on `82cac05596fb` failed after step 53. With six iron ingots and one plank the bot alternated between fetching wood at Y 36 and searching for iron at Y 38 for over three minutes. The campaign now preserves the timber request across the change in estimated climb cost.
+
 The [original riverbank replay](results/dec17/forage_bank1.jsonl) on `82cac05596fb` stayed on the starting block for the trial. The [updated replay](results/dec17/forage_bank2.jsonl) on `0390eb8a5dea` used a short dry path and reached grass 9.43 horizontal blocks away and three blocks higher in 11.299 seconds with no damage. Both games used a translated crop of the series 15 riverbank with the same equipment. Leaves were persistent and 22 submerged plants were replaced with water. This checks escape and resumed movement. Finding a meal and completing a fresh game remain separate tests.
 
 On `82cac05596fb`, the [44-block gully](results/dec17/edge_approach12.jsonl) and [24-block irregular shore](results/dec17/edge_approach13.jsonl) runs reached the Nether in 56.747 and 50.838 seconds respectively, at full health. Each started with 14 cobblestone, no dirt and no shovel. Both peaked at 13 scaffold blocks and recovered both buckets. The irregular shore required clearing a fern and short grass without disturbing two plants outside the work area. Both trials supplied equipment and terrain. Earlier gully runs failed at a partial frame or failed verification during scouting or runoff. The new runs retain the separate travel, inventory and native click checks.
