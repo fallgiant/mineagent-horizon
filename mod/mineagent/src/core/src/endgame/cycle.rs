@@ -631,7 +631,12 @@ impl Cycle {
     }
 
     fn safe_site(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
-        site.covered(w)
+        // After knockback all pillar routes may be blocked. The exposed
+        // axial fallback cost an iron player ~10 HP before two immediate
+        // dragon contacts. Its five-HP reserve cannot cover even one.
+        // Recheck armor at the actual stance as well as when routing.
+        (site.corner() || inventory::armor_total(s) >= 20)
+            && site.covered(w)
             && !s.entities.iter().any(|e| {
                 e.alive
                     && e.pos.distance(site.head.center()) <= 12.
@@ -2233,6 +2238,30 @@ mod tests {
             assert!(c.approach(&s, &w).is_some());
             assert!(c.site.unwrap().corner());
         }
+    }
+
+    #[test]
+    fn blocked_pillar_never_routes_an_iron_survivor_to_the_exposed_outer_bed() {
+        let (mut s, _, _) = fixture();
+        let mut w = podium();
+        s.pos = Vec3::new(0.5,62.,-1.7);
+        for x in [-2,2] {
+            for z in [-2,2] {
+                w.set(BlockPos::new(x,63,z), "end_stone");
+            }
+        }
+        let mut c = Cycle { uses:1, confirmed:1, ..Default::default() };
+        let (outer, _) = c.approach_plan(&s, &w).unwrap();
+        assert_eq!(outer.stand,s.feet());
+        assert!(!outer.corner() && Cycle::safe_site(&s,&w,outer));
+        c.site = Some(outer);
+        for (n, part) in ["boots","leggings","chestplate","helmet"].iter().enumerate() {
+            s.inventory[36+n] = Some(Item::new(&format!("iron_{part}"),1));
+        }
+        assert!(!Cycle::safe_site(&s,&w,outer));
+        assert!(c.approach_plan(&s,&w).is_none());
+        w.set(BlockPos::new(-2,63,2), "air");
+        assert!(c.approach_plan(&s,&w).unwrap().0.corner());
     }
 
     #[test]
